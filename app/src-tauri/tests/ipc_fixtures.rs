@@ -59,6 +59,12 @@ fn host_probe_report() -> HostProbeReport {
         cache_save_isolation_reason: Some(
             "refusing operation: cache_dir and save_dir point to the same directory".into(),
         ),
+        install_dir: r"C:\Games\NoHitch".into(),
+        install_dir_safe: true,
+        install_dir_warning: Some(
+            r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
+                .into(),
+        ),
         adapter_name: hardware.adapter_name.clone(),
         vendor_id: hardware.vendor_id,
         vendor_tier: hardware.vendor_profile.clone(),
