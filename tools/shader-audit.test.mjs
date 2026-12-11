@@ -60,7 +60,12 @@ test('control: an RGB9E5 pack whose biased channels are all precise is verified'
 });
 
 test('known-bad control: fails when the 3 RGB9E5 channel lines lose precise', () => {
-  const broken = rgb9e5Shader('511u').replace(/\bprecise\s+/g, '');
+  // Only the three channel lines lose precise; an unrelated precise line
+  // stays, so the audit must look at the pack's own channels.
+  const broken = rgb9e5Shader('511u')
+    .replace(/precise float p([rgb])/g, 'float p$1')
+    .replace('{\n', '{\n    precise float kept = float(id.y) * 2.0f;\n');
+  assert.match(broken, /precise float kept/);
   const report = auditOne('0000000000000002.compute.hlsl', broken);
   assert.equal(report.ok, false);
   assert.equal(report.precisionFaults, 1);
