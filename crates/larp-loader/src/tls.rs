@@ -13,8 +13,8 @@ use anyhow::{Result, bail};
 use larp_pe::ImageInfo;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
-    VirtualAlloc, VirtualProtect,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -172,7 +172,8 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
             base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
-            let Some(hint) = hint else { continue };
+            // 0 would ask for any address at all.
+            let Some(hint) = hint.filter(|&hint| hint != 0) else { continue };
             // SAFETY: a fresh allocation at a free address, or null.
             let p = unsafe {
                 VirtualAlloc(
@@ -182,10 +183,40 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
                     PAGE_READWRITE,
                 )
             };
-            if !p.is_null() {
+            if p.is_null() {
+                continue;
+            }
+            // Every byte of the block within a 32-bit displacement of every
+            // byte of the image.
+            let block = p as usize;
+            if (block + len).max(base + size) - block.min(base) <= i32::MAX as usize {
                 return Ok(p.cast());
             }
+            // SAFETY: the allocation just made, unused.
+            unsafe { VirtualFree(p, 0, MEM_RELEASE) };
         }
     }
     bail!("no free page near the image")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether every byte of `[block, block + len)` is within a 32-bit
+    /// displacement of every byte of `[base, base + size)`.
+    fn in_reach(block: usize, len: usize, base: usize, size: usize) -> bool {
+        (block + len).max(base + size) - block.min(base) <= i32::MAX as usize
+    }
+
+    /// Low in the address space, the search's first address below the
+    /// image is 0, which asks Windows for any address at all: that one is
+    /// not taken unless it is in reach.
+    #[test]
+    fn a_block_near_a_low_image_is_in_reach() {
+        for base in [0x10000usize, 0x20000] {
+            let block = near_block(base, 0, 0x1000).unwrap() as usize;
+            assert!(in_reach(block, 0x1000, base, 0), "{block:#x} for an image at {base:#x}");
+        }
+    }
 }
