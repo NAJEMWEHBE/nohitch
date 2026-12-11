@@ -53,7 +53,7 @@ const RANGES = {
   targetFps: [1, 1000],
   compileWorkersCap: [1, 24],
   subrenderWorkers: [5, 8],
-  commitReserveGb: [2, 8],
+  commitReserveGb: [1, 32],
 } as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>

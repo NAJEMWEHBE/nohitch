@@ -15,6 +15,7 @@ import {
 } from '../src/contracts/quickGuide';
 import { recommendForHost } from '../src/contracts/autoDetect';
 import { DECK_CHOICES_STORAGE_KEY } from '../src/contracts/deckChoices';
+import { LAUNCH_SETTING_IDS } from '../src/contracts/settingOrigins';
 import { applyTicked } from '../src/contracts/setupSheet';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 import { evaluatePreflightChecks } from '../src/services/telemetryFeed';
@@ -208,7 +209,7 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
     expect(applied.applied).toEqual(bundle.ticked);
     expect(applied.state.profile.upscalerMode).toBe('dlss_sr');
     expect(applied.state.profile.compileWorkersCap).toBeGreaterThan(2);
-    expect(applied.summary).toMatch(/Applied \d+ of 7/);
+    expect(applied.summary).toMatch(new RegExp(`Applied \\d+ of ${LAUNCH_SETTING_IDS.length}`));
   });
 
   it('reproduces RTX 4090 + 144 Hz + default 60-fps-locked BEFORE and AFTER apply(), plus all-matched VRR=yes', () => {
@@ -305,7 +306,7 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
     const vrrYesApplied = applyTicked(
       current,
       vrrYesRec,
-      ['upscaler', 'upscaler-quality', 'frame-generation', 'target-fps', 'compile-workers', 'subrender-workers', 'dred'],
+      [...LAUNCH_SETTING_IDS],
       [],
       'nvidia-rtx'
     );
@@ -425,7 +426,7 @@ describe('QuickGuidePanel interactive actions (every control wired and verified)
     expect(passedProbe).toBe(sampleProbe);
     expect(appliedResult.applied).toEqual(recBundle.ticked);
     expect(appliedResult.state.profile.upscalerMode).toBe('dlss_sr');
-    expect(appliedSummary).toMatch(/Applied \d+ of 7/);
+    expect(appliedSummary).toMatch(new RegExp(`Applied \\d+ of ${LAUNCH_SETTING_IDS.length}`));
 
     // Verify rendered status reflects applied summary and never shows raw dlss_sr
     const statusHtml = renderToStaticMarkup(
