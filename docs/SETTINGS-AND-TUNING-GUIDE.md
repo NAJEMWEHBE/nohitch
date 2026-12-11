@@ -1,8 +1,8 @@
 # NoHitch: All-Settings & Hardware Troubleshooting Field Guide
 
-> **Status (v1.0.2):** the Runtime reads only the compile-worker cap from the Control Deck's settings today; it is sent when you press Launch. The other settings are shown but not sent, and the Control Deck marks them **Not wired yet**. Settings are not saved between sessions yet.
+> **Status (next release):** when you press Launch, the Control Deck sends seven settings to the Runtime: compile workers, target FPS, upscaler (off, DLSS or FSR), upscaler quality, DLSS frame generation, sub-render workers and DRED. Everything else it shows is marked **Not wired yet** and is not sent. Your settings are saved and come back when the Deck reopens.
 
-The Control Deck starts on one fixed preset (**60 FPS Locked**) with the NVIDIA vendor selected. It does not detect your GPU, VRAM or RAM: you pick the GPU vendor.
+**Auto-Detect** (**Detect my hardware**, on Compact Play and at the top of All Settings) reads your graphics card, video memory, system memory, processor and display, then proposes a value for each of the seven settings with its reason, tagged **Certain** or **Estimate**. Nothing changes until you press Apply, and only the rows you tick change. Values you set by hand start unticked. Without Auto-Detect the Deck starts on the **60 FPS Locked** preset with the NVIDIA vendor selected, and you pick the vendor yourself.
 Change a knob only when a symptom in section 6 points to it.
 
 NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.

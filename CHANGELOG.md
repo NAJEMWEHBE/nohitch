@@ -16,8 +16,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A Runtime that ends with exit code 0 shows "Runtime ended (exit code 0)" and its last output line, not "closed normally": a launcher stub can exit 0 while its successor failed.
 - The DRED option "Off (Armed on Stall)" is now "Off": nothing is armed; only **Always On** sends `LARP_D3D12_DRED=1`.
 - The launch-settings preview and the real launch agree on odd values (a fraction such as `1e-17` workers, or a quality named like a built-in object key).
+- A reopened Deck also finds a Runtime installed on a network share or a mapped drive.
+- The **Target FPS** box applies a value on Enter or when you leave it, not on every key: typing 144 no longer applies 1, then 14.
+- The Deck reads its state folder the way the Runtime does (`NOHITCH_STATE_DIR`, else `%LOCALAPPDATA%\NoHitch`); the old `KEROSENE_STATE_DIR` is no longer read. Under 2 GiB free disk now blocks, the same line as Preflight.
+- `tools/profile-cli.mjs` takes every value the Deck's editors take (compile workers 1-24, Target FPS 1-1000, sub-render workers 5-8).
+- `tools/bench-harness.mjs` compares two Runtime `telemetry.v1.json` files on the Runtime's own 1% and 0.1% lows; each file holds one frame, too few for a 1% low of its own.
 
 ### Added
+
+- **Auto-Detect** in the Control Deck. **Detect my hardware** (on Compact Play and at the top of All Settings) reads this PC's graphics card, video memory, system memory, processor and display, then shows a setup sheet: one row per launch setting with your value, the recommended one, the reason, and whether the pick is **Certain** (a hard fact about the hardware) or an **Estimate** (a rule of thumb). Nothing changes until you press Apply, and Apply changes only the rows you tick. A value you set by hand starts unticked and says "You set this". **Performance · Balanced · Quality** and the question "Is G-SYNC or FreeSync on for this display?" re-aim the sheet. When the hardware changes after a detect, a banner offers a review and applies nothing. Advice the Runtime has no setting for yet is listed apart as **Not sent yet**.
+- The Deck sends these settings at launch: compile workers (`LARP_PIPELINE_WORKERS`), target FPS (`LARP_FRAME_RATE`), upscaler (`LARP_UPSCALER`: off, DLSS or FSR), upscaler quality (`LARP_UPSCALER_SCALE`), DLSS frame generation (`LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=dlss`, only with DLSS or FSR on), sub-render workers (`LARP_SUBRENDER_WORKERS`) and DRED (`LARP_D3D12_DRED`, Always On only). XeSS and DLSS Ray Reconstruction are not sent.
 
 - UI ↔ backend contract tests. `app/tests/ipcContract.test.ts` fails when the UI invokes a command the backend does not register (the v1.0.1 fault), sends argument names the command does not take, or reads a field the backend does not send. The field check uses JSON samples written by `app/src-tauri/tests/ipc_fixtures.rs`, which itself fails when the samples drift from the Rust types.
 
