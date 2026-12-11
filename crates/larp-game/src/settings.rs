@@ -278,6 +278,12 @@ pub const SETTINGS: &[Setting] = &[
     // - LARP_DLSS_PRESET: one preset (a letter or its number) for every
     //   mode; unset, NVIDIA's default for each (K; M at performance, L at
     //   ultra performance).
+    // - LARP_SAMPLER_MIP_BIAS: auto (unset: log2(render/output) - 1.0 floor
+    //   on wrap/mirror mipmapped linear/anisotropic host samplers while
+    //   DLSS/FSR upscales), off, or a fixed float (-16.0..=15.99).
+    // - LARP_ANISOTROPY: auto (unset: preserve title filter/anisotropy), or
+    //   an integer floor 2..=16 on eligible mipmapped linear/anisotropic
+    //   samplers.
     Setting {
         key: "upscaler",
         page: Page::Picture,

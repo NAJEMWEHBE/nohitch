@@ -174,6 +174,9 @@ pub struct Done {
     pub now: u32,
     /// Whether `PS_TEXFILTER_NO_NEG_LODBIAS_ID` was written to Allow (`0`).
     pub neg_lod_bias_written: bool,
+    /// Whether `PS_TEXFILTER_NO_NEG_LODBIAS_ID` is confirmed Allow (`0`) now
+    /// (already Allow or just written). `false` if the best-effort step failed.
+    pub neg_lod_bias_allowed: bool,
 }
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
@@ -344,23 +347,46 @@ fn write(api: &Api) -> Result<Done, Refused> {
     }
 
     // Ensure negative texture LOD bias is allowed (not clamped to 0.0 by the driver),
-    // as required by NVIDIA DLSS Programming Guide §3.5.
+    // as required by NVIDIA DLSS Programming Guide §3.5. Best-effort: a read or write
+    // failure here must not skip SaveSettings for the shader-heap bit or turn an
+    // already-set profile into Refused.
     let mut neg_setting = zeroed::<Setting>();
     neg_setting.version = crate::reflex::version::<Setting>();
     // SAFETY: the session, the profile and an out structure.
     let neg_status = unsafe { (api.get_setting)(session.handle, profile, NEG_LOD_BIAS_SETTING, &mut *neg_setting) };
-    let neg_lod_bias_written = needs_neg_lod_bias_write(neg_status, neg_setting.kind, neg_setting.current.dword)?;
-    if neg_lod_bias_written {
-        let mut setting = zeroed::<Setting>();
-        setting.version = crate::reflex::version::<Setting>();
-        setting.id = NEG_LOD_BIAS_SETTING;
-        setting.current.dword = NEG_LOD_BIAS_ALLOW;
-        // SAFETY: the session, the profile and the setting.
-        ok(
-            unsafe { (api.set_setting)(session.handle, profile, &mut *setting) },
-            "NvAPI_DRS_SetSetting(negative LOD bias)",
-        )?;
-    }
+    let (neg_lod_bias_written, neg_lod_bias_allowed) =
+        match needs_neg_lod_bias_write(neg_status, neg_setting.kind, neg_setting.current.dword) {
+            Ok(false) => (false, true),
+            Ok(true) => {
+                let mut setting = zeroed::<Setting>();
+                setting.version = crate::reflex::version::<Setting>();
+                setting.id = NEG_LOD_BIAS_SETTING;
+                setting.current.dword = NEG_LOD_BIAS_ALLOW;
+                // SAFETY: the session, the profile and the setting.
+                match ok(
+                    unsafe { (api.set_setting)(session.handle, profile, &mut *setting) },
+                    "NvAPI_DRS_SetSetting(negative LOD bias)",
+                ) {
+                    Ok(()) => (true, true),
+                    Err(e) => {
+                        tracing::warn!(
+                            setting = format_args!("{NEG_LOD_BIAS_SETTING:#010x}"),
+                            why = %e.why,
+                            "NVIDIA driver profile: negative LOD bias setting could not be written; keeping shader heap setting"
+                        );
+                        (false, false)
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    setting = format_args!("{NEG_LOD_BIAS_SETTING:#010x}"),
+                    why = %e.why,
+                    "NVIDIA driver profile: negative LOD bias setting could not be read; keeping shader heap setting"
+                );
+                (false, false)
+            }
+        };
 
     if added || now != before || neg_lod_bias_written {
         // SAFETY: the session.
@@ -371,6 +397,7 @@ fn write(api: &Api) -> Result<Done, Refused> {
         before,
         now,
         neg_lod_bias_written,
+        neg_lod_bias_allowed,
     })
 }
 
@@ -387,26 +414,54 @@ pub enum Outcome {
     Refused { why: String, needs_administrator: bool },
 }
 
-/// Has the bit in this program's profile (the module's comment), saying
-/// what was found or done.
-pub fn ensure() -> Outcome {
-    if crate::host::on_wine() {
-        return Outcome::NotHere("under Wine, whose driver has no settings database".to_owned());
-    }
-    let api = match load() {
-        Ok(api) => api,
-        Err(why) => return Outcome::NotHere(why),
-    };
-    match write(&api) {
+fn detail_from(result: Result<Done, Refused>) -> EnsureDetail {
+    match result {
         Ok(Done {
             added: false,
             before,
             now,
             neg_lod_bias_written: false,
-        }) if before == now => Outcome::Set(now),
-        Ok(done) => Outcome::Written(done),
-        Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
+            neg_lod_bias_allowed,
+        }) if before == now => EnsureDetail::Set { value: now, neg_lod_bias_allowed },
+        Ok(done) => EnsureDetail::Written(done),
+        Err(Refused { why, status }) => EnsureDetail::Refused {
+            why,
+            needs_administrator: status == INVALID_USER_PRIVILEGE,
+        },
     }
+}
+
+fn outcome_from(detail: EnsureDetail) -> Outcome {
+    match detail {
+        EnsureDetail::NotHere(why) => Outcome::NotHere(why),
+        EnsureDetail::Set { value, .. } => Outcome::Set(value),
+        EnsureDetail::Written(done) => Outcome::Written(done),
+        EnsureDetail::Refused { why, needs_administrator } => Outcome::Refused { why, needs_administrator },
+    }
+}
+
+enum EnsureDetail {
+    NotHere(String),
+    Set { value: u32, neg_lod_bias_allowed: bool },
+    Written(Done),
+    Refused { why: String, needs_administrator: bool },
+}
+
+fn ensure_detail() -> EnsureDetail {
+    if crate::host::on_wine() {
+        return EnsureDetail::NotHere("under Wine, whose driver has no settings database".to_owned());
+    }
+    let api = match load() {
+        Ok(api) => api,
+        Err(why) => return EnsureDetail::NotHere(why),
+    };
+    detail_from(write(&api))
+}
+
+/// Has the bit in this program's profile (the module's comment), saying
+/// what was found or done.
+pub fn ensure() -> Outcome {
+    outcome_from(ensure_detail())
 }
 
 /// Before the host device is made: the setting is in this program's driver
@@ -414,21 +469,23 @@ pub fn ensure() -> Outcome {
 /// said in one line; a failure leaves the steps to the user.
 pub(crate) fn apply() {
     let setting = format_args!("{SETTING:#010x}");
-    match ensure() {
-        Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
-        Outcome::Set(now) => {
+    match ensure_detail() {
+        EnsureDetail::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
+        EnsureDetail::Set { value: now, neg_lod_bias_allowed } => {
+            let neg_lod_bias = if neg_lod_bias_allowed { "allow" } else { "unchanged" };
             tracing::info!(
                 %setting,
                 value = format_args!("{now:#010x}"),
-                neg_lod_bias = "allow",
-                "NVIDIA driver profile: shader heap and negative LOD bias (Allow) settings are set"
+                neg_lod_bias,
+                "NVIDIA driver profile: shader heap setting is set"
             );
         }
-        Outcome::Written(Done {
+        EnsureDetail::Written(Done {
             added,
             before,
             now,
             neg_lod_bias_written,
+            ..
         }) => tracing::info!(
             %setting,
             before = format_args!("{before:#010x}"),
@@ -438,7 +495,7 @@ pub(crate) fn apply() {
             "NVIDIA driver profile: driver settings were written for this program; the driver may have read \
              the profile before this, the next start has them for certain"
         ),
-        Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
+        EnsureDetail::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
             bit = format_args!("{BIT:#010x}"),
             why,
@@ -446,7 +503,7 @@ pub(crate) fn apply() {
              run `larp nvprofile` as administrator once (the package's configure.cmd does, with one prompt), or set \
              it by hand in this program's profile (NVIDIA Profile Inspector)"
         ),
-        Outcome::Refused { why, needs_administrator: false } => tracing::warn!(
+        EnsureDetail::Refused { why, needs_administrator: false } => tracing::warn!(
             %setting,
             bit = format_args!("{BIT:#010x}"),
             why,
@@ -462,22 +519,29 @@ pub(crate) fn apply() {
 /// driver settings).
 pub fn command() -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
-        Outcome::NotHere(why) => {
+    match ensure_detail() {
+        EnsureDetail::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
         }
-        Outcome::Set(now) => {
-            println!(
-                "NVIDIA driver profile: shader heap ({SETTING:#010x} = {now:#010x}) and negative LOD bias ({NEG_LOD_BIAS_SETTING:#010x} = Allow) are set for {path}"
-            );
+        EnsureDetail::Set { value: now, neg_lod_bias_allowed } => {
+            if neg_lod_bias_allowed {
+                println!(
+                    "NVIDIA driver profile: shader heap ({SETTING:#010x} = {now:#010x}) and negative LOD bias ({NEG_LOD_BIAS_SETTING:#010x} = Allow) are set for {path}"
+                );
+            } else {
+                println!(
+                    "NVIDIA driver profile: shader heap ({SETTING:#010x} = {now:#010x}) is set for {path} (negative LOD bias check skipped)"
+                );
+            }
             0
         }
-        Outcome::Written(Done {
+        EnsureDetail::Written(Done {
             added,
             before,
             now,
             neg_lod_bias_written,
+            ..
         }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
             let neg = if neg_lod_bias_written {
@@ -491,7 +555,7 @@ pub fn command() -> i32 {
             );
             0
         }
-        Outcome::Refused { why, needs_administrator } => {
+        EnsureDetail::Refused { why, needs_administrator } => {
             if needs_administrator {
                 println!("NVIDIA driver profile: writing the shader heap setting needs administrator rights ({why})");
                 2
@@ -506,6 +570,82 @@ pub fn command() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+
+    static FAKE_LOCK: Mutex<()> = Mutex::new(());
+    static FAKE_HEAP_STATUS: AtomicI32 = AtomicI32::new(0);
+    static FAKE_HEAP_VALUE: AtomicU32 = AtomicU32::new(0);
+    static FAKE_NEG_GET_STATUS: AtomicI32 = AtomicI32::new(0);
+    static FAKE_NEG_GET_VALUE: AtomicU32 = AtomicU32::new(0);
+    static FAKE_NEG_SET_STATUS: AtomicI32 = AtomicI32::new(0);
+    static FAKE_SAVE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn fake_create_session(out: *mut Handle) -> i32 {
+        unsafe { *out = std::ptr::dangling_mut::<c_void>() };
+        0
+    }
+    unsafe extern "C" fn fake_destroy_session(_h: Handle) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fake_load_settings(_h: Handle) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fake_save_settings(_h: Handle) -> i32 {
+        FAKE_SAVE_COUNT.fetch_add(1, SeqCst);
+        0
+    }
+    unsafe extern "C" fn fake_create_profile(_h: Handle, _p: *mut Profile, out: *mut Handle) -> i32 {
+        unsafe { *out = std::ptr::dangling_mut::<c_void>() };
+        0
+    }
+    unsafe extern "C" fn fake_find_profile(_h: Handle, _n: *mut u16, out: *mut Handle) -> i32 {
+        unsafe { *out = std::ptr::dangling_mut::<c_void>() };
+        0
+    }
+    unsafe extern "C" fn fake_create_app(_h: Handle, _p: Handle, _a: *mut Application) -> i32 {
+        0
+    }
+    unsafe extern "C" fn fake_find_app(_h: Handle, _n: *mut u16, out: *mut Handle, _a: *mut Application) -> i32 {
+        unsafe { *out = std::ptr::dangling_mut::<c_void>() };
+        0
+    }
+    unsafe extern "C" fn fake_get_setting(_h: Handle, _p: Handle, id: u32, out: *mut Setting) -> i32 {
+        let s = unsafe { &mut *out };
+        s.kind = 0;
+        if id == SETTING {
+            s.current.dword = FAKE_HEAP_VALUE.load(SeqCst);
+            FAKE_HEAP_STATUS.load(SeqCst)
+        } else if id == NEG_LOD_BIAS_SETTING {
+            s.current.dword = FAKE_NEG_GET_VALUE.load(SeqCst);
+            FAKE_NEG_GET_STATUS.load(SeqCst)
+        } else {
+            SETTING_NOT_FOUND
+        }
+    }
+    unsafe extern "C" fn fake_set_setting(_h: Handle, _p: Handle, s: *mut Setting) -> i32 {
+        let id = unsafe { (*s).id };
+        if id == NEG_LOD_BIAS_SETTING {
+            FAKE_NEG_SET_STATUS.load(SeqCst)
+        } else {
+            0
+        }
+    }
+
+    fn fake_api() -> Api {
+        Api {
+            create_session: fake_create_session,
+            destroy_session: fake_destroy_session,
+            load_settings: fake_load_settings,
+            save_settings: fake_save_settings,
+            create_profile: fake_create_profile,
+            find_profile_by_name: fake_find_profile,
+            create_application: fake_create_app,
+            find_application_by_name: fake_find_app,
+            set_setting: fake_set_setting,
+            get_setting: fake_get_setting,
+        }
+    }
 
     #[test]
     fn neg_lod_bias_setting_needs_write_when_missing_or_clamped() {
@@ -520,5 +660,56 @@ mod tests {
         // Non-DWORD type or unexpected NVAPI error -> Err.
         assert!(needs_neg_lod_bias_write(0, 1, 0).is_err());
         assert!(needs_neg_lod_bias_write(-1, 0, 0).is_err());
+    }
+
+    #[test]
+    fn neg_lod_bias_failure_is_best_effort_and_preserves_shader_heap_save_and_set_outcome() {
+        let _guard = FAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api = fake_api();
+
+        // Case 1: shader heap bit was missing and written, then GetSetting(NEG_LOD_BIAS) fails.
+        // SaveSettings must still run so the shader heap bit is not lost.
+        FAKE_HEAP_STATUS.store(SETTING_NOT_FOUND, SeqCst);
+        FAKE_HEAP_VALUE.store(0, SeqCst);
+        FAKE_NEG_GET_STATUS.store(-1, SeqCst);
+        FAKE_NEG_GET_VALUE.store(0, SeqCst);
+        FAKE_NEG_SET_STATUS.store(0, SeqCst);
+        FAKE_SAVE_COUNT.store(0, SeqCst);
+
+        let done = write(&api).expect("neg LOD bias read failure must not abort shader heap write");
+        assert_eq!(done.before, 0);
+        assert_eq!(done.now, BIT);
+        assert!(!done.neg_lod_bias_written);
+        assert_eq!(FAKE_SAVE_COUNT.load(SeqCst), 1, "SaveSettings must still be called");
+
+        // Case 2: shader heap bit was missing and written, then SetSetting(NEG_LOD_BIAS) fails.
+        FAKE_HEAP_STATUS.store(SETTING_NOT_FOUND, SeqCst);
+        FAKE_NEG_GET_STATUS.store(SETTING_NOT_FOUND, SeqCst);
+        FAKE_NEG_SET_STATUS.store(INVALID_USER_PRIVILEGE, SeqCst);
+        FAKE_SAVE_COUNT.store(0, SeqCst);
+
+        let done = write(&api).expect("neg LOD bias write failure must not abort shader heap write");
+        assert_eq!(done.now, BIT);
+        assert!(!done.neg_lod_bias_written);
+        assert_eq!(FAKE_SAVE_COUNT.load(SeqCst), 1, "SaveSettings must still be called");
+
+        // Case 3: shader heap bit is ALREADY set, and SetSetting(NEG_LOD_BIAS) fails (e.g. non-admin).
+        // Must NOT turn Outcome::Set into Outcome::Refused, and must not call SaveSettings.
+        FAKE_HEAP_STATUS.store(0, SeqCst);
+        FAKE_HEAP_VALUE.store(BIT, SeqCst);
+        FAKE_NEG_GET_STATUS.store(SETTING_NOT_FOUND, SeqCst);
+        FAKE_NEG_SET_STATUS.store(INVALID_USER_PRIVILEGE, SeqCst);
+        FAKE_SAVE_COUNT.store(0, SeqCst);
+
+        let outcome = outcome_from(detail_from(write(&api)));
+        assert!(matches!(outcome, Outcome::Set(v) if v == BIT), "already-set profile must stay Outcome::Set");
+        assert_eq!(FAKE_SAVE_COUNT.load(SeqCst), 0);
+
+        // Case 4: shader heap bit is ALREADY set, and GetSetting(NEG_LOD_BIAS) returns an error.
+        FAKE_NEG_GET_STATUS.store(-1, SeqCst);
+        FAKE_SAVE_COUNT.store(0, SeqCst);
+        let outcome = outcome_from(detail_from(write(&api)));
+        assert!(matches!(outcome, Outcome::Set(v) if v == BIT), "neg LOD bias read failure must keep Outcome::Set");
+        assert_eq!(FAKE_SAVE_COUNT.load(SeqCst), 0);
     }
 }
