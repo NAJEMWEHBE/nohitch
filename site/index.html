@@ -334,12 +334,12 @@
           <article class="step-card">
             <span class="step-tag">Step 2</span>
             <h3>Open NoHitch Control Deck</h3>
-            <p>Double-click <code>NoHitch-Control-Deck.exe</code> inside the extracted folder. Its Preflight Health panel checks the Control Deck's settings and folders. You pick your GPU vendor; the Deck does not detect it.</p>
+            <p>Double-click <code>NoHitch-Control-Deck.exe</code> inside the extracted folder. Its Preflight Health panel checks the Control Deck's settings and folders. Press <strong>Detect my hardware</strong> for a proposed setup with a reason for every value; nothing changes until you apply the rows you tick.</p>
           </article>
           <article class="step-card">
             <span class="step-tag">Step 3</span>
             <h3>Pick profile and play</h3>
-            <p>Pick a profile, press Launch and choose the title <code>.exe</code>. Only the compile-worker cap is sent to the Runtime; other settings are marked Not wired yet and are not saved between sessions. Launch pauses the graphs, and with no Runtime attached they show a demo.</p>
+            <p>Pick a profile or apply Auto-Detect's setup, press Launch and choose the title <code>.exe</code>. Seven settings are sent to the Runtime (compile workers, target FPS, upscaler and its quality, DLSS frame generation, sub-render workers, DRED); the rest are marked Not wired yet. Your settings are kept between sessions. Launch pauses the graphs, and with no Runtime attached they show a demo.</p>
           </article>
         </div>
 
@@ -542,11 +542,11 @@
           lead: 'Launches the Runtime, shows its telemetry while it runs, and clears the Deck\'s own shader cache folder.',
           stats: [
             { v: 'Launch', k: 'Runtime on a title .exe you pick' },
-            { v: '1 setting', k: 'Only the worker cap is sent' },
+            { v: '7 settings', k: 'Sent to the Runtime at launch' },
             { v: 'Scrubbed', k: 'Diagnostic bundle (GitHub clone)' }
           ],
           points: [
-            '<strong>You pick the GPU vendor:</strong> The Deck shows no detected GPU fields; the vendor starts on NVIDIA until you change it. Settings are not saved between sessions yet.',
+            '<strong>Auto-Detect:</strong> Reads the GPU, video and system memory, CPU and display, then proposes each setting with its reason, tagged Certain or Estimate. Apply changes only the rows you tick; values you set by hand start unticked. Settings are kept between sessions.',
             '<strong>Cache button:</strong> Clears only %LOCALAPPDATA%\\NoHitch\\shader-cache and refuses a folder that overlaps the save folder. The Runtime\'s own cache (%LOCALAPPDATA%\\larp\\cache\\shaders) is not cleared.',
             '<strong>Diagnostic bundle:</strong> Replaces user-profile and UNC paths, this PC\'s hostname and username, IPv4 addresses, e-mails and known token formats before writing.'
           ]
