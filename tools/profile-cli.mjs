@@ -795,7 +795,8 @@ export function clampDeckProfileForHardware(profile, hardware = {}) {
 
   if (vendor === "amd" || vendor === "intel") {
     const label = vendor === "amd" ? "AMD Radeon" : "Intel Arc";
-    const replacement = vendor === "amd" ? "fsr" : "xess";
+    // FSR on both: the Runtime takes FSR on any vendor and has no XeSS (matches the Deck).
+    const replacement = "fsr";
     if (next.upscalerMode === "dlss_sr" || next.upscalerMode === "dlss_rr") {
       applyClamp("upscalerMode", replacement, `NVIDIA DLSS is unsupported on ${label}; clamped upscalerMode to ${replacement}`);
     }
