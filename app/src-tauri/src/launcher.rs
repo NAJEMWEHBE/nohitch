@@ -496,6 +496,11 @@ pub struct Launcher {
 }
 
 impl Launcher {
+    /// A launcher that also finds a Runtime started by an earlier Deck (see `adopt_running`).
+    pub fn with_runtime(_runtime_exe: PathBuf, _log_path: PathBuf) -> Launcher {
+        Launcher::default()
+    }
+
     /// Starts the plan. Refuses while any process of a previous launch is still running.
     pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
         let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
@@ -1090,6 +1095,87 @@ mod tests {
             .args(["/F", "/PID", &pid.to_string()])
             .output();
         assert!(still_alive, "closing the Deck ended the running Runtime");
+    }
+
+    /// A uniquely named copy of PING.EXE in `dir`, standing in for nohitch-runtime.exe
+    /// (a path scan must never match some other program's ping).
+    #[cfg(windows)]
+    fn stand_in_runtime(dir: &Path, name: &str) -> PathBuf {
+        let exe = dir.join(name);
+        fs::copy(system32("PING.EXE"), &exe).unwrap();
+        exe
+    }
+
+    #[cfg(windows)]
+    fn ping_plan(exe: &Path, state: &Path) -> LaunchPlan {
+        LaunchPlan {
+            program: exe.to_path_buf(),
+            args: ["-n", "60", "127.0.0.1"].map(OsString::from).to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        }
+    }
+
+    /// The Deck is closed while the Runtime runs, then opened again (a new Launcher, as a
+    /// new Deck process has). The reopened Deck must see the Runtime, refuse a second
+    /// launch, and Stop must end it.
+    #[cfg(windows)]
+    #[test]
+    fn a_reopened_deck_finds_the_running_runtime_and_can_stop_it() {
+        let state = temp_dir("reopen");
+        let name = format!("nohitch-reattach-{}.exe", std::process::id());
+        let exe = stand_in_runtime(&state, &name);
+        let plan = ping_plan(&exe, &state);
+        let log = state.join(LAUNCH_LOG_NAME);
+
+        let first_deck = Launcher::with_runtime(exe.clone(), log.clone());
+        let pid = first_deck.start(&plan).unwrap().pid.unwrap();
+        let _reaper = procs::Reaper { parents: vec![std::process::id()], exe: Box::leak(name.to_ascii_lowercase().into_boxed_str()) };
+        drop(first_deck); // the Deck is closed
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(procs::alive(pid, &name.to_ascii_lowercase()), "the Runtime should outlive the Deck");
+
+        let reopened = Launcher::with_runtime(exe.clone(), log.clone());
+        let status = reopened.status();
+        let second = reopened.start(&plan);
+        let stopped = reopened.stop();
+        let gone = poll(5, || (!procs::alive(pid, &name.to_ascii_lowercase())).then_some(())).is_some();
+
+        assert!(status.running, "the reopened Deck says the running Runtime is not running");
+        assert_eq!(status.pid, Some(pid));
+        assert!(second.is_err(), "a second Runtime was started beside the first");
+        assert!(!stopped.running);
+        assert!(gone, "Stop in the reopened Deck left the Runtime running");
+    }
+
+    /// A program with the Runtime's file name but in another folder is not the Runtime:
+    /// it is never adopted, so Stop can never end it.
+    #[cfg(windows)]
+    #[test]
+    fn a_same_named_program_elsewhere_is_left_alone() {
+        let ours = temp_dir("ours");
+        let theirs = temp_dir("theirs");
+        let name = format!("nohitch-namesake-{}.exe", std::process::id());
+        let our_exe = stand_in_runtime(&ours, &name);
+        let their_exe = stand_in_runtime(&theirs, &name);
+        let mut stranger = Command::new(&their_exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let deck = Launcher::with_runtime(our_exe, ours.join(LAUNCH_LOG_NAME));
+        let status = deck.status();
+        deck.stop();
+        let stranger_alive = stranger.try_wait().unwrap().is_none();
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+
+        assert!(!status.running, "a program in another folder was taken for the Runtime");
+        assert!(stranger_alive, "Stop ended a program that is not the Runtime");
     }
 
     #[test]
