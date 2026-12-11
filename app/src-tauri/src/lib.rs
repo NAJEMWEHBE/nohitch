@@ -1052,10 +1052,22 @@ fn stop_runtime(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::Run
     launcher.stop()
 }
 
+/// The Deck's launcher, able to find a Runtime an earlier Deck started (the Runtime keeps
+/// running when the Deck closes): the same exe and launch log `launch_runtime` uses.
+fn deck_launcher() -> launcher::Launcher {
+    match std::env::current_exe() {
+        Ok(deck_exe) => launcher::Launcher::with_runtime(
+            launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR)),
+            resolve_state_dir().join(launcher::LAUNCH_LOG_NAME),
+        ),
+        Err(_) => launcher::Launcher::default(),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(launcher::Launcher::default())
+        .manage(deck_launcher())
         .invoke_handler(tauri::generate_handler![
             probe_host_environment,
             get_hardware_probe,
