@@ -1210,30 +1210,44 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     true
 }
 
-/// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from.
+/// Starts the decoding thread (and a non-realtime thread for its 5 s log
+/// lines) on the first enabled voice, and has it fill rings now: a voice just
+/// enabled or read from.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let (priority_tx, priority_rx) = std::sync::mpsc::sync_channel::<String>(1);
+            let _ = std::thread::Builder::new().name("larp audio log".into()).spawn(move || {
+                if let Ok(priority) = priority_rx.recv() {
+                    tracing::info!("XMA decoder: thread priority {priority}");
+                }
+                telemetry::begin();
+                loop {
+                    let (line, wait) = {
+                        let xma = xma();
+                        telemetry::tick_or_wait(
+                            xma.slots.iter().enumerate().map(|(i, s)| (i as u32, &s.counts)),
+                        )
+                    };
+                    if let Some(line) = line {
+                        tracing::info!("{line}");
+                    }
+                    std::thread::sleep(wait);
+                }
+            });
             std::thread::Builder::new()
                 .name("larp XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
                     #[cfg(feature = "diagnostics")]
                     larp_gpu::on_report(count::report);
-                    let priority = raise_priority().to_string();
-                    tracing::info!("XMA decoder: thread priority {priority}");
-                    let _ = telemetry::PRIORITY.set(priority);
-                    telemetry::begin();
+                    let _priority = raise_priority();
+                    let priority = _priority.raised.to_string();
+                    let _ = telemetry::PRIORITY.set(priority.clone());
+                    let _ = priority_tx.try_send(priority);
                     let mut busy = Vec::new();
-                    let mut lined = Instant::now();
                     loop {
                         let _active = xma().pump(&mut busy);
-                        if lined.elapsed() >= Duration::from_secs(5) {
-                            lined = Instant::now();
-                            let xma = xma();
-                            telemetry::tick(xma.slots.iter().enumerate().map(|(i, s)| (i as u32, &s.counts)));
-                        }
                         #[cfg(feature = "diagnostics")]
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -1254,8 +1268,8 @@ fn wake_decoder() {
 enum Raised {
     /// Joined MMCSS's "Pro Audio" task, as Windows audio engines do.
     ProAudio { task_index: u32 },
-    /// MMCSS refused (its error); time-critical instead.
-    TimeCritical { mmcss_error: u32 },
+    /// MMCSS refused (its error); `THREAD_PRIORITY_HIGHEST` instead.
+    Highest { mmcss_error: u32 },
     /// Neither took; the thread stays at normal priority.
     Unchanged { mmcss_error: u32, error: u32 },
 }
@@ -1264,43 +1278,72 @@ impl std::fmt::Display for Raised {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Raised::ProAudio { task_index } => write!(f, "MMCSS \"Pro Audio\" (task index {task_index})"),
-            Raised::TimeCritical { mmcss_error } => {
-                write!(f, "time-critical (MMCSS \"Pro Audio\" refused, error {mmcss_error})")
+            Raised::Highest { mmcss_error } => {
+                write!(f, "highest (MMCSS \"Pro Audio\" refused, error {mmcss_error})")
             }
             Raised::Unchanged { mmcss_error, error } => write!(
                 f,
-                "normal: MMCSS \"Pro Audio\" refused (error {mmcss_error}) and time-critical refused (error {error})"
+                "normal: MMCSS \"Pro Audio\" refused (error {mmcss_error}) and highest priority refused (error {error})"
             ),
+        }
+    }
+}
+
+/// RAII guard for the calling thread's audio priority; reverts MMCSS on drop.
+struct AudioPriority {
+    raised: Raised,
+    mmcss: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl Drop for AudioPriority {
+    fn drop(&mut self) {
+        if !self.mmcss.is_null() {
+            // SAFETY: handle returned by `AvSetMmThreadCharacteristicsW` on
+            // this thread and reverted once on drop.
+            unsafe {
+                windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics(self.mmcss);
+            }
         }
     }
 }
 
 /// Raises the calling thread to the priority Windows gives audio threads:
 /// MMCSS's "Pro Audio" task (`avrt.dll`, through `windows-sys`, as
-/// `AvSetMmThreadCharacteristicsW`), or else time-critical. The decoder
-/// fills the rings the title's time-critical mixer reads; at normal
-/// priority it waited behind the title's pipeline builds and texture work.
-fn raise_priority() -> Raised {
+/// `AvSetMmThreadCharacteristicsW`), or else `THREAD_PRIORITY_HIGHEST`. The
+/// decoder fills the rings the title's mixer reads; at normal priority it
+/// waited behind the title's pipeline builds and texture work.
+fn raise_priority() -> AudioPriority {
+    raise_priority_for("Pro Audio")
+}
+
+fn raise_priority_for(task_name: &str) -> AudioPriority {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::{
-        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
-    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let task: Vec<u16> = task_name.encode_utf16().chain([0]).collect();
     let mut task_index = 0u32;
-    // SAFETY: a NUL-terminated task name and an out parameter; the handle
-    // is kept for the thread's life (the decoder thread never ends).
+    // SAFETY: a NUL-terminated task name and an out parameter; the returned
+    // handle is reverted when `AudioPriority` drops.
     let joined = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
     if !joined.is_null() {
-        return Raised::ProAudio { task_index };
+        return AudioPriority {
+            raised: Raised::ProAudio { task_index },
+            mmcss: joined,
+        };
     }
     // SAFETY: plain calls on the calling thread.
-    unsafe {
+    let raised = unsafe {
         let mmcss_error = GetLastError();
-        if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 {
-            Raised::TimeCritical { mmcss_error }
+        if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0 {
+            Raised::Highest { mmcss_error }
         } else {
             Raised::Unchanged { mmcss_error, error: GetLastError() }
         }
+    };
+    AudioPriority {
+        raised,
+        mmcss: std::ptr::null_mut(),
     }
 }
 
@@ -2028,24 +2071,63 @@ mod tests {
     }
 
     /// The decoder's thread gets an audio priority: MMCSS "Pro Audio", or
-    /// time-critical where MMCSS refuses (a service not running).
+    /// highest priority where MMCSS refuses (a service not running).
     #[test]
     fn the_decoder_thread_gets_an_audio_priority() {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST};
         let raised = std::thread::spawn(|| {
-            let raised = raise_priority();
+            let guard = raise_priority();
             // SAFETY: plain query of this thread.
             let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
-            (raised, priority)
+            (guard.raised, priority)
         })
         .join()
         .expect("the thread ran");
         match raised {
             (Raised::ProAudio { .. }, _) => {}
-            (Raised::TimeCritical { .. }, priority) => assert_eq!(priority, THREAD_PRIORITY_TIME_CRITICAL),
+            (Raised::Highest { .. }, priority) => assert_eq!(priority, THREAD_PRIORITY_HIGHEST),
             (unchanged, _) => panic!("no audio priority: {unchanged}"),
         }
         assert!(raised.0.to_string().contains("Pro Audio"), "the log line names the task: {}", raised.0);
+    }
+
+    /// Dropping the MMCSS priority guard reverts the thread's priority.
+    #[test]
+    fn dropping_audio_priority_reverts_mmcss_characteristics() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_NORMAL};
+        let (raised, before, during, after) = std::thread::spawn(|| {
+            // SAFETY: plain query of this thread.
+            let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+            let guard = raise_priority();
+            let raised = guard.raised;
+            let during = unsafe { GetThreadPriority(GetCurrentThread()) };
+            drop(guard);
+            let after = unsafe { GetThreadPriority(GetCurrentThread()) };
+            (raised, before, during, after)
+        })
+        .join()
+        .expect("the thread ran");
+        assert_eq!(before, THREAD_PRIORITY_NORMAL);
+        assert_ne!(during, THREAD_PRIORITY_NORMAL, "expected priority change while active, got {during}");
+        if matches!(raised, Raised::ProAudio { .. }) {
+            assert_eq!(after, THREAD_PRIORITY_NORMAL, "dropping guard must revert MMCSS priority");
+        }
+    }
+
+    /// When MMCSS refuses, fallback priority is THREAD_PRIORITY_HIGHEST, not TIME_CRITICAL.
+    #[test]
+    fn mmcss_refusal_falls_back_to_highest_priority_not_time_critical() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let (raised, priority) = std::thread::spawn(|| {
+            let guard = raise_priority_for("__larp_nonexistent_mmcss_task__");
+            // SAFETY: plain query of this thread.
+            let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+            (guard.raised, priority)
+        })
+        .join()
+        .expect("the thread ran");
+        assert!(matches!(raised, Raised::Highest { .. }), "expected Highest fallback, got {raised}");
+        assert_eq!(priority, THREAD_PRIORITY_HIGHEST);
     }
 
     /// Every block written has its decode time counted.
