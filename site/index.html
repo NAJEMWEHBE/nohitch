@@ -200,7 +200,7 @@
         <span class="brand-tag"><span class="led led-ready" aria-hidden="true"></span>GPL-3.0 Clean-Room</span>
       </div>
       <nav class="nav-links" aria-label="Page sections">
-        <a class="nav-link" href="#tuner">Configure My PC</a>
+        <a class="nav-link" href="#tuner">Profile Builder</a>
         <a class="nav-link" href="#install">Download &amp; Install</a>
         <a class="nav-link" href="#architecture">Architecture</a>
         <a class="nav-link" href="#fixes">Troubleshooting</a>
@@ -215,21 +215,21 @@
       <div class="container">
         <div class="hero-top">
           <div class="kicker"><span class="led led-amber" aria-hidden="true"></span>Pit-Wall Compatibility Runtime &amp; Control Deck</div>
-          <h1>Smooth, zero-hitch compatibility runtime and one-click control deck for every modern GPU.</h1>
-          <p class="hero-sub">NoHitch replaces vendor-locked shaders, drifting timers, and stuttery memory pools with one clean-room runtime tuned for NVIDIA, AMD, and Intel hardware.</p>
+          <h1>A clean-room D3D12 compatibility runtime and control deck that aims to reduce stutter.</h1>
+          <p class="hero-sub">NoHitch uses one descriptor slot layout for NVIDIA, AMD and Intel and limits shader compiles by free memory. It has not been tested with a game yet; AMD and Intel pass static checks only and are untested on hardware.</p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.2/NoHitch-1.0.2-win64.zip" target="_blank" rel="noopener">Download v1.0.2 Portable ZIP</a>
-            <a class="btn" href="#tuner">Configure My PC</a>
+            <a class="btn" href="#tuner">Profile Builder</a>
             <a class="btn" href="https://github.com/NAJEMWEHBE/nohitch/releases/latest" target="_blank" rel="noopener">Standalone .exe Downloads</a>
             <a class="btn" href="https://github.com/NAJEMWEHBE/nohitch" target="_blank" rel="noopener">GitHub Repo</a>
           </div>
         </div>
 
         <div class="metric-strip" aria-label="Core telemetry metrics">
-          <div class="metric-card accent"><div class="metric-value amber tabular">3.1 MB</div><div class="metric-label">Native Control Deck .exe</div><div class="metric-note">565 ms cold start · 24.5 MB idle</div></div>
-          <div class="metric-card"><div class="metric-value tabular">3 Vendors</div><div class="metric-label">Cross-Vendor GPU Parity</div><div class="metric-note">NVIDIA · AMD · Intel Arc</div></div>
-          <div class="metric-card"><div class="metric-value tabular">6.4×</div><div class="metric-label">Faster Shader Builds</div><div class="metric-note">Parallel DXC (81.2 s → 12.7 s)</div></div>
-          <div class="metric-card"><div class="metric-value tabular">0 DRM</div><div class="metric-label">Clean-Room GPL-3.0</div><div class="metric-note">100% Local · Zero Telemetry</div></div>
+          <div class="metric-card accent"><div class="metric-value amber tabular">85</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">Slot numbers from named macros</div></div>
+          <div class="metric-card"><div class="metric-value tabular">3 Vendors</div><div class="metric-label">Descriptor Heap Layouts</div><div class="metric-note">AMD &amp; Intel untested on hardware</div></div>
+          <div class="metric-card"><div class="metric-value tabular">0 Games</div><div class="metric-label">Tested So Far</div><div class="metric-note">Hardware reports welcome</div></div>
+          <div class="metric-card"><div class="metric-value tabular">0 DRM</div><div class="metric-label">Clean-Room GPL-3.0</div><div class="metric-note">No telemetry upload</div></div>
         </div>
       </div>
     </section>
@@ -238,15 +238,15 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 id="tuner-heading">Configure My PC in 5 Seconds</h2>
-            <p>Click your hardware below to build your exact NoHitch profile and copy the apply command.</p>
+            <h2 id="tuner-heading">Profile Builder</h2>
+            <p>Click your hardware below to build a <code>profile-cli apply</code> command for a GitHub clone. It writes <code>profiles/active.json</code> in the state folder, which the Runtime does not read yet.</p>
           </div>
         </div>
 
         <div class="tuner-grid">
           <div class="panel" aria-label="Hardware selectors">
             <div class="control-group">
-              <div class="control-label"><span>GPU Vendor &amp; Series</span><span class="control-hint">Sets upscaler and heap size</span></div>
+              <div class="control-label"><span>GPU Vendor &amp; Series</span><span class="control-hint">Picks the preset</span></div>
               <div class="choice-row" data-group="gpu">
                 <button type="button" class="choice-btn" data-value="rtx20" aria-pressed="false">NVIDIA RTX 20–30</button>
                 <button type="button" class="choice-btn" data-value="rtx40" aria-pressed="true">NVIDIA RTX 40–50</button>
@@ -256,7 +256,7 @@
             </div>
 
             <div class="control-group">
-              <div class="control-label"><span>GPU VRAM</span><span class="control-hint">Sets headroom shield</span></div>
+              <div class="control-label"><span>GPU VRAM</span><span class="control-hint">Picks the preset</span></div>
               <div class="choice-row" data-group="vram">
                 <button type="button" class="choice-btn tabular" data-value="8" aria-pressed="false">8 GB</button>
                 <button type="button" class="choice-btn tabular" data-value="12" aria-pressed="true">10–12 GB</button>
@@ -265,7 +265,7 @@
             </div>
 
             <div class="control-group">
-              <div class="control-label"><span>System RAM</span><span class="control-hint">Sets shader worker budget</span></div>
+              <div class="control-label"><span>System RAM</span><span class="control-hint">Sets the preset's worker cap</span></div>
               <div class="choice-row" data-group="ram">
                 <button type="button" class="choice-btn tabular" data-value="16" aria-pressed="false">16 GB</button>
                 <button type="button" class="choice-btn tabular" data-value="32" aria-pressed="true">32 GB+</button>
@@ -273,7 +273,7 @@
             </div>
 
             <div class="control-group">
-              <div class="control-label"><span>Display Refresh &amp; VRR</span><span class="control-hint">Locks rational frame pacing</span></div>
+              <div class="control-label"><span>Display Refresh &amp; VRR</span><span class="control-hint">Written to the preset</span></div>
               <div class="choice-row" data-group="hz">
                 <button type="button" class="choice-btn tabular" data-value="59.94" aria-pressed="false">59.94 Hz TV</button>
                 <button type="button" class="choice-btn tabular" data-value="60" aria-pressed="false">60 Hz</button>
@@ -291,21 +291,21 @@
                 <div class="spec-k">Recommended Preset</div>
                 <div class="preset-name" id="out-preset">nvidia-rtx-balanced</div>
               </div>
-              <span class="status-badge status-ready" id="out-status"><span class="led led-ready" aria-hidden="true"></span>Ready to Apply</span>
+              <span class="status-badge status-amber" id="out-status"><span class="led led-amber" aria-hidden="true"></span>Preset file only</span>
             </div>
 
             <div class="notice-box" id="out-notice">
-              <div class="notice-title" id="out-notice-title">Balanced RTX path active</div>
-              <div id="out-notice-body">10–12 GB RTX cards use DLSS Quality, 768 MiB VRAM headroom, and the 1M NVIDIA descriptor heap.</div>
+              <div class="notice-title" id="out-notice-title">NVIDIA RTX balanced preset</div>
+              <div id="out-notice-body">The preset asks for DLSS Quality on the 1M NVIDIA descriptor heap. The Runtime does not read preset files yet.</div>
             </div>
 
             <div class="spec-grid">
-              <div class="spec-item"><div class="spec-k">Upscaler</div><div class="spec-v" id="out-upscaler">DLSS Quality</div><div class="spec-sub" id="out-upscaler-sub">Native RTX upscaling (FG off on 10–12 GB)</div></div>
-              <div class="spec-item"><div class="spec-k">Frame Pacing Mode</div><div class="spec-v" id="out-pacing">VRR Tearing + Rational Grid</div><div class="spec-sub" id="out-pacing-sub">Lowest latency with rational cap</div></div>
+              <div class="spec-item"><div class="spec-k">Upscaler</div><div class="spec-v" id="out-upscaler">DLSS Quality</div><div class="spec-sub" id="out-upscaler-sub">Frame generation off in this preset</div></div>
+              <div class="spec-item"><div class="spec-k">Frame Pacing Mode</div><div class="spec-v" id="out-pacing">VRR Tearing</div><div class="spec-sub" id="out-pacing-sub">Preset value</div></div>
               <div class="spec-item"><div class="spec-k">Descriptor Heap</div><div class="spec-v tabular" id="out-heap">1M NVIDIA Heap</div><div class="spec-sub tabular">Host window [606783, 1000000)</div></div>
-              <div class="spec-item"><div class="spec-k">VRAM Headroom Shield</div><div class="spec-v tabular" id="out-vram">768 MiB Reserved</div><div class="spec-sub" id="out-vram-sub">Balanced pool with 768 MiB shield</div></div>
-              <div class="spec-item"><div class="spec-k">PSO Workers (LARP_PIPELINE_WORKERS)</div><div class="spec-v tabular" id="out-pso">4 Workers</div><div class="spec-sub" id="out-pso-sub">Balanced parallel compile mode</div></div>
-              <div class="spec-item"><div class="spec-k">Display Clock Lock</div><div class="spec-v tabular" id="out-clock">144/1 Exact Hz</div><div class="spec-sub" id="out-clock-sub">VRR tearing enabled</div></div>
+              <div class="spec-item"><div class="spec-k">Runtime VRAM Placement Cap</div><div class="spec-v tabular" id="out-vram">4/5 of budget</div><div class="spec-sub" id="out-vram-sub">+512 MiB kept free only with frame gen on and a budget under 10 GiB</div></div>
+              <div class="spec-item"><div class="spec-k">PSO Workers (LARP_PIPELINE_WORKERS)</div><div class="spec-v tabular" id="out-pso">4 Workers</div><div class="spec-sub" id="out-pso-sub">Preset cap; the Runtime also limits compiles by free commit</div></div>
+              <div class="spec-item"><div class="spec-k">Display Refresh</div><div class="spec-v tabular" id="out-clock">144 Hz (144/1)</div><div class="spec-sub" id="out-clock-sub">VRR on</div></div>
             </div>
 
             <div class="cmd-box">
@@ -321,8 +321,8 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 id="install-heading">60-Second Portable Install</h2>
-            <p>Zero installer bloat, zero registry edits. Three steps from zip file to locked frame times.</p>
+            <h2 id="install-heading">Portable Install</h2>
+            <p>No installer: three steps from zip file to launch. On NVIDIA cards the Runtime may write a driver profile for its program (this needs administrator rights); it stays after you delete the folder.</p>
           </div>
         </div>
 
@@ -335,12 +335,12 @@
           <article class="step-card">
             <span class="step-tag">Step 2</span>
             <h3>Open NoHitch Control Deck</h3>
-            <p>Double-click <code>NoHitch-Control-Deck.exe</code> inside the extracted folder. It runs a native DXGI GPU probe, checks DirectX 12 support, and guides your setup with no terminal needed.</p>
+            <p>Double-click <code>NoHitch-Control-Deck.exe</code> inside the extracted folder. Its Preflight Health panel checks the Control Deck's settings and folders. You pick your GPU vendor; the Deck does not detect it.</p>
           </article>
           <article class="step-card">
             <span class="step-tag">Step 3</span>
             <h3>Pick profile and play</h3>
-            <p>Choose your hardware preset in the Control Deck (or apply the CLI command below from a GitHub repo clone) and watch live Pit-Wall frametimes stay flat.</p>
+            <p>Pick a profile, press Launch and choose the title <code>.exe</code>. Only the compile-worker cap is sent to the Runtime; other settings are marked Not wired yet and are not saved between sessions. Launch pauses the graphs, and with no Runtime attached they show a demo.</p>
           </article>
         </div>
 
@@ -365,7 +365,7 @@
       <div class="container">
         <div class="section-head">
           <div>
-            <h2 id="arch-heading">Why It Feels 100× Smoother</h2>
+            <h2 id="arch-heading">What the Code Does</h2>
             <p>Click any subsystem to see what changed under the hood in plain English.</p>
           </div>
         </div>
@@ -374,29 +374,29 @@
           <div class="arch-tabs" role="tablist" aria-label="NoHitch architecture subsystems">
             <button type="button" class="arch-tab" role="tab" id="tab-heap" aria-selected="true" aria-controls="arch-panel" data-arch="heap">
               <span class="arch-tab-title">Unified Heap &amp; Precision Shaders</span>
-              <span class="arch-tab-sub">1M/2M cross-vendor · 85 shaders · 6.4× DXC</span>
+              <span class="arch-tab-sub">1M/2M cross-vendor · 85 shaders</span>
             </button>
             <button type="button" class="arch-tab" role="tab" id="tab-pacer" aria-selected="false" aria-controls="arch-panel" data-arch="pacer">
-              <span class="arch-tab-title">Zero-Drift 128-bit Rational Pacer</span>
-              <span class="arch-tab-sub">Exact 60000/1001 · real monitor modes</span>
+              <span class="arch-tab-title">Frame Pacer &amp; Display Modes</span>
+              <span class="arch-tab-sub">Microsecond grid · DXGI display modes</span>
             </button>
             <button type="button" class="arch-tab" role="tab" id="tab-shards" aria-selected="false" aria-controls="arch-panel" data-arch="shards">
               <span class="arch-tab-title">Sharded Descriptors &amp; Tiled-UMA</span>
-              <span class="arch-tab-sub">64 lock-free shards · CleanOnly eviction</span>
+              <span class="arch-tab-sub">Prototypes · not used by the Runtime yet</span>
             </button>
             <button type="button" class="arch-tab" role="tab" id="tab-barriers" aria-selected="false" aria-controls="arch-panel" data-arch="barriers">
               <span class="arch-tab-title">PSO Gate, Barriers &amp; Audio</span>
-              <span class="arch-tab-sub">16 GB safe · 64 MiB pool · O(N) XMA</span>
+              <span class="arch-tab-sub">Commit gate · 64 MiB pool · XMA</span>
             </button>
             <button type="button" class="arch-tab" role="tab" id="tab-deck" aria-selected="false" aria-controls="arch-panel" data-arch="deck">
-              <span class="arch-tab-title">Privacy-First Control Deck</span>
-              <span class="arch-tab-sub">Live DXGI probe · save/cache isolation</span>
+              <span class="arch-tab-title">Control Deck</span>
+              <span class="arch-tab-sub">Launch · telemetry · cache button</span>
             </button>
           </div>
 
           <div class="arch-detail" role="tabpanel" id="arch-panel" aria-labelledby="tab-heap">
-            <h3 id="arch-title">Unified 1M/2M Cross-Vendor Heap &amp; 85 Precision-Guarded Shaders</h3>
-            <p class="arch-lead" id="arch-lead">Every GPU vendor shares one safe host descriptor window while precision-guarded shaders build byte-identically at 6.4× speed.</p>
+            <h3 id="arch-title">Unified 1M/2M Cross-Vendor Heap &amp; 85 Replacement Shaders</h3>
+            <p class="arch-lead" id="arch-lead">Every GPU vendor shares one host descriptor window, and the replacement shaders take their slot numbers from named macros.</p>
             <div class="arch-stats" id="arch-stats"></div>
             <ul class="arch-points" id="arch-points"></ul>
           </div>
@@ -409,7 +409,7 @@
         <div class="section-head">
           <div>
             <h2 id="fixes-heading">Fast Troubleshooting &amp; Tools</h2>
-            <p>Pick the symptom you see to get the exact 1-step fix.</p>
+            <p>Pick the symptom you see for possible causes and a first step.</p>
           </div>
         </div>
 
@@ -425,11 +425,11 @@
         <div class="fix-card" aria-live="polite">
           <div class="fix-top">
             <h3 id="fix-title">Stutter or micro-hitching during play</h3>
-            <span class="status-badge status-amber" id="fix-tag">VRAM &amp; Path Shield</span>
+            <span class="status-badge status-amber" id="fix-tag">Folder &amp; VRAM</span>
           </div>
           <div class="fix-body">
-            <div class="fix-col"><div class="fix-col-label">Why it happens</div><div id="fix-cause">Cloud-synced folders (OneDrive) or VRAM spillover into system RAM stalls shader writes and frame delivery.</div></div>
-            <div class="fix-col"><div class="fix-col-label">What to do</div><div id="fix-action">Keep NoHitch in a local folder like C:\Games\NoHitch and enforce the 512 MiB VRAM Headroom Shield.</div></div>
+            <div class="fix-col"><div class="fix-col-label">Why it happens</div><div id="fix-cause">Possible causes: a cloud-synced folder (OneDrive) locking files, shaders compiling on demand, or VRAM spilling into system RAM.</div></div>
+            <div class="fix-col"><div class="fix-col-label">What to do</div><div id="fix-action">Keep NoHitch in a local folder like C:\Games\NoHitch and run Setup Doctor (GitHub clone) to check folder isolation. Lower texture quality if VRAM is full.</div></div>
           </div>
           <div class="cmd-box">
             <code class="cmd-text" id="fix-cmd">node tools/setup-doctor.mjs --work-dir .</code>
@@ -438,21 +438,21 @@
         </div>
 
         <details class="tools-drawer">
-          <summary><span>All-Tools Reference Drawer (4 local CLI utilities)</span><span class="control-hint">Click to expand</span></summary>
+          <summary><span>All-Tools Reference Drawer (4 CLI tools, GitHub clone only)</span><span class="control-hint">Click to expand</span></summary>
           <div class="tools-list">
             <div class="tool-row">
               <div class="tool-row-top"><span class="tool-name">Setup Doctor</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/setup-doctor.mjs">Copy</button></div>
-              <p class="tool-desc">Checks DXGI hardware, write permissions, display modes, and conflicting overlays in 3 seconds.</p>
+              <p class="tool-desc">Checks the VC++ runtime, DirectX 12, pagefile and commit, overlays, HAGS and display scaling, and cache/save folders.</p>
               <code>node tools/setup-doctor.mjs</code>
             </div>
             <div class="tool-row">
               <div class="tool-row-top"><span class="tool-name">Profile CLI</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/profile-cli.mjs list">Copy</button></div>
-              <p class="tool-desc">Lists, clamps, applies, and 1-click reverts vendor-safe presets, VRAM shields, and PSO worker caps.</p>
+              <p class="tool-desc">Lists, shows, applies and reverts presets. <code>apply</code> writes <code>profiles/active.json</code> in the state folder; the Runtime does not read that file.</p>
               <code>node tools/profile-cli.mjs list</code>
             </div>
             <div class="tool-row">
               <div class="tool-row-top"><span class="tool-name">Diagnostic Bundle</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json">Copy</button></div>
-              <p class="tool-desc">Exports a shareable report with personal paths, usernames, and hostnames scrubbed automatically.</p>
+              <p class="tool-desc">Exports a report with Windows user-profile and UNC network paths, this PC's hostname and username, IPv4 addresses, e-mails and known token formats replaced. Read it before you share it.</p>
               <code>node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json</code>
             </div>
             <div class="tool-row">
@@ -469,14 +469,14 @@
   <footer class="footer">
     <div class="container">
       <div class="promise-grid">
-        <div class="promise-item"><div class="promise-title">GPL-3.0-or-later Clean-Room</div><div class="promise-desc">Built from a pure original open codebase with auditable shaders and deterministic builds.</div></div>
-        <div class="promise-item"><div class="promise-title">Zero Personal Data</div><div class="promise-desc">No accounts, no sign-ins, and diagnostic bundles scrub local paths before saving.</div></div>
-        <div class="promise-item"><div class="promise-title">Zero Cloud Telemetry</div><div class="promise-desc">Runs 100% offline. Nothing phones home or uploads crash dumps behind your back.</div></div>
+        <div class="promise-item"><div class="promise-title">GPL-3.0-or-later Clean-Room</div><div class="promise-desc">GPL-3.0-or-later code with readable shader sources.</div></div>
+        <div class="promise-item"><div class="promise-title">No Accounts</div><div class="promise-desc">No accounts or sign-ins. Diagnostic bundles replace user-profile and network paths, IPv4 addresses and known token formats before saving.</div></div>
+        <div class="promise-item"><div class="promise-title">No Telemetry Upload</div><div class="promise-desc">No analytics or telemetry upload. The update check runs only when you click it.</div></div>
         <div class="promise-item"><div class="promise-title">Zero DRM, Keys, or Game Files</div><div class="promise-desc">Ships runtime and control tools only. Supply your own legally owned local files.</div></div>
       </div>
       <div class="footer-meta">
         <span>NoHitch Compatibility Runtime &amp; Control Deck</span>
-        <span>Works 100% offline · Keyboard accessible</span>
+        <span>No telemetry upload · Keyboard accessible</span>
       </div>
     </div>
   </footer>
@@ -488,84 +488,84 @@
 
       const ARCH_DATA = {
         heap: {
-          title: 'Unified 1M/2M Cross-Vendor Heap & 85 Precision-Guarded Shaders',
-          lead: 'Every GPU vendor shares one safe host descriptor window while precision-guarded shaders compile byte-identically at 6.4× speed.',
+          title: 'Unified 1M/2M Cross-Vendor Heap & 85 Replacement Shaders',
+          lead: 'Every GPU vendor shares one host descriptor window, and the replacement shaders take their slot numbers from named macros.',
           stats: [
             { v: '1M / 2M', k: 'NVIDIA 1M · AMD & Intel 2M heap' },
-            { v: '15,247', k: 'Float literals swept across 85 shaders' },
-            { v: '6.4×', k: 'Faster parallel DXC shader builds' }
+            { v: '85', k: 'Replacement shaders' },
+            { v: 'Static', k: 'AMD & Intel checks only; untested on hardware' }
           ],
           points: [
-            '<strong>Unified host window [606783, 1000000):</strong> Keeps descriptor indices identical across NVIDIA, AMD, and Intel so vendor switches never corrupt textures.',
-            '<strong>85 precision-guarded shaders:</strong> 15,247 floating-point literals were audited and locked so every compile produces byte-identical DXIL output.',
-            '<strong>Parallel DXC pipeline:</strong> Compiles shaders concurrently across CPU threads for 6.4× faster first-run setup without stuttering the foreground.'
+            '<strong>Unified host window [606783, 1000000):</strong> Keeps descriptor indices the same on NVIDIA, AMD and Intel.',
+            '<strong>Named slot macros:</strong> Hardcoded descriptor slot numbers in the 85 replacement shaders were replaced by macros from nohitch_slots.hlsli, generated at build time.',
+            '<strong>Parallel DXC (developer build step):</strong> Shaders compile in parallel when you build from source. The release ZIP ships compiled .dxil files.'
           ]
         },
         pacer: {
-          title: 'Zero-Drift 128-bit Rational Frame Pacer & Real Monitor Modes',
-          lead: 'Exact rational fractions match your real panel refresh rate so frames never slowly drift into a periodic hitch.',
+          title: 'Frame Pacer & DXGI Display Modes',
+          lead: 'Display modes keep their refresh as a fraction, and the frame pacer runs on a fixed grid of whole microseconds. Not tested on a TV.',
           stats: [
-            { v: '128-bit', k: 'Exact rational timestamp math' },
-            { v: '60000/1001', k: 'True 59.94 Hz TV cadence lock' },
-            { v: '0 Bursts', k: 'No catch-up frame spikes after loads' }
+            { v: 'µs grid', k: 'Frame interval in whole microseconds' },
+            { v: '60000/1001', k: '59.94 Hz modes read as a fraction' },
+            { v: 'Untested', k: 'No TV or game run recorded' }
           ],
           points: [
-            '<strong>Real hardware monitor modes:</strong> Reads exact numerator/denominator refresh rates from DXGI instead of rounding 59.94 Hz to 60.',
-            '<strong>Zero catch-up bursts:</strong> After a loading dip, the pacer resets cadence cleanly instead of firing a burst of compressed frames.',
-            '<strong>Hybrid wait loop:</strong> Combines Windows high-resolution timers, brief thread yields, and a tiny final spin for sub-millisecond frame delivery.'
+            '<strong>DXGI display modes:</strong> Reads numerator/denominator refresh rates from DXGI instead of rounding 59.94 Hz to 60.',
+            '<strong>Microsecond grid:</strong> The frame interval is a whole number of microseconds, so a 59.94 Hz interval is rounded to the nearest microsecond.',
+            '<strong>Hybrid wait loop:</strong> Combines Windows high-resolution timers, brief thread yields and a short final spin.'
           ]
         },
         shards: {
-          title: 'Lock-Free Sharded Descriptors & CleanOnly Sparse Tiled-UMA',
-          lead: 'Eliminates multi-thread descriptor stalls and protects GPU memory tiles from silent corruption under tight VRAM.',
+          title: 'Lock-Free Sharded Descriptors & CleanOnly Sparse Tiled-UMA (Prototypes)',
+          lead: 'These parts are built and unit-tested, but the Runtime does not use them yet.',
           stats: [
-            { v: '64 Shards', k: 'Lock-free descriptor table lanes' },
-            { v: 'Fence-Safe', k: 'GPU-verified memory reclamation' },
-            { v: 'CleanOnly', k: 'Zero dirty-tile data loss on UMA' }
+            { v: '64 Shards', k: 'Lock-free descriptor table design' },
+            { v: 'Fence-Safe', k: 'Slots freed after the GPU fence' },
+            { v: 'Not used', k: 'No callers outside their tests' }
           ],
           points: [
-            '<strong>64 lock-free shards:</strong> Worker threads allocate descriptors in parallel without blocking each other on one global mutex.',
-            '<strong>Fence-safe reclamation:</strong> Descriptor slots return to the free pool only after the GPU signals the exact fence value that finished using them.',
-            '<strong>CleanOnly sparse Tiled-UMA:</strong> Under VRAM pressure, only clean read-only tiles are evicted, preventing lost render targets or visual glitches.'
+            '<strong>SlotTable &amp; ShardedViews:</strong> A lock-free slot table split into 64 shards, so worker threads could allocate descriptors without one global lock.',
+            '<strong>Fence-safe reclamation:</strong> Slots return to the free pool only after the GPU signals the fence value that finished using them.',
+            '<strong>CleanOnly sparse Tiled-UMA:</strong> A 64 KiB page manager that would evict only unmodified tiles. Its 6 GiB commit-reserve helper is also unused.'
           ]
         },
         barriers: {
           title: 'Commit-Budget PSO Gate & Enhanced D3D12 Barriers',
-          lead: 'Keeps 16 GB PCs rock-solid during heavy shader builds while removing unnecessary GPU pipeline stalls and audio crackle.',
+          lead: 'Limits shader compiles by free Windows commit and narrows GPU barriers. Not measured with a game.',
           stats: [
-            { v: '16 GB Safe', k: 'Commit-budget PSO worker gate' },
-            { v: '64 MiB', k: 'Zero-bounce DirectStorage pool' },
-            { v: 'O(N) XMA', k: 'Linear-time audio framing' }
+            { v: '2 GiB', k: 'Commit reserve no compile may take' },
+            { v: '64 MiB', k: 'DirectStorage staging pool' },
+            { v: 'XMA', k: 'Stateful audio framing' }
           ],
           points: [
-            '<strong>Commit-Budget PSO Gate:</strong> Dynamically limits LARP_PIPELINE_WORKERS on 16 GB systems so shader compilation never overflows Windows commit memory.',
-            '<strong>Enhanced D3D12 Barriers:</strong> Replaces broad legacy transitions with narrowed sync and access scopes so the GPU overlaps more work.',
-            '<strong>Zero-bounce 64 MiB DirectStorage &amp; O(N) XMA:</strong> Streams assets directly without extra CPU copies and decodes audio frames in steady linear time.'
+            '<strong>Commit-budget PSO gate:</strong> At most one pipeline compiles at a time per free GiB of Windows commit above a 2 GiB reserve. It reads free commit, not installed RAM; LARP_PIPELINE_WORKERS caps the worker count.',
+            '<strong>Enhanced D3D12 barriers:</strong> Uses narrowed sync and access scopes in place of broad legacy transitions.',
+            '<strong>64 MiB DirectStorage pool &amp; XMA framing:</strong> A fixed staging pool for streamed assets, and audio framing with reusable scratch and pinned heap guards.'
           ]
         },
         deck: {
-          title: 'Privacy-First Desktop Control Deck & Diagnostics',
-          lead: 'Inspect real hardware live, protect your save files from cache wipes, and generate clean support bundles in one click.',
+          title: 'Desktop Control Deck & Diagnostics',
+          lead: 'Launches the Runtime, shows its telemetry while it runs, and clears the Deck\'s own shader cache folder.',
           stats: [
-            { v: 'Live DXGI', k: 'Direct adapter & display probe' },
-            { v: 'Isolated', k: 'Save data separated from caches' },
-            { v: 'Scrubbed', k: '1-click privacy-safe diagnostics' }
+            { v: 'Launch', k: 'Runtime on a title .exe you pick' },
+            { v: '1 setting', k: 'Only the worker cap is sent' },
+            { v: 'Scrubbed', k: 'Diagnostic bundle (GitHub clone)' }
           ],
           points: [
-            '<strong>Live DXGI hardware probe:</strong> Reads actual VRAM, vendor ID, driver version, and exact monitor Hz before proposing any preset.',
-            '<strong>Save-vs-cache isolation:</strong> Stores user progress in a protected folder separate from shader caches so cache resets never touch saves.',
-            '<strong>Scrubbed 1-click diagnostic bundle:</strong> Strips user folder paths, machine hostnames, and personal identifiers automatically before writing a log.'
+            '<strong>You pick the GPU vendor:</strong> The Deck shows no detected GPU fields; the vendor starts on NVIDIA until you change it. Settings are not saved between sessions yet.',
+            '<strong>Cache button:</strong> Clears only %LOCALAPPDATA%\\NoHitch\\shader-cache and refuses a folder that overlaps the save folder. The Runtime\'s own cache (%LOCALAPPDATA%\\larp\\cache\\shaders) is not cleared.',
+            '<strong>Diagnostic bundle:</strong> Replaces user-profile and UNC paths, this PC\'s hostname and username, IPv4 addresses, e-mails and known token formats before writing.'
           ]
         }
       };
 
       const FIX_DATA = {
-        stutter: { title: 'Stutter or micro-hitching during play', tag: 'VRAM & Path Shield', cause: 'Cloud-synced folders (OneDrive) or VRAM spillover into system RAM stalls shader writes and frame delivery.', action: 'Keep NoHitch in a local folder like C:\\Games\\NoHitch and run Setup Doctor to verify folder isolation and VRAM headroom.', cmd: 'node tools/setup-doctor.mjs --work-dir .' },
-        dxgi: { title: 'DXGI Device Hung or driver timeout', tag: 'Diagnostics & Reset', cause: 'Stale vendor shader caches or an unstable GPU overclock tripped a DirectX 12 timeout.', action: 'Export a privacy-scrubbed diagnostic bundle and clear only the derived shader cache in Control Deck (saves stay untouched).', cmd: 'node tools/diag-bundle.mjs --state-dir .\\state --out .\\state\\diag.json' },
-        ram16: { title: 'Crash or freeze during shader builds on 16 GB RAM', tag: 'Commit-Budget Gate', cause: 'Too many parallel shader compilers exceeded the Windows commit limit on a 16 GB system.', action: 'Apply the 16 GB Commit-Budget safe preset so shader compilation stays comfortably inside Windows commit memory.', cmd: 'node tools/profile-cli.mjs apply low-ram-16gb-safe --state-dir .\\state --ram-gb 16' },
-        upscaler: { title: 'Black screen or crash on AMD Radeon or Intel Arc', tag: 'Vendor Upscaler Strip', cause: 'Leftover NVIDIA DLSS or Frame Generation hooks were loaded on non-NVIDIA hardware.', action: 'Apply the native AMD Radeon (FSR 3) or Intel Arc (XeSS) preset — NoHitch automatically strips DLSS/FG and clamps to the 2M heap.', cmd: 'node tools/profile-cli.mjs apply amd-radeon-rdna --state-dir .\\state --vendor amd' },
-        ntsc: { title: 'Single rhythmic hitch every ~17 seconds on a 59.94 Hz TV', tag: 'Rational 60000/1001 Lock', cause: 'A standard 60.00 Hz frame timer drifts slowly against a real 59.94 Hz (60000/1001) television clock.', action: 'Apply your preset with exact 59.94 Hz rational refresh pacing so the 128-bit grid never drifts.', cmd: 'node tools/profile-cli.mjs apply nvidia-rtx-balanced --state-dir .\\state --refresh-hz 59.94' },
-        overlay: { title: 'Hook crash or frame drops with third-party overlays', tag: 'Overlay Guard', cause: 'Multiple D3D12 hook layers (capture tools, FPS counters, RGB suites) race the swapchain at startup.', action: 'Run Setup Doctor to detect active conflicting overlays and verify your portable folder health.', cmd: 'node tools/setup-doctor.mjs' }
+        stutter: { title: 'Stutter or micro-hitching during play', tag: 'Folder & VRAM', cause: 'Possible causes: a cloud-synced folder (OneDrive) locking files, shaders compiling on demand, or VRAM spilling into system RAM.', action: 'Keep NoHitch in a local folder like C:\\Games\\NoHitch and run Setup Doctor (GitHub clone) to check folder isolation. Lower texture quality if VRAM is full.', cmd: 'node tools/setup-doctor.mjs --work-dir .' },
+        dxgi: { title: 'DXGI Device Hung or driver timeout', tag: 'Diagnostics', cause: 'Possible causes: an unstable GPU overclock, a driver fault, or VRAM pressure.', action: 'Export a scrubbed diagnostic bundle (GitHub clone). The Control Deck cache button clears only its own folder, not the Runtime cache in %LOCALAPPDATA%\\larp.', cmd: 'node tools/diag-bundle.mjs --state-dir .\\state --out .\\state\\diag.json' },
+        ram16: { title: 'Crash or freeze during shader builds on 16 GB RAM', tag: 'Commit Gate', cause: 'Possible cause: too many shader compiles at once for the free Windows commit.', action: 'The Runtime already limits compiles to one per free GiB of commit above 2 GiB. In the Control Deck pick Low-Commit Safe Compile (sends a worker cap of 4 at launch) and set the pagefile to System Managed.', cmd: 'node tools/setup-doctor.mjs' },
+        upscaler: { title: 'No DLSS on AMD Radeon or Intel Arc', tag: 'Vendor Upscaler', cause: 'DLSS and DLSS frame generation need an NVIDIA RTX card.', action: 'Use FSR upscaling and FSR frame generation in the Runtime (on Intel, or the title\'s own upscaler; there is no XeSS). Untested on AMD and Intel hardware.', cmd: 'node tools/profile-cli.mjs show amd-radeon-rdna' },
+        ntsc: { title: 'Rhythmic hitch about every 17 seconds on a 59.94 Hz TV', tag: '59.94 Hz Display', cause: 'Possible cause: a 60 Hz frame timer against a 59.94 Hz (60000/1001) display gives one repeated or dropped frame about every 17 seconds.', action: 'Use the display\'s native 59.94 Hz mode. The Runtime reads display modes as fractions; its pacer runs on a whole-microsecond grid. Not tested on a TV.', cmd: 'node tools/setup-doctor.mjs' },
+        overlay: { title: 'Hook crash or frame drops with third-party overlays', tag: 'Overlay Guard', cause: 'Possible cause: several D3D12 hook layers (capture tools, FPS counters, RGB suites) racing the swapchain at startup.', action: 'Run Setup Doctor to detect active conflicting overlays and verify your portable folder health.', cmd: 'node tools/setup-doctor.mjs' }
       };
 
       function renderTuner() {
@@ -582,56 +582,55 @@
         const isFlagship = cliPreset === 'nvidia-rtx-flagship';
         el('out-preset').textContent = cliPreset;
         const statusBadge = el('out-status');
-        statusBadge.className = (isAmd || isIntel) ? 'status-badge status-amber' : 'status-badge status-ready';
+        statusBadge.className = 'status-badge status-amber';
         statusBadge.innerHTML = (isAmd || isIntel)
-          ? '<span class="led led-amber" aria-hidden="true"></span>DLSS Stripped · Clean Path'
-          : '<span class="led led-ready" aria-hidden="true"></span>Ready to Apply';
+          ? '<span class="led led-amber" aria-hidden="true"></span>Untested on hardware'
+          : '<span class="led led-amber" aria-hidden="true"></span>Preset file only';
 
         const noticeBox = el('out-notice'), noticeTitle = el('out-notice-title'), noticeBody = el('out-notice-body');
         let upscaler = '', upscalerSub = '';
 
+        const presetNote = ' The Runtime does not read preset files yet.';
         if (isFlagship) {
-          upscaler = 'DLSS + Frame Gen'; upscalerSub = 'Native RTX 40–50 optical flow (16+ GB VRAM)';
-          noticeBox.className = isNtsc ? 'notice-box amber-note' : 'notice-box';
-          noticeTitle.textContent = isNtsc ? '59.94 Hz TV rational lock engaged' : 'Full Reflex + DLSS Frame Gen flagship path active';
-          noticeBody.textContent = isNtsc ? 'Locks exact 59.94 Hz (60000/1001) cadence on NTSC TVs so frames never drift into a 17-second hitch.' : '16 GB+ RTX 40–50 cards use DLSS Quality, DLSS Frame Gen, 8 PSO workers (clamped to 2 on 16 GB RAM), and the 1M NVIDIA heap.';
+          upscaler = 'DLSS + Frame Gen'; upscalerSub = 'DLSS frame generation needs RTX 40–50';
+          noticeBox.className = 'notice-box';
+          noticeTitle.textContent = 'NVIDIA RTX flagship preset';
+          noticeBody.textContent = 'The preset asks for DLSS Quality and DLSS frame generation on the 1M NVIDIA heap.' + presetNote;
         } else if (isNv40 || isNv20) {
           upscaler = is8gb ? 'DLSS Balanced (No FG)' : 'DLSS Quality (No FG)';
-          upscalerSub = is8gb ? '8 GB VRAM-safe RTX scaling' : 'Native RTX scaling with guarded VRAM headroom';
+          upscalerSub = 'Frame generation off in this preset';
           noticeBox.className = 'notice-box amber-note';
-          noticeTitle.textContent = isTightRam ? 'DLSS active · 16 GB RAM Commit-Budget clamp ON' : 'DLSS active · Balanced RTX profile selected';
-          noticeBody.textContent = isTightRam ? 'Keeps native DLSS while clamping PSO workers to 2 and enforcing CleanOnly UMA eviction for 16 GB RAM stability.' : 'Uses native DLSS quality and VRR rational pacing on the 1M NVIDIA descriptor heap with extra VRAM headroom.';
+          noticeTitle.textContent = is8gb ? 'NVIDIA RTX 8 GB preset' : 'NVIDIA RTX balanced preset';
+          noticeBody.textContent = 'The preset asks for DLSS on the 1M NVIDIA descriptor heap.' + (isTightRam ? ' The worker cap is lowered for 16 GB RAM; the Runtime also limits compiles by free commit.' : '') + presetNote;
         } else if (isAmd) {
-          upscaler = 'FSR 3 (DLSS Stripped)'; upscalerSub = 'Clean Radeon path · zero NV hooks';
+          upscaler = 'FSR'; upscalerSub = 'DLSS needs an NVIDIA card';
           noticeBox.className = 'notice-box vendor-strip';
-          noticeTitle.textContent = 'NVIDIA DLSS & Frame Gen automatically stripped';
-          noticeBody.textContent = 'Removes NVIDIA-only hooks cleanly so AMD Radeon RX 6000–9000 runs native FSR 3 on the 2M heap with zero fallback crashes.';
+          noticeTitle.textContent = 'AMD Radeon preset (untested on hardware)';
+          noticeBody.textContent = 'The preset asks for FSR on the 2M heap. AMD passes static checks only.' + presetNote;
         } else {
-          upscaler = 'XeSS (DLSS Stripped)'; upscalerSub = 'Clean Intel Arc path · zero NV hooks';
+          upscaler = 'FSR or title upscaler'; upscalerSub = 'No XeSS in the Runtime';
           noticeBox.className = 'notice-box vendor-strip';
-          noticeTitle.textContent = 'NVIDIA DLSS & Frame Gen automatically stripped';
-          noticeBody.textContent = 'Removes NVIDIA-only hooks cleanly so Intel Arc A/B runs native XeSS scaling on the 2M descriptor heap with full parity.';
+          noticeTitle.textContent = 'Intel Arc preset (untested on hardware)';
+          noticeBody.textContent = 'The preset file is named intel-arc-xess, but the Runtime offers only off, DLSS or FSR: use FSR or the title\'s own upscaler. Intel passes static checks only.' + presetNote;
         }
 
-        let pacing = '', pacingSub = '';
-        if (isNtsc) { pacing = 'Zero-Drift Rational Grid'; pacingSub = state.vrr ? 'Exact 59.94 Hz lock + VRR guard' : 'Exact 60000/1001 NTSC TV mode'; }
-        else if (isFlagship && state.vrr) { pacing = 'Reflex + FG + VRR Tearing'; pacingSub = 'Lowest latency with rational cap'; }
-        else if (state.vrr) { pacing = 'VRR Tearing + Rational Grid'; pacingSub = 'Hybrid spin/yield · zero drift'; }
-        else { pacing = 'Locked Rational Grid'; pacingSub = 'Fixed Hz · zero catch-up bursts'; }
+        let pacing = '', pacingSub = 'Preset value';
+        if (isFlagship && state.vrr) { pacing = 'Reflex + FG + VRR Tearing'; }
+        else if (state.vrr) { pacing = 'VRR Tearing'; }
+        else { pacing = 'Fixed refresh (V-Sync)'; }
 
         const psoWorkers = isTightRam ? 2 : (isFlagship ? 8 : 4);
-        const vramMb = is8gb ? 1024 : (isFlagship ? 512 : 768);
         el('out-upscaler').textContent = upscaler;
         el('out-upscaler-sub').textContent = upscalerSub;
         el('out-pacing').textContent = pacing;
         el('out-pacing-sub').textContent = pacingSub;
         el('out-heap').textContent = (isAmd || isIntel) ? '2M AMD / Intel Heap' : '1M NVIDIA Heap';
-        el('out-vram').textContent = vramMb + ' MiB Reserved';
-        el('out-vram-sub').textContent = is8gb ? '1024 MiB shield + CleanOnly pool for 8 GB' : (isFlagship ? 'Full 16+ GB texture pool with 512 MiB shield' : 'Balanced pool with 768 MiB shield');
+        el('out-vram').textContent = '4/5 of budget';
+        el('out-vram-sub').textContent = '+512 MiB kept free only with frame gen on and a budget under 10 GiB';
         el('out-pso').textContent = psoWorkers + ' Workers';
-        el('out-pso-sub').textContent = isTightRam ? 'Commit-Budget Gate ON for 16 GB RAM' : (isFlagship ? 'Full 8-worker flagship compile burst' : 'Balanced 4-worker parallel compiles');
-        el('out-clock').textContent = isNtsc ? '59.94 Hz (60000/1001)' : state.hz + '/1 Exact Hz';
-        el('out-clock-sub').textContent = isNtsc ? 'True NTSC TV rational cap preserved' : (state.vrr ? 'VRR tearing enabled' : 'Fixed V-Sync rational lock');
+        el('out-pso-sub').textContent = 'Preset cap; the Runtime also limits compiles by free commit';
+        el('out-clock').textContent = isNtsc ? '59.94 Hz (60000/1001)' : state.hz + ' Hz (' + state.hz + '/1)';
+        el('out-clock-sub').textContent = state.vrr ? 'VRR on' : 'VRR off';
         el('out-cli').textContent = 'node tools/profile-cli.mjs apply ' + cliPreset + ' --state-dir .\\state --vendor ' + cliVendor + ' --vram-gb ' + state.vram + ' --ram-gb ' + state.ram + ' --refresh-hz ' + state.hz + ' --vrr ' + (state.vrr ? 'on' : 'off');
       }
 

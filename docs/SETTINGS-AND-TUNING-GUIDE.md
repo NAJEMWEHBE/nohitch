@@ -1,14 +1,16 @@
 # NoHitch: All-Settings & Hardware Troubleshooting Field Guide
 
-> **Status (v1.0.2):** the Runtime reads only the compile-worker cap from these settings today. The other settings are saved and shown, and the Control Deck marks them **Not wired yet** until the Runtime reads them.
+> **Status (v1.0.2):** the Runtime reads only the compile-worker cap from the Control Deck's settings today; it is sent when you press Launch. The other settings are shown but not sent, and the Control Deck marks them **Not wired yet**. Settings are not saved between sessions yet.
 
-NoHitch picks safe defaults for your GPU, VRAM, and RAM on first launch.
+The Control Deck starts on one fixed preset (**60 FPS Locked**) with the NVIDIA vendor selected. It does not detect your GPU, VRAM or RAM: you pick the GPU vendor.
 Change a knob only when a symptom in section 6 points to it.
+
+NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
 
 ## 1. How to use this guide
 
 1. Find your GPU family in section 2.
-2. Check your VRAM and RAM tier in section 3.
+2. Check the VRAM and RAM notes in section 3.
 3. Match your monitor in section 4.
 4. Something wrong? Go straight to the matrix in section 6.
 
@@ -16,62 +18,63 @@ Change a knob only when a symptom in section 6 points to it.
 
 | Setting | NVIDIA RTX 20–50 | AMD Radeon RX 6000–9000 | Intel Arc A / B |
 |---|---|---|---|
-| Upscaler | DLSS | FSR 3 | XeSS |
-| Frame generation | DLSS Frame Gen (RTX 40 and 50) | Removed by NoHitch | Removed by NoHitch |
-| Latency / pacing | DLSS Frame Gen + Reflex | VRR tearing + adaptive waitable timer | VRR tearing + adaptive waitable timer |
+| Runtime upscaler | DLSS or FSR | FSR | FSR, or the title's own (no XeSS) |
+| Frame generation | DLSS frame gen (RTX 40 and 50) or FSR frame gen | FSR frame gen | FSR frame gen |
+| Latency | NVIDIA Reflex (NVIDIA cards only) | — | — |
 | Descriptor heap capacity | 1M descriptors | 2M descriptors | 2M descriptors |
 | Host descriptor window | `[606783, 1000000)` | `[606783, 1000000)` | `[606783, 1000000)` |
 
-**RTX 20 and 30:** DLSS upscaling and Reflex work; DLSS Frame Gen requires RTX 40 or newer.
+The Runtime's upscaler setting offers `off`, `dlss` and `fsr`. FSR frame generation works on any card; only DLSS frame generation needs an NVIDIA RTX 40 or 50 card.
+
+**RTX 20 and 30:** DLSS upscaling and Reflex are available; DLSS Frame Gen requires RTX 40 or newer. FSR frame generation works.
 
 **One host window for everyone.** Every vendor keeps host-visible descriptors in the
-same range, `[606783, 1000000)` (with `606782` as the title null slot). The layout is
-identical on all GPUs, so all 85 replacement shaders run cleanly across NVIDIA, AMD, and
-Intel without hardcoded vendor slot conflicts.
+same range, `[606783, 1000000)` (with `606782` as the title null slot), so the 85
+replacement shaders use the same slot numbers on every vendor. On AMD and Intel this
+passes static checks; it is untested on that hardware.
 
-**Why DLSS and Frame Gen vanish on AMD and Intel.** DLSS and DLSS Frame Gen run only on
-NVIDIA RTX hardware. On AMD and Intel GPUs NoHitch strips both options automatically and
-routes upscaling to FSR 3 (AMD) or XeSS (Intel). The menu only shows what your card can
-actually run. This is intended.
+**DLSS on AMD and Intel.** DLSS and DLSS Frame Gen run only on NVIDIA RTX hardware. On
+AMD and Intel use FSR upscaling and FSR frame generation (on Intel, or the title's own
+upscaler). In the Control Deck, picking AMD or Intel switches the shown upscaler away
+from DLSS; for Intel it shows XeSS, which the Runtime does not have (and the setting is
+not sent to the Runtime).
 
 ## 3. VRAM & system RAM knobs
 
-### VRAM headroom shield
+### VRAM placement cap
 
-NoHitch reserves a dynamic VRAM headroom floor (512 MiB minimum) so the driver does not
-evict active render targets mid-frame.
+The Runtime places its copies of title data only while card memory in use stays under
+four fifths of the budget DXGI reports. With frame generation on and a budget under
+10 GiB, it keeps a further 512 MiB free for the upscaler and frame generation. There is
+no other reserve, and no setting for it.
 
-| VRAM | Shield floor | What to expect |
-|---|---|---|
-| 8 GB | 512 MiB (keep) | Texture pool trims first. Use High textures, not Ultra. |
-| 10–12 GB | 512 MiB (keep) | Ultra textures fit at 1440p. Watch 4K with ray tracing. |
-| 16 GB+ | 512 MiB (default) | Plenty of room. Lowering the shield gains little. |
-
-### 16 GB RAM commit budget (PSO compile throttle)
+### Commit budget (PSO compile throttle)
 
 Shader pipeline (PSO) compiles run on worker threads, and each active compile consumes
-Windows commit memory. NoHitch automatically holds concurrent compiles to **1 per GiB of
-available Windows commit above a 2 GiB safety reserve**, so 16 GB RAM PCs stay stable.
+Windows commit memory. The Runtime holds concurrent compiles to **1 per GiB of free
+Windows commit above a 2 GiB reserve** (at least one). It reads free commit, not
+installed RAM. The aim is to keep low-RAM PCs from running out of commit.
 
 | Knob | Meaning | When to change |
 |---|---|---|
-| `LARP_PIPELINE_WORKERS` | Caps total background PSO compile workers | Set to `2` if you see pagefile pressure during first-boot compile |
+| `LARP_PIPELINE_WORKERS` | Caps total background PSO compile workers (1 to 24) | Set to `2` if you see pagefile pressure during the first compile pass |
 
-Fewer workers means a slightly slower first boot, never a slower game afterwards.
+Fewer workers may make the first compile pass slower.
 
-### CleanOnly sparse tiled-UMA page budget
+### CleanOnly sparse tiled-UMA page manager (prototype)
 
-NoHitch's sparse 64 KiB page manager defaults to **CleanOnly** eviction: it only reclaims
-unmodified cold tiles and never drops dirty guest memory or GPU-pinned command-list tiles.
+A 64 KiB sparse page manager with **CleanOnly** eviction is built and unit-tested, but
+the Runtime does not use it yet. It is not a setting.
 
 ## 4. Frame pacing & display knobs
 
-### Rational refresh rates
+### Refresh rates
 
-NoHitch stores monitor refresh as an exact fraction (`num / den`), so pacing never drifts
-over long sessions.
+NoHitch reads display modes from DXGI with their refresh as a fraction (`num / den`),
+so 59.94 Hz stays `60000 / 1001` instead of being rounded to 60. The frame pacer runs on
+a fixed grid of whole microseconds. It has not been tested on a TV.
 
-| Display | Exact rate | Notes |
+| Display | Rate as a fraction | Notes |
 |---|---|---|
 | 59.94 Hz | 60000 / 1001 | TVs and broadcast-style panels |
 | 60 Hz | 60 / 1 | Standard monitors |
@@ -79,80 +82,72 @@ over long sessions.
 | 144 Hz | 144 / 1 | Common gaming monitors |
 | 240 Hz | 240 / 1 | Competitive monitors |
 
-If your display reports 59.94 Hz, do not force 60 Hz: the 0.06 Hz mismatch causes one
-dropped cadence hitch roughly every 17 seconds.
-
-### `max_catchup`
-
-How many frame intervals the pacer may catch up after a hitch before rebasing cleanly.
-
-| Value | Feel | Use for |
-|---|---|---|
-| `0` | Lowest latency; no catch-up burst | Competitive play |
-| `1`–`2` | Smooth recovery, tiny latency cost | Default for most players |
+If your display reports 59.94 Hz, do not force 60 Hz: the 0.06 frames-a-second
+difference may give one repeated or dropped frame about every 17 seconds.
 
 ### VRR tearing vs sync interval
 
-| Your display | Sync interval | Tearing flag | Result |
+| Your display | Sync interval | Tearing flag | Possible result |
 |---|---|---|---|
-| G-SYNC / FreeSync / VRR on | 0 | Allowed | VRR matches each frame; lowest latency |
+| G-SYNC / FreeSync / VRR on | 0 | Allowed | VRR follows each frame; lowest latency |
 | Fixed refresh, no VRR | 1 | Off | Classic V-Sync; no tearing, slightly more latency |
-| NVIDIA with Frame Gen | Managed by Reflex | Managed by Reflex | Do not override |
+| NVIDIA with DLSS Frame Gen | Managed by Reflex | Managed by Reflex | Do not override |
 
 ### HAGS for NVIDIA Frame Gen
 
 DLSS Frame Gen requires **Hardware-accelerated GPU scheduling (HAGS)** enabled:
 Windows Settings > System > Display > Graphics > Default graphics settings > restart PC.
-Without HAGS, Frame Gen stays disabled.
+Without HAGS, DLSS Frame Gen is not available.
 
 ## 5. Audio & storage knobs
 
 | Area | What NoHitch does | What you should do |
 |---|---|---|
-| XMA audio framer | Stateful O(N) framing with reusable scratch and pinned heap guards | Nothing. Audio runs without per-frame heap churn or use-after-free races. |
-| DirectStorage staging | Fixed 64 MiB power-of-two staging pool + O(log N) in-flight index | Install on an NVMe or SATA SSD for best streaming speed. |
-| Shader cache | Lives in its own isolated folder | Safe to clear; the next boot recompiles cleanly. |
-| Saves folder | Strictly isolated; NoHitch refuses overlapping or nested cache/save paths | Keep saves separate from the shader cache folder. |
+| XMA audio framer | Stateful framing with reusable scratch and pinned heap guards | Nothing to set. |
+| DirectStorage staging | Fixed 64 MiB power-of-two staging pool + O(log N) in-flight index | Install on an NVMe or SATA SSD for faster streaming. |
+| Shader caches | The Runtime's cache is `%LOCALAPPDATA%\larp\cache\shaders`. The Control Deck's button clears only `%LOCALAPPDATA%\NoHitch\shader-cache`. | Safe to clear; shaders are compiled again on the next start. |
+| Saves folder | The Control Deck's cache button refuses a cache folder that overlaps the save folder | Keep saves separate from any shader cache folder. |
 
 **Safety rules for folders**
 
 1. Shader cache and saves stay in separate folders. Always.
-2. Clearing the derived shader cache never touches save files.
+2. The Control Deck's cache button refuses a cache folder that is equal to, nested in, or contains the save folder.
 3. Never place NoHitch or its shader cache inside OneDrive or `Program Files`.
 
 ## 6. Fast troubleshooting matrix
 
-| Symptom | Likely cause | One-step fix |
+| Symptom | Possible cause | One-step fix |
 |---|---|---|
-| Stutter for the first minutes after a fresh install or driver update | Shaders compiling on demand | Let first-boot PSO prewarm finish, then play. |
+| Stutter for the first minutes after a fresh install or driver update | Shaders compiling on demand | Let the first compile pass finish, then play. |
 | `DXGI_ERROR_DEVICE_HUNG` or `DEVICE_REMOVED` | GPU overclock, unstable driver, or VRAM pressure | Remove GPU overclock and clean-install the latest driver. |
-| Crash or pagefile warning on a 16 GB PC during first boot | System commit headroom exhausted | Set `LARP_PIPELINE_WORKERS=2` and set Windows pagefile to System Managed. |
+| Crash or pagefile warning on a 16 GB PC during the first compile pass | System commit headroom exhausted | Set `LARP_PIPELINE_WORKERS=2` and set Windows pagefile to System Managed. |
 | Crash or black screen with an overlay open | Third-party overlay hook conflict | Disable extra recording/chat/FPS overlays, then re-enable one by one. |
-| No DLSS or Frame Gen on AMD or Intel | Intended: NVIDIA-only features are stripped | Use FSR 3 (AMD) or XeSS (Intel) in the upscaler menu. |
-| Frame Gen greyed out on RTX 40/50 | HAGS is off | Enable HAGS (section 4) and restart Windows. |
-| Hitch every ~17 s on a TV | Forced 60 Hz on a 59.94 Hz display | Use the monitor's native 59.94 Hz rational mode. |
-| Hitches when spinning the camera on 8 GB VRAM | VRAM budget saturated | Drop textures one step; keep the 512 MiB headroom shield. |
+| No DLSS on AMD or Intel | DLSS needs an NVIDIA RTX card | Use FSR upscaling and FSR frame generation (Intel: or the title's own upscaler; there is no XeSS). |
+| DLSS Frame Gen unavailable on RTX 40/50 | HAGS may be off | Enable HAGS (section 4) and restart Windows. |
+| Hitch every ~17 s on a TV | Forced 60 Hz on a 59.94 Hz display | Use the display's native 59.94 Hz mode. |
+| Hitches when spinning the camera on 8 GB VRAM | VRAM budget saturated | Drop textures one step. |
 | Need to report an issue cleanly | Unknown fault | Export a scrubbed diagnostic bundle (section 7). |
 
 ## 7. Exporting a diagnostic bundle
 
-Run from the NoHitch folder:
+The ZIP has no `tools\` folder, so run this from a GitHub clone of NoHitch:
 
 ```powershell
 node tools/diag-bundle.mjs
 ```
 
-The tool gathers telemetry, stall diagnostics, and the active tuning profile while
-scrubbing personal paths, usernames, hostnames, IP addresses, emails, and tokens before
-writing.
+The tool gathers telemetry, stall diagnostics, and the active tuning profile. Before
+writing, it replaces Windows user-profile paths (including names with spaces), UNC
+network paths, this PC's hostname and username, IPv4 addresses, e-mail addresses, and
+known token formats (GitHub, AWS, Google API and `sk-` keys, `Bearer` tokens). Other
+secrets are not matched, so read the bundle before you share it.
 
 ## 8. Defaults at a glance
 
 | Knob | Default |
 |---|---|
-| VRAM headroom shield floor | 512 MiB |
+| VRAM placement cap | Four fifths of the budget; 512 MiB more kept free only with frame generation on and a budget under 10 GiB |
 | DirectStorage staging pool | 64 MiB |
 | Descriptor heap | 1M (NVIDIA) / 2M (AMD, Intel) |
 | Host descriptor window | `[606783, 1000000)` |
-| `max_catchup` | `0` (competitive) / `1`–`2` (balanced) |
-| `LARP_PIPELINE_WORKERS` | Auto (1 concurrent compile per GiB commit above 2 GiB reserve) |
+| `LARP_PIPELINE_WORKERS` | Three quarters of the CPU's logical threads (2 to 24); concurrent compiles: 1 per free GiB of commit above a 2 GiB reserve |

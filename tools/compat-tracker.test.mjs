@@ -60,8 +60,9 @@ test('live docs/compatibility.json passes strict schema and privacy validation',
   const tiersById = new Map(data.hardwareMatrix.map((row) => [row.id, row]));
   assert.equal(tiersById.get('amd-radeon-rdna-2-3-4')?.physicalSilicon, 'pending-hardware');
   assert.equal(tiersById.get('intel-arc-a-b')?.physicalSilicon, 'pending-hardware');
-  assert.equal(tiersById.get('nvidia-rtx-40-50')?.physicalSilicon, 'verified-probe');
-  assert.equal(tiersById.get('nvidia-rtx-20-30')?.physicalSilicon, 'verified-probe');
+  // No saved DXGI probe output is kept in the repo, so no tier may claim a probe result.
+  assert.equal(tiersById.get('nvidia-rtx-40-50')?.physicalSilicon, 'pending-hardware');
+  assert.equal(tiersById.get('nvidia-rtx-20-30')?.physicalSilicon, 'pending-hardware');
   assert.equal(tiersById.get('ram-16gb-safe')?.physicalSilicon, 'verified-unit-stress');
 });
 
@@ -163,7 +164,8 @@ test('renderCompatibilityMarkdown renders populated entries cleanly and updates 
   assert.equal(summary.byStatus.Boots, 1);
   assert.equal(summary.byStatus.Ingame, 0);
   assert.equal(summary.hardwareTiers.total, 5);
-  assert.equal(summary.hardwareTiers.pendingHardware, 2);
+  // AMD, Intel and both NVIDIA tiers: no saved probe output in the repo.
+  assert.equal(summary.hardwareTiers.pendingHardware, 4);
 
   const md = renderCompatibilityMarkdown(data);
   assert.ok(md.includes('CLEAN-01'));
@@ -195,7 +197,8 @@ test('CLI validate, summary, and render --check pass on live repository files', 
   assert.equal(summaryRun.status, 0, summaryRun.stderr || summaryRun.stdout);
   const summaryJson = JSON.parse(summaryRun.stdout);
   assert.equal(summaryJson.totalEntries, 0);
-  assert.equal(summaryJson.hardwareTiers.pendingHardware, 2);
+  assert.equal(summaryJson.hardwareTiers.pendingHardware, 4);
+  assert.equal(summaryJson.hardwareTiers.probeVerified, 0);
 });
 
 test('CLI render --check detects drift when output Markdown is stale or modified', () => {
