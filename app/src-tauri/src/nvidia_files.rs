@@ -534,8 +534,10 @@ mod tests {
         // Windows closes the Deck's handles when it exits, as this drop does.
         let started = std::time::Instant::now();
         drop(job);
-        let status = child.wait().unwrap();
+        // PING -n 30 runs about 29 s on its own, so ending inside 10 s proves the
+        // job killed it. The exit code proves nothing: a process ended by a
+        // kill-on-close job can report 0.
+        child.wait().unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
-        assert!(!status.success());
     }
 }
