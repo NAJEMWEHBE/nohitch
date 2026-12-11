@@ -20,7 +20,9 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
-    // Per-monitor v2 DPI awareness and native display sizing, before any window or DXGI factory.
+    // Per-monitor v2 DPI awareness (dynamic load with fallback; opt-out via
+    // `LARP_EDGE_DPI_AWARE=off`) and native display sizing, before any window
+    // or DXGI factory.
     larp_hle::display::at_start();
     let cfg = larp_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
