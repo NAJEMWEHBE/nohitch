@@ -13,7 +13,8 @@ use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramT
 use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
 use nohitch_control_deck_lib::{
     ActionBindingSlots, ClearCacheResult, HostProbeReport, InputDevices, InputModeState,
-    InputPadInfo, KeymapState, SaveProfileResult, StallEnvelope, TelemetryEnvelope,
+    InputPadInfo, InputTestPress, InputTestStatus, KeymapState, SaveProfileResult, StallEnvelope,
+    TelemetryEnvelope,
     HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use serde::Serialize;
@@ -107,6 +108,24 @@ fn input_devices() -> InputDevices {
         remote_desktop: false,
         likely_family: "playstation".into(),
         source: "raw_input+xinput".into(),
+    }
+}
+
+fn input_test_status() -> InputTestStatus {
+    InputTestStatus {
+        state: "live".into(),
+        backend: "sdl3".into(),
+        pads_open: true,
+        held: vec![
+            InputTestPress { family: "playstation".into(), input: "A".into() },
+            InputTestPress { family: "playstation".into(), input: "LS Up".into() },
+        ],
+        pressed: vec![InputTestPress { family: "playstation".into(), input: "A".into() }],
+        pads: vec![InputPadInfo {
+            family: "playstation".into(),
+            name: "PlayStation controller".into(),
+        }],
+        hint: Some("sdl_missing".into()),
     }
 }
 
@@ -212,6 +231,7 @@ fn samples() -> Vec<(&'static str, String)> {
         ("InputModeState", pretty(&input_mode_state())),
         ("KeymapState", pretty(&keymap_state())),
         ("InputDevices", pretty(&input_devices())),
+        ("InputTestStatus", pretty(&input_test_status())),
     ]
 }
 
