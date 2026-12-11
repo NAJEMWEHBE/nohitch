@@ -107,7 +107,7 @@ Without HAGS, DLSS Frame Gen is not available.
 |---|---|---|
 | XMA audio framer | Stateful framing with reusable scratch and pinned heap guards | Nothing to set. |
 | DirectStorage staging | Fixed 64 MiB power-of-two staging pool + O(log N) in-flight index | Install on an NVMe or SATA SSD for faster streaming. |
-| Shader caches | The Runtime's cache is `%LOCALAPPDATA%\larp\cache\shaders`. The Control Deck's button clears only `%LOCALAPPDATA%\NoHitch\shader-cache`. | Safe to clear; shaders are compiled again on the next start. |
+| Shader caches | The Runtime's cache is `%LOCALAPPDATA%\larp\cache\shaders`. The Control Deck's cache button clears this folder; it refuses while the Runtime runs or when the folder overlaps the save, data or Deck state folder. | Safe to clear; shaders are compiled again on the next start. |
 | Saves folder | The Control Deck's cache button refuses a cache folder that overlaps the save folder | Keep saves separate from any shader cache folder. |
 
 **Safety rules for folders**

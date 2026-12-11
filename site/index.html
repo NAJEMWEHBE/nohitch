@@ -553,7 +553,7 @@
           ],
           points: [
             '<strong>Auto-Detect:</strong> Reads the GPU, video and system memory, CPU and display, then proposes each setting with its reason, tagged Certain or Estimate. Apply changes only the ticked rows (a value your card cannot run is shown ticked and locked); values you set by hand start unticked. Settings are kept between sessions.',
-            '<strong>Cache button:</strong> Clears only %LOCALAPPDATA%\\NoHitch\\shader-cache and refuses a folder that overlaps the save folder. The Runtime\'s own cache (%LOCALAPPDATA%\\larp\\cache\\shaders) is not cleared.',
+            '<strong>Cache button:</strong> Clears the Runtime\'s shader cache (%LOCALAPPDATA%\\larp\\cache\\shaders), so shaders compile again on the next start. It refuses while the Runtime runs, and refuses a folder that overlaps the save, data or Deck state folder.',
             '<strong>Diagnostic bundle:</strong> Replaces user-profile and UNC paths, this PC\'s hostname and username, IPv4 addresses, e-mails and known token formats before writing.'
           ]
         }
