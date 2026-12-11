@@ -209,7 +209,7 @@
         ["LARP_FRAME_GENERATION", "2x"],
         ["LARP_FRAME_GENERATOR", "fsr"]
       ],
-      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED"],
+      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED", "LARP_PREWARM_MODE", "LARP_COMMIT_RESERVE_GB"],
       "warnings": []
     },
     {
@@ -221,7 +221,7 @@
         ["LARP_FRAME_GENERATION", "2x"],
         ["LARP_FRAME_GENERATOR", "fsr"]
       ],
-      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_UPSCALER_SCALE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED"],
+      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_UPSCALER_SCALE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED", "LARP_PREWARM_MODE", "LARP_COMMIT_RESERVE_GB"],
       "warnings": []
     },
     {
@@ -238,7 +238,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["FSR Frame Generation needs DLSS or FSR upscaling on"]
     },
