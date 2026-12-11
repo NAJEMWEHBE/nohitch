@@ -5,7 +5,8 @@
 # A case: "case <name>", then a line of figures, then the panel as both sides must lay it out.
 #   Figures: key=value, split by spaces. level (fps, simple, detailed or custom:<ids>), fps (the
 #   title's rate), ms (frame time), low (1% low), target (frame-rate target, 60 if not given),
-#   shaders=<left>/<per second>, gen=<generator>/<rate shown>/<multiple>, flash=<level shown>.
+#   shaders=<left>/<per second>, gen=<generator>/<rate shown>/<multiple>, cpu=<prep>/<wait>,
+#   cputop=<b1>/<ms1>,<b2>/<ms2>,<b3>/<ms3>, flash=<level shown>.
 #   No figure ends in .5: the two sides round a tie differently.
 #   The panel: "columns <n>" (its width in characters), then a line a row: its band (title,
 #   head, plain, graph) and each span as [column]text. A head row's first span is drawn at
@@ -87,3 +88,15 @@ case Custom: frame time and 1% low, with the level's name
   title [0]Custom
   plain [0]Frame time [13]16.7 ms
   plain [0]1% low [7]53 fps · 10 s
+
+case Custom: CPU with frame timeline top-3 sub-row
+  level=custom:cpu cpu=3.1/0.8 cputop=unk/16.3,sub/8.6,rec/6.2
+  columns 28
+  plain [0]CPU [6]prep 3.1 · wait 0.8 ms
+  plain [0]unk 16.3 · sub 8.6 · rec 6.2
+
+case Custom: CPU top-3 sub-row right-aligned under wider CPU row
+  level=custom:cpu cpu=12.4/10.8 cputop=unk/4.2,sub/2.8,rec/1.4
+  columns 28
+  plain [0]CPU [4]prep 12.4 · wait 10.8 ms
+  plain [1]unk 4.2 · sub 2.8 · rec 1.4
