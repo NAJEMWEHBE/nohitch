@@ -935,7 +935,7 @@ fn try_unwind_epilog(
                 if sib_ok {
                     let disp = match md {
                         0 if rm != 5 => Some((0i64, cursor)),
-                        1 if cursor + 1 <= code.len() => Some((code[cursor] as i8 as i64, cursor + 1)),
+                        1 if cursor < code.len() => Some((code[cursor] as i8 as i64, cursor + 1)),
                         2 if cursor + 4 <= code.len() => Some((
                             i32::from_le_bytes([
                                 code[cursor],
@@ -973,11 +973,7 @@ fn try_unwind_epilog(
     }
 
     // Confirmed epilog terminator (`ret`, `rep ret`, `ret imm16`, or tail-call `jmp`).
-    let extra_pop = if i + 1 <= code.len() && code[i] == 0xc3 {
-        Some(0u64)
-    } else if i + 2 <= code.len() && code[i] == 0xf3 && code[i + 1] == 0xc3 {
-        Some(0u64)
-    } else if i + 3 <= code.len() && code[i] == 0xc2 {
+    let extra_pop = if i + 3 <= code.len() && code[i] == 0xc2 {
         Some(u64::from(u16::from_le_bytes([code[i + 1], code[i + 2]])))
     } else if i + 2 <= code.len() && code[i] == 0xeb {
         let target = i64::from(rip_rva) + (i as i64) + 2 + i64::from(code[i + 1] as i8);
@@ -986,7 +982,9 @@ fn try_unwind_epilog(
         let disp = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
         let target = i64::from(rip_rva) + (i as i64) + 5 + i64::from(disp);
         (target < i64::from(rf.BeginAddress) || target >= i64::from(rf.EndAddress)).then_some(0u64)
-    } else if (i + 6 <= code.len() && code[i] == 0xff && code[i + 1] == 0x25)
+    } else if (i < code.len() && code[i] == 0xc3)
+        || (i + 2 <= code.len() && code[i] == 0xf3 && code[i + 1] == 0xc3)
+        || (i + 6 <= code.len() && code[i] == 0xff && code[i + 1] == 0x25)
         || (i + 7 <= code.len() && code[i] == 0x48 && code[i + 1] == 0xff && code[i + 2] == 0x25)
         || (i + 2 <= code.len() && code[i] == 0xff && (0xe0..=0xe7).contains(&code[i + 1]))
         || (i + 3 <= code.len()
@@ -1614,20 +1612,24 @@ mod tests {
         u16::from(code_off) | (u16::from(op & 0xF) << 8) | (u16::from(op_info & 0xF) << 12)
     }
 
-    fn write_unwind_info(
-        image: &mut [u8],
-        rva: usize,
+    struct UnwindSpec {
         flags: u8,
         prolog_size: u8,
         frame_reg: u8,
         frame_off_scaled: u8,
+    }
+
+    fn write_unwind_info(
+        image: &mut [u8],
+        rva: usize,
+        spec: UnwindSpec,
         codes: &[u16],
         chained: Option<IMAGE_RUNTIME_FUNCTION_ENTRY>,
     ) {
-        image[rva] = 1 | ((flags & 0x1F) << 3);
-        image[rva + 1] = prolog_size;
+        image[rva] = 1 | ((spec.flags & 0x1F) << 3);
+        image[rva + 1] = spec.prolog_size;
         image[rva + 2] = codes.len() as u8;
-        image[rva + 3] = (frame_reg & 0xF) | ((frame_off_scaled & 0xF) << 4);
+        image[rva + 3] = (spec.frame_reg & 0xF) | ((spec.frame_off_scaled & 0xF) << 4);
         for (i, &c) in codes.iter().enumerate() {
             let off = rva + 4 + i * 2;
             image[off..off + 2].copy_from_slice(&c.to_le_bytes());
@@ -1706,7 +1708,13 @@ mod tests {
 
                 for (name, codes) in &cases {
                     let mut image = vec![0x90u8; 0x400]; // NOPs so Rip is not in an epilog
-                    write_unwind_info(&mut image, 0x100, 0, 0x10, 5, 1, codes, None);
+                    let spec = UnwindSpec {
+                        flags: 0,
+                        prolog_size: 0x10,
+                        frame_reg: 5,
+                        frame_off_scaled: 1,
+                    };
+                    write_unwind_info(&mut image, 0x100, spec, codes, None);
                     let rf = rf_entry(0x10, 0x80, 0x100);
                     let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
                     ctx.0.Rip = image.as_ptr() as u64 + 0x20;
@@ -1736,7 +1744,18 @@ mod tests {
                     unwind_code(0x08, 3, 0), // SET_FPREG (Rbp - 0x10)
                     unwind_code(0x04, 2, 2), // ALLOC_SMALL 0x18
                 ];
-                write_unwind_info(&mut image, 0x100, 0, 0x10, 5, 1, &codes, None);
+                write_unwind_info(
+                    &mut image,
+                    0x100,
+                    UnwindSpec {
+                        flags: 0,
+                        prolog_size: 0x10,
+                        frame_reg: 5,
+                        frame_off_scaled: 1,
+                    },
+                    &codes,
+                    None,
+                );
                 let rf = rf_entry(0x10, 0x80, 0x100);
                 // Rsp = copy_start; Rbp = copy_start + 0x28 => establisher = copy_start + 0x18.
                 // establisher + 0x10 = copy_start + 0x28; return address at establisher + 0x18 = copy_start + 0x30.
@@ -1789,7 +1808,18 @@ mod tests {
                 dyn_slice.fill(0x90);
                 // Valid unwind info at RVA 0x100 (ALLOC_SMALL 0x10) so an unfixed unwinder
                 // would walk past it and push `fake_caller`.
-                write_unwind_info(dyn_slice, 0x100, 0, 4, 0, 0, &[unwind_code(4, 2, 1)], None);
+                write_unwind_info(
+                    dyn_slice,
+                    0x100,
+                    UnwindSpec {
+                        flags: 0,
+                        prolog_size: 4,
+                        frame_reg: 0,
+                        frame_off_scaled: 0,
+                    },
+                    &[unwind_code(4, 2, 1)],
+                    None,
+                );
 
                 let table_ptr = unsafe { dyn_mem.add(0x200).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>() };
                 unsafe { table_ptr.write(rf_entry(0x10, 0x80, 0x100)) };
@@ -1843,7 +1873,18 @@ mod tests {
                     unwind_code(0x08, 3, 0), // SET_FPREG
                     unwind_code(0x04, 2, 1), // ALLOC_SMALL 0x10
                 ];
-                write_unwind_info(&mut image, 0x140, 0, 0x08, 5, 1, &parent_codes, None);
+                write_unwind_info(
+                    &mut image,
+                    0x140,
+                    UnwindSpec {
+                        flags: 0,
+                        prolog_size: 0x08,
+                        frame_reg: 5,
+                        frame_off_scaled: 1,
+                    },
+                    &parent_codes,
+                    None,
+                );
                 let chained_rf = rf_entry(0x10, 0x40, 0x140);
 
                 // Primary child at RVA 0x100: PUSH_NONVOL rbp + UNW_FLAG_CHAININFO -> chained_rf.
@@ -1851,10 +1892,12 @@ mod tests {
                 write_unwind_info(
                     &mut image,
                     0x100,
-                    UNW_FLAG_CHAININFO,
-                    0x04,
-                    0,
-                    0,
+                    UnwindSpec {
+                        flags: UNW_FLAG_CHAININFO,
+                        prolog_size: 0x04,
+                        frame_reg: 0,
+                        frame_off_scaled: 0,
+                    },
                     &child_codes,
                     Some(chained_rf),
                 );
@@ -2084,7 +2127,18 @@ mod tests {
         let mut image = vec![0x90u8; 0x200];
         // Epilog at RVA 0x40: `add rsp, 0x10; pop rbx; ret`
         image[0x40..0x46].copy_from_slice(&[0x48, 0x83, 0xc4, 0x10, 0x5b, 0xc3]);
-        write_unwind_info(&mut image, 0x100, 0, 0x08, 0, 0, &[unwind_code(4, 2, 1)], None);
+        write_unwind_info(
+            &mut image,
+            0x100,
+            UnwindSpec {
+                flags: 0,
+                prolog_size: 0x08,
+                frame_reg: 0,
+                frame_off_scaled: 0,
+            },
+            &[unwind_code(4, 2, 1)],
+            None,
+        );
         let rf = rf_entry(0x10, 0x50, 0x100);
 
         let mut copied = vec![0u8; 0x30];
@@ -2131,10 +2185,12 @@ mod tests {
         write_unwind_info(
             &mut image,
             0x100,
-            UNW_FLAG_CHAININFO,
-            0x04,
-            0,
-            0,
+            UnwindSpec {
+                flags: UNW_FLAG_CHAININFO,
+                prolog_size: 0x04,
+                frame_reg: 0,
+                frame_off_scaled: 0,
+            },
             &[unwind_code(4, 2, 0)],
             Some(self_rf),
         );
