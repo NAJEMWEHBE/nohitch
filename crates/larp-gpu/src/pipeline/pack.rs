@@ -104,39 +104,45 @@ pub(crate) enum PackRead {
     Damaged,
 }
 
-/// Each byte's value as a hex digit, 0xff for any other.
-const HEX: [u8; 256] = {
-    let mut table = [0xffu8; 256];
-    let mut i = 0;
-    while i < 256 {
-        let b = i as u8;
-        table[i] = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => 0xff,
-        };
-        i += 1;
-    }
-    table
-};
+const ONES: u64 = 0x0101_0101_0101_0101;
+const HIGH: u64 = 0x8080_8080_8080_8080;
 
-/// 32 hex digits as a number, the first digit highest; `None` for any
-/// other text. A plain loop over a table: quick even unoptimised.
-fn hex_u128(b: &[u8]) -> Option<u128> {
-    if b.len() != 32 {
+/// 8 hex digits, the first in the highest byte of `x`, as a number; `None`
+/// if any byte is not one. Every byte at once: the warm start's 60,000
+/// lookups decode their keys quickly even unoptimised.
+fn hex8(x: u64) -> Option<u32> {
+    if x & HIGH != 0 {
         return None;
     }
+    // Every byte is below 0x80, so these sums carry into no other byte:
+    // each byte's high bit says whether it is at least the bound.
+    let digit = (x + ONES * (0x80 - b'0' as u64)) & !(x + ONES * (0x80 - (b'9' as u64 + 1))) & HIGH;
+    let lower = x | (ONES * 0x20);
+    let letter = (lower + ONES * (0x80 - b'a' as u64)) & !(lower + ONES * (0x80 - (b'f' as u64 + 1))) & HIGH;
+    if digit | letter != HIGH {
+        return None;
+    }
+    // A digit's low four bits are its value; a letter's are 1 to 6, and its
+    // bit 6 (set for letters only) adds 9.
+    let mut v = (x & (ONES * 0x0f)) + ((x >> 6) & ONES) * 9;
+    v = (v | (v >> 4)) & 0x00ff_00ff_00ff_00ff;
+    v = (v | (v >> 8)) & 0x0000_ffff_0000_ffff;
+    v = (v | (v >> 16)) & 0x0000_0000_ffff_ffff;
+    Some(v as u32)
+}
+
+/// 32 hex digits as a number, the first digit highest; `None` for any
+/// other text.
+fn hex_u128(b: &[u8]) -> Option<u128> {
+    let c: &[u8; 32] = b.try_into().ok()?;
     let mut acc = 0u128;
-    let mut bad = 0u8;
     let mut i = 0;
     while i < 32 {
-        let d = HEX[b[i] as usize];
-        bad |= d;
-        acc = (acc << 4) | u128::from(d & 0xf);
-        i += 1;
+        let x = u64::from_be_bytes([c[i], c[i + 1], c[i + 2], c[i + 3], c[i + 4], c[i + 5], c[i + 6], c[i + 7]]);
+        acc = (acc << 32) | u128::from(hex8(x)?);
+        i += 8;
     }
-    (bad & 0xf0 == 0).then_some(acc)
+    Some(acc)
 }
 
 /// The key of a pipeline named `name`: its 32 hex digits as 16 bytes
@@ -777,6 +783,39 @@ pub(crate) mod tests {
         assert_eq!(key_of("not-a-key"), key_of("not-a-key"));
         assert_ne!(key_of("not-a-key"), key_of("not-a-kez"));
         assert_ne!(key_of("zz112233445566778899aabbccddeeff"), key_of(name));
+        // Every digit and letter decodes, in every one of the 32 places.
+        for (i, c) in "0123456789abcdefABCDEF".chars().enumerate() {
+            let place = i % 32;
+            let mut text: Vec<u8> = name.bytes().collect();
+            text[place] = c as u8;
+            let text = String::from_utf8(text).unwrap();
+            let want = u128::from_str_radix(&text, 16).unwrap().to_be_bytes();
+            assert_eq!(key_of(&text), want, "{text}");
+        }
+        for place in [0, 7, 8, 15, 16, 31] {
+            let mut text: Vec<u8> = name.bytes().collect();
+            text[place] = b'F';
+            let text = String::from_utf8(text).unwrap();
+            assert_eq!(key_of(&text), u128::from_str_radix(&text, 16).unwrap().to_be_bytes(), "{text}");
+        }
+        // A byte next to a digit's or a letter's range, anywhere: hashed.
+        for bad in [b'/', b':', b'@', b'G', b'`', b'g', b' ', 0x7f, b'\0'] {
+            for place in [0, 3, 8, 13, 16, 24, 31] {
+                let mut text: Vec<u8> = name.bytes().collect();
+                text[place] = bad;
+                let text = String::from_utf8(text).unwrap();
+                let hashed: Key = blake3::hash(text.as_bytes()).as_bytes()[..16].try_into().unwrap();
+                assert_eq!(key_of(&text), hashed, "{text:?} decoded as hex");
+            }
+        }
+        // Non-ASCII, and the wrong length.
+        let accented = "é0112233445566778899aabbccddeef";
+        assert_eq!(accented.len(), 32);
+        let hashed: Key = blake3::hash(accented.as_bytes()).as_bytes()[..16].try_into().unwrap();
+        assert_eq!(key_of(accented), hashed);
+        let short = &name[..31];
+        let hashed: Key = blake3::hash(short.as_bytes()).as_bytes()[..16].try_into().unwrap();
+        assert_eq!(key_of(short), hashed);
     }
 
     #[test]
@@ -1257,12 +1296,15 @@ pub(crate) mod tests {
         }
         let mut best = Duration::MAX;
         let mut hits = 0;
-        for _ in 0..5 {
+        // Best of 10: the test build is unoptimised and shares the PC with
+        // other builds; the threshold stays.
+        for _ in 0..10 {
             let began = Instant::now();
             hits = names.iter().filter(|n| warm.has(&key_of(n))).count();
             best = best.min(began.elapsed());
         }
         assert_eq!(hits, 30_000);
+        eprintln!("60,000 warm lookups: best of 10 {best:?}");
         assert!(best < Duration::from_millis(50), "60,000 warm lookups took {best:?}");
         drop(warm);
         std::fs::remove_dir_all(&dir).unwrap();

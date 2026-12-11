@@ -1137,9 +1137,19 @@ fn meta_flush() {
     say("a save of the list");
 }
 
-/// Writes the warm index's buffered keys and, if it changed, the Played
-/// Set. On the calling thread: the metadata flusher, and the end.
+/// Flushes the pack's appended records, then writes the warm index's
+/// buffered keys and, if it changed, the Played Set. On the calling thread:
+/// the metadata flusher, and the end. A key is noted warm once its blob is
+/// queued; the pack is flushed first so the warm index on disk runs ahead
+/// of it as little as may be (a warm key whose blob was lost costs one
+/// compile at its first draw, and is then kept).
 pub(crate) fn flush_metadata() {
+    // `PACK.get()`, not `pack()`: the end never opens a pack.
+    if let Some(Some(pack)) = PACK.get()
+        && let Err(e) = pack.flush()
+    {
+        tracing::warn!(error = %e, "pipeline packs: records were not written, they are compiled again by the next run");
+    }
     let warm = WARM.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(Err(e)) = warm.map(|w| w.flush()) {
         tracing::warn!(error = %e, "warm index: not written, its keys are found again by the next run");
@@ -1204,6 +1214,10 @@ pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     static NOTED: AtomicU64 = AtomicU64::new(0);
+    // Nothing is kept without a cache folder: no save to wake for.
+    if DIR.get().is_none() {
+        return;
+    }
     let now = crate::host::now_ms();
     if now < LAST.load(Relaxed) + 20_000 {
         return;
