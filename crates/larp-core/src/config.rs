@@ -55,23 +55,6 @@ fn check_roots(cache: &Path, data: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_root_may_not_be_the_cache_or_inside_it() {
-        let base = std::env::temp_dir().join("larp-config-roots");
-        let cache = base.join("cache");
-        assert!(check_roots(&cache, &cache).is_err());
-        assert!(check_roots(&cache, &cache.join("data")).is_err());
-        assert!(check_roots(&cache, &cache.join("x").join("..").join("data")).is_err());
-        assert!(check_roots(&cache, &base.join("data")).is_ok());
-        assert!(check_roots(&cache, &base.join("cache-data")).is_ok());
-        assert!(check_roots(&cache.join("inner"), &cache).is_ok());
-    }
-}
-
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
@@ -87,4 +70,21 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
     Ok(base.join("larp").join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_root_may_not_be_the_cache_or_inside_it() {
+        let base = std::env::temp_dir().join("larp-config-roots");
+        let cache = base.join("cache");
+        assert!(check_roots(&cache, &cache).is_err());
+        assert!(check_roots(&cache, &cache.join("data")).is_err());
+        assert!(check_roots(&cache, &cache.join("x").join("..").join("data")).is_err());
+        assert!(check_roots(&cache, &base.join("data")).is_ok());
+        assert!(check_roots(&cache, &base.join("cache-data")).is_ok());
+        assert!(check_roots(&cache.join("inner"), &cache).is_ok());
+    }
 }
