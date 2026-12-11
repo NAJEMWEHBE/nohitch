@@ -742,6 +742,12 @@ pub extern "system" fn XMemMapPhysicalPages(
             larp_gpu::mapping_note(3, n as u64);
             return address;
         }
+        // A page that does not exist fails the call before anything is
+        // taken away: what was mapped stays mapped.
+        if let Some(page) = wanted.iter().find(|p| !physical.pages.contains_key(p)) {
+            tracing::warn!(page, "XMemMapPhysicalPages: unknown page");
+            return std::ptr::null_mut();
+        }
     }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -1536,5 +1542,28 @@ mod tests {
             );
         }
         assert_eq!(sparse_uma_commit_budget_tiles(u64::MAX), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_page_keeps_the_old_mapping() {
+        // A reservation of 64 KiB pages and one physical page mapped into it.
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        let (mut n, mut page) = (1usize, 0usize);
+        assert_ne!(XMemAllocatePhysicalPages(0, &mut n, &mut page), 0);
+        assert_eq!(XMemMapPhysicalPages(at, 1, &page), at);
+        // SAFETY: the page is mapped at `at`.
+        unsafe { at.cast::<u32>().write_volatile(0x1234_5678) };
+        // A list naming a page that does not exist fails as a whole.
+        let bogus = page + (1 << 20) * FRAMES;
+        assert!(XMemMapPhysicalPages(at, 1, &bogus).is_null());
+        // ... and leaves the page where it was.
+        // SAFETY: still mapped (the call changed nothing).
+        assert_eq!(unsafe { at.cast::<u32>().read_volatile() }, 0x1234_5678);
     }
 }

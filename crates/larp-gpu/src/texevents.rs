@@ -5,6 +5,7 @@
 //!
 //! A texture the title places in memory and views with device method 0x230
 //! changes only at an event of the title's: the view's creation
+//! (loaded-texture init or texture creation), its rewrite with another first
 //! level, and the release of its memory (a placed chunk's release, the
 //! pager's unmap). Here:
 //!
@@ -179,6 +180,16 @@ impl Shape {
         self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
     }
 
+    /// How far from its start the levels it shows reach (as [`Shape::meets`]
+    /// takes them).
+    fn reach(&self) -> u64 {
+        if self.runs.len() > 1 {
+            self.runs.iter().map(|&(at, len)| at + len).max().unwrap_or(0)
+        } else {
+            self.len.max(1)
+        }
+    }
+
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
     fn meets(&self, start: u64, from: u64, to: u64) -> bool {
         if self.runs.len() > 1 {
@@ -245,6 +256,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
 /// levels from `first` on, (offset, length), smallest level first in each
 /// slice: one run from 0 for one slice (`Layout::bytes_from`), one run per
 /// slice for several (slice s at s times the slice's size, its levels from
+/// `first` a prefix of it: the title's mip-level commit reads and
 /// maps them so per slice). `None` where the layout's slices are not the
 /// title's (3D, thick blocks, several samples) and `first` is not 0.
 fn runs(layout: &larp_formats::texture::Layout, first: u32) -> Option<Vec<(u64, u64)>> {
@@ -706,6 +718,10 @@ struct Entry {
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
+    /// The largest reach of an entry ever put in `entries`, from its start
+    /// ([`Shape::reach`]): how far before a write [`Registry::meeting`]
+    /// looks.
+    widest: u64,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
@@ -779,9 +795,17 @@ impl Registry {
 
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        meeting_of(&self.entries, self.widest, start, end, |a, e| e.shape.meets(a, start, end))
     }
+}
+
+/// The starts of the entries of `entries` whose range meets `[start, end)`
+/// (`meets`, for those that start before it): entries may overlap, so every
+/// one that starts less than `widest` (the largest reach of any entry from
+/// its start) before `start` is asked, not only the nearest.
+fn meeting_of<E>(entries: &BTreeMap<u64, E>, widest: u64, start: u64, end: u64, meets: impl Fn(u64, &E) -> bool) -> Vec<u64> {
+    let before = entries.range(start.saturating_sub(widest)..start).filter(|(a, e)| meets(**a, e)).map(|(a, _)| *a);
+    before.chain(entries.range(start..end).map(|(a, _)| *a)).collect()
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -1299,6 +1323,7 @@ pub(crate) fn placed(view: &View) {
     let began = std::time::Instant::now();
     let address = address(desc);
     // A mip slot's texture object before its first levels: no memory
+    // (the unplaced mip-slot texture creation views GPU
     // address 0, with 15 levels and 4095 slices, unclamped). The title
     // reads it only after the swap-in gave it a handle and wrote the view
     // again; until then its slot is null.
@@ -1373,6 +1398,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            r.widest = r.widest.max(shape.reach());
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -2536,6 +2562,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        r.widest = r.widest.max(entry.shape.reach());
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
@@ -2828,6 +2855,8 @@ fn with_objects<R>(f: impl FnOnce(&mut Objects) -> R) -> R {
 /// [`serves`] answers without a lock.
 static ANY_FED: AtomicBool = AtomicBool::new(false);
 
+/// The lock mode the title's texture-lock record +60 calls read (the lock
+/// path never passes it to Map).
 const READ_LOCK: u8 = 1;
 
 thread_local! {
@@ -2837,6 +2866,8 @@ thread_local! {
     static UNLOCKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+/// The calling thread enters the title's texture unlock with a lock of
+/// `mode` (lock record +60: 1 read, 2 write, 3 read-write, 4 discard,
 /// 5 no-overwrite), or (`None`) has left it. The Unmap it makes takes the
 /// mode ([`object_unmapped`]).
 pub fn unlocking(mode: Option<u8>) {
@@ -3398,6 +3429,8 @@ fn stated(address: u64, fill: Fill, from: u32) {
 }
 
 /// The video player wrote back the set `set` of `player`
+/// (the video decoder's frame-plane writeback, at the end of frame decode
+/// after the decode was waited for): `planes` are
 /// its present planes, (index in the set, pointer in window A). Each plane
 /// is read whole at its window-B address, where the title created its
 /// texture, and detiled into upload memory for every title texture there
@@ -4470,6 +4503,7 @@ pub mod mips {
         /// `g_mem_stream_starved` (u8), `g_mem_stream_pressure` (u8),
         /// `g_mem_stream_pressure_reserve` (u64 bytes),
         /// `g_mem_stream_pool_used` (u64 bytes), `g_mem_stream_pool_budget`
+        /// (u64 bytes), frame step in ms (u32).
         pub starved: usize,
         pub pressure: usize,
         pub reserve: usize,
@@ -4483,6 +4517,7 @@ pub mod mips {
         pub view: usize,
         pub scales: usize,
         pub mip_bias: usize,
+        /// The streaming motion state (updated per tick):
         /// +0x10 the speed (f32), +0x1D the byte that lets a rising band
         /// be lowered at speed, +0x30 the speed it is lowered from (f32).
         pub motion: usize,
@@ -4532,6 +4567,7 @@ pub mod mips {
         reversals: u32,
         reversals_all: u64,
         /// The texture's width, height, format (the title's code) and
+        /// levels, from its title texture descriptor at the last swap-in.
         shape: (u16, u16, u8, u8),
     }
 
@@ -4555,6 +4591,7 @@ pub mod mips {
     #[derive(Clone, Copy)]
     #[repr(usize)]
     enum N {
+        /// Mip job entry additions: asked; added, refused for the job's
         /// pages, refused for its ring; asks for more levels than the
         /// slot's last queued, for fewer.
         Asked,
@@ -4563,6 +4600,7 @@ pub mod mips {
         AskRing,
         AskMore,
         AskFewer,
+        /// Mip request eligibility checks: calls; refusals unforced by the
         /// fresh-load limit, the entry limit, the page limit, one job per
         /// texture; refusals with force (one job per texture).
         Eligible,
@@ -4582,6 +4620,8 @@ pub mod mips {
         LowerCalls,
         LowerShortfall,
         LowerSaved,
+        /// Live streaming handle releases during record expiry (a record timed
+        /// out); elsewhere; streaming record initializations (records made).
         Expired,
         ReleasedElsewhere,
         RecordsMade,
@@ -4609,6 +4649,7 @@ pub mod mips {
         C[n as usize].fetch_add(v, Relaxed);
     }
 
+    /// A mip job entry add for `(job, texinfo, target, prio)` returned
     /// `outcome`; `queued` is the slot's +13 byte before the call.
     pub fn asked(texinfo: usize, target: u8, queued: u8, outcome: u32) {
         add(N::Asked, 1);
@@ -4631,6 +4672,7 @@ pub mod mips {
         with_slot(index, |s| s.note(frame, '?', target));
     }
 
+    /// The slot's +13 byte (last queued), before a mip job entry add.
     pub fn queued(texinfo: usize) -> u8 {
         let Some(at) = AT.get() else { return 0 };
         // SAFETY: the title's texinfo, alive through its own call.
@@ -4638,6 +4680,7 @@ pub mod mips {
         slot(at, index).map_or(0, |s| s.2)
     }
 
+    /// A mip request eligibility check for `(class, slot, job, target, force)`
     /// returned `passed`.
     pub fn eligible(class: u32, index: u16, job: usize, target: u8, force: bool, passed: bool) {
         add(N::Eligible, 1);
@@ -4678,6 +4721,7 @@ pub mod mips {
         let index = unsafe { read::<u16>(texinfo + 6) };
         let Some((texture, _, _, _)) = slot(at, index) else { return };
         // SAFETY: the slot's texture object (checked non-null), whose
+        // title texture descriptor is at +0x38.
         let shape = (texture != 0).then(|| unsafe {
             let d = texture + 0x38;
             (read::<u16>(d), read::<u16>(d + 2), read::<u8>(d + 7), read::<u8>(d + 10))
@@ -4728,6 +4772,7 @@ pub mod mips {
         static EXPIRING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
+    /// The calling thread enters (true) or leaves streaming record expiry.
     pub fn expiring(entering: bool) {
         EXPIRING.set(if entering { EXPIRING.get() + 1 } else { EXPIRING.get().saturating_sub(1) });
     }
@@ -4737,6 +4782,7 @@ pub mod mips {
         add(if EXPIRING.get() > 0 { N::Expired } else { N::ReleasedElsewhere }, 1);
     }
 
+    /// A streaming record was initialized.
     pub fn record_made() {
         add(N::RecordsMade, 1);
     }
@@ -4883,5 +4929,23 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::meeting_of;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_wide_entry_holding_a_smaller_one_is_found() {
+        // A at 0x0 is 64 KiB; B at 0x1000 is 256 bytes, inside A.
+        let entries: BTreeMap<u64, u64> = [(0x0, 0x1_0000), (0x1000, 0x100)].into();
+        let meets = |from: u64, to: u64| move |a: u64, len: &u64| a < to && a + len > from;
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x8000, 0x8100, meets(0x8000, 0x8100)), vec![0x0]);
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x1080, 0x1090, meets(0x1080, 0x1090)), vec![0x0, 0x1000]);
+        // Past both, and an entry starting in the range.
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x2_0000, 0x2_0010, meets(0x2_0000, 0x2_0010)), Vec::<u64>::new());
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x800, 0x1001, meets(0x800, 0x1001)), vec![0x0, 0x1000]);
     }
 }

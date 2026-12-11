@@ -88,11 +88,16 @@
     // The tessellation's compute pass: the mesh dispatch record it writes.
     //
     // A mesh dispatch of the console has one dimension. Its indirect signature is a single
+    // mesh argument of 12 bytes (the title's command signature), its direct call is
+    // always (x, 1, 1) (in its direct mesh dispatch), and the console's mesh programs
     // read the group's x alone: a record means x groups whatever its second and third
     // dwords hold. On the host the same 12 bytes are the three counts of `DispatchMesh`, and
     // the dispatch runs x * y * z groups. The host reads the record itself, so the rule
     // "x groups" can be kept only where a record is written. Every writer of mesh records
+    // stores (x, 1, 1) (the batch cull's arguments; the frame heap's defaults, a constant of
+    // the title) but this program: at 0x24c it stores v[4:7] = (the groups of
     // the three chunk sizes summed at 0x224, 0, 0, 0), the record the tessellated draw pass
+    // executes, which on the host is a dispatch of x * 0 * 0 groups: every
     // tessellated draw empty.
     //
     // The replacement stores (x, 1, 1, 0): the two moves of 0 into v5 and v6 at 0x1c4 and

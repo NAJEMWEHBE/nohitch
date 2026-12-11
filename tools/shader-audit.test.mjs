@@ -8,6 +8,12 @@ import { auditShadersDir } from './shader-audit.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_SHADERS = path.resolve(__dirname, '..', 'shaders', 'replace');
+const INVENTORY_JSON = path.resolve(__dirname, '..', 'app', 'src', 'data', 'shaderInventory.json');
+
+function withoutGeneratedAt(report) {
+  const { generatedAt: _ignored, ...rest } = report;
+  return rest;
+}
 
 // A small RGB9E5 pack written for these tests (no title code): three biased channels, each
 // declared `precise`, packed with the shared-exponent shifts and a 9-bit mask.
@@ -39,13 +45,35 @@ function auditOne(name, text) {
 test('passes on the real shaders/replace inventory', () => {
   const report = auditShadersDir(REAL_SHADERS);
   assert.equal(report.ok, true);
+  assert.equal(report.totalShaders, 7);
   assert.equal(report.precisionFaults, 0);
   assert.equal(report.rootSigViolations, 0);
   assert.equal(report.orphanCompanions.length, 0);
+  assert.ok(report.totalPreciseQualifiers > 640);
   assert.equal(
     report.hardcodedNvNullCount,
     0,
+    'all 7 shaders use unified NOHITCH_NULL_SLOT macro (zero hardcoded 999999u)'
   );
+});
+
+test('committed app/src/data/shaderInventory.json matches live shaders/replace inventory', () => {
+  const committed = JSON.parse(fs.readFileSync(INVENTORY_JSON, 'utf8'));
+  const live = auditShadersDir(REAL_SHADERS);
+  assert.deepEqual(
+    withoutGeneratedAt(committed),
+    withoutGeneratedAt(live),
+    'app/src/data/shaderInventory.json is stale — regenerate with: node tools/shader-audit.mjs --out app/src/data/shaderInventory.json'
+  );
+});
+
+test('control: shader byte counts are line-ending independent (CRLF matches LF)', () => {
+  const lf = rgb9e5Shader('511u');
+  const crlf = lf.replace(/\n/g, '\r\n');
+  const rLf = auditOne('0000000000000004.compute.hlsl', lf);
+  const rCrlf = auditOne('0000000000000004.compute.hlsl', crlf);
+  assert.equal(rCrlf.items[0].bytes, rLf.items[0].bytes);
+  assert.equal(rCrlf.items[0].lines, rLf.items[0].lines);
 });
 
 test('control: an RGB9E5 pack whose biased channels are all precise is verified', () => {
@@ -165,9 +193,10 @@ test('RGB9E5: inputs declared apart from their value, or not found at all, are n
   assert.equal(missing.items[0].unresolvedRgb9e5Inputs, 1);
 });
 
-test('the real 12-shader inventory has zero precision faults under the statement-based check', () => {
+test('the real 7-shader inventory has zero precision faults under the statement-based check', () => {
   const report = auditShadersDir(REAL_SHADERS);
+  assert.equal(report.totalShaders, 7);
   assert.equal(report.items.filter((i) => i.hasRgb9e5).length, 0);
-  assert.equal(report.items.filter((i) => i.precisionGuardStatus === 'guarded').length, 11);
+  assert.equal(report.items.filter((i) => i.precisionGuardStatus === 'guarded').length, 6);
   assert.equal(report.precisionFaults, 0);
 });

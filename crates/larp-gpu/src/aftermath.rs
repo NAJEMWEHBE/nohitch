@@ -154,6 +154,16 @@ fn said(result: u32) -> String {
     if name.is_empty() { format!("result {result:#x}") } else { format!("{name} (result {result:#x})") }
 }
 
+/// The library's path: in the folder `named` (`LARP_AFTERMATH_PATH`), else
+/// beside the program (`beside`, its folder). Always absolute: a bare name
+/// would have the loader search the working folder and `PATH` too.
+fn library_path(named: Option<std::ffi::OsString>, beside: Option<&std::path::Path>) -> Option<PathBuf> {
+    match named.filter(|v| !v.is_empty()) {
+        Some(dir) => std::path::absolute(PathBuf::from(dir).join(DLL)).ok(),
+        None => beside.map(|dir| dir.join(DLL)),
+    }
+}
+
 /// Loads the library and enables crash dumps, if the switch is set; says
 /// why not. Before the host device is made: the library takes no device
 /// made earlier.
@@ -163,9 +173,10 @@ pub(crate) fn enable() {
         tracing::warn!(folder = %folder.display(), %error, "Aftermath: the dumps' folder cannot be made; off");
         return;
     }
-    let path = match std::env::var_os("LARP_AFTERMATH_PATH").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join(DLL),
-        None => PathBuf::from(DLL),
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
+    let Some(path) = library_path(std::env::var_os("LARP_AFTERMATH_PATH"), beside.as_deref()) else {
+        tracing::warn!("Aftermath: the program's own folder is unknown and LARP_AFTERMATH_PATH is unset; off");
+        return;
     };
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // SAFETY: a null-terminated path.
@@ -405,4 +416,24 @@ unsafe extern "C" fn on_description(add: AddDescription, _user: *mut c_void) {
     // SAFETY: the library's function, called on this thread before the
     // callback returns, as it asks.
     unsafe { add(KEY_APPLICATION, c"larp".as_ptr()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DLL, library_path};
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_library_is_looked_for_by_absolute_path_only() {
+        let beside = PathBuf::from(r"C:\nohitch");
+        // No folder named: beside the program, never the search path.
+        assert_eq!(library_path(None, Some(beside.as_path())), Some(beside.join(DLL)));
+        assert_eq!(library_path(None, None), None);
+        // A relative folder is made absolute.
+        let named = library_path(Some("aftermath".into()), Some(beside.as_path())).unwrap();
+        assert!(named.is_absolute(), "{}", named.display());
+        assert!(named.ends_with(PathBuf::from("aftermath").join(DLL)), "{}", named.display());
+        // An absolute folder is kept.
+        assert_eq!(library_path(Some(r"D:\nv".into()), None), Some(PathBuf::from(r"D:\nv").join(DLL)));
+    }
 }
