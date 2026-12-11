@@ -16,7 +16,7 @@ NoHitch is a clean-room repository containing zero copyrighted game files, encry
 - **DXGI Hardware Probes:** **0/5** tiers with a saved live DXGI probe result in the repo.
 - **Unit-Test-Only Tiers:** **1/5** tier covered by automated unit tests only.
 - **Pending Physical Silicon:** **4/5** tiers (`NVIDIA RTX 40 / 50 (Ada / Blackwell)`, `NVIDIA RTX 20 / 30 (Turing / Ampere)`, `AMD Radeon RDNA 2 / 3 / 4 (RX 6000 / 7000 / 9000)`, `Intel Arc A / B Series (Alchemist / Battlemage)`) explicitly marked `pending-hardware` until physical hardware reports arrive.
-- **Title Compatibility Registry:** **0 titles tested** in this clean-room repository (zero copyrighted game titles tested yet).
+- **Title Compatibility Registry:** **0 registry entries** in this clean-room repository (zero copyrighted game titles tested yet).
 
 ---
 
