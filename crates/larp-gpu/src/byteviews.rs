@@ -101,11 +101,23 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Whether a view by element of `count` elements of `element` bytes from
+/// element `first` ends within a buffer's first 4 GiB, as Microsoft's
+/// runtime requires of a view not made by byte offset.
+fn legacy_view_fits(first: u64, count: u32, element: u64) -> bool {
+    first
+        .checked_add(u64::from(count))
+        .and_then(|end| end.checked_mul(element))
+        .is_some_and(|end| end <= 1 << 32)
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
+/// refuses by byte offset, and one by element ending past the buffer's
+/// first 4 GiB (which the runtime answers by removing the device), leave
+/// the slot as it was, said once.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -114,6 +126,21 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if element > 0 && !legacy_view_fits(view.FirstElement, view.NumElements, element) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    first = view.FirstElement,
+                    elements = view.NumElements,
+                    element,
+                    "buffer view by element: ends past the buffer's first 4 GiB, which the host refuses by removing \
+                     the device; its slot is left as it was (said once)"
+                );
+            });
+            return;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
@@ -148,5 +175,24 @@ pub(crate) fn srv(
                 "buffer view by byte offset: refused, its slot is left as it was"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_view_fits;
+
+    #[test]
+    fn a_legacy_view_must_end_within_the_first_4_gib() {
+        assert!(legacy_view_fits(0, 1 << 30, 4), "ending exactly at 4 GiB");
+        assert!(legacy_view_fits(16, 4, 16));
+        assert!(!legacy_view_fits(1, 1 << 30, 4), "ending 4 bytes past 4 GiB");
+        assert!(!legacy_view_fits((1 << 32) / 16, 1, 16), "starting at 4 GiB");
+    }
+
+    #[test]
+    fn a_huge_first_element_does_not_wrap_into_range() {
+        assert!(!legacy_view_fits(u64::MAX, 1, 4));
+        assert!(!legacy_view_fits(u64::MAX / 4 + 1, 0, 4));
     }
 }
