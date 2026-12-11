@@ -13,7 +13,9 @@ import {
   shouldAutoOpenQuickGuide,
   type GuideStorage,
 } from '../src/contracts/quickGuide';
+import { recommendForHost } from '../src/contracts/autoDetect';
 import { DECK_CHOICES_STORAGE_KEY } from '../src/contracts/deckChoices';
+import { applyTicked } from '../src/contracts/setupSheet';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 import { evaluatePreflightChecks } from '../src/services/telemetryFeed';
 import type { HostProbeReport } from '../src/services/tauriBridge';
@@ -21,9 +23,10 @@ import {
   PREFLIGHT_PREVIEW_MESSAGE,
   QuickGuidePanel,
   QuickGuideView,
-  TARGET_FPS_VRR_NOTE,
-  attachQuickGuideModalBehavior,
+  applyQuickGuideRecommendation,
+  attachQuickGuideEscapeListener,
   executeQuickGuidePreflightCheck,
+  focusQuickGuideModal,
   type ModalKeyEvent,
   type PreflightFeedbackState,
   type QuickGuideViewProps,
@@ -208,30 +211,41 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
     expect(applied.summary).toMatch(/Applied \d+ of 7/);
   });
 
-  it('reproduces RTX + 144 Hz + default 60-fps-locked without unapplied FPS promises or raw dlss_sr', () => {
+  it('reproduces RTX 4090 + 144 Hz + default 60-fps-locked BEFORE and AFTER apply(), plus all-matched VRR=yes', () => {
+    const rtx4090Probe: HostProbeReport = {
+      ...sampleProbe,
+      adapter_name: 'Example GeForce RTX 4090',
+      dedicated_vram_mb: 24 * 1024,
+      display_refresh_hz: 144,
+      total_ram_mb: 32 * 1024,
+    };
     const current = { profile: { ...STOCK_PROFILES[1] }, overrides: {} };
-    const bundle = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx');
+    const bundle = computeQuickGuideRecommendation(rtx4090Probe, current, [], 'nvidia-rtx');
     expect(bundle.vrrMatters).toBe(true);
     expect(bundle.targetFpsWaitingOnVrr).toBe(true);
     expect(bundle.ticked).not.toContain('target-fps');
+    expect(bundle.ticked).not.toContain('frame-generation');
     expect(bundle.ticked.length).toBeGreaterThan(0);
+    expect(bundle.deferredRows.map((r) => r.id)).toEqual(
+      expect.arrayContaining(['frame-generation', 'target-fps'])
+    );
 
     const basePanelProps = {
       variant: 'modal' as const,
       initialStep: 1,
       isLiveDesktop: true,
       paused: false,
-      hostProbe: sampleProbe,
+      hostProbe: rtx4090Probe,
       currentSettings: current,
       touchedSettings: [] as const,
       hardwareTier: 'nvidia-rtx' as const,
       titleExe: '',
       preflightVerdict: 'READY' as const,
       preflightChecks: [{ id: 'c1', label: 'Host', status: 'pass' as const, detail: 'ok' }],
-      onRunProbe: async () => sampleProbe,
+      onRunProbe: async () => rtx4090Probe,
       onApplyAutoDetect: () => {},
       onPickTitle: async () => null,
-      onRunPreflight: async () => sampleProbe,
+      onRunPreflight: async () => rtx4090Probe,
       onOpenPreflightTab: () => {},
       onOpenAllSettingsTab: () => {},
       onOpenCompactPlay: () => {},
@@ -244,9 +258,12 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
     expect(html).not.toContain('70 FPS');
     // (b) Never exposes raw internal upscaler id
     expect(html).not.toContain('dlss_sr');
-    expect(html).toContain(TARGET_FPS_VRR_NOTE);
+    // (c) Names BOTH deferred rows and mentions G-SYNC / FreeSync
+    expect(html).toContain('Frame generation');
+    expect(html).toContain('Target FPS');
+    expect(html).toContain('G-SYNC / FreeSync');
 
-    // (c) Every setting named in the Apply preview actually changes when apply() runs
+    // (d) Every setting named in the Apply preview actually changes when apply() runs
     const applied = bundle.apply();
     expect(applied.applied).toEqual(bundle.ticked);
     for (const row of bundle.tickedRows) {
@@ -254,7 +271,21 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
       expect(html).toContain(row.recommended);
     }
 
-    // After applying, button clearly distinguishes Target FPS waiting on All Settings from "Settings already match"
+    // AFTER apply(): remaining !same rows (frame-generation + target-fps) are both listed in deferredRows
+    const afterBundle = computeQuickGuideRecommendation(
+      rtx4090Probe,
+      applied.state,
+      applied.touched,
+      'nvidia-rtx'
+    );
+    expect(afterBundle.tickedRows).toEqual([]);
+    const remainingDiffIds = afterBundle.rows.filter((r) => !r.same).map((r) => r.id);
+    expect(afterBundle.deferredRows.map((r) => r.id)).toEqual(remainingDiffIds);
+    expect(afterBundle.deferredRows.map((r) => r.id)).toEqual(
+      expect.arrayContaining(['frame-generation', 'target-fps'])
+    );
+    expect(afterBundle.allRowsMatch).toBe(false);
+
     const afterHtml = renderToStaticMarkup(
       createElement(QuickGuidePanel, {
         ...basePanelProps,
@@ -262,33 +293,45 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
         touchedSettings: applied.touched,
       })
     );
-    expect(afterHtml).not.toContain('Settings already match');
-    expect(afterHtml).toContain('Target FPS waits on All Settings');
-    expect(afterHtml).toContain(TARGET_FPS_VRR_NOTE);
+    expect(afterHtml).toContain('Review remaining in All Settings');
+    expect(afterHtml).toContain('Frame generation');
+    expect(afterHtml).toContain('Target FPS');
+    expect(afterHtml).toContain('G-SYNC / FreeSync');
+    expect(afterHtml).not.toMatch(/already match/i);
 
-    // When VRR does not change the target (safe fallback / unconfirmed GPU) and every row matches,
-    // "Settings already match" IS shown without the VRR note.
-    const fallbackProbe: HostProbeReport = {
-      ...sampleProbe,
-      adapter_name: 'Microsoft Basic Render Driver',
-      vendor_id: 0x1414,
-      vendor_profile: 'unknown',
-      dedicated_vram_mb: 0,
-      dxr_tier: 'None',
-    };
-    const matchedBundle = computeQuickGuideRecommendation(fallbackProbe, current, [], 'nvidia-rtx');
-    expect(matchedBundle.vrrMatters).toBe(false);
-    const matchedApplied = matchedBundle.apply();
-    const fullyMatchedHtml = renderToStaticMarkup(
+    // ALL ROWS ALREADY MATCH on RTX 4090 + 144 Hz (after applying VRR = yes settings):
+    // tickedRows and deferredRows are BOTH empty, and NO VRR/All Settings waiting note is shown!
+    const vrrYesRec = recommendForHost(rtx4090Probe, { bias: 'balanced', vrr: 'yes' });
+    const vrrYesApplied = applyTicked(
+      current,
+      vrrYesRec,
+      ['upscaler', 'upscaler-quality', 'frame-generation', 'target-fps', 'compile-workers', 'subrender-workers', 'dred'],
+      [],
+      'nvidia-rtx'
+    );
+    const allMatchBundle = computeQuickGuideRecommendation(
+      rtx4090Probe,
+      vrrYesApplied.state,
+      vrrYesApplied.touched,
+      'nvidia-rtx'
+    );
+    expect(allMatchBundle.tickedRows).toEqual([]);
+    expect(allMatchBundle.deferredRows).toEqual([]);
+    expect(allMatchBundle.allRowsMatch).toBe(true);
+    expect(allMatchBundle.targetFpsWaitingOnVrr).toBe(false);
+
+    const allMatchHtml = renderToStaticMarkup(
       createElement(QuickGuidePanel, {
         ...basePanelProps,
-        hostProbe: fallbackProbe,
-        currentSettings: matchedApplied.state,
-        touchedSettings: matchedApplied.touched,
+        currentSettings: vrrYesApplied.state,
+        touchedSettings: vrrYesApplied.touched,
       })
     );
-    expect(fullyMatchedHtml).toContain('Settings already match');
-    expect(fullyMatchedHtml).not.toContain(TARGET_FPS_VRR_NOTE);
+    expect(allMatchHtml).toContain('Settings already match');
+    expect(allMatchHtml).toContain('All balanced settings already match your hardware.');
+    expect(allMatchHtml).not.toContain('until you answer');
+    expect(allMatchHtml).not.toContain('waits on All Settings');
+    expect(allMatchHtml).not.toContain('Review remaining in All Settings');
   });
 });
 
@@ -516,7 +559,7 @@ describe('QuickGuidePanel interactive actions (every control wired and verified)
     expect(fixesOpen).toBe(false);
   });
 
-  it('Modal dismiss: Skip, × (Close), and Escape focus the dialog, invoke onDismiss, and persist seen key', () => {
+  it('Modal dismiss: Skip, × (Close), focus-once on open, and Escape via latest onDismissRef across 60 Hz renders', () => {
     const store = memoryStorage();
     const onDismiss = vi.fn(() => markQuickGuideSeen(store));
 
@@ -528,27 +571,68 @@ describe('QuickGuidePanel interactive actions (every control wired and verified)
     clickButton(modalTree, 'Close Quick Guide');
     expect(onDismiss).toHaveBeenCalledTimes(2);
 
-    // Focus on open + Escape keydown
+    // Focus runs ONCE on modal open and Escape listener stays attached across 60 Hz onDismiss updates
     const focus = vi.fn();
     const listeners: Array<(e: ModalKeyEvent) => void> = [];
-    const fakeWindow = {
-      addEventListener: (_type: 'keydown', fn: (e: ModalKeyEvent) => void) => listeners.push(fn),
-      removeEventListener: (_type: 'keydown', fn: (e: ModalKeyEvent) => void) => {
-        const idx = listeners.indexOf(fn);
-        if (idx >= 0) listeners.splice(idx, 1);
-      },
-    };
-    const cleanup = attachQuickGuideModalBehavior({ focus }, fakeWindow, onDismiss);
+    const addSpy = vi.fn((_type: 'keydown', fn: (e: ModalKeyEvent) => void) => listeners.push(fn));
+    const removeSpy = vi.fn((_type: 'keydown', fn: (e: ModalKeyEvent) => void) => {
+      const idx = listeners.indexOf(fn);
+      if (idx >= 0) listeners.splice(idx, 1);
+    });
+    const fakeWindow = { addEventListener: addSpy, removeEventListener: removeSpy };
+
+    const onDismissRef: { current: (() => void) | undefined } = { current: onDismiss };
+    focusQuickGuideModal({ focus });
+    const cleanup = attachQuickGuideEscapeListener(fakeWindow, () => onDismissRef.current);
+
+    // Simulate 60 parent re-renders recreating onDismiss every tick:
+    // focus() is NEVER re-called and keydown listener is NOT detached/re-attached.
+    let latestDismiss = onDismiss;
+    for (let tick = 0; tick < 60; tick += 1) {
+      latestDismiss = vi.fn(() => markQuickGuideSeen(store));
+      onDismissRef.current = latestDismiss;
+    }
     expect(focus).toHaveBeenCalledTimes(1);
+    expect(addSpy).toHaveBeenCalledTimes(1);
     expect(listeners).toHaveLength(1);
 
+    // Non-Escape key does nothing
+    const otherPrevent = vi.fn();
+    listeners[0]({ key: 'Tab', preventDefault: otherPrevent });
+    expect(otherPrevent).not.toHaveBeenCalled();
+    expect(latestDismiss).not.toHaveBeenCalled();
+
+    // Pressing Escape invokes the LATEST onDismissRef.current
     const preventDefault = vi.fn();
     listeners[0]({ key: 'Escape', preventDefault });
     expect(preventDefault).toHaveBeenCalledTimes(1);
-    expect(onDismiss).toHaveBeenCalledTimes(3);
+    expect(latestDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledTimes(2);
 
     cleanup();
+    expect(removeSpy).toHaveBeenCalledTimes(1);
     expect(listeners).toHaveLength(0);
+  });
+
+  it('Container helpers: applyQuickGuideRecommendation and executeQuickGuidePreflightCheck wire real state cleanly', async () => {
+    const current = {
+      profile: { ...STOCK_PROFILES[0], compileWorkersCap: 2, upscalerMode: 'native' as const },
+      overrides: {},
+    };
+    const bundle = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx');
+    const onApplyAutoDetect = vi.fn();
+    const summary = applyQuickGuideRecommendation(bundle, sampleProbe, onApplyAutoDetect);
+    expect(onApplyAutoDetect).toHaveBeenCalledTimes(1);
+    const [appliedResult, passedProbe] = onApplyAutoDetect.mock.calls[0];
+    expect(passedProbe).toBe(sampleProbe);
+    expect(appliedResult.applied).toEqual(bundle.ticked);
+    expect(summary).toBe(appliedResult.summary);
+
+    const desktopCheck = await executeQuickGuidePreflightCheck(async () => sampleProbe);
+    expect(desktopCheck).toEqual({ report: sampleProbe, feedback: 'checked' });
+
+    const previewCheck = await executeQuickGuidePreflightCheck(async () => null);
+    expect(previewCheck).toEqual({ report: null, feedback: 'preview' });
   });
 
   it('Tab page variant offers Skip to Compact Play and invokes onOpenCompactPlay', () => {
@@ -583,13 +667,18 @@ describe('QuickGuidePanel and QuickGuideIllustration rendering & honesty checks'
     onDismiss: noop,
   };
 
-  it('renders modal variant with accessible dialog semantics and focusable container', () => {
+  it('renders modal variant with accessible dialog semantics and page variant without modal attributes', () => {
     const html = renderToStaticMarkup(createElement(QuickGuidePanel, baseProps));
     expect(html).toContain('role="dialog"');
     expect(html).toContain('aria-modal="true"');
     expect(html).toContain('tabindex="-1"');
     expect(html).toContain('Check my folder');
     expect(html).toContain('Safe folder');
+
+    const pageHtml = renderToStaticMarkup(createElement(QuickGuidePanel, { ...baseProps, variant: 'page' }));
+    expect(pageHtml).not.toContain('role="dialog"');
+    expect(pageHtml).not.toContain('aria-modal="true"');
+    expect(pageHtml).toContain('Skip to Compact Play');
   });
 
   it('keeps all 5 cards honest across modal & page variants (no 0 Hz, no zero-overhead, no raw dlss_sr)', () => {

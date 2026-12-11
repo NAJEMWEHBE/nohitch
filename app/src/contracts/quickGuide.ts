@@ -45,11 +45,20 @@ export interface FolderStatusView {
   detail: string;
 }
 
+export interface QuickGuideDeferredRow {
+  id: LaunchSettingId;
+  label: string;
+  now: string;
+  recommended: string;
+  userSet: boolean;
+}
+
 export interface QuickGuideRecommendationBundle {
   rec: AutoDetectResult;
   rows: SheetRow[];
   ticked: LaunchSettingId[];
   tickedRows: SheetRow[];
+  deferredRows: QuickGuideDeferredRow[];
   vrrMatters: boolean;
   targetFpsWaitingOnVrr: boolean;
   allRowsMatch: boolean;
@@ -269,15 +278,24 @@ export function computeQuickGuideRecommendation(
   const vrrAnswered = !vrrMatters;
   const ticked = defaultTicks(rows, { vrrAnswered });
   const tickedRows = rows.filter((r) => ticked.includes(r.id));
-  const targetFpsRow = rows.find((r) => r.id === 'target-fps');
+  const deferredRows: QuickGuideDeferredRow[] = rows
+    .filter((r) => !r.same && !ticked.includes(r.id))
+    .map((r) => ({
+      id: r.id,
+      label: r.label,
+      now: formatQuickGuideRowValue(r, 'now'),
+      recommended: formatQuickGuideRowValue(r, 'recommended'),
+      userSet: r.userSet,
+    }));
   const targetFpsWaitingOnVrr =
-    vrrMatters && !ticked.includes('target-fps') && targetFpsRow !== undefined && !targetFpsRow.userSet;
-  const allRowsMatch = rows.every((r) => r.same) && !targetFpsWaitingOnVrr;
+    vrrMatters && deferredRows.some((r) => r.id === 'target-fps' && !r.userSet);
+  const allRowsMatch = tickedRows.length === 0 && deferredRows.length === 0;
   return {
     rec,
     rows,
     ticked,
     tickedRows,
+    deferredRows,
     vrrMatters,
     targetFpsWaitingOnVrr,
     allRowsMatch,

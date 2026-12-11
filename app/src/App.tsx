@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import rawShaderInventory from './data/shaderInventory.json';
 import {
   STOCK_PROFILES,
@@ -329,14 +329,14 @@ export function App() {
     };
   }, [manualPaused, hiddenPaused, launchState, activeProfile, isLiveDesktop]);
 
-  const dismissWelcomeGuide = () => {
+  const dismissWelcomeGuide = useCallback(() => {
     try {
       markQuickGuideSeen(window.localStorage);
     } catch {
       // Storage blocked: dismissal still applies to this session.
     }
     setShowWelcomeGuide(false);
-  };
+  }, []);
 
   const applyAutoDetectResult = (result: ApplyResult, probe?: HostProbeReport | null) => {
     setHardwareTier(result.vendor);

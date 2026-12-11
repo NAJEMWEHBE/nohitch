@@ -264,7 +264,12 @@ export function evaluatePreflightChecks(
     {
       id: 'install-folder',
       label: 'Install Folder Safety',
-      status: hostProbe && hostProbe.install_dir_safe === false ? 'check' : 'pass',
+      status:
+        hostProbe && hostProbe.install_dir_safe === false
+          ? 'check'
+          : hostProbe && hostProbe.install_dir_safe === true
+            ? 'pass'
+            : 'unchecked',
       detail:
         hostProbe && hostProbe.install_dir_safe === false
           ? hostProbe.install_dir_warning?.trim() ||

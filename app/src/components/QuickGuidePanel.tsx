@@ -18,9 +18,6 @@ import { QuickGuideIllustration } from './QuickGuideIllustrations';
 export const PREFLIGHT_PREVIEW_MESSAGE =
   'Preview mode — desktop host checks run only in the NoHitch Control Deck desktop app.';
 
-export const TARGET_FPS_VRR_NOTE =
-  'Target FPS stays untouched until you answer G-SYNC / FreeSync in All Settings.';
-
 export interface QuickGuidePanelProps {
   variant: 'modal' | 'page';
   initialStep?: number;
@@ -61,24 +58,44 @@ export interface FocusableElement {
 }
 
 /**
- * Moves keyboard focus into the modal dialog container on open and closes the modal on Escape.
- * Returns a cleanup callback that detaches the keydown listener.
+ * Moves keyboard focus into the modal dialog container once when opened.
  */
-export function attachQuickGuideModalBehavior(
-  dialogEl: FocusableElement | null,
-  targetWindow: ModalEventTarget | null,
-  onDismiss?: () => void
-): () => void {
+export function focusQuickGuideModal(dialogEl: FocusableElement | null): void {
   dialogEl?.focus();
-  if (!targetWindow || !onDismiss) return () => {};
+}
+
+/**
+ * Attaches an Escape keydown listener backed by a ref getter so 60 Hz parent re-renders
+ * never detach/re-attach the listener or steal focus back to the dialog container.
+ */
+export function attachQuickGuideEscapeListener(
+  targetWindow: ModalEventTarget | null,
+  getOnDismiss: () => (() => void) | undefined
+): () => void {
+  if (!targetWindow) return () => {};
   const onKeyDown = (e: ModalKeyEvent) => {
     if (e.key === 'Escape') {
+      const dismiss = getOnDismiss();
+      if (!dismiss) return;
       e.preventDefault();
-      onDismiss();
+      dismiss();
     }
   };
   targetWindow.addEventListener('keydown', onKeyDown);
   return () => targetWindow.removeEventListener('keydown', onKeyDown);
+}
+
+/**
+ * Runs Card 2's balanced recommendation apply pipeline, notifies the parent, and returns the summary.
+ */
+export function applyQuickGuideRecommendation(
+  recommendation: Pick<QuickGuideRecommendationBundle, 'apply'>,
+  activeProbe: HostProbeReport | null,
+  onApplyAutoDetect: (result: ApplyResult, probe: HostProbeReport | null) => void
+): string {
+  const result = recommendation.apply();
+  onApplyAutoDetect(result, activeProbe);
+  return result.summary;
 }
 
 /**
@@ -144,13 +161,14 @@ export function QuickGuideView(p: QuickGuideViewProps) {
     p.activeProbe && p.activeProbe.display_refresh_hz > 0 ? p.activeProbe.display_refresh_hz : null;
 
   const hasHardwareView = p.hwSnapshot !== null || p.gpuChecked;
+  const deferredLabels = p.recommendation.deferredRows.map((row) => row.label).join(', ');
+  const deferredMentionsVrr =
+    p.recommendation.vrrMatters && p.recommendation.deferredRows.some((row) => row.id === 'target-fps');
   const applyButtonLabel =
-    hasHardwareView && p.recommendation.ticked.length === 0
-      ? p.recommendation.targetFpsWaitingOnVrr
-        ? 'Target FPS waits on All Settings'
-        : p.recommendation.allRowsMatch
-          ? 'Settings already match'
-          : 'Remaining settings are hand-set'
+    hasHardwareView && p.recommendation.tickedRows.length === 0
+      ? p.recommendation.deferredRows.length === 0
+        ? 'Settings already match'
+        : 'Review remaining in All Settings'
       : 'Apply recommended settings';
 
   const content = (
@@ -308,18 +326,22 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                           </li>
                         ))}
                       </ul>
+                      {p.recommendation.deferredRows.length > 0 && (
+                        <div className="qg-rec-note">
+                          {deferredMentionsVrr
+                            ? `Untouched here (${deferredLabels}): confirm G-SYNC / FreeSync in All Settings to review or apply them.`
+                            : `Untouched here (${deferredLabels}): review in All Settings.`}
+                        </div>
+                      )}
                     </>
-                  ) : p.recommendation.targetFpsWaitingOnVrr ? (
-                    <span>
-                      Other balanced settings already match — open All Settings to set your G-SYNC / FreeSync preference.
-                    </span>
-                  ) : p.recommendation.allRowsMatch ? (
-                    <span>Your current settings already match the balanced recommendation.</span>
+                  ) : p.recommendation.deferredRows.length === 0 ? (
+                    <span>All balanced settings already match your hardware.</span>
                   ) : (
-                    <span>No automatic changes queued — remaining differences were set by hand in All Settings.</span>
-                  )}
-                  {p.recommendation.targetFpsWaitingOnVrr && (
-                    <div className="qg-rec-note">{TARGET_FPS_VRR_NOTE}</div>
+                    <span>
+                      {deferredMentionsVrr
+                        ? `Remaining settings untouched here: ${deferredLabels}. Open All Settings to confirm G-SYNC / FreeSync and review or apply them.`
+                        : `Remaining settings untouched here: ${deferredLabels}. Open All Settings to review or apply them.`}
+                    </span>
                   )}
                 </div>
               )}
@@ -574,18 +596,25 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
   const [preflightFeedback, setPreflightFeedback] = useState<PreflightFeedbackState>('none');
   const [fixesOpen, setFixesOpen] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onDismissRef = useRef(props.onDismiss);
+  onDismissRef.current = props.onDismiss;
 
   const activeProbe = props.hostProbe ?? localProbe;
 
-  // Move focus into the modal dialog on open and allow Escape to dismiss cleanly.
+  // Focus the modal dialog ONCE when opened — never on subsequent 60 Hz parent re-renders.
   useEffect(() => {
     if (props.variant !== 'modal') return;
-    return attachQuickGuideModalBehavior(
-      dialogRef.current,
+    focusQuickGuideModal(dialogRef.current);
+  }, [props.variant]);
+
+  // Attach Escape dismissal once while modal is open, always calling the latest onDismiss ref.
+  useEffect(() => {
+    if (props.variant !== 'modal') return;
+    return attachQuickGuideEscapeListener(
       typeof window !== 'undefined' ? window : null,
-      props.onDismiss
+      () => onDismissRef.current
     );
-  }, [props.variant, props.onDismiss]);
+  }, [props.variant]);
 
   const folderStatus = useMemo(() => assessFolderStatus(activeProbe), [activeProbe]);
   const hwSnapshot = useMemo(
@@ -620,9 +649,9 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
   };
 
   const handleApplyRecommended = () => {
-    const result = recommendation.apply();
-    props.onApplyAutoDetect(result, activeProbe);
-    setApplyFeedback(result.summary);
+    setApplyFeedback(
+      applyQuickGuideRecommendation(recommendation, activeProbe, props.onApplyAutoDetect)
+    );
   };
 
   const handlePickTitleClick = async () => {

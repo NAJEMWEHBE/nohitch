@@ -104,7 +104,10 @@ describe('Preflight only lets settings the Runtime reads move the verdict', () =
     const previewOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, null);
     const previewRow = previewOut.checks.find((c) => c.id === 'install-folder');
     expect(previewRow).toBeDefined();
+    expect(previewRow?.status).toBe('unchecked');
+    expect(previewRow?.status).not.toBe('pass');
     expect(previewRow?.detail).toMatch(/Not checked yet/i);
+    expect(previewOut.checks.filter((c) => c.status === 'pass').length).toBeLessThan(previewOut.checks.length);
   });
 });
 
