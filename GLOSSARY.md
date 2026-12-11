@@ -1,6 +1,6 @@
-# Kerosene
+# NoHitch
 
-Kerosene is an independent open-source Windows/RTX compatibility runtime and desktop control deck that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
+NoHitch is an independent open-source Windows/RTX compatibility runtime and desktop control deck that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
 
 ## Language
 
@@ -11,15 +11,15 @@ The core Windows execution and graphics translation engine built from the origin
 _Avoid_: Emulator, wrapper, Vodka, binary
 
 **Control Deck**:
-Kerosene's pro-grade desktop application that launches the **Runtime**, displays live **Telemetry Frames**, manages **Tuning Profiles**, validates **Preflight Health**, and surfaces **Stall Diagnostics**.
+NoHitch's pro-grade desktop application that launches the **Runtime**, displays live **Telemetry Frames**, manages **Tuning Profiles**, validates **Preflight Health**, and surfaces **Stall Diagnostics**.
 _Avoid_: Launcher, frontend, GUI, dashboard
 
 **Upstream Base**:
-The clean GPL-3.0 original source snapshot (`cnf src_3 / 67a25de`) that serves as Kerosene's independent root commit, free of third-party fork history.
+The clean GPL-3.0 original source snapshot (`cnf src_3 / 67a25de`) that serves as NoHitch's independent root commit, free of third-party fork history.
 _Avoid_: Vodka base, fork parent, legacy branch
 
 **Clean-Room Win**:
-A performance, shader, graphics, or stability improvement designed from first principles or verified open-source lessons and accepted into Kerosene only after passing a reproducing test, a real measurement, and an independent code review.
+A performance, shader, graphics, or stability improvement designed from first principles or verified open-source lessons and accepted into NoHitch only after passing a reproducing test, a real measurement, and an independent code review.
 _Avoid_: Cherry-pick, port, hack, tweak
 
 ### Shaders & Graphics

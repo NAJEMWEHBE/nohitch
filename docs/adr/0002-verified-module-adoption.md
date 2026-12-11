@@ -1,6 +1,6 @@
 # 0002. Strict Verification Gate for Clean-Room Engine & Shader Improvements
 
-Every performance optimization, shader fix, graphics correction, or stability patch added to Kerosene — including ports of previously reviewed fixes — must land as a small, focused module with a reproducing failing-first test, a measured before/after benchmark or invariant proof, and an independent code review before merging into `main`.
+Every performance optimization, shader fix, graphics correction, or stability patch added to NoHitch — including ports of previously reviewed fixes — must land as a small, focused module with a reproducing failing-first test, a measured before/after benchmark or invariant proof, and an independent code review before merging into `main`.
 
 ## Considered Options
 
