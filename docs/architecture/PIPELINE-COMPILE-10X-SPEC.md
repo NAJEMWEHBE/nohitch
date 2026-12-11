@@ -19,8 +19,8 @@ Deliver a **10×–30× faster warm start** and **10×+ faster cold time-to-play
 
 ## User Stories
 
-1. As a player launching a title for the very first time, I want **Smart Pre-warm** to compile only essential compute pipelines and the early **Played Set** before unlocking the menu, so that I reach gameplay 10×+ faster instead of waiting through 60,623 unused permutations.
-2. As a player pressing Start on a cold run, I want the world-load hold to also gate only on essential compute and **Played Set** pipelines, so that loading into the world does not freeze for minutes compiling ~23,500 unused mesh permutations.
+1. As a player launching a title for the very first time, I want **Smart Pre-warm** to compile only the early **Played Set** (and previously drawn quad-mask variants) before unlocking the menu, while unplayed compute pipelines compile first in the background tail, so that I reach gameplay 10×+ faster instead of waiting through 60,623 unused permutations.
+2. As a player pressing Start on a cold run, I want the world-load hold to also gate only on the **Played Set** (graphics and compute) and drawn quad-mask variants, so that loading into the world does not freeze for minutes compiling ~23,500 unused mesh permutations.
 3. As a player returning for a second session, I want the **Runtime** to remember every pipeline I actually drew in my **Played Set**, so that future launches automatically pre-warm everything my session uses.
 4. As a player restarting with a warm cache, I want already-cached graphics and mesh pipelines to be skipped in milliseconds via an in-memory **Pipeline Pack** index without decoding shaders or building D3D12 root signatures, so that warm startup finishes in ~1–2 seconds.
 5. As a player actively driving or playing, I want the Background Tail to throttle to 1–2 low-priority workers and pause automatically when frametime spikes or **Commit Budget** tightens, so that background **Pipeline Compilation** never hurts my 1% or 0.1% lows.

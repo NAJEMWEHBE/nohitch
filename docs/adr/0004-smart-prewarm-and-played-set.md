@@ -10,6 +10,6 @@ NoHitch defaults to **Smart Pre-warm**: both the menu hold and the world-load ho
 
 ## Consequences
 
-- First-run cold startup blocks on ~1,970 early seed pipelines (and subsequent starts block only on actually played graphics/compute pipelines plus exact drawn quad-mask variants) instead of ~60,623–94,740 permutations, while warm graphics skip before queue allocation.
+- First-run cold startup blocks on ~1,970 early seed pipelines (and subsequent starts block only on actually played graphics/compute pipelines plus exact drawn quad-mask variants) instead of ~60,623–84,000+ permutations, while warm graphics skip before queue allocation and `Queue` drains unplayed compute ahead of unplayed graphics in the background tail.
 - Background tail workers must watch live frametime and **Commit Budget** pressure so **Frame Pacing** (1% and 0.1% lows) stays protected during active play.
 - The **Control Deck** exposes **Smart Pre-warm** (Auto-Detect default), **Full Pre-warm**, and **On-Demand** wired directly to the **Runtime**.
