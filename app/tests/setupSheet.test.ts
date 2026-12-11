@@ -85,6 +85,14 @@ describe('the setup sheet: one row per launch setting, now against recommended',
     expect(ticks).not.toContain('target-fps');
     for (const r of rows) if (r.same) expect(ticks).not.toContain(r.id);
   });
+
+  it('holds the FPS cap unticked until the G-SYNC/FreeSync question is answered', () => {
+    const rec = fakeRec({ targetFps: 141, compileWorkersCap: 9 });
+    const rows = buildSetupSheet(current({ targetFps: 60, compileWorkersCap: 4 }), rec, []);
+    expect(defaultTicks(rows, { vrrAnswered: false })).not.toContain('target-fps');
+    expect(defaultTicks(rows, { vrrAnswered: false })).toContain('compile-workers');
+    expect(defaultTicks(rows, { vrrAnswered: true })).toContain('target-fps');
+  });
 });
 
 describe('Apply changes only the ticked rows', () => {

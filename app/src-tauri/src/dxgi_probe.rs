@@ -267,6 +267,20 @@ fn fallback_probe(state_root: &Path, free_disk_gb: Option<f64>) -> HardwareProbe
     }
 }
 
+/// A display path's exact refresh rate (`DISPLAYCONFIG_RATIONAL`), rounded to 0.001 Hz.
+/// None when the rational is unusable, or more than 1 Hz from the whole-Hz display mode
+/// (then the mode's own rate is kept).
+pub fn refresh_from_rational(numerator: u32, denominator: u32, mode_hz: Option<f64>) -> Option<f64> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let hz = (f64::from(numerator) / f64::from(denominator) * 1000.0).round() / 1000.0;
+    match mode_hz {
+        Some(mode) if (hz - mode).abs() > 1.0 => None,
+        _ => Some(hz),
+    }
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 mod win32_dxgi {
@@ -661,7 +675,11 @@ mod win32_dxgi {
                     get_desc(output.as_ptr(), &mut desc)
                 };
                 if hr_desc >= 0 {
-                    if let Some(hz) = query_devmode_hz(desc.device_name.as_ptr()) {
+                    let mode_hz = query_devmode_hz(desc.device_name.as_ptr());
+                    if let Some(hz) = query_exact_hz(&desc.device_name, mode_hz) {
+                        return hz;
+                    }
+                    if let Some(hz) = mode_hz {
                         return hz;
                     }
                 }
@@ -670,6 +688,60 @@ mod win32_dxgi {
 
         // 2. Fallback for headless/Optimus dGPUs where displays hang off the iGPU.
         query_devmode_hz(ptr::null()).unwrap_or(60.0)
+    }
+
+    /// The exact refresh rate of the active display path shown on `gdi_name` (for example
+    /// `\\.\DISPLAY1`). The display mode (DEVMODE) gives whole Hz only: 59 for 59.94.
+    fn query_exact_hz(gdi_name: &[u16; 32], mode_hz: Option<f64>) -> Option<f64> {
+        use windows_sys::Win32::Devices::Display::{
+            DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+        };
+        let name_len = gdi_name.iter().position(|&c| c == 0).unwrap_or(gdi_name.len());
+        let wanted = &gdi_name[..name_len];
+        if wanted.is_empty() {
+            return None;
+        }
+        let (mut n_paths, mut n_modes) = (0u32, 0u32);
+        // SAFETY: both out-pointers are valid u32s.
+        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes) } != 0 {
+            return None;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+        // SAFETY: the arrays hold the element counts passed in; the call may lower them.
+        let rc = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut n_paths,
+                paths.as_mut_ptr(),
+                &mut n_modes,
+                modes.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        paths.truncate(n_paths as usize);
+        for path in &paths {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            source.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            source.header.adapterId = path.sourceInfo.adapterId;
+            source.header.id = path.sourceInfo.id;
+            // SAFETY: the header names the full struct size and type.
+            if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
+                continue;
+            }
+            let len = source.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(32);
+            if &source.viewGdiDeviceName[..len] == wanted {
+                let rate = path.targetInfo.refreshRate;
+                return refresh_from_rational(rate.Numerator, rate.Denominator, mode_hz);
+            }
+        }
+        None
     }
 
     fn query_devmode_hz(device_name_ptr: *const u16) -> Option<f64> {
@@ -895,6 +967,20 @@ mod win32_dxgi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_refresh_keeps_fractional_rates_the_whole_hz_mode_drops() {
+        // DEVMODE says 59 for a 59.94 Hz mode and 143 for 143.98; the display path's
+        // rational rate keeps the fraction.
+        assert_eq!(refresh_from_rational(60_000, 1_001, Some(59.0)), Some(59.94));
+        assert_eq!(refresh_from_rational(143_981, 1_000, Some(143.0)), Some(143.981));
+        assert_eq!(refresh_from_rational(144, 1, Some(144.0)), Some(144.0));
+        // No usable rational, or one that disagrees with the mode by over 1 Hz: not used.
+        assert_eq!(refresh_from_rational(0, 1, Some(60.0)), None);
+        assert_eq!(refresh_from_rational(60, 0, Some(60.0)), None);
+        assert_eq!(refresh_from_rational(120, 1, Some(60.0)), None);
+        assert_eq!(refresh_from_rational(165, 1, None), Some(165.0));
+    }
 
     #[test]
     fn maps_known_and_unknown_pci_vendor_ids() {

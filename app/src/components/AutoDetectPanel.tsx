@@ -114,7 +114,14 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                       </div>
                     )}
                   </td>
-                  <td style={{ fontWeight: 600 }}>{row.recommended}</td>
+                  <td style={{ fontWeight: 600 }}>
+                    {row.recommended}
+                    {row.id === 'target-fps' && !row.same && p.vrr === 'unsure' && (
+                      <div style={{ fontSize: 12, fontWeight: 400, color: 'var(--kd-text-mid)', marginTop: 2 }}>
+                        Answer the G-SYNC or FreeSync question first
+                      </div>
+                    )}
+                  </td>
                   <td style={{ color: 'var(--kd-text-mid)', maxWidth: 460 }}>{row.reason}</td>
                   <td>
                     <span
@@ -221,7 +228,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     setProbe(found);
     props.onDetected(found);
     const next = recommendForHost(found, { bias, vrr });
-    setTicked(defaultTicks(buildSetupSheet(props.current, next, props.touched)));
+    setTicked(defaultTicks(buildSetupSheet(props.current, next, props.touched), { vrrAnswered: vrr !== 'unsure' }));
     setPhase('sheet');
   };
 
@@ -235,7 +242,9 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     setBias(nextBias);
     setVrr(nextVrr);
     const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr });
-    setTicked(defaultTicks(buildSetupSheet(props.current, next, props.touched)));
+    setTicked(
+      defaultTicks(buildSetupSheet(props.current, next, props.touched), { vrrAnswered: nextVrr !== 'unsure' })
+    );
   };
 
   return (
