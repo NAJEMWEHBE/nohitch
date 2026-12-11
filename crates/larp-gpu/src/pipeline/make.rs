@@ -99,6 +99,10 @@ pub(crate) struct Pending {
     /// Whether this pipeline is currently counted in `ESSENTIAL_WAITING`
     /// (cleared atomically when finished).
     essential_counted: AtomicBool,
+    /// Whether the title created this pipeline after entering active in-world gameplay
+    /// (`IN_WORLD == true`), so workers prioritize it in non-blocking `QUEUED` and keep
+    /// it pre-hydrated under the in-world commit guard before the upcoming draw uses it.
+    created_in_world: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -127,6 +131,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             essential_counted: AtomicBool::new(false),
+            created_in_world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -147,6 +152,7 @@ impl Pending {
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             essential_counted: AtomicBool::new(false),
+            created_in_world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -196,10 +202,10 @@ impl Pending {
                 made
             }
         };
-        let in_played = super::played::is_played(&self.key);
+        let effective_played = effective_played(self);
         let offline = OFFLINE.load(Ordering::Relaxed);
-        let keep_compute = should_keep_compute(prewarm_mode(), self.computes(), in_played, offline);
-        let keep_played_gfx = keep_played_graphics_now(self.computes(), in_played);
+        let keep_compute = should_keep_compute(prewarm_mode(), self.computes(), effective_played, offline);
+        let keep_played_gfx = keep_played_graphics_now(self.computes(), effective_played);
         let warming = !keep_compute && !keep_played_gfx && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::with_pending_key(&self.key, || {
             super::blobs::unless_on_disk(warming, host)
@@ -496,8 +502,15 @@ pub(crate) fn note_present_occluded(occluded: bool) {
     PRESENT_OCCLUDED.store(occluded, Ordering::Relaxed);
 }
 
-/// Maximum concurrent workers compiling Background Tail pipelines during active gameplay.
+/// Maximum concurrent workers compiling Background Tail pipelines on the animated menu.
 const TAIL_MAX_WORKERS: usize = 2;
+/// Minimum and maximum guaranteed Background Tail workers while in-world (even when steady
+/// gameplay frame time exceeds 115% of the frame-rate target, e.g. 20–25 fps).
+const TAIL_FLOOR_MIN_WORKERS: usize = 2;
+const TAIL_FLOOR_MAX_WORKERS: usize = 4;
+/// Threshold for an active in-progress frame stall (`since_present_us >= 250 ms`) that
+/// pauses even the guaranteed in-world Background Tail floor until frames resume presenting.
+const IN_PROGRESS_HITCH_US: u64 = 250_000;
 /// Maximum concurrent workers hydrating `TAIL_WARM_GFX` Played graphics PSOs while on the
 /// menu (pre-world), capping driver per-thread compiler heap commit amplification.
 const TAIL_WARM_GFX_MENU_MAX_WORKERS: usize = 6;
@@ -505,18 +518,53 @@ const TAIL_WARM_GFX_MENU_MAX_WORKERS: usize = 6;
 static TAIL_BUSY: AtomicUsize = AtomicUsize::new(0);
 /// Active workers currently hydrating a `TAIL_WARM_GFX` Played graphics pipeline (reserved under `QUEUE.lock()`).
 static WARM_GFX_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Logical CPUs left free outside the title's thread-placement core mask (`placement::chosen`),
+/// used to scale the guaranteed in-world Background Tail floor (`2..=4` workers).
+static FREE_TAIL_CORES: AtomicUsize = AtomicUsize::new(0);
+
+/// Records how many logical CPUs are left free outside the title's bound core mask.
+pub(crate) fn set_free_tail_cores(free_cores: usize) {
+    FREE_TAIL_CORES.store(free_cores, Ordering::Relaxed);
+    tracing::info!(
+        free_cores,
+        inworld_tail_floor = inworld_tail_floor(free_cores, MOST_WORKERS),
+        "pipelines: free cores outside title placement recorded for in-world tail floor"
+    );
+}
+
+/// Guaranteed in-world Background Tail worker floor (`2..=4`), scaled to the logical CPUs
+/// left free outside title thread placement (`free_cores / 2`, clamped to `2..=4`, capped
+/// by `max_workers`). When no dedicated free cores are reported (`free_cores == 0`), keeps
+/// a gentle 2-worker floor (`2.min(max_workers)`).
+pub(crate) fn inworld_tail_floor(free_cores: usize, max_workers: usize) -> usize {
+    let scaled = if free_cores == 0 {
+        TAIL_FLOOR_MIN_WORKERS
+    } else {
+        (free_cores / 2).clamp(TAIL_FLOOR_MIN_WORKERS, TAIL_FLOOR_MAX_WORKERS)
+    };
+    scaled.min(max_workers)
+}
+
+/// OS scheduling priority for a Background Tail worker pop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TailPriority {
+    /// Startup menu hold, world-load render-phase build, pre-first-frame, or occluded window.
+    Normal,
+    /// Guaranteed in-world Background Tail floor (runs on free cores even above target frame time).
+    BelowNormal,
+    /// Gentle pre-world animated menu background tail.
+    Lowest,
+}
 
 /// Active Background Tail policy: whether tail pops are allowed, max concurrent general
 /// tail workers, max concurrent `TAIL_WARM_GFX` hydration workers (capped at 6 pre-world
-/// on the menu), and whether tail workers should run at normal priority (startup menu hold,
-/// world-load phase build, pre-first-frame startup, or occluded window) vs lowest priority
-/// (active rendered frames).
+/// on the menu), and the OS thread priority for popped tail work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TailPolicy {
     pub allow: bool,
     pub max_workers: usize,
     pub max_warm_gfx_workers: usize,
-    pub normal_priority: bool,
+    pub priority: TailPriority,
 }
 
 /// Pure policy deciding Background Tail concurrency and priority:
@@ -525,15 +573,20 @@ pub(crate) struct TailPolicy {
 ///   live `REQUESTED` pipeline.
 /// - During startup menu hold, world-load phase build, pre-first-frame startup, or an
 ///   occluded/minimized window (`bulk_building || non_gameplay_ramp`): ramps general
-///   Background Tail to `max_workers` at `THREAD_PRIORITY_NORMAL` whenever at least one
+///   Background Tail to `max_workers` at `TailPriority::Normal` whenever at least one
 ///   compile slot of commit headroom is free (`reserve + COMMIT_PER_SLOT`), while capping
 ///   `TAIL_WARM_GFX` at `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) pre-world to prevent
 ///   18-worker driver heap bloat.
-/// - During active rendered frames: caps general tail at `TAIL_MAX_WORKERS` (2) at
-///   `THREAD_PRIORITY_LOWEST`, allows up to `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) for
-///   `TAIL_WARM_GFX` while still on the smooth menu (`!in_world`) and `TAIL_MAX_WORKERS`
-///   (2) in-world, and auto-pauses immediately on frame-time spikes, in-progress stalls
-///   (`since_present_us > ceiling`), or tight Commit Budget (`< reserve + 2 GiB`).
+/// - Tight commit headroom (`< reserve + 2 GiB`): pauses Background Tail immediately.
+/// - During active in-world gameplay (`in_world`): pauses immediately during an active
+///   in-progress freeze (`since_present_us >= 250 ms`), otherwise keeps a guaranteed
+///   `inworld_tail_floor(free_cores, max_workers)` (`2..=4`) worker floor at
+///   `TailPriority::BelowNormal` even when steady gameplay frame time exceeds 115% of
+///   the frame-rate target (e.g. 20–25 fps / 40–50 ms frames) so the tail never stalls
+///   indefinitely while free cores sit idle.
+/// - During smooth animated menus (`!in_world`): caps general tail at `TAIL_MAX_WORKERS`
+///   (2) and `TAIL_WARM_GFX` at `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) at
+///   `TailPriority::Lowest`, pausing on frame spikes (`> 115%` of target).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tail_policy(
     bulk_building: bool,
@@ -541,13 +594,19 @@ pub(crate) fn tail_policy(
     in_world: bool,
     in_wait: u64,
     max_workers: usize,
+    free_cores: usize,
     last_frame_us: u32,
     since_present_us: u64,
     target_frame_us: u32,
     avail_commit_bytes: u64,
     reserve_bytes: u64,
 ) -> TailPolicy {
-    let paused = TailPolicy { allow: false, max_workers: 0, max_warm_gfx_workers: 0, normal_priority: false };
+    let paused = TailPolicy {
+        allow: false,
+        max_workers: 0,
+        max_warm_gfx_workers: 0,
+        priority: TailPriority::Lowest,
+    };
     if in_wait > 0 {
         return paused;
     }
@@ -562,10 +621,25 @@ pub(crate) fn tail_policy(
                 allow: true,
                 max_workers,
                 max_warm_gfx_workers: max_warm_gfx,
-                normal_priority: true,
+                priority: TailPriority::Normal,
             };
         }
         return paused;
+    }
+    if avail_commit_bytes < reserve_bytes.saturating_add(2 * GIB) {
+        return paused;
+    }
+    if in_world {
+        if since_present_us >= IN_PROGRESS_HITCH_US {
+            return paused;
+        }
+        let floor = inworld_tail_floor(free_cores, max_workers);
+        return TailPolicy {
+            allow: floor > 0,
+            max_workers: floor,
+            max_warm_gfx_workers: floor,
+            priority: TailPriority::BelowNormal,
+        };
     }
     if target_frame_us > 0 {
         let ceiling = u64::from(target_frame_us) * 115 / 100;
@@ -574,20 +648,13 @@ pub(crate) fn tail_policy(
             return paused;
         }
     }
-    if avail_commit_bytes < reserve_bytes.saturating_add(2 * GIB) {
-        return paused;
-    }
     let cap = TAIL_MAX_WORKERS.min(max_workers);
-    let warm_gfx_cap = if in_world {
-        cap
-    } else {
-        TAIL_WARM_GFX_MENU_MAX_WORKERS.min(max_workers)
-    };
+    let warm_gfx_cap = TAIL_WARM_GFX_MENU_MAX_WORKERS.min(max_workers);
     TailPolicy {
         allow: cap > 0,
         max_workers: cap,
         max_warm_gfx_workers: warm_gfx_cap,
-        normal_priority: false,
+        priority: TailPriority::Lowest,
     }
 }
 
@@ -608,6 +675,7 @@ fn current_tail_policy() -> TailPolicy {
         IN_WORLD.load(Ordering::Relaxed),
         IN_WAIT.load(Ordering::Relaxed),
         max_workers,
+        FREE_TAIL_CORES.load(Ordering::Relaxed),
         LAST_FRAME_TIME_US.load(Ordering::Relaxed),
         since_present_us,
         TARGET_FRAME_TIME_US.load(Ordering::Relaxed),
@@ -1039,14 +1107,36 @@ fn claim(p: &Pending) -> bool {
     true
 }
 
+/// Duration threshold above which a synchronous title-thread [`make_here`] call logs
+/// an `INFO` diagnostic line showing whether the stall was a cache miss, blob refusal, or load.
+const SLOW_MAKE_HERE_MS: u64 = 250;
+
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 fn make_here(p: &Arc<Pending>) {
+    let was_warmed = p.warmed.load(Ordering::Relaxed);
+    super::blobs::reset_last_blob_info();
+    let began = Instant::now();
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
+    let ms = began.elapsed().as_millis() as u64;
+    if ms >= SLOW_MAKE_HERE_MS {
+        tracing::info!(
+            ms,
+            key = %p.key,
+            is_compute = p.computes(),
+            is_quad_variant = p.base.is_some(),
+            in_played = super::played::is_played(&p.key),
+            was_warmed,
+            created_in_world = p.created_in_world.load(Ordering::Relaxed),
+            blob_outcome = super::blobs::last_blob_outcome().as_str(),
+            blob_bytes = super::blobs::last_blob_bytes(),
+            "pipeline: slow title-thread PipelineMake"
+        );
+    }
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     STOOD[2].fetch_add(1, Ordering::Relaxed);
     finished_pending(p);
@@ -1568,9 +1658,28 @@ pub(crate) fn offline_state(p: &Pending) -> Offline {
     }
 }
 
-/// Hands `p` to the workers according to the active [`PrewarmMode`].
-fn queue(p: &Arc<Pending>, in_played_set: bool, is_warm: bool) {
-    if let Some(prio) = initial_priority(prewarm_mode(), p.computes(), in_played_set, is_warm) {
+/// Queue tier for a pipeline created dynamically by the title (`created()`).
+/// While pre-world (`!in_world`), delegates directly to [`initial_priority`] so startup holds
+/// and warm menu unlock (`HOLD_EMPTY_WARM`) never change. Once in-world (`in_world == true`)
+/// in `Smart` mode, newly created pipelines enter non-blocking `QUEUED` (since `HOLD` and
+/// `AT_PHASES` are already false) so workers compile/hydrate them at `BelowNormal` priority
+/// ahead of `TAIL` before the upcoming area or fight draws with them.
+pub(crate) fn inworld_created_priority(
+    mode: PrewarmMode,
+    is_compute: bool,
+    in_played_set: bool,
+    is_warm: bool,
+    in_world: bool,
+) -> Option<u8> {
+    if mode == PrewarmMode::Smart && in_world {
+        return Some(QUEUED);
+    }
+    initial_priority(mode, is_compute, in_played_set, is_warm)
+}
+
+/// Hands `p` to the workers according to the active [`PrewarmMode`] and world state.
+fn queue(p: &Arc<Pending>, in_played_set: bool, is_warm: bool, in_world: bool) {
+    if let Some(prio) = inworld_created_priority(prewarm_mode(), p.computes(), in_played_set, is_warm, in_world) {
         queue_at(p, prio);
     }
 }
@@ -1585,14 +1694,19 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if p.made.get().is_some() || p.prehydrated.is_present() || p.warmed.load(Ordering::Relaxed) {
         return p;
     }
+    let in_world = IN_WORLD.load(Ordering::Relaxed);
+    if in_world {
+        p.created_in_world.store(true, Ordering::Relaxed);
+    }
     let in_played = is_in_seed_or_played(&p.key);
-    let keep_in_memory = should_keep_compute(prewarm_mode(), p.computes(), in_played, false)
-        || keep_played_graphics_now(p.computes(), in_played);
+    let effective_played = in_played || in_world;
+    let keep_in_memory = should_keep_compute(prewarm_mode(), p.computes(), effective_played, false)
+        || keep_played_graphics_now(p.computes(), effective_played);
     let is_warm = super::blobs::warm_has_key(&p.key, crate::shader_cache::build_stamp());
     if pre_skip_warm_pending(&p, keep_in_memory, |_| is_warm) {
         return p;
     }
-    queue(&p, in_played, is_warm);
+    queue(&p, in_played, is_warm, in_world);
     p
 }
 
@@ -1639,10 +1753,15 @@ fn try_warm_skip_with(p: &Pending, keep_in_memory: bool, has_warm: impl FnOnce(&
     released
 }
 
+fn effective_played(p: &Pending) -> bool {
+    super::played::is_played(&p.key) || p.created_in_world.load(Ordering::Relaxed)
+}
+
 fn try_warm_skip(p: &Pending) -> bool {
-    let in_played = super::played::is_played(&p.key);
-    let keep_in_memory = should_keep_compute(prewarm_mode(), p.computes(), in_played, OFFLINE.load(Ordering::Relaxed))
-        || keep_played_graphics_now(p.computes(), in_played);
+    let played = effective_played(p);
+    let keep_in_memory =
+        should_keep_compute(prewarm_mode(), p.computes(), played, OFFLINE.load(Ordering::Relaxed))
+            || keep_played_graphics_now(p.computes(), played);
     try_warm_skip_with(p, keep_in_memory, |key| {
         super::blobs::warm_has_key(key, crate::shader_cache::build_stamp())
     })
@@ -2282,6 +2401,15 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
+/// Whether queueing `p` at `priority` increments `ESSENTIAL_WAITING` (which gates
+/// `HOLD`, `wait_until_all_made`, the top progress overlay, and the watchdog feeder).
+/// In-world newly created pipelines (`created_in_world == true`) enter `QUEUED` so workers
+/// build them ahead of `TAIL`, but do NOT count toward `ESSENTIAL_WAITING` unless a live
+/// draw or dispatch actively requests them (`REQUESTED`).
+fn counts_for_essential_waiting(priority: u8, created_in_world: bool) -> bool {
+    priority >= REQUESTED || (priority == QUEUED && !created_in_world)
+}
+
 /// Queues `p`, or promotes it to a higher tier. Queue changes and worker claims
 /// happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
@@ -2301,7 +2429,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        if priority >= QUEUED && !p.essential_counted.swap(true, Ordering::Relaxed) {
+        if counts_for_essential_waiting(priority, p.created_in_world.load(Ordering::Relaxed))
+            && !p.essential_counted.swap(true, Ordering::Relaxed)
+        {
             ESSENTIAL_WAITING.fetch_add(1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
@@ -2373,7 +2503,7 @@ fn pop_work_with_tail<'b>(
     tail_busy: &'b AtomicUsize,
     warm_gfx_busy: &'b AtomicUsize,
     policy_fn: impl Fn() -> TailPolicy,
-) -> (Arc<Pending>, Option<TailSlotGuard<'b>>, bool) {
+) -> (Arc<Pending>, Option<TailSlotGuard<'b>>, TailPriority) {
     let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let policy = policy_fn();
@@ -2396,7 +2526,7 @@ fn pop_work_with_tail<'b>(
                     Some(TailSlotGuard(warm_gfx_busy))
                 }
             };
-            return (p, guard, policy.normal_priority);
+            return (p, guard, policy.priority);
         }
         if (!allow_tail || !allow_warm_gfx) && held.has_tail_work() {
             held = available.wait_timeout(held, TAIL_RECHECK).unwrap_or_else(|e| e.into_inner()).0;
@@ -2675,7 +2805,7 @@ fn workers() -> bool {
                     };
                     loop {
                         let asked = Instant::now();
-                        let (p, tail_guard, tail_normal_prio) =
+                        let (p, tail_guard, tail_prio) =
                             pop_work_with_tail(&QUEUE, &AVAILABLE, &TAIL_BUSY, &WARM_GFX_BUSY, current_tail_policy);
                         let is_tail = tail_guard.is_some();
                         // Zero-work warm-start skip BEFORE shader pre-translation and BEFORE
@@ -2690,10 +2820,14 @@ fn workers() -> bool {
                         }
                         {
                             use windows::Win32::System::Threading::*;
-                            let want = if (bulk_building() && !is_tail) || (is_tail && tail_normal_prio) {
+                            let want = if is_tail {
+                                match tail_prio {
+                                    TailPriority::Normal => THREAD_PRIORITY_NORMAL.0,
+                                    TailPriority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL.0,
+                                    TailPriority::Lowest => THREAD_PRIORITY_LOWEST.0,
+                                }
+                            } else if bulk_building() {
                                 THREAD_PRIORITY_NORMAL.0
-                            } else if is_tail {
-                                THREAD_PRIORITY_LOWEST.0
                             } else {
                                 THREAD_PRIORITY_BELOW_NORMAL.0
                             };
@@ -3358,63 +3492,182 @@ mod tests {
         let reserve = 4 * GIB;
         // Startup menu hold / pre-first-frame (pre-world): general tail ramps to 16, while
         // TAIL_WARM_GFX is capped at TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
-        let hold_p = tail_policy(true, false, false, 0, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
+        let hold_p = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve);
         assert_eq!(
             hold_p,
             TailPolicy {
                 allow: true,
                 max_workers: 16,
                 max_warm_gfx_workers: TAIL_WARM_GFX_MENU_MAX_WORKERS,
-                normal_priority: true,
+                priority: TailPriority::Normal,
             }
         );
         // Occluded window while already in-world: full speed for both.
-        let occ_p = tail_policy(false, true, true, 0, 16, 0, 0, 16_667, 10 * GIB, reserve);
+        let occ_p = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve);
         assert_eq!(
             occ_p,
-            TailPolicy { allow: true, max_workers: 16, max_warm_gfx_workers: 16, normal_priority: true }
+            TailPolicy {
+                allow: true,
+                max_workers: 16,
+                max_warm_gfx_workers: 16,
+                priority: TailPriority::Normal,
+            }
         );
         // Still respects reserve + 1 slot floor.
-        let oom_menu = tail_policy(true, false, false, 0, 16, 0, 0, 16_667, reserve, reserve);
+        let oom_menu = tail_policy(true, false, false, 0, 16, 8, 0, 0, 16_667, reserve, reserve);
         assert!(!oom_menu.allow);
 
         // Any active title thread waiting on a missed pipeline (in_wait > 0) -> paused immediately,
         // even if bulk_building/occluded were set, so live REQUESTED work gets 100% of resources.
-        let wait_p = tail_policy(false, false, true, 1, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
+        let wait_p = tail_policy(false, false, true, 1, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve);
         assert!(!wait_p.allow);
 
         // Smooth animated menu (pre-world): general tail capped at 2, TAIL_WARM_GFX capped at 6.
-        let menu_p = tail_policy(false, false, false, 0, 16, 16_000, 8_000, 16_667, 10 * GIB, reserve);
+        let menu_p = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve);
         assert_eq!(
             menu_p,
             TailPolicy {
                 allow: true,
                 max_workers: TAIL_MAX_WORKERS,
                 max_warm_gfx_workers: TAIL_WARM_GFX_MENU_MAX_WORKERS,
-                normal_priority: false,
+                priority: TailPriority::Lowest,
             }
         );
+        // Pre-world menu frame-time spike (> 115% of 16,667 us) -> auto-paused.
+        let menu_spike = tail_policy(false, false, false, 0, 16, 8, 22_000, 5_000, 16_667, 10 * GIB, reserve);
+        assert!(!menu_spike.allow);
 
-        // Smooth active in-world gameplay -> gentle cap 2 for both, lowest priority.
-        let play_p = tail_policy(false, false, true, 0, 16, 16_000, 8_000, 16_667, 10 * GIB, reserve);
+        // Active in-world gameplay with 0 reported free cores -> 2-worker guaranteed floor at BelowNormal.
+        let play_p = tail_policy(false, false, true, 0, 16, 0, 16_000, 8_000, 16_667, 10 * GIB, reserve);
         assert_eq!(
             play_p,
             TailPolicy {
                 allow: true,
-                max_workers: TAIL_MAX_WORKERS,
-                max_warm_gfx_workers: TAIL_MAX_WORKERS,
-                normal_priority: false,
+                max_workers: TAIL_FLOOR_MIN_WORKERS,
+                max_warm_gfx_workers: TAIL_FLOOR_MIN_WORKERS,
+                priority: TailPriority::BelowNormal,
             }
         );
-        // Completed frame-time spike (> 115% of 16,667 us) -> auto-paused.
-        let spike_p = tail_policy(false, false, true, 0, 16, 22_000, 5_000, 16_667, 10 * GIB, reserve);
-        assert!(!spike_p.allow);
         // In-progress 300 ms gameplay hitch (no present for 300 ms after frames started) -> auto-paused, NEVER ramped!
-        let hitch_p = tail_policy(false, false, true, 0, 16, 16_000, 300_000, 16_667, 10 * GIB, reserve);
-        assert!(!hitch_p.allow && !hitch_p.normal_priority);
+        let hitch_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 300_000, 16_667, 10 * GIB, reserve);
+        assert!(!hitch_p.allow && hitch_p.priority != TailPriority::Normal);
         // Tight commit (< reserve + 2 GiB) -> auto-paused.
-        let tight_p = tail_policy(false, false, true, 0, 16, 16_000, 8_000, 16_667, 5 * GIB, reserve);
+        let tight_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 8_000, 16_667, 5 * GIB, reserve);
         assert!(!tight_p.allow);
+    }
+
+    #[test]
+    fn inworld_tail_floor_holds_at_50ms_frames_scales_to_free_cores_and_preserves_warm_unlock() {
+        let reserve = 2 * GIB;
+
+        // Scaling helper maps free logical CPUs (e.g. cores 16–23 = 8 free) to 2..=4 workers.
+        assert_eq!(inworld_tail_floor(0, 18), 2);
+        assert_eq!(inworld_tail_floor(2, 18), 2);
+        assert_eq!(inworld_tail_floor(4, 18), 2);
+        assert_eq!(inworld_tail_floor(6, 18), 3);
+        assert_eq!(inworld_tail_floor(8, 18), 4);
+        assert_eq!(inworld_tail_floor(16, 18), 4);
+        assert_eq!(inworld_tail_floor(8, 1), 1);
+        assert_eq!(inworld_tail_floor(8, 0), 0);
+
+        // Steady 20 fps (50 ms frames) in-world with 8 free cores -> guaranteed 4-worker
+        // BelowNormal floor keeps running instead of pausing forever at >115% of 16.7 ms.
+        let floor_50ms = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(
+            floor_50ms,
+            TailPolicy {
+                allow: true,
+                max_workers: 4,
+                max_warm_gfx_workers: 4,
+                priority: TailPriority::BelowNormal,
+            }
+        );
+
+        // Steady 20 fps (50 ms frames) with 6 free cores -> 3 workers; with 0 free cores -> 2 workers.
+        let floor_6 = tail_policy(false, false, true, 0, 18, 6, 50_000, 20_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(floor_6.max_workers, 3);
+        assert_eq!(floor_6.priority, TailPriority::BelowNormal);
+        let floor_0 = tail_policy(false, false, true, 0, 18, 0, 50_000, 20_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(floor_0.max_workers, 2);
+        assert_eq!(floor_0.priority, TailPriority::BelowNormal);
+
+        // Safety guards still pause the floor immediately:
+        // 1. Active in-progress freeze (>= 250 ms without a present).
+        assert!(!tail_policy(false, false, true, 0, 18, 8, 50_000, 250_000, 16_667, 10 * GIB, reserve).allow);
+        // 2. Active PipelineWait on any title thread.
+        assert!(!tail_policy(false, false, true, 1, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve).allow);
+        // 3. Tight commit headroom (< reserve + 2 GiB).
+        assert!(!tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, reserve + 2 * GIB - 1, reserve).allow);
+
+        // Warm menu unlock invariant is untouched: warm Played pipelines never count as essential,
+        // so essential_queued remains 0 and hold_empty_duration stays HOLD_EMPTY_WARM (500 ms).
+        assert!(!counts_as_essential(PrewarmMode::Smart, true, true, true));
+        assert!(!counts_as_essential(PrewarmMode::Smart, false, true, true));
+        assert_eq!(hold_empty_duration(true, 0), HOLD_EMPTY_WARM);
+    }
+
+    #[test]
+    fn inworld_created_pipelines_queue_non_blocking_without_affecting_startup() {
+        // Pre-world (`in_world = false`): Smart mode routes unplayed pipelines to TAIL and warm
+        // Played pipelines to TAIL_WARM / TAIL_WARM_GFX, never changing startup essential counts.
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, false, false, false, false), Some(TAIL));
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, true, false, false, false), Some(TAIL));
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, false, true, true, false), Some(TAIL_WARM_GFX));
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, true, true, true, false), Some(TAIL_WARM));
+
+        // In-world (`in_world = true`): newly created pipelines in Smart mode route to QUEUED
+        // (non-blocking once HOLD/AT_PHASES are false) so workers build/hydrate them ahead of TAIL.
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, false, false, false, true), Some(QUEUED));
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, true, false, false, true), Some(QUEUED));
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, false, false, true, true), Some(QUEUED));
+        assert_eq!(inworld_created_priority(PrewarmMode::Smart, true, true, true, true), Some(QUEUED));
+
+        // OnDemand never queues; Full always queues.
+        assert_eq!(inworld_created_priority(PrewarmMode::OnDemand, false, false, false, true), None);
+        assert_eq!(inworld_created_priority(PrewarmMode::Full, false, false, false, true), Some(QUEUED));
+
+        // In-world newly created pipelines do NOT increment ESSENTIAL_WAITING (so bursts
+        // never flash the top progress overlay, feed the watchdog, or block wait_until_all_made),
+        // while pre-world QUEUED and live REQUESTED draws still count normally.
+        assert!(!counts_for_essential_waiting(QUEUED, true));
+        assert!(counts_for_essential_waiting(QUEUED, false));
+        assert!(counts_for_essential_waiting(REQUESTED, true));
+        assert!(counts_for_essential_waiting(REQUESTED, false));
+        assert!(!counts_for_essential_waiting(TAIL, false));
+        assert!(!counts_for_essential_waiting(TAIL_WARM, false));
+        assert!(!counts_for_essential_waiting(TAIL_WARM_GFX, false));
+
+        // Setting `created_in_world` makes an unplayed Pending count as `effective_played`
+        // across `Pending::make` and `try_warm_skip`.
+        let vs = super::super::shader("vertex", b"w7-inworld-created-vs");
+        let p = Pending::new(vec![vs], None);
+        assert!(!effective_played(&p));
+        p.created_in_world.store(true, Ordering::Relaxed);
+        assert!(effective_played(&p));
+
+        // In-world newly created graphics pipelines keep under the in-world commit guard
+        // (`reserve + 2 GiB`) and stop keeping if headroom falls below it.
+        let reserve = 2 * GIB;
+        assert!(should_keep_played_graphics(
+            PrewarmMode::Smart,
+            false,
+            true,
+            false,
+            true,
+            0,
+            reserve + PLAYED_GFX_INWORLD_HEADROOM,
+            reserve,
+        ));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Smart,
+            false,
+            true,
+            false,
+            true,
+            0,
+            reserve + PLAYED_GFX_INWORLD_HEADROOM - 1,
+            reserve,
+        ));
     }
 
     #[test]
@@ -3436,9 +3689,10 @@ mod tests {
                 for _ in 0..THREADS {
                     s.spawn(|| {
                         barrier.wait();
-                        let policy = || tail_policy(false, false, true, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
-                        let (_p, guard, normal_prio) = pop_work_with_tail(&q, &cv, &busy, &warm_gfx_busy, policy);
-                        assert!(!normal_prio);
+                        let policy =
+                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, prio) = pop_work_with_tail(&q, &cv, &busy, &warm_gfx_busy, policy);
+                        assert_eq!(prio, TailPriority::BelowNormal);
                         assert!(guard.is_some());
                         let now = busy.load(Ordering::Relaxed);
                         peak.fetch_max(now, Ordering::Relaxed);
@@ -3478,10 +3732,11 @@ mod tests {
                         barrier.wait();
                         // Menu hold (bulk_building = true, in_world = false, 12 workers):
                         // TAIL_WARM_GFX must never exceed TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
-                        let policy = || tail_policy(true, false, false, 0, THREADS, 16_000, 0, 16_667, u64::MAX, 0);
-                        let (_p, guard, normal_prio) =
+                        let policy =
+                            || tail_policy(true, false, false, 0, THREADS, 8, 16_000, 0, 16_667, u64::MAX, 0);
+                        let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
-                        assert!(normal_prio);
+                        assert_eq!(prio, TailPriority::Normal);
                         assert!(guard.is_some());
                         let now = warm_gfx_busy.load(Ordering::Relaxed);
                         peak.fetch_max(now, Ordering::Relaxed);
@@ -3503,9 +3758,10 @@ mod tests {
 
     #[test]
     fn inworld_mixed_tail_and_warm_gfx_never_exceed_tail_max_workers() {
-        // Reproduces R1 Important 2: when in-world (`max_workers = 2, max_warm_gfx_workers = 2`)
-        // and BOTH general `TAIL` and `TAIL_WARM_GFX` items are queued, combined active workers
-        // (`tail_busy + warm_gfx_busy`) must never exceed `TAIL_MAX_WORKERS` (2).
+        // Reproduces R1 Important 2: when in-world with 0 reported free cores
+        // (`max_workers = 2, max_warm_gfx_workers = 2`) and BOTH general `TAIL` and
+        // `TAIL_WARM_GFX` items are queued, combined active workers (`tail_busy + warm_gfx_busy`)
+        // must never exceed `TAIL_MAX_WORKERS` (2).
         use std::sync::Barrier;
         const THREADS: usize = 8;
         for _round in 0..4 {
@@ -3524,10 +3780,11 @@ mod tests {
                 for _ in 0..THREADS {
                     s.spawn(|| {
                         barrier.wait();
-                        let policy = || tail_policy(false, false, true, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
-                        let (_p, guard, normal_prio) =
+                        let policy =
+                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
-                        assert!(!normal_prio);
+                        assert_eq!(prio, TailPriority::BelowNormal);
                         assert!(guard.is_some());
                         let total = tail_busy.load(Ordering::Relaxed) + warm_gfx_busy.load(Ordering::Relaxed);
                         peak_total.fetch_max(total, Ordering::Relaxed);
@@ -3547,6 +3804,52 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inworld_tail_floor_mixed_concurrency_holds_at_four_with_eight_free_cores() {
+        // At 50 ms frames (20 fps) with 8 free logical CPUs, combined in-world `TAIL` +
+        // `TAIL_WARM_GFX` concurrency holds strictly at the 4-worker BelowNormal floor.
+        use std::sync::Barrier;
+        const THREADS: usize = 12;
+        for _round in 0..3 {
+            let q = Mutex::new(Queue::new());
+            let cv = Condvar::new();
+            let tail_busy = AtomicUsize::new(0);
+            let warm_gfx_busy = AtomicUsize::new(0);
+            let peak_total = AtomicUsize::new(0);
+            for i in 0..THREADS {
+                let p = Arc::new(Pending::new(Vec::new(), None));
+                let prio = if i % 2 == 0 { TAIL } else { TAIL_WARM_GFX };
+                q.lock().unwrap().push(&p, prio);
+            }
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let policy =
+                            || tail_policy(false, false, true, 0, THREADS, 8, 50_000, 20_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, prio) =
+                            pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
+                        assert_eq!(prio, TailPriority::BelowNormal);
+                        assert!(guard.is_some());
+                        let total = tail_busy.load(Ordering::Relaxed) + warm_gfx_busy.load(Ordering::Relaxed);
+                        peak_total.fetch_max(total, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(25));
+                        drop(guard);
+                        cv.notify_all();
+                    });
+                }
+            });
+            let peak = peak_total.load(Ordering::Relaxed);
+            assert!(
+                peak <= TAIL_FLOOR_MAX_WORKERS,
+                "{peak} combined in-world floor workers ran at once (cap {TAIL_FLOOR_MAX_WORKERS})"
+            );
+            assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+            assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
+        }
+    }
+
     /// Serializes unit tests that touch the process-wide `HOLD` / `AT_PHASES` atomics.
     static PROCESS_FLAGS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -3556,20 +3859,25 @@ mod tests {
         // Reproduces the Round 2 break test: once frames are presenting, a 300 ms stall
         // (with or without IN_WAIT) must pause Background Tail, never ramp it to full speed.
         let prev_workers = WORKERS.swap(16, Ordering::Relaxed);
+        let prev_free = FREE_TAIL_CORES.swap(8, Ordering::Relaxed);
         let prev_wait = IN_WAIT.load(Ordering::Relaxed);
         let prev_occ = PRESENT_OCCLUDED.swap(false, Ordering::Relaxed);
         let prev_hold = HOLD.swap(false, Ordering::Relaxed);
         let prev_phases = AT_PHASES.swap(false, Ordering::Relaxed);
         let prev_in_world = IN_WORLD.swap(true, Ordering::Relaxed);
-        note_frame_pacing(16_667, 16_667);
-        let smooth = current_tail_policy();
-        assert!(smooth.max_workers <= TAIL_MAX_WORKERS && smooth.max_warm_gfx_workers <= TAIL_MAX_WORKERS && !smooth.normal_priority);
+        note_frame_pacing(50_000, 16_667);
+        let steady = current_tail_policy();
+        assert!(
+            steady.max_workers <= TAIL_FLOOR_MAX_WORKERS
+                && steady.max_warm_gfx_workers <= TAIL_FLOOR_MAX_WORKERS
+                && steady.priority != TailPriority::Normal
+        );
 
         // Simulate a 300 ms in-game hitch without presenting.
         std::thread::sleep(Duration::from_millis(300));
         let hitch = current_tail_policy();
         assert!(
-            !hitch.allow && !hitch.normal_priority,
+            !hitch.allow && hitch.priority != TailPriority::Normal,
             "Background Tail must pause during an in-game hitch, got: {hitch:?}"
         );
 
@@ -3585,6 +3893,7 @@ mod tests {
         HOLD.store(prev_hold, Ordering::Relaxed);
         AT_PHASES.store(prev_phases, Ordering::Relaxed);
         IN_WORLD.store(prev_in_world, Ordering::Relaxed);
+        FREE_TAIL_CORES.store(prev_free, Ordering::Relaxed);
         WORKERS.store(prev_workers, Ordering::Relaxed);
     }
 
