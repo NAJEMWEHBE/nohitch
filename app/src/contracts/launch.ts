@@ -28,6 +28,14 @@ export const DECK_RUNTIME_VARS = [
 /** The Runtime's limits for the values the Deck sends. */
 const MAX_PIPELINE_WORKERS = 24;
 const MAX_FRAME_RATE = 1000;
+
+/** A typed target FPS: a whole number from 1 to 1000, else null (the field keeps its old value). */
+export function parseTargetFps(text: string): number | null {
+  const t = text.trim();
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n >= 1 && n <= MAX_FRAME_RATE ? n : null;
+}
 const BUILT_SUBRENDER_WORKERS = 5;
 const MAX_SUBRENDER_WORKERS = 8;
 
