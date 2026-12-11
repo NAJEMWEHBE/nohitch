@@ -106,12 +106,15 @@ export interface TuningProfile {
   telemetryPauseWhenHidden: boolean;
 }
 
+export type PreflightActionKind = 'rerun-probe' | 'open-settings' | 'open-autodetect' | 'open-shaders';
+
 export interface PreflightCheck {
   id: string;
   label: string;
   status: 'pass' | 'check' | 'blocked';
   detail: string;
   action?: string;
+  actionKind?: PreflightActionKind;
 }
 
 export interface ShaderInventoryItem {

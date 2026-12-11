@@ -256,7 +256,7 @@ fn replacements() {
     let made_names = names(&made);
     let sources_by_name: Vec<&str> = source_names.iter().map(String::as_str).collect();
     let made_by_name: Vec<&str> = made_names.iter().map(String::as_str).collect();
-    for stale in replace_out::stale_outputs(&sources_by_name, &made_by_name) {
+    for stale in replace_out::orphaned_outputs(&made_by_name, &sources_by_name) {
         if let Err(e) = std::fs::remove_file(out.join(stale)) {
             failed.push(format!("{}: a stale output not removed: {e}", out.join(stale).display()));
         }
