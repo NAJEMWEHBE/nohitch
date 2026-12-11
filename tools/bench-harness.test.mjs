@@ -11,6 +11,7 @@ import {
   computeMetrics,
   compareCaptures,
   formatMarkdownScorecard,
+  isSameFile,
 } from './bench-harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -830,6 +831,80 @@ test('19. --md-out never overwrites an input capture, under any spelling of its 
     const md = path.join(dir, 'score.md');
     assert.equal(runHarnessCli(['--capture', cap, '--md-out', md]).status, 0);
     assert.ok(fs.existsSync(md));
+
+    // A symlink/junction + ".." output path must be checked natively BEFORE lexical
+    // path.resolve collapses "link/.." away.
+    const subDir = path.join(dir, 'sub');
+    const deepDir = path.join(subDir, 'deep');
+    fs.mkdirSync(deepDir, { recursive: true });
+    const nestedCap = path.join(subDir, 'nested.jsonl');
+    fs.writeFileSync(nestedCap, text, 'utf8');
+    const linkDir = path.join(dir, 'link');
+    try {
+      fs.symlinkSync(deepDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      // Direct symlink/junction alias (no "..") works on every OS.
+      const subLink = path.join(dir, 'sub-link');
+      fs.symlinkSync(subDir, subLink, process.platform === 'win32' ? 'junction' : 'dir');
+      const viaSubLink = path.join(subLink, 'nested.jsonl');
+      const rLink = runHarnessCli(['--capture', nestedCap, '--md-out', viaSubLink]);
+      assert.equal(rLink.status, 2, rLink.stderr);
+      assert.equal(fs.readFileSync(nestedCap, 'utf8'), text, 'capture untouched through dir link');
+
+      // On POSIX, the OS resolves link/.. through the symlink to sub/nested.jsonl.
+      if (process.platform !== 'win32') {
+        const rawDotDot = `${dir}/link/../nested.jsonl`;
+        const rDotDot = runHarnessCli(['--capture', nestedCap, '--md-out', rawDotDot]);
+        assert.equal(rDotDot.status, 2, rDotDot.stderr);
+        assert.equal(fs.readFileSync(nestedCap, 'utf8'), text, 'capture untouched through symlink + ..');
+      }
+    } catch (err) {
+      if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+    }
+
+    // Verify isSameFile passes the raw un-normalized arguments to native realpathSync and statSync
+    // before falling back to lexical path.resolve (covers POSIX symlink + ".." semantics on all OSes).
+    const rawOut = `${dir}${path.sep}link${path.sep}..${path.sep}nested.jsonl`;
+    const seenRealpath = [];
+    const seenStat = [];
+    const mockOps = {
+      realpathSync: {
+        native(p) {
+          seenRealpath.push(p);
+          if (p === rawOut) return nestedCap;
+          if (p === nestedCap) return nestedCap;
+          const e = new Error('ENOENT');
+          e.code = 'ENOENT';
+          throw e;
+        },
+      },
+      statSync(p) {
+        seenStat.push(p);
+        const e = new Error('ENOENT');
+        e.code = 'ENOENT';
+        throw e;
+      },
+    };
+    assert.equal(isSameFile(rawOut, nestedCap, mockOps), true);
+    assert.equal(seenRealpath[0], rawOut, 'realpathSync.native must receive the raw symlink/.. path');
+
+    // Same check when realpathSync differs (hard link behind symlink + "..") and statSync decides.
+    const seenStat2 = [];
+    const mockStatOps = {
+      realpathSync: {
+        native(p) {
+          return p === rawOut ? `${dir}/other-name` : nestedCap;
+        },
+      },
+      statSync(p) {
+        seenStat2.push(p);
+        if (p === rawOut || p === nestedCap) return { dev: 7n, ino: 42n };
+        const e = new Error('ENOENT');
+        e.code = 'ENOENT';
+        throw e;
+      },
+    };
+    assert.equal(isSameFile(rawOut, nestedCap, mockStatOps), true);
+    assert.equal(seenStat2[0], rawOut, 'statSync must receive the raw symlink/.. path');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -50,3 +50,20 @@ test('UTF-16 files are decoded before the rules run', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a NUL-padded UTF-16LE prefix cannot hide a plaintext UTF-8 secret token later in the file', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-privacy-mixed-'));
+  try {
+    spawnSync('git', ['init', '-q'], { cwd: dir });
+    const prefix = Buffer.from('x\0'.repeat(100), 'latin1');
+    const token = 'ghp_' + '1234567890abcdefghij123456';
+    const tail = Buffer.from(`token ${token}\r\n`, 'utf8');
+    fs.writeFileSync(path.join(dir, 'mixed.log'), Buffer.concat([prefix, tail]));
+    spawnSync('git', ['add', '.'], { cwd: dir });
+    const res = scanRepo(dir);
+    assert.equal(res.ok, false, 'mixed NUL-prefix + plaintext token must fail');
+    assert.deepEqual(res.violations, { 'mixed.log': ['secret-token'] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

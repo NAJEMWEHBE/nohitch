@@ -61,7 +61,7 @@ export const CONTENT_RULES = [
   {
     // Linux home folders; placeholders such as <user>, $USER, %USERNAME% and {user} are not names.
     id: 'linux-user-path',
-    re: /(?<![\w.])\/home\/(?![%$<{])[A-Za-z0-9._-]+\//g,
+    re: /(?<![\w.-])\/home\/(?![%$<{])[A-Za-z0-9._-]+(?:\/|(?=["'`\s]|$))/g,
   },
   {
     id: 'private-lan-ip',
@@ -608,21 +608,25 @@ function gatePrivacy(ctx) {
     const blobs = ctx.git.blobs(specs.map((s) => s.spec));
     const seen = new Set();
     const bigSeen = [];
+    const readWorkingRegularFile = (filePath) => {
+      try {
+        if (!fs.lstatSync(filePath).isFile()) return null;
+        return fs.readFileSync(filePath);
+      } catch {
+        return null;
+      }
+    };
     for (const s of specs) {
       const buf = blobs.get(s.spec);
       if (!buf) continue;
+      const workPath = path.join(ctx.root, s.p);
       if (buf.length > ctx.maxFileBytes) {
         // Too big to scan, like a working file over the limit: report it so a
         // size limit never turns unscanned published content into a pass.
-        // Skipped when the working copy is the same bytes (reported above) or
-        // an identical copy of this path was already reported.
+        // Skipped only when the working copy is a regular file with the same bytes
+        // (reported above) or an identical copy of this path was already reported.
         if (decodeText(buf.subarray(0, 8000)) === null) continue;
-        let workBuf = null;
-        try {
-          workBuf = fs.readFileSync(path.join(ctx.root, s.p));
-        } catch {
-          /* deleted in the working tree */
-        }
+        const workBuf = readWorkingRegularFile(workPath);
         if (workBuf && workBuf.equals(buf)) continue;
         if (bigSeen.some((b) => b.p === s.p && b.buf.equals(buf))) continue;
         bigSeen.push({ p: s.p, buf });
@@ -631,12 +635,8 @@ function gatePrivacy(ctx) {
       }
       const text = decodeText(buf);
       if (text === null) continue;
-      let work = null;
-      try {
-        work = decodeText(fs.readFileSync(path.join(ctx.root, s.p)));
-      } catch {
-        /* deleted in the working tree */
-      }
+      const workRaw = readWorkingRegularFile(workPath);
+      const work = workRaw ? decodeText(workRaw) : null;
       if (text === work || seen.has(`${s.p}\0${text}`)) continue; // already scanned as that copy
       seen.add(`${s.p}\0${text}`);
       for (const h of scanText(text)) addFinding(g, `${s.label}:${s.p}:${h.line}`, h.rule, h.excerpt);

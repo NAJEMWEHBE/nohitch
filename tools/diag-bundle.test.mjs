@@ -281,6 +281,16 @@ test('the e-mail rule is linear on long runs of local-part characters and still 
   const withMail = scrubText(`${'b'.repeat(50)} and ${EMAIL} done`, { identities: { usernames: [], hostnames: [] } });
   assert.equal(withMail.includes(EMAIL), false);
   assert.equal(scrubText(`x.${EMAIL}`, { identities: { usernames: [], hostnames: [] } }).includes(EMAIL), false);
+
+  // Back-to-back emails separated by a local-part char like "+" must BOTH be redacted.
+  const first = ['alice', 'example.test'].join('@');
+  const second = ['bob', 'example.test'].join('@');
+  const joined = `${first}+${second}`;
+  const scrubbedJoined = scrubText(joined, { identities: { usernames: [], hostnames: [] } });
+  assert.equal(scrubbedJoined.includes('alice'), false, scrubbedJoined);
+  assert.equal(scrubbedJoined.includes('bob'), false, scrubbedJoined);
+  assert.equal(scrubbedJoined.includes('example.test'), false, scrubbedJoined);
+  assert.equal(scrubbedJoined.includes('@'), false, scrubbedJoined);
 });
 
 test('a short write is finished, never left as a truncated bundle', () => {

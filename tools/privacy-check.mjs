@@ -38,11 +38,19 @@ export function scanTextForLeaks(text, relPath = '') {
   return findings;
 }
 
-// UTF-8, or UTF-16 with or without a BOM (release-audit.mjs decodeText); data
-// that decodes as neither is still scanned as UTF-8, as before.
-function readText(full) {
+// Scan both raw UTF-8 and any UTF-16 decoding (BOM or NUL-pattern heuristic),
+// deduplicating findings so a NUL-padded prefix can never hide a plaintext secret.
+function scanFileForLeaks(full, relPath) {
   const buf = fs.readFileSync(full);
-  return decodeText(buf) ?? buf.toString('utf8');
+  const utf8 = buf.toString('utf8');
+  const decoded = decodeText(buf);
+  const hits = new Set(scanTextForLeaks(utf8, relPath));
+  if (decoded !== null && decoded !== utf8) {
+    for (const rule of scanTextForLeaks(decoded, relPath)) {
+      hits.add(rule);
+    }
+  }
+  return [...hits];
 }
 
 export function scanRepo(repoDir = REPO_ROOT) {
@@ -64,8 +72,7 @@ export function scanRepo(repoDir = REPO_ROOT) {
     }
     const full = path.join(repoDir, rel);
     if (!fs.existsSync(full)) continue;
-    const text = readText(full);
-    const hits = scanTextForLeaks(text, rel);
+    const hits = scanFileForLeaks(full, rel);
     if (hits.length > 0) violations[rel] = hits;
   }
   return { ok: Object.keys(violations).length === 0, filesScanned: files.length, violations };

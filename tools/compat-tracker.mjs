@@ -80,7 +80,7 @@ const PRIVACY_RULES = [
   },
   {
     id: 'secret-token',
-    re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY)\b/g,
+    re: /(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY)(?![A-Za-z0-9])/g,
   },
   {
     id: 'pc-hostname',
@@ -261,8 +261,16 @@ export function summarizeCompatibilityData(data) {
     if (row.physicalSilicon === 'pending-hardware') pendingHardware += 1;
   }
 
+  const rawSchema = data?.schema;
+  const schema =
+    rawSchema === SCHEMA_ID
+      ? SCHEMA_ID
+      : rawSchema == null
+        ? null
+        : '<invalid-schema>';
+
   return {
-    schema: data?.schema ?? null,
+    schema,
     totalEntries: entries.length,
     byStatus,
     hardwareTiers: {

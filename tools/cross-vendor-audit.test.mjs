@@ -499,11 +499,42 @@ test('wave safety: a WaveGetLaneCount() query does not hide a hardcoded % 32u el
   }
 });
 
+test('wave safety: wave data literals like WaveActiveSum(32u) pass in unpinned shaders using WaveGetLaneCount()', () => {
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp, {
+      shaders: {
+        'goodwavedata0001.compute.hlsl': [
+          '#include "nohitch_slots.hlsli"',
+          '[numthreads(64, 1, 1)]',
+          'void main() {',
+          '  uint n = WaveGetLaneCount();',
+          '  uint lane = WaveGetLaneIndex() % n;',
+          '  uint sum = WaveActiveSum(32u);',
+          '  uint total = sum + lane;',
+          '}',
+        ].join('\n'),
+      },
+    });
+    const result = auditShaderPortability(tmp);
+    assert.equal(result.ok, true, JSON.stringify(result.waveSummary.unsafeWave32Violations));
+    assert.equal(result.waveSummary.unsafeWave32Violations.length, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('clamping matrix: an empty input list never reports PASS from zero checks', () => {
   for (const key of ['presets', 'vendors', 'vramGb', 'ramGb', 'refreshHz', 'autoTuneCoreTiers']) {
     const result = auditVendorClampingMatrix({ [key]: [] });
     assert.equal(result.ok, false, key);
     assert.ok(result.errors.some((e) => e.includes(key)), `${key}: ${result.errors.join(' | ')}`);
+  }
+  for (const key of ['presets', 'vendors', 'vramGb', 'ramGb', 'refreshHz', 'autoTuneCoreTiers']) {
+    const result = auditVendorClampingMatrix({ [key]: {} });
+    assert.equal(result.ok, false, `non-array ${key}`);
+    assert.ok(result.errors.some((e) => e.includes(key)), `non-array ${key}: ${result.errors.join(' | ')}`);
+    assert.equal(result.counts.totalPermutations, 0);
   }
   const full = auditVendorClampingMatrix();
   assert.equal(full.ok, true);

@@ -194,6 +194,41 @@ test('a leak inside a JSON key or a rejected value never reaches the error text 
   }
 });
 
+test('stats.schema masks tokens in string schemas and sanitizes non-string object schemas across validate and render --json', () => {
+  const token = 'ghp_' + 'AbCdEf1234567890GhIjKlMnOpQrStUvWxYz';
+  const strDirty = cloneData(loadLiveData());
+  strDirty.schema = `bad_${token}`;
+
+  const objDirty = cloneData(loadLiveData());
+  objDirty.schema = { [`key_${token}`]: `val_${token}` };
+
+  for (const dirty of [strDirty, objDirty]) {
+    const summary = summarizeCompatibilityData(dirty, { includeHostIdentity: false });
+    assert.equal(JSON.stringify(summary).includes(token), false, JSON.stringify(summary));
+
+    const result = validateCompatibilityData(dirty, { includeHostIdentity: false });
+    assert.equal(result.ok, false);
+    assert.equal(JSON.stringify(result).includes(token), false, JSON.stringify(result));
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-compat-schema-leak-'));
+    try {
+      const file = path.join(dir, 'compatibility.json');
+      fs.writeFileSync(file, JSON.stringify(dirty));
+      for (const cmd of ['validate', 'render']) {
+        const r = spawnSync(process.execPath, [CLI_PATH, cmd, '--file', file, '--json'], { encoding: 'utf8' });
+        assert.notEqual(r.status, 0, cmd);
+        assert.equal(`${r.stdout}${r.stderr}`.includes(token), false, `${cmd} --json leaked schema token`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Valid SCHEMA_ID stays intact.
+  const validSummary = summarizeCompatibilityData(loadLiveData(), { includeHostIdentity: false });
+  assert.equal(validSummary.schema, SCHEMA_ID);
+});
+
 test('renderCompatibilityMarkdown renders populated entries cleanly and updates summary counts', () => {
   const data = cloneData(loadLiveData());
   data.entries.push(
