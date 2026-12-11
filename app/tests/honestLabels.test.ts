@@ -116,6 +116,7 @@ describe('setup wizard', () => {
   const render = (summary: string | null) =>
     renderToStaticMarkup(
       createElement(SetupWizardPanel, {
+        shaderCount: 7,
         hardwareLabel: 'NVIDIA RTX',
         hostProbeSummary: summary,
         onRunHostProbe: () => {},

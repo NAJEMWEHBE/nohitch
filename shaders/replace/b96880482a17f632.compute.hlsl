@@ -1,3 +1,4 @@
+// b96880482a17f632, compute: the vector-form decal tile reduction. One group per tile of 8 x 8
 // pixels in the list of tiles the classification left (table 1 +0x60, a word a tile): for each pixel,
 // the triangle the visibility texture (table 1 +0x20) names is rebuilt from its object's index and
 // vertex buffers (descriptors in the view heap), its position and normal interpolated at the pixel's

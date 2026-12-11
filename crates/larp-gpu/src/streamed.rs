@@ -5,9 +5,15 @@
 //!
 //! **What the title says.** Every streamed resource is placed by its
 //! store's place function on the streaming thread, and every place
+//! function ends with the pager's unaliased range writeback (its 31
+//! callers): the walk of the map's physical chunks
 //! that writes their cache lines back on the console when the pager's two
 //! windows are one. No place function writes a physical chunk, and no code
 //! of the title's was found that writes one afterwards. A chunk goes back
+//! to the pager through the single-chunk free path, or, below 0x801 bytes
+//! (a chunk of the tiny slab, whose 4 KiB block goes back through that
+//! function only when it empties) and for a map with a page count, through
+//! the resource-map release path, which walks the map's
 //! chunks. A freed range can be handed out again at once, also to owners
 //! that write it and are never placed (external allocations of the request
 //! pool, whose tiny chunks come from the same slab).
@@ -29,6 +35,8 @@
 //! its piece's address (`crate::pieces`), not in the chunk. The map names a
 //! chunk by its address in the pager's CPU window (window A); the title's
 //! remaining conversions move an address `x` with `A <= x < A + size` to
+//! `x - A + B` in the GPU window (window B), reading the title's
+//! CPU-window base, window size and GPU-window base globals; the arena is
 //! published as both windows (`crate::pager`). The registry holds ranges at
 //! the addresses the GPU is given ([`Windows::bound`]), for an arena
 //! address that reaches the card with no piece; host copies are keyed by
@@ -100,6 +108,8 @@ static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 /// The title placed a resource whose physical chunks are `chunks`
 /// (address in window A as its map names it, bytes): each is final from
 /// now on, with a new generation, in place of any final range it overlaps.
+/// Called by the front end's detour of the pager's unaliased range
+/// writeback, on the thread whose place constructors ran.
 ///
 /// **The loaded textures' pages.** The place's loaded textures were handed
 /// out with their bytes, detiled into upload memory then
@@ -183,7 +193,10 @@ pub fn filled(windows: Windows, memory: usize, len: usize) {
 /// Which of the title's releases a [`released`] is.
 #[derive(Clone, Copy, Debug)]
 pub enum Release {
+    /// Single-chunk release of a physical chunk.
     Chunk,
+    /// A physical chunk released during a resource-map release other than
+    /// through the single-chunk path.
     InMap,
 }
 

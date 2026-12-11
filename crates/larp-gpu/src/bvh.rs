@@ -173,11 +173,15 @@ pub fn now_hooked(console_prebuild: usize) {
     );
 }
 
+/// The title's global that holds its ray-tracing structure arena (an
 /// allocator object or null), in the image (0: not known for this build).
 static ARENA: AtomicUsize = AtomicUsize::new(0);
 
+/// The title's allocation-failure counts of structure memory (two qwords),
+/// in the image (0: not known for this build).
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
+/// The addresses of the title's structure arena global and allocation-failure counts.
 pub fn arena_at(global: usize, failures: Option<usize>) {
     ARENA.store(global, Ordering::Release);
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);
@@ -264,9 +268,22 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// The title's programs that walk structures (`image_bvh*`): larp hash,
-/// name.
+/// a plain label of ours (distinct each: the timing line groups by it).
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [
+    ("0873f80dd84a3c5c", "shadow-ray pass 1"),
+    ("17829ac71aab4e8d", "shadow-ray pass 2"),
+    ("32ed072b9f845048", "shadow-ray pass 3"),
+    ("3592426e3e9142d8", "primary-ray gather 1"),
+    ("36f04a4ed0ad1d9b", "primary-ray gather 2"),
+    ("559d9f0184e15fe3", "shadow-ray pass 4"),
+    ("6d7fe7745ab9c6d8", "ray-binned visibility trace"),
+    ("a1b20bc47e3c9597", "shadow-ray pass 5"),
+    ("afeea48bbb9913ad", "shadow-ray pass 6"),
+    ("b58eb3ca6ee46427", "primary-ray gather 3"),
+    ("e8c962358d862e3f", "shadow-ray pass 7"),
+    ("f22a76fcb967ee59", "probe ray trace"),
+    ("f607780aa8e502d0", "shadow-ray pass 8"),
 ];
 
 /// In the timing run (`LARP_GPU_TIMING`): the card's time of each program that walks
@@ -335,5 +352,26 @@ mod tests {
         c[12..28].fill(0);
         assert_eq!(packed_indices(b.as_ptr() as u64), 12 + 16 * 4 + 2 * 0x1FFFF + 256 + 4);
         assert_eq!(packed_indices(c.as_ptr() as u64), 12 + 16 * 4 + 256 + 4);
+    }
+
+    /// [`timing_line`] sums by label, so each program keeps a line of its own only while the
+    /// labels are distinct; the hashes are the 16 hex digits the layer prints.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn walker_labels_are_distinct_and_keyed_by_hash() {
+        use super::WALKERS;
+        let mut labels: Vec<&str> = WALKERS.iter().map(|w| w.1).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), WALKERS.len());
+        let mut hashes: Vec<&str> = WALKERS.iter().map(|w| w.0).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), WALKERS.len());
+        for (hash, label) in WALKERS {
+            let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            assert!(hash.len() == 16 && hash.bytes().all(lower_hex), "{hash}");
+            assert!(!label.is_empty() && !label.contains('_'), "{label}");
+        }
     }
 }

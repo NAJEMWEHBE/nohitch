@@ -174,6 +174,7 @@
 //! counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
+//! texture's (one whose place constructor is replaced
 //! whole in the front end), from its place to its release. Its bytes come
 //! with its resource's physical chunk, read into the arena before the place,
 //! so the handle is handed out with them ([`hand_out_loaded`]): they are
@@ -312,6 +313,8 @@ pub struct Range {
     /// A whole range whose bytes are the image of the description shifted
     /// to start at `first` (width and height halved `first` times, `first`
     /// levels fewer), not a prefix of the full description's image: the
+    /// title's cube view of a whole range (its mip-range SRV rewrite),
+    /// whose faces lie one such image apart.
     pub shifted: bool,
     /// What names its content but the first level ([`Name`]); none where
     /// the front end found no file record for the texinfo.
@@ -808,6 +811,8 @@ pub fn issued(handle: u64) {
     });
 }
 
+/// Whether a read into the handle is still to land (the title's readiness
+/// check before it releases or drops a mip is true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1162,6 +1167,8 @@ unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ro
 }
 
 /// The console layout of the description `key` shifted to start at level
+/// `first`, as the title's mip-range SRV rewrite shifts it (the width and
+/// the height shifted right by `first`, `first` levels fewer).
 fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::Layout> {
     let mut k = *key;
     let width = ((u64::from(k[5]) << 32) | u64::from(k[4])) >> (first & 0x3F);
@@ -1773,6 +1780,7 @@ fn compare(check: &Check, handle: u64, hashes: &[((u32, u32), u64)]) {
 // ---------------------------------------------------------------------------
 // Loaded handles.
 
+/// A loaded texture at its place (its place constructor is replaced whole in
 /// the front end): what [`hand_out_loaded`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct Loaded {
@@ -1987,6 +1995,10 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         let texinfo = r.range.texinfo;
         // The description's layout word (11) names how the memory at the
         // address is tiled. The title leaves it 0 where the place named
+        // one, in the place's own tracked path (its resource description made
+        // with no swizzle allowed) and in the promotion of a placed texture:
+        // the object is of the same texels, which the handle's texture holds
+        // detiled, so a 0 there is the handle's own.
         let mut asked = crate::resource::placed_desc_key(words);
         if asked[11] == 0 {
             asked[11] = r.key[11];
