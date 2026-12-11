@@ -563,7 +563,8 @@ try {
         if ($textExts -contains $sf.Extension.ToLowerInvariant()) {
             $stagedTextFiles.Add($sf.FullName)
         }
-    }    Assert-NoPersonalPathLeaks -FilePaths $stagedTextFiles.ToArray()
+    }
+    Assert-NoPersonalPathLeaks -FilePaths $stagedTextFiles.ToArray()
 
     $stagedBinaryFiles = New-Object System.Collections.Generic.List[string]
     foreach ($bf in (Get-ChildItem -LiteralPath $stageDir -Recurse -File)) {
