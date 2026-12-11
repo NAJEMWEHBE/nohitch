@@ -154,6 +154,9 @@ pub(crate) struct Object {
     /// allocated by the creation: its release is seen at `gbuf_release`,
     /// which names it, not at `gbuf_release_parts`.
     borrowed: bool,
+    /// On borrowed memory, the title's buffer object it was registered for
+    /// (`crate::wcheap::Resource::buffer`), else 0.
+    owner: usize,
     /// Its copy was made (its first use).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     used: AtomicBool,
@@ -178,7 +181,7 @@ impl Object {
         mem_flags: u16,
         heap: Heap,
         by_api: bool,
-        borrowed: bool,
+        borrowed_by: Option<usize>,
     ) -> Arc<Object> {
         Arc::new(Object {
             start,
@@ -190,7 +193,8 @@ impl Object {
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
             by_api,
-            borrowed,
+            borrowed: borrowed_by.is_some(),
+            owner: borrowed_by.unwrap_or(0),
             used: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             chain: crate::writers::title_chain(),
@@ -420,15 +424,17 @@ pub(crate) fn released(start: usize) -> Option<Arc<Object>> {
     Some(gone)
 }
 
-/// The release of a buffer on borrowed memory at `start` (`gbuf_release`):
-/// the object on borrowed memory there, if any, out of the registry
-/// (returned).
-pub(crate) fn released_borrowed(start: usize) -> Option<Arc<Object>> {
+/// The release of title buffer `owner` on borrowed memory at `start`
+/// (`gbuf_release`): the object on borrowed memory there, if any, out of
+/// the registry (returned).
+pub(crate) fn released_borrowed(start: usize, owner: usize) -> Option<Arc<Object>> {
     if !ANY.load(Relaxed) {
         return None;
     }
     let mut map = objects_mut();
-    if !map.get(&start).is_some_and(|o| o.borrowed) {
+    // Only the buffer it was registered for: another over the same memory
+    // (an alias refused at its creation) leaves the live owner's.
+    if !map.get(&start).is_some_and(|o| o.borrowed && o.owner == owner) {
         return None;
     }
     let gone = map.remove(&start)?;
@@ -1096,4 +1102,29 @@ pub(crate) fn report(frames: f64) {
         ever[CHANGED],
         ever[UNREADABLE],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_a_rejected_alias_keeps_the_owner_registered() {
+        // Real memory, so the diagnostics' read of it is a read of ours.
+        let memory = vec![0u8; 256];
+        let start = memory.as_ptr() as usize;
+        let (owner, alias) = (0x1000usize, 0x2000usize);
+        let first = Object::new(start, 256, 0, 0, Heap::WcHeap, false, Some(owner));
+        assert!(created_borrowed(&first));
+        // A second buffer over the same memory: refused, as the registry
+        // already holds those bytes.
+        let second = Object::new(start, 256, 0, 0, Heap::WcHeap, false, Some(alias));
+        assert!(!created_borrowed(&second));
+        // The alias goes: the owner stays.
+        assert!(released_borrowed(start, alias).is_none());
+        assert!(at(start).is_some_and(|o| Arc::ptr_eq(&o, &first)), "the live owner left the registry");
+        // The owner goes.
+        assert!(released_borrowed(start, owner).is_some_and(|o| Arc::ptr_eq(&o, &first)));
+        assert!(at(start).is_none());
+    }
 }
