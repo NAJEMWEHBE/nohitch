@@ -144,6 +144,7 @@ impl Pending {
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
+            super::blobs::note_warm_key(&self.key, crate::shader_cache::build_stamp());
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -160,6 +161,9 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
+        if !compute && made.is_some() {
+            super::blobs::note_warm_key(&self.key, crate::shader_cache::build_stamp());
+        }
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -440,10 +444,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        ensure_played_loaded();
+        super::played::note(&p.key);
+        if let Some(base) = &p.base {
+            super::played::note(&base.key);
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -978,11 +986,53 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     p
 }
 
-/// Placeholder check using `early_seed()` until Lane 1's `played` store is wired in.
+/// Loads the Played Set once from `<cache>/pipelines/played-pipelines.txt` (seeding
+/// from the clean-room early-pipeline list on first run when no saved file exists).
+fn ensure_played_loaded() {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        let dir = super::blobs::dir().map(|d| d.as_path());
+        let loaded = super::played::load_initial(dir, early_seed());
+        tracing::info!(played_keys = loaded.len(), "pipelines: Played Set initialized");
+    });
+}
+
 fn is_in_seed_or_played(key: &str) -> bool {
-    static SEED_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
-    let set = SEED_SET.get_or_init(|| early_seed().iter().copied().collect());
-    set.contains(key)
+    ensure_played_loaded();
+    super::played::is_played(key)
+}
+
+/// Zero-work warm-start skip checked BEFORE `pretranslate_shaders` and BEFORE
+/// `CompileGate::enter`: if an unasked graphics/mesh pipeline is already indexed in
+/// the active Pipeline Pack warm index for `build_stamp`, mark it warmed and release
+/// immediately with zero shader decode, root-signature creation, or NTFS syscalls.
+fn try_warm_skip_with(p: &Pending, has_warm: impl FnOnce(&str) -> bool) -> bool {
+    if p.computes() || p.asked.load(Ordering::Relaxed) != u64::MAX {
+        return false;
+    }
+    if !has_warm(&p.key) {
+        return false;
+    }
+    let released = {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = p.asked.load(Ordering::Relaxed) != u64::MAX;
+        if !asked {
+            p.warmed.store(true, Ordering::Relaxed);
+            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        }
+        !asked
+    };
+    if released {
+        super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+        notify_done();
+    }
+    released
+}
+
+fn try_warm_skip(p: &Pending) -> bool {
+    try_warm_skip_with(p, |key| {
+        super::blobs::warm_has_key(key, crate::shader_cache::build_stamp())
+    })
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -1765,6 +1815,12 @@ fn workers() -> bool {
                     loop {
                         let asked = Instant::now();
                         let (p, is_tail) = pop_work_with_tail(&QUEUE, &AVAILABLE, can_run_tail_now);
+                        // Zero-work warm-start skip BEFORE shader pre-translation and BEFORE
+                        // acquiring a Commit Budget slot.
+                        if try_warm_skip(&p) {
+                            finished_pending(&p);
+                            continue;
+                        }
                         {
                             use windows::Win32::System::Threading::*;
                             let want = if bulk_building() && !is_tail {
@@ -1987,6 +2043,39 @@ mod tests {
         assert_eq!(hashes[0], hashes[1]);
         assert_eq!(hashes[2], hashes[3]);
         assert_ne!(hashes[1], hashes[2]);
+    }
+
+    #[test]
+    fn warm_skip_releases_unasked_graphics_only_when_indexed() {
+        let vs = super::super::shader("vertex", b"warm-skip-vs");
+        let cs = super::super::shader("compute", b"warm-skip-cs");
+
+        // Unasked graphics pipeline with warm-index hit -> skipped with zero CompileGate/host work.
+        let gfx = Pending::new(vec![vs.clone()], None);
+        gfx.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(try_warm_skip_with(&gfx, |_| true));
+        assert!(gfx.warmed.load(Ordering::Relaxed));
+        assert_eq!(gfx.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        // Unasked graphics pipeline with warm-index miss -> NOT skipped.
+        let gfx_miss = Pending::new(vec![vs.clone()], None);
+        gfx_miss.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!try_warm_skip_with(&gfx_miss, |_| false));
+        assert!(!gfx_miss.warmed.load(Ordering::Relaxed));
+        assert_eq!(gfx_miss.queue_state.load(Ordering::Relaxed), MAKING);
+
+        // Asked graphics pipeline -> NEVER skipped (must build live PSO for draw).
+        let gfx_asked = Pending::new(vec![vs], None);
+        gfx_asked.asked.store(42, Ordering::Relaxed);
+        gfx_asked.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!try_warm_skip_with(&gfx_asked, |_| true));
+        assert!(!gfx_asked.warmed.load(Ordering::Relaxed));
+
+        // Compute pipeline -> NEVER skipped (must keep live PSO).
+        let comp = Pending::new(vec![cs], None);
+        comp.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!try_warm_skip_with(&comp, |_| true));
+        assert!(!comp.warmed.load(Ordering::Relaxed));
     }
 
     #[test]
