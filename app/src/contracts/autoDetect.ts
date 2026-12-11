@@ -5,6 +5,7 @@
 // Every number in a reason comes from that JSON file or from the result built on it.
 import profileData from '../../../tools/hardwareProfiles.json';
 import { createAutoTuner, type HardwareProfileRecommendation } from '../../../tools/autoTuneCore.mjs';
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
 import type { HardwareVendor, TuningProfile } from './telemetry';
 
 const tuner = createAutoTuner(profileData);
@@ -61,6 +62,7 @@ export interface AutoDetectOptions {
   ramGb?: number;
   bias?: AutoDetectBias;
   vrr?: VrrAnswer;
+  t?: TranslateFn;
 }
 
 /** One reason line per setting, always in this order, each starting "<label>: ". */
@@ -163,6 +165,7 @@ export function recommendForHost(
   options?: number | AutoDetectOptions,
 ): AutoDetectResult {
   const opts: AutoDetectOptions = typeof options === 'number' ? { ramGb: options } : (options ?? {});
+  const tr: TranslateFn = opts.t ?? defaultTranslate;
   const ram = resolveRamGb(probe, opts.ramGb);
   const cores = probe && finitePos(probe.cpu_logical_cores) ? Math.floor(probe.cpu_logical_cores) : undefined;
   const probeMode = probe?.probe_mode ?? (typeof probe?.hardware?.probe_mode === 'string' ? probe.hardware.probe_mode : undefined);
@@ -191,7 +194,7 @@ export function recommendForHost(
   const fallback = t.profileId.startsWith('fallback-');
   const hz = t.displayHz;
   const coresUsed = cores ?? DEFAULTS.logicalCores;
-  const ramText = ram !== undefined ? `${fmtRam(ram)} RAM` : 'RAM not detected';
+  const ramText = ram !== undefined ? tr('autoDetect.summary.ramDetected', { ram: fmtRam(ram) }) : tr('autoDetect.summary.ramUnknown');
 
   // ---- Wired settings ----
   const vendor: AutoDetectVendor = fallback ? 'unknown' : (VENDOR_KEY[t.vendor] ?? 'unknown');
@@ -207,19 +210,28 @@ export function recommendForHost(
   const subrenderWorkers = clampInt(t.subrenderWorkers, RUNTIME_RANGES.subrenderWorkers.min, RUNTIME_RANGES.subrenderWorkers.max);
 
   // ---- Summary ----
-  const vramText = vramGb !== undefined ? `${fmtGb(vramGb)} VRAM` : 'VRAM not detected';
-  const hzText = rawHz !== undefined ? `${hz} Hz display` : `display rate not detected (${hz} Hz assumed)`;
-  const rest = `${ramText}, ${coresUsed} logical cores, ${hzText}`;
+  const vramText = vramGb !== undefined ? tr('autoDetect.summary.vramDetected', { vram: fmtGb(vramGb) }) : tr('autoDetect.summary.vramUnknown');
+  const hzText = rawHz !== undefined ? tr('autoDetect.summary.hzDetected', { hz }) : tr('autoDetect.summary.hzUnknown', { hz });
+  const rest = `${ramText}, ${tr('autoDetect.summary.cores', { cores: coresUsed })}, ${hzText}`;
   let hardwareSummary: string;
   let failure = '';
   if (!probe) {
-    failure = 'no hardware probe report was available';
-    hardwareSummary = `Hardware not detected (no probe report); ${rest} assumed`;
+    failure = tr('autoDetect.summary.noProbeFailure');
+    hardwareSummary = tr('autoDetect.summary.noProbe', { rest });
   } else if (fallback) {
-    failure = t.reason.split(': safe fallback profile.')[0] || 'the GPU could not be confirmed';
-    hardwareSummary = `GPU not confirmed (unknown or integrated): ${adapter || 'unnamed adapter'}, ${vramText}, ${rest}`;
+    failure = t.reason.split(': safe fallback profile.')[0] || tr('autoDetect.summary.gpuUnconfirmedFailure');
+    hardwareSummary = tr('autoDetect.summary.unconfirmedGpu', {
+      adapter: adapter || tr('autoDetect.summary.unnamedAdapter'),
+      vram: vramText,
+      rest,
+    });
   } else {
-    hardwareSummary = `${adapter || t.archLabel} (${t.archLabel}), ${vramText}, ${rest}`;
+    hardwareSummary = tr('autoDetect.summary.confirmedGpu', {
+      adapter: adapter || t.archLabel,
+      arch: t.archLabel,
+      vram: vramText,
+      rest,
+    });
   }
 
   // ---- Reasons: one sentence per setting ----
@@ -227,102 +239,177 @@ export function recommendForHost(
 
   let upscalerReason: string;
   if (fallback) {
-    upscalerReason = `Upscaler: Native (off), because GPU detection failed (${failure}), so no vendor upscaler is used on hardware we cannot confirm.`;
+    upscalerReason = tr('autoDetect.reason.upscalerFallback', { failure });
   } else if (upscalerMode === 'dlss_sr' && t.arch === 'rtx-unknown') {
-    upscalerReason = `Upscaler: DLSS Super Resolution, because ${gpuName} reports ray tracing tier ${T.dxrTierRtClass} or higher, which points to a GeForce RTX card although its generation is not in the name.`;
+    upscalerReason = tr('autoDetect.reason.upscalerRtxUnknown', { gpu: gpuName, dxrTier: T.dxrTierRtClass });
   } else if (upscalerMode === 'dlss_sr') {
-    upscalerReason = `Upscaler: DLSS Super Resolution, because ${gpuName} is an NVIDIA ${t.archLabel} card with tensor cores.`;
+    upscalerReason = tr('autoDetect.reason.upscalerDlss', { gpu: gpuName, arch: t.archLabel });
   } else if (t.vendor === 'nvidia') {
-    upscalerReason = `Upscaler: FSR, because ${gpuName} (${t.archLabel}) has no confirmed tensor cores, so DLSS stays off.`;
+    upscalerReason = tr('autoDetect.reason.upscalerNvidiaNoTensor', { gpu: gpuName, arch: t.archLabel });
   } else if (t.vendor === 'intel') {
-    upscalerReason = `Upscaler: FSR, because the tuner's pick for ${gpuName}, Intel XeSS, has no Runtime support yet and FSR runs on any modern GPU.`;
+    upscalerReason = tr('autoDetect.reason.upscalerIntel', { gpu: gpuName });
   } else {
-    upscalerReason = `Upscaler: FSR, because it is AMD's own upscaler and ${gpuName} (${t.archLabel}) is an AMD card.`;
+    upscalerReason = tr('autoDetect.reason.upscalerAmd', { gpu: gpuName, arch: t.archLabel });
   }
 
-  const scale = `renders at ${T.upscalerQualityScalePercent[quality]}% scale`;
+  const scalePct = T.upscalerQualityScalePercent[quality];
   const minVram = T.upscalerQualityMinVramGb;
   let qualityReason: string;
   if (upscalerMode === 'native') {
-    qualityReason = `Upscaler quality: ${quality} (${scale}), because no upscaler is used.`;
+    qualityReason = tr('autoDetect.reason.qualityNative', { quality, scale: scalePct });
   } else if (quality !== t.baseUpscalerQuality) {
-    const kept = quality === 'Native AA' ? ', with the upscaler kept on for anti-aliasing' : '';
-    const step = t.bias === 'quality' ? 'sharper' : 'lighter';
-    qualityReason = `Upscaler quality: ${quality} (${scale}${kept}), because you asked for ${t.bias}, one step ${step} than the ${t.baseUpscalerQuality} mode picked for ${vramText} (${minVram} GB or more gets Quality).`;
+    const kept = quality === 'Native AA' ? tr('autoDetect.reason.qualityKeptAa') : '';
+    const step = t.bias === 'quality' ? tr('autoDetect.reason.qualityStepSharper') : tr('autoDetect.reason.qualityStepLighter');
+    qualityReason = tr('autoDetect.reason.qualityBiasShifted', {
+      quality,
+      scale: scalePct,
+      kept,
+      bias: t.bias,
+      step,
+      baseQuality: t.baseUpscalerQuality,
+      vram: vramText,
+      minVram,
+    });
   } else if (quality === 'Quality') {
-    qualityReason = `Upscaler quality: ${quality} (${scale}), because ${vramText} is ${minVram} GB or more, so the sharper mode fits.`;
+    qualityReason = tr('autoDetect.reason.qualityHighVram', { quality, scale: scalePct, vram: vramText, minVram });
   } else {
-    qualityReason = `Upscaler quality: ${quality} (${scale}), because ${vramText} is under ${minVram} GB, so a lower internal resolution saves memory.`;
+    qualityReason = tr('autoDetect.reason.qualityLowVram', { quality, scale: scalePct, vram: vramText, minVram });
   }
 
   const multiplier = T.frameGenMultiplier;
   const minBase = T.frameGenMinBaseFps;
   const presentText = presentMode === 'tearing_vrr'
-    ? 'frames are presented with VRR and tearing allowed'
-    : 'frames are locked to vsync';
+    ? tr('autoDetect.reason.fgPresentVrr')
+    : tr('autoDetect.reason.fgPresentVsync');
   let frameGenWhy: string;
   switch (t.frameGenBlock) {
     case null:
       frameGenWhy = '';
       break;
     case 'fallback':
-      frameGenWhy = 'the GPU is not confirmed';
+      frameGenWhy = tr('autoDetect.reason.fgWhyFallback');
       break;
     case 'vendor':
-      frameGenWhy = 'DLSS Frame Generation is NVIDIA-only';
+      frameGenWhy = tr('autoDetect.reason.fgWhyVendor');
       break;
     case 'no-dlss':
-      frameGenWhy = `${t.archLabel} cannot run DLSS`;
+      frameGenWhy = tr('autoDetect.reason.fgWhyNoDlss', { arch: t.archLabel });
       break;
     case 'arch':
       frameGenWhy = t.arch === 'rtx-unknown'
-        ? 'the GPU generation is not in its name and only confirmed RTX 40 or RTX 50 cards get it'
-        : `${t.archLabel} is not RTX 40 or RTX 50 (Frame Generation needs Ada or Blackwell)`;
+        ? tr('autoDetect.reason.fgWhyArchUnknown')
+        : tr('autoDetect.reason.fgWhyArchOld', { arch: t.archLabel });
       break;
     case 'bias':
-      frameGenWhy = 'you asked for quality, so every frame on screen is a fully rendered one';
+      frameGenWhy = tr('autoDetect.reason.fgWhyBias');
       break;
     case 'refresh':
-      frameGenWhy = `the ${hz} Hz display allows a ${t.outputFpsCap} FPS cap, which would leave the game ${Math.floor(t.outputFpsCap / multiplier)} FPS before generation, under the ${minBase} it needs`;
+      frameGenWhy = tr('autoDetect.reason.fgWhyRefresh', {
+        hz,
+        cap: t.outputFpsCap,
+        baseFps: Math.floor(t.outputFpsCap / multiplier),
+        minBase,
+      });
       break;
   }
   const frameGenReason = frameGen
-    ? `Frame generation: DLSS Frame Generation ${multiplier}x on, because ${t.archLabel} supports it and the display leaves room for ${targetFps} FPS before generation (at least ${minBase} is needed).`
-    : `Frame generation: off, because ${frameGenWhy}; ${presentText}.`;
+    ? tr('autoDetect.reason.fgOn', { multiplier, arch: t.archLabel, targetFps, minBase })
+    : tr('autoDetect.reason.fgOff', { why: frameGenWhy, presentText });
 
-  const display = rawHz !== undefined && Math.round(rawHz) === hz ? `${hz} Hz` : `assumed ${hz} Hz`;
-  const fpsHead = `Target FPS: ${targetFps} FPS (${targetFrameMs} ms per frame)`;
+  const display = rawHz !== undefined && Math.round(rawHz) === hz
+    ? tr('autoDetect.reason.displayExact', { hz })
+    : tr('autoDetect.reason.displayAssumed', { hz });
   let fpsReason: string;
   if (frameGen) {
-    fpsReason = `${fpsHead}, because Frame Generation shows ${multiplier} frames for each one rendered: the game runs at ${targetFps} and Frame Generation shows about ${targetFps * multiplier} on the ${display} display.`;
+    fpsReason = tr('autoDetect.reason.fpsFrameGen', {
+      targetFps,
+      targetFrameMs,
+      multiplier,
+      shownFps: targetFps * multiplier,
+      display,
+    });
   } else if (fallback) {
-    fpsReason = `${fpsHead}, the safe rate while the GPU is not confirmed (${FALLBACK.targetFps}, or the display rate if lower).`;
+    fpsReason = tr('autoDetect.reason.fpsFallback', {
+      targetFps,
+      targetFrameMs,
+      fallbackFps: FALLBACK.targetFps,
+    });
   } else if (t.vrr === 'no') {
-    fpsReason = `${fpsHead}, matching the ${display} display, which has no variable refresh rate.`;
+    fpsReason = tr('autoDetect.reason.fpsNoVrr', { targetFps, targetFrameMs, display });
   } else if (t.vrr === 'yes') {
-    fpsReason = `${fpsHead}, ${hz - targetFps} under the ${display} refresh so variable refresh rate stays active without tearing.`;
+    fpsReason = tr('autoDetect.reason.fpsVrrYes', {
+      targetFps,
+      targetFrameMs,
+      headroom: hz - targetFps,
+      display,
+    });
   } else {
-    fpsReason = `${fpsHead}, ${hz - targetFps} under the ${display} refresh so a variable refresh display stays in range (answer "no" to VRR if yours has none).`;
+    fpsReason = tr('autoDetect.reason.fpsVrrUnsure', {
+      targetFps,
+      targetFrameMs,
+      headroom: hz - targetFps,
+      display,
+    });
   }
 
   const C = T.compileWorkers;
-  const coreCount = cores !== undefined ? `${coresUsed} logical cores` : `${coresUsed} logical cores assumed (not detected)`;
-  const coreRule = `the smaller of ${Math.round(C.coreFraction * 100)}% of the ${coreCount} and all but ${C.coresKeptFree} of them, kept between ${C.min} and ${C.max}`;
+  const coreCount = cores !== undefined
+    ? tr('autoDetect.reason.coresDetected', { cores: coresUsed })
+    : tr('autoDetect.reason.coresAssumed', { cores: coresUsed });
+  const coreRule = tr('autoDetect.reason.compileCoreRule', {
+    pct: Math.round(C.coreFraction * 100),
+    coreCount,
+    keptFree: C.coresKeptFree,
+    min: C.min,
+    max: C.max,
+  });
   let compileReason: string;
   if (t.lowCommitSafeCompile) {
     const ramWhy = ram !== undefined
-      ? `${fmtRam(ram)} RAM is ${T.lowRamMaxGb} GB or less`
-      : `RAM was not detected, so ${DEFAULTS.ramGb} GB (the low-RAM case) is assumed`;
+      ? tr('autoDetect.reason.compileRamBelow', { ram: fmtRam(ram), maxGb: T.lowRamMaxGb })
+      : tr('autoDetect.reason.compileRamAssumed', { defaultGb: DEFAULTS.ramGb });
     compileReason = t.compileWorkersByCores > T.lowRamCompileWorkersMax
-      ? `Compile workers: ${compileWorkersCap}, capped at ${T.lowRamCompileWorkersMax} because ${ramWhy}, so shader compiles cannot run the PC out of memory.`
-      : `Compile workers: ${compileWorkersCap}, ${coreRule}, which is within the cap of ${T.lowRamCompileWorkersMax} that applies because ${ramWhy}.`;
+      ? tr('autoDetect.reason.compileLowRamCapped', {
+          workers: compileWorkersCap,
+          cap: T.lowRamCompileWorkersMax,
+          ramWhy,
+        })
+      : tr('autoDetect.reason.compileLowRamWithin', {
+          workers: compileWorkersCap,
+          coreRule,
+          cap: T.lowRamCompileWorkersMax,
+          ramWhy,
+        });
   } else {
-    compileReason = `Compile workers: ${compileWorkersCap}, ${coreRule}, with ${fmtRam(ram ?? DEFAULTS.ramGb)} RAM leaving room for parallel compiles.`;
+    compileReason = tr('autoDetect.reason.compileNormal', {
+      workers: compileWorkersCap,
+      coreRule,
+      ram: fmtRam(ram ?? DEFAULTS.ramGb),
+    });
   }
 
-  const subrenderReason = `Sub-render workers: ${subrenderWorkers}, the setting for processors with ${t.subrenderCoresText} logical cores (${cores !== undefined ? `this one has ${coresUsed}` : `${coresUsed} assumed`}).`;
+  const isEnglish = tr('language.label') === 'Language';
+  const coresRange = isEnglish
+    ? t.subrenderCoresText
+    : t.subrenderCoresText
+        .replace(/^(\d+)\s+to\s+(\d+)$/, '\u2066$1\u2013$2\u2069')
+        .replace(/^(\d+)\s+or\s+fewer$/, '\u2066\u2264$1\u2069')
+        .replace(/^more\s+than\s+(\d+)$/, '\u2066>$1\u2069')
+        .replace(/(\d+)\s+to\s+(\d+)/g, '\u2066$1\u2013$2\u2069');
 
-  const dredReason = `DRED: off, because its GPU crash breadcrumbs cost a few percent of performance (about ${DRED.costPercentMin} to ${DRED.costPercentMax}%) and are only for diagnosing GPU crashes.`;
+  const subrenderReason = tr('autoDetect.reason.subrender', {
+    workers: subrenderWorkers,
+    coresRange,
+    coresNote:
+      cores !== undefined
+        ? tr('autoDetect.reason.subrenderDetected', { cores: coresUsed })
+        : tr('autoDetect.reason.subrenderAssumed', { cores: coresUsed }),
+  });
+
+  const dredReason = tr('autoDetect.reason.dred', {
+    minPct: DRED.costPercentMin,
+    maxPct: DRED.costPercentMax,
+  });
 
   const settings: AutoDetectResult['settings'] = {
     upscaler: { reason: upscalerReason, certainty: t.certainty.upscaler },
@@ -336,20 +423,22 @@ export function recommendForHost(
 
   // ---- Tuner advice the Runtime cannot use yet ----
   const notWired: string[] = [
-    `Commit reserve: ${t.commitReserveGb} GiB kept back for the system (the Runtime has no setting for it yet).`,
+    tr('autoDetect.notWired.commitReserve', { gb: t.commitReserveGb }),
     t.vramShieldEnabled
-      ? `VRAM Budget Shield: on, ${t.vramShieldMiB} MiB of video memory kept free (not wired to the Runtime yet).`
-      : 'VRAM Budget Shield: off, enough video memory (not wired to the Runtime yet).',
+      ? tr('autoDetect.notWired.vramShieldOn', { mib: t.vramShieldMiB })
+      : tr('autoDetect.notWired.vramShieldOff'),
   ];
   if (t.lowCommitSafeCompile || t.sparseUmaEnabled) {
-    notWired.push('Low-Commit Safe Compile with sparse tiled-UMA eviction: on for low system RAM (not wired to the Runtime yet).');
+    notWired.push(tr('autoDetect.notWired.lowCommitUma'));
   }
-  notWired.push(`Descriptor heap: ${t.descriptorHeapMode} (not wired to the Runtime yet).`);
+  notWired.push(tr('autoDetect.notWired.descriptorHeap', { mode: t.descriptorHeapMode }));
   if (frameGen) {
-    notWired.push(`NVIDIA Reflex low-latency mode${t.vrr === 'no' ? '' : ' with VRR'}: paired with Frame Generation by the tuner (not wired to the Runtime yet).`);
+    notWired.push(
+      t.vrr === 'no' ? tr('autoDetect.notWired.reflex') : tr('autoDetect.notWired.reflexVrr')
+    );
   }
   if (!fallback && t.vendor === 'intel') {
-    notWired.push(`Intel XeSS ${quality}: the tuner's pick, but the Runtime has no XeSS path yet, so FSR is used instead.`);
+    notWired.push(tr('autoDetect.notWired.xess', { quality }));
   }
 
   const profile: TuningProfile = {

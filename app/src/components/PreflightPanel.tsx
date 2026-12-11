@@ -1,4 +1,6 @@
 import type { PreflightCheck } from '../contracts/telemetry';
+import { useI18n } from '../i18n/context';
+import { formatVerdict } from '../i18n/formatters';
 
 interface PreflightPanelProps {
   verdict: 'READY' | 'CHECK' | 'BLOCKED';
@@ -17,35 +19,46 @@ export function PreflightPanel({
   onRerunPreflight,
   lastCheckedLabel,
 }: PreflightPanelProps) {
+  const { t } = useI18n();
+  const statusLabel = (status: PreflightCheck['status']) =>
+    status === 'blocked'
+      ? t('preflight.statusBlocked')
+      : status === 'check'
+        ? t('preflight.statusCheck')
+        : t('preflight.statusPass');
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className={`kd-verdict-banner ${verdict === 'BLOCKED' ? 'is-blocked' : ''}`}>
         <div>
-          <div className="kd-label">Preflight Health verdict (dark-cockpit rule: quiet when clean)</div>
+          <div className="kd-label">{t('preflight.verdictLabel')}</div>
           <div
             className={`kd-verdict-word ${
               verdict === 'BLOCKED' ? 'is-blocked' : verdict === 'CHECK' ? 'is-check' : 'is-ready'
             }`}
           >
-            {verdict}
+            {formatVerdict(verdict, t)}
           </div>
-          <div className="kd-subtitle">Last verified: {lastCheckedLabel}</div>
+          <div className="kd-subtitle">{t('preflight.lastVerified', { label: lastCheckedLabel })}</div>
         </div>
         <div className="kd-row-actions">
           <button type="button" className="kd-key is-muted" onClick={onToggleSimulateFault}>
-            {simulateFault ? 'Clear simulated fault' : 'Test blocked state'}
+            {simulateFault ? t('preflight.clearSimulatedFault') : t('preflight.testBlockedState')}
           </button>
           <button type="button" className="kd-key" onClick={onRerunPreflight}>
-            Run Preflight Health
+            {t('preflight.runPreflight')}
           </button>
         </div>
       </div>
 
       <div className="kd-panel">
         <div className={`kd-panel-head ${verdict === 'BLOCKED' ? 'is-alarm' : ''}`}>
-          <h2 className="kd-panel-title">System &amp; Runtime verification checks</h2>
+          <h2 className="kd-panel-title">{t('preflight.checksTitle')}</h2>
           <span className="kd-label">
-            {checks.filter((c) => c.status === 'pass').length} / {checks.length} clear
+            {t('preflight.checksClearCount', {
+              passed: checks.filter((c) => c.status === 'pass').length,
+              total: checks.length,
+            })}
           </span>
         </div>
         <div>
@@ -62,7 +75,7 @@ export function PreflightPanel({
                       ? 'is-live'
                       : ''
                 }`}
-                title={check.status}
+                title={statusLabel(check.status)}
               />
               <strong style={{ fontWeight: 600 }}>{check.label}</strong>
               <span style={{ color: 'var(--kd-text-mid)' }}>{check.detail}</span>
@@ -77,7 +90,7 @@ export function PreflightPanel({
                         : 'var(--kd-text-low)',
                 }}
               >
-                {check.status === 'pass' ? 'Clear' : check.action ?? check.status}
+                {check.status === 'pass' ? t('preflight.statusClear') : check.action ?? statusLabel(check.status)}
               </span>
             </div>
           ))}

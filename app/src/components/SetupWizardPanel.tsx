@@ -1,12 +1,12 @@
 import { useState } from 'react';
 import {
-  NOT_BUILT_LABEL,
-  SETUP_PREVIEW_LABEL,
   SETUP_STEPS,
   setupStepStatus,
   type HostProbeRunState,
   type SetupStep,
 } from '../contracts/setupWizard';
+import { useI18n } from '../i18n/context';
+import type { TranslationKey } from '../i18n/types';
 
 interface SetupWizardPanelProps {
   shaderCount: number;
@@ -16,10 +16,17 @@ interface SetupWizardPanelProps {
   onComplete: () => void;
 }
 
-const CHECKSUM_RECOVERY_PREVIEW =
-  'If a download did not match its checksum, it would be discarded and nothing installed. The Deck downloads nothing today, so this card is a preview.';
-const CRASH_ROLLBACK_PREVIEW =
-  'After a crash, the Deck would restore your last working Tuning Profile. It does not do this today, so this card is a preview.';
+const STEP_TITLE_KEYS: Readonly<Record<string, TranslationKey>> = {
+  probe: 'setup.step.probe.title',
+  bootstrap: 'setup.step.bootstrap.title',
+  shaders: 'setup.step.shaders.title',
+};
+
+const STEP_DETAIL_KEYS: Readonly<Record<string, TranslationKey>> = {
+  probe: 'setup.step.probe.detail',
+  bootstrap: 'setup.step.bootstrap.detail',
+  shaders: 'setup.step.shaders.detail',
+};
 
 export function SetupWizardPanel({
   shaderCount,
@@ -28,12 +35,14 @@ export function SetupWizardPanel({
   onRunHostProbe,
   onComplete,
 }: SetupWizardPanelProps) {
+  const { t } = useI18n();
   // Only the real host probe runs; there is no timer and no simulated progress.
   const [probeRun, setProbeRun] = useState<HostProbeRunState>('not-run');
-  const [recoveryPreview, setRecoveryPreview] = useState<string | null>(null);
+  const [recoveryPreview, setRecoveryPreview] = useState<'checksum' | 'crash' | null>(null);
 
   const performedSteps = SETUP_STEPS.filter((s) => s.performed);
   const previewSteps = SETUP_STEPS.filter((s) => !s.performed);
+  const notBuiltLabel = t('setup.notBuiltLabel');
 
   const runProbe = () => {
     setRecoveryPreview(null);
@@ -41,49 +50,66 @@ export function SetupWizardPanel({
     onRunHostProbe();
   };
 
+  const localizeStepStatus = (step: SetupStep): { text: string; checked: boolean } => {
+    const raw = setupStepStatus(step, probeRun, hostProbeSummary);
+    if (raw === 'Preview') return { text: t('setup.status.preview'), checked: false };
+    if (raw === 'Checked') return { text: t('setup.status.checked'), checked: true };
+    if (raw === 'Not run yet') return { text: t('setup.status.notRunYet'), checked: false };
+    return { text: t('setup.status.desktopOnly'), checked: false };
+  };
+
   const stepRow = (step: SetupStep) => {
-    const status = setupStepStatus(step, probeRun, hostProbeSummary);
+    const { text: statusText, checked } = localizeStepStatus(step);
+    const title = Object.hasOwn(STEP_TITLE_KEYS, step.id) ? t(STEP_TITLE_KEYS[step.id]) : step.title;
+    const detail = Object.hasOwn(STEP_DETAIL_KEYS, step.id) ? t(STEP_DETAIL_KEYS[step.id]) : step.detail;
     return (
       <div key={step.id} className="kd-check-row">
         <span className={`kd-lamp ${step.performed && hostProbeSummary ? 'is-live' : ''}`} />
-        <strong style={{ fontWeight: 600 }}>{step.title}</strong>
-        <span style={{ color: 'var(--kd-text-mid)' }}>{step.detail}</span>
-        <span style={{ color: status === 'Checked' ? 'var(--kd-text-hi)' : 'var(--kd-text-low)', fontWeight: 600 }}>
-          {status}
+        <strong style={{ fontWeight: 600 }}>{title}</strong>
+        <span style={{ color: 'var(--kd-text-mid)' }}>{detail}</span>
+        <span style={{ color: checked ? 'var(--kd-text-hi)' : 'var(--kd-text-low)', fontWeight: 600 }}>
+          {statusText}
         </span>
       </div>
     );
   };
+
+  const recoveryPreviewText =
+    recoveryPreview === 'checksum'
+      ? t('setup.checksumPreviewText')
+      : recoveryPreview === 'crash'
+        ? t('setup.crashRollbackPreviewText')
+        : null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className="kd-panel">
         <div className="kd-panel-head">
           <div>
-            <h2 className="kd-panel-title">Guided setup</h2>
-            <div className="kd-subtitle">
-              Clean-room promise: NoHitch never touches DRM, keys, decryption, or game dumps.
-            </div>
+            <h2 className="kd-panel-title">{t('setup.panelTitle')}</h2>
+            <div className="kd-subtitle">{t('setup.cleanRoomPromise')}</div>
           </div>
           <div className="kd-row-actions">
             <button type="button" className="kd-key" onClick={runProbe}>
-              {probeRun === 'requested' ? 'Run host probe again' : 'Run host probe'}
+              {probeRun === 'requested' ? t('setup.runProbeAgain') : t('setup.runProbe')}
             </button>
             <button type="button" className="kd-key is-muted" onClick={onComplete}>
-              Continue to Compact Play
+              {t('setup.continueToCompact')}
             </button>
           </div>
         </div>
 
         <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <span className="kd-label">
-            {hostProbeSummary ? `Measured host: ${hostProbeSummary}` : `Selected profile preview: ${hardwareLabel}`} ·{' '}
-            {shaderCount} shaders in the bundled inventory
+            {hostProbeSummary
+              ? t('setup.measuredHost', { summary: hostProbeSummary })
+              : t('setup.selectedProfilePreview', { hardwareLabel })}{' '}
+            · {t('setup.bundledShadersCount', { count: shaderCount })}
           </span>
 
           <div style={{ border: 'var(--kd-rule)' }}>{performedSteps.map(stepRow)}</div>
 
-          <div className="kd-label">{SETUP_PREVIEW_LABEL}</div>
+          <div className="kd-label">{t('setup.previewBanner')}</div>
           <div style={{ border: 'var(--kd-rule)', opacity: 0.75 }}>{previewSteps.map(stepRow)}</div>
         </div>
       </div>
@@ -91,33 +117,33 @@ export function SetupWizardPanel({
       <div className="kd-panel">
         <div className="kd-panel-head">
           <div>
-            <h2 className="kd-panel-title">Plain-English recovery cards</h2>
-            <div className="kd-subtitle">
-              {NOT_BUILT_LABEL}: these cards show planned messages; no code behind them runs today.
-            </div>
+            <h2 className="kd-panel-title">{t('setup.recoveryTitle')}</h2>
+            <div className="kd-subtitle">{t('setup.recoverySubtitle', { notBuiltLabel })}</div>
           </div>
           <div className="kd-row-actions">
             <button
               type="button"
               className="kd-key is-muted"
-              onClick={() => setRecoveryPreview(CHECKSUM_RECOVERY_PREVIEW)}
+              onClick={() => setRecoveryPreview('checksum')}
             >
-              Preview checksum recovery ({NOT_BUILT_LABEL})
+              {t('setup.previewChecksumBtn', { notBuiltLabel })}
             </button>
-            <button type="button" className="kd-key is-muted" onClick={() => setRecoveryPreview(CRASH_ROLLBACK_PREVIEW)}>
-              Preview crash rollback ({NOT_BUILT_LABEL})
+            <button
+              type="button"
+              className="kd-key is-muted"
+              onClick={() => setRecoveryPreview('crash')}
+            >
+              {t('setup.previewCrashBtn', { notBuiltLabel })}
             </button>
           </div>
         </div>
         <div className="kd-panel-body">
-          {recoveryPreview ? (
-            <div style={{ borderLeft: '3px solid var(--kd-kerosene)', paddingLeft: 14 }}>
-              <div style={{ fontWeight: 600 }}>{recoveryPreview}</div>
+          {recoveryPreviewText ? (
+            <div style={{ borderInlineStart: '3px solid var(--kd-kerosene)', paddingInlineStart: 14 }}>
+              <div style={{ fontWeight: 600 }}>{recoveryPreviewText}</div>
             </div>
           ) : (
-            <div className="kd-subtitle">
-              Portable ZIP mode (portable.flag beside the executable) and offline dependency bundles: {NOT_BUILT_LABEL}.
-            </div>
+            <div className="kd-subtitle">{t('setup.portableModeNote', { notBuiltLabel })}</div>
           )}
         </div>
       </div>

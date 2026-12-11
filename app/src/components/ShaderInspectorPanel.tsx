@@ -1,11 +1,26 @@
 import { useMemo, useState } from 'react';
-import type { ShaderInventory } from '../contracts/telemetry';
+import type { ShaderInventory, ShaderInventoryItem } from '../contracts/telemetry';
+import { useI18n } from '../i18n/context';
+import type { TranslationKey } from '../i18n/types';
 
 interface ShaderInspectorPanelProps {
   inventory: ShaderInventory;
 }
 
+const GUARD_STATUS_KEYS: Readonly<Record<ShaderInventoryItem['precisionGuardStatus'], TranslationKey>> = {
+  verified: 'shaders.guardStatus.verified',
+  guarded: 'shaders.guardStatus.guarded',
+  standard: 'shaders.guardStatus.standard',
+  fault: 'shaders.guardStatus.fault',
+};
+
+const STAGE_KEYS: Readonly<Record<string, TranslationKey>> = {
+  compute: 'shaders.stage.compute',
+  pixel: 'shaders.stage.pixel',
+};
+
 export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
+  const { t } = useI18n();
   const [filter, setFilter] = useState<'all' | 'rayquery' | 'rgb9e5' | 'pixel'>('all');
   const [query, setQuery] = useState('');
 
@@ -25,39 +40,45 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className="kd-hero-strip">
         <div className="kd-hero-cell">
-          <span className="kd-label">Replacement shaders (real base inventory)</span>
+          <span className="kd-label">{t('shaders.heroTotalLabel')}</span>
           <div className="kd-hero-num-row">
             <span className="kd-hero-num">{inventory.totalShaders}</span>
             <span className="kd-hero-unit">HLSL</span>
           </div>
-          <span className="kd-metric-foot">Source base: {inventory.sourceBase}</span>
+          <span className="kd-metric-foot">
+            {t('shaders.heroSourceBase', { sourceBase: inventory.sourceBase })}
+          </span>
         </div>
         <div className="kd-hero-cell">
-          <span className="kd-label">Precision Guard qualifiers</span>
+          <span className="kd-label">{t('shaders.heroPreciseLabel')}</span>
           <div className="kd-metric-num is-amber">{inventory.totalPreciseQualifiers.toLocaleString()}</div>
-          <span className="kd-metric-foot">{inventory.precisionFaults} RGB9E5 faults detected</span>
+          <span className="kd-metric-foot">
+            {t('shaders.heroFaultsFoot', { count: inventory.precisionFaults })}
+          </span>
         </div>
         <div className="kd-hero-cell">
-          <span className="kd-label">Ray Structure Views (.views)</span>
+          <span className="kd-label">{t('shaders.heroViewsLabel')}</span>
           <div className="kd-metric-num">{inventory.withViews}</div>
-          <span className="kd-metric-foot">{inventory.withRayQuery} inline TraceRayInline shaders</span>
+          <span className="kd-metric-foot">
+            {t('shaders.heroRayQueryFoot', { count: inventory.withRayQuery })}
+          </span>
         </div>
         <div className="kd-hero-cell">
-          <span className="kd-label">Untranslated interfaces</span>
+          <span className="kd-label">{t('shaders.heroInterfacesLabel')}</span>
           <div className="kd-metric-num">{inventory.withInterface}</div>
-          <span className="kd-metric-foot">Explicit .interface contracts</span>
+          <span className="kd-metric-foot">{t('shaders.heroInterfacesFoot')}</span>
         </div>
       </div>
 
       <div className="kd-panel">
         <div className="kd-panel-head">
-          <div className="kd-detent-group" role="group" aria-label="Shader filter">
+          <div className="kd-detent-group" role="group" aria-label={t('shaders.filterAria')}>
             {(
               [
-                ['all', `All (${inventory.totalShaders})`],
-                ['rayquery', `RayQuery (${inventory.withRayQuery})`],
-                ['rgb9e5', 'RGB9E5 Guarded'],
-                ['pixel', `Pixel (${inventory.byStage.pixel ?? 0})`],
+                ['all', t('shaders.filterAll', { count: inventory.totalShaders })],
+                ['rayquery', t('shaders.filterRayQuery', { count: inventory.withRayQuery })],
+                ['rgb9e5', t('shaders.filterRgb9e5')],
+                ['pixel', t('shaders.filterPixel', { count: inventory.byStage.pixel ?? 0 })],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -74,10 +95,10 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
           <input
             type="search"
             className="kd-input"
-            placeholder="Filter by shader hash..."
+            placeholder={t('shaders.searchPlaceholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            aria-label="Filter shaders by hash"
+            aria-label={t('shaders.searchAria')}
           />
         </div>
 
@@ -85,48 +106,59 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
           <table className="kd-table">
             <thead>
               <tr>
-                <th>Shader file</th>
-                <th>Stage</th>
-                <th>Lines</th>
-                <th>precise count</th>
-                <th>RayQuery</th>
-                <th>Contracts</th>
-                <th>Precision Guard</th>
+                <th>{t('shaders.colFile')}</th>
+                <th>{t('shaders.colStage')}</th>
+                <th>{t('shaders.colLines')}</th>
+                <th>{t('shaders.colPreciseCount')}</th>
+                <th>{t('shaders.colRayQuery')}</th>
+                <th>{t('shaders.colContracts')}</th>
+                <th>{t('shaders.colPrecisionGuard')}</th>
               </tr>
             </thead>
             <tbody>
-              {filtered.map((item) => (
-                <tr key={item.file}>
-                  <td style={{ fontWeight: 600 }}>{item.file}</td>
-                  <td>{item.stage}</td>
-                  <td>{item.lines.toLocaleString()}</td>
-                  <td>{item.preciseCount.toLocaleString()}</td>
-                  <td>{item.rayQueries}</td>
-                  <td>
-                    {[
-                      item.hasViews ? '.views' : null,
-                      item.hasPositions ? '+positions' : null,
-                      item.hasHeap ? '+heap' : null,
-                      item.hasInterface ? '.interface' : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' ') || 'Standard'}
-                  </td>
-                  <td
-                    style={{
-                      fontWeight: 600,
-                      color:
-                        item.precisionGuardStatus === 'fault'
-                          ? 'var(--kd-flag-red)'
-                          : item.precisionGuardStatus === 'verified'
-                            ? 'var(--kd-flag-green)'
-                            : 'var(--kd-text-mid)',
-                    }}
-                  >
-                    {item.precisionGuardStatus}
-                  </td>
-                </tr>
-              ))}
+              {filtered.map((item) => {
+                const contracts = [
+                  item.hasViews ? '.views' : null,
+                  item.hasPositions ? '+positions' : null,
+                  item.hasHeap ? '+heap' : null,
+                  item.hasInterface ? '.interface' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+                return (
+                  <tr key={item.file}>
+                    <td style={{ fontWeight: 600 }}>
+                      <bdi dir="ltr">{item.file}</bdi>
+                    </td>
+                    <td>{Object.hasOwn(STAGE_KEYS, item.stage) ? t(STAGE_KEYS[item.stage]) : item.stage}</td>
+                    <td>
+                      <bdi dir="ltr">{item.lines.toLocaleString()}</bdi>
+                    </td>
+                    <td>
+                      <bdi dir="ltr">{item.preciseCount.toLocaleString()}</bdi>
+                    </td>
+                    <td>
+                      <bdi dir="ltr">{item.rayQueries}</bdi>
+                    </td>
+                    <td>
+                      {contracts ? <bdi dir="ltr">{contracts}</bdi> : t('shaders.contractStandard')}
+                    </td>
+                    <td
+                      style={{
+                        fontWeight: 600,
+                        color:
+                          item.precisionGuardStatus === 'fault'
+                            ? 'var(--kd-flag-red)'
+                            : item.precisionGuardStatus === 'verified'
+                              ? 'var(--kd-flag-green)'
+                              : 'var(--kd-text-mid)',
+                      }}
+                    >
+                      {t(GUARD_STATUS_KEYS[item.precisionGuardStatus])}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

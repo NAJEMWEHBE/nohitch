@@ -11,6 +11,8 @@ import {
   type LaunchSettingId,
   type SettingsState,
 } from './settingOrigins';
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
+import type { TranslationKey } from '../i18n/types';
 import { clampProfileForHardware, type HardwareVendor } from './telemetry';
 
 export const SETTING_LABELS: Record<LaunchSettingId, string> = {
@@ -32,14 +34,6 @@ const SETTING_VARS: Record<LaunchSettingId, readonly string[]> = {
   'compile-workers': ['LARP_PIPELINE_WORKERS'],
   'subrender-workers': ['LARP_SUBRENDER_WORKERS'],
   dred: ['LARP_D3D12_DRED'],
-};
-
-const UPSCALER_WORDS: Record<string, string> = {
-  native: "Off (title's own)",
-  dlss_sr: 'DLSS',
-  fsr: 'FSR',
-  dlss_rr: 'DLSS Ray Reconstruction (not sent)',
-  xess: 'XeSS (not sent)',
 };
 
 export interface SheetRow {
@@ -85,16 +79,34 @@ function forcedIds(current: SettingsState, rec: AutoDetectResult, currentVendor:
   return LAUNCH_SETTING_IDS.filter((id) => launchValue(id, clamped) !== launchValue(id, current));
 }
 
-function words(id: LaunchSettingId, value: string): string {
+const SETTING_LABEL_KEYS: Record<LaunchSettingId, TranslationKey> = {
+  upscaler: 'autoDetect.setting.upscaler',
+  'upscaler-quality': 'autoDetect.setting.upscalerQuality',
+  'frame-generation': 'autoDetect.setting.frameGeneration',
+  'target-fps': 'autoDetect.setting.targetFps',
+  'compile-workers': 'autoDetect.setting.compileWorkers',
+  'subrender-workers': 'autoDetect.setting.subrenderWorkers',
+  dred: 'autoDetect.setting.dred',
+};
+
+const UPSCALER_WORD_KEYS: Record<string, TranslationKey> = {
+  native: 'autoDetect.value.upscalerNative',
+  dlss_sr: 'autoDetect.value.upscalerDlss',
+  fsr: 'autoDetect.value.upscalerFsr',
+  dlss_rr: 'autoDetect.value.upscalerDlssRr',
+  xess: 'autoDetect.value.upscalerXess',
+};
+
+function words(id: LaunchSettingId, value: string, t: TranslateFn = defaultTranslate): string {
   switch (id) {
     case 'upscaler':
-      return Object.hasOwn(UPSCALER_WORDS, value) ? UPSCALER_WORDS[value] : value;
+      return Object.hasOwn(UPSCALER_WORD_KEYS, value) ? t(UPSCALER_WORD_KEYS[value]) : value;
     case 'frame-generation':
-      return value === 'on' ? 'On (DLSS 2x)' : 'Off';
+      return value === 'on' ? t('autoDetect.value.fgOn') : t('autoDetect.value.fgOff');
     case 'target-fps':
-      return `${value} FPS`;
+      return t('autoDetect.value.fps', { fps: value });
     case 'dred':
-      return value === DRED_MODE_ALWAYS_ON ? 'On' : 'Off';
+      return value === DRED_MODE_ALWAYS_ON ? t('autoDetect.value.on') : t('autoDetect.value.off');
     default:
       return value;
   }
@@ -106,10 +118,16 @@ export function recommendedState(rec: AutoDetectResult): SettingsState {
 }
 
 /** The name of a value the detected card cannot run, for the forced-row reason. */
-function forcedWords(id: LaunchSettingId, value: string): string {
-  if (id === 'frame-generation') return 'DLSS Frame Generation';
-  if (id === 'upscaler') return words(id, value).replace(/ \(not sent\)$/, '');
-  return words(id, value);
+function forcedWords(id: LaunchSettingId, value: string, t: TranslateFn = defaultTranslate): string {
+  if (id === 'frame-generation') return t('profiles.desc.frameGen');
+  if (id === 'upscaler') {
+    const label = words(id, value, t);
+    if (value === 'dlss_rr' || value === 'xess') {
+      return label.replace(/\s*[(（][^()（）]+[)）]$/, '').trim();
+    }
+    return label;
+  }
+  return words(id, value, t);
 }
 
 /**
@@ -120,7 +138,8 @@ export function buildSetupSheet(
   current: SettingsState,
   rec: AutoDetectResult,
   touched: readonly LaunchSettingId[],
-  currentVendor?: HardwareVendor
+  currentVendor?: HardwareVendor,
+  t: TranslateFn = defaultTranslate
 ): SheetRow[] {
   const target = recommendedState(rec);
   const forced = currentVendor ? forcedIds(current, rec, currentVendor) : [];
@@ -130,12 +149,12 @@ export function buildSetupSheet(
     const recValue = launchValue(id, target);
     return {
       forced: forced.includes(id)
-        ? `This ${vendorWords} card cannot run ${forcedWords(id, nowValue)}, so Apply changes it either way.`
+        ? t('autoDetect.forcedReason', { vendor: vendorWords, feature: forcedWords(id, nowValue, t) })
         : null,
       id,
-      label: SETTING_LABELS[id],
-      now: words(id, nowValue),
-      recommended: words(id, recValue),
+      label: t(SETTING_LABEL_KEYS[id]),
+      now: words(id, nowValue, t),
+      recommended: words(id, recValue, t),
       reason: rec.settings[id].reason,
       certainty: rec.settings[id].certainty,
       same: nowValue === recValue,
@@ -339,7 +358,8 @@ export function applyTicked(
   rec: AutoDetectResult,
   ticked: readonly LaunchSettingId[],
   touched: readonly LaunchSettingId[],
-  currentVendor: HardwareVendor
+  currentVendor: HardwareVendor,
+  t: TranslateFn = defaultTranslate
 ): ApplyResult {
   // A row the detected card cannot run changes whether ticked or not, so it takes the
   // recommended value (the one the sheet showed) rather than whatever the clamp leaves.
@@ -384,15 +404,15 @@ export function applyTicked(
   }
   const state = { profile, overrides };
 
-  let summary = 'Nothing applied. Your settings are unchanged.';
+  let summary = t('autoDetect.applyNothing');
   if (applied.length > 0) {
     const plan = new Map(planRuntimeEnv(launchSettingsFor(profile, true, overrides)).set);
     const vars = applied.flatMap((id) => SETTING_VARS[id]);
     const sent = vars.filter((k) => plan.has(k)).map((k) => `${k}=${plan.get(k)}`);
     const notSent = vars.filter((k) => !plan.has(k));
-    summary = `Applied ${applied.length} of ${LAUNCH_SETTING_IDS.length}.`;
-    if (sent.length > 0) summary += ` Sent at the next launch: ${sent.join(', ')}.`;
-    if (notSent.length > 0) summary += ` Not sent at the next launch: ${notSent.join(', ')}.`;
+    summary = t('autoDetect.applyCount', { applied: applied.length, total: LAUNCH_SETTING_IDS.length });
+    if (sent.length > 0) summary += ` ${t('autoDetect.applySent', { vars: sent.join(', ') })}`;
+    if (notSent.length > 0) summary += ` ${t('autoDetect.applyNotSent', { vars: notSent.join(', ') })}`;
   }
 
   return {

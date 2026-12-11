@@ -13,6 +13,8 @@
   "dependencies": {
     "@fontsource-variable/archivo": "5.3.1",
     "@fontsource/barlow-semi-condensed": "5.3.1",
+    "@fontsource/ibm-plex-sans": "5.3.1",
+    "@fontsource/ibm-plex-sans-arabic": "5.3.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
