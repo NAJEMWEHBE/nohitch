@@ -60,6 +60,8 @@ The layout is `bindings.ini` next to `nohitch-runtime.exe`; the Control Deck sen
 | Menu / View | Esc / Tab |
 | D-pad | Arrow keys |
 
+The game starts borderless over your main display. **Alt+Enter** switches it to a window and back; set `LARP_BORDERLESS=off` to start in a window.
+
 ---
 
 ## What the Code Does
