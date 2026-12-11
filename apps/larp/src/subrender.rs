@@ -1,5 +1,7 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! More recording threads than the title's build has: kept at the build's 5 by
+//! default so async compute stays on, or expanded to 6..=8 when
+//! `LARP_SUBRENDER_WORKERS` asks (or to the build's max when
+//! `LARP_ASYNC_COMPUTE=0`).
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -619,11 +621,23 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+/// Pure decision for how many recording threads to patch above [`BUILT`].
+///
+/// - If `LARP_SUBRENDER_WORKERS` (`workers_env`) is explicitly set, it wins:
+///   `5` keeps the title's built-in 5 threads (leaving async compute on),
+///   `6..=most` expands recording threads (turning async compute off), and any
+///   other value warns and keeps 5.
+/// - If `LARP_SUBRENDER_WORKERS` is unset:
+///   - `LARP_ASYNC_COMPUTE=0` restores the previous expanded-workers default
+///     (`most` threads, async compute off) for A/B comparison.
+///   - Otherwise (the default), returns `None` so the title keeps its native 5
+///     recording threads AND leaves async compute enabled.
+fn asked_with(workers_env: Option<&str>, async_compute_env: Option<&str>, most: usize) -> Option<usize> {
+    let Some(text) = workers_env else {
+        if async_compute_env.is_some_and(|v| v.trim() == "0") {
+            return (most > BUILT).then_some(most);
+        }
+        return None;
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -633,6 +647,14 @@ fn asked(most: usize) -> Option<usize> {
             None
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: controlled by
+/// `LARP_SUBRENDER_WORKERS` and `LARP_ASYNC_COMPUTE`.
+fn asked(most: usize) -> Option<usize> {
+    let workers = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let async_compute = std::env::var("LARP_ASYNC_COMPUTE").ok();
+    asked_with(workers.as_deref(), async_compute.as_deref(), most)
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -646,7 +668,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        tracing::info!(
+            "recording threads: {BUILT} (async compute on; set LARP_ASYNC_COMPUTE=0 or LARP_SUBRENDER_WORKERS=6..8 for more recording threads without async compute)"
+        );
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -794,4 +821,29 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asked_with_keeps_async_compute_on_by_default_and_honors_overrides() {
+        // Default: unset envs keep 5 recording threads so async compute stays ON.
+        assert_eq!(asked_with(None, None, 8), None);
+        assert_eq!(asked_with(None, Some("1"), 8), None);
+
+        // Explicit opt-out restores 8 workers (async compute off) for A/B testing.
+        assert_eq!(asked_with(None, Some("0"), 8), Some(8));
+        assert_eq!(asked_with(None, Some(" 0 "), 7), Some(7));
+        assert_eq!(asked_with(None, Some("0"), 5), None);
+
+        // Explicit LARP_SUBRENDER_WORKERS overrides default and LARP_ASYNC_COMPUTE.
+        assert_eq!(asked_with(Some("5"), None, 8), None);
+        assert_eq!(asked_with(Some("5"), Some("0"), 8), None);
+        assert_eq!(asked_with(Some("6"), None, 8), Some(6));
+        assert_eq!(asked_with(Some("8"), Some("1"), 8), Some(8));
+        assert_eq!(asked_with(Some("9"), None, 8), None);
+        assert_eq!(asked_with(Some("abc"), None, 8), None);
+    }
 }
