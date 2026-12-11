@@ -225,9 +225,15 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
     );
 }
 
+/// The host path, NUL-terminated, of a title's wide `path` if it is on a
+/// virtual drive.
+pub(crate) fn host_wide(path: *const u16) -> Option<Vec<u16>> {
+    wide(path).1
+}
+
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
-fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+pub(crate) fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
