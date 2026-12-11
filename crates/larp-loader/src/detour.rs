@@ -90,7 +90,8 @@ pub unsafe fn detour(
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
     }
-    if let Some(&at) = rip_relative.iter().find(|&&at| at + 4 > len) {
+    // `len` is 5 or more here, so `len - 4` does not wrap.
+    if let Some(&at) = rip_relative.iter().find(|&&at| at > len - 4) {
         return Err(DetourError::Displacement(at));
     }
     // SAFETY: mapped code, by contract.
@@ -143,16 +144,8 @@ pub unsafe fn detour(
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
 
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(target));
-        }
-        let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
         // The jump, and traps over what is left of the last instruction.
-        entry[0] = 0xE9;
-        entry[1..5].copy_from_slice(&jump.to_le_bytes());
-        entry[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        write_code(target, &jump_over(jump, len))?;
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -232,20 +225,8 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
         return Err(DetourError::OtherCode(target));
     }
     let jump = reach(target, hook)?;
-    // SAFETY: the function's first bytes, by contract, made writable for the
-    // jump and given their protection back.
-    unsafe {
-        let mut old = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(target));
-        }
-        let bytes = std::slice::from_raw_parts_mut(target as *mut u8, len);
-        bytes[0] = 0xE9;
-        bytes[1..5].copy_from_slice(&jump.to_le_bytes());
-        bytes[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
-    }
+    // SAFETY: the function's first bytes, by contract.
+    unsafe { write_code(target, &jump_over(jump, len))? };
     tracing::trace!(
         target = format_args!("{target:#x}"),
         hook = format_args!("{hook:#x}"),
@@ -299,19 +280,55 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     if len == 0 || new.len() != len {
         return Err(DetourError::Length(new.len()));
     }
-    // SAFETY: mapped code, by contract; made writable for the write and
-    // given its protection back.
+    // SAFETY: mapped code, by contract.
     unsafe {
         if std::slice::from_raw_parts(target as *const u8, len) != old {
             return Err(DetourError::OtherCode(target));
         }
-        let mut before = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
-            return Err(DetourError::Protect(target));
+        write_code(target, new)
+    }
+}
+
+/// A five-byte `jmp rel32` with traps over the rest of `len` bytes.
+fn jump_over(jump: i32, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0xCC; len];
+    bytes[0] = 0xE9;
+    bytes[1..5].copy_from_slice(&jump.to_le_bytes());
+    bytes
+}
+
+/// Writes `bytes` over code at `at`. Each page of the range is made
+/// writable for the write and given its own protection back: the range
+/// can span pages of different protections. On an error nothing is written.
+///
+/// # Safety
+/// `at..at + bytes.len()` is mapped code no thread is running.
+unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), DetourError> {
+    let end = at + bytes.len();
+    let mut changed: Vec<(usize, usize, u32)> = Vec::with_capacity(2);
+    // SAFETY: pages of the caller's range: made writable one by one, and
+    // each given back the protection it had.
+    unsafe {
+        let give_back = |changed: &[(usize, usize, u32)]| {
+            for &(from, len, protection) in changed {
+                let mut was = 0u32;
+                VirtualProtect(from as *const _, len, protection, &mut was);
+            }
+        };
+        let mut from = at;
+        while from < end {
+            let to = ((from & !(PAGE - 1)) + PAGE).min(end);
+            let mut protection = 0u32;
+            if VirtualProtect(from as *const _, to - from, PAGE_EXECUTE_READWRITE, &mut protection) == 0 {
+                give_back(&changed);
+                return Err(DetourError::Protect(at));
+            }
+            changed.push((from, to - from, protection));
+            from = to;
         }
-        std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, before, &mut before);
-        FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        give_back(&changed);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
     }
     Ok(())
 }
@@ -333,6 +350,11 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     }
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
+    }
+    // Another build's code takes no slot of a page of ours.
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
     }
     let at = {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -365,4 +387,90 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    /// Tests that take pages from [`PAGES`] hold this, so that one can
+    /// compare it before and after.
+    pub(crate) static PAGES_LOCK: Mutex<()> = Mutex::new(());
+
+    /// `pages` fresh read-write pages of ours, released on drop.
+    pub(crate) struct Pages(pub(crate) usize);
+    impl Pages {
+        pub(crate) fn new(pages: usize) -> Pages {
+            // SAFETY: a fresh allocation.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), pages * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            Pages(at as usize)
+        }
+        pub(crate) fn protect(&self, page: usize, protection: u32) {
+            let mut old = 0;
+            // SAFETY: a page of ours.
+            assert_ne!(unsafe { VirtualProtect((self.0 + page * PAGE) as *const _, PAGE, protection, &mut old) }, 0);
+        }
+        pub(crate) fn protection(&self, page: usize) -> u32 {
+            // SAFETY: plain data, filled by VirtualQuery.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a query of our own page.
+            unsafe { VirtualQuery((self.0 + page * PAGE) as *const _, &mut info, size_of_val(&info)) };
+            info.Protect
+        }
+    }
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn a_displacement_offset_near_the_top_is_refused_not_overflowed() {
+        let original = AtomicUsize::new(0);
+        // SAFETY: refused before anything is read or written.
+        let placed = unsafe { detour(0x1000, &[0x90; 5], &[usize::MAX - 1], 0, &original) };
+        assert!(matches!(placed, Err(DetourError::Displacement(_))));
+        // The last field that fits is still checked against the code, not refused.
+        // SAFETY: as above, refused at the code comparison on our own bytes.
+        let code = [0x90u8; 8];
+        let placed = unsafe { detour(code.as_ptr() as usize, &[0xCC; 8], &[4], 0, &original) };
+        assert!(matches!(placed, Err(DetourError::OtherCode(_))));
+    }
+
+    /// A patch across two pages gives each page its own protection back.
+    #[test]
+    fn a_patch_across_pages_keeps_each_pages_protection() {
+        let pages = Pages::new(2);
+        let target = pages.0 + PAGE - 3;
+        // SAFETY: our pages, writable now.
+        unsafe { std::ptr::copy_nonoverlapping([1u8, 2, 3, 4, 5, 6].as_ptr(), target as *mut u8, 6) };
+        pages.protect(0, PAGE_EXECUTE_READ);
+        pages.protect(1, PAGE_READONLY);
+        // SAFETY: our pages, which nothing runs.
+        unsafe { patch(target, &[1, 2, 3, 4, 5, 6], &[7, 8, 9, 10, 11, 12]) }.unwrap();
+        // SAFETY: readable pages of ours.
+        assert_eq!(unsafe { std::slice::from_raw_parts(target as *const u8, 6) }, [7, 8, 9, 10, 11, 12]);
+        assert_eq!(pages.protection(0), PAGE_EXECUTE_READ);
+        assert_eq!(pages.protection(1), PAGE_READONLY);
+    }
+
+    /// Code that is not the expected code takes no slot of a page of ours.
+    #[test]
+    fn a_refused_call_stub_takes_no_slot() {
+        let _lock = PAGES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pages = Pages::new(1);
+        // SAFETY: our page.
+        unsafe { std::ptr::copy_nonoverlapping([1u8, 2, 3, 4, 5].as_ptr(), pages.0 as *mut u8, 5) };
+        let before = PAGES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // SAFETY: our page, which nothing runs; refused.
+        let placed = unsafe { call_stub(pages.0, &[9, 9, 9, 9, 9], &[0xC3]) };
+        assert!(matches!(placed, Err(DetourError::OtherCode(_))));
+        assert_eq!(*PAGES.lock().unwrap_or_else(|e| e.into_inner()), before);
+    }
 }
