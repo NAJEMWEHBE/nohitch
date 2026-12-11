@@ -5662,6 +5662,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::FenceWait);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -9177,6 +9178,7 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        let _ft = crate::frametime::enter(crate::frametime::Bucket::Submission);
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -9715,6 +9717,7 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
+                        let _ft_wait = crate::frametime::enter(crate::frametime::Bucket::FenceWait);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         // A submission the card has not finished in 5 s is
@@ -13000,6 +13003,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::frametime::frame_presented();
         crate::overlay::perf::frame();
         crate::overlay::hud::frame();
         crate::cardzones::frame();
@@ -13112,6 +13116,7 @@ impl Meter {
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         crate::overlay::perf::second(busy, copy_mb);
+        crate::frametime::update_overlay_1s();
         crate::overlay::hud::second(cpu, gpu, busy, ms, draws, dropped);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
@@ -13283,6 +13288,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {heavy}",
                 making = crate::pipeline::making(),
             );
+            crate::frametime::report_5s();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
