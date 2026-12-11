@@ -2,7 +2,8 @@
  * App's own wiring of the overlay: what it saves, what it sends at launch, and what Revert all
  * resets. The repo has no DOM test library, so App runs here as a plain function: React's hooks
  * are swapped for a small slot store (state kept across renders by call order), effects are
- * collected and run by hand, and the returned element tree is searched for the controls App
+ * collected (again only when a listed dep changed, as in React) and run by hand, and the
+ * returned element tree is searched for the controls App
  * wires (child components are not rendered; only their props are read).
  */
 import type { ReactElement, ReactNode } from 'react';
@@ -47,8 +48,16 @@ vi.mock('react', async (importOriginal) => {
     useRef: (init: unknown) => slot(() => ({ current: init })).v,
     useMemo: (fn: () => unknown) => fn(),
     useCallback: (fn: unknown) => fn,
-    useEffect: (fn: () => unknown) => {
-      hooks.effects.push(fn);
+    // As React does: an effect runs after the first render, then again only when one of its
+    // listed deps changed (Object.is); with no list it runs after every render. The deps kept
+    // are the last render's, so a dep left out of the list never re-runs the effect.
+    useEffect: (fn: () => unknown, deps?: readonly unknown[]) => {
+      const s = slot(() => undefined) as { v: unknown; deps?: readonly unknown[] };
+      const first = !('deps' in s);
+      const changed =
+        first || !deps || !s.deps || deps.length !== s.deps.length || deps.some((d, i) => !Object.is(d, s.deps![i]));
+      s.deps = deps;
+      if (changed) hooks.effects.push(fn);
     },
   };
 });
@@ -169,6 +178,15 @@ describe('App keeps the overlay choice', () => {
     runEffects();
     const kept = JSON.parse(store.getItem(DECK_CHOICES_STORAGE_KEY)!) as DeckChoices;
     expect(kept.overlay).toEqual(next);
+  });
+
+  it('saves again only when something it keeps changed (the effect lists its real deps)', () => {
+    render();
+    runEffects();
+    store.data.delete(DECK_CHOICES_STORAGE_KEY);
+    render();
+    runEffects();
+    expect(store.getItem(DECK_CHOICES_STORAGE_KEY)).toBeNull();
   });
 
   it('sends the overlay at launch', () => {
