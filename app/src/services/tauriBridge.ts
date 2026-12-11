@@ -16,6 +16,7 @@ import {
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
 import { unwrapRuntimeInput, type InputDevices, type RuntimeInput } from '../contracts/inputDevice';
 import type { InputTestStatus } from '../contracts/inputTest';
+import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -45,6 +46,12 @@ export interface HostProbeReport {
   cache_save_isolated: boolean;
   /** Why they are not isolated, when they are not. */
   cache_save_isolation_reason: string | null;
+  /** Parent folder of the Control Deck executable (empty if unavailable). */
+  install_dir: string;
+  /** True when the install folder is outside OneDrive, Program Files, and Windows system folders. */
+  install_dir_safe: boolean;
+  /** Plain-English warning when `install_dir_safe` is false. */
+  install_dir_warning: string | null;
   /** The graphics card and display Auto-Detect reads (DXGI). */
   adapter_name: string;
   vendor_id: number;
@@ -297,6 +304,30 @@ export async function stopInputTest(): Promise<InputTestStatus | null> {
     return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('stop_input_test');
   } catch {
     return null;
+  }
+}
+
+/** Whether NVIDIA's frame generation files are in place; null outside the desktop app or on failure. */
+export async function getNvidiaFrameGenStatus(): Promise<NvidiaFilesStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<NvidiaFilesStatus>('nvidia_frame_gen_status');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Downloads NVIDIA's frame generation files from NVIDIA's own release, checks the pinned
+ * SHA-256 and places them where the Runtime looks. Call only on the user's click, after
+ * showing the size. Throws the backend's plain-English reason on failure.
+ */
+export async function getNvidiaFrameGenFiles(): Promise<NvidiaFilesStatus> {
+  if (!isTauriDesktop()) throw new Error('Downloading works only in the NoHitch Control Deck desktop app.');
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<NvidiaFilesStatus>('get_nvidia_frame_gen_files');
+  } catch (err) {
+    throw new Error(String(err));
   }
 }
 

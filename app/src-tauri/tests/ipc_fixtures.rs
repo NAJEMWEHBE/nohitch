@@ -11,6 +11,7 @@
 
 use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
+use nohitch_control_deck_lib::nvidia_files::NvidiaFilesStatus;
 use nohitch_control_deck_lib::{
     ActionBindingSlots, ClearCacheResult, HostProbeReport, InputDevices, InputModeState,
     InputPadInfo, InputTestPress, InputTestStatus, KeymapState, SaveProfileResult, StallEnvelope,
@@ -61,6 +62,9 @@ fn host_probe_report() -> HostProbeReport {
         cache_save_isolation_reason: Some(
             "refusing operation: cache_dir and save_dir point to the same directory".into(),
         ),
+        install_dir: r"C:\Games\NoHitch".into(),
+        install_dir_safe: true,
+        install_dir_warning: None,
         adapter_name: hardware.adapter_name.clone(),
         vendor_id: hardware.vendor_id,
         vendor_tier: hardware.vendor_profile.clone(),
@@ -212,6 +216,14 @@ fn keymap_state() -> KeymapState {
     }
 }
 
+fn nvidia_files_status() -> NvidiaFilesStatus {
+    NvidiaFilesStatus {
+        ready: false,
+        folder: format!(r"{STATE_DIR}\streamline"),
+        missing: vec!["sl.interposer.dll".into()],
+    }
+}
+
 fn pretty<T: Serialize>(value: &T) -> String {
     let mut text = serde_json::to_string_pretty(value).expect("sample serializes");
     text.push('\n');
@@ -232,6 +244,7 @@ fn samples() -> Vec<(&'static str, String)> {
         ("KeymapState", pretty(&keymap_state())),
         ("InputDevices", pretty(&input_devices())),
         ("InputTestStatus", pretty(&input_test_status())),
+        ("NvidiaFilesStatus", pretty(&nvidia_files_status())),
     ]
 }
 
@@ -290,4 +303,27 @@ fn no_stale_ipc_fixtures() {
         stale.is_empty(),
         "fixtures with no backend sample (delete them or add a sample): {stale:?}"
     );
+}
+
+#[test]
+fn host_probe_fixture_install_dir_state_is_consistent_and_unsafe_round_trips() {
+    let sample = host_probe_report();
+    assert!(sample.install_dir_safe);
+    assert!(
+        sample.install_dir_warning.is_none(),
+        "safe install_dir fixture must pair with null warning"
+    );
+
+    let mut unsafe_sample = sample;
+    unsafe_sample.install_dir = r"C:\Program Files\NoHitch".into();
+    unsafe_sample.install_dir_safe = false;
+    unsafe_sample.install_dir_warning = Some(
+        r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
+            .into(),
+    );
+    let json = serde_json::to_string(&unsafe_sample).expect("unsafe report serializes");
+    let round_tripped: HostProbeReport =
+        serde_json::from_str(&json).expect("unsafe report deserializes");
+    assert!(!round_tripped.install_dir_safe);
+    assert_eq!(round_tripped.install_dir_warning, unsafe_sample.install_dir_warning);
 }

@@ -28,7 +28,14 @@ export interface ChoiceStorage {
 
 const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
 const UPSCALERS: TuningProfile['upscalerMode'][] = ['native', 'dlss_sr', 'dlss_rr', 'fsr', 'xess'];
-const PRESENT_MODES: TuningProfile['presentMode'][] = ['tearing_vrr', 'vsync', 'mailbox', 'immediate', 'frame_gen_dlss_g'];
+const PRESENT_MODES: TuningProfile['presentMode'][] = [
+  'tearing_vrr',
+  'vsync',
+  'mailbox',
+  'immediate',
+  'frame_gen_dlss_g',
+  'frame_gen_fsr',
+];
 /** Catalog rows whose choice is kept in Deck storage; `input-mode` is owned by the Keymap. */
 const KEPT_OVERRIDE_IDS = new Set([
   'window-mode',
@@ -89,7 +96,7 @@ const RANGES = {
   targetFps: [1, 1000],
   compileWorkersCap: [1, 24],
   subrenderWorkers: [5, 8],
-  commitReserveGb: [2, 8],
+  commitReserveGb: [1, 32],
 } as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>

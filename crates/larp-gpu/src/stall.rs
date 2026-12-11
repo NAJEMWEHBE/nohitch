@@ -49,11 +49,17 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// Reading and detiling the bytes of texture uploads for the submission
+    /// about to start (`crate::texevents::take`; argument: the uploads, on
+    /// the submitting thread; 0 on a kept thread helping it). Work, not a
+    /// wait: a submission's preparing stood here for up to 2 s with
+    /// nothing noted before.
+    TextureDrain,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 13] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +72,7 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::TextureDrain,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -174,6 +181,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::TextureDrain => at!("textures: read and detiled for a submission"),
     })
 }
 
@@ -393,5 +401,46 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A note's number read back is the note: a variant missing from
+    /// [`Doing::from`]'s table reads as nothing, and the stall report would
+    /// leave that thread out.
+    #[test]
+    fn every_note_reads_back_as_itself() {
+        for what in [
+            Doing::Nothing,
+            Doing::Idle,
+            Doing::GuardsLock,
+            Doing::JournalLock,
+            Doing::ReadingWait,
+            Doing::ChangeWait,
+            Doing::Handler,
+            Doing::CardWait,
+            Doing::LineWait,
+            Doing::WideWait,
+            Doing::PipelineWait,
+            Doing::PipelineMake,
+            Doing::TextureDrain,
+        ] {
+            assert_eq!(Doing::from(what as u32), what);
+        }
+    }
+
+    /// The drain's note is said while it lasts and put back after.
+    #[test]
+    fn a_texture_drain_is_noted_while_it_lasts() {
+        let slot = slot().expect("a slot for the test thread");
+        {
+            let _noted = doing(Doing::TextureDrain, 7);
+            assert_eq!(Doing::from(slot.what.load(Relaxed)), Doing::TextureDrain);
+            assert_eq!(slot.arg.load(Relaxed), 7);
+        }
+        assert_ne!(Doing::from(slot.what.load(Relaxed)), Doing::TextureDrain);
     }
 }

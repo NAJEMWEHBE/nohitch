@@ -17,6 +17,7 @@ pub mod dxgi_probe;
 pub mod input_probe;
 pub mod input_test;
 pub mod launcher;
+pub mod nvidia_files;
 
 pub use input_probe::{InputDevices, InputPadInfo};
 pub use input_test::{InputTestPress, InputTestStatus};
@@ -150,6 +151,12 @@ pub struct HostProbeReport {
     pub save_dir: String,
     pub cache_save_isolated: bool,
     pub cache_save_isolation_reason: Option<String>,
+    /// Parent directory of the Control Deck executable (empty if unavailable).
+    pub install_dir: String,
+    /// True when `install_dir` is outside OneDrive, Program Files, and Windows system folders.
+    pub install_dir_safe: bool,
+    /// Plain-English warning when `install_dir_safe` is false.
+    pub install_dir_warning: Option<String>,
     pub adapter_name: String,
     pub vendor_id: u32,
     pub vendor_tier: String,
@@ -1019,6 +1026,16 @@ pub fn probe_host_environment_in(
         };
 
     let hardware = dxgi_probe::probe_hardware_for_dir(state_root);
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(strip_windows_verbatim_prefix))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (install_dir_safe, install_dir_warning) = if install_dir.is_empty() {
+        (true, None)
+    } else {
+        assess_install_dir(Path::new(&install_dir))
+    };
 
     HostProbeReport {
         schema: HOST_PROBE_SCHEMA_VERSION.to_string(),
@@ -1031,6 +1048,9 @@ pub fn probe_host_environment_in(
         save_dir: save_path.to_string_lossy().into_owned(),
         cache_save_isolated,
         cache_save_isolation_reason,
+        install_dir,
+        install_dir_safe,
+        install_dir_warning,
         adapter_name: hardware.adapter_name.clone(),
         vendor_id: hardware.vendor_id,
         vendor_tier: hardware.vendor_profile.clone(),
@@ -1473,6 +1493,61 @@ fn ensure_not_dangerous_root(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks whether an install directory sits inside a cloud-synced or OS-protected location
+/// (OneDrive, Program Files, or Windows system folders) that can break file writes or cause stalls.
+pub fn assess_install_dir(path: &Path) -> (bool, Option<String>) {
+    if path.as_os_str().is_empty() {
+        return (true, None);
+    }
+    let stripped = strip_windows_verbatim_prefix(path);
+    let raw = stripped.to_string_lossy();
+    let segments: Vec<String> = raw
+        .split(['\\', '/'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    for seg in &segments {
+        if seg == "onedrive" || seg.starts_with("onedrive - ") || seg == "onedrivetemp" {
+            return (
+                false,
+                Some(
+                    r"NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\Games\NoHitch."
+                        .into(),
+                ),
+            );
+        }
+        if seg == "program files"
+            || seg == "program files (x86)"
+            || seg == "progra~1"
+            || seg == "progra~2"
+        {
+            return (
+                false,
+                Some(
+                    r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
+                        .into(),
+                ),
+            );
+        }
+    }
+
+    for pair in segments.windows(2) {
+        if pair[0] == "windows" && (pair[1] == "system32" || pair[1] == "syswow64") {
+            return (
+                false,
+                Some(
+                    r"NoHitch is inside a protected Windows system folder. Move the folder to a plain local path like C:\Games\NoHitch."
+                        .into(),
+                ),
+            );
+        }
+    }
+
+    (true, None)
+}
+
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
@@ -1889,6 +1964,47 @@ fn stop_runtime(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::Run
     launcher.stop()
 }
 
+/// Whether NVIDIA's frame generation files are where a launch would find them: the user's own
+/// `LARP_STREAMLINE_DIR`, the folder the Deck fetched them into, or `streamline` beside the
+/// Runtime (`launcher::nvidia_folder`). Not ready: the Deck's folder and what it lacks.
+pub fn nvidia_frame_gen_status_in(state_dir: &Path, runtime_dir: &Path) -> nvidia_files::NvidiaFilesStatus {
+    match launcher::nvidia_folder(state_dir, runtime_dir, process_env("LARP_STREAMLINE_DIR")) {
+        Some(found) => nvidia_files::NvidiaFilesStatus {
+            ready: true,
+            ..nvidia_files::status_of(&found.path)
+        },
+        None => nvidia_files::status_of(&nvidia_files::folder_in(state_dir)),
+    }
+}
+
+/// The folder the Runtime binary is in.
+fn runtime_dir() -> PathBuf {
+    std::env::current_exe()
+        .map(|deck| launcher::resolve_runtime_exe(&deck, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// Tauri command: whether NVIDIA's frame generation files are in place (DLSS frame
+/// generation needs them; Auto-Detect picks FSR's without them).
+#[tauri::command]
+fn nvidia_frame_gen_status() -> nvidia_files::NvidiaFilesStatus {
+    nvidia_frame_gen_status_in(&resolve_state_dir(), &runtime_dir())
+}
+
+/// Tauri command: downloads NVIDIA's frame generation files from NVIDIA's own release,
+/// checks the pinned size and SHA-256, and places them in the Deck's state folder. The UI
+/// calls it only on the user's click, after showing the size; nothing of NVIDIA's ships
+/// in NoHitch (docs/adr/0006-frame-generation-runtimes.md).
+#[tauri::command]
+async fn get_nvidia_frame_gen_files() -> Result<nvidia_files::NvidiaFilesStatus, String> {
+    let state = resolve_state_dir();
+    tauri::async_runtime::spawn_blocking(move || nvidia_files::fetch(&state))
+        .await
+        .map_err(|e| format!("The download stopped ({e})."))?
+}
+
 /// The Deck's launcher, able to find a Runtime an earlier Deck started (the Runtime keeps
 /// running when the Deck closes): the same exe and launch log `launch_runtime` uses.
 fn deck_launcher() -> launcher::Launcher {
@@ -1960,6 +2076,8 @@ pub fn run() {
             start_input_test,
             poll_input_test,
             stop_input_test,
+            nvidia_frame_gen_status,
+            get_nvidia_frame_gen_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
@@ -2316,6 +2434,7 @@ mod tests {
         assert_eq!(report.total_ram_mb, report.hardware.total_ram_mb);
         #[cfg(windows)]
         assert!(report.total_ram_mb > 0);
+        assert!(!report.install_dir.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2719,5 +2838,70 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assess_install_dir_flags_onedrive_program_files_and_system_dirs() {
+        let safe_plain = Path::new(r"C:\Games\NoHitch");
+        assert_eq!(assess_install_dir(safe_plain), (true, None));
+
+        let safe_verbatim = Path::new(r"\\?\C:\Games\NoHitch");
+        assert_eq!(assess_install_dir(safe_verbatim), (true, None));
+
+        assert_eq!(assess_install_dir(Path::new("")), (true, None));
+
+        let onedrive_personal = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDrive")
+            .join("Desktop")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_personal);
+        assert!(!ok);
+        let msg = warn.expect("OneDrive warning expected");
+        assert!(msg.contains("OneDrive"), "got: {msg}");
+        assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
+
+        let onedrive_org = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDrive - Company")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_org);
+        assert!(!ok);
+        assert!(warn.expect("OneDrive org warning").contains("OneDrive"));
+
+        let safe_onedrive_backup = Path::new(r"D:\OneDrive Backup\NoHitch");
+        assert_eq!(assess_install_dir(safe_onedrive_backup), (true, None));
+
+        let onedrive_temp = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDriveTemp")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_temp);
+        assert!(!ok, "expected unsafe for OneDriveTemp");
+        assert!(warn.expect("OneDriveTemp warning").contains("OneDrive"));
+
+        for pf in [
+            r"C:\Program Files\NoHitch",
+            r"C:\Program Files (x86)\NoHitch",
+            r"\\?\C:\Program Files\NoHitch",
+            r"C:\PROGRA~1\NoHitch",
+            r"C:\PROGRA~2\NoHitch",
+        ] {
+            let (ok, warn) = assess_install_dir(Path::new(pf));
+            assert!(!ok, "expected unsafe for {pf}");
+            let msg = warn.expect("Program Files warning");
+            assert!(msg.contains("Program Files"), "got: {msg}");
+            assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
+        }
+
+        for sys in [r"C:\Windows\System32\NoHitch", r"C:\Windows\SysWOW64\NoHitch"] {
+            let (ok, warn) = assess_install_dir(Path::new(sys));
+            assert!(!ok, "expected unsafe for {sys}");
+            let msg = warn.expect("Windows system warning");
+            assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
+        }
     }
 }
