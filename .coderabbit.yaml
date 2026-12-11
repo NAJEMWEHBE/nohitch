@@ -16,6 +16,8 @@ reviews:
     drafts: false
     labels:
       - "coderabbit"
+    base_branches:
+      - "review-base/.*"
   path_filters:
     - "!Cargo.lock"
     - "!assets/**"
