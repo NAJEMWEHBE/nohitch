@@ -1,0 +1,1 @@
+{"schema":"nohitch.stall.v1","taken_us":8000000,"frame":512,"stalled_ms":1200,"kind":"commit_budget_exhaustion","reason":"the PC's commit charge is nearly at its limit","hresult":"0x00000000","hresult_name":"S_OK","fence_stuck_ms":0,"compiles_in_flight":0,"compile_slots":8,"compiles_queued":0,"window_alive":true,"commit_avail_bytes":268435456,"audio_idle_ms":0}

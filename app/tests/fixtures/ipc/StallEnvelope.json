@@ -1,0 +1,11 @@
+{
+  "present": true,
+  "fresh": true,
+  "age_ms": 800,
+  "source_path": "D:\\NoHitchState\\stall.v1.json",
+  "error": "sample error text",
+  "payload": {
+    "schema": "nohitch.stall.v1",
+    "stalled_ms": 48.2
+  }
+}

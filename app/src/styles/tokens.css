@@ -1,0 +1,55 @@
+:root {
+  /* Ground: asphalt and subtle carbon weave */
+  --kd-asphalt-950: #0B0C0D;
+  --kd-asphalt-900: #0E0F10;
+  --kd-asphalt-800: #16181A;
+  --kd-asphalt-700: #202326;
+  --kd-asphalt-600: #2C3035;
+  --kd-carbon-weave: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='6' height='6'><path d='M0 6L6 0' stroke='%23FFFFFF' stroke-opacity='0.025' stroke-width='1'/></svg>");
+
+  /* Text: crisp track-white */
+  --kd-text-hi: #E8EAEC;
+  --kd-text-mid: #9AA0A6;
+  --kd-text-low: #686F77;
+
+  /* Dominant brand colour: NoHitch Amber */
+  --kd-kerosene: #FF9E1B;
+  --kd-kerosene-hot: #FFC24D;
+  --kd-kerosene-dim: #7A4A0C;
+  --kd-kerosene-wash: rgba(255, 158, 27, 0.08);
+
+  /* Functional racing flags */
+  --kd-flag-green: #2BD67B;
+  --kd-flag-red: #FF3B30;
+  --kd-flag-red-wash: rgba(255, 59, 48, 0.14);
+  --kd-flag-blue: #3D8BFF;
+  --kd-flag-blue-wash: rgba(61, 139, 255, 0.12);
+
+  /* Typography */
+  /* Bundled locally in fonts.css; @fontsource-variable names the family 'Archivo Variable'. */
+  --kd-font-display: 'Archivo Variable', 'Archivo', 'Segoe UI', sans-serif;
+  --kd-font-body: 'Barlow Semi Condensed', 'Segoe UI', sans-serif;
+
+  /* Type scale (matches 04-direction-sheet.md: 96/80 hero, 32/28 titles, 44/36 metrics) */
+  --kd-t-hero: 96px;
+  --kd-t-hero-unit: 28px;
+  --kd-t-title: 32px;
+  --kd-t-metric: 44px;
+  --kd-t-body: 15px;
+  --kd-t-label: 13px;
+
+  /* Geometry */
+  --kd-radius: 0px;
+  --kd-chamfer: 6px;
+  --kd-rule: 1px solid var(--kd-asphalt-600);
+  --kd-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+@media (max-width: 1440px) {
+  :root {
+    --kd-t-hero: 80px;
+    --kd-t-hero-unit: 24px;
+    --kd-t-title: 28px;
+    --kd-t-metric: 36px;
+  }
+}
