@@ -14,6 +14,7 @@ import {
   type TelemetryEnvelope,
 } from '../contracts/runtimeFeed';
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
+import { unwrapRuntimeInput, type InputDevices, type RuntimeInput } from '../contracts/inputDevice';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -93,6 +94,27 @@ export async function readLiveStallSnapshot(): Promise<StallDiagnostic | null> {
   try {
     const env = await window.__TAURI_INTERNALS__!.invoke<StallEnvelope>('read_stall_report');
     return unwrapStallEnvelope(env);
+  } catch {
+    return null;
+  }
+}
+
+/** The Runtime's input fields from a fresh, connected report (written even with no frame), or null. */
+export async function readLiveInputSnapshot(): Promise<RuntimeInput | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    const env = await window.__TAURI_INTERNALS__!.invoke<TelemetryEnvelope>('read_live_telemetry');
+    return unwrapRuntimeInput(env);
+  } catch {
+    return null;
+  }
+}
+
+/** The connected input devices from the backend's non-locking Raw Input + XInput probe, or null. */
+export async function listInputDevices(): Promise<InputDevices | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputDevices>('list_input_devices');
   } catch {
     return null;
   }

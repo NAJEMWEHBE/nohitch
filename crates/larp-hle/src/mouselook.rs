@@ -418,6 +418,8 @@ fn apply_raw_motion(dx: i32, dy: i32) {
         RAW_DX.fetch_add(dx, Ordering::Relaxed);
         RAW_DY.fetch_add(dy, Ordering::Relaxed);
         crate::modules::gameinput::mnk::record_mouse_motion(dx, dy);
+        let mag = u64::from(dx.unsigned_abs()).saturating_add(u64::from(dy.unsigned_abs()));
+        crate::modules::gameinput::tracker::NATIVE_LOOK.motion(mag);
     }
 }
 
@@ -1454,5 +1456,55 @@ mod tests {
         assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::Map);
 
         apply_keymap_state(AimSettings::default(), false);
+    }
+
+    #[test]
+    fn native_mouse_look_motion_switches_tracker_to_pc() {
+        use crate::modules::gameinput::PadState;
+        use crate::modules::gameinput::tracker::{HOLD_US, Mice, NATIVE_LOOK, PadFamily, Tracker};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = lock_globals();
+        let _ = take_mouse_activity();
+
+        // Enable native mouse look and capture cursor (in-world Auto / KBM).
+        apply_keymap_state(AimSettings::default(), true);
+        CAPTURED.store(true, Ordering::Relaxed);
+
+        let mut tracker = Tracker::new();
+        let ps_pressed = [Some((PadFamily::PlayStation, PadState { buttons: 0x4, ..Default::default() })), None, None, None];
+        let ps_idle = [Some((PadFamily::PlayStation, PadState::default())), None, None, None];
+        let native_mice = || Mice { native_look: NATIVE_LOOK.read(), ..Mice::default() };
+
+        // Establish PlayStation pad as the active family.
+        assert_eq!(tracker.observe(0, &ps_pressed, &[], &native_mice()), InputFamily::PlayStation);
+        assert_eq!(tracker.observe(20_000, &ps_idle, &[], &native_mice()), InputFamily::PlayStation);
+
+        // One brief stray raw mouse nudge increments NATIVE_LOOK but does not flip the tracker yet.
+        let before = NATIVE_LOOK.read().motion;
+        apply_raw_motion(3, -2);
+        assert_eq!(NATIVE_LOOK.read().motion, before + 5);
+        assert_eq!(tracker.observe(40_000, &ps_idle, &[], &native_mice()), InputFamily::PlayStation);
+
+        // Sustained raw mouse-look motion past HOLD_US switches the tracker to PC Keyboard & Mouse.
+        let mut now = 40_000u64;
+        let mut active = InputFamily::PlayStation;
+        for _ in 0..6 {
+            now += 25_000;
+            apply_raw_motion(10, -5);
+            active = tracker.observe(now, &ps_idle, &[], &native_mice());
+        }
+        assert!(now - 40_000 >= HOLD_US);
+        assert_eq!(active, InputFamily::Pc, "sustained native mouse-look motion must switch tracker to PC");
+
+        // Switch back to PlayStation, then disable KBM (Controller Only): raw motion must not feed NATIVE_LOOK.
+        now += 20_000;
+        assert_eq!(tracker.observe(now, &ps_pressed, &[], &native_mice()), InputFamily::PlayStation);
+        apply_keymap_state(AimSettings::default(), false);
+        let gated_before = NATIVE_LOOK.read().motion;
+        apply_raw_motion(40, 40);
+        assert_eq!(NATIVE_LOOK.read().motion, gated_before, "Controller Only must not count native look motion");
+        now += HOLD_US + 50_000;
+        assert_eq!(tracker.observe(now, &ps_idle, &[], &native_mice()), InputFamily::PlayStation);
     }
 }

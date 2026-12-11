@@ -34,10 +34,46 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
 
+use larp_gpu::livetelemetry::SdlTypes;
+
+use super::tracker::PadFamily;
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
+
+/// `SDL_GetRealGamepadType`: the pad's own type, not the one a mapping
+/// gives it. Optional: SDL builds without it still load the pads, under
+/// the Xbox family.
+type RealType = unsafe extern "C" fn(Gamepad) -> c_int;
+
+/// `SDL_GAMEPAD_TYPE_PS3`, `_PS4` and `_PS5` (`SDL_gamepad.h`, SDL 3.4.22):
+/// the PlayStation pads. Every other type, `UNKNOWN`, `STANDARD`, the Xbox,
+/// Nintendo, GameCube and Steam types and any a newer SDL adds, gets the
+/// Xbox prompts the title shows.
+const PS3: c_int = 4;
+const PS4: c_int = 5;
+const PS5: c_int = 6;
+
+/// A pad's family from its SDL type.
+pub(super) fn family_of(sdl_type: c_int) -> PadFamily {
+    match sdl_type {
+        PS3 | PS4 | PS5 => PadFamily::PlayStation,
+        _ => PadFamily::Xbox,
+    }
+}
+
+/// The optional `SDL_GetRealGamepadType`, when `find` has it.
+fn real_type(find: impl Fn(&CStr) -> Result<Export, String>) -> Option<RealType> {
+    let f = find(c"SDL_GetRealGamepadType").ok()?;
+    // SAFETY: SDL's export of that name, of that signature (SDL 3.4's headers).
+    Some(unsafe { std::mem::transmute::<Export, RealType>(f) })
+}
+
+/// What the reports say of the pad types: known with the export, else old.
+fn types_status(bound: bool) -> SdlTypes {
+    if bound { SdlTypes::Ok } else { SdlTypes::Old }
+}
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
 /// a snapshot is at most this much older than SDL's state when a poll
@@ -138,9 +174,9 @@ api! {
 }
 
 impl Api {
-    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
-    /// path.
-    fn load() -> Result<(Api, PathBuf), String> {
+    /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, its
+    /// optional pad-type export, and its path.
+    fn load() -> Result<(Api, Option<RealType>, PathBuf), String> {
         let folder = match std::env::var_os("LARP_SDL_PATH").filter(|p| !p.is_empty()) {
             Some(folder) => PathBuf::from(folder),
             None => std::env::current_exe()
@@ -160,12 +196,14 @@ impl Api {
                 std::io::Error::last_os_error()
             ));
         }
-        let api = Api::bind(|name| {
+        let find = |name: &CStr| {
             // SAFETY: a loaded module and a terminated name.
             unsafe { GetProcAddress(module, name.as_ptr().cast()) }
                 .ok_or_else(|| format!("{} has no {}", path.display(), name.to_string_lossy()))
-        })?;
-        Ok((api, path))
+        };
+        let api = Api::bind(find)?;
+        let real = real_type(find);
+        Ok((api, real, path))
     }
 
     /// SDL's message for the last error on this thread.
@@ -207,6 +245,7 @@ unsafe fn text(s: *const c_char) -> String {
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
+    family: PadFamily,
     state: PadState,
     /// What is down, in [`Packets`]' layout.
     down: u32,
@@ -220,6 +259,10 @@ struct Shared {
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
+    /// Each slot's pad's name, as SDL gives it (set when it connects).
+    names: Mutex<[Option<String>; PADS]>,
+    /// SDL has `SDL_GetRealGamepadType` (set before the source is handed out).
+    typed: std::sync::atomic::AtomicBool,
 }
 
 /// The source: SDL's pads, the keyboard as with XInput.
@@ -229,17 +272,25 @@ pub(super) struct Sdl {
 }
 
 impl Source for Sdl {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(PadFamily, PadState)> {
         let Some(pad) = lock(&self.shared.pads)[slot] else {
             self.packets.gone(slot);
             return None;
         };
         self.packets.read(slot, pad.changes, pad.down, &pad.state);
-        Some(pad.state)
+        Some((pad.family, pad.state))
     }
 
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
+    }
+
+    fn name(&self, slot: usize) -> Option<String> {
+        lock(&self.shared.names)[slot].clone()
+    }
+
+    fn sdl_types(&self) -> SdlTypes {
+        types_status(self.shared.typed.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Leaves the speeds for the thread, which owns SDL.
@@ -255,6 +306,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
+        names: Mutex::new([const { None }; PADS]),
+        typed: std::sync::atomic::AtomicBool::new(false),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
     // to tell, and stops SDL.
@@ -281,9 +334,16 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     }
 }
 
-/// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, String), String> {
-    let (api, path) = Api::load()?;
+/// SDL loaded, its hints set and its gamepads started, with its optional
+/// pad-type export.
+fn sdl() -> Result<(Api, Option<RealType>, String), String> {
+    let (api, real, path) = Api::load()?;
+    if real.is_none() {
+        tracing::warn!(
+            "host pads: {} has no SDL_GetRealGamepadType (older than SDL 3.2): every pad gets the Xbox prompts",
+            path.display()
+        );
+    }
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
     unsafe {
@@ -310,13 +370,14 @@ fn sdl() -> Result<(Api, String), String> {
         version % 1000,
         path.display()
     );
-    Ok((api, what))
+    Ok((api, real, what))
 }
 
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
     gamepad: Gamepad,
+    family: PadFamily,
     name: String,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
@@ -380,6 +441,8 @@ impl Raw {
 /// What the thread keeps across ticks.
 struct Thread<'a> {
     api: Api,
+    /// `SDL_GetRealGamepadType`, when SDL has it.
+    real_type: Option<RealType>,
     shared: &'a Shared,
     pads: [Option<Pad>; PADS],
     /// Per slot, the changes of its state seen, a pad coming counting as
@@ -394,15 +457,17 @@ struct Thread<'a> {
 /// The thread that owns SDL: starts it, tells `ready` how it went, then
 /// ticks for as long as the process runs.
 fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
-    let (api, what) = match sdl() {
+    let (api, real_type, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
             let _ = ready.send(Err(why));
             return;
         }
     };
+    shared.typed.store(real_type.is_some(), std::sync::atomic::Ordering::Relaxed);
     let mut thread = Thread {
         api,
+        real_type,
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
@@ -449,6 +514,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.names)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -471,17 +537,22 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad.
+            let family = self.real_type.map_or(PadFamily::Xbox, |f| family_of(unsafe { f(gamepad) }));
+            tracing::info!(slot, ?family, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
+            lock(&self.shared.names)[slot] = Some(name.clone());
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
+                family,
                 name,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                family,
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
@@ -501,6 +572,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
+                    family: pad.family,
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
@@ -562,6 +634,62 @@ impl Thread<'_> {
         }
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "system" fn never_called() -> isize {
+        0
+    }
+
+    /// `SDL_GamepadType` in SDL 3.4.22's `SDL_gamepad.h`, in order.
+    const TYPES: [(&str, c_int, PadFamily); 13] = [
+        ("UNKNOWN", 0, PadFamily::Xbox),
+        ("STANDARD", 1, PadFamily::Xbox),
+        ("XBOX360", 2, PadFamily::Xbox),
+        ("XBOXONE", 3, PadFamily::Xbox),
+        ("PS3", 4, PadFamily::PlayStation),
+        ("PS4", 5, PadFamily::PlayStation),
+        ("PS5", 6, PadFamily::PlayStation),
+        ("NINTENDO_SWITCH_PRO", 7, PadFamily::Xbox),
+        ("NINTENDO_SWITCH_JOYCON_LEFT", 8, PadFamily::Xbox),
+        ("NINTENDO_SWITCH_JOYCON_RIGHT", 9, PadFamily::Xbox),
+        ("NINTENDO_SWITCH_JOYCON_PAIR", 10, PadFamily::Xbox),
+        ("GAMECUBE", 11, PadFamily::Xbox),
+        ("STEAM", 12, PadFamily::Xbox),
+    ];
+
+    #[test]
+    fn playstation_types_are_playstation_and_every_other_type_is_xbox() {
+        for (name, sdl_type, family) in TYPES {
+            assert_eq!(family_of(sdl_type), family, "SDL_GAMEPAD_TYPE_{name}");
+        }
+        // A type a newer SDL adds, or a bad value: Xbox.
+        for other in [13, 99, -1, c_int::MAX] {
+            assert_eq!(family_of(other), PadFamily::Xbox, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_sdl_without_get_real_gamepad_type_still_binds_its_pads() {
+        let old = |name: &CStr| {
+            if name == c"SDL_GetRealGamepadType" {
+                Err("no such export".to_string())
+            } else {
+                Ok(never_called as Export)
+            }
+        };
+        assert!(Api::bind(old).is_ok(), "the required exports do not include the pad type");
+        assert!(real_type(old).is_none());
+        assert_eq!(types_status(real_type(old).is_some()), SdlTypes::Old);
+
+        let new = |_: &CStr| Ok(never_called as Export);
+        assert!(Api::bind(new).is_ok());
+        assert!(real_type(new).is_some());
+        assert_eq!(types_status(real_type(new).is_some()), SdlTypes::Ok);
     }
 }
 

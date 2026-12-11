@@ -14,7 +14,10 @@
 //! - Saves and loads tuning profiles atomically (write sibling temp file + flush + replace).
 
 pub mod dxgi_probe;
+pub mod input_probe;
 pub mod launcher;
+
+pub use input_probe::{InputDevices, InputPadInfo};
 
 use dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use serde::{Deserialize, Serialize};
@@ -1054,6 +1057,15 @@ fn probe_host_environment(
     )
 }
 
+/// Tauri command: the connected pads, keyboards and mice, read from Raw
+/// Input's and XInput's lists without opening or locking any device
+/// (`input_probe`). Async: XInput can take a while on an empty slot, and
+/// the window's thread must not wait for it.
+#[tauri::command]
+async fn list_input_devices() -> InputDevices {
+    input_probe::list_input_devices()
+}
+
 /// Tauri command: returns the raw `dxgi_probe::HardwareProbe` snapshot.
 #[tauri::command]
 fn get_hardware_probe() -> HardwareProbe {
@@ -1848,6 +1860,7 @@ pub fn run() {
             read_keymap,
             write_keymap_lines,
             reset_keymap,
+            list_input_devices,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
@@ -2054,6 +2067,27 @@ mod tests {
 
         assert!(entry.exists(), "a refused clear must not delete anything");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_reports_with_input_fields_read_fresh_with_the_input_kept() {
+        // The Runtime's own bytes (crates/larp-core/tests/runtime_fixtures.rs), with and
+        // without frames: the bounded reader passes the optional `input` object through.
+        let fixtures = [
+            include_str!("../../tests/fixtures/runtime/telemetry-input-no-frames.json"),
+            include_str!("../../tests/fixtures/runtime/telemetry-input-with-frames.json"),
+        ];
+        for (k, json) in fixtures.into_iter().enumerate() {
+            let root = unique_test_dir(&format!("telemetry-input-{k}"));
+            fs::write(root.join("telemetry.v1.json"), json).unwrap();
+            let env = read_live_telemetry_in(&root, current_unix_ms());
+            assert!(env.connected && env.fresh, "{k}: {:?}", env.error);
+            let payload = env.payload.expect("payload");
+            let input = payload.get("input").expect("input kept");
+            assert!(input.get("active_family").and_then(|v| v.as_str()).is_some(), "{input}");
+            assert!(input.get("pads").and_then(|v| v.as_array()).is_some(), "{input}");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

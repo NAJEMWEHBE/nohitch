@@ -42,6 +42,7 @@ pub(crate) fn f10_open() -> bool {
 mod script;
 mod sdl;
 mod stats;
+pub(crate) mod tracker;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -106,14 +107,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(crate) struct PadState {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
 }
 
 impl PadState {
@@ -200,10 +201,20 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// The host's input.
 trait Source: Send {
-    /// The pad in host slot `slot`, `None` when the slot is empty.
-    fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// The pad in host slot `slot` with its family, `None` when the slot is
+    /// empty.
+    fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// The name of the pad in `slot`, as its driver gives it (asked only
+    /// when the pads change).
+    fn name(&self, _slot: usize) -> Option<String> {
+        None
+    }
+    /// Whether pad types are known (`SDL3.dll` with its type export).
+    fn sdl_types(&self) -> larp_gpu::livetelemetry::SdlTypes {
+        larp_gpu::livetelemetry::SdlTypes::Missing
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -566,6 +577,8 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// The device touched last, for the reports (the poll thread's alone).
+    report: Mutex<tracker::Report>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -603,6 +616,7 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
+            report: Mutex::new(tracker::Report::new()),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -657,18 +671,37 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let mut report = lock(&self.report);
+        let (slots, keys, sdl_types) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let slots: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            if report.roster_changed(&slots) {
+                report.set_names(&slots, std::array::from_fn(|slot| slots[slot].and_then(|_| source.name(slot))));
+            }
+            (slots, keys, source.sdl_types())
         };
+        let pads = slots.map(|slot| slot.map(|(_, pad)| pad));
         stats::host_pads(&pads, now());
         let mode = mnk::input_mode();
+        // The device touched last, from the pads before the Input Mode gate
+        // and the merge (`tracker`).
+        let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        report.update(
+            now(),
+            &slots,
+            &held,
+            &tracker::Mice::now(),
+            mode,
+            mnk::prompt_profile(),
+            sdl_types,
+            larp_gpu::livetelemetry::publish_input,
+        );
+        drop(report);
         let pads = gate_pads(mode, pads);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1464,7 +1497,8 @@ mod host {
     }
 
     impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+        /// XInput tells no pad type: every pad gets the Xbox family.
+        fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1496,11 +1530,15 @@ mod host {
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
             let pad = convert(&state.Gamepad);
             self.packets.read(slot, state.dwPacketNumber, down, &pad);
-            Some(pad)
+            Some((tracker::PadFamily::Xbox, pad))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             keys()
+        }
+
+        fn name(&self, slot: usize) -> Option<String> {
+            CONNECTED[slot].load(Ordering::Relaxed).then(|| "XInput controller".to_string())
         }
 
         fn rumbler(&self) -> Rumbler {
