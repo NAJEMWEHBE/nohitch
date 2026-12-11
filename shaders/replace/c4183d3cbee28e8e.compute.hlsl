@@ -1,4 +1,4 @@
-// c4183d3cbee28e8e, compute: CS_ProjDecalResolve_Vectorized. One group per tile of 8 x 8 pixels in the
+// c4183d3cbee28e8e, compute: the vector-form decal resolve. One group per tile of 8 x 8 pixels in the
 // list of tiles the classification left (table 1 +0xa0, a word a tile; b96880482a17f632 wrote it): for
 // each pixel the triangle the visibility texture (table 1 +0x60) names is rebuilt from its object's
 // index and vertex buffers, its position, normal and a vertex value (the "alpha" below) interpolated at

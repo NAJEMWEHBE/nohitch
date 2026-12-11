@@ -111,7 +111,7 @@ pub(super) struct Unread {
     pub regs: &'static [Reg],
 }
 
-/// (code hash, the saved container and the program's name, what is overridden).
+/// (code hash, the saved container and a plain description of the program, what is overridden).
 const TABLE: &[(u64, &str, Rules)] = include!("by_hash/rules.rs");
 
 /// The key of the program in `c`: see the module notes. None without a `DXIL` part.
@@ -227,7 +227,7 @@ pub(super) enum Rule {
     /// EXEC empty, and a loop left by a VCC test (`s_cbranch_vccz` back while no lane's compare
     /// holds) never ends, since no lane's compare can hold. It runs to the iteration limit
     /// with every group barrier inside it, which is what stood on the card in four runs
-    /// (`ptfx_CS_lightAtlas_Sprite`, 0x3898..0x612c, entered with the skip at 0x377c gone).
+    /// (a particle light-atlas pass, 0x3898..0x612c, entered with the skip at 0x377c gone).
     WaveWideMade,
     /// A console wave64 compute program on a host of 32-lane waves whose only wave-wide values
     /// are the allocation idiom's (`lower::wave_local` proves it, or the rule does nothing):
@@ -405,7 +405,7 @@ pub(super) fn current_lowering() -> Lowering {
 /// `lower::Lower::gone`): at an early-out it ends; behind a skip it loads and stores nothing and
 /// leaves every loop at its next test. What in the console code asks for it: with the entries.
 ///
-/// Keyed by hash so that no other program reaches the code: CS_ClusterLightsWorldSpace
+/// Keyed by hash so that no other program reaches the code: a light-clustering pass
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
