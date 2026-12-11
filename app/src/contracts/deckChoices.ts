@@ -28,7 +28,14 @@ export interface ChoiceStorage {
 
 const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
 const UPSCALERS: TuningProfile['upscalerMode'][] = ['native', 'dlss_sr', 'dlss_rr', 'fsr', 'xess'];
-const PRESENT_MODES: TuningProfile['presentMode'][] = ['tearing_vrr', 'vsync', 'mailbox', 'immediate', 'frame_gen_dlss_g'];
+const PRESENT_MODES: TuningProfile['presentMode'][] = [
+  'tearing_vrr',
+  'vsync',
+  'mailbox',
+  'immediate',
+  'frame_gen_dlss_g',
+  'frame_gen_fsr',
+];
 /** Catalog rows whose choice is kept; anything else in storage is dropped. */
 const KEPT_OVERRIDE_IDS = new Set([
   'window-mode',

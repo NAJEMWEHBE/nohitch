@@ -195,12 +195,25 @@ describe('Quick Guide steps, upscaler labels, and quick-fix catalog', () => {
 });
 
 describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
+  it("recommends the FSR upscaler on an RTX card until NVIDIA's files are there", () => {
+    const current = {
+      profile: { ...STOCK_PROFILES[0], upscalerMode: 'native' as const },
+      overrides: {},
+    };
+    // Without the DLSS model the Runtime keeps the title's own upscaler and frame generation
+    // refuses to run, so the Quick Guide must not recommend DLSS there.
+    const without = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx');
+    expect(without.rec.profile.upscalerMode).toBe('fsr');
+    const withFiles = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx', true);
+    expect(withFiles.rec.profile.upscalerMode).toBe('dlss_sr');
+  });
+
   it('computes balanced recommendations and applies real setting changes', () => {
     const current = {
       profile: { ...STOCK_PROFILES[0], compileWorkersCap: 2, upscalerMode: 'native' as const },
       overrides: {},
     };
-    const bundle = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx');
+    const bundle = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx', true);
     expect(bundle.rec.hardwareSummary).toContain('Example GeForce RTX 4070');
     expect(bundle.ticked.length).toBeGreaterThan(0);
     expect(bundle.tickedRows.map((r) => r.id)).toEqual(bundle.ticked);
@@ -393,7 +406,7 @@ describe('QuickGuidePanel interactive actions (every control wired and verified)
       profile: { ...STOCK_PROFILES[0], compileWorkersCap: 2, upscalerMode: 'native' as const },
       overrides: {},
     };
-    const recBundle = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx');
+    const recBundle = computeQuickGuideRecommendation(sampleProbe, current, [], 'nvidia-rtx', true);
 
     // Before detect: click Detect my hardware
     const preTree = QuickGuideView(

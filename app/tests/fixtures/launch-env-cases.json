@@ -200,6 +200,49 @@
       "warnings": ["Frame Generation needs DLSS or FSR"]
     },
     {
+      "name": "FSR frame generation with FSR upscaling: the generator is FSR",
+      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "quality", "presentMode": "frame_gen_fsr" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "fsr"],
+        ["LARP_UPSCALER_SCALE", "0.6667"],
+        ["LARP_FRAME_GENERATION", "2x"],
+        ["LARP_FRAME_GENERATOR", "fsr"]
+      ],
+      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED"],
+      "warnings": []
+    },
+    {
+      "name": "FSR frame generation works beside DLSS upscaling",
+      "settings": { "telemetry": true, "upscalerMode": "dlss_sr", "presentMode": "frame_gen_fsr" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "dlss"],
+        ["LARP_FRAME_GENERATION", "2x"],
+        ["LARP_FRAME_GENERATOR", "fsr"]
+      ],
+      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_UPSCALER_SCALE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED"],
+      "warnings": []
+    },
+    {
+      "name": "FSR frame generation with native rendering is refused",
+      "settings": { "telemetry": true, "upscalerMode": "native", "presentMode": "frame_gen_fsr" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "off"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["FSR Frame Generation needs DLSS or FSR upscaling on"]
+    },
+    {
       "name": "compile workers are held to the Runtime's 1 to 24",
       "settings": { "telemetry": true, "pipelineWorkers": 9999 },
       "env": [
