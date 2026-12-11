@@ -41,27 +41,6 @@ export interface AutoDetectProbe {
 
 export type AutoDetectVendor = HardwareVendor | 'unknown';
 
-/** The Performance · Balanced · Quality switch: moves render scale and Frame Generation together. */
-export type AutoDetectBias = 'performance' | 'balanced' | 'quality';
-/** The user's answer to "Is G-SYNC / FreeSync (VRR) on?": the one thing the probe cannot tell. */
-export type VrrAnswer = 'yes' | 'no' | 'unsure';
-/** The launch settings a recommendation covers (same ids as the Deck's setting origins). */
-export type AutoDetectSettingId =
-  | 'compile-workers'
-  | 'target-fps'
-  | 'upscaler'
-  | 'upscaler-quality'
-  | 'frame-generation'
-  | 'subrender-workers'
-  | 'dred';
-/** Certain: from a hard capability fact. Estimate: from a rule of thumb. */
-export type Certainty = 'certain' | 'estimate';
-export interface AutoDetectOptions {
-  ramGb?: number;
-  bias?: AutoDetectBias;
-  vrr?: VrrAnswer;
-}
-
 export const UPSCALER_QUALITY_OPTIONS = ['Native AA', 'Quality', 'Balanced', 'Performance'] as const;
 export type UpscalerQuality = (typeof UPSCALER_QUALITY_OPTIONS)[number];
 
@@ -79,9 +58,7 @@ export interface AutoDetectResult {
   vendor: AutoDetectVendor;
   hardwareSummary: string;
   profile: TuningProfile;
-  overrides: { 'upscaler-quality': UpscalerQuality; 'dred-mode': 'Off' };
-  /** One plain-English reason and a Certain/Estimate tag per launch setting. */
-  settings: Record<AutoDetectSettingId, { reason: string; certainty: Certainty }>;
+  overrides: { 'upscaler-quality': UpscalerQuality };
   reasons: string[];
   notWired: string[];
 }
@@ -156,11 +133,7 @@ function mapQuality(t: HardwareProfileRecommendation, upscaler: TuningProfile['u
  * @param probe the `probe_host_environment` report, or null/undefined when it is not available
  * @param ramGb system RAM in GB; when omitted, the probe's `total_ram_mb` is used
  */
-export function recommendForHost(
-  probe: AutoDetectProbe | null | undefined,
-  options?: number | AutoDetectOptions,
-): AutoDetectResult {
-  const ramGb = typeof options === 'number' ? options : options?.ramGb;
+export function recommendForHost(probe: AutoDetectProbe | null | undefined, ramGb?: number): AutoDetectResult {
   const ram = resolveRamGb(probe, ramGb);
   const cores = probe && finitePos(probe.cpu_logical_cores) ? Math.floor(probe.cpu_logical_cores) : undefined;
   const rawHz = probe && finitePos(probe.display_refresh_hz) ? probe.display_refresh_hz : undefined;
@@ -312,27 +285,5 @@ export function recommendForHost(
     telemetryPauseWhenHidden: true,
   };
 
-  // Contract stub: the rules job replaces these tags with per-rule ones.
-  const settings: AutoDetectResult['settings'] = {
-    upscaler: { reason: reasons[0], certainty: 'certain' },
-    'upscaler-quality': { reason: reasons[1], certainty: 'estimate' },
-    'frame-generation': { reason: reasons[2], certainty: 'estimate' },
-    'target-fps': { reason: reasons[3], certainty: 'estimate' },
-    'compile-workers': { reason: reasons[4], certainty: 'estimate' },
-    'subrender-workers': { reason: reasons[5], certainty: 'estimate' },
-    dred: {
-      reason: 'DRED: Off, because the GPU crash breadcrumbs cost a few percent of speed and only help diagnose a GPU crash.',
-      certainty: 'certain',
-    },
-  };
-
-  return {
-    vendor,
-    hardwareSummary,
-    profile,
-    overrides: { 'upscaler-quality': quality, 'dred-mode': 'Off' },
-    settings,
-    reasons,
-    notWired,
-  };
+  return { vendor, hardwareSummary, profile, overrides: { 'upscaler-quality': quality }, reasons, notWired };
 }
