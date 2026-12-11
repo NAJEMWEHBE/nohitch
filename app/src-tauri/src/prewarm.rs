@@ -32,6 +32,10 @@ pub const MAX_WORKERS: u32 = 24;
 pub const MAX_RESERVE_GB: u32 = 32;
 /// Why a start is refused while the Runtime plays a title.
 pub const GAME_RUNNING: &str = "Close the running game before pre-compiling shaders.";
+/// Why a game launch is refused while a shader pre-compile is running.
+pub const PREWARM_RUNNING_LAUNCH: &str = "Stop the shader pre-compile before launching the game.";
+/// Why clearing the shader cache is refused while a shader pre-compile is running.
+pub const PREWARM_RUNNING_CLEAR: &str = "Stop the shader pre-compile before clearing the shader cache.";
 /// What a status says while a game runs and the counts cannot be refreshed.
 pub const GAME_RUNNING_NOTE: &str = "A game is running: the shader count refreshes after it closes.";
 /// What the state says after Stop.
@@ -269,14 +273,14 @@ pub fn runtime_command(runtime: &Path, args: &[String], state_dir: &Path) -> Res
     Ok(cmd)
 }
 
-/// Runs `cmd` (a `prewarm --status-only`) to its end and reads its counts. A run that
-/// outlasts `timeout` is ended.
-pub fn run_status_command(mut cmd: Command, timeout: Duration) -> Result<Counts, String> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Could not start the Runtime to count shaders: {e}"))?;
-    let stdout = child.stdout.take().ok_or("The Runtime gave no output channel.")?;
+/// Waits for a spawned `prewarm --status-only` child to finish and reads its counts. A run
+/// that outlasts `timeout` is ended.
+fn wait_status_child(mut child: Child, timeout: Duration) -> Result<Counts, String> {
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("The Runtime gave no output channel.".to_owned());
+    };
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -313,6 +317,16 @@ pub fn run_status_command(mut cmd: Command, timeout: Duration) -> Result<Counts,
     }
 }
 
+/// Runs `cmd` (a `prewarm --status-only`) to its end and reads its counts. A run that
+/// outlasts `timeout` is ended.
+pub fn run_status_command(mut cmd: Command, timeout: Duration) -> Result<Counts, String> {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start the Runtime to count shaders: {e}"))?;
+    wait_status_child(child, timeout)
+}
+
 struct Running {
     job: Job,
     child: Child,
@@ -322,11 +336,30 @@ struct Running {
 struct Shared {
     status: PrewarmStatus,
     running: Option<Running>,
+    /// PID of an active `--status-only` child, cleared only after it exits so the game
+    /// launcher never mistakes it for a running game.
+    status_pid: Option<u32>,
     /// Counts up at each start and each stop, so a reader of a run that was stopped or
     /// replaced leaves the status alone.
     generation: u64,
     /// A `--status-only` run is going.
     checking: bool,
+}
+
+/// Clears `checking` and `status_pid` if a status check unwinds unexpectedly.
+struct StatusCheckGuard<'a> {
+    shared: &'a Mutex<Shared>,
+    armed: bool,
+}
+
+impl Drop for StatusCheckGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut s = lock(self.shared);
+            s.status_pid = None;
+            s.checking = false;
+        }
+    }
 }
 
 /// The Deck's one pre-compile: its process, and the status the UI polls.
@@ -357,6 +390,20 @@ impl PrewarmManager {
         lock(&self.shared).running.is_some()
     }
 
+    /// PIDs of every live Runtime process owned by prewarm (an active pre-compile or a
+    /// `--status-only` probe), so the game launcher never adopts them as a running game.
+    pub fn active_pids(&self) -> Vec<u32> {
+        let s = lock(&self.shared);
+        let mut pids = Vec::with_capacity(2);
+        if let Some(running) = s.running.as_ref() {
+            pids.push(running.child.id());
+        }
+        if let Some(pid) = s.status_pid {
+            pids.push(pid);
+        }
+        pids
+    }
+
     /// Refreshes the counts with `count` (a `--status-only` run) unless a pre-compile or
     /// another count is going; the status either way.
     pub fn check_status(&self, count: impl FnOnce() -> Result<Counts, String>) -> PrewarmStatus {
@@ -367,9 +414,56 @@ impl PrewarmManager {
             }
             s.checking = true;
         }
+        let mut guard = StatusCheckGuard { shared: &self.shared, armed: true };
         let result = count();
         let mut s = lock(&self.shared);
         s.checking = false;
+        guard.armed = false;
+        if s.running.is_none() {
+            s.status.apply(match result {
+                Ok(counts) => RuntimeEvent::Status(counts),
+                Err(message) => RuntimeEvent::Error(message),
+            });
+        }
+        s.status.clone()
+    }
+
+    /// Spawns `build_cmd` (`prewarm --status-only`) while recording its PID under the lock so
+    /// [`Self::active_pids`] sees it before any process scan can adopt it, waits up to `timeout`,
+    /// and updates the status.
+    pub fn check_status_command(
+        &self,
+        build_cmd: impl FnOnce() -> Result<Command, String>,
+        timeout: Duration,
+    ) -> PrewarmStatus {
+        let child = {
+            let mut s = lock(&self.shared);
+            if s.running.is_some() || s.checking {
+                return s.status.clone();
+            }
+            s.checking = true;
+            match build_cmd().and_then(|mut cmd| {
+                cmd.stdout(Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("Could not start the Runtime to count shaders: {e}"))
+            }) {
+                Ok(child) => {
+                    s.status_pid = Some(child.id());
+                    child
+                }
+                Err(message) => {
+                    s.checking = false;
+                    s.status.apply(RuntimeEvent::Error(message));
+                    return s.status.clone();
+                }
+            }
+        };
+        let mut guard = StatusCheckGuard { shared: &self.shared, armed: true };
+        let result = wait_status_child(child, timeout);
+        let mut s = lock(&self.shared);
+        s.status_pid = None;
+        s.checking = false;
+        guard.armed = false;
         if s.running.is_none() {
             s.status.apply(match result {
                 Ok(counts) => RuntimeEvent::Status(counts),
@@ -822,6 +916,28 @@ mod tests {
             let err = run_status_command(long_runner(), Duration::from_millis(300)).unwrap_err();
             assert!(err.contains("too long"), "{err}");
             assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        #[test]
+        fn active_pids_tracks_running_prewarm_and_status_probe() {
+            let manager = PrewarmManager::default();
+            assert!(manager.active_pids().is_empty());
+
+            manager.start(long_runner()).unwrap();
+            let run_pid = pid_of(&manager);
+            assert_eq!(manager.active_pids(), vec![run_pid]);
+            manager.stop();
+            assert!(manager.active_pids().is_empty());
+
+            let checker = manager.clone();
+            let probe = std::thread::spawn(move || {
+                checker.check_status_command(|| Ok(long_runner()), Duration::from_millis(600))
+            });
+            let saw_status_pid = poll(3_000, || !manager.active_pids().is_empty());
+            assert!(saw_status_pid, "status probe PID was never published in active_pids");
+            let st = probe.join().unwrap();
+            assert_eq!(st.state, PrewarmState::Error);
+            assert!(manager.active_pids().is_empty(), "status probe PID leaked after exit");
         }
     }
 }

@@ -1081,7 +1081,9 @@ impl Launcher {
     }
 
     /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
-    fn adopt_running(&self, slot: &mut Option<Tracked>) {
+    /// PIDs returned by `excluded_pids` (read after the process scan) are skipped so helper
+    /// runs of the same binary (such as offline shader prewarm) are never adopted as a game.
+    fn adopt_running(&self, slot: &mut Option<Tracked>, excluded_pids: impl Fn() -> Vec<u32>) {
         let Some((exe, log_path)) = &self.runtime else {
             return;
         };
@@ -1090,7 +1092,9 @@ impl Launcher {
                 return;
             }
         }
-        let found = scan::find(exe);
+        let mut found = scan::find(exe);
+        let ignored = excluded_pids();
+        found.retain(|p| !ignored.contains(&p.pid) && p.alive());
         let Some(first) = found.first() else {
             return;
         };
@@ -1115,8 +1119,17 @@ impl Launcher {
 
     /// Starts the plan. Refuses while any process of a previous launch is still running.
     pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
+        self.start_excluding(plan, Vec::new)
+    }
+
+    /// Like [`Self::start`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn start_excluding(
+        &self,
+        plan: &LaunchPlan,
+        excluded_pids: impl Fn() -> Vec<u32>,
+    ) -> Result<RuntimeProcessStatus, String> {
         let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 return Err(format!("The Runtime is already running (process {}).", t.pid));
@@ -1167,9 +1180,14 @@ impl Launcher {
 
     /// The child's current state, reaping it if it has exited.
     pub fn status(&self) -> RuntimeProcessStatus {
+        self.status_excluding(Vec::new)
+    }
+
+    /// Like [`Self::status`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn status_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> RuntimeProcessStatus {
         match self.inner.lock() {
             Ok(mut guard) => {
-                self.adopt_running(&mut guard);
+                self.adopt_running(&mut guard, excluded_pids);
                 status_of(guard.as_mut())
             }
             Err(_) => status_of(None),
@@ -1178,10 +1196,15 @@ impl Launcher {
 
     /// Ends the child and every process it started, then reports the state.
     pub fn stop(&self) -> RuntimeProcessStatus {
+        self.stop_excluding(Vec::new)
+    }
+
+    /// Like [`Self::stop`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn stop_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> RuntimeProcessStatus {
         let Ok(mut guard) = self.inner.lock() else {
             return status_of(None);
         };
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 t.job.terminate(STOP_EXIT_CODE);
@@ -2186,6 +2209,37 @@ mod tests {
 
         assert!(!status.running, "a program in another folder was taken for the Runtime");
         assert!(stranger_alive, "Stop ended a program that is not the Runtime");
+    }
+
+    /// A helper process running the exact same Runtime binary (such as `nohitch-runtime prewarm`)
+    /// whose PID is excluded must never be adopted as the running game or killed by Stop.
+    #[cfg(windows)]
+    #[test]
+    fn excluded_pids_are_never_adopted_or_stopped() {
+        let state = temp_dir("excluded");
+        let name = format!("nohitch-prewarm-excl-{}.exe", std::process::id());
+        let exe = stand_in_runtime(&state, &name);
+        let mut helper = Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = helper.id();
+
+        let deck = Launcher::with_runtime(exe, state.join(LAUNCH_LOG_NAME));
+        let excluded_status = deck.status_excluding(|| vec![pid]);
+        deck.stop_excluding(|| vec![pid]);
+        let alive_after_excluded = helper.try_wait().unwrap().is_none();
+
+        let adopted_status = deck.status();
+        deck.stop();
+        let _ = helper.kill();
+        let _ = helper.wait();
+
+        assert!(!excluded_status.running, "an excluded prewarm PID was adopted as the running game");
+        assert!(alive_after_excluded, "stop_excluding killed an excluded prewarm PID");
+        assert!(adopted_status.running, "an unexcluded Runtime process should still be adopted");
+        assert_eq!(adopted_status.pid, Some(pid));
     }
 
     #[test]

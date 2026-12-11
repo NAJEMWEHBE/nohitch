@@ -1356,7 +1356,10 @@ export function App() {
                 applyProfileSafely(reverted.profile);
               }}
               onCacheReset={() => {
-                void clearDerivedShaderCache().then((msg) => setCacheResetMessage(msg));
+                void clearDerivedShaderCache().then((msg) => {
+                  setCacheResetMessage(msg);
+                  refreshPrewarm();
+                });
               }}
               cacheResetMessage={cacheResetMessage}
             />
