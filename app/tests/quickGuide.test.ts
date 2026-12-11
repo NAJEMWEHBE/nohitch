@@ -63,8 +63,15 @@ const sampleProbe: HostProbeReport = {
   vendor_profile: 'nvidia-rtx',
   dedicated_vram_mb: 12 * 1024,
   dxr_tier: '1.1',
+  shader_model: '6.6',
   display_refresh_hz: 144,
+  probe_mode: 'real_dxgi',
   total_ram_mb: 32 * 1024,
+  runtime_exe_found: true,
+  streamline_dlls_present: true,
+  dlss_dll_present: false,
+  fsr_dll_present: true,
+  shader_replace_dir_count: 7,
 };
 
 interface ButtonProps {

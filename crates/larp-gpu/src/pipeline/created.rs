@@ -225,6 +225,15 @@ struct Disk {
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
+/// The bytes of the file at `path`; none if there is no file there. Any
+/// other failure to read it is an error.
+fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
@@ -265,18 +274,34 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
         return None;
     }
-    let disk = disk.get_or_insert_with(|| {
-        let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        // The index, not the containers' file: only a missing or short index has the file scanned.
-        let store = ShaderStore::open_in(dir);
-        Disk {
-            keys: records.iter().map(Listed::key).collect(),
-            whole,
-            shaders: store.hashes().map(str::to_owned).collect(),
-            shader_files: store.files(),
-            quads: quads(),
+    // The files as they are, read once a run. A file that could not be read
+    // (not one that is not there) is not taken as empty: the first append
+    // would cut it to nothing. Nothing is consumed then; the next save tries
+    // again.
+    if disk.is_none() {
+        let read = read_or_empty(&dir.join(FILE)).and_then(|list| Ok((list, ShaderStore::try_open_in(dir)?)));
+        match read {
+            Ok((list, store)) => {
+                let (records, whole) = parse(&list);
+                *disk = Some(Disk {
+                    keys: records.iter().map(Listed::key).collect(),
+                    whole,
+                    shaders: store.hashes().map(str::to_owned).collect(),
+                    shader_files: store.files(),
+                    quads: quads(),
+                });
+            }
+            Err(e) => {
+                if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    noted.fresh_shaders.extend(fresh_shaders);
+                    noted.fresh.extend(fresh);
+                    noted.fresh_quads.extend(fresh_quads);
+                }
+                return Some(Err(e));
+            }
         }
-    });
+    }
+    let disk = disk.as_mut()?;
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
@@ -446,12 +471,28 @@ impl ShaderStore {
 
     /// The store of the files in `dir`.
     pub(crate) fn open_in(dir: &Path) -> ShaderStore {
+        ShaderStore::try_open_in(dir).unwrap_or_else(|_| ShaderStore::empty(Some(dir)))
+    }
+
+    /// The store of the files in `dir`, returning an I/O error if `SHADERS_FILE`
+    /// exists but cannot be opened or read (so a save will not treat it as empty
+    /// and truncate it).
+    fn try_open_in(dir: &Path) -> std::io::Result<ShaderStore> {
         let mut store = ShaderStore::empty(Some(dir));
-        let Ok(mut file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return store };
-        let Ok(file_len) = file.metadata().map(|m| m.len()) else { return store };
+        let mut file = match std::fs::File::open(dir.join(SHADERS_FILE)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
+            Err(e) => return Err(e),
+        };
+        let file_len = file.metadata()?.len();
         let mut tag = [0u8; 8];
-        if file.read_exact(&mut tag).is_err() || &tag != SHADERS_TAG {
-            return store;
+        match file.read_exact(&mut tag) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(store),
+            Err(e) => return Err(e),
+        }
+        if &tag != SHADERS_TAG {
+            return Ok(store);
         }
         let path = dir.join(INDEX_FILE);
         let kept = std::fs::read(&path).ok().and_then(|bytes| kept_index(&bytes, &file, file_len));
@@ -483,7 +524,7 @@ impl ShaderStore {
         }
         store.index = index.into_iter().map(|(hash, offset, len)| (format!("{hash:016x}"), (offset, len))).collect();
         store.files = ShaderFiles { whole, index_len: written };
-        store
+        Ok(store)
     }
 
     /// Whether a container with `hash` is stored.
@@ -782,3 +823,20 @@ pub(crate) fn list() -> Vec<Listed> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod read_or_empty_tests {
+    use super::read_or_empty;
+
+    #[test]
+    fn only_a_missing_file_reads_as_empty() {
+        let dir = std::env::temp_dir().join(format!("larp-created-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_or_empty(&dir.join("not-there.bin")).unwrap(), Vec::<u8>::new());
+        std::fs::write(dir.join("there.bin"), b"abc").unwrap();
+        assert_eq!(read_or_empty(&dir.join("there.bin")).unwrap(), b"abc");
+        // A folder cannot be read as a file: an error, not an empty list.
+        assert!(read_or_empty(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

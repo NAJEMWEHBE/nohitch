@@ -40,10 +40,43 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// A fence a held entry names, with a reference of its own while the entry
+/// is held: the title may let go of the fence before the queue reaches it.
+struct FenceRef(usize);
+
+impl FenceRef {
+    fn new(fence: This) -> FenceRef {
+        crate::object::add_ref(fence);
+        FenceRef(fence as usize)
+    }
+
+    fn this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        // SAFETY: a fence of ours, alive through the reference taken in
+        // `new`; its release is slot 2 of its table.
+        unsafe {
+            let table = *(self.0 as *const *const *const ());
+            let release: extern "system" fn(This) -> u32 = std::mem::transmute(*table.add(2));
+            release(self.this());
+        }
+    }
+}
+
+impl std::fmt::LowerHex for FenceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -53,7 +86,7 @@ enum Held {
     /// it ([`value_met`]; 0: none).
     Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -576,8 +609,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -681,8 +714,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.0, value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -719,19 +752,19 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence.this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence.this())))
                 }
                 _ => None,
             })
@@ -955,7 +988,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -995,7 +1028,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(FenceRef::new(fence), value));
             }
             behind
         };
@@ -1456,13 +1489,16 @@ mod tests {
             timer_step: Duration::from_micros(100),
         };
         let t0 = Instant::now();
-        let outcome = wait_until(cfg, Some(Duration::from_millis(3)), || false);
+        // 50 ms against 80 us of spinning and yielding: a thread put off for
+        // the whole timeout inside those tiers (a loaded machine) would
+        // return with no sleep; at 3 ms that happened.
+        let outcome = wait_until(cfg, Some(Duration::from_millis(50)), || false);
         let elapsed = t0.elapsed();
 
         assert!(!outcome.ready);
         assert!(outcome.sleeps >= 1, "long wait should enter high-res timer tier: {outcome:?}");
         assert!(
-            elapsed >= Duration::from_millis(2),
+            elapsed >= Duration::from_millis(45),
             "timeout returned too early: {elapsed:?}"
         );
         assert!(
@@ -1558,5 +1594,45 @@ mod tests {
                 assert_eq!(rel(f), 0);
             }
         }
+    }
+
+    /// A fence's release through its table (slot 2): its references left.
+    fn release_fence(f: This) -> u32 {
+        // SAFETY: a live fence of ours.
+        unsafe {
+            let vtbl = *(f as *const *const *const ());
+            let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+            rel(f)
+        }
+    }
+
+    #[test]
+    fn a_held_wait_or_signal_keeps_its_fence_alive() {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut gate: This = std::ptr::null_mut();
+        let mut out: This = std::ptr::null_mut();
+        for f in [&mut gate, &mut out] {
+            assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], f), S_OK);
+        }
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(signal(q, out, 5), S_OK);
+        // The title lets go of the signalled fence while the queue holds its
+        // signal: the held signal keeps it. (The test keeps one more, so the
+        // fence is read below while alive.)
+        assert_eq!(crate::object::add_ref(out), 3);
+        assert_eq!(release_fence(out), 2, "a held signal does not keep its fence");
+        assert_eq!(crate::fence::signal(gate, 1), S_OK);
+        assert_eq!(crate::fence::value(out), 5);
+        // Delivered: the held entries' references are let go.
+        assert_eq!(release_fence(out), 0);
+        assert_eq!(release_fence(gate), 0);
+        // A queue freed while it holds a wait lets go of the wait's fence.
+        let mut late: This = std::ptr::null_mut();
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut late), S_OK);
+        assert_eq!(wait(q, late, 1), S_OK);
+        assert_eq!(release(q), 0);
+        assert_eq!(release_fence(late), 0);
     }
 }

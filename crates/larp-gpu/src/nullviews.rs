@@ -96,8 +96,11 @@ static MADE_NULL: [[AtomicU64; REASONS]; PATHS] = [const { [const { AtomicU64::n
 thread_local! {
     /// Why the last placed texture view this thread made reads nothing.
     static MADE: Cell<u8> = const { Cell::new(0) };
-    /// The null entries of the stage bind this thread records.
+    /// The null entries of the stage bind this thread records (the first
+    /// 64, for the detailed lines).
     static STAGE: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+    /// All of them, by why.
+    static STAGE_COUNTS: Cell<[u64; REASONS]> = const { Cell::new([0; REASONS]) };
     /// The null buffer entries of that stage bind, by why.
     static BUFFER_STAGE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Its entries read raw through a structured view ([`MISMATCH`]).
@@ -160,6 +163,7 @@ pub(crate) fn name(why: u8) -> &'static str {
 /// The stage bind about to make its tables.
 pub(crate) fn begin() {
     STAGE.with_borrow_mut(Vec::clear);
+    STAGE_COUNTS.set([0; REASONS]);
     BUFFER_STAGE.with_borrow_mut(Vec::clear);
     MISMATCH_STAGE.set(0);
 }
@@ -183,6 +187,9 @@ pub(crate) fn note(why: u8, slot: u8, offset: u32, view: &View) {
     if why == 0 || !matches!(view, View::Placed(false, r, _) if r[0] != 1) {
         return;
     }
+    let mut counts = STAGE_COUNTS.get();
+    counts[usize::from(why).min(REASONS - 1)] += 1;
+    STAGE_COUNTS.set(counts);
     STAGE.with_borrow_mut(|s| {
         if s.len() < 64 {
             s.push(Seen { why, slot, offset, view: view.clone() });
@@ -289,6 +296,7 @@ pub(crate) fn end(stage: &str, hash: &str) {
         }
     }
     let seen = STAGE.with_borrow_mut(std::mem::take);
+    let all = STAGE_COUNTS.replace([0; REASONS]);
     if seen.is_empty() {
         return;
     }
@@ -299,13 +307,13 @@ pub(crate) fn end(stage: &str, hash: &str) {
     let t = t.get_or_insert_with(Totals::default);
     let mut any = [false; REASONS];
     let counts = t.programs.entry(program.clone()).or_default();
-    for s in &seen {
-        let why = usize::from(s.why).min(REASONS - 1);
-        counts[why] += 1;
-        any[why] = true;
+    // Every entry is counted; the first 64 kept are the ones logged.
+    for (why, &n) in all.iter().enumerate() {
+        counts[why] += n;
+        t.entries[why] += n;
+        any[why] = n > 0;
     }
     for (why, s) in seen.iter().map(|s| (usize::from(s.why).min(REASONS - 1), s)) {
-        t.entries[why] += 1;
         let each = t.logged_by.entry(program.clone()).or_default();
         if t.logged < LOGGED && *each < LOGGED_EACH {
             t.logged += 1;
@@ -438,4 +446,25 @@ pub(crate) fn line(frames: f64) {
         roots.len(),
         top.join("; "),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(why: u8) -> u64 {
+        TOTALS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |t| t.entries[usize::from(why)])
+    }
+
+    #[test]
+    fn every_null_entry_of_a_large_table_is_counted() {
+        let view = View::Placed(false, [0; 14], [0; 16]);
+        begin();
+        for offset in 0..100 {
+            note(NOT_FILLED, 1, offset, &view);
+        }
+        let before = entries(NOT_FILLED);
+        end("ps", "a large table");
+        assert_eq!(entries(NOT_FILLED) - before, 100);
+    }
 }

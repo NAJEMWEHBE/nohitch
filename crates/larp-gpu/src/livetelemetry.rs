@@ -331,6 +331,9 @@ pub(crate) struct Emitter<'a, const N: usize> {
     made_dir: bool,
     /// Reports that could not be written, said once.
     warned: bool,
+    /// The latest telemetry and stall reports not written yet: tried again
+    /// at every flush until written or replaced by a newer one.
+    unwritten: [Option<String>; 2],
 }
 
 impl Emitter<'static, RING> {
@@ -350,17 +353,24 @@ impl<'a, const N: usize> Emitter<'a, N> {
             drained: Vec::with_capacity(N),
             made_dir: false,
             warned: false,
+            unwritten: [None, None],
         }
     }
 
     /// Takes what came into the ring; with anything, writes the telemetry
     /// report, and the stall report for the longest frame over
-    /// [`STALL_MS`] among them. Nothing at all with nothing new.
+    /// [`STALL_MS`] among them. A report that could not be written is
+    /// tried again at the next flush, new samples or not. Nothing at all
+    /// with nothing new and nothing left unwritten.
     pub(crate) fn flush(&mut self, context: &Context) -> Flushed {
         self.drained.clear();
         let samples = self.rx.drain_into(&mut self.drained);
         if samples == 0 {
-            return Flushed::default();
+            if self.unwritten.iter().all(Option::is_none) {
+                return Flushed::default();
+            }
+            let [telemetry_written, stall_written] = self.write_unwritten();
+            return Flushed { samples, telemetry_written, stall_written };
         }
         let mut longest: Option<TelemetrySample> = None;
         for s in &self.drained {
@@ -372,14 +382,11 @@ impl<'a, const N: usize> Emitter<'a, N> {
                 longest = Some(*s);
             }
         }
-        if !self.made_dir {
-            self.made_dir = std::fs::create_dir_all(&self.dir).is_ok();
-        }
         let taken_us = self.start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let window: Vec<TelemetrySample> = self.window.iter().copied().collect();
         let snapshot = TelemetrySnapshot::from_samples(&window, context.target_ms, self.ring.dropped_samples(), taken_us);
-        let telemetry_written = self.write(TELEMETRY_FILE, &snapshot.to_json());
-        let stall_written = longest.is_some_and(|s| {
+        self.unwritten[0] = Some(snapshot.to_json());
+        if let Some(s) = longest {
             let report = StallReport {
                 taken_us,
                 frame: s.frame,
@@ -395,9 +402,27 @@ impl<'a, const N: usize> Emitter<'a, N> {
                     audio_idle_ms: 0,
                 },
             };
-            self.write(STALL_FILE, &report.to_json())
-        });
+            self.unwritten[1] = Some(report.to_json());
+        }
+        let [telemetry_written, stall_written] = self.write_unwritten();
         Flushed { samples, telemetry_written, stall_written }
+    }
+
+    /// Writes the reports not written yet: which of the two were written now.
+    fn write_unwritten(&mut self) -> [bool; 2] {
+        if !self.made_dir {
+            self.made_dir = std::fs::create_dir_all(&self.dir).is_ok();
+        }
+        let mut written = [false; 2];
+        for (i, name) in [TELEMETRY_FILE, STALL_FILE].into_iter().enumerate() {
+            if let Some(json) = self.unwritten[i].take() {
+                written[i] = self.write(name, &json);
+                if !written[i] {
+                    self.unwritten[i] = Some(json);
+                }
+            }
+        }
+        written
     }
 
     fn write(&mut self, name: &str, json: &str) -> bool {
@@ -627,5 +652,36 @@ mod tests {
         }
         assert_eq!(ring.dropped_samples(), 6);
         assert_eq!(ring.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn a_stall_report_that_could_not_be_written_is_written_at_a_later_flush() {
+        let ring = TelemetryRing::<16>::new();
+        let (mut tx, rx) = ring.split().unwrap();
+        let dir = std::env::temp_dir().join(format!("nohitch-live-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&dir);
+        // A file where the folder goes: every write fails.
+        std::fs::write(&dir, b"in the way").unwrap();
+        let mut e = Emitter::with_ring(dir.clone(), rx, &ring, Instant::now());
+        let ctx = Context::from_counts(16.667, 0, true, [0, 0, 0, 0], 6, 8 << 30);
+        tx.push(TelemetrySample { frame: 1, frame_time_us: 80_000, ..TelemetrySample::ZERO });
+        let first = e.flush(&ctx);
+        assert!(!first.stall_written && !first.telemetry_written);
+        // The way is clear; no new frame comes.
+        std::fs::remove_file(&dir).unwrap();
+        let second = e.flush(&ctx);
+        assert!(second.stall_written, "the stall of frame 1 was lost");
+        assert!(second.telemetry_written, "the telemetry report was lost");
+        let stall = std::fs::read_to_string(dir.join("stall.v1.json")).unwrap();
+        assert!(stall.contains(r#""frame":1"#), "{stall}");
+        // Written once: nothing more to retry.
+        assert_eq!(e.flush(&ctx), Flushed::default());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

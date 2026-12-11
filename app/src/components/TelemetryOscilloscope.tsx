@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StallDiagnostic } from '../contracts/telemetry';
 import { describeCommit } from '../contracts/launch';
+import { formatMetricMs } from '../contracts/runtimeFeed';
 import type { TelemetryStreamSample } from '../services/telemetryFeed';
 
 interface TelemetryOscilloscopeProps {
@@ -278,15 +279,17 @@ export function TelemetryOscilloscope({
       />
       <div className="kd-scope-legend">
         <div>
-          Click any red stall block in the top flag rail to lock the shared cursor and inspect its Stall Diagnostic.
+          {activeSample
+            ? 'Click any red stall block in the top flag rail to lock the shared cursor and inspect its Stall Diagnostic.'
+            : 'Waiting for game runtime — frames will appear once a title runs.'}
         </div>
         {activeSample && (
           <div className="kd-cursor-chip">
             <span>Frame #{activeSample.frame.frame_index}</span>
             <span>Total {activeSample.frame.frame_time_ms.toFixed(2)} ms</span>
-            <span>CPU {activeSample.frame.cpu_ms.toFixed(1)} ms</span>
-            <span>GPU {activeSample.frame.gpu_ms.toFixed(1)} ms</span>
-            <span>Queue {activeSample.frame.shader_queue_depth}</span>
+            <span>CPU {formatMetricMs(activeSample.frame.cpu_ms, 1)}</span>
+            <span>GPU {formatMetricMs(activeSample.frame.gpu_ms, 1)}</span>
+            <span>Queue {activeSample.frame.shader_queue_depth > 0 ? activeSample.frame.shader_queue_depth : '—'}</span>
             <span>Commit {describeCommit(activeSample.frame).value}</span>
           </div>
         )}

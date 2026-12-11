@@ -16,8 +16,8 @@
 //! title states in the description. So each resource is stated as the
 //! title states it where that holds the read or unordered access the
 //! runtime needs; one stated without (the title's reactive and
-//! transparency masks, left as its mask pass wrote them,
-//! `gctx_ffx_dispatch_pass_q`) is moved for the
+//! transparency masks, left as its mask pass wrote them, in the title's
+//! FidelityFX dispatch pass) is moved for the
 //! dispatch and back by a transition of the title's kind
 //! ([`crate::barriers::title_transition`]). Not known, the SDK having no
 //! backend source: whether the runtime records barriers of its own on what
