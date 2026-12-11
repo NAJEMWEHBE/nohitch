@@ -339,6 +339,16 @@ pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Frames Streamline showed for the title's last present, as its state
+/// said (`numFramesActuallyPresented`; 0 before it said).
+static DLSS_SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
+
+/// [`DLSS_SHOWN_EACH`]: the multiple DLSS frame generation shows at, as
+/// the presenter counts it (the performance overlay's).
+pub(crate) fn dlss_shown_each() -> u32 {
+    DLSS_SHOWN_EACH.load(Relaxed)
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -941,8 +951,10 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
-        // The layer's panel over the picture, if one shows: its buffer.
+        // The layer's panel over the picture, if one shows: its buffer;
+        // and the performance overlay's buffers, over every picture shown.
         let mut panel = None;
+        let mut hud = None;
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -969,6 +981,10 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
+                if crate::overlay::hud::on() {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    hud = crate::overlay::hud::pass::record(host, list, &back, format, size[0], size[1]);
+                }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
@@ -979,6 +995,9 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let Some(hud) = hud {
+            self.retire(Box::new(hud));
         }
         if ran {
             self.present();
@@ -1652,6 +1671,7 @@ fn streamline_frame(
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        DLSS_SHOWN_EACH.store(presented, Relaxed);
         // What the menu offers and a count asked for is held to (the most said yet).
         note_dlss_most(most);
         static STATUS: AtomicU32 = AtomicU32::new(0);

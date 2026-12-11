@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- An in-game performance overlay with four levels: **FPS** (the default), **Simple**, **Detailed** and **Custom**. Right Shift + F12 turns it off and on; Right Shift + F11 steps the levels. It is drawn over the final picture after upscaling and frame generation, and costs nothing at Off. Settings: `LARP_OVERLAY`, `LARP_OVERLAY_POS`, `LARP_OVERLAY_SCALE` and `LARP_OVERLAY_KEYS` (see the README, **Performance overlay**). Its panel for each level is checked byte for byte against reference pictures in the tests. Not checked in a game yet: how it looks there, and its cost on the card.
 - Variables to A/B test how the title's FidelityFX values reach DLSS, read at start. Unset, each value is passed as NVIDIA's and AMD's documents give it, and every value was checked against both: `LARP_DLSS_JITTER_SIGN` (a factor on the jitter, one for both axes or `x,y`, e.g. `-1,1`; `LARP_DLSS_JITTER=negate` still works and means `-1`), `LARP_DLSS_MV_SCALE` (factors on the motion-vector scale, e.g. `1,-1`), `LARP_DLSS_MV_JITTERED=on|off`, `LARP_DLSS_AUTO_EXPOSURE=on|off` and `LARP_DLSS_RESET=off`. The start line names the ones that are set. `LARP_DLSS_PRESET` takes only the presets DLSS still runs (E, F, J, K, L, M, or their numbers); any other value is refused with a warning and each mode keeps its default.
 
 ## [1.1.0] - 2026-12-11

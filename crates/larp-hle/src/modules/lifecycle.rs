@@ -230,6 +230,12 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // The performance overlay's keys (Right Shift + F12, + F11) are the
+    // layer's too: a press that matched goes no further, to the title or
+    // its input.
+    if larp_gpu::overlay::hud::key(hwnd, message, wparam, lparam) {
+        return 0;
+    }
     // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
     if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
         return handled;

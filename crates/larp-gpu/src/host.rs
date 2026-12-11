@@ -904,6 +904,13 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The microseconds submissions waited for the GPU as they stand, not
+/// taken (the performance overlay's look at each frame; the frame line
+/// takes them to 0).
+pub(crate) fn card_wait_us_now() -> u64 {
+    SUBMISSION_US[1].load(Ordering::Relaxed)
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -11682,6 +11689,13 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 impl Host {
+    /// The graphics queue's timestamp frequency, ticks a second (the
+    /// performance overlay's timing of its pass).
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: a plain query.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
+    }
+
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need, counted in `pool`
     /// (`crate::hostmem`).
@@ -12274,6 +12288,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::overlay::perf::frame();
+        crate::overlay::hud::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12381,7 +12396,9 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::hud::second(cpu, gpu, busy, ms, draws, dropped);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -12796,6 +12813,16 @@ impl Host {
                     }
                 })
                 .flatten();
+            // The performance overlay over the final picture, if it shows
+            // (`crate::overlay::hud`): blended, so drawn as a target.
+            let hud = if crate::overlay::hud::on() {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                crate::overlay::hud::pass::record(self, list, &back, format, width, height)
+            } else {
+                None
+            };
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
@@ -12827,6 +12854,10 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(hud) = hud {
+                // Until the list that reads its buffers has run.
+                retire(hud);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -13620,6 +13651,10 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
+        return LRESULT(0);
+    }
+    // The performance overlay's keys go no further (`crate::overlay::hud`).
+    if crate::overlay::hud::key(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
     if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {

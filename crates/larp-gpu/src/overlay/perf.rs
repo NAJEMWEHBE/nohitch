@@ -56,6 +56,12 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Frames shown so far ([`PRESENTS`]), for the performance overlay's rate
+/// shown under frame generation.
+pub(crate) fn presents() -> u64 {
+    PRESENTS.load(Ordering::Relaxed)
+}
+
 /// Frames shown by a present beyond the one it was given: those Streamline's
 /// frame generation adds to it.
 pub(crate) fn presented_more(n: u64) {

@@ -632,6 +632,58 @@ fn asked_preset(v: Option<&str>) -> Option<u32> {
     USABLE_PRESETS.contains(&n).then_some(n)
 }
 
+/// The DLSS feature made last: its preset, PerfQualityValue, render and
+/// output size (the performance overlay's).
+static FEATURE_MADE: Mutex<Option<(u32, i32, [u32; 2], [u32; 2])>> = Mutex::new(None);
+
+/// A PerfQualityValue's mode, short ([`perf_quality`]).
+fn mode_name(quality: i32) -> &'static str {
+    match quality {
+        5 => "DLAA",
+        4 => "Ultra Quality",
+        2 => "Quality",
+        1 => "Balanced",
+        0 => "Perf",
+        3 => "Ultra Perf",
+        _ => "?",
+    }
+}
+
+/// FSR's mode by the output's width over the render's, to the nearest of
+/// AMD's ratios.
+fn fsr_mode(ratio: f32) -> &'static str {
+    match ratio {
+        r if r < 1.15 => "Native AA",
+        r if r < 1.6 => "Quality",
+        r if r < 1.85 => "Balanced",
+        r if r < 2.5 => "Perf",
+        _ => "Ultra Perf",
+    }
+}
+
+/// For the performance overlay: the upscaler that answers, as it shows
+/// ("DLSS K · Quality", "FSR 4.0 · Perf"), its render size and its output
+/// size; None with the title's own, or before the first frame upscaled.
+pub(crate) fn overlay_figures() -> Option<(String, [u32; 2], [u32; 2])> {
+    match upscaler() {
+        DLSS => {
+            let (preset, quality, render, output) = (*FEATURE_MADE.lock().unwrap_or_else(|e| e.into_inner()))?;
+            Some((format!("DLSS {} · {}", preset_name(preset), mode_name(quality)), render, output))
+        }
+        FSR => {
+            let (render, output) = crate::fsr::last_sizes()?;
+            let version = crate::fsr::version().map(|v| v.split('.').take(2).collect::<Vec<_>>().join("."));
+            let mode = fsr_mode(output[0] as f32 / render[0].max(1) as f32);
+            let name = match version {
+                Some(v) if !v.is_empty() => format!("FSR {v} · {mode}"),
+                _ => format!("FSR · {mode}"),
+            };
+            Some((name, render, output))
+        }
+        _ => None,
+    }
+}
+
 fn preset_name(preset: u32) -> String {
     match preset {
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
@@ -1424,6 +1476,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    *FEATURE_MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some((preset_for(quality, ngx.preset), quality, render, output));
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),

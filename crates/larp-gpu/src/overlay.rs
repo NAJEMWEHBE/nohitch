@@ -13,8 +13,13 @@
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
+//!
+//! The performance overlay ([`hud`]) is drawn by the same rasteriser but
+//! shown its own way: translucent, blended over the final picture by a
+//! pass of its own before these panels are copied in.
 
 mod font;
+pub mod hud;
 pub mod perf;
 
 use std::sync::Mutex;
@@ -189,17 +194,39 @@ struct Look {
     row: u32,
     /// A line around the panel.
     border: bool,
+    /// How opaque the panel's ground is (255: wholly); text, bands, bars
+    /// and meters are drawn opaque over it.
+    ground: u8,
+    /// Text at whole pixels, the font's pixels this many across
+    /// (`font::crisp`), with a black outline; `scale` is then half this.
+    /// None: the smoothed glyphs at `scale`, laid by their cover.
+    crisp: Option<u32>,
 }
 
 impl Look {
     /// The settings menu's, at a whole scale.
     fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
+        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true, ground: 255, crisp: None }
     }
 
     /// The corner panel's: closer set, with no line around it.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: false, ground: 255, crisp: None }
+    }
+
+    /// The performance overlay's ([`hud`]): close set, no line around it,
+    /// a ground the picture shows through, and text at whole pixels, the
+    /// font's pixels `k` across, outlined.
+    fn hud(k: u32) -> Look {
+        let k = k.max(1);
+        Look {
+            scale: k as f32 / 2.0,
+            margin: 8,
+            row: 22,
+            border: false,
+            ground: hud::GROUND_ALPHA,
+            crisp: Some(k),
+        }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -262,11 +289,14 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom, and
+/// how opaque each is (straight, not premultiplied; 255 everywhere for a
+/// look whose ground is opaque).
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pixels: Vec<[u8; 3]>,
+    pub(crate) alpha: Vec<u8>,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -280,12 +310,14 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let mut alpha = vec![look.ground; (width * height) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
             if x0 < x1 {
                 pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                alpha[row + x0 as usize..row + x1 as usize].fill(255);
             }
         }
     };
@@ -361,6 +393,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         y += rh;
     }
+    if let Some(k) = look.crisp {
+        crisp_texts(&texts, panel.columns, &look, k, width, height, &mut pixels, &mut alpha);
+        return Picture { width, height, pixels, alpha };
+    }
     for (column, top, big, text, colour) in texts {
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
@@ -397,6 +433,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         pixels[at] = std::array::from_fn(|n| {
                             (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
                         });
+                        let a = f32::from(alpha[at]);
+                        alpha[at] = (a + (255.0 - a) * cover).round() as u8;
                     }
                 }
             }
@@ -406,6 +444,74 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         width,
         height,
         pixels,
+        alpha,
+    }
+}
+
+/// The text of a crisp look ([`Look::crisp`]): each glyph at whole pixels,
+/// the font's pixels `k` across (twice that for a head row's first span),
+/// its top left corner at its place rounded to a pixel. Every glyph's
+/// outline goes down first, then every glyph over the outlines, so that
+/// no outline covers a neighbour's text. The outline is black and opaque,
+/// a pixel wide (two from `k` 4 on), all round the glyph's pixels.
+#[allow(clippy::too_many_arguments)]
+fn crisp_texts(
+    texts: &[(u32, u32, u32, &str, [u8; 3])],
+    columns: u16,
+    look: &Look,
+    k: u32,
+    width: u32,
+    height: u32,
+    pixels: &mut [[u8; 3]],
+    alpha: &mut [u8],
+) {
+    const OUTLINE: [u8; 3] = [0, 0, 0];
+    let ring = if k >= 4 { 2i64 } else { 1 };
+    let mut placed: Vec<(i64, i64, (usize, usize, Vec<bool>), [u8; 3])> = Vec::new();
+    for &(column, top, big, text, colour) in texts {
+        for (i, c) in text.chars().enumerate() {
+            let column = column + i as u32 * big;
+            if column + big > u32::from(columns) {
+                break;
+            }
+            if c == ' ' {
+                continue;
+            }
+            let left = look.margin + column * CELL_W + big;
+            placed.push((i64::from(look.px(left)), i64::from(look.px(top)), font::crisp(c, (k * big) as usize), colour));
+        }
+    }
+    let mut put = |x: i64, y: i64, colour: [u8; 3]| {
+        if (0..i64::from(width)).contains(&x) && (0..i64::from(height)).contains(&y) {
+            let at = (y as u32 * width + x as u32) as usize;
+            pixels[at] = colour;
+            alpha[at] = 255;
+        }
+    };
+    for (x0, y0, (w, h, set), _) in &placed {
+        let set_at = |x: i64, y: i64| {
+            (0..*w as i64).contains(&x) && (0..*h as i64).contains(&y) && set[y as usize * w + x as usize]
+        };
+        for y in -ring..*h as i64 + ring {
+            for x in -ring..*w as i64 + ring {
+                if set_at(x, y) {
+                    continue;
+                }
+                let near = (-ring..=ring).any(|dy| (-ring..=ring).any(|dx| set_at(x + dx, y + dy)));
+                if near {
+                    put(x0 + x, y0 + y, OUTLINE);
+                }
+            }
+        }
+    }
+    for (x0, y0, (w, h, set), colour) in &placed {
+        for y in 0..*h {
+            for x in 0..*w {
+                if set[y * w + x] {
+                    put(x0 + x as i64, y0 + y as i64, *colour);
+                }
+            }
+        }
     }
 }
 
