@@ -558,6 +558,8 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
+    // On 256 bytes; a size that cannot be rounded so is no buffer.
+    let width = size.max(256).checked_next_multiple_of(256)?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
@@ -565,7 +567,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         &host.device,
         crate::heaps::Kind::Card,
         crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
+        width,
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
@@ -576,7 +578,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(256).next_multiple_of(256),
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
