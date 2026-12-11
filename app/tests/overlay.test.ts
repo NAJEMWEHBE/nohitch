@@ -189,6 +189,22 @@ describe('the live preview shows the right lines per level', () => {
     const html = renderToStaticMarkup(createElement(OverlayPreview, { choice: choice({ level: 'detailed' }), targetFps: 60 }));
     expect(html).toMatch(/<div class="kd-ov-line kd-ov-sub"><span class="kd-ov-value">1712×960 → 2560×1440<\/span><\/div>/);
   });
+
+  it('when frame timeline instrumentation is enabled, Detailed draws the top-3 buckets sub-row under CPU', () => {
+    const offLines = overlayPreviewLines(choice({ level: 'detailed' }), 60);
+    expect(offLines.find((l) => l.id === 'cpu')!.sub).toBeUndefined();
+    const onLines = overlayPreviewLines(choice({ level: 'detailed' }), 60, { frameTimeline: true });
+    const sub = onLines.find((l) => l.id === 'cpu')!.sub!;
+    expect(sub).toBe('sub 4.2 · rec 2.8 · xlat 1.3');
+    expect(sub.length).toBeLessThanOrEqual(OVERLAY_DETAILED_COLUMNS);
+    const html = renderToStaticMarkup(
+      createElement(OverlayPreview, { choice: choice({ level: 'detailed' }), targetFps: 60, preview: { frameTimeline: true } })
+    );
+    expect(html).toMatch(/<div class="kd-ov-line kd-ov-sub"><span class="kd-ov-value">sub 4\.2 · rec 2\.8 · xlat 1\.3<\/span><\/div>/);
+    expect(overlayPreviewOptions([['LARP_FRAME_TIMELINE', '1']]).frameTimeline).toBe(true);
+    expect(overlayPreviewOptions([['LARP_CARD_TIMES', '1']]).frameTimeline).toBe(true);
+    expect(overlayPreviewOptions([['LARP_FRAME_TIMELINE', '0']]).frameTimeline).toBeUndefined();
+  });
 });
 
 // The Runtime's strings: hud.rs `panel` (frame generation: `{name} · {base} → {shown} fps`, the
@@ -301,6 +317,16 @@ function caseFigures(line: string): { level: OverlayLevel; items: OverlayItemId[
     else if (key === 'target') figures.target = Number(value);
     else if (key === 'shaders') figures.shaders = [Number(parts[0]), Number(parts[1])];
     else if (key === 'gen') figures.generation = [parts[0], Number(parts[1]), Number(parts[2])];
+    else if (key === 'cpu') figures.cpu = [Number(parts[0]), Number(parts[1])];
+    else if (key === 'cputop') {
+      figures.cpuTop3 = value
+        .split(',')
+        .map((entry) => {
+          const [label, ms] = entry.split('/');
+          return `${label} ${Number(ms).toFixed(1)}`;
+        })
+        .join(' · ');
+    }
     else if (key === 'flash') figures.flash = value as OverlayLevel;
     else throw new Error(`${key} is not a figure`);
   }
