@@ -71,7 +71,7 @@
     "standardCommitReserveGb": 4,
     "lowRamCompileWorkersMax": 4,
     "compileWorkers": { "factor": 0.5, "min": 2, "max": 12 },
-    "subrenderWorkers": { "divisor": 2, "min": 4, "max": 8 }
+    "subrenderWorkers": { "divisor": 2, "min": 5, "max": 8 }
   },
   "defaults": { "ramGb": 16, "logicalCores": 4, "displayHz": 60, "vramGb": 0, "dxrTier": 0 },
   "presentModes": {

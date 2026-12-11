@@ -166,16 +166,16 @@ test('16 GB RAM commit protection: 16 GB -> Low-Commit, 17 GB and 32 GB -> stand
   assert.equal(tiny.lowCommitSafeCompile, true);
 });
 
-test('CPU clamps: 4 cores -> 2 compile / 4 subrender; 2 cores low RAM -> 1 compile; 64 cores -> 12 / 8', () => {
+test('CPU clamps: 4 cores -> 2 compile / 5 subrender (the Runtime takes 5-8); 2 cores low RAM -> 1 compile; 64 cores -> 12 / 8', () => {
   const gpu = { vendor: 'amd', gpuName: 'AMD Radeon RX 7600', vramGb: 8, displayHz: 60, dxrTier: 1.1 };
   const four = recommendHardwareProfile({ ...gpu, ramGb: 32, logicalCores: 4 });
   assert.equal(four.compileWorkersCap, 2);
-  assert.equal(four.subrenderWorkers, 4);
+  assert.equal(four.subrenderWorkers, 5);
   const fourLow = recommendHardwareProfile({ ...gpu, ramGb: 16, logicalCores: 4 });
   assert.equal(fourLow.compileWorkersCap, 2); // min(4, 4/2)
   const two = recommendHardwareProfile({ ...gpu, ramGb: 8, logicalCores: 2 });
   assert.equal(two.compileWorkersCap, 1);
-  assert.equal(two.subrenderWorkers, 4);
+  assert.equal(two.subrenderWorkers, 5);
   const big = recommendHardwareProfile({ ...gpu, ramGb: 128, logicalCores: 64 });
   assert.equal(big.compileWorkersCap, 12);
   assert.equal(big.subrenderWorkers, 8);
@@ -226,7 +226,7 @@ test('invariant sweep across the whole matrix', () => {
             assert.equal(r.sparseUmaEnabled, ramGb <= 16);
             assert.ok(r.compileWorkersCap >= 1 && r.compileWorkersCap <= 12);
             if (ramGb <= 16) assert.ok(r.compileWorkersCap <= 4);
-            assert.ok(r.subrenderWorkers >= 4 && r.subrenderWorkers <= 8);
+            assert.ok(r.subrenderWorkers >= 5 && r.subrenderWorkers <= 8);
             assert.ok(r.targetFps > 0 && r.targetFps <= displayHz);
           }
   assert.equal(n, 9 * 6 * 5 * 8 * 7);

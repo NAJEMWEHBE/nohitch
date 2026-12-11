@@ -94,7 +94,7 @@ function cpuAndMemory(ramGb, cores) {
   const ramReason = lowRam
     ? `${fmtGb(ramGb)} RAM (16 GB or less): Low-Commit Safe Compile, with a ${commitReserveGb} GiB commit reserve, compile workers capped at min(4, cores/2) = ${compileWorkersCap} and sparse tiled-UMA eviction on, so shader compiles cannot run the PC out of memory.`
     : `${fmtGb(ramGb)} RAM: standard compile with a ${commitReserveGb} GiB commit reserve; sparse tiled-UMA eviction is not needed.`;
-  const cpuReason = `${cores} logical cores: ${subrenderWorkers} subrender workers (half the cores, kept between 4 and 8)` +
+  const cpuReason = `${cores} logical cores: ${subrenderWorkers} subrender workers (half the cores, kept between 5 and 8, the range the Runtime accepts)` +
     (lowRam ? `; compile workers set by the low-RAM cap above.` : `, ${compileWorkersCap} compile workers (half the cores, kept between 2 and 12).`);
   return { lowRam, compileWorkersCap, subrenderWorkers, commitReserveGb, ramReason, cpuReason };
 }
