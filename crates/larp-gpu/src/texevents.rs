@@ -4885,3 +4885,81 @@ pub mod mips {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    /// Every upload a drain finds waiting is read once, and the drain goes
+    /// on only when all are read: the submission's copies need every one.
+    #[test]
+    fn a_drain_reads_every_waiting_upload_once_before_it_goes_on() {
+        let reads: Vec<Arc<AtomicUsize>> = (0..64).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        spread(reads.clone(), |n| {
+            std::thread::sleep(Duration::from_millis(1));
+            n.fetch_add(1, SeqCst);
+        });
+        assert!(reads.iter().all(|n| n.load(SeqCst) == 1), "a read was missed or made twice");
+    }
+
+    /// The reads a drain makes run side by side, not one after the other
+    /// on the submitting thread: two reads that each wait for the other to
+    /// be under way both see it. One after the other, the first gives up
+    /// after its five seconds and the test fails.
+    #[test]
+    fn a_drain_reads_uploads_side_by_side() {
+        let under_way = Arc::new(AtomicUsize::new(0));
+        let met = Arc::new(AtomicUsize::new(0));
+        let reads = vec![(under_way.clone(), met.clone()); 2];
+        spread(reads, |(under_way, met)| {
+            under_way.fetch_add(1, SeqCst);
+            let until = Instant::now() + Duration::from_secs(5);
+            while under_way.load(SeqCst) < 2 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            if under_way.load(SeqCst) >= 2 {
+                met.fetch_add(1, SeqCst);
+            }
+        });
+        assert_eq!(met.load(SeqCst), 2, "the drain's reads ran one after the other");
+    }
+
+    /// A read that panics panics on the drain, after the other reads, and
+    /// leaves the kept threads at work for the next drain (a job that
+    /// unwound through a kept thread would leave its caller waiting for
+    /// it for ever).
+    #[test]
+    fn a_read_that_panics_panics_on_the_drain_and_the_next_drain_runs() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let reads: Vec<(u32, Arc<AtomicUsize>)> = (0..8).map(|i| (i, done.clone())).collect();
+        let failed = std::panic::catch_unwind(|| {
+            spread(reads, |(i, done)| {
+                if *i == 3 {
+                    panic!("a read failed (expected by the test)");
+                }
+                done.fetch_add(1, SeqCst);
+            })
+        });
+        assert!(failed.is_err(), "the read's panic was lost");
+        assert_eq!(done.load(SeqCst), 7, "the other reads did not all run");
+        let again: Vec<Arc<AtomicUsize>> = (0..8).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        spread(again.clone(), |n| {
+            n.fetch_add(1, SeqCst);
+        });
+        assert!(again.iter().all(|n| n.load(SeqCst) == 1));
+    }
+
+    /// The frame line's figures of the drains' reads are taken: each call
+    /// says what was counted since the one before.
+    #[test]
+    fn the_drains_work_is_taken_by_the_frame_line() {
+        let _ = drain_work();
+        drained(3, 3 << 20);
+        drain_took(1500);
+        // (No other test reads textures for a drain.)
+        assert_eq!(drain_work(), [3, 3 << 20, 1500]);
+        assert_eq!(drain_work(), [0; 3]);
+    }
+}

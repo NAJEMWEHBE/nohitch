@@ -395,3 +395,44 @@ pub(crate) fn say(why: &str) {
         tracing::warn!("  stall: {line}");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A note's number read back is the note: a variant missing from
+    /// [`Doing::from`]'s table reads as nothing, and the stall report would
+    /// leave that thread out.
+    #[test]
+    fn every_note_reads_back_as_itself() {
+        for what in [
+            Doing::Nothing,
+            Doing::Idle,
+            Doing::GuardsLock,
+            Doing::JournalLock,
+            Doing::ReadingWait,
+            Doing::ChangeWait,
+            Doing::Handler,
+            Doing::CardWait,
+            Doing::LineWait,
+            Doing::WideWait,
+            Doing::PipelineWait,
+            Doing::PipelineMake,
+            Doing::TextureDrain,
+        ] {
+            assert_eq!(Doing::from(what as u32), what);
+        }
+    }
+
+    /// The drain's note is said while it lasts and put back after.
+    #[test]
+    fn a_texture_drain_is_noted_while_it_lasts() {
+        let slot = slot().expect("a slot for the test thread");
+        {
+            let _noted = doing(Doing::TextureDrain, 7);
+            assert_eq!(Doing::from(slot.what.load(Relaxed)), Doing::TextureDrain);
+            assert_eq!(slot.arg.load(Relaxed), 7);
+        }
+        assert_ne!(Doing::from(slot.what.load(Relaxed)), Doing::TextureDrain);
+    }
+}
