@@ -236,6 +236,7 @@ export function describeProfile(p: TuningProfile): string {
     ...(p.presentMode === 'frame_gen_dlss_g' && upscaling ? ['DLSS Frame Generation'] : []),
     `${p.targetFps} FPS target`,
     `${p.compileWorkersCap} compile workers`,
+    `${p.commitReserveGb} GB commit reserve`,
     `${p.subrenderWorkers} sub-render workers`,
   ];
   const purpose = PROFILE_PURPOSE[p.id];

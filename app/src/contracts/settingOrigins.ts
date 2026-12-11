@@ -1,9 +1,11 @@
-import { DRED_MODE_DEFAULT, UPSCALER_QUALITY_DEFAULT } from './launch';
+import { DRED_MODE_DEFAULT, PREWARM_MODE_DEFAULT, UPSCALER_QUALITY_DEFAULT } from './launch';
 import type { TuningProfile } from './telemetry';
 
 /** The launch settings the Runtime reads, one id each (Auto-Detect's setup sheet rows). */
 export type LaunchSettingId =
   | 'compile-workers'
+  | 'commit-reserve'
+  | 'prewarm-mode'
   | 'target-fps'
   | 'upscaler'
   | 'upscaler-quality'
@@ -17,6 +19,8 @@ export const LAUNCH_SETTING_IDS: readonly LaunchSettingId[] = [
   'frame-generation',
   'target-fps',
   'compile-workers',
+  'commit-reserve',
+  'prewarm-mode',
   'subrender-workers',
   'dred',
 ];
@@ -32,6 +36,10 @@ export function launchValue(id: LaunchSettingId, s: SettingsState): string {
   switch (id) {
     case 'compile-workers':
       return String(s.profile.compileWorkersCap);
+    case 'commit-reserve':
+      return String(s.profile.commitReserveGb);
+    case 'prewarm-mode':
+      return s.overrides['shader-prewarm'] ?? PREWARM_MODE_DEFAULT;
     case 'target-fps':
       return String(s.profile.targetFps);
     case 'upscaler':

@@ -545,20 +545,27 @@ test('present mode: Frame Generation first, then the VRR answer, then the vendor
 // DRED, certainty tags, and reasons built from the profile data
 // ---------------------------------------------------------------------------
 
-const CERTAINTY_KEYS = ['upscaler', 'upscalerQuality', 'frameGeneration', 'targetFps', 'compileWorkers', 'subrenderWorkers', 'dred'];
+const CERTAINTY_KEYS = ['upscaler', 'upscalerQuality', 'frameGeneration', 'targetFps', 'compileWorkers', 'commitReserve', 'prewarmMode', 'subrenderWorkers', 'dred'];
 
-test('DRED is off, and every result carries one certainty tag per setting', () => {
+test('DRED is off, prewarmMode is smart, and every result carries one certainty tag per setting', () => {
   for (const over of [{}, EXAMPLE_AMD, EXAMPLE_ARC, EXAMPLE_UNKNOWN]) {
     const r = rec(over);
     assert.equal(r.dred, 'off');
+    assert.equal(r.prewarmMode, 'smart');
     assert.deepEqual(Object.keys(r.certainty).sort(), [...CERTAINTY_KEYS].sort());
     for (const v of Object.values(r.certainty)) assert.match(v, /^(certain|estimate)$/);
     assert.equal(r.certainty.dred, 'certain');
+    assert.equal(r.certainty.commitReserve, 'certain');
+    assert.equal(r.certainty.prewarmMode, 'certain');
     assert.equal(r.certainty.upscalerQuality, 'estimate');
     assert.equal(r.certainty.compileWorkers, 'estimate');
     assert.equal(r.certainty.subrenderWorkers, 'estimate');
     assert.match(r.reason, /DRED off: .*2 to 5%/);
   }
+  assert.equal(rec({ ramGb: undefined }).certainty.commitReserve, 'estimate');
+  assert.equal(rec({ ramGb: 0 }).certainty.commitReserve, 'estimate');
+  assert.equal(rec({ ramGb: 16 }).certainty.commitReserve, 'certain');
+  assert.equal(rec({ ramGb: 32 }).certainty.commitReserve, 'certain');
 });
 
 test('certainty of the upscaler: sure from a name rule, an AMD or Intel vendor or the safe fallback', () => {

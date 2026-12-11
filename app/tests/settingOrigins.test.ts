@@ -12,18 +12,34 @@ import { STOCK_PROFILES } from '../src/contracts/telemetry';
 const base: SettingsState = { profile: { ...STOCK_PROFILES[1] }, overrides: {} };
 
 describe('which launch settings the user set by hand', () => {
-  it('covers exactly the seven settings the Runtime reads', () => {
+  it('covers exactly the nine settings the Runtime reads', () => {
     expect([...LAUNCH_SETTING_IDS].sort()).toEqual(
-      ['compile-workers', 'dred', 'frame-generation', 'subrender-workers', 'target-fps', 'upscaler', 'upscaler-quality'].sort()
+      [
+        'commit-reserve',
+        'compile-workers',
+        'dred',
+        'frame-generation',
+        'prewarm-mode',
+        'subrender-workers',
+        'target-fps',
+        'upscaler',
+        'upscaler-quality',
+      ].sort()
     );
   });
 
   it('names each launch setting that changed, and nothing else', () => {
     const after: SettingsState = {
-      profile: { ...base.profile, compileWorkersCap: 11, targetFps: 75, commitReserveGb: 7 },
-      overrides: { 'upscaler-quality': 'Balanced', 'hdr-mode': 'On' },
+      profile: { ...base.profile, compileWorkersCap: 11, targetFps: 75, commitReserveGb: 7, vramShieldEnabled: false },
+      overrides: { 'upscaler-quality': 'Balanced', 'shader-prewarm': 'Full Pre-warm', 'hdr-mode': 'On' },
     };
-    expect(changedSettings(base, after).sort()).toEqual(['compile-workers', 'target-fps', 'upscaler-quality']);
+    expect(changedSettings(base, after).sort()).toEqual([
+      'commit-reserve',
+      'compile-workers',
+      'prewarm-mode',
+      'target-fps',
+      'upscaler-quality',
+    ]);
   });
 
   it('frame generation counts as one setting, on or off', () => {
@@ -40,9 +56,9 @@ describe('which launch settings the user set by hand', () => {
     expect(markTouched(['subrender-workers'], base, after)).toEqual(['subrender-workers']);
   });
 
-  it('a catalog choice (upscaler quality, DRED) marks its setting', () => {
-    const after: SettingsState = { ...base, overrides: { 'dred-mode': 'Always On (Diag)' } };
-    expect(markTouched(['target-fps'], base, after).sort()).toEqual(['dred', 'target-fps']);
+  it('a catalog choice (upscaler quality, pre-warm mode, DRED) marks its setting', () => {
+    const after: SettingsState = { ...base, overrides: { 'dred-mode': 'Always On (Diag)', 'shader-prewarm': 'On-Demand' } };
+    expect(markTouched(['target-fps'], base, after).sort()).toEqual(['dred', 'prewarm-mode', 'target-fps']);
   });
 
   it('picking another preset is not setting each value by hand', () => {
