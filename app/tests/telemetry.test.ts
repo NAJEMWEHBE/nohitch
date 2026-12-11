@@ -177,6 +177,33 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(low01).toBeLessThan(25);
   });
 
+  it('seeds exact percentile lows and P95 jitter quickly enough for multi-locale App renders', () => {
+    const profile = STOCK_PROFILES[1];
+    const state = createInitialTelemetryState(profile);
+    expect(state.samples.length).toBe(600);
+    const last = state.samples[state.samples.length - 1].frame;
+    expect(last.fps_1pct_low).toBe(computePercentileLowFps(state.historyMs, 0.99));
+    expect(last.fps_01pct_low).toBe(computePercentileLowFps(state.historyMs, 0.999));
+    expect(last.pacing_jitter_ms).toBe(computeP95JitterMs(state.historyMs, profile.targetFrameMs));
+
+    // Spot-check the first kept sample (frame 400 of 1000) and the 54.8 ms stall sample (frame 861 of 1000).
+    for (const sampleIdx of [0, 460, 599]) {
+      const prefixLen = 1000 - state.samples.length + sampleIdx + 1;
+      const prefix = state.historyMs.slice(0, prefixLen);
+      const frame = state.samples[sampleIdx].frame;
+      expect(frame.fps_1pct_low).toBe(computePercentileLowFps(prefix, 0.99));
+      expect(frame.fps_01pct_low).toBe(computePercentileLowFps(prefix, 0.999));
+      expect(frame.pacing_jitter_ms).toBe(computeP95JitterMs(prefix, profile.targetFrameMs));
+    }
+
+    const start = performance.now();
+    for (let i = 0; i < 10; i += 1) {
+      createInitialTelemetryState(profile);
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(500);
+  });
+
   it('shader burst reaches shader_compile_saturation and coalesces consecutive stall frames', () => {
     const state = createInitialTelemetryState(STOCK_PROFILES[1]);
     const before = state.stalls.length;

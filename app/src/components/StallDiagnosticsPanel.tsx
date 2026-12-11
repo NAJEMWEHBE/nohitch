@@ -1,6 +1,7 @@
 import type { StallDiagnostic } from '../contracts/telemetry';
-import { describeCommit } from '../contracts/launch';
 import { formatCpuGpuSplit } from '../contracts/runtimeFeed';
+import { useI18n } from '../i18n/context';
+import { STALL_CATEGORY_KEYS, formatCommit, localizeStall } from '../i18n/formatters';
 
 interface StallDiagnosticsPanelProps {
   stalls: StallDiagnostic[];
@@ -9,44 +10,37 @@ interface StallDiagnosticsPanelProps {
   onInjectStall?: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
 }
 
-const CATEGORY_LABELS: Record<StallDiagnostic['category'], string> = {
-  gpu_hang: 'GPU command stall',
-  shader_compile_saturation: 'Shader compile saturation',
-  dead_hwnd_sleep: 'Display sleep / occluded HWND',
-  commit_budget_exhaustion: 'Commit Budget exhaustion',
-  audio_hle_stall: 'Host CPU / Audio HLE stall',
-  unclassified: 'Long frame (no single cause)',
-};
-
 export function StallDiagnosticsPanel({
   stalls,
   selectedStall,
   onSelectStall,
   onInjectStall,
 }: StallDiagnosticsPanelProps) {
+  const { t } = useI18n();
   const active =
     (selectedStall
       ? (stalls.find((s) => s.incident_id === selectedStall.incident_id) ?? selectedStall)
       : stalls[0]) ?? null;
+  const activeLocalized = active ? localizeStall(active, t) : null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       {onInjectStall ? (
         <div className="kd-panel">
           <div className="kd-panel-head">
-            <h2 className="kd-panel-title">Inject diagnostic scenario (browser dev preview)</h2>
+            <h2 className="kd-panel-title">{t('stalls.injectTitle')}</h2>
             <div className="kd-row-actions">
               <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('gpu')}>
-                GPU spike (56 ms)
+                {t('stalls.injectGpu')}
               </button>
               <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('shader')}>
-                Shader burst (14f)
+                {t('stalls.injectShader')}
               </button>
               <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('commit')}>
-                Commit pressure (6f)
+                {t('stalls.injectCommit')}
               </button>
               <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('sleep')}>
-                Display sleep (4f)
+                {t('stalls.injectSleep')}
               </button>
             </div>
           </div>
@@ -57,75 +51,90 @@ export function StallDiagnosticsPanel({
         <div className="kd-panel">
           <div className={`kd-panel-head ${active ? 'is-alarm' : ''}`}>
             <h2 className="kd-panel-title">
-              {active ? `${active.incident_id} · ${CATEGORY_LABELS[active.category]}` : 'No stalls recorded'}
+              {active ? (
+                <>
+                  <bdi dir="ltr">{active.incident_id}</bdi> · {t(STALL_CATEGORY_KEYS[active.category])}
+                </>
+              ) : (
+                t('stalls.noStallsRecorded')
+              )}
             </h2>
             {active && (
               <span className="kd-status-value is-red">
-                {active.duration_ms.toFixed(1)} ms
+                <bdi dir="ltr">
+                  {active.duration_ms.toFixed(1)} {t('deck.unitMs')}
+                </bdi>
                 {(active.burst_frames ?? 1) > 1
-                  ? ` peak · ${active.burst_frames} frames (${(active.burst_total_ms ?? active.duration_ms).toFixed(0)} ms burst)`
+                  ? t('stalls.burstSuffix', {
+                      frames: active.burst_frames ?? 1,
+                      totalMs: (active.burst_total_ms ?? active.duration_ms).toFixed(0),
+                    })
                   : ''}
               </span>
             )}
           </div>
-          {active ? (
+          {active && activeLocalized ? (
             <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
               <div>
-                <div className="kd-label">Root-cause summary</div>
-                <p style={{ margin: '6px 0 0' }}>{active.summary}</p>
+                <div className="kd-label">{t('stalls.rootCauseSummary')}</div>
+                <p style={{ margin: '6px 0 0' }}>{activeLocalized.summary}</p>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 12 }}>
                 <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
-                  <div className="kd-label">CPU vs GPU frame split</div>
+                  <div className="kd-label">{t('stalls.cpuGpuSplit')}</div>
                   <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
-                    {formatCpuGpuSplit(active.cpu_ms, active.gpu_ms)}
+                    <bdi dir="ltr">
+                      {active.cpu_ms > 0 || active.gpu_ms > 0
+                        ? `${active.cpu_ms} ${t('deck.unitMs')} / ${active.gpu_ms} ${t('deck.unitMs')}`
+                        : formatCpuGpuSplit(active.cpu_ms, active.gpu_ms)}
+                    </bdi>
                   </div>
                 </div>
                 <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
-                  <div className="kd-label">Shader queue depth</div>
+                  <div className="kd-label">{t('stalls.shaderQueueDepth')}</div>
                   <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
-                    {active.shader_queue_depth} pending
+                    {t('stalls.shaderQueuePending', { count: active.shader_queue_depth })}
                   </div>
                 </div>
                 <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
-                  <div className="kd-label">Commit Budget pressure</div>
+                  <div className="kd-label">{t('stalls.commitBudgetPressure')}</div>
                   <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
-                    {describeCommit(active).value}
+                    <bdi dir="ltr">{formatCommit(active, t).value}</bdi>
                   </div>
                 </div>
               </div>
 
               {active.dxgi_code && (
                 <div style={{ border: '1px solid var(--kd-flag-red)', padding: 12, backgroundColor: 'var(--kd-flag-red-wash)' }}>
-                  <div className="kd-label">DXGI status classification</div>
+                  <div className="kd-label">{t('stalls.dxgiClassification')}</div>
                   <div style={{ fontWeight: 600, marginTop: 4 }}>
-                    {active.dxgi_code}: {active.dxgi_meaning}
+                    <bdi dir="ltr">{active.dxgi_code}</bdi>: {activeLocalized.dxgiMeaning}
                   </div>
                 </div>
               )}
 
-              <div style={{ borderLeft: '3px solid var(--kd-kerosene)', paddingLeft: 12 }}>
-                <div className="kd-label">Recommended action</div>
-                <div style={{ marginTop: 4, fontWeight: 600 }}>{active.remediation}</div>
+              <div style={{ borderInlineStart: '3px solid var(--kd-kerosene)', paddingInlineStart: 12 }}>
+                <div className="kd-label">{t('stalls.recommendedAction')}</div>
+                <div style={{ marginTop: 4, fontWeight: 600 }}>{activeLocalized.remediation}</div>
               </div>
             </div>
           ) : (
-            <div className="kd-panel-body">Frame pacing clean. Zero stalls captured in this session.</div>
+            <div className="kd-panel-body">{t('stalls.cleanSessionMessage')}</div>
           )}
         </div>
 
         <div className="kd-panel">
           <div className="kd-panel-head">
-            <h2 className="kd-panel-title">Captured Stall Diagnostics ({stalls.length})</h2>
+            <h2 className="kd-panel-title">{t('stalls.capturedTitle', { count: stalls.length })}</h2>
           </div>
           <div style={{ maxHeight: 360, overflowY: 'auto' }}>
             <table className="kd-table">
               <thead>
                 <tr>
-                  <th>Frame</th>
-                  <th>Duration</th>
-                  <th>Category</th>
+                  <th>{t('stalls.colFrame')}</th>
+                  <th>{t('stalls.colDuration')}</th>
+                  <th>{t('stalls.colCategory')}</th>
                 </tr>
               </thead>
               <tbody>
@@ -136,12 +145,18 @@ export function StallDiagnosticsPanel({
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectStall(stall)}
                   >
-                    <td style={{ fontWeight: 600 }}>#{stall.frame_index}</td>
-                    <td style={{ color: 'var(--kd-flag-red)', fontWeight: 600 }}>
-                      {stall.duration_ms.toFixed(1)} ms
-                      {(stall.burst_frames ?? 1) > 1 ? ` (${stall.burst_frames}f)` : ''}
+                    <td style={{ fontWeight: 600 }}>
+                      <bdi dir="ltr">#{stall.frame_index}</bdi>
                     </td>
-                    <td>{CATEGORY_LABELS[stall.category]}</td>
+                    <td style={{ color: 'var(--kd-flag-red)', fontWeight: 600 }}>
+                      <bdi dir="ltr">
+                        {stall.duration_ms.toFixed(1)} {t('deck.unitMs')}
+                      </bdi>
+                      {(stall.burst_frames ?? 1) > 1
+                        ? t('stalls.burstShortSuffix', { frames: stall.burst_frames ?? 1 })
+                        : ''}
+                    </td>
+                    <td>{t(STALL_CATEGORY_KEYS[stall.category])}</td>
                   </tr>
                 ))}
               </tbody>
