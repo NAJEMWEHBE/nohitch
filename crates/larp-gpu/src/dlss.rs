@@ -598,20 +598,38 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
 }
 
 /// The preset asked for every mode (`LARP_DLSS_PRESET`: a letter or the
-/// number), else none: each mode's default ([`preset_for`]).
+/// number), else none: each mode's default ([`preset_for`]). A value DLSS
+/// does not use is refused with a warning, so the start line never names a
+/// preset that did not run.
 fn preset() -> Option<u32> {
-    asked_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref())
+    let v = std::env::var("LARP_DLSS_PRESET").ok();
+    let asked = asked_preset(v.as_deref());
+    if asked.is_none()
+        && let Some(v) = v.as_deref().filter(|v| !v.trim().is_empty())
+    {
+        tracing::warn!(
+            value = v,
+            "LARP_DLSS_PRESET: not a preset DLSS uses (E, F, J, K, L or M); each mode's default is used"
+        );
+    }
+    asked
 }
+
+/// The presets DLSS still runs (`nvsdk_ngx_defs.h`): E and F (deprecated
+/// but working), J, K, L and M. A to D are removed; G, H, I, N and O
+/// "revert to default behavior".
+const USABLE_PRESETS: [u32; 6] = [5, 6, 10, 11, 12, 13];
 
 fn asked_preset(v: Option<&str>) -> Option<u32> {
     let v = v?.trim();
-    match v.parse::<u32>() {
-        Ok(n) => Some(n),
+    let n = match v.parse::<u32>() {
+        Ok(n) => n,
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
-            _ => None,
+            [c @ b'A'..=b'Z'] => u32::from(c - b'A') + 1,
+            _ => return None,
         },
-    }
+    };
+    USABLE_PRESETS.contains(&n).then_some(n)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -791,6 +809,10 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+    /// This context's dispatches in a row that asked a history reset: one
+    /// count for each context, so a second context that never resets does
+    /// not clear the first one's streak.
+    streak: ResetStreak,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -918,6 +940,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         refused: Mutex::new(None),
         fsr,
+        streak: ResetStreak::new(),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1329,6 +1352,18 @@ impl ResetStreak {
 /// Performance mode" (Guide 3.12; `nvsdk_ngx_defs.h`). The layer hinted M
 /// for every mode before, so Quality, where it renders by default, ran
 /// Performance's model.
+/// Each mode's preset hint, by its PerfQualityValue (`nvsdk_ngx_defs.h`
+/// `NVSDK_NGX_PerfQuality_Value`: MaxPerf 0, Balanced 1, MaxQuality 2,
+/// UltraPerformance 3, UltraQuality 4, DLAA 5).
+const PRESET_HINTS: [(&std::ffi::CStr, i32); 6] = [
+    (c"DLSS.Hint.Render.Preset.DLAA", 5),
+    (c"DLSS.Hint.Render.Preset.Quality", 2),
+    (c"DLSS.Hint.Render.Preset.Balanced", 1),
+    (c"DLSS.Hint.Render.Preset.Performance", 0),
+    (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
+    (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
+];
+
 pub(crate) fn preset_for(quality: i32, asked: Option<u32>) -> u32 {
     asked.unwrap_or(match quality {
         0 => PRESET_M,
@@ -1368,15 +1403,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    // Each mode's hint, by its PerfQualityValue.
-    for (hint, mode) in [
-        (c"DLSS.Hint.Render.Preset.DLAA", 5),
-        (c"DLSS.Hint.Render.Preset.Quality", 2),
-        (c"DLSS.Hint.Render.Preset.Balanced", 1),
-        (c"DLSS.Hint.Render.Preset.Performance", 0),
-        (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
-        (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
-    ] {
+    for (hint, mode) in PRESET_HINTS {
         map.set_u32(hint, preset_for(mode, ngx.preset));
     }
     let mut handle = std::ptr::null_mut();
@@ -1489,13 +1516,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     {
-        static STREAK: ResetStreak = ResetStreak::new();
         static SAID: AtomicBool = AtomicBool::new(false);
-        if STREAK.note(reset) && !SAID.swap(true, Relaxed) {
+        if ctx.streak.note(reset) && !SAID.swap(true, Relaxed) {
             tracing::warn!(
                 dispatches = RESET_STREAK,
+                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
                 "upscaler: the title asked a history reset at every one of its last dispatches; the upscaler keeps \
-                 no history, so edges alias and flicker (said once; LARP_DLSS_RESET=off passes none to DLSS)"
+                 no history, so edges alias and flicker (said once; with DLSS, LARP_DLSS_RESET=off passes none)"
             );
         }
     }
@@ -1855,6 +1882,27 @@ mod mapping_tests {
     }
 
     #[test]
+    fn each_hint_name_carries_its_modes_number() {
+        // NVSDK_NGX_PerfQuality_Value, by the name in each hint: a swapped
+        // number in the table would hint one mode another mode's preset.
+        for (hint, mode) in PRESET_HINTS {
+            let name = hint.to_str().unwrap().rsplit('.').next().unwrap();
+            let expected = match name {
+                "Performance" => 0,
+                "Balanced" => 1,
+                "Quality" => 2,
+                "UltraPerformance" => 3,
+                "UltraQuality" => 4,
+                "DLAA" => 5,
+                other => panic!("unknown hint {other}"),
+            };
+            assert_eq!(mode, expected, "{name}");
+        }
+        let modes: std::collections::BTreeSet<i32> = PRESET_HINTS.iter().map(|(_, m)| *m).collect();
+        assert_eq!(modes.len(), 6, "each mode hinted once");
+    }
+
+    #[test]
     fn the_seen_run_is_quality_and_hints_k() {
         // Render 1712x960 for an output of 2560x1440.
         let quality = perf_quality(1712.0 / 2560.0);
@@ -1870,6 +1918,31 @@ mod mapping_tests {
         assert_eq!(asked_preset(Some("Z")), None);
         assert_eq!(asked_preset(Some("")), None);
         assert_eq!(asked_preset(None), None);
+    }
+
+    #[test]
+    fn a_preset_dlss_no_longer_runs_is_refused() {
+        // Removed (A-D) or falling back to the default (G, H, I, N, O):
+        // naming one would make the start line name a preset that never ran.
+        for v in ["A", "D", "G", "H", "I", "N", "O", "7", "99", "0"] {
+            assert_eq!(asked_preset(Some(v)), None, "{v}");
+        }
+        for (v, n) in [("E", 5), ("F", 6), ("J", 10), ("K", 11), ("L", 12), ("M", 13), ("12", 12)] {
+            assert_eq!(asked_preset(Some(v)), Some(n), "{v}");
+        }
+    }
+
+    #[test]
+    fn each_context_keeps_its_own_reset_streak() {
+        // One context resets every frame, another never: the first one's
+        // streak still reaches the warning.
+        let (resets, steady) = (ResetStreak::new(), ResetStreak::new());
+        let mut warned = false;
+        for _ in 0..RESET_STREAK {
+            warned |= resets.note(true);
+            assert!(!steady.note(false));
+        }
+        assert!(warned);
     }
 
     #[test]
