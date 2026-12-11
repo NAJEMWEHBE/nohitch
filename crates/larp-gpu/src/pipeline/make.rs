@@ -57,24 +57,24 @@ impl<T> Prehydrated<T> {
     }
 
     fn is_present(&self) -> bool {
-        self.present.load(Ordering::Acquire)
+        self.present.load(Ordering::SeqCst)
     }
 
     fn store(&self, value: T, bytes: u64) {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(value);
         self.bytes.store(bytes, Ordering::Relaxed);
-        self.present.store(true, Ordering::Release);
+        self.present.store(true, Ordering::SeqCst);
     }
 
     fn take(&self) -> Option<(T, u64)> {
-        if !self.present.load(Ordering::Acquire) {
+        if !self.present.load(Ordering::SeqCst) {
             return None;
         }
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         let value = slot.take()?;
         let bytes = self.bytes.swap(0, Ordering::Relaxed);
-        self.present.store(false, Ordering::Release);
+        self.present.store(false, Ordering::SeqCst);
         Some((value, bytes))
     }
 }
@@ -231,17 +231,18 @@ impl Pending {
         } else if keep_played {
             // Re-check `asked` under `QUEUE` lock (preserving lock order QUEUE -> prehydrated):
             // if a draw already asked, store directly in `made`; otherwise store in `prehydrated`
-            // so the in-world commit safety valve can safely evict it if still un-drawn.
+            // and re-check `asked` after the SeqCst publication so a draw racing in the gap
+            // between our first check and `prehydrated.store` always promotes to `made`.
             let stored_prehydrated = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                if self.asked.load(Ordering::Acquire) != u64::MAX {
+                if self.asked.load(Ordering::SeqCst) != u64::MAX {
                     let _ = self.made.set(made);
                     false
+                } else if let Some(hp) = made {
+                    self.prehydrated.store(hp, blob_bytes);
+                    !(self.asked.load(Ordering::SeqCst) != u64::MAX && self.promote_prehydrated())
                 } else {
-                    if let Some(hp) = made {
-                        self.prehydrated.store(hp, blob_bytes);
-                    }
-                    true
+                    false
                 }
             };
             KEPT_PLAYED_GFX.fetch_add(1, Ordering::Relaxed);
@@ -644,7 +645,7 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::SeqCst, Ordering::Relaxed).is_ok()
     {
         ensure_played_loaded();
         super::played::note(&p.key);
@@ -657,17 +658,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() && !p.promote_prehydrated() {
         let stood = Instant::now();
         start(p, REQUESTED);
-        let waited = if waits_for_all() {
-            wait_for(p, frame);
-            true
-        } else {
-            let mut waited = wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                waited |= wait_lasting(p, frame);
-            }
-            waited
-        };
-        note_stood(waited, stood.elapsed().as_micros() as u64, p.made.get().is_none());
+        if p.made.get().is_none() && !p.promote_prehydrated() {
+            let waited = if waits_for_all() {
+                wait_for(p, frame);
+                true
+            } else {
+                let mut waited = wait(p, frame);
+                if p.made.get().is_none()
+                    && !p.promote_prehydrated()
+                    && p.lasting()
+                    && p.asked.load(Ordering::Relaxed) == frame
+                {
+                    waited |= wait_lasting(p, frame);
+                }
+                waited
+            };
+            note_stood(waited, stood.elapsed().as_micros() as u64, p.made.get().is_none());
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -836,7 +843,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.promote_prehydrated() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -1144,7 +1151,7 @@ fn until_made(p: &Pending, left: Duration) {
     let _waiter = DoneWaiterGuard::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.promote_prehydrated() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -2372,8 +2379,11 @@ fn pop_work_with_tail<'b>(
         let policy = policy_fn();
         let tb = tail_busy.load(Ordering::Relaxed);
         let gb = warm_gfx_busy.load(Ordering::Relaxed);
-        let allow_tail = policy.allow && tb.saturating_add(gb) < policy.max_workers;
-        let allow_warm_gfx = policy.allow && gb < policy.max_warm_gfx_workers;
+        let total_tail = tb.saturating_add(gb);
+        let allow_tail = policy.allow && total_tail < policy.max_workers;
+        let allow_warm_gfx = policy.allow
+            && gb < policy.max_warm_gfx_workers
+            && total_tail < policy.max_workers.max(policy.max_warm_gfx_workers);
         if let Some((p, pop)) = held.pop_with_tail_limits(allow_tail, allow_warm_gfx) {
             let guard = match pop {
                 TailPop::NonTail => None,
@@ -2989,6 +2999,54 @@ mod tests {
     }
 
     #[test]
+    fn draw_ask_racing_with_prehydrated_store_always_promotes_and_never_hangs() {
+        // Reproduces R1 Important 1: worker checks `asked == MAX`, draw runs `asked` CAS +
+        // `promote_prehydrated()` (finds empty) while state is `MAKING`, then worker stores
+        // into `prehydrated`. Both the worker's post-store `asked` re-check AND the waiter's
+        // retry of `promote_prehydrated()` must promote cleanly into `made` with zero hang.
+        let asked = AtomicU64::new(u64::MAX);
+        let prehydrated = Prehydrated::<u64>::new();
+        let made = OnceLock::<Option<u64>>::new();
+        let promote = || {
+            if let Some((v, _)) = prehydrated.take() {
+                let _ = made.set(Some(v));
+                true
+            } else {
+                false
+            }
+        };
+
+        // 1. Worker sees `asked == MAX` initially.
+        assert_eq!(asked.load(Ordering::SeqCst), u64::MAX);
+        // 2. Draw races in: sets `asked`, tries initial promote (empty), enters wait.
+        assert!(asked.compare_exchange(u64::MAX, 42, Ordering::SeqCst, Ordering::Relaxed).is_ok());
+        assert!(!promote());
+        // 3. Worker stores into `prehydrated` and re-checks `asked` (exact make.rs sequence).
+        prehydrated.store(0x1234, 64 * 1024);
+        let kept_prehydrated = !(asked.load(Ordering::SeqCst) != u64::MAX && promote());
+        assert!(!kept_prehydrated, "worker post-store re-check must promote immediately when draw raced in");
+        assert_eq!(made.get(), Some(&Some(0x1234)));
+        assert!(!prehydrated.is_present());
+
+        // 4. Belt-and-suspenders: even if a value is in `prehydrated` when a waiter loops,
+        // `made.get().is_none() && !promote()` terminates immediately and promotes it.
+        let prehydrated2 = Prehydrated::<u64>::new();
+        let made2 = OnceLock::<Option<u64>>::new();
+        prehydrated2.store(0x5678, 32 * 1024);
+        let promote2 = || {
+            if let Some((v, _)) = prehydrated2.take() {
+                let _ = made2.set(Some(v));
+                true
+            } else {
+                false
+            }
+        };
+        assert!(made2.get().is_none());
+        assert!(promote2(), "waiter retry of promote_prehydrated must promote and exit wait loop");
+        assert_eq!(made2.get(), Some(&Some(0x5678)));
+    }
+
+    #[test]
     fn queue_pops_warm_played_compute_then_warm_played_graphics_then_unplayed_tail() {
         let vs_unplayed = super::super::shader("vertex", b"w5-gfx-unplayed");
         let vs_warm_played = super::super::shader("vertex", b"w5-gfx-warm-played");
@@ -3440,6 +3498,52 @@ mod tests {
             );
             assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
             assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn inworld_mixed_tail_and_warm_gfx_never_exceed_tail_max_workers() {
+        // Reproduces R1 Important 2: when in-world (`max_workers = 2, max_warm_gfx_workers = 2`)
+        // and BOTH general `TAIL` and `TAIL_WARM_GFX` items are queued, combined active workers
+        // (`tail_busy + warm_gfx_busy`) must never exceed `TAIL_MAX_WORKERS` (2).
+        use std::sync::Barrier;
+        const THREADS: usize = 8;
+        for _round in 0..4 {
+            let q = Mutex::new(Queue::new());
+            let cv = Condvar::new();
+            let tail_busy = AtomicUsize::new(0);
+            let warm_gfx_busy = AtomicUsize::new(0);
+            let peak_total = AtomicUsize::new(0);
+            for i in 0..THREADS {
+                let p = Arc::new(Pending::new(Vec::new(), None));
+                let prio = if i % 2 == 0 { TAIL } else { TAIL_WARM_GFX };
+                q.lock().unwrap().push(&p, prio);
+            }
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let policy = || tail_policy(false, false, true, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, normal_prio) =
+                            pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
+                        assert!(!normal_prio);
+                        assert!(guard.is_some());
+                        let total = tail_busy.load(Ordering::Relaxed) + warm_gfx_busy.load(Ordering::Relaxed);
+                        peak_total.fetch_max(total, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(25));
+                        drop(guard);
+                        cv.notify_all();
+                    });
+                }
+            });
+            let peak = peak_total.load(Ordering::Relaxed);
+            assert!(
+                peak <= TAIL_MAX_WORKERS,
+                "{peak} combined in-world tail + warm_gfx workers ran at once (cap {TAIL_MAX_WORKERS})"
+            );
+            assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+            assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
         }
     }
 
