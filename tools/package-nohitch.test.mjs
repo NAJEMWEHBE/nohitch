@@ -179,6 +179,44 @@ test('the packager calls no command Windows PowerShell loads from a script modul
   }
 });
 
+/** The 8.3 short form of a folder (the same string back where the drive keeps no short names). */
+function shortFolder(dir) {
+  const res = spawnSync(
+    PS_EXE,
+    ['-NoProfile', '-NonInteractive', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($args[0]).ShortPath', dir],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  return (res.stdout || '').trim() || dir;
+}
+
+// CI's temp folder comes as an 8.3 short path (a RUNNER~1 part), while
+// the files listed under it come back in their long form: entry names cut at
+// the short path's length came out as "NoHitch-x-win64/n64/LICENSE".
+// Drives without 8.3 names (most dev PCs) can't run the test below, so this
+// guard keeps the packager off length-cut paths everywhere.
+test('the packager builds relative paths from names, never by cutting at a root\'s length', () => {
+  const text = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  assert.ok(!/\.Substring\(/.test(text), 'package-nohitch.ps1 cuts a path with .Substring(');
+});
+
+test('entry names stay right when the package is built under an 8.3 short path', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t);
+  const short = shortFolder(inputs.root);
+  if (short.toLowerCase() === inputs.root.toLowerCase()) {
+    t.skip('this drive keeps no 8.3 short names');
+    return;
+  }
+  const args = inputs.args.map((a) => (a.startsWith(inputs.root) ? short + a.slice(inputs.root.length) : a));
+  const res = runPackager(args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  assert.ok(zip.has(`${PACKAGE}/nohitch-runtime.exe`), [...zip.keys()].join('\n'));
+  assert.ok(zip.has(`${PACKAGE}/shader-replace/a.dxil`), [...zip.keys()].join('\n'));
+  const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
+  assert.match(sums, new RegExp(`^${sha256(inputs.sdlBytes)}  SDL3\\.dll$`, 'm'), sums);
+  assert.match(sums, /^[0-9a-f]{64} {2}shader-replace\/a\.dxil$/m, sums);
+});
+
 test('packaging fails, and writes no zip, without assets/bindings.ini', { skip: !IS_WINDOWS }, (t) => {
   const inputs = makeInputs(t, { bindings: false });
   const res = runPackager(inputs.args);
