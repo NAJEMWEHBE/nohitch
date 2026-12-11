@@ -134,6 +134,22 @@ fn rows(c: char) -> [u8; HEIGHT] {
     out
 }
 
+/// The font's rows of `c` above its baseline (its capitals' and figures'
+/// height); the rest are its descender's.
+pub(crate) const ABOVE: usize = 7;
+
+/// Whether `c` has pixels below the baseline (g, j, p, q, y, the comma).
+pub(crate) fn descends(c: char) -> bool {
+    rows(c)[ABOVE..].iter().any(|&r| r != 0)
+}
+
+/// The font's columns before `c`'s first pixel (0 for most; 1 for "1");
+/// 0 for a glyph with none (the space).
+pub(crate) fn lead(c: char) -> usize {
+    let any = rows(c).iter().fold(0u8, |all, &r| all | r);
+    if any == 0 { 0 } else { any.leading_zeros() as usize - (8 - WIDTH) }
+}
+
 /// The glyph of `c` smoothed to twice its size: `2 * HEIGHT` rows of
 /// `2 * WIDTH` pixels, true where set.
 pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {

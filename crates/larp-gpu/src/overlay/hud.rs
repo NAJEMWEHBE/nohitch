@@ -19,10 +19,14 @@
 //!   title's rate to the rate shown) and the overlay's own cost.
 //! - **Custom**: the Detailed items named in the setting.
 //!
-//! Every panel is as wide as its widest row, with the same margin all
-//! round ([`fit`]): the FPS level's is the number and "fps", never
-//! narrower than "00 fps", so it changes width only when the rate gains or
-//! loses a digit past two.
+//! Every panel is as wide as its widest row ([`fit`]): the FPS level's is
+//! the number and "fps", never narrower than "00 fps", so it changes width
+//! only when the rate gains or loses a digit past two. Its ground is the
+//! same distance from its text's ink on all four sides (`super::ink_frame`:
+//! from the first glyph's first pixel, the capitals' top, the baseline or
+//! the descenders' foot). A panel that grew keeps its width until the
+//! narrower one has fitted for two seconds ([`Steady`]), so a rate about
+//! 100 does not change it at every refresh.
 //!
 //! Settings, read once at start (the Control Deck sends them):
 //! `LARP_OVERLAY=off|fps|simple|detailed|custom:<item,item,...>` (FPS if
@@ -997,10 +1001,23 @@ pub struct Drawn {
 /// Draws `panel` with the font's pixels `k` across (graph row `graph`, if
 /// any, left clear for the strip), from nothing ([`Drawer::draw`]).
 pub fn draw(panel: &Panel, graph: Option<usize>, k: u32) -> Drawn {
+    draw_at_least(panel, graph, k, 0)
+}
+
+/// [`draw`], the picture `least` wide at least before scaling ([`width`]
+/// gives a panel's own), the space past its text at the right.
+pub fn draw_at_least(panel: &Panel, graph: Option<usize>, k: u32, least: u32) -> Drawn {
     let mut drawer = Drawer::default();
-    let drawn = drawer.draw(panel, graph, k);
+    let drawn = drawer.draw_at_least(panel, graph, k, least);
     drop(drawer);
     Arc::unwrap_or_clone(drawn)
+}
+
+/// A panel's own width before scaling (the font's pixels across at 2 are
+/// the same number of the picture's): its text's ink and the margin on
+/// either side.
+pub fn width(panel: &Panel) -> u32 {
+    super::frame(panel, &Look::hud(2, 0)).w
 }
 
 /// A glyph at one size, ready to lay: the runs of its pixels and of its
@@ -1063,18 +1080,25 @@ pub(crate) struct Drawer {
     /// By character, the font's pixels across (`k`) and the glyph's size
     /// (1, or 2 for a head row's first span).
     glyphs: std::collections::HashMap<(char, u32, u32), Tile>,
-    last: Option<(Panel, Option<usize>, u32, Arc<Drawn>)>,
+    /// The last panel, its graph's row, the font's pixels across, where it
+    /// stood in its picture, and the picture.
+    last: Option<(Panel, Option<usize>, u32, super::Frame, Arc<Drawn>)>,
     /// Rows drawn by the last [`Drawer::draw`] (the rest were kept).
     pub(crate) rows_drawn: usize,
 }
 
 impl Drawer {
     /// [`draw`]: `panel` at `k`; where the last panel had the same rows
-    /// (bands) at the same size, only the rows whose text changed are drawn
-    /// anew over a copy of its picture.
+    /// (bands) at the same size and place, only the rows whose text changed
+    /// are drawn anew over a copy of its picture.
     pub(crate) fn draw(&mut self, panel: &Panel, graph: Option<usize>, k: u32) -> Arc<Drawn> {
+        self.draw_at_least(panel, graph, k, 0)
+    }
+
+    /// [`Drawer::draw`], `least` wide at least ([`draw_at_least`]).
+    pub(crate) fn draw_at_least(&mut self, panel: &Panel, graph: Option<usize>, k: u32, least: u32) -> Arc<Drawn> {
         let k = k.max(1);
-        let look = Look::hud(k);
+        let look = Look::hud(k, least);
         let supported = |band: &Band| match band {
             Band::Plain | Band::Head | Band::Title => true,
             Band::Bars(bars) => bars.is_empty(),
@@ -1083,20 +1107,21 @@ impl Drawer {
         if !panel.rows.iter().all(|r| supported(&r.band)) {
             self.last = None;
             self.rows_drawn = panel.rows.len();
-            return Arc::new(draw_plainly(panel, graph, k));
+            return Arc::new(draw_plainly_at_least(panel, graph, k, least));
         }
-        let (w, h) = super::size(panel, &look);
-        let (width, height) = (look.px(w).max(1), look.px(h).max(1));
+        let frame = super::frame(panel, &look);
+        let (width, height) = (look.px(frame.w).max(1), look.px(frame.h).max(1));
         let mut tops = Vec::with_capacity(panel.rows.len());
-        let mut y = super::top(panel, &look);
+        let mut y = frame.y;
         for row in &panel.rows {
             tops.push(y);
             y += super::row_height(&row.band, &look);
         }
         let Drawer { glyphs, last, rows_drawn } = self;
-        let kept = last.as_ref().filter(|(p, g, lk, d)| {
+        let kept = last.as_ref().filter(|(p, g, lk, lf, d)| {
             *lk == k
                 && *g == graph
+                && *lf == frame
                 && p.columns == panel.columns
                 && p.rows.len() == panel.rows.len()
                 && p.rows.iter().zip(&panel.rows).all(|(a, b)| a.band == b.band)
@@ -1104,7 +1129,7 @@ impl Drawer {
         });
         let ground = texel(GROUND, GROUND_ALPHA);
         let (mut image, kept_rows) = match kept {
-            Some((p, _, _, d)) => (d.image.clone(), Some(&p.rows)),
+            Some((p, _, _, _, d)) => (d.image.clone(), Some(&p.rows)),
             None => {
                 let mut image = Image::blank(width, height);
                 image.texels.fill(ground);
@@ -1174,7 +1199,7 @@ impl Drawer {
                     if c == ' ' {
                         continue;
                     }
-                    let left = look.margin + column * super::CELL_W + big;
+                    let left = frame.x + column * super::CELL_W + big;
                     let key = (c, k, big);
                     glyphs.entry(key).or_insert_with(|| Tile::new(c, (k * big) as usize, ring));
                     placed.push((look.px(left) as i32, look.px(at) as i32, key, colour));
@@ -1189,7 +1214,7 @@ impl Drawer {
         }
         let rect = graph.map(|index| {
             let rh = super::row_height(&panel.rows[index].band, &look);
-            let (x0, x1) = (look.px(look.margin), look.px(w - look.margin));
+            let (x0, x1) = (look.px(frame.left), look.px(frame.right));
             let (y0, y1) = (look.px(tops[index]), look.px(tops[index] + rh).min(height));
             (x0, y0, x1 - x0, y1 - y0)
         });
@@ -1197,7 +1222,7 @@ impl Drawer {
             fill(&mut image, x, y, x + w, y + h, 0);
         }
         let drawn = Arc::new(Drawn { image, graph: rect });
-        *last = Some((panel.clone(), graph, k, drawn.clone()));
+        *last = Some((panel.clone(), graph, k, frame, drawn.clone()));
         drawn
     }
 }
@@ -1206,20 +1231,25 @@ impl Drawer {
 /// module's raster at the overlay's look, every pixel made anew (what
 /// [`Drawer`] must draw; it draws a panel with rows it does not know so).
 pub(crate) fn draw_plainly(panel: &Panel, graph: Option<usize>, k: u32) -> Drawn {
-    let look = Look::hud(k);
+    draw_plainly_at_least(panel, graph, k, 0)
+}
+
+/// [`draw_plainly`], `least` wide at least ([`draw_at_least`]).
+pub(crate) fn draw_plainly_at_least(panel: &Panel, graph: Option<usize>, k: u32, least: u32) -> Drawn {
+    let look = Look::hud(k, least);
     let picture = super::raster(panel, look);
     let mut image = Image::blank(picture.width, picture.height);
     for (i, (&c, &a)) in picture.pixels.iter().zip(&picture.alpha).enumerate() {
         image.texels[i] = texel(c, a);
     }
     let rect = graph.map(|index| {
-        let mut y = super::top(panel, &look);
+        let frame = super::frame(panel, &look);
+        let mut y = frame.y;
         for row in &panel.rows[..index] {
             y += super::row_height(&row.band, &look);
         }
         let h = super::row_height(&panel.rows[index].band, &look);
-        let (w, _) = super::size(panel, &look);
-        let (x0, x1) = (look.px(look.margin), look.px(w - look.margin));
+        let (x0, x1) = (look.px(frame.left), look.px(frame.right));
         let (y0, y1) = (look.px(y), look.px(y + h).min(picture.height));
         (x0, y0, x1 - x0, y1 - y0)
     });
@@ -1729,11 +1759,52 @@ fn run() {
     }
 }
 
+/// How long a narrower panel must have fitted, at every refresh, before
+/// the panel is drawn narrower.
+pub const NARROWER_AFTER: Duration = Duration::from_secs(2);
+
+/// The panel's width, held so that a figure that comes and goes across a
+/// digit (a rate about 100) does not change it at every refresh: wider at
+/// once, narrower only once the narrower width has fitted for
+/// [`NARROWER_AFTER`] in a row. Another level starts anew.
+#[derive(Debug, Default)]
+pub struct Steady {
+    level: Option<Level>,
+    /// The widths of the refreshes before scaling, each with when it began
+    /// (the refresh before had another), oldest first: a width goes once
+    /// the one after it began [`NARROWER_AFTER`] ago.
+    seen: VecDeque<(Instant, u32)>,
+}
+
+impl Steady {
+    /// The width to draw at `now` a panel of `level` whose own width is
+    /// `own`: the widest of the widths not yet gone, `own` among them.
+    pub fn width(&mut self, level: Level, own: u32, now: Instant) -> u32 {
+        if self.level != Some(level) {
+            self.seen.clear();
+            self.level = Some(level);
+        }
+        if self.seen.back().is_none_or(|&(_, w)| w != own) {
+            self.seen.push_back((now, own));
+        }
+        while self.seen.len() > 1 && now.saturating_duration_since(self.seen[1].0) >= NARROWER_AFTER {
+            self.seen.pop_front();
+        }
+        self.seen.iter().map(|&(_, w)| w).max().unwrap_or(own)
+    }
+
+    /// Forgets the widths seen (the overlay on again after Off).
+    pub fn forget(&mut self) {
+        self.seen.clear();
+    }
+}
+
 /// What the overlay's thread keeps from one panel to the next.
 #[derive(Default)]
 struct Maker {
     number: u64,
     drawer: Drawer,
+    steady: Steady,
     shaders: ShaderLine,
     /// Pipelines made so far, by when (the last second's), for their rate.
     made: VecDeque<(Instant, u64)>,
@@ -1770,7 +1841,8 @@ impl Maker {
             return;
         };
         let k = pixels_across();
-        let drawn = self.drawer.draw(&panel, graph, k);
+        let least = self.steady.width(level, width(&panel), now);
+        let drawn = self.drawer.draw_at_least(&panel, graph, k, least);
         self.number += 1;
         *lock(&BODY) = Some(Arc::new(Body { number: self.number, drawn, k }));
     }
@@ -1886,6 +1958,7 @@ impl Maker {
             self.made.clear();
             self.presents.clear();
             self.cost.clear();
+            self.steady.forget();
         }
     }
 }
