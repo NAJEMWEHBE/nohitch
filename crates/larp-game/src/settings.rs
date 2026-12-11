@@ -249,6 +249,21 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
+    // Under DLSS, how the title's FidelityFX values reach DLSS can be
+    // changed for an A/B in the game by variables read once at start,
+    // not offered in the menu (`larp_gpu::dlss` `Feed`); unset, each is as
+    // NVIDIA's and AMD's documents give it:
+    // - LARP_DLSS_JITTER_SIGN: a factor on the jitter offset, one for both
+    //   axes or "x,y" ("-1,1" flips x; 0.5 and 2 as in NVIDIA's jitter
+    //   debugging). LARP_DLSS_JITTER=negate, the older switch, is "-1".
+    // - LARP_DLSS_MV_SCALE: factors on the motion-vector scale ("1,-1"
+    //   flips y, "-1" reverses the vectors).
+    // - LARP_DLSS_MV_JITTERED, LARP_DLSS_AUTO_EXPOSURE: on or off, in place
+    //   of the title's context flag.
+    // - LARP_DLSS_RESET=off: none of the title's history resets reach DLSS.
+    // - LARP_DLSS_PRESET: one preset (a letter or its number) for every
+    //   mode; unset, NVIDIA's default for each (K; M at performance, L at
+    //   ultra performance).
     Setting {
         key: "upscaler",
         page: Page::Picture,

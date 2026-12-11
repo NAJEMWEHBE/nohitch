@@ -1346,6 +1346,17 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// [`view`] of a slot's words already read whole ([`read_record`]`::<8>`):
+/// a caller that reads a slot once for its record and its view reads the
+/// same 32 bytes for both, with one pass through the slot's stripe.
+pub(crate) fn view_of(words: &[u32; 8]) -> Option<View> {
+    let [tag, i, generation, ..] = *words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    view_at(i, generation)
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {
@@ -1374,7 +1385,13 @@ pub(crate) struct Record {
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     // (The handle is a view's descriptor slot the title passes back, 32
     // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
+    staged_of(&read_record::<8>(handle))
+}
+
+/// [`staged_record`] of a slot's words already read whole
+/// ([`read_record`]`::<8>`).
+pub(crate) fn staged_of(words: &[u32; 8]) -> Option<Record> {
+    let [tag, i, generation, a, b, c, d, e] = *words;
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
@@ -1723,3 +1740,42 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    /// A slot's 32 bytes, at a 32-byte boundary as a heap's slots are.
+    #[repr(C, align(32))]
+    struct Slot([u32; 8]);
+
+    #[test]
+    fn staged_of_is_the_record_a_slot_read_gives() {
+        let table_view = [VIEW_TAG, 7, 3, 11, 12, 13, 14, 15];
+        let slot = Slot(table_view);
+        let read = staged_record(std::ptr::from_ref(&slot) as u64).expect("a table view's record");
+        let of = staged_of(&table_view).expect("the same record from the words");
+        assert_eq!((read.i, read.generation, read.carried), (of.i, of.generation, of.carried));
+        assert_eq!((of.i, of.generation, of.carried), (7, 3, [11, 12, 13, 14, 15]));
+        // The words a read of the slot through its stripe gives are its bytes.
+        assert_eq!(read_record::<8>(std::ptr::from_ref(&slot) as u64), table_view);
+    }
+
+    #[test]
+    fn staged_of_refuses_what_staged_record_refuses() {
+        // No record of ours.
+        assert!(staged_of(&[0, 7, 3, 0, 0, 0, 0, 0]).is_none());
+        // A constant buffer view's record: those name host memory of the draw's own.
+        assert!(staged_of(&[VIEW_TAG, 7, CONSTANT << KIND_SHIFT, 0, 0, 0, 0, 0]).is_none());
+        // A placed view and a mip handle's are staged ones.
+        assert!(staged_of(&[VIEW_TAG, 7, PLACED << KIND_SHIFT, 0, 0, 0, 0, 0]).is_some());
+        assert!(staged_of(&[VIEW_TAG, 7, MIP << KIND_SHIFT, 0, 0, 0, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn view_of_needs_our_tag() {
+        assert!(view_of(&[0, 0, 1, 0, 0, 0, 0, 0]).is_none());
+        let slot = Slot([0x1234, 0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(view(std::ptr::from_ref(&slot) as u64).is_none(), view_of(&slot.0).is_none());
+    }
+}
