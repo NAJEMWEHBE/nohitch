@@ -550,6 +550,43 @@ mod win32_dxgi {
             i_mode_num: u32,
             lp_dev_mode: *mut DevModeW,
         ) -> i32;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfoExW) -> i32;
+    }
+
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: [i32; 4],
+        rc_work: [i32; 4],
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    /// The GDI name (for example `\\.\DISPLAY1`) of the primary monitor.
+    fn primary_gdi_name() -> Option<[u16; 32]> {
+        let mut info = MonitorInfoExW {
+            cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+            rc_monitor: [0; 4],
+            rc_work: [0; 4],
+            dw_flags: 0,
+            sz_device: [0; 32],
+        };
+        // SAFETY: the point is passed by value; the info struct is sized in cb_size and lives
+        // for the call.
+        let ok = unsafe {
+            let monitor = MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0
+        };
+        ok.then_some(info.sz_device)
     }
 
     type CreateDxgiFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
@@ -686,8 +723,13 @@ mod win32_dxgi {
             }
         }
 
-        // 2. Fallback for headless/Optimus dGPUs where displays hang off the iGPU.
-        query_devmode_hz(ptr::null()).unwrap_or(60.0)
+        // 2. Fallback for headless/Optimus dGPUs where displays hang off the iGPU: the primary
+        // monitor, exact rate first (59.94 stays 59.94), then its whole-Hz display mode.
+        let mode_hz = query_devmode_hz(ptr::null());
+        if let Some(hz) = primary_gdi_name().and_then(|name| query_exact_hz(&name, mode_hz)) {
+            return hz;
+        }
+        mode_hz.unwrap_or(60.0)
     }
 
     /// The exact refresh rate of the active display path shown on `gdi_name` (for example
@@ -738,7 +780,10 @@ mod win32_dxgi {
             let len = source.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(32);
             if &source.viewGdiDeviceName[..len] == wanted {
                 let rate = path.targetInfo.refreshRate;
-                return refresh_from_rational(rate.Numerator, rate.Denominator, mode_hz);
+                // A cloned display has one path per target: try the next if this one disagrees.
+                if let Some(hz) = refresh_from_rational(rate.Numerator, rate.Denominator, mode_hz) {
+                    return Some(hz);
+                }
             }
         }
         None
