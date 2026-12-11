@@ -85,6 +85,13 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
+    /// The highest graphics queue fence value signalled behind an inline
+    /// buffer copy (`heapfeed` / `small_send`), and the value `copy_queue` has
+    /// waited for so far ([`Host::copies_behind_inline`]). Used once on the
+    /// transition from graphics-only inline mode to copy-queue mode when
+    /// compute first runs.
+    inline_copy_at: std::sync::atomic::AtomicU64,
+    copy_waited_inline: std::sync::atomic::AtomicU64,
     /// The copy queue: copies from upload memory into buffers in the
     /// card's memory, run beside the host queues ([`Host::copy_send`]); its
     /// fence, signalled behind each send.
@@ -337,14 +344,18 @@ fn parse_heap_copy_queue(val: Option<&std::ffi::OsStr>) -> bool {
     val.is_some_and(|v| v == "1")
 }
 
-/// `LARP_HEAP_COPY_QUEUE=1`: restores the legacy dedicated copy-queue path for
-/// fed-heap and small buffer uploads (for A/B comparison).
-fn heap_copy_queue_forced() -> bool {
+/// `LARP_HEAP_COPY_QUEUE=1`: full rollback to the legacy upload path (dedicated
+/// copy queue, direct `Staging` announcements without CPU scratch coalescing,
+/// and immediate `object_send` submission timing, for A/B comparison).
+pub(crate) fn heap_copy_queue_forced() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
     *FORCED.get_or_init(|| {
         let on = parse_heap_copy_queue(std::env::var_os("LARP_HEAP_COPY_QUEUE").as_deref());
         if on {
-            tracing::info!("buffer uploads: dedicated copy queue forced (LARP_HEAP_COPY_QUEUE=1)");
+            tracing::info!(
+                "heapfeed and buffer uploads: full legacy rollback enabled (LARP_HEAP_COPY_QUEUE=1: copy queue, \
+                 direct staging, immediate object_send)"
+            );
         }
         on
     })
@@ -354,11 +365,12 @@ fn heap_copy_queue_forced() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BufferCopyRoute {
     /// Record into a direct list with an enhanced global barrier and prepend
-    /// directly to `lists` in the submission's `ExecuteCommandLists` batch.
+    /// directly to `lists` in the submission's `ExecuteCommandLists` batch
+    /// (or submit ahead of `card_before` when `CARD_COPIES` are present).
     InlineBatch,
     /// Record into a direct list with an enhanced global barrier and submit on
-    /// `GRAPHICS` right before `sends_signal` (eliminates the copy-queue wait
-    /// on `GRAPHICS` while letting async `COMPUTE` wait only for the copies).
+    /// `GRAPHICS` ahead of `card_before` and `lists` (synchronous graphics-only
+    /// submissions so `timing()` `firsts` slices stay intact).
     InlineBeforeSends,
     /// Send to the dedicated copy queue (`Host::copy_send`), with
     /// `behind_copies` inserting a cross-queue fence wait before `lists`.
@@ -366,15 +378,20 @@ enum BufferCopyRoute {
 }
 
 /// Decides how buffer uploads are routed for a submission.
+///
+/// Once the compute queue has been used (`compute_ever_used`), every queue
+/// (both `GRAPHICS` and `COMPUTE`) routes buffer uploads to the dedicated copy
+/// queue so there is one writer per destination buffer and async compute is
+/// never serialised behind graphics `sends_at`.
 fn route_buffer_copies(
     copy_queue_forced: bool,
     queue: usize,
     late: bool,
     compute_ever_used: bool,
 ) -> BufferCopyRoute {
-    if copy_queue_forced || queue != crate::queues::GRAPHICS {
+    if copy_queue_forced || compute_ever_used || queue != crate::queues::GRAPHICS {
         BufferCopyRoute::CopyQueue
-    } else if late && !compute_ever_used {
+    } else if late {
         BufferCopyRoute::InlineBatch
     } else {
         BufferCopyRoute::InlineBeforeSends
@@ -385,6 +402,9 @@ fn route_buffer_copies(
 /// recorded at submission start (before `layouts_submitted` updates layouts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ObjectSendRoute {
+    /// Submit immediately at submission start (legacy pre-PR-#44 behaviour,
+    /// restored by `LARP_HEAP_COPY_QUEUE=1`).
+    Immediate,
     /// Prepend directly to `lists` in the submission's `ExecuteCommandLists`.
     BatchIntoLists,
     /// Submit on `GRAPHICS` right before `sends_signal` (after CPU submission
@@ -394,11 +414,102 @@ enum ObjectSendRoute {
 }
 
 /// Decides how `Host::object_send`'s closed command list is submitted.
-fn route_object_send(queue: usize, late: bool, compute_ever_used: bool) -> ObjectSendRoute {
-    if queue == crate::queues::GRAPHICS && late && !compute_ever_used {
+fn route_object_send(
+    copy_queue_forced: bool,
+    queue: usize,
+    late: bool,
+    compute_ever_used: bool,
+) -> ObjectSendRoute {
+    if copy_queue_forced {
+        ObjectSendRoute::Immediate
+    } else if queue == crate::queues::GRAPHICS && late && !compute_ever_used {
         ObjectSendRoute::BatchIntoLists
     } else {
         ObjectSendRoute::SubmitBeforeSends
+    }
+}
+
+/// Inputs governing how inline buffer copies, `card_before` (`CARD_COPIES`),
+/// deferred `object_send`, and `behind_copies` are ordered inside
+/// [`Host::submit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubmitSendPlanInput {
+    copy_route: BufferCopyRoute,
+    object_route: ObjectSendRoute,
+    has_inline_copies: bool,
+    has_card_copies: bool,
+    has_pending_objects: bool,
+}
+
+/// Ordered operations executed by [`Host::submit`] around `card_before` and
+/// list submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitSendStep {
+    BehindCopiesGraphics,
+    SubmitInlineCopiesAhead,
+    CardBefore,
+    SubmitPendingObjectsAhead,
+    BatchPendingObjectsIntoLists,
+    BatchInlineCopiesIntoLists,
+    SendsSignal,
+    BehindCopiesQueue,
+    ExecuteLists,
+}
+
+/// Plans the exact execution order around `card_before` and list submission:
+/// - Inline buffer copies (`small_send`, `heapfeed::send`) always execute on
+///   `GRAPHICS` BEFORE `card_before` whenever `CARD_COPIES` are present (or in
+///   `InlineBeforeSends` sync mode), so `CARD_COPIES` never read stale bytes or
+///   get overwritten by older inline copies.
+/// - `behind_copies(GRAPHICS)` always precedes any ahead graphics list so prior
+///   copy-queue writes finish first.
+/// - On the graphics-only pipelined hot path without `CARD_COPIES`, inline
+///   copies and `object_send` stay batched into `lists`.
+fn plan_submit_sends(input: SubmitSendPlanInput) -> Vec<SubmitSendStep> {
+    let mut steps = Vec::with_capacity(8);
+    let inline_ahead = input.has_inline_copies
+        && (input.copy_route == BufferCopyRoute::InlineBeforeSends
+            || (input.copy_route == BufferCopyRoute::InlineBatch && input.has_card_copies));
+    let inline_batched =
+        input.has_inline_copies && input.copy_route == BufferCopyRoute::InlineBatch && !input.has_card_copies;
+    let objects_ahead = input.has_pending_objects && input.object_route == ObjectSendRoute::SubmitBeforeSends;
+    let objects_batched = input.has_pending_objects && input.object_route == ObjectSendRoute::BatchIntoLists;
+
+    if inline_ahead {
+        steps.push(SubmitSendStep::BehindCopiesGraphics);
+        steps.push(SubmitSendStep::SubmitInlineCopiesAhead);
+    }
+    steps.push(SubmitSendStep::CardBefore);
+    if objects_ahead {
+        steps.push(SubmitSendStep::BehindCopiesGraphics);
+        steps.push(SubmitSendStep::SubmitPendingObjectsAhead);
+    }
+    if objects_batched {
+        steps.push(SubmitSendStep::BatchPendingObjectsIntoLists);
+    }
+    if inline_batched {
+        steps.push(SubmitSendStep::BatchInlineCopiesIntoLists);
+    }
+    steps.push(SubmitSendStep::SendsSignal);
+    steps.push(SubmitSendStep::BehindCopiesQueue);
+    steps.push(SubmitSendStep::ExecuteLists);
+    steps
+}
+
+/// Whether a [`Host::copy_send`] batch writes destinations that prior
+/// graphics-inline buffer copies may have touched (fed heap, buffer objects,
+/// taken buffers), requiring `copy_queue` to wait once on `fences[GRAPHICS]` at
+/// `inline_copy_at` on the transition from graphics-only inline mode to
+/// copy-queue mode.
+fn copy_send_needs_inline_wait(
+    classes: impl IntoIterator<Item = CopyClass>,
+    inline_copy_at: u64,
+    copy_waited_inline: u64,
+) -> Option<u64> {
+    if inline_copy_at > copy_waited_inline && classes.into_iter().any(|c| !matches!(c, CopyClass::Pieces)) {
+        Some(inline_copy_at)
+    } else {
+        None
     }
 }
 
@@ -1648,6 +1759,8 @@ fn create() -> windows::core::Result<Host> {
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
+            inline_copy_at: std::sync::atomic::AtomicU64::new(0),
+            copy_waited_inline: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -6643,6 +6756,28 @@ impl Host {
         }
     }
 
+    /// Ensures `copy_queue` waits once on `fences[GRAPHICS]` for any prior
+    /// graphics-inline buffer copies before writing the fed heap, buffer
+    /// objects, or taken buffers on `copy_queue` (transition when async compute
+    /// first activates).
+    fn copies_behind_inline(&self, copies: &[CopyUp]) {
+        let inline_at = self.inline_copy_at.load(Ordering::Acquire);
+        let waited = self.copy_waited_inline.load(Ordering::Relaxed);
+        let Some(value) = copy_send_needs_inline_wait(copies.iter().map(|c| c.class), inline_at, waited) else {
+            return;
+        };
+        self.copy_waited_inline.store(value, Ordering::Relaxed);
+        // SAFETY: a plain query.
+        if unsafe { self.fences[crate::queues::GRAPHICS].GetCompletedValue() } >= value {
+            return;
+        }
+        // SAFETY: our copy queue and graphics fence, at a value already
+        // signalled on the graphics queue by an earlier submission.
+        if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[crate::queues::GRAPHICS], value) } {
+            fail(format_args!("the copy queue could not be told to wait for prior inline graphics copies ({e})"));
+        }
+    }
+
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in the order given, which is the order
     /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
@@ -6661,6 +6796,7 @@ impl Host {
         if copies.is_empty() {
             return 0;
         }
+        self.copies_behind_inline(copies);
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
         let runs = copy_runs(&places);
         let lists = runs.len();
@@ -7082,6 +7218,11 @@ impl Host {
         if uploads.is_empty() {
             return None;
         }
+        if route == ObjectSendRoute::Immediate {
+            self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
+                uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
+            });
+        }
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut texture_keys = Vec::with_capacity(uploads.len());
@@ -7105,8 +7246,8 @@ impl Host {
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
-        let closed: windows::core::Result<ID3D12CommandList> = unsafe {
-            (|| -> windows::core::Result<ID3D12CommandList> {
+        let closed: windows::core::Result<Option<ID3D12CommandList>> = unsafe {
+            (|| -> windows::core::Result<Option<ID3D12CommandList>> {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
@@ -7124,28 +7265,45 @@ impl Host {
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
-                if batch_into_lists {
-                    crate::cardzones::layer_close(&list);
-                    crate::cardzones::layer_front(&list, queue);
-                } else {
-                    crate::cardzones::layer_close_deferred(&list);
+                match route {
+                    ObjectSendRoute::Immediate => {
+                        crate::cardzones::layer_close(&list);
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            list.Close()?;
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })?;
+                        Ok(None)
+                    }
+                    ObjectSendRoute::BatchIntoLists => {
+                        crate::cardzones::layer_close(&list);
+                        crate::cardzones::layer_front(&list, queue);
+                        crate::submitzones::host(|| list.Close())?;
+                        Ok(Some(list.cast()?))
+                    }
+                    ObjectSendRoute::SubmitBeforeSends => {
+                        crate::cardzones::layer_close_deferred(&list);
+                        crate::submitzones::host(|| list.Close())?;
+                        Ok(Some(list.cast()?))
+                    }
                 }
-                crate::submitzones::host(|| list.Close())?;
-                list.cast()
             })()
         };
         let cmd = match closed {
             Ok(cmd) => cmd,
-            Err(e) => fail(format_args!("the texture events' uploads into texture objects could not be recorded ({e})")),
+            Err(e) => fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})")),
         };
         let raw = list.as_raw() as usize;
         keep_small(number, (lease, list), Vec::new());
+        if route == ObjectSendRoute::Immediate {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
         }
-        Some(PendingObjectSend { cmd, raw, texture_keys })
+        cmd.map(|cmd| PendingObjectSend { cmd, raw, texture_keys })
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -9127,8 +9285,9 @@ impl Host {
         // (`crate::texevents`, the video planes): recorded here so layout
         // bracketing sees pre-submission layouts, then submitted with the
         // submission's lists or right before `sends_signal`.
+        let copy_queue_forced = heap_copy_queue_forced();
         let compute_ever_used = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0;
-        let object_route = route_object_send(queue, late, compute_ever_used);
+        let object_route = route_object_send(copy_queue_forced, queue, late, compute_ever_used);
         let pending_objects = self.object_send(this_submission, object_route, queue);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -9352,7 +9511,7 @@ impl Host {
         // Route buffer uploads (taken buffers, buffer objects, fed heap) inline
         // on the graphics queue by default, or to the copy queue on compute /
         // when `LARP_HEAP_COPY_QUEUE=1`.
-        let copy_route = route_buffer_copies(heap_copy_queue_forced(), queue, late, compute_ever_used);
+        let copy_route = route_buffer_copies(copy_queue_forced, queue, late, compute_ever_used);
         let mut inline_copies: Vec<CopyUp> = Vec::new();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
@@ -9371,54 +9530,85 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
-        crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
-        let batch_copies = copy_route == BufferCopyRoute::InlineBatch;
-        let inline_copy_list = if !inline_copies.is_empty() {
-            self.record_inline_copies(this_submission, &inline_copies, batch_copies, queue)
-        } else {
-            None
-        };
+        let has_card_copies = CARD_COPIES.with(|c| !c.borrow().is_empty());
+        let send_plan = plan_submit_sends(SubmitSendPlanInput {
+            copy_route,
+            object_route,
+            has_inline_copies: !inline_copies.is_empty(),
+            has_card_copies,
+            has_pending_objects: pending_objects.is_some(),
+        });
+        let mut card: Option<CardPlan> = None;
+        let mut pending_objects = pending_objects;
         let mut batch_prefix: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
-        let mut ahead_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
-        let mut ahead_raws: Vec<usize> = Vec::with_capacity(2);
-        if let Some(pending) = pending_objects {
-            if object_route == ObjectSendRoute::BatchIntoLists {
-                batch_prefix.push(Some(pending.cmd));
-            } else {
-                self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
-                    pending.texture_keys.iter().any(|k| t.textures.contains_key(k))
-                });
-                ahead_raws.push(pending.raw);
-                ahead_lists.push(Some(pending.cmd));
+        let mut batched_sends = false;
+        let mut inline_submitted_ahead = false;
+        let mut inline_batched = false;
+        for step in send_plan {
+            match step {
+                SubmitSendStep::BehindCopiesGraphics => {
+                    self.behind_copies(crate::queues::GRAPHICS);
+                }
+                SubmitSendStep::SubmitInlineCopiesAhead => {
+                    if let Some((raw, cmd)) = self.record_inline_copies(this_submission, &inline_copies, false, queue) {
+                        self.sends_made.store(true, Ordering::Relaxed);
+                        crate::cardzones::layers_sending(&[raw], self);
+                        // SAFETY: closed command list of ours on our graphics queue; its
+                        // allocator and buffers are held until `this_submission` finishes.
+                        crate::submitzones::host(|| unsafe {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd)]);
+                        });
+                        self.card_sent(crate::queues::GRAPHICS);
+                        inline_submitted_ahead = true;
+                    }
+                }
+                SubmitSendStep::CardBefore => {
+                    crate::submitzones::to(crate::submitzones::Place::CardBefore);
+                    card = self.card_before(runs, flown);
+                    if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
+                        lists.push(Some(check));
+                    }
+                }
+                SubmitSendStep::SubmitPendingObjectsAhead => {
+                    if let Some(pending) = pending_objects.take() {
+                        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
+                            pending.texture_keys.iter().any(|k| t.textures.contains_key(k))
+                        });
+                        crate::cardzones::layers_sending(&[pending.raw], self);
+                        // SAFETY: closed command list of ours on our graphics queue; its
+                        // allocator and textures are held until `this_submission` finishes.
+                        crate::submitzones::host(|| unsafe {
+                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(pending.cmd)]);
+                        });
+                        self.card_sent(crate::queues::GRAPHICS);
+                    }
+                }
+                SubmitSendStep::BatchPendingObjectsIntoLists => {
+                    if let Some(pending) = pending_objects.take() {
+                        batch_prefix.push(Some(pending.cmd));
+                    }
+                }
+                SubmitSendStep::BatchInlineCopiesIntoLists => {
+                    if let Some((_, cmd)) = self.record_inline_copies(this_submission, &inline_copies, true, queue) {
+                        batch_prefix.push(Some(cmd));
+                        inline_batched = true;
+                    }
+                }
+                SubmitSendStep::SendsSignal => {
+                    batched_sends = !batch_prefix.is_empty();
+                    if batched_sends {
+                        prepend_lists(std::mem::take(&mut batch_prefix), &mut lists, &mut ends, &mut firsts);
+                    }
+                    // Keep `late || queue == COMPUTE` so sync compute submissions
+                    // (PR #53) also observe graphics sends via `sends_at`.
+                    self.sends_signal(&mut submitted, late || queue == crate::queues::COMPUTE);
+                    if inline_submitted_ahead && (late || queue == crate::queues::COMPUTE) {
+                        self.inline_copy_at.fetch_max(self.sends_at.load(Ordering::Acquire), Ordering::Release);
+                    }
+                }
+                SubmitSendStep::BehindCopiesQueue | SubmitSendStep::ExecuteLists => {}
             }
         }
-        if let Some((raw, cmd)) = inline_copy_list {
-            if batch_copies {
-                batch_prefix.push(Some(cmd));
-            } else {
-                self.sends_made.store(true, Ordering::Relaxed);
-                ahead_raws.push(raw);
-                ahead_lists.push(Some(cmd));
-            }
-        }
-        if !ahead_lists.is_empty() {
-            crate::cardzones::layers_sending(&ahead_raws, self);
-            // SAFETY: closed command lists of ours on our graphics queue; their
-            // allocators and resources are held until `this_submission` finishes.
-            crate::submitzones::host(|| unsafe {
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&ahead_lists);
-            });
-            self.card_sent(crate::queues::GRAPHICS);
-        }
-        let batched_sends = !batch_prefix.is_empty();
-        if batched_sends {
-            prepend_lists(batch_prefix, &mut lists, &mut ends, &mut firsts);
-        }
-        self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -9466,9 +9656,13 @@ impl Host {
             };
             if batched_sends {
                 // Ensure any subsequent compute submission waits behind our
-                // batched graphics sends even if compute had not been used yet.
+                // batched graphics sends even if compute had not been used yet,
+                // and record the fence for `copy_queue` transition ordering.
                 let first_mark = marks.first().copied().unwrap_or(fence);
                 self.sends_at.fetch_max(first_mark, Ordering::Release);
+                if inline_batched {
+                    self.inline_copy_at.fetch_max(first_mark, Ordering::Release);
+                }
             }
             let SentRanges { back, closed, backs, writes } = sent_ranges(runs, &groups_of, &marks, fence);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
@@ -15191,11 +15385,11 @@ mod per_draw_tests {
         // Default (not forced) on GRAPHICS:
         // - late + no compute ever used => InlineBatch (prepended directly into lists)
         assert_eq!(route_buffer_copies(false, GRAPHICS, true, false), BufferCopyRoute::InlineBatch);
-        // - late + compute used => InlineBeforeSends (still inline on GRAPHICS, zero copy-queue wait!)
-        assert_eq!(route_buffer_copies(false, GRAPHICS, true, true), BufferCopyRoute::InlineBeforeSends);
-        // - sync (!late) => InlineBeforeSends (preserves timing() firsts slices)
+        // - sync (!late) + no compute ever used => InlineBeforeSends (preserves timing() firsts slices)
         assert_eq!(route_buffer_copies(false, GRAPHICS, false, false), BufferCopyRoute::InlineBeforeSends);
-        assert_eq!(route_buffer_copies(false, GRAPHICS, false, true), BufferCopyRoute::InlineBeforeSends);
+        // - once compute is in use => CopyQueue on GRAPHICS too (single writer, no async-compute stall)
+        assert_eq!(route_buffer_copies(false, GRAPHICS, true, true), BufferCopyRoute::CopyQueue);
+        assert_eq!(route_buffer_copies(false, GRAPHICS, false, true), BufferCopyRoute::CopyQueue);
 
         // COMPUTE queue always uses CopyQueue so compute does not stall on GRAPHICS.
         assert_eq!(route_buffer_copies(false, COMPUTE, true, false), BufferCopyRoute::CopyQueue);
@@ -15212,11 +15406,164 @@ mod per_draw_tests {
     fn object_send_routing_batches_into_lists_when_graphics_late_without_compute() {
         use crate::queues::{COMPUTE, GRAPHICS};
 
-        assert_eq!(route_object_send(GRAPHICS, true, false), ObjectSendRoute::BatchIntoLists);
-        assert_eq!(route_object_send(GRAPHICS, true, true), ObjectSendRoute::SubmitBeforeSends);
-        assert_eq!(route_object_send(GRAPHICS, false, false), ObjectSendRoute::SubmitBeforeSends);
-        assert_eq!(route_object_send(COMPUTE, true, false), ObjectSendRoute::SubmitBeforeSends);
-        assert_eq!(route_object_send(COMPUTE, true, true), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(false, GRAPHICS, true, false), ObjectSendRoute::BatchIntoLists);
+        assert_eq!(route_object_send(false, GRAPHICS, true, true), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(false, GRAPHICS, false, false), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(false, COMPUTE, true, false), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(false, COMPUTE, true, true), ObjectSendRoute::SubmitBeforeSends);
+    }
+
+    #[test]
+    fn probe_44_inline_copies_must_submit_before_card_before() {
+        // Finding 1 (CRITICAL): when CARD_COPIES exist in card_before, inline
+        // buffer copies (small_send / heapfeed::send) MUST execute on GRAPHICS
+        // BEFORE card_before runs — for BOTH InlineBatch and InlineBeforeSends —
+        // so CARD_COPIES never read stale bytes or get overwritten later.
+        for (copy_route, object_route) in [
+            (BufferCopyRoute::InlineBatch, ObjectSendRoute::BatchIntoLists),
+            (BufferCopyRoute::InlineBeforeSends, ObjectSendRoute::SubmitBeforeSends),
+        ] {
+            let steps = plan_submit_sends(SubmitSendPlanInput {
+                copy_route,
+                object_route,
+                has_inline_copies: true,
+                has_card_copies: true,
+                has_pending_objects: true,
+            });
+            let inline_pos = steps
+                .iter()
+                .position(|&s| s == SubmitSendStep::SubmitInlineCopiesAhead)
+                .expect("inline copies must submit ahead of card_before when CARD_COPIES exist");
+            let card_pos = steps
+                .iter()
+                .position(|&s| s == SubmitSendStep::CardBefore)
+                .expect("card_before step must be planned");
+            assert!(
+                inline_pos < card_pos,
+                "inline copies ({inline_pos}) must submit before card_before ({card_pos}) for {copy_route:?}: {steps:?}"
+            );
+            assert!(
+                !steps.contains(&SubmitSendStep::BatchInlineCopiesIntoLists),
+                "inline copies must not also be deferred into lists after card_before: {steps:?}"
+            );
+        }
+
+        // Hot path without CARD_COPIES: InlineBatch still batches into lists.
+        let hot = plan_submit_sends(SubmitSendPlanInput {
+            copy_route: BufferCopyRoute::InlineBatch,
+            object_route: ObjectSendRoute::BatchIntoLists,
+            has_inline_copies: true,
+            has_card_copies: false,
+            has_pending_objects: true,
+        });
+        assert!(hot.contains(&SubmitSendStep::BatchInlineCopiesIntoLists), "hot path should keep InlineBatch: {hot:?}");
+        assert!(!hot.contains(&SubmitSendStep::SubmitInlineCopiesAhead));
+    }
+
+    #[test]
+    fn probe_44_mixed_graphics_inline_and_compute_copy_queue_must_order_fed_heap_writes() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+
+        // Finding 2 (CRITICAL): once compute_ever_used is true, BOTH GRAPHICS and
+        // COMPUTE must use one writer per destination (CopyQueue), never mixing
+        // graphics-inline writes with copy_queue writes.
+        for late in [true, false] {
+            let gfx = route_buffer_copies(false, GRAPHICS, late, true);
+            let cmp = route_buffer_copies(false, COMPUTE, late, true);
+            assert_eq!(gfx, BufferCopyRoute::CopyQueue, "GRAPHICS (late={late}) must use CopyQueue once compute is used");
+            assert_eq!(cmp, BufferCopyRoute::CopyQueue, "COMPUTE (late={late}) must use CopyQueue");
+            assert_eq!(gfx, cmp, "GRAPHICS and COMPUTE must share one writer route once compute is used");
+        }
+
+        // Ahead graphics lists must always be preceded by behind_copies(GRAPHICS).
+        let with_inline_ahead = plan_submit_sends(SubmitSendPlanInput {
+            copy_route: BufferCopyRoute::InlineBeforeSends,
+            object_route: ObjectSendRoute::SubmitBeforeSends,
+            has_inline_copies: true,
+            has_card_copies: false,
+            has_pending_objects: true,
+        });
+        let inline_pos = with_inline_ahead
+            .iter()
+            .position(|&s| s == SubmitSendStep::SubmitInlineCopiesAhead)
+            .expect("inline ahead expected");
+        assert!(
+            with_inline_ahead[..inline_pos].contains(&SubmitSendStep::BehindCopiesGraphics),
+            "behind_copies(GRAPHICS) must run before SubmitInlineCopiesAhead: {with_inline_ahead:?}"
+        );
+        let obj_pos = with_inline_ahead
+            .iter()
+            .position(|&s| s == SubmitSendStep::SubmitPendingObjectsAhead)
+            .expect("pending objects ahead expected");
+        assert!(
+            with_inline_ahead[..obj_pos].contains(&SubmitSendStep::BehindCopiesGraphics),
+            "behind_copies(GRAPHICS) must run before SubmitPendingObjectsAhead: {with_inline_ahead:?}"
+        );
+
+        let only_objects_ahead = plan_submit_sends(SubmitSendPlanInput {
+            copy_route: BufferCopyRoute::CopyQueue,
+            object_route: ObjectSendRoute::SubmitBeforeSends,
+            has_inline_copies: false,
+            has_card_copies: false,
+            has_pending_objects: true,
+        });
+        let obj_only_pos = only_objects_ahead
+            .iter()
+            .position(|&s| s == SubmitSendStep::SubmitPendingObjectsAhead)
+            .expect("pending objects ahead expected");
+        assert!(
+            only_objects_ahead[..obj_only_pos].contains(&SubmitSendStep::BehindCopiesGraphics),
+            "behind_copies(GRAPHICS) must run before deferred object_send ahead list: {only_objects_ahead:?}"
+        );
+
+        // Transition from earlier graphics-inline writes to first CopyQueue write:
+        // copy_send must wait on fences[GRAPHICS] at inline_copy_at for Heap/Object/Taken,
+        // never for Pieces-only, and never again once waited.
+        assert_eq!(copy_send_needs_inline_wait([CopyClass::Heap], 7, 0), Some(7));
+        assert_eq!(copy_send_needs_inline_wait([CopyClass::Taken], 7, 0), Some(7));
+        assert_eq!(copy_send_needs_inline_wait([CopyClass::Object], 7, 0), Some(7));
+        assert_eq!(copy_send_needs_inline_wait([CopyClass::Pieces], 7, 0), None);
+        assert_eq!(copy_send_needs_inline_wait([CopyClass::Heap], 7, 7), None);
+        assert_eq!(copy_send_needs_inline_wait([CopyClass::Heap], 0, 0), None);
+    }
+
+    #[test]
+    fn probe_44_inline_before_sends_starves_async_compute_behind_graphics() {
+        use crate::queues::GRAPHICS;
+
+        // Finding 3 (HIGH): when compute_ever_used is true, GRAPHICS must NOT use
+        // InlineBeforeSends (which bumps sends_at on fences[GRAPHICS] and stalls
+        // async COMPUTE behind pipelined graphics passes).
+        assert_ne!(
+            route_buffer_copies(false, GRAPHICS, true, true),
+            BufferCopyRoute::InlineBeforeSends,
+            "GRAPHICS with compute active must not use InlineBeforeSends (serializes async compute on sends_at)"
+        );
+        assert_eq!(route_buffer_copies(false, GRAPHICS, true, true), BufferCopyRoute::CopyQueue);
+        assert_eq!(route_buffer_copies(false, GRAPHICS, false, true), BufferCopyRoute::CopyQueue);
+    }
+
+    #[test]
+    fn probe_44_heap_copy_queue_env_must_fully_rollback_object_send() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+
+        // Finding 4 (MEDIUM): LARP_HEAP_COPY_QUEUE=1 must be a full rollback,
+        // restoring Immediate object_send submission timing as well as CopyQueue.
+        for queue in [GRAPHICS, COMPUTE] {
+            for late in [true, false] {
+                for compute_ever_used in [true, false] {
+                    assert_eq!(
+                        route_buffer_copies(true, queue, late, compute_ever_used),
+                        BufferCopyRoute::CopyQueue
+                    );
+                    assert_eq!(
+                        route_object_send(true, queue, late, compute_ever_used),
+                        ObjectSendRoute::Immediate,
+                        "LARP_HEAP_COPY_QUEUE=1 must restore Immediate object_send (queue={queue}, late={late}, compute={compute_ever_used})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
