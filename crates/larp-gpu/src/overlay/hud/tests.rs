@@ -1126,6 +1126,17 @@ fn case_figures(line: &str) -> (Level, Items, Figures) {
                 let name: &'static str = Box::leak(parts[0].to_owned().into_boxed_str());
                 f.generation = Some((name, number(parts[1]), parts[2].parse().expect("multiple")));
             }
+            "cpu" => f.cpu = Some([number(parts[0]), number(parts[1])]),
+            "cputop" => {
+                let items: Vec<String> = value
+                    .split(',')
+                    .map(|entry| {
+                        let (label, ms) = entry.split_once('/').unwrap_or_else(|| panic!("`{entry}` is not label/ms"));
+                        format!("{label} {:.1}", number(ms))
+                    })
+                    .collect();
+                f.cpu_top3 = Some(items.join(" · "));
+            }
             "flash" => {
                 let levels = [Level::Fps, Level::Simple, Level::Detailed, Level::Custom];
                 f.flash = Some(*levels.iter().find(|l| l.name().eq_ignore_ascii_case(value)).expect("a level's name"));
