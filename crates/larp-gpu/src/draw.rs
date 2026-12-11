@@ -2128,6 +2128,9 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
+        if list.is_compute() {
+            return;
+        }
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2381,6 +2384,9 @@ impl State {
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
+        if list.is_compute() {
+            return;
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -2703,6 +2709,9 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if list.is_compute() {
+            return false;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -3838,6 +3847,9 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if list.has_needs_direct_retry() {
             return;
         }
         let asked = [x, y, z];
@@ -6442,6 +6454,9 @@ impl State {
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        if list.has_needs_direct_retry() {
+            return false;
+        }
         if !ran {
             why("prepare failed");
             return false;
@@ -6975,8 +6990,9 @@ fn readable(
                 // reads the memory as it is.
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
+                    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    list.uses(this, copy, if list.is_compute() { NON_PIXEL_SHADER_RESOURCE } else { SHADER_READ });
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -7138,30 +7154,47 @@ impl CastUse {
     }
 }
 
-/// Fixed-function state, straight onto the host list.
+/// Fixed-function state, straight onto the host list (no-ops on `COMPUTE`
+/// lists, where graphics state commands make `Close()` fail with `E_INVALIDARG`;
+/// `State` retains the values for `State::replay` if promoted to `DIRECT`).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
+    // SAFETY: an open direct list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
@@ -7170,7 +7203,56 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // The list's `ID3D12GraphicsCommandList7` interface, kept with it, is also its
         // `ID3D12GraphicsCommandList1`: no `QueryInterface` (and its AddRef and Release)
         // at every call, which came at every draw that set the bounds.
-        // SAFETY: an open list on a device that supports depth bounds.
+        // SAFETY: an open direct list on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_state_setters_are_safe_on_compute_list() {
+        let Some((_device, _alloc, list)) = HostList::test_compute_list() else {
+            return;
+        };
+        let mut state = State::default();
+        let vp = [D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 64.0,
+            Height: 64.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }];
+        let sc = [RECT { left: 0, top: 0, right: 64, bottom: 64 }];
+        let factor = [1.0f32, 0.5, 0.25, 1.0];
+
+        state.set_topology(&list, 4);
+        state.set_targets(&list, &[], 0);
+        state.targets_viewed(&list);
+        state.set_viewports(&list, &vp);
+        state.set_scissors(&list, &sc);
+        state.set_blend_factor(&list, Some(&factor));
+        state.set_stencil_ref(&list, 7);
+        state.set_depth_bounds(&list, 0.0, 1.0);
+        state.set_again(&list);
+        assert!(!state.prepare_for(&list, false, false));
+
+        // State must still be recorded for replay if promoted to DIRECT later.
+        assert!(state.topology_set);
+        assert_eq!(state.topology, 4);
+        assert_eq!(state.viewports.len(), 1);
+        assert_eq!(state.scissors.len(), 1);
+        assert_eq!(state.blend, Some(factor));
+        assert_eq!(state.stencil, Some(7));
+        assert_eq!(state.depth_bounds, Some([0.0, 1.0]));
+
+        // Closing the real D3D12 COMPUTE command list must succeed (no E_INVALIDARG
+        // from recording graphics-only commands onto a compute list).
+        // SAFETY: an open command list created for this test.
+        let closed = unsafe { list.list.Close() };
+        assert!(closed.is_ok(), "COMPUTE command list Close() failed after graphics state setters: {closed:?}");
     }
 }

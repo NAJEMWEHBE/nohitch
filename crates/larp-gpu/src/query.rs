@@ -282,6 +282,10 @@ impl Queries {
 
     /// Ends the open segment, if any: its count goes to every open query.
     fn end_segment(&mut self, list: &crate::host::HostList) {
+        if list.is_compute() {
+            self.segment = None;
+            return;
+        }
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         list.flush_barriers();
@@ -299,6 +303,12 @@ impl Queries {
     /// Begins a segment for the open queries, if there are any.
     fn begin_segment(&mut self, list: &crate::host::HostList) {
         if self.open.is_empty() {
+            return;
+        }
+        if list.is_compute() {
+            for q in &mut self.open {
+                q.lost = true;
+            }
             return;
         }
         let slot = self.used;
@@ -562,6 +572,9 @@ pub(crate) fn close(list: &crate::host::HostList) {
         count(C_OPEN_AT_CLOSE, 1);
         list.defer_write(o.answers.answer(o.index) as *mut u8, crate::queue::Written::Own(OLD), 8);
     }
+    if list.is_compute() {
+        return;
+    }
     let used = q.used;
     for (i, chunk) in q.chunks.iter().enumerate() {
         let from = i as u32 * CHUNK;
@@ -713,4 +726,81 @@ pub(crate) fn report(frames: f64) {
         per(C_DRAWS_DROPPED),
         if shown.is_empty() { "none".to_owned() } else { shown.join(", ") },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn occlusion_queries_are_safe_on_compute_list() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Some((device, _alloc, list)) = crate::host::HostList::test_compute_list() else {
+            return;
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        let mut back: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(CHUNK) * 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: plain D3D12 object creation on the test device.
+        unsafe {
+            device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: CHUNK, NodeMask: 0 },
+                    &mut heap,
+                )
+                .unwrap();
+            device
+                .CreateCommittedResource(
+                    &readback,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+            back.as_ref().unwrap().Map(0, None, Some(&mut data)).unwrap();
+        }
+        let answers = Arc::new(Answers {
+            words: vec![[AtomicU64::new(OLD), AtomicU64::new(0)]].into_boxed_slice(),
+        });
+        {
+            let mut q = list.queries().state();
+            q.chunks.push(Chunk { heap: heap.unwrap(), back: back.unwrap(), data: data.cast() });
+            q.open.push(Open {
+                answers,
+                index: 0,
+                draws: 0,
+                recorded: 0,
+                slots: Vec::new(),
+                fresh: true,
+                segments: 0,
+                cut: false,
+                lost: false,
+            });
+            q.begin_segment(&list);
+            q.end_segment(&list);
+        }
+        close(&list);
+
+        // SAFETY: an open compute command list created for this test.
+        let closed = unsafe { list.list.Close() };
+        assert!(
+            closed.is_ok(),
+            "COMPUTE command list Close() failed after occlusion query calls: {closed:?}"
+        );
+    }
 }

@@ -207,7 +207,17 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
-/// The list behind submission `number` of `runs` that copies each texture
+/// Copy-back work recorded behind a submission: `inline` runs on the
+/// submission's own host queue right after its lists; `on_graphics` runs on
+/// `queues[GRAPHICS]` ordered behind `queues[COMPUTE]` whenever a compute
+/// submission writes a readback texture currently in a graphics-only or
+/// `DIRECT_QUEUE_*` layout (so copy-back bracket transitions are never dropped).
+pub(crate) struct Behind {
+    pub(crate) inline: Option<ID3D12CommandList>,
+    pub(crate) on_graphics: Option<crate::host::Small>,
+}
+
+/// The list(s) behind submission `number` of `runs` that copy each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
 /// readback objects' ranges they wrote (`readbacks`), leaving each texture
@@ -221,7 +231,7 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<Behind> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
@@ -231,45 +241,88 @@ pub(crate) fn behind(
         return None;
     }
     let frame = crate::frame::current();
-    // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
-        }
-    }
-    // Behind the runs' lists each is in the layouts they leave it in
-    // (`crate::host` applied them as it took the lists): taken to where a
-    // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
-    for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
-        }
-        to.extend(there);
-        from.extend(back);
-    }
     let compute = last.is_compute();
-    let list = last.record_behind(|list| {
-        // The textures are live (the runs and the work hold them).
-        crate::barriers::record_textures_for(list, &to, compute);
-        buffers::record(list, &kept);
-        crate::barriers::record_textures_for(list, &from, compute);
-        readbacks::record(list, &buffer_copies);
-    });
-    let Some(list) = list else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        return None;
-    };
-    readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+    let mut inline_kept = Vec::new();
+    let mut direct_kept = Vec::new();
+    for item in kept {
+        let layouts: Vec<u32> = item.1.layouts().into_iter().map(|(_, layout)| layout).collect();
+        if copyback_needs_direct(compute, &layouts) {
+            direct_kept.push(item);
+        } else {
+            inline_kept.push(item);
+        }
     }
-    Some(list)
+
+    let collect_brackets = |items: &[(_, Arc<HostTexture>)], for_compute: bool, moved: &mut Vec<usize>| {
+        let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
+        for (_, copy) in items {
+            if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
+                sources.push(copy);
+            }
+        }
+        let mut to = Vec::new();
+        let mut from = Vec::new();
+        for copy in &sources {
+            let (there, back) = crate::barriers::bracket_for(copy, crate::barriers::ACCESS_COPY_SOURCE, for_compute);
+            if !there.is_empty() {
+                moved.push(Arc::as_ptr(copy) as usize);
+            }
+            to.extend(there);
+            from.extend(back);
+        }
+        (to, from)
+    };
+
+    let mut backs = Vec::new();
+    let inline = if !inline_kept.is_empty() || !buffer_copies.is_empty() {
+        let (to, from) = collect_brackets(&inline_kept, compute, moved);
+        let list = last.record_behind(|list| {
+            // The textures are live (the runs and the work hold them).
+            crate::barriers::record_textures_for(list, &to, compute);
+            buffers::record(list, &inline_kept);
+            crate::barriers::record_textures_for(list, &from, compute);
+            readbacks::record(list, &buffer_copies);
+        });
+        if list.is_some() {
+            readbacks::recorded(last, buffer_copies, frame);
+            buffers::sent(&inline_kept, frame);
+            backs.extend(inline_kept.into_iter().map(|(k, _)| Back(k, frame)));
+        } else {
+            buffers::not_recorded(&inline_kept);
+            readbacks::not_recorded(&buffer_copies);
+        }
+        list
+    } else {
+        None
+    };
+
+    let on_graphics = if !direct_kept.is_empty() {
+        let (to, from) = collect_brackets(&direct_kept, false, moved);
+        let small = host.record_direct_behind(|list| {
+            // Recorded on a DIRECT list so graphics-only and DIRECT_QUEUE_*
+            // bracket transitions run without dropping barriers.
+            crate::barriers::record_textures(list, &to);
+            buffers::record(list, &direct_kept);
+            crate::barriers::record_textures(list, &from);
+        });
+        if small.is_some() {
+            buffers::sent(&direct_kept, frame);
+            backs.extend(direct_kept.into_iter().map(|(k, _)| Back(k, frame)));
+        } else {
+            buffers::not_recorded(&direct_kept);
+        }
+        small
+    } else {
+        None
+    };
+
+    if !backs.is_empty() {
+        last.defer_texture_backs(backs);
+    }
+    if inline.is_none() && on_graphics.is_none() {
+        return None;
+    }
+    Some(Behind { inline, on_graphics })
 }
 
 /// The copies into textures' readback buffers of a submission that has
@@ -378,4 +431,46 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
+}
+
+fn copyback_needs_direct(compute: bool, layouts: &[u32]) -> bool {
+    compute && crate::barriers::layouts_need_direct_for_access(layouts, crate::barriers::ACCESS_COPY_SOURCE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copyback_needs_direct;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+    };
+
+    #[test]
+    fn copyback_routes_graphics_and_direct_queue_layouts_off_compute() {
+        let rt = D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+        let dsw = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+        let dsr = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32;
+        let direct_read = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32;
+        let uav = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+        let compute_uav = D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS.0 as u32;
+        let common = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+
+        // On COMPUTE submissions, textures in graphics-only or DIRECT_QUEUE_*
+        // layouts must route to a DIRECT copy-back list instead of dropping
+        // their bracket barriers on COMPUTE.
+        assert!(copyback_needs_direct(true, &[rt]));
+        assert!(copyback_needs_direct(true, &[dsw]));
+        assert!(copyback_needs_direct(true, &[dsr]));
+        assert!(copyback_needs_direct(true, &[common, direct_read]));
+
+        // Compute-valid layouts stay inline on COMPUTE, and DIRECT submissions
+        // are already on DIRECT.
+        assert!(!copyback_needs_direct(true, &[uav]));
+        assert!(!copyback_needs_direct(true, &[compute_uav]));
+        assert!(!copyback_needs_direct(true, &[common]));
+        assert!(!copyback_needs_direct(false, &[rt]));
+        assert!(!copyback_needs_direct(false, &[dsw]));
+    }
 }

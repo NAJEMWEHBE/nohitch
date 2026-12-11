@@ -1,7 +1,7 @@
-//! More recording threads than the title's build has: kept at the build's 5 by
-//! default so async compute stays on, or expanded to 6..=8 when
-//! `LARP_SUBRENDER_WORKERS` asks (or to the build's max when
-//! `LARP_ASYNC_COMPUTE=0`).
+//! More recording threads than the title's build has: eight by default (or
+//! `LARP_SUBRENDER_WORKERS` 6..=8, patching async compute off), or kept at the
+//! build's 5 so async compute stays on when `LARP_SUBRENDER_WORKERS=5` or when
+//! `LARP_SUBRENDER_WORKERS` is unset and `LARP_ASYNC_COMPUTE=1` opts in.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -37,10 +37,15 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Async compute is turned off by the title's own switch whenever recording
+//! threads are expanded above 5: each recording thread would have a second
+//! context for it, and the title has twelve track slots for all its contexts
+//! (the render thread's and five threads' two each are eleven). Expanding to 8
+//! threads is the default; opting into async compute (`LARP_ASYNC_COMPUTE=1`
+//! with `LARP_SUBRENDER_WORKERS` unset, or `LARP_SUBRENDER_WORKERS=5`) trades
+//! recording threads back down from 8 to 5 so all contexts fit within 12 slots.
+//! Note that the Control Deck explicitly sends `LARP_SUBRENDER_WORKERS`, which
+//! takes precedence over `LARP_ASYNC_COMPUTE`.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -623,21 +628,25 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 
 /// Pure decision for how many recording threads to patch above [`BUILT`].
 ///
-/// - If `LARP_SUBRENDER_WORKERS` (`workers_env`) is explicitly set, it wins:
-///   `5` keeps the title's built-in 5 threads (leaving async compute on),
-///   `6..=most` expands recording threads (turning async compute off), and any
-///   other value warns and keeps 5.
+/// The title has 12 context track slots (1 render thread + 2 contexts per
+/// recording thread when async compute is on), so 6..=8 recording threads and
+/// async compute are mutually exclusive:
+/// - If `LARP_SUBRENDER_WORKERS` (`workers_env`) is explicitly set, it wins
+///   (including when passed by the Control Deck): `5` keeps the title's
+///   built-in 5 threads (leaving async compute on), `6..=most` expands
+///   recording threads (turning async compute off), and any other value warns
+///   and keeps 5.
 /// - If `LARP_SUBRENDER_WORKERS` is unset:
-///   - `LARP_ASYNC_COMPUTE=0` restores the previous expanded-workers default
-///     (`most` threads, async compute off) for A/B comparison.
-///   - Otherwise (the default), returns `None` so the title keeps its native 5
-///     recording threads AND leaves async compute enabled.
+///   - `LARP_ASYNC_COMPUTE=1` opts into async compute by returning `None`
+///     (keeping 5 recording threads so all contexts fit in 12 slots).
+///   - Otherwise (the default), returns `Some(most)` (8 recording threads when
+///     the build supports it, with async compute patched off).
 fn asked_with(workers_env: Option<&str>, async_compute_env: Option<&str>, most: usize) -> Option<usize> {
     let Some(text) = workers_env else {
-        if async_compute_env.is_some_and(|v| v.trim() == "0") {
-            return (most > BUILT).then_some(most);
+        if async_compute_env.is_some_and(|v| v.trim() == "1") {
+            return None;
         }
-        return None;
+        return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -670,7 +679,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
         tracing::info!(
-            "recording threads: {BUILT} (async compute on; set LARP_ASYNC_COMPUTE=0 or LARP_SUBRENDER_WORKERS=6..8 for more recording threads without async compute)"
+            "recording threads: {BUILT} (async compute on; unset LARP_ASYNC_COMPUTE or set LARP_SUBRENDER_WORKERS=6..8 for more recording threads with async compute off)"
         );
         return;
     };
@@ -708,7 +717,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off (set LARP_ASYNC_COMPUTE=1 without LARP_SUBRENDER_WORKERS, or LARP_SUBRENDER_WORKERS={BUILT}, to opt into async compute)"
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
@@ -828,15 +837,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asked_with_keeps_async_compute_on_by_default_and_honors_overrides() {
-        // Default: unset envs keep 5 recording threads so async compute stays ON.
-        assert_eq!(asked_with(None, None, 8), None);
-        assert_eq!(asked_with(None, Some("1"), 8), None);
-
-        // Explicit opt-out restores 8 workers (async compute off) for A/B testing.
+    fn asked_with_defaults_to_max_threads_async_compute_off_and_honors_opt_in() {
+        // Default: unset envs expand to max recording threads (8) with async compute OFF
+        // because of the title's 12-slot context limit.
+        assert_eq!(asked_with(None, None, 8), Some(8));
         assert_eq!(asked_with(None, Some("0"), 8), Some(8));
-        assert_eq!(asked_with(None, Some(" 0 "), 7), Some(7));
-        assert_eq!(asked_with(None, Some("0"), 5), None);
+        assert_eq!(asked_with(None, None, 5), None);
+
+        // Explicit LARP_ASYNC_COMPUTE=1 opts into async compute by keeping 5 threads.
+        assert_eq!(asked_with(None, Some("1"), 8), None);
+        assert_eq!(asked_with(None, Some(" 1 "), 7), None);
 
         // Explicit LARP_SUBRENDER_WORKERS overrides default and LARP_ASYNC_COMPUTE.
         assert_eq!(asked_with(Some("5"), None, 8), None);
