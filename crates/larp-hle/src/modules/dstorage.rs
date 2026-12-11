@@ -1107,11 +1107,18 @@ static LEFT_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 /// What a load that lasts too long says of storage requests
 /// (`larp_gpu::loading`): each queue's requests not done, with the age of
-/// the oldest at each stage. Starts nothing (no workers if none ran).
+/// the oldest at each stage. Starts nothing (no workers if none ran), and
+/// never waits: the queues' lock held is said as such.
 pub(crate) fn waiting_lines() -> Vec<String> {
-    match SCHEDULER.get().and_then(Option::as_ref) {
-        Some(scheduler) => lanes_lines(&scheduler.lock()),
-        None => vec!["storage: no request queue was made".to_owned()],
+    let Some(scheduler) = SCHEDULER.get().and_then(Option::as_ref) else {
+        return vec!["storage: no request queue was made".to_owned()];
+    };
+    match scheduler.lanes.try_lock() {
+        Ok(lanes) => lanes_lines(&lanes),
+        Err(std::sync::TryLockError::Poisoned(e)) => lanes_lines(&e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            vec!["storage: the queues' lock is held by another thread; not looked at (that would wait)".to_owned()]
+        }
     }
 }
 
