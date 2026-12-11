@@ -2,7 +2,7 @@
 
 [package]
 name = "nohitch-control-deck"
-version = "0.2.0"
+version = "1.0.2"
 description = "NoHitch Control Deck — live DXGI host probe, telemetry bridge, and tuning profile manager"
 authors = ["NoHitch Contributors"]
 license = "GPL-3.0-only"
