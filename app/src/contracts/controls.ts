@@ -540,6 +540,12 @@ export interface KeymapViewState {
   readOnly: boolean;
   promptProfile: PromptProfileValue;
   menuMouse: boolean;
+  sensitivity?: number;
+  aimSensitivity?: number | null;
+  nativeAim?: boolean;
+  invertY?: boolean;
+  sprintMode?: 'click' | 'hold' | 'tap' | 'holda';
+  profileIndicator?: boolean;
   bindings: ActionBindingSlots[];
   errorLine: number | null;
   errorLineText: string | null;
@@ -608,11 +614,32 @@ export function createDefaultKeymapViewState(): KeymapViewState {
     readOnly: false,
     promptProfile: 'auto',
     menuMouse: layout.menuMouse,
+    sensitivity: 0.045,
+    aimSensitivity: null,
+    nativeAim: true,
+    invertY: false,
+    sprintMode: 'click',
+    profileIndicator: true,
     bindings: parseShippedDefaultBindings(SHIPPED_LAYOUT),
     errorLine: null,
     errorLineText: null,
     error: null,
   };
+}
+
+function normalizeSprintModeValue(raw: string | undefined): 'click' | 'hold' | 'tap' | 'holda' {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'hold':
+    case 'holdls':
+      return 'hold';
+    case 'tap':
+    case 'tapa':
+      return 'tap';
+    case 'holda':
+      return 'holda';
+    default:
+      return 'click';
+  }
 }
 
 /**
@@ -629,6 +656,16 @@ export function mergeKeymapUpdate(prev: KeymapViewState, incoming: KeymapState):
     readOnly: incoming.read_only,
     promptProfile: keepPreviousBindings ? prev.promptProfile : parsePromptProfile(incoming.prompt_profile),
     menuMouse: keepPreviousBindings ? prev.menuMouse : incoming.menu_mouse,
+    sensitivity: keepPreviousBindings ? (prev.sensitivity ?? 0.045) : incoming.sensitivity,
+    aimSensitivity: keepPreviousBindings ? (prev.aimSensitivity ?? null) : incoming.aim_sensitivity,
+    nativeAim: keepPreviousBindings ? (prev.nativeAim ?? true) : incoming.native_aim,
+    invertY: keepPreviousBindings ? (prev.invertY ?? false) : incoming.invert_y,
+    sprintMode: keepPreviousBindings
+      ? (prev.sprintMode ?? 'click')
+      : normalizeSprintModeValue(incoming.sprint_mode),
+    profileIndicator: keepPreviousBindings
+      ? (prev.profileIndicator ?? true)
+      : incoming.profile_indicator,
     bindings: keepPreviousBindings
       ? prev.bindings
       : incoming.bindings.length > 0

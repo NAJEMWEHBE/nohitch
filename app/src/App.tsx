@@ -20,14 +20,16 @@ import {
   persistTuningProfile,
   probeHostEnvironment,
   readInputMode,
-  readKeymapState,
+  readKeymap,
   readLiveStallSnapshot,
   readLiveTelemetrySnapshot,
+  resetKeymap,
   pickTitleExe,
   launchRuntime,
   getRuntimeStatus,
   stopRuntime,
   writeInputMode,
+  writeKeymapLines,
   writePromptProfile,
   type HostProbeReport,
   type InputModeState,
@@ -74,6 +76,11 @@ import {
   type KeymapViewState,
   type PromptProfileValue,
 } from './contracts/controls';
+import {
+  applyPatchesToKeymapView,
+  createResetKeymapState,
+  type KeymapPatchInput,
+} from './contracts/keymapEditor';
 import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
 
 type NavTab = 'deck' | 'controls' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
@@ -125,7 +132,7 @@ export function App() {
     let cancelled = false;
     const syncKeymap = () => {
       if (document.hidden) return;
-      void readKeymapState().then((state) => {
+      void readKeymap().then((state) => {
         if (!cancelled && state) {
           setKeymapView((prev) => mergeKeymapUpdate(prev, state));
         }
@@ -144,7 +151,7 @@ export function App() {
   useEffect(() => {
     if (!isLiveDesktop || activeTab !== 'controls') return;
     let cancelled = false;
-    void readKeymapState().then((state) => {
+    void readKeymap().then((state) => {
       if (!cancelled && state) {
         setKeymapView((prev) => mergeKeymapUpdate(prev, state));
       }
@@ -164,7 +171,40 @@ export function App() {
       .catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         setKeymapView((prev) => ({ ...prev, error: message }));
-        void readKeymapState().then((state) => {
+        void readKeymap().then((state) => {
+          if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        });
+      });
+  };
+
+  const handlePatchKeymap = (patches: KeymapPatchInput[]) => {
+    if (patches.length === 0) return;
+    setKeymapView((prev) => applyPatchesToKeymapView(prev, patches));
+    if (!isLiveDesktop) return;
+    void writeKeymapLines(patches)
+      .then((state) => {
+        if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setKeymapView((prev) => ({ ...prev, error: message }));
+        void readKeymap().then((state) => {
+          if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        });
+      });
+  };
+
+  const handleResetKeymap = () => {
+    setKeymapView((prev) => createResetKeymapState(prev.keymapPath));
+    if (!isLiveDesktop) return;
+    void resetKeymap()
+      .then((state) => {
+        if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setKeymapView((prev) => ({ ...prev, error: message }));
+        void readKeymap().then((state) => {
           if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
         });
       });
@@ -1265,6 +1305,8 @@ export function App() {
           <ControlsTab
             keymapState={keymapView}
             onSelectPromptProfile={handleSelectPromptProfile}
+            onPatchKeymap={handlePatchKeymap}
+            onResetKeymap={handleResetKeymap}
           />
         )}
 

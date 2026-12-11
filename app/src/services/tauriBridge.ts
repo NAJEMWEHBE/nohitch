@@ -1,5 +1,6 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
 import type { KeymapState, PromptProfileValue } from '../contracts/controls';
+import type { KeymapPatchInput } from '../contracts/keymapEditor';
 import type {
   InputModeValue,
   RuntimeLaunchRequest,
@@ -208,6 +209,40 @@ export async function readKeymapState(): Promise<KeymapState | null> {
 export async function writePromptProfile(profile: PromptProfileValue): Promise<KeymapState | null> {
   if (!isTauriDesktop()) return null;
   return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_prompt_profile', { profile });
+}
+
+/** Reads the active Keymap (`read_keymap` canonical command). */
+export async function readKeymap(): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('read_keymap');
+  } catch {
+    return null;
+  }
+}
+
+/** Applies validated action-slot and setting patches atomically under `LockFileEx`. */
+export async function writeKeymapLines(
+  patches: KeymapPatchInput[],
+  options?: { diagnosticsBuild?: boolean; autoSwap?: boolean }
+): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  if (options && (options.diagnosticsBuild !== undefined || options.autoSwap !== undefined)) {
+    return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_keymap_lines', {
+      patches,
+      diagnosticsBuild: options.diagnosticsBuild,
+      autoSwap: options.autoSwap,
+    });
+  }
+  return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_keymap_lines', {
+    patches,
+  });
+}
+
+/** Restores the per-user Keymap to shipped defaults atomically under lock. */
+export async function resetKeymap(): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('reset_keymap');
 }
 
 /** Saves the profile to `<state folder>/profiles/<id>.json`; returns that path, or null on failure. */

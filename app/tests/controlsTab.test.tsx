@@ -287,3 +287,135 @@ describe('App left rail & Tauri IPC bridge for Controls tab', () => {
     expect(updated?.prompt_profile).toBe('playstation');
   });
 });
+
+describe('ControlsTab: Ticket 05 Keymap Editor & Mouse/Movement Feel panel', () => {
+  it('renders interactive PC keycap buttons, per-slot Clear controls, and Reset to Defaults', () => {
+    const html = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+    });
+
+    // Primary and Secondary slots are interactive <button> controls carrying data-action & data-slot
+    expect(html).toMatch(/<button[^>]*data-action="MoveUp"[^>]*data-slot="primary"/);
+    expect(html).toMatch(/<button[^>]*data-action="MoveUp"[^>]*data-slot="secondary"/);
+    expect(html).toMatch(/<button[^>]*data-action="A"[^>]*data-clear-slot="primary"/);
+    expect(html).toMatch(/<button[^>]*data-action="A"[^>]*data-clear-slot="secondary"/);
+    // Unbound secondary slot on MoveUp has no Clear button
+    expect(html).not.toMatch(/data-action="MoveUp"[^>]*data-clear-slot="secondary"/);
+    // Reset to Defaults button present
+    expect(html).toContain('Reset to Defaults');
+  });
+
+  it('renders capture mode banner, conflict swap notice, and reserved-hotkey refusal cleanly inline', () => {
+    const capturingHtml = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+      initialCapture: { action: 'X', slot: 'primary' },
+    });
+    expect(capturingHtml).toContain('Press key or mouse button');
+    expect(capturingHtml).toContain('Esc');
+    expect(capturingHtml).toMatch(/data-action="X"[^>]*data-slot="primary"[^>]*is-capturing|is-capturing[^>]*data-action="X"[^>]*data-slot="primary"/);
+
+    const swapHtml = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+      initialFeedback: {
+        kind: 'swapped',
+        swap: {
+          targetAction: 'A',
+          targetSlot: 'primary',
+          otherAction: 'X',
+          otherSlot: 'primary',
+          boundKey: 'R',
+          replacedWith: 'Enter',
+        },
+      },
+    });
+    expect(swapHtml).toContain('role="status"');
+    expect(swapHtml).toContain('Swapped');
+    expect(swapHtml).toContain('Reload / Use');
+
+    const refusedHtml = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+      initialFeedback: {
+        kind: 'refused',
+        refusal: { reason: 'reserved-hotkey', token: 'F9' },
+      },
+    });
+    expect(refusedHtml).toContain('role="alert"');
+    expect(refusedHtml).toContain('F9');
+  });
+
+  it('renders the Mouse & Movement Feel panel with honest AimSensitivity, Sensitivity, Invert Y, 4 Sprint Modes, Menu Mouse, Native Aim (with restart note), and Profile Indicator', () => {
+    const html = renderTab({
+      keymapState: {
+        ...createDefaultKeymapViewState(),
+        promptProfile: 'pc',
+        aimSensitivity: 0.003,
+        sensitivity: 0.09,
+        invertY: true,
+        sprintMode: 'holda',
+        menuMouse: false,
+        nativeAim: true,
+        profileIndicator: false,
+      },
+    });
+
+    expect(html).toContain('Mouse Look Sensitivity');
+    expect(html).toContain('0.0030');
+    expect(html).toContain('Wheel / Stick Mouse Sensitivity');
+    expect(html).toContain('0.090');
+    expect(html).toContain('Invert Y');
+    expect(html).toContain('Menu Mouse');
+    expect(html).toContain('Native Aim');
+    expect(html).toMatch(/restart/i);
+    expect(html).toContain('Profile Indicator');
+
+    // Four honest Sprint Mode labels — never invalid "Toggle"
+    expect(html).toContain('Click to sprint');
+    expect(html).toContain('Hold to sprint');
+    expect(html).toContain('Tap to sprint');
+    expect(html).toContain('Hold A to sprint');
+    expect(html).not.toContain('Toggle to sprint');
+    expect(html).toMatch(/aria-pressed="true"[^>]*>Hold A to sprint</);
+
+    // Switches reflect real values
+    expect(html).toMatch(/aria-label="Invert Y"[^>]*aria-checked="true"|aria-checked="true"[^>]*aria-label="Invert Y"/);
+    expect(html).toMatch(/aria-label="Menu Mouse"[^>]*aria-checked="false"|aria-checked="false"[^>]*aria-label="Menu Mouse"/);
+    expect(html).toMatch(/aria-label="Profile Indicator"[^>]*aria-checked="false"|aria-checked="false"[^>]*aria-label="Profile Indicator"/);
+  });
+
+  it('locks down all editor buttons, sliders, toggles, Sprint Mode, and Reset to Defaults when readOnly is true', () => {
+    const html = renderTab({
+      keymapState: {
+        ...createDefaultKeymapViewState(),
+        promptProfile: 'pc',
+        readOnly: true,
+        keymapPath: 'D:\\Custom\\bindings.ini',
+      },
+    });
+
+    expect(html).toContain('D:\\Custom\\bindings.ini');
+    expect(html).not.toContain('data-clear-slot=');
+    // Slot buttons, Reset button, sliders, and toggles must all be disabled
+    expect(html).toMatch(/<button[^>]*data-action="MoveUp"[^>]*data-slot="primary"[^>]*disabled=""/);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Reset to Defaults</);
+    expect(html).toMatch(/<input[^>]*type="range"[^>]*aria-label="Mouse Look Sensitivity"[^>]*disabled=""|<input[^>]*aria-label="Mouse Look Sensitivity"[^>]*disabled=""/);
+    expect(html).toMatch(/<input[^>]*type="range"[^>]*aria-label="Wheel \/ Stick Mouse Sensitivity"[^>]*disabled=""|<input[^>]*aria-label="Wheel \/ Stick Mouse Sensitivity"[^>]*disabled=""/);
+    expect(html).toMatch(/aria-label="Invert Y"[^>]*disabled=""|disabled=""[^>]*aria-label="Invert Y"/);
+    expect(html).toMatch(/disabled=""[^>]*>Click to sprint</);
+  });
+
+  it('renders localized Arabic RTL labels for Keymap Editor and Mouse & Movement Feel panel', () => {
+    const html = renderTab({
+      locale: 'ar',
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+    });
+
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.editor.resetDefaults']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.feel.heading']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.feel.aimSensitivity']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.feel.wheelSensitivity']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.feel.invertY']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.feel.sprint.click']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.feel.sprint.holda']);
+  });
+});
