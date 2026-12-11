@@ -2,6 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // the irradiance-probe SH integration (64 x 1 x 1, one lane per sample of the probe's
     // 8 x 8 map). Every `v_readfirstlane_b32` reads the probe's own data, the same in every
     // lane: reciprocals of scalars (0xf4-0xfc), records loaded at an index made of scalars
     // (`v_mov_b32 v18, s0` + `buffer_load_format_x` 0x524-0x534; 0x7d8-0x7e8), the probe's
@@ -12,6 +13,8 @@
     // loop counter (`v_cmp_lt_i32 vcc, 5, v37` 0x2c8c: the de-ringing loop runs six rounds at
     // most, two group barriers each).
     0x0a5d_4f90_47b3_dce4,
+    // The two irradiance-probe shading passes ([`WHOLE`]): reciprocals and records of the
+    // probe read through `v_readfirstlane_b32` in the first block (the first pass: 0x128-0x32c), and the
     // scalar branches inside the wave-wide regions (the walks over the ORs' bits) which the
     // wave takes together and around which the halves meet.
     0xa53a_7977_fe76_2268,

@@ -667,6 +667,7 @@ fn emit_forms(
             // so nothing is gained by leaving the early-outs out, and
             // without them the lanes and groups the console drops after a
             // few loads walk every loop on whatever their records hold
+            // (the prop- and tree-culling passes: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
@@ -705,7 +706,9 @@ fn emit_forms(
         // such branch, for a program every other form left at 64 lanes. It comes after every
         // other form because it puts group barriers inside branches and loops, and four runs
         // lost the card in a submission of two programs that had just moved to it
+        // (a particle light-atlas pass and its trail form); those programs are taken by an earlier
         // form and never get here. A program left at 64 lanes is refused by a host of 32-lane
+        // way. On an RTX 5070 this brings an opaque tiling pass and a visibility pass to
         // 32 lanes.
         let deep = form(ir::without_skips(p, true));
         let bases = [

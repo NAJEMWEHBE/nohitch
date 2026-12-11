@@ -2,6 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // The first step of the particle update. Its last block, which every
     // thread below the count in its constants runs, reads a count per thread, negates it at
     // 0x6a8 (v_sub_nc_u32 v1, 0, v1) and adds it at 0x6ac to LDS dword 0 (ds_add_rtn_u32 v1,
     // v3, v1; v3 is 0), which thread 0 wrote at 0x650 with what there is to give: each thread
