@@ -6,6 +6,7 @@ import {
   type StallEnvelope,
   type TelemetryEnvelope,
 } from '../contracts/runtimeFeed';
+import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -37,14 +38,7 @@ export interface HostProbeReport {
   cache_save_isolation_reason: string | null;
 }
 
-/** What `clear_derived_shader_cache` returns (Rust `ClearCacheResult`). */
-export interface ClearCacheResult {
-  cache_dir: string;
-  save_dir: string;
-  removed_files: number;
-  skipped_files: number;
-  reclaimed_bytes: number;
-}
+export type { ClearCacheResult } from '../contracts/cacheClear';
 
 /** What `save_tuning_profile` returns (Rust `SaveProfileResult`). */
 export interface SaveProfileResult {
@@ -52,16 +46,6 @@ export interface SaveProfileResult {
   path: string;
   bytes_written: number;
   atomic: boolean;
-}
-
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
-
-/** One plain sentence for the cache-clear result. */
-export function describeCacheClear(result: ClearCacheResult): string {
-  if (result.removed_files === 0) return 'No shader cache files to clear. Saves were not touched.';
-  const mb = (result.reclaimed_bytes / (1024 * 1024)).toFixed(1);
-  const kept = result.skipped_files > 0 ? `; ${plural(result.skipped_files, 'other file')} left as they were` : '';
-  return `Cleared ${plural(result.removed_files, 'shader cache file')} (${mb} MB). Saves were not touched${kept}.`;
 }
 
 export function isTauriDesktop(): boolean {
@@ -139,15 +123,29 @@ export async function stopRuntime(): Promise<RuntimeProcessStatus | null> {
   }
 }
 
-export async function clearDerivedShaderCache(): Promise<string> {
+/** Optional folder overrides; the backend defaults to the Runtime's own shader cache and data folders. */
+export interface ClearCacheDirs {
+  cacheDir?: string;
+  saveDir?: string;
+}
+
+/**
+ * Clears the Runtime's derived shader cache. Resolves to a readable sentence (never the
+ * backend's result object, which React cannot render as a child).
+ */
+export async function clearDerivedShaderCache(dirs: ClearCacheDirs = {}): Promise<string> {
   if (!isTauriDesktop()) {
-    return 'Preview mode — no local files were modified (under Tauri desktop, clears derived shader cache only).';
+    return 'Preview mode — no local files were modified (the desktop app clears only the Runtime shader cache).';
   }
+  // Keys match the Rust command's `cache_dir` / `save_dir` parameters (Tauri maps them to camelCase).
+  const args: Record<string, string> = {};
+  if (dirs.cacheDir?.trim()) args.cacheDir = dirs.cacheDir;
+  if (dirs.saveDir?.trim()) args.saveDir = dirs.saveDir;
   try {
-    const result = await window.__TAURI_INTERNALS__!.invoke<ClearCacheResult>('clear_derived_shader_cache');
-    return describeCacheClear(result);
+    const result = await window.__TAURI_INTERNALS__!.invoke<ClearCacheResult>('clear_derived_shader_cache', args);
+    return describeClearCacheResult(result);
   } catch (err) {
-    return `Cache clear failed: ${String(err)}`;
+    return `Cache clear refused: ${String(err)}`;
   }
 }
 
