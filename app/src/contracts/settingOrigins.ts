@@ -47,7 +47,9 @@ export function launchValue(id: LaunchSettingId, s: SettingsState): string {
     case 'upscaler-quality':
       return s.overrides['upscaler-quality'] ?? UPSCALER_QUALITY_DEFAULT;
     case 'frame-generation':
-      return s.profile.presentMode === 'frame_gen_dlss_g' ? 'on' : 'off';
+      // The generator, so DLSS for FSR (or back) is a change too.
+      if (s.profile.presentMode === 'frame_gen_dlss_g') return 'dlss';
+      return s.profile.presentMode === 'frame_gen_fsr' ? 'fsr' : 'off';
     case 'subrender-workers':
       return String(s.profile.subrenderWorkers);
     case 'dred':

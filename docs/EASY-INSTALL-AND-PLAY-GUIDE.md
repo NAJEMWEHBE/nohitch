@@ -61,7 +61,7 @@ Not sure what GPU you have? Press **Detect my hardware** in the Control Deck: it
 | **AMD Radeon RX 6000 / 7000 / 9000** | AMD Radeon RDNA | FSR and FSR frame generation. Untested on AMD hardware. |
 | **Intel Arc A / B series** | Intel Arc | FSR or the title's own upscaler, and FSR frame generation. There is no XeSS. Untested on Arc. |
 
-> **What is sent:** at launch the Control Deck sends up to seven settings: compile workers, target FPS, the upscaler (off, DLSS or FSR), its quality and DLSS frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Present mode and VRR are not sent (**Not wired yet**). Your settings are saved and come back when the Deck reopens.
+> **What is sent:** at launch the Control Deck sends up to nine settings: compile workers, commit reserve, pipeline pre-warm mode, target FPS, the upscaler (off, DLSS or FSR), its quality and DLSS or FSR frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Present mode and VRR are not sent (**Not wired yet**). Your settings are saved and come back when the Deck reopens.
 
 ### Let the Deck pick: Auto-Detect
 
@@ -75,7 +75,7 @@ Not sure what GPU you have? Press **Detect my hardware** in the Control Deck: it
 You can pick the **Low-Commit Safe Compile** profile.
 
 - It sends a lower compile-worker cap (4) to the Runtime at launch.
-- The Runtime also limits compiles on its own: one at a time per free GiB of Windows commit above 2 GiB.
+- The Runtime also limits compiles on its own: one slot per 512 MiB of free Windows commit above the configured commit reserve (default 2 GiB, recommended 6 GiB on 16 GB PCs).
 - The first load may take longer.
 
 ---
