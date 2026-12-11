@@ -1,11 +1,12 @@
 import type { StallDiagnostic } from '../contracts/telemetry';
 import { describeCommit } from '../contracts/launch';
+import { formatCpuGpuSplit } from '../contracts/runtimeFeed';
 
 interface StallDiagnosticsPanelProps {
   stalls: StallDiagnostic[];
   selectedStall: StallDiagnostic | null;
   onSelectStall: (stall: StallDiagnostic) => void;
-  onInjectStall: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
+  onInjectStall?: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
   /** Set while a live Runtime is attached: simulated incidents must not enter its capture. */
   injectDisabledReason?: string | null;
 }
@@ -45,32 +46,34 @@ export function StallDiagnosticsPanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      <div className="kd-panel">
-        <div className="kd-panel-head">
-          <h2 className="kd-panel-title">Inject diagnostic scenario (verifies classifier live)</h2>
-          <div className="kd-row-actions">
-            {(
-              [
-                ['gpu', 'GPU spike (56 ms)'],
-                ['shader', 'Shader burst (14f)'],
-                ['commit', 'Commit pressure (6f)'],
-                ['sleep', 'Display sleep (4f)'],
-              ] as const
-            ).map(([kind, label]) => (
-              <button
-                key={kind}
-                type="button"
-                className="kd-key is-muted"
-                onClick={() => onInjectStall(kind)}
-                disabled={injectDisabled}
-              >
-                {label}
-              </button>
-            ))}
+      {onInjectStall ? (
+        <div className="kd-panel">
+          <div className="kd-panel-head">
+            <h2 className="kd-panel-title">Inject diagnostic scenario (browser dev preview)</h2>
+            <div className="kd-row-actions">
+              {(
+                [
+                  ['gpu', 'GPU spike (56 ms)'],
+                  ['shader', 'Shader burst (14f)'],
+                  ['commit', 'Commit pressure (6f)'],
+                  ['sleep', 'Display sleep (4f)'],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={() => onInjectStall(kind)}
+                  disabled={injectDisabled}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
+          {injectDisabled && <div className="kd-panel-body">{injectDisabledReason}</div>}
         </div>
-        {injectDisabled && <div className="kd-panel-body">{injectDisabledReason}</div>}
-      </div>
+      ) : null}
 
       <div className="kd-bay">
         <div className="kd-panel">
@@ -98,7 +101,7 @@ export function StallDiagnosticsPanel({
                 <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
                   <div className="kd-label">CPU vs GPU frame split</div>
                   <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
-                    {active.cpu_ms} ms / {active.gpu_ms} ms
+                    {formatCpuGpuSplit(active.cpu_ms, active.gpu_ms)}
                   </div>
                 </div>
                 <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>

@@ -330,12 +330,18 @@ select {
 
 .kd-panel-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
   border-bottom: var(--kd-rule);
   background-color: var(--kd-asphalt-950);
-  gap: 12px;
+  gap: 12px 16px;
+}
+
+.kd-panel-head > :first-child {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
 .kd-panel-head.is-alarm {
@@ -418,13 +424,16 @@ select {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  height: 38px;
-  padding: 0 18px;
+  min-height: 38px;
+  padding: 8px 18px;
   background: transparent;
   border: 1px solid var(--kd-kerosene);
   color: var(--kd-kerosene);
   font-size: var(--kd-t-label);
   font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   clip-path: polygon(0 0, calc(100% - 6px) 0, 100% 6px, 100% 100%, 0 100%);
   transition: background-color 80ms var(--kd-ease), transform 60ms var(--kd-ease);
@@ -576,6 +585,8 @@ select {
   flex-wrap: wrap;
   gap: 10px;
   align-items: center;
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .kd-check-row {
