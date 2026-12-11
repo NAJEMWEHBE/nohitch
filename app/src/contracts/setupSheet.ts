@@ -253,17 +253,27 @@ export function normalizeTicks(rows: readonly SheetRow[], ticked: readonly Launc
   return resolveLinks(rows, ticked, 'add');
 }
 
-/** Ticks or unticks one row, keeping linked rows together. A forced row stays ticked. */
+/**
+ * Ticks or unticks one row, keeping linked rows together. A forced row stays ticked.
+ * `picks` are the rows the user ticked on purpose (the panel keeps them); `options` are the
+ * ones the opening ticks were made with. Unticking a row releases every row only a link had
+ * pulled in (neither in the opening ticks, nor picked, nor forced), so a value set by hand
+ * is never overwritten unless the user ticked it, or the card forces it.
+ */
 export function toggleTick(
   rows: readonly SheetRow[],
   ticked: readonly LaunchSettingId[],
-  id: LaunchSettingId
+  id: LaunchSettingId,
+  picks: readonly LaunchSettingId[] = [],
+  options: { vrrAnswered?: boolean } = {}
 ): LaunchSettingId[] {
   if (!ticked.includes(id)) return resolveLinks(rows, [...ticked, id], 'add');
   if (rowOf(rows, id)?.forced) return resolveLinks(rows, ticked, 'add');
+  const opening = defaultTicks(rows, options);
+  const kept = (t: LaunchSettingId) => opening.includes(t) || picks.includes(t) || !!rowOf(rows, t)?.forced;
   return resolveLinks(
     rows,
-    ticked.filter((t) => t !== id),
+    ticked.filter((t) => t !== id && kept(t)),
     'drop'
   );
 }

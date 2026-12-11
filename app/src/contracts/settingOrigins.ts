@@ -84,7 +84,8 @@ export function hardwareFingerprint(p: FingerprintProbe): string {
     p.vendor_id,
     Math.round(p.dedicated_vram_mb / 512),
     p.cpu_logical_cores,
-    Math.round(p.display_refresh_hz),
+    // A rate that could not be read (0) counts as the 60 Hz older probes assumed.
+    p.display_refresh_hz > 0 ? Math.round(p.display_refresh_hz) : 60,
     Math.round((p.total_ram_mb ?? 0) / 1024),
   ].join('|');
 }

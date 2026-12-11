@@ -224,6 +224,8 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   const [bias, setBias] = useState<AutoDetectBias>('balanced');
   const [vrr, setVrr] = useState<VrrAnswer>('unsure');
   const [ticked, setTicked] = useState<LaunchSettingId[]>([]);
+  // Rows the user ticked on purpose; unticking another row never releases these.
+  const [picks, setPicks] = useState<LaunchSettingId[]>([]);
   const [resultLine, setResultLine] = useState<string | null>(null);
 
   const rec = useMemo(() => recommendForHost(probe, { bias, vrr }), [probe, bias, vrr]);
@@ -262,6 +264,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
       setProbe(found);
       props.onDetected(found);
       const next = recommendForHost(found, { bias, vrr });
+      setPicks([]);
       setTicked(
         defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
           vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(found, bias),
@@ -284,6 +287,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     setBias(nextBias);
     setVrr(nextVrr);
     const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr });
+    setPicks([]);
     setTicked(
       defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
         vrrAnswered: nextVrr !== 'unsure' || !vrrChangesTarget(probe, nextBias),
@@ -318,7 +322,15 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
               vrr={vrr}
               vrrMatters={vrrMatters}
               notWired={rec.notWired}
-              onToggle={(id) => setTicked((t) => toggleTick(rows, t, id))}
+              onToggle={(id) => {
+                const turningOn = !ticked.includes(id);
+                // A pick no longer ticked (unticked by an edit in All Settings) is no pick.
+                const livePicks = picks.filter((p) => ticked.includes(p));
+                setPicks(turningOn ? [...livePicks, id] : livePicks.filter((p) => p !== id));
+                setTicked((t) =>
+                  toggleTick(rows, t, id, livePicks, { vrrAnswered: vrr !== 'unsure' || !vrrMatters })
+                );
+              }}
               onBias={(b) => reaim(b, vrr)}
               onVrr={(v) => reaim(bias, v)}
               onApply={() => {

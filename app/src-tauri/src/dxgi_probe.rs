@@ -1008,6 +1008,8 @@ mod win32_dxgi {
         assert_eq!(std::mem::size_of::<D3d12FeatureDataOptions5>(), 12);
         assert_eq!(std::mem::size_of::<D3d12FeatureDataShaderModel>(), 4);
         assert_eq!(std::mem::size_of::<DevModeW>(), 220);
+        assert_eq!(std::mem::size_of::<MonitorInfoExW>(), 104);
+        assert_eq!(std::mem::size_of::<Point>(), 8);
         assert_eq!(std::mem::size_of::<MemoryStatusEx>(), 64);
         assert_eq!(core::mem::offset_of!(MemoryStatusEx, ull_total_phys), 8);
 
@@ -1159,7 +1161,8 @@ mod tests {
         win32_dxgi::assert_abi_struct_sizes();
         let probe = probe_hardware();
         assert!(probe.probe_mode == "real_dxgi" || probe.probe_mode == "fallback");
-        assert!(probe.display_refresh_hz > 0.0);
+        // 0.0 means no display rate could be read (a PC with no readable display).
+        assert!(probe.display_refresh_hz >= 0.0);
         if probe.probe_mode == "real_dxgi" {
             assert!(!probe.adapter_name.is_empty());
             assert_ne!(probe.vendor_id, 0);

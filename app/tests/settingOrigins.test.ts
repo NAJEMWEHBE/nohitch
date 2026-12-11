@@ -65,6 +65,10 @@ describe('hardware fingerprint', () => {
     expect(hardwareFingerprint(probe)).toBe(hardwareFingerprint({ ...probe, display_refresh_hz: 144.001 }));
   });
 
+  it('a refresh rate that could not be read (0) matches the 60 Hz older probes assumed', () => {
+    expect(hardwareFingerprint({ ...probe, display_refresh_hz: 0 })).toBe(hardwareFingerprint({ ...probe, display_refresh_hz: 60 }));
+  });
+
   it('changes when the GPU, its memory, the cores, the refresh rate or the RAM change', () => {
     const fp = hardwareFingerprint(probe);
     for (const changed of [
