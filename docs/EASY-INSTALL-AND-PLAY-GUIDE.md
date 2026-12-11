@@ -61,14 +61,14 @@ Not sure what GPU you have? Press **Detect my hardware** in the Control Deck: it
 | **AMD Radeon RX 6000 / 7000 / 9000** | AMD Radeon RDNA | FSR and FSR frame generation. Untested on AMD hardware. |
 | **Intel Arc A / B series** | Intel Arc | FSR or the title's own upscaler, and FSR frame generation. There is no XeSS. Untested on Arc. |
 
-> **What is sent:** at launch the Control Deck sends compile workers, target FPS, the upscaler (off, DLSS or FSR), its quality, DLSS frame generation, sub-render workers and DRED. Present mode and VRR are not sent (**Not wired yet**). Your settings are saved and come back when the Deck reopens.
+> **What is sent:** at launch the Control Deck sends up to seven settings: compile workers, target FPS, the upscaler (off, DLSS or FSR), its quality and DLSS frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Present mode and VRR are not sent (**Not wired yet**). Your settings are saved and come back when the Deck reopens.
 
 ### Let the Deck pick: Auto-Detect
 
 1. Press **Detect my hardware**.
 2. Read the setup sheet: each row shows your value, the recommended one and why. **Certain** means a hard fact about your hardware; **Estimate** means a rule of thumb you may want to adjust.
-3. Pick **Performance**, **Balanced** or **Quality**, and answer whether G-SYNC or FreeSync is on.
-4. Untick any row you want to keep as it is, then press **Apply**. Only ticked rows change; values you set by hand start unticked.
+3. Pick **Performance**, **Balanced** or **Quality**, and answer **Is G-SYNC or FreeSync on for this display?** Target FPS stays unticked until you answer.
+4. Untick any row you want to keep as it is, then press **Apply**. Only ticked rows change; values you set by hand start unticked. Frame generation and the upscaler tick together. A value your card cannot run (DLSS on AMD or Intel) is ticked and locked, with its reason, because Apply must change it.
 
 ### Only 16 GB of RAM?
 

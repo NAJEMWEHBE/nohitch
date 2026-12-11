@@ -339,7 +339,7 @@
           <article class="step-card">
             <span class="step-tag">Step 3</span>
             <h3>Pick profile and play</h3>
-            <p>Pick a profile or apply Auto-Detect's setup, press Launch and choose the title <code>.exe</code>. Seven settings are sent to the Runtime (compile workers, target FPS, upscaler and its quality, DLSS frame generation, sub-render workers, DRED); the rest are marked Not wired yet. Your settings are kept between sessions. Launch pauses the graphs, and with no Runtime attached they show a demo.</p>
+            <p>Pick a profile or apply Auto-Detect's setup, press Launch and choose the title <code>.exe</code>. Up to seven settings are sent to the Runtime (compile workers, target FPS, upscaler; its quality and DLSS frame generation with DLSS or FSR on; sub-render workers; DRED when Always On); the rest are marked Not wired yet. Your settings are kept between sessions. Launch pauses the graphs, and with no Runtime attached they show a demo.</p>
           </article>
         </div>
 
@@ -542,11 +542,11 @@
           lead: 'Launches the Runtime, shows its telemetry while it runs, and clears the Deck\'s own shader cache folder.',
           stats: [
             { v: 'Launch', k: 'Runtime on a title .exe you pick' },
-            { v: '7 settings', k: 'Sent to the Runtime at launch' },
+            { v: 'Up to 7', k: 'Settings sent to the Runtime at launch' },
             { v: 'Scrubbed', k: 'Diagnostic bundle (GitHub clone)' }
           ],
           points: [
-            '<strong>Auto-Detect:</strong> Reads the GPU, video and system memory, CPU and display, then proposes each setting with its reason, tagged Certain or Estimate. Apply changes only the rows you tick; values you set by hand start unticked. Settings are kept between sessions.',
+            '<strong>Auto-Detect:</strong> Reads the GPU, video and system memory, CPU and display, then proposes each setting with its reason, tagged Certain or Estimate. Apply changes only the ticked rows (a value your card cannot run is shown ticked and locked); values you set by hand start unticked. Settings are kept between sessions.',
             '<strong>Cache button:</strong> Clears only %LOCALAPPDATA%\\NoHitch\\shader-cache and refuses a folder that overlaps the save folder. The Runtime\'s own cache (%LOCALAPPDATA%\\larp\\cache\\shaders) is not cleared.',
             '<strong>Diagnostic bundle:</strong> Replaces user-profile and UNC paths, this PC\'s hostname and username, IPv4 addresses, e-mails and known token formats before writing.'
           ]

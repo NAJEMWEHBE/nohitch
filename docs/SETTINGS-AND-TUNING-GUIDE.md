@@ -1,8 +1,8 @@
 # NoHitch: All-Settings & Hardware Troubleshooting Field Guide
 
-> **Status (next release):** when you press Launch, the Control Deck sends seven settings to the Runtime: compile workers, target FPS, upscaler (off, DLSS or FSR), upscaler quality, DLSS frame generation, sub-render workers and DRED. Everything else it shows is marked **Not wired yet** and is not sent. Your settings are saved and come back when the Deck reopens.
+> **Status (next release):** when you press Launch, the Control Deck sends up to seven settings to the Runtime: compile workers, target FPS, upscaler (off, DLSS or FSR), upscaler quality and DLSS frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Everything else it shows is marked **Not wired yet** and is not sent. Your settings are saved and come back when the Deck reopens.
 
-**Auto-Detect** (**Detect my hardware**, on Compact Play and at the top of All Settings) reads your graphics card, video memory, system memory, processor and display, then proposes a value for each of the seven settings with its reason, tagged **Certain** or **Estimate**. Nothing changes until you press Apply, and only the rows you tick change. Values you set by hand start unticked. Without Auto-Detect the Deck starts on the **60 FPS Locked** preset with the NVIDIA vendor selected, and you pick the vendor yourself.
+**Auto-Detect** (**Detect my hardware**, on Compact Play and at the top of All Settings) reads your graphics card, video memory, system memory, processor and display, then proposes a value for each of the seven settings with its reason, tagged **Certain** or **Estimate**. Nothing changes until you press Apply, and only the ticked rows change. Values you set by hand start unticked, and Target FPS waits for your G-SYNC or FreeSync answer. A value the detected card cannot run (DLSS on AMD or Intel) is shown ticked and locked, with its reason, because Apply must change it. Frame generation and the upscaler tick together. Without Auto-Detect the Deck starts on the **60 FPS Locked** preset with the NVIDIA vendor selected, and you pick the vendor yourself.
 Change a knob only when a symptom in section 6 points to it.
 
 NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
@@ -34,9 +34,9 @@ passes static checks; it is untested on that hardware.
 
 **DLSS on AMD and Intel.** DLSS and DLSS Frame Gen run only on NVIDIA RTX hardware. On
 AMD and Intel use FSR upscaling and FSR frame generation (on Intel, or the title's own
-upscaler). In the Control Deck, picking AMD or Intel switches the shown upscaler away
-from DLSS; for Intel it shows XeSS, which the Runtime does not have (and the setting is
-not sent to the Runtime).
+upscaler). In the Control Deck, picking AMD or Intel switches DLSS to FSR, which the
+Runtime takes (`LARP_UPSCALER=fsr`). XeSS is listed with no Runtime support yet and is
+not sent.
 
 ## 3. VRAM & system RAM knobs
 
@@ -92,7 +92,7 @@ difference may give one repeated or dropped frame about every 17 seconds.
 | Fixed refresh, no VRR | 1 | Off | Classic V-Sync; no tearing, slightly more latency |
 | NVIDIA with DLSS Frame Gen | Managed by Reflex | Managed by Reflex | Do not override |
 
-**Auto-Detect's FPS cap** follows your answer to "Is G-SYNC or FreeSync on?": with VRR on, or Not sure, it caps 3 FPS under the refresh rate (lower still from 240 Hz up) so VRR stays engaged; with VRR off, it caps at the refresh rate. With DLSS frame generation on, the cap sent is the game's own rate, half of that, because frame generation doubles it on screen. The FPS row stays unticked until you answer, because a cap under the refresh rate repeats frames on a fixed-refresh display.
+**Auto-Detect's FPS cap** follows your answer to "Is G-SYNC or FreeSync on for this display?": with VRR on, or Not sure, it caps 3 FPS under the refresh rate (lower still from 240 Hz up) so VRR stays engaged; with VRR off, it caps at the refresh rate. With DLSS frame generation on, the cap sent is the game's own rate, half of that, because frame generation doubles it on screen. The FPS row stays unticked until you answer, because a cap under the refresh rate repeats frames on a fixed-refresh display.
 
 ### HAGS for NVIDIA Frame Gen
 
