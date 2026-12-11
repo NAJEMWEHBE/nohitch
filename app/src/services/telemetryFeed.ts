@@ -11,6 +11,7 @@ import {
 } from '../contracts/telemetry';
 import { NOT_WIRED_LABEL } from '../contracts/launch';
 import type { StallFeedRead, TelemetryFeedRead } from '../contracts/runtimeFeed';
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
 import type { HostProbeReport } from './tauriBridge';
 
 export interface TelemetryStreamSample {
@@ -293,6 +294,52 @@ export function applyLiveTelemetryPoll(
   };
 }
 
+interface SeedTracker {
+  sortedHistory: number[];
+  sortedJitter: number[];
+  keepSample: boolean;
+}
+
+function insertSorted(arr: number[], value: number): void {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  arr.splice(lo, 0, value);
+}
+
+function computePercentileLowsFromSorted(sorted: readonly number[]): { low1: number; low01: number } {
+  const n = sorted.length;
+  if (n === 0) return { low1: 0, low01: 0 };
+  let totalTime = 0;
+  for (let i = 0; i < n; i += 1) totalTime += sorted[i];
+  const cutoff1 = totalTime * 0.99;
+  const cutoff01 = totalTime * 0.999;
+  let running = 0;
+  let frame1 = sorted[n - 1];
+  let frame01 = sorted[n - 1];
+  let found1 = false;
+  for (let i = 0; i < n; i += 1) {
+    const ms = sorted[i];
+    running += ms;
+    if (!found1 && running >= cutoff1) {
+      frame1 = ms;
+      found1 = true;
+    }
+    if (running >= cutoff01) {
+      frame01 = ms;
+      break;
+    }
+  }
+  return {
+    low1: frame1 > 0 ? Number((1000 / frame1).toFixed(1)) : 0,
+    low01: frame01 > 0 ? Number((1000 / frame01).toFixed(1)) : 0,
+  };
+}
+
 export function createInitialTelemetryState(profile: TuningProfile): TelemetrySimulatorState {
   const state: TelemetrySimulatorState = {
     samples: [],
@@ -308,11 +355,19 @@ export function createInitialTelemetryState(profile: TuningProfile): TelemetrySi
     lastStallCategory: null,
     lastStallFrameIndex: 0,
   };
+  const seedFrames = 1000;
+  const keepSamples = 600;
+  const tracker: SeedTracker = {
+    sortedHistory: [],
+    sortedJitter: [],
+    keepSample: false,
+  };
   // Seed a clean 1,000-frame session (~16.7 s at 60 Hz) with smooth ~16.5 ms frames and a single
   // visible 54.8 ms spike so CapFrameX 1% low (~57 FPS) and 0.1% low (18.2 FPS) match the trace exactly.
-  for (let i = 0; i < 1000; i += 1) {
+  for (let i = 0; i < seedFrames; i += 1) {
     if (i === 860) state.pendingStallMs = 54.8;
-    stepTelemetrySimulator(state, profile);
+    tracker.keepSample = i >= seedFrames - keepSamples;
+    stepTelemetrySimulatorInternal(state, profile, keepSamples, tracker);
   }
   return state;
 }
@@ -326,6 +381,15 @@ export function stepTelemetrySimulator(
   state: TelemetrySimulatorState,
   profile: TuningProfile,
   maxSamples = 600
+): TelemetryStreamSample {
+  return stepTelemetrySimulatorInternal(state, profile, maxSamples, null);
+}
+
+function stepTelemetrySimulatorInternal(
+  state: TelemetrySimulatorState,
+  profile: TuningProfile,
+  maxSamples: number,
+  seedTracker: SeedTracker | null
 ): TelemetryStreamSample {
   state.frameIndex += 1;
   const n = deterministicNoise(state.frameIndex);
@@ -399,6 +463,10 @@ export function stepTelemetrySimulator(
   if (state.historyMs.length > 1000) {
     state.historyMs.shift();
   }
+  if (seedTracker && Number.isFinite(frameMs) && frameMs > 0) {
+    insertSorted(seedTracker.sortedHistory, frameMs);
+    insertSorted(seedTracker.sortedJitter, Math.abs(frameMs - baseTarget));
+  }
 
   const isStall = frameMs >= Math.max(50, baseTarget * 3) || hwndOccluded;
   const watchdogState = hwndOccluded
@@ -408,6 +476,24 @@ export function stepTelemetrySimulator(
       : warnings.length > 0
         ? 'degraded'
         : 'healthy';
+
+  let fps1PctLow = 0;
+  let fps01PctLow = 0;
+  let pacingJitterMs = 0;
+  if (!seedTracker) {
+    fps1PctLow = computePercentileLowFps(state.historyMs, 0.99);
+    fps01PctLow = computePercentileLowFps(state.historyMs, 0.999);
+    pacingJitterMs = computeP95JitterMs(state.historyMs, baseTarget);
+  } else if (seedTracker.keepSample) {
+    const lows = computePercentileLowsFromSorted(seedTracker.sortedHistory);
+    fps1PctLow = lows.low1;
+    fps01PctLow = lows.low01;
+    const jitterLen = seedTracker.sortedJitter.length;
+    pacingJitterMs =
+      jitterLen > 0
+        ? Number(seedTracker.sortedJitter[Math.min(jitterLen - 1, Math.floor((jitterLen - 1) * 0.95))].toFixed(2))
+        : 0;
+  }
 
   const frame: TelemetryFrame = {
     schema: 'nohitch.telemetry.v1',
@@ -419,9 +505,9 @@ export function stepTelemetrySimulator(
     cpu_ms: Number(cpuMs.toFixed(2)),
     gpu_ms: Number(gpuMs.toFixed(2)),
     fps_instant: frameMs > 0 ? Number((1000 / frameMs).toFixed(1)) : 0,
-    fps_1pct_low: computePercentileLowFps(state.historyMs, 0.99),
-    fps_01pct_low: computePercentileLowFps(state.historyMs, 0.999),
-    pacing_jitter_ms: computeP95JitterMs(state.historyMs, baseTarget),
+    fps_1pct_low: fps1PctLow,
+    fps_01pct_low: fps01PctLow,
+    pacing_jitter_ms: pacingJitterMs,
     shader_queue_depth: shaderQueue,
     shaders_compiled_total: state.shadersCompiled,
     vram_used_mb: vramUsedMb,
@@ -471,7 +557,13 @@ export function stepTelemetrySimulator(
   }
 
   const entry: TelemetryStreamSample = { frame, stallFlag, shaderEvent };
-  state.samples = [...state.samples, entry].slice(-maxSamples);
+  if (seedTracker) {
+    if (seedTracker.keepSample) {
+      state.samples.push(entry);
+    }
+  } else {
+    state.samples = [...state.samples, entry].slice(-maxSamples);
+  }
   return entry;
 }
 
@@ -486,6 +578,8 @@ export interface PreflightEvalOptions {
   probePending?: boolean;
   probeError?: string | null;
   shaderBreakdown?: PreflightShaderBreakdown;
+  t?: TranslateFn;
+  tBackend?: (raw: string) => string;
 }
 
 type PreflightHostProbe = Partial<HostProbeReport> &
@@ -505,8 +599,16 @@ export function evaluatePreflightChecks(
   vendor: HardwareVendor = 'nvidia-rtx',
   simulateFault = false,
   hostProbe: PreflightHostProbe | null = null,
-  options: PreflightEvalOptions = {}
+  optionsOrT: PreflightEvalOptions | TranslateFn = {},
+  tBackendArg?: (raw: string) => string
 ): { verdict: 'READY' | 'CHECK' | 'BLOCKED'; checks: PreflightCheck[] } {
+  const options: PreflightEvalOptions = typeof optionsOrT === 'function' ? {} : optionsOrT;
+  const t: TranslateFn =
+    typeof optionsOrT === 'function' ? optionsOrT : (options.t ?? defaultTranslate);
+  const tBackend: (raw: string) => string =
+    typeof optionsOrT === 'function'
+      ? (tBackendArg ?? ((raw) => raw))
+      : (options.tBackend ?? tBackendArg ?? ((raw) => raw));
   const isDesktop = options.isDesktop ?? false;
   const probePending = Boolean(isDesktop && options.probePending && !hostProbe && !options.probeError);
   const probeError = isDesktop && options.probeError ? options.probeError : null;
@@ -550,6 +652,7 @@ export function evaluatePreflightChecks(
     hostProbe?.fsr_dll_present === false;
 
   const preciseFault = precisionFaults > 0 || simulateFault;
+  const notWiredLabel = t('launch.notWiredLabel') || NOT_WIRED_LABEL;
 
   // Host OS & GPU Probe row
   let hostStatus: PreflightCheck['status'] = 'pass';
@@ -621,18 +724,24 @@ export function evaluatePreflightChecks(
 
   if (frameGenInvalidForVendor) {
     vendorStatus = 'blocked';
-    vendorDetail = `NVIDIA DLSS Frame Generation (frame_gen_dlss_g) is unsupported on ${effectiveVendor}; switch to VRR Tearing or VSync.`;
-    vendorAction = 'Switch to vendor-supported mode';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailFgInvalid', { vendor: effectiveVendor });
+    vendorAction = t('preflight.check.vendorUpscaler.actionMismatch');
     vendorActionKind = 'open-settings';
   } else if (upscalerInvalidForVendor) {
     vendorStatus = 'blocked';
-    vendorDetail = `Selected ${profile.upscalerMode} is unsupported on ${effectiveVendor}; switch to FSR.`;
-    vendorAction = 'Switch to vendor-supported mode';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailUpscalerInvalid', {
+      upscalerMode: profile.upscalerMode,
+      vendor: effectiveVendor,
+    });
+    vendorAction = t('preflight.check.vendorUpscaler.actionMismatch');
     vendorActionKind = 'open-settings';
   } else if (unsentUpscaler) {
     vendorStatus = 'check';
-    vendorDetail = `${unsentUpscaler} has no Runtime support yet, so LARP_UPSCALER not sent and the title runs without it.`;
-    vendorAction = `Pick ${effectiveVendor === 'nvidia-rtx' ? 'DLSS Super Resolution or FSR' : 'FSR'} to send an upscaler`;
+    vendorDetail = t('preflight.check.vendorUpscaler.detailUnsent', { upscaler: unsentUpscaler });
+    vendorAction =
+      effectiveVendor === 'nvidia-rtx'
+        ? t('preflight.check.vendorUpscaler.actionUnsentNvidia')
+        : t('preflight.check.vendorUpscaler.actionUnsentOther');
     vendorActionKind = 'open-settings';
   } else if (missingStreamline) {
     vendorStatus = 'check';
@@ -659,7 +768,7 @@ export function evaluatePreflightChecks(
   const checks: PreflightCheck[] = [
     {
       id: 'd3d12-agility',
-      label: 'Host OS & Runtime Probe',
+      label: t('preflight.check.hostProbe.label'),
       status: hostStatus,
       detail: hostDetail,
       action: hostAction,
@@ -667,7 +776,7 @@ export function evaluatePreflightChecks(
     },
     {
       id: 'install-folder',
-      label: 'Install Folder Safety',
+      label: t('preflight.check.installFolder.label'),
       status:
         hostProbe && hostProbe.install_dir_safe === false
           ? 'check'
@@ -676,30 +785,31 @@ export function evaluatePreflightChecks(
             : 'unchecked',
       detail:
         hostProbe && hostProbe.install_dir_safe === false
-          ? hostProbe.install_dir_warning?.trim() ||
-            'NoHitch is inside a cloud-synced or protected folder. Move it to a plain local path like C:\\Games\\NoHitch.'
+          ? hostProbe.install_dir_warning?.trim()
+            ? tBackend(hostProbe.install_dir_warning.trim())
+            : t('preflight.check.installFolder.detailUnsafeDefault')
           : hostProbe && hostProbe.install_dir_safe === true
             ? hostProbe.install_dir?.trim()
-              ? `Install folder verified: ${hostProbe.install_dir.trim()} (outside OneDrive and Program Files).`
-              : 'Local install folder verified outside OneDrive and Program Files.'
-            : 'Not checked yet — run the desktop host probe to verify the install folder.',
+              ? t('preflight.check.installFolder.detailSafePath', { path: hostProbe.install_dir.trim() })
+              : t('preflight.check.installFolder.detailSafeGeneric')
+            : t('preflight.check.installFolder.detailUnchecked'),
       action:
         hostProbe && hostProbe.install_dir_safe === false
-          ? 'Move NoHitch to C:\\Games\\NoHitch'
+          ? t('preflight.check.installFolder.action')
           : undefined,
     },
     {
       id: 'shader-precision',
-      label: 'Shader Precision Guards',
+      label: t('preflight.check.shaderPrecision.label'),
       // Only the bundled shader inventory moves this check: the Runtime does not read the
       // Strict Precision Guard setting yet, so turning it off changes nothing at launch.
       status: preciseFault ? 'blocked' : 'pass',
       detail: preciseFault
-        ? 'Missing precise qualifier detected in lighting shader; launch blocked.'
+        ? t('preflight.check.shaderPrecision.detailFault')
         : `${manifestSummary}${installShaderNote}${
             profile.precisionGuardStrict
               ? ''
-              : ` The Strict Precision Guard switch is ${NOT_WIRED_LABEL}: the Runtime does not read it.`
+              : t('preflight.check.shaderPrecision.detailNotWiredSuffix', { notWiredLabel })
           }`,
       action: preciseFault ? 'Open Shader Inspector' : undefined,
       actionKind: preciseFault ? 'open-shaders' : undefined,
@@ -708,8 +818,8 @@ export function evaluatePreflightChecks(
       id: 'vendor-upscaler',
       label:
         effectiveVendor === 'nvidia-rtx'
-          ? 'GPU Vendor & Upscaler/FG Match'
-          : 'GPU Vendor & Upscaler/Pacing Match',
+          ? t('preflight.check.vendorUpscaler.labelNvidia')
+          : t('preflight.check.vendorUpscaler.labelOther'),
       status: vendorStatus,
       detail: vendorDetail,
       action: vendorAction,
@@ -717,14 +827,14 @@ export function evaluatePreflightChecks(
     },
     {
       id: 'commit-headroom',
-      label: 'Windows Commit Budget',
+      label: t('preflight.check.commitHeadroom.label'),
       status: 'pass',
       detail: `Configured target: commit reserve ${profile.commitReserveGb} GiB, sent as LARP_COMMIT_RESERVE_GB. Compile workers ${profile.compileWorkersCap}, sent as LARP_PIPELINE_WORKERS. OS commit is not measured in Preflight.`,
       action: undefined,
     },
     {
       id: 'flip-isolation',
-      label: 'DXGI Independent Flip',
+      label: t('preflight.check.flipIsolation.label'),
       status: profile.telemetryPauseWhenHidden ? 'pass' : 'check',
       detail: profile.telemetryPauseWhenHidden
         ? 'Configured Deck setting: graphs pause while the Deck is hidden (actual DWM flip state is not probed); it still checks the Runtime once a second.'
@@ -734,18 +844,20 @@ export function evaluatePreflightChecks(
     },
     {
       id: 'clean-paths',
-      label: 'Cache & Save Isolation',
+      label: t('preflight.check.cleanPaths.label'),
       status: hostProbe && !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
       detail: hostProbe
         ? hostProbe.cache_save_isolated
-          ? 'Shader cache and save folders are separate, so clearing the cache cannot touch saves.'
-          : `Shader cache and save folders are not safely apart, so the cache will not be cleared${
-              hostProbe.cache_save_isolation_reason ? ` (${hostProbe.cache_save_isolation_reason})` : ''
-            }.`
-        : 'Derived cache separated from persistent saves and outside source tree.',
+          ? t('preflight.check.cleanPaths.detailIsolated')
+          : hostProbe.cache_save_isolation_reason
+            ? t('preflight.check.cleanPaths.detailOverlapWithReason', {
+                reason: tBackend(hostProbe.cache_save_isolation_reason),
+              })
+            : t('preflight.check.cleanPaths.detailOverlap')
+        : t('preflight.check.cleanPaths.detailPreview'),
       action:
         hostProbe && !hostProbe.cache_save_isolated
-          ? 'Re-check folders'
+          ? t('preflight.check.cleanPaths.action')
           : undefined,
       actionKind: hostProbe && !hostProbe.cache_save_isolated ? 'rerun-probe' : undefined,
     },

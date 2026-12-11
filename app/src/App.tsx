@@ -47,13 +47,11 @@ import { shouldShowCompactPrewarm, type PrewarmStatus } from './contracts/prewar
 import { PrewarmControl } from './components/PrewarmControl';
 import {
   deckLaunchRequest,
-  describeCommit,
   describeRuntimeStatus,
   executeUserStop,
   isRuntimeErrorStatus,
   launchSettingsFor,
   listUnwiredProfileFields,
-  NOT_WIRED_LABEL,
   planRuntimeEnv,
   resolvePrimaryControls,
   validateTitleExePath,
@@ -61,11 +59,10 @@ import {
   type RuntimeProcessStatus,
 } from './contracts/launch';
 import { formatMetricFps, formatMetricMs, formatVramReadout } from './contracts/runtimeFeed';
-
-const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
 import {
   choicesToSave,
   loadDeckChoices,
@@ -87,6 +84,18 @@ import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { QuickGuidePanel } from './components/QuickGuidePanel';
 import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
 import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
+import { useI18n } from './i18n/context';
+import {
+  formatCommit,
+  formatProfileName,
+  formatRuntimeStatus,
+  formatUnwiredProfileFieldLabel,
+  formatUpdateError,
+  formatVerdict,
+  localizeStall,
+} from './i18n/formatters';
+
+const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 
 type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
 type DeckMode = 'compact' | 'pitwall';
@@ -97,10 +106,6 @@ const shaderBreakdown = {
   guarded: shaderInventory.items.filter((i) => i.precisionGuardStatus === 'guarded').length,
   standard: shaderInventory.items.filter((i) => i.precisionGuardStatus === 'standard').length,
 };
-/** Settings a preset changes that the Runtime does not read. */
-const unwiredProfileLabels = listUnwiredProfileFields()
-  .map((f) => f.label)
-  .join(', ');
 
 /** The user's saved Deck choices, read once when the Deck opens. */
 function readSavedChoices(): DeckChoices | null {
@@ -112,6 +117,7 @@ function readSavedChoices(): DeckChoices | null {
 }
 
 export function App() {
+  const { locale, dir, t, tBackend } = useI18n();
   const isLiveDesktop = isTauriDesktop();
   // Read before saveDeckChoices runs so only a brand-new install auto-opens the Quick Guide modal.
   const [showWelcomeGuide, setShowWelcomeGuide] = useState<boolean>(() => {
@@ -138,6 +144,12 @@ export function App() {
   const [hardwareFingerprint, setHardwareFingerprint] = useState<string | null>(
     savedChoices?.hardwareFingerprint ?? null
   );
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = t('topbar.appTitle');
+    }
+  }, [t]);
+
   // The in-game performance overlay (sent as LARP_OVERLAY* only where it differs from the Runtime defaults).
   const [overlayChoice, setOverlayChoice] = useState<OverlayChoice>(() => openingOverlay(savedChoices));
   // The user's own choices in one place: what is saved and what a launch sends (tests/appWiring.test.ts).
@@ -166,21 +178,21 @@ export function App() {
     setActiveTab('profiles');
     setAutoDetectStart(true);
   };
+
   const hardwareChangedBanner = hardwareChangedNotice ? (
     <div className="kd-panel" role="status">
       <div className="kd-panel-head">
         <div>
-          <h2 className="kd-panel-title">Your hardware changed since the last Auto-Detect</h2>
-          <div className="kd-subtitle">
-            Review the recommendations for this PC. Nothing changes until you apply them.
-          </div>
+          <h2 className="kd-panel-title">{t('deck.hwChangedTitle')}</h2>
+          <div className="kd-subtitle">{t('deck.hwChangedSubtitle')}</div>
         </div>
         <button type="button" className="kd-key" onClick={openAutoDetect}>
-          Review
+          {t('deck.hwChangedReview')}
         </button>
       </div>
     </div>
   ) : null;
+
   const [manualPaused, setManualPaused] = useState(false);
   const [hiddenPaused, setHiddenPaused] = useState(false);
   const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);
@@ -412,7 +424,7 @@ export function App() {
       }
 
       if (stepped) {
-        setTick((t) => (t + 1) % 1_000_000);
+        setTick((prev) => (prev + 1) % 1_000_000);
       }
       rafId = window.requestAnimationFrame(frameLoop);
     };
@@ -508,6 +520,8 @@ export function App() {
           probePending,
           probeError,
           shaderBreakdown,
+          t,
+          tBackend,
         }
       ),
     [
@@ -520,7 +534,17 @@ export function App() {
       probePending,
       probeError,
       preflightRunCount,
+      t,
+      tBackend,
     ]
+  );
+
+  const unwiredProfileLabels = useMemo(
+    () =>
+      listUnwiredProfileFields()
+        .map((f) => formatUnwiredProfileFieldLabel(f.field, f.label, t))
+        .join(locale === 'ar' ? '، ' : ', '),
+    [locale, t]
   );
 
   const handlePreflightAction = (check: PreflightCheck) => {
@@ -581,7 +605,7 @@ export function App() {
     if (capturedStall) {
       setSelectedStall(capturedStall);
     }
-    setTick((t) => t + 1);
+    setTick((prev) => prev + 1);
   };
 
   const handleCheckUpdates = async () => {
@@ -592,14 +616,16 @@ export function App() {
 
   const updateStatusText =
     updateCheck.status === 'checking'
-      ? 'Checking…'
+      ? t('nav.updateChecking')
       : updateCheck.status === 'up-to-date'
-        ? `Up to date (v${CURRENT_APP_VERSION})`
+        ? t('nav.updateUpToDate', { version: CURRENT_APP_VERSION })
         : updateCheck.status === 'update-available'
-          ? `Update v${updateCheck.latestVersion} available`
+          ? t('nav.updateAvailable', { version: updateCheck.latestVersion })
           : updateCheck.status === 'error'
-            ? 'Offline / check failed'
+            ? t('nav.updateError')
             : null;
+  const updateErrorDetail =
+    updateCheck.status === 'error' ? formatUpdateError(updateCheck.message, t) : null;
   const updateTone =
     updateCheck.status === 'up-to-date'
       ? 'var(--kd-flag-green)'
@@ -816,11 +842,20 @@ export function App() {
     launchState,
   });
   const commitReadout = latest
-    ? describeCommit(latest)
+    ? formatCommit(latest, t)
     : { value: '—', foot: 'Waiting for game runtime', barPercent: 0, red: false };
   const vramReadout = formatVramReadout(latest);
   const userStopped = stoppedByUser || stopRequestedRef.current;
   const runtimeStatusIsError = isRuntimeErrorStatus(runtimeStatus, { stoppedByUser: userStopped });
+  const runtimeStatusText =
+    userStopped && runtimeStatus && !runtimeStatus.running
+      ? describeRuntimeStatus(runtimeStatus, { stoppedByUser: true })
+      : formatRuntimeStatus(runtimeStatus, t);
+  const latestStall = sim.stalls[0] ?? null;
+  const latestStallLocalized = latestStall ? localizeStall(latestStall, t) : null;
+  const selectedStallLocalized = selectedStall ? localizeStall(selectedStall, t) : null;
+  const faultCount = shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0);
+  const notWiredLabel = t('launch.notWiredLabel');
   const sessionTag =
     telemetrySessionMode === 'live'
       ? 'Live session'
@@ -833,7 +868,7 @@ export function App() {
           : 'Waiting for game runtime';
 
   return (
-    <div className="kd-shell">
+    <div className="kd-shell" dir={dir} lang={locale}>
       <header className={`kd-topbar ${isAlarm ? 'is-alarm' : ''}`}>
         <div className="kd-brand">
           <svg
@@ -851,12 +886,12 @@ export function App() {
             <circle cx="18" cy="64" r="4" fill="#F59E0B" />
             <circle cx="110" cy="64" r="4" fill="#22C55E" />
           </svg>
-          <span className="kd-brand-word">NOHITCH</span>
+          <span className="kd-brand-word">{t('topbar.brandWord')}</span>
           <span className="kd-brand-tag">{connectionBadge}</span>
         </div>
 
         <div className="kd-topbar-status">
-          <div className="kd-detent-group" role="group" aria-label="Operating mode">
+          <div className="kd-detent-group" role="group" aria-label={t('topbar.operatingModeAria')}>
             <button
               type="button"
               className={`kd-detent-btn ${activeTab === 'deck' && deckMode === 'compact' ? 'is-active' : ''}`}
@@ -865,7 +900,7 @@ export function App() {
                 setActiveTab('deck');
               }}
             >
-              Compact Play
+              {t('topbar.modeCompact')}
             </button>
             <button
               type="button"
@@ -875,7 +910,7 @@ export function App() {
                 setActiveTab('deck');
               }}
             >
-              Pit-Wall Bay
+              {t('topbar.modePitwall')}
             </button>
           </div>
 
@@ -889,7 +924,7 @@ export function App() {
                     : ''
               }`}
             />
-            <span>Preflight</span>
+            <span>{t('topbar.preflightLabel')}</span>
             <span
               className={`kd-status-value ${
                 preflight.verdict === 'BLOCKED'
@@ -899,14 +934,16 @@ export function App() {
                     : ''
               }`}
             >
-              {preflight.verdict}
+              {formatVerdict(preflight.verdict, t)}
             </span>
           </div>
 
           <div className="kd-status-item">
-            <span>Profile</span>
-            <span className="kd-status-value is-amber">{activeProfile.name}</span>
+            <span>{t('topbar.profileLabel')}</span>
+            <span className="kd-status-value is-amber">{formatProfileName(activeProfile, t)}</span>
           </div>
+
+          <LanguageSwitcher variant="topbar" />
 
           <div style={{ display: 'flex', gap: 8 }}>
             <button
@@ -919,23 +956,23 @@ export function App() {
             </button>
             {controls.canResumeDeck && controls.canStop ? (
               <button type="button" className="kd-key is-danger" onClick={() => void handleStopRuntime()}>
-                Stop Runtime
+                {t('topbar.launchStopRuntime')}
               </button>
             ) : null}
           </div>
         </div>
       </header>
 
-      <aside className="kd-rail" aria-label="Control Deck navigation">
+      <aside className="kd-rail" aria-label={t('nav.ariaLabel')}>
         <nav className="kd-rail-nav">
           {(
             [
-              ['deck', 'Control Deck', <IconDeck key="i" />],
-              ['setup', 'Quick Guide', <IconSetup key="i" />],
-              ['preflight', 'Preflight Health', <IconPreflight key="i" />],
-              ['profiles', 'All Settings', <IconProfiles key="i" />],
-              ['shaders', 'Shader Inspector', <IconShaders key="i" />],
-              ['stalls', 'Stall Diagnostics', <IconStall key="i" />],
+              ['deck', t('nav.deck'), <IconDeck key="i" />],
+              ['setup', t('nav.setup'), <IconSetup key="i" />],
+              ['preflight', t('nav.preflight'), <IconPreflight key="i" />],
+              ['profiles', t('nav.profiles'), <IconProfiles key="i" />],
+              ['shaders', t('nav.shaders'), <IconShaders key="i" />],
+              ['stalls', t('nav.stalls'), <IconStall key="i" />],
             ] as const
           ).map(([id, label, icon]) => (
             <button
@@ -952,32 +989,42 @@ export function App() {
         </nav>
 
         <div className="kd-rail-foot">
-          <div className="kd-rail-brand-sub">Schema nohitch.telemetry.v1</div>
-          <div className="kd-rail-brand-sub">Local-only · GPL-3.0-or-later</div>
+          <div className="kd-rail-brand-sub">{t('nav.schemaLabel')}</div>
+          <div className="kd-rail-brand-sub">{t('nav.licenseLabel')}</div>
           <div style={{ position: 'relative', marginTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
             <button
               type="button"
               onClick={handleCheckUpdates}
               disabled={updateCheck.status === 'checking'}
-              title={updateStatusText ? `Check Updates · ${updateStatusText}` : 'Check Updates (contacts GitHub only when clicked)'}
-              aria-label={updateStatusText ? `Check Updates. ${updateStatusText}` : 'Check Updates'}
+              title={
+                updateStatusText
+                  ? t('nav.checkUpdatesStatusTitle', { status: updateErrorDetail ?? updateStatusText })
+                  : t('nav.checkUpdatesTitle')
+              }
+              aria-label={
+                updateStatusText
+                  ? t('nav.checkUpdatesStatusAria', { status: updateStatusText })
+                  : t('nav.checkUpdates')
+              }
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 gap: 8,
                 width: '100%',
                 minWidth: 0,
-                height: 28,
-                padding: '0 5px',
+                minHeight: 28,
+                height: 'auto',
+                padding: '4px 6px',
                 background: 'transparent',
                 border: 'var(--kd-rule)',
-                borderLeft: `2px solid ${updateTone}`,
+                borderInlineStart: `2px solid ${updateTone}`,
                 color: 'var(--kd-text-mid)',
                 fontSize: 'var(--kd-t-label)',
                 fontWeight: 600,
-                letterSpacing: '0.02em',
+                lineHeight: 1.25,
+                textAlign: 'start',
                 cursor: updateCheck.status === 'checking' ? 'progress' : 'pointer',
-                whiteSpace: 'nowrap',
+                whiteSpace: 'normal',
                 overflow: 'hidden',
               }}
             >
@@ -985,7 +1032,7 @@ export function App() {
                 <path d="M10 2.5V5H7.5M2 9.5V7h2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
                 <path d="M9.6 5A3.8 3.8 0 0 0 2.7 4M2.4 7a3.8 3.8 0 0 0 6.9 1" fill="none" stroke="currentColor" strokeWidth="1.4" />
               </svg>
-              <span className="kd-rail-label">Check Updates</span>
+              <span className="kd-rail-label">{t('nav.checkUpdates')}</span>
             </button>
             {updateStatusText && (
               <div
@@ -993,19 +1040,21 @@ export function App() {
                 style={
                   railCollapsed
                     ? {
-                        // Collapsed 64px rail: float the status just right of the rail, no reflow.
+                        // Collapsed 64px rail: float the status just beyond the rail, no reflow.
                         position: 'absolute',
-                        left: 'calc(100% + 28px)',
+                        insetInlineStart: 'calc(100% + 28px)',
                         bottom: 0,
                         zIndex: 20,
                         display: 'flex',
+                        flexWrap: 'wrap',
                         alignItems: 'center',
-                        gap: 12,
+                        gap: 10,
+                        maxWidth: 280,
                         padding: '5px 10px',
-                        whiteSpace: 'nowrap',
+                        whiteSpace: 'normal',
                         background: 'var(--kd-asphalt-950)',
                         border: 'var(--kd-rule)',
-                        borderLeft: `2px solid ${updateTone}`,
+                        borderInlineStart: `2px solid ${updateTone}`,
                         color: updateTone,
                         fontSize: 'var(--kd-t-label)',
                         lineHeight: 1.3,
@@ -1019,10 +1068,21 @@ export function App() {
                     href={updateCheck.releaseUrl || RELEASES_PAGE_URL}
                     target="_blank"
                     rel="noopener noreferrer"
-                    title={`Open the v${updateCheck.latestVersion} release on GitHub`}
+                    title={t('nav.openReleasesTitle', { version: updateCheck.latestVersion })}
                     style={{ color: 'var(--kd-kerosene)', fontWeight: 600, textDecoration: 'none', whiteSpace: 'nowrap' }}
                   >
-                    ↗ Open Releases
+                    {(() => {
+                      const label = t('nav.openReleases');
+                      if (label.startsWith('↗')) {
+                        return (
+                          <>
+                            <span className="kd-arrow-ext" aria-hidden="true">↗</span>
+                            {label.slice(1)}
+                          </>
+                        );
+                      }
+                      return label;
+                    })()}
                   </a>
                 )}
               </div>
@@ -1034,7 +1094,7 @@ export function App() {
       <main className="kd-main">
         <div
           className="kd-panel"
-          aria-label="Runtime launcher"
+          aria-label={t('launch.panelAria')}
           style={{
             borderColor: launchError || runtimeStatusIsError
               ? 'var(--kd-flag-red)'
@@ -1044,32 +1104,32 @@ export function App() {
           }}
         >
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
               <div style={{ minWidth: 0 }}>
-                <div className="kd-label">Title to run</div>
+                <div className="kd-label">{t('launch.titleToRun')}</div>
                 <div
                   style={{ fontSize: 13, color: titleExe ? 'var(--kd-text-hi)' : 'var(--kd-text-mid)', overflowWrap: 'anywhere' }}
                 >
-                  {titleExe || 'None picked yet — Launch Runtime asks you to pick the title .exe.'}
+                  {titleExe ? <bdi dir="ltr">{titleExe}</bdi> : t('launch.noTitlePicked')}
                 </div>
                 <div className="kd-subtitle" style={{ marginTop: 4 }}>
                   {launchState === 'hidden-gaming'
-                    ? `${describeRuntimeStatus(runtimeStatus, { stoppedByUser: userStopped })} Telemetry keeps collecting in the background; graphs pause while you play.`
-                    : describeRuntimeStatus(runtimeStatus, { stoppedByUser: userStopped })}
+                    ? `${runtimeStatusText} Telemetry keeps collecting in the background; graphs pause while you play.`
+                    : runtimeStatusText}
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, flexShrink: 0 }}>
                 <button
                   type="button"
                   className="kd-key is-muted"
                   disabled={runtimeRunning || launchState === 'launching'}
                   onClick={() => void handlePickTitle()}
                 >
-                  {titleExe ? 'Change title…' : 'Pick title…'}
+                  {titleExe ? t('launch.changeTitle') : t('launch.pickTitle')}
                 </button>
                 {runtimeRunning ? (
                   <button type="button" className="kd-key is-danger" onClick={() => void handleStopRuntime()}>
-                    Stop Runtime
+                    {t('launch.stopRuntime')}
                   </button>
                 ) : null}
                 {launchState === 'hidden-gaming' ? (
@@ -1082,7 +1142,7 @@ export function App() {
             <ControlsList />
             {launchError ? (
               <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
-                {launchError}
+                {tBackend(launchError)}
               </div>
             ) : null}
             {telemetryError ? (
@@ -1092,16 +1152,19 @@ export function App() {
             ) : null}
             {launchWarnings.length > 0 ? (
               <div style={{ fontSize: 13, color: 'var(--kd-kerosene)' }}>
-                <div className="kd-label">Not sent to the Runtime at this launch</div>
+                <div className="kd-label">{t('launch.notSentHeading')}</div>
                 {launchWarnings.map((w) => (
-                  <div key={w}>{w}</div>
+                  <div key={w}>{tBackend(w)}</div>
                 ))}
               </div>
             ) : null}
             {runtimeStatus && !runtimeStatus.running && runtimeStatus.log_tail.length > 0 ? (
               <div>
-                <div className="kd-label">Runtime output (last lines · full log: {runtimeStatus.log_path})</div>
+                <div className="kd-label">
+                  {t('launch.runtimeOutputHeading', { logPath: runtimeStatus.log_path })}
+                </div>
                 <pre
+                  dir="ltr"
                   style={{
                     margin: 0,
                     border: 'var(--kd-rule)',
@@ -1125,13 +1188,11 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Compact Play Deck</h1>
-                <p className="kd-subtitle">
-                  One-click setup, cross-vendor hardware profile, dark-cockpit Preflight Health, and clean launch.
-                </p>
+                <h1 className="kd-title">{t('deck.compactTitle')}</h1>
+                <p className="kd-subtitle">{t('deck.compactSubtitle')}</p>
               </div>
               <button type="button" className="kd-key is-muted" onClick={() => setDeckMode('pitwall')}>
-                Open Pit-Wall Telemetry Bay
+                {t('deck.openPitwall')}
               </button>
             </div>
 
@@ -1139,34 +1200,34 @@ export function App() {
 
             <div className="kd-hero-strip">
               <div className="kd-hero-cell">
-                <span className="kd-label">Preflight Health</span>
+                <span className="kd-label">{t('deck.heroPreflightLabel')}</span>
                 <div className={`kd-verdict-word ${verdictColorClass}`} style={{ marginTop: 12 }}>
-                  {probePending ? 'CHECKING' : preflight.verdict}
+                  {probePending ? 'CHECKING' : formatVerdict(preflight.verdict, t)}
                 </div>
                 <span className="kd-metric-foot">
                   {probePending
                     ? 'Checking host environment…'
-                    : `${shaderInventory.totalShaders} bundled shaders (${shaderBreakdown.verified} RGB9E5-verified) · ${
-                        shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0)
-                      } ${
-                        shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0) === 1
-                          ? 'fault'
-                          : 'faults'
+                    : `${shaderInventory.totalShaders} bundled shaders (${shaderBreakdown.verified} RGB9E5-verified) · ${faultCount} ${
+                        faultCount === 1 ? 'fault' : 'faults'
                       }`}
                 </span>
               </div>
               <div className="kd-hero-cell">
-                <span className="kd-label">Target Frame Pacing</span>
-                <div className="kd-metric-num is-amber">{activeProfile.targetFps} FPS</div>
-                <span className="kd-metric-foot">{activeProfile.targetFrameMs} ms budget</span>
+                <span className="kd-label">{t('deck.heroTargetPacingLabel')}</span>
+                <div className="kd-metric-num is-amber">
+                  {t('deck.heroTargetFpsValue', { fps: activeProfile.targetFps })}
+                </div>
+                <span className="kd-metric-foot">
+                  {t('deck.heroTargetBudgetFoot', { ms: activeProfile.targetFrameMs })}
+                </span>
               </div>
               <div className="kd-hero-cell">
-                <span className="kd-label">1% Low (CapFrameX 99th)</span>
+                <span className="kd-label">{t('deck.hero1PctLowLabel')}</span>
                 <div className="kd-metric-num">{formatMetricFps(latest?.fps_1pct_low)}</div>
                 <span className="kd-metric-foot">{latest ? sessionTag : 'Waiting for game runtime'}</span>
               </div>
               <div className="kd-hero-cell">
-                <span className="kd-label">Commit Budget</span>
+                <span className="kd-label">{t('deck.heroCommitBudgetLabel')}</span>
                 <div className="kd-metric-num">{commitReadout.value}</div>
                 <span className="kd-metric-foot">{commitReadout.foot}</span>
               </div>
@@ -1175,19 +1236,20 @@ export function App() {
             <div className="kd-panel">
               <div className="kd-panel-head">
                 <div>
-                  <h2 className="kd-panel-title">Quick Tuning Profile</h2>
+                  <h2 className="kd-panel-title">{t('deck.quickProfileTitle')}</h2>
                   <div className="kd-subtitle">
-                    Sent to the Runtime at launch: compile workers, commit reserve, target FPS, upscaler, DLSS frame
-                    generation and sub-render workers. <strong>{NOT_WIRED_LABEL}</strong>: presets also change{' '}
-                    {unwiredProfileLabels}, which the Runtime does not read.
+                    {t('deck.quickProfileSubtitle', {
+                      notWiredLabel,
+                      unwiredLabels: unwiredProfileLabels,
+                    })}
                   </div>
                 </div>
                 <div className="kd-row-actions">
                   <button type="button" className="kd-key" onClick={openAutoDetect}>
-                    Detect my hardware
+                    {t('deck.detectMyHardware')}
                   </button>
                   <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('profiles')}>
-                    All settings
+                    {t('deck.allSettings')}
                   </button>
                 </div>
               </div>
@@ -1200,7 +1262,7 @@ export function App() {
                       className={`kd-detent-btn ${activeProfile.id === p.id ? 'is-active' : ''}`}
                       onClick={() => applyProfileSafely(p)}
                     >
-                      {p.name}
+                      {formatProfileName(p, t)}
                     </button>
                   ))}
                 </div>
@@ -1215,7 +1277,7 @@ export function App() {
                   </button>
                   {controls.compactAction === 'inspect-block' && controls.canStop ? (
                     <button type="button" className="kd-key is-danger" onClick={() => void handleStopRuntime()}>
-                      Stop Runtime
+                      {t('topbar.launchStopRuntime')}
                     </button>
                   ) : null}
                   {controls.compactAction === 'stop-runtime' && controls.canResumeDeck ? (
@@ -1250,22 +1312,19 @@ export function App() {
             <div className="kd-bay">
               <div className="kd-panel">
                 <div className="kd-panel-head">
-                  <h2 className="kd-panel-title">Hardware profile &amp; cross-vendor coverage</h2>
+                  <h2 className="kd-panel-title">{t('deck.hwProfileTitle')}</h2>
                   <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('setup')}>
-                    Quick Guide
+                    {t('deck.guidedSetup')}
                   </button>
                 </div>
                 <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <div className="kd-subtitle">
-                    The vendor buttons pick the upscaler and present mode sent at launch (DLSS or FSR, and DLSS frame
-                    generation). XeSS and DLSS Ray Reconstruction are <strong>{NOT_WIRED_LABEL}</strong>.
-                  </div>
-                  <div className="kd-detent-group" role="group" aria-label="Compact hardware selector">
+                  <div className="kd-subtitle">{t('deck.hwVendorNote', { notWiredLabel })}</div>
+                  <div className="kd-detent-group" role="group" aria-label={t('deck.hwSelectorAria')}>
                     {(
                       [
-                        ['nvidia-rtx', 'NVIDIA RTX · DLSS/Reflex'],
-                        ['amd-rdna', 'AMD RDNA · FSR 3.1'],
-                        ['intel-arc', 'Intel Arc · FSR'],
+                        ['nvidia-rtx', t('deck.vendorNvidiaShort')],
+                        ['amd-rdna', t('deck.vendorAmdShort')],
+                        ['intel-arc', t('deck.vendorIntelShort')],
                       ] as const
                     ).map(([id, label]) => (
                       <button
@@ -1279,21 +1338,32 @@ export function App() {
                     ))}
                   </div>
                   <div className="kd-subtitle">
-                    Active upscaler: <strong>{activeProfile.upscalerMode}</strong> · Present:{' '}
-                    <strong>{activeProfile.presentMode}</strong> ·{' '}
-                    {activeLaunchVars.length > 0
-                      ? `sent as ${activeLaunchVars.map(([k, v]) => `${k}=${v}`).join(', ')}`
-                      : `not sent (${NOT_WIRED_LABEL})`}
-                    {activeProfile.telemetryPauseWhenHidden ? ' · Graphs pause while the Deck is hidden.' : ''}
+                    {t('deck.activeUpscalerLabel')}{' '}
+                    <strong>
+                      <bdi dir="ltr">{activeProfile.upscalerMode}</bdi>
+                    </strong>{' '}
+                    · {t('deck.activePresentLabel')}{' '}
+                    <strong>
+                      <bdi dir="ltr">{activeProfile.presentMode}</bdi>
+                    </strong>{' '}
+                    ·{' '}
+                    {activeLaunchVars.length > 0 ? (
+                      t('deck.sentAsVars', {
+                        vars: activeLaunchVars.map(([k, v]) => `${k}=${v}`).join(', '),
+                      })
+                    ) : (
+                      t('deck.notSentVars', { notWiredLabel })
+                    )}
+                    {activeProfile.telemetryPauseWhenHidden ? ` · ${t('deck.graphsPauseNote')}` : ''}
                   </div>
                 </div>
               </div>
 
               <div className="kd-panel">
                 <div className="kd-panel-head">
-                  <h2 className="kd-panel-title">Session pacing summary</h2>
+                  <h2 className="kd-panel-title">{t('deck.pacingSummaryTitle')}</h2>
                   <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('stalls')}>
-                    Stalls ({sim.stalls.length})
+                    {t('deck.stallsButton', { count: sim.stalls.length })}
                   </button>
                 </div>
                 <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1305,9 +1375,13 @@ export function App() {
                         {formatMetricFps(latest.fps_01pct_low)} FPS
                       </div>
                       <div className="kd-subtitle">
-                        {sim.stalls[0]
-                          ? `Latest incident ${sim.stalls[0].incident_id} (${sim.stalls[0].duration_ms} ms): ${sim.stalls[0].summary}`
-                          : 'Zero stalls recorded in this session.'}
+                        {latestStall && latestStallLocalized
+                          ? t('deck.latestIncident', {
+                              id: latestStall.incident_id,
+                              duration: latestStall.duration_ms,
+                              summary: latestStallLocalized.summary,
+                            })
+                          : t('deck.zeroStallsSession')}
                       </div>
                     </>
                   ) : (
@@ -1328,7 +1402,7 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Pit-Wall Telemetry Deck</h1>
+                <h1 className="kd-title">{t('deck.pitwallTitle')}</h1>
                 <p className="kd-subtitle">
                   {isLiveDesktop
                     ? `Live telemetry feed (~4 Hz snapshots · ${sessionTag}), CapFrameX 1% / 0.1% lows, Windows Commit Budget, and Stall Diagnostics.`
@@ -1341,14 +1415,14 @@ export function App() {
                   className="kd-key is-muted"
                   onClick={() => setPersistenceMode((v) => !v)}
                 >
-                  {persistenceMode ? 'Persistence: On' : 'Persistence: Off'}
+                  {persistenceMode ? t('deck.persistenceOn') : t('deck.persistenceOff')}
                 </button>
                 <button type="button" className="kd-key is-muted" onClick={() => setManualPaused((p) => !p)}>
-                  {manualPaused ? 'Resume stream' : 'Pause stream'}
+                  {manualPaused ? 'Resume stream' : t('deck.pauseStream')}
                 </button>
                 {showSimControls ? (
                   <button type="button" className="kd-key" onClick={() => handleInject('gpu')}>
-                    Test stall flag
+                    {t('deck.testStallFlag')}
                   </button>
                 ) : null}
               </div>
@@ -1356,7 +1430,7 @@ export function App() {
 
             <div className="kd-hero-strip">
               <div className="kd-hero-cell">
-                <span className="kd-label">Mean frame time (250 ms / 4 Hz pit-board readout)</span>
+                <span className="kd-label">{t('deck.meanFrameTimeLabel')}</span>
                 <div className="kd-hero-num-row">
                   <span
                     className={`kd-hero-num ${
@@ -1365,17 +1439,20 @@ export function App() {
                   >
                     {heroAvgMs !== null ? heroAvgMs.toFixed(1) : '—'}
                   </span>
-                  {heroAvgMs !== null ? <span className="kd-hero-unit">ms</span> : null}
+                  {heroAvgMs !== null ? <span className="kd-hero-unit">{t('deck.unitMs')}</span> : null}
                 </div>
                 <span className="kd-metric-foot">
                   {latest
-                    ? `Instant ${formatMetricFps(latest.fps_instant)} FPS · Target ${activeProfile.targetFrameMs} ms`
+                    ? t('deck.instantAndTargetFoot', {
+                        fps: formatMetricFps(latest.fps_instant),
+                        targetMs: activeProfile.targetFrameMs,
+                      })
                     : `Waiting for game runtime · Target ${activeProfile.targetFrameMs} ms`}
                 </span>
               </div>
 
               <div className="kd-hero-cell">
-                <span className="kd-label">1% Low / 0.1% Low (CapFrameX)</span>
+                <span className="kd-label">{t('deck.lowsLabel')}</span>
                 <div className="kd-metric-num is-amber">{formatMetricFps(latest?.fps_1pct_low)}</div>
                 <span className="kd-metric-foot">
                   {latest
@@ -1385,11 +1462,11 @@ export function App() {
               </div>
 
               <div className="kd-hero-cell">
-                <span className="kd-label">VRAM Budget (D3D12MA)</span>
-                <div className="kd-metric-num">
-                  {vramReadout.primary}
+                <span className="kd-label">{t('deck.vramBudgetLabel')}</span>
+                <div className="kd-metric-num" style={{ direction: dir }}>
+                  <bdi dir="ltr">{vramReadout.primary}</bdi>
                   {vramReadout.unit ? (
-                    <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
+                    <span className="kd-metric-unit" style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
                       {' '}{vramReadout.unit}
                     </span>
                   ) : null}
@@ -1407,9 +1484,9 @@ export function App() {
               </div>
 
               <div className="kd-hero-cell">
-                <span className="kd-label">Windows Commit Budget</span>
-                <div className={`kd-metric-num ${commitReadout.red ? 'is-red' : ''}`}>
-                  {commitReadout.value}
+                <span className="kd-label">{t('deck.windowsCommitBudgetLabel')}</span>
+                <div className={`kd-metric-num ${commitReadout.red ? 'is-red' : ''}`} style={{ direction: dir }}>
+                  <bdi dir="ltr">{commitReadout.value}</bdi>
                 </div>
                 <span className="kd-metric-foot">{commitReadout.foot}</span>
                 {commitReadout.barPercent > 0 ? (
@@ -1426,7 +1503,7 @@ export function App() {
             <div className="kd-bay">
               <div className="kd-panel">
                 <div className="kd-panel-head">
-                  <h2 className="kd-panel-title">Telemetry Frame oscilloscope (4 channels · shared cursor)</h2>
+                  <h2 className="kd-panel-title">{t('deck.scopePanelTitle')}</h2>
                   <span className="kd-label">
                     {latest
                       ? `${
@@ -1452,12 +1529,12 @@ export function App() {
 
               <div className="kd-panel">
                 <div className={`kd-panel-head ${sim.stalls.length > 0 ? 'is-alarm' : ''}`}>
-                  <h2 className="kd-panel-title">Stall Diagnostic feed</h2>
+                  <h2 className="kd-panel-title">{t('deck.stallFeedTitle')}</h2>
                   <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('stalls')}>
-                    Open full diagnostics ({sim.stalls.length})
+                    {t('deck.openFullDiagnostics', { count: sim.stalls.length })}
                   </button>
                 </div>
-                {selectedStall && (
+                {selectedStall && selectedStallLocalized && (
                   <div
                     style={{
                       padding: '12px 16px',
@@ -1466,11 +1543,14 @@ export function App() {
                     }}
                   >
                     <div className="kd-label" style={{ color: 'var(--kd-kerosene)' }}>
-                      Cursor locked on {selectedStall.incident_id} ({selectedStall.duration_ms} ms)
+                      {t('deck.cursorLockedOn', {
+                        id: selectedStall.incident_id,
+                        duration: selectedStall.duration_ms,
+                      })}
                     </div>
-                    <div style={{ marginTop: 4, fontSize: 14 }}>{selectedStall.summary}</div>
+                    <div style={{ marginTop: 4, fontSize: 14 }}>{selectedStallLocalized.summary}</div>
                     <div className="kd-subtitle" style={{ marginTop: 4 }}>
-                      Fix: {selectedStall.remediation}
+                      {t('deck.stallFixPrefix', { remediation: selectedStallLocalized.remediation })}
                     </div>
                   </div>
                 )}
@@ -1478,30 +1558,37 @@ export function App() {
                   {sim.stalls.length === 0 ? (
                     <div className="kd-panel-body">
                       <div className="kd-subtitle">
-                        {latest ? 'No stalls recorded in this session.' : 'Waiting for game runtime.'}
+                        {latest ? t('deck.zeroStallsSession') : 'Waiting for game runtime.'}
                       </div>
                     </div>
                   ) : (
-                    sim.stalls.slice(0, 5).map((stall) => (
-                      <div
-                        key={stall.incident_id}
-                        className="kd-check-row"
-                        style={{ cursor: 'pointer', gridTemplateColumns: '10px 76px 1fr' }}
-                        onClick={() => {
-                          setSelectedStall(stall);
-                          setSelectedFrameIndex(stall.frame_index);
-                        }}
-                      >
-                        <span className="kd-lamp is-fault" />
-                        <strong style={{ color: 'var(--kd-flag-red)', fontVariantNumeric: 'tabular-nums' }}>
-                          {stall.duration_ms} ms
-                        </strong>
-                        <div>
-                          <div style={{ fontWeight: 600 }}>{stall.incident_id}</div>
-                          <div className="kd-subtitle">{stall.summary}</div>
+                    sim.stalls.slice(0, 5).map((stall) => {
+                      const localized = localizeStall(stall, t);
+                      return (
+                        <div
+                          key={stall.incident_id}
+                          className="kd-check-row"
+                          style={{ cursor: 'pointer', gridTemplateColumns: '10px 76px minmax(0, 1fr)' }}
+                          onClick={() => {
+                            setSelectedStall(stall);
+                            setSelectedFrameIndex(stall.frame_index);
+                          }}
+                        >
+                          <span className="kd-lamp is-fault" />
+                          <strong style={{ color: 'var(--kd-flag-red)', fontVariantNumeric: 'tabular-nums' }}>
+                            <bdi dir="ltr">
+                              {stall.duration_ms} {t('deck.unitMs')}
+                            </bdi>
+                          </strong>
+                          <div>
+                            <div style={{ fontWeight: 600 }}>
+                              <bdi dir="ltr">{stall.incident_id}</bdi>
+                            </div>
+                            <div className="kd-subtitle">{localized.summary}</div>
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>
@@ -1513,10 +1600,8 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Quick Guide</h1>
-                <p className="kd-subtitle">
-                  Five-step setup covering folder safety, live GPU Auto-Detect, clean-room title selection, Preflight lights, and deck modes.
-                </p>
+                <h1 className="kd-title">{t('quickGuide.pageTitle')}</h1>
+                <p className="kd-subtitle">{t('quickGuide.pageSubtitle')}</p>
               </div>
             </div>
             <QuickGuidePanel
@@ -1553,10 +1638,8 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Preflight Health</h1>
-                <p className="kd-subtitle">
-                  Launch readiness gate covering host folder safety, Precision Guards, vendor upscaler match, Commit Budget, and Independent Flip.
-                </p>
+                <h1 className="kd-title">{t('preflight.pageTitle')}</h1>
+                <p className="kd-subtitle">{t('preflight.pageSubtitle')}</p>
               </div>
             </div>
             <PreflightPanel
@@ -1578,10 +1661,8 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Tuning Profiles &amp; All Settings</h1>
-                <p className="kd-subtitle">
-                  Cross-vendor hardware settings (NVIDIA, AMD, Intel) with single-click revert to Stock Baseline.
-                </p>
+                <h1 className="kd-title">{t('profiles.pageTitle')}</h1>
+                <p className="kd-subtitle">{t('profiles.pageSubtitle')}</p>
               </div>
             </div>
             {hardwareChangedBanner}
@@ -1614,8 +1695,8 @@ export function App() {
               overlay={overlayChoice}
               onChangeOverlay={setOverlayChoice}
               onChangeOverrides={(next) => {
-                setTouchedSettings((t) =>
-                  markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: activeProfile, overrides: next })
+                setTouchedSettings((prev) =>
+                  markTouched(prev, { profile: activeProfile, overrides: settingsOverrides }, { profile: activeProfile, overrides: next })
                 );
                 setSettingsOverrides(next);
               }}
@@ -1624,8 +1705,8 @@ export function App() {
                 // Compare what will really be kept (clamped to the card), so a preset whose
                 // DLSS the card cannot run does not mark rows hand-set that did not change.
                 const safe = clampProfileForHardware(p, hardwareTier);
-                setTouchedSettings((t) =>
-                  markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: safe, overrides: settingsOverrides })
+                setTouchedSettings((prev) =>
+                  markTouched(prev, { profile: activeProfile, overrides: settingsOverrides }, { profile: safe, overrides: settingsOverrides })
                 );
                 applyProfileSafely(safe);
               }}
@@ -1651,10 +1732,8 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Shader &amp; Graphics Precision Inspector</h1>
-                <p className="kd-subtitle">
-                  Bundled shader manifest (static build-time snapshot of replacement shaders, Precision Guards, and Ray Structure Views).
-                </p>
+                <h1 className="kd-title">{t('shaders.pageTitle')}</h1>
+                <p className="kd-subtitle">{t('shaders.pageSubtitle')}</p>
               </div>
             </div>
             <ShaderInspectorPanel inventory={shaderInventory} />
@@ -1665,10 +1744,8 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">Stall Diagnostics</h1>
-                <p className="kd-subtitle">
-                  Deterministic incident classifier (nohitch.stall.v1) with accurate DXGI error decoding and remediation.
-                </p>
+                <h1 className="kd-title">{t('stalls.pageTitle')}</h1>
+                <p className="kd-subtitle">{t('stalls.pageSubtitle')}</p>
               </div>
             </div>
             <StallDiagnosticsPanel

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StallDiagnostic } from '../contracts/telemetry';
-import { describeCommit } from '../contracts/launch';
 import { formatMetricMs } from '../contracts/runtimeFeed';
 import type { TelemetryStreamSample } from '../services/telemetryFeed';
+import { useI18n } from '../i18n/context';
+import { formatCommit } from '../i18n/formatters';
 
 interface TelemetryOscilloscopeProps {
   samples: TelemetryStreamSample[];
@@ -21,6 +22,7 @@ export function TelemetryOscilloscope({
   onSelectFrameIndex,
   persistenceMode,
 }: TelemetryOscilloscopeProps) {
+  const { locale, dir, t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const highScaleUntilRef = useRef<number>(0);
@@ -221,16 +223,26 @@ export function TelemetryOscilloscope({
       ctx.stroke();
     }
 
-    // Inline axis labels (Barlow Semi Condensed, never monospace)
-    ctx.font = '600 11px "Barlow Semi Condensed", sans-serif';
+    // Inline axis labels: always anchor LTR so Arabic RTL never clips x = 8 labels off-canvas;
+    // wrap RTL label strings in Unicode RLI/PDI so Arabic words + Latin units read naturally.
+    const axisLabel = (text: string) => (dir === 'rtl' ? `\u2067${text}\u2069` : text);
+    ctx.direction = 'ltr';
+    ctx.font = '600 11px "Barlow Semi Condensed", "IBM Plex Sans Arabic", "IBM Plex Sans", sans-serif';
+    ctx.textAlign = 'left';
     ctx.fillStyle = '#2BD67B';
-    ctx.fillText(`Frame Pacing target ${targetFrameMs.toFixed(2)} ms`, 8, Math.max(mainTop + 12, targetY - 4));
+    ctx.fillText(
+      axisLabel(t('oscilloscope.axisTarget', { targetMs: targetFrameMs.toFixed(2) })),
+      8,
+      Math.max(mainTop + 12, targetY - 4)
+    );
     ctx.fillStyle = '#9AA0A6';
-    ctx.fillText(`Y-scale 0–${maxMs.toFixed(1)} ms`, width - 96, mainTop + 14);
-    ctx.fillText('CPU / GPU split', 8, splitTop + 13);
-    ctx.fillText('Shader compile queue', 8, queueTop + 13);
-    ctx.fillText('Commit Budget %', 8, commitTop + 13);
-  }, [slice, targetFrameMs, activeIdx, persistenceMode]);
+    ctx.textAlign = 'right';
+    ctx.fillText(axisLabel(t('oscilloscope.axisScale', { maxMs: maxMs.toFixed(1) })), width - 8, mainTop + 14);
+    ctx.textAlign = 'left';
+    ctx.fillText(axisLabel(t('oscilloscope.axisCpuGpu')), 8, splitTop + 13);
+    ctx.fillText(axisLabel(t('oscilloscope.axisShaderQueue')), 8, queueTop + 13);
+    ctx.fillText(axisLabel(t('oscilloscope.axisCommitBudget')), 8, commitTop + 13);
+  }, [slice, targetFrameMs, activeIdx, persistenceMode, locale, dir, t]);
 
   const handlePointerMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -271,8 +283,9 @@ export function TelemetryOscilloscope({
     <div className="kd-scope-wrap">
       <canvas
         ref={canvasRef}
+        dir="ltr"
         className="kd-scope-canvas"
-        aria-label="Live Telemetry Frame oscilloscope"
+        aria-label={t('oscilloscope.canvasAria')}
         onMouseMove={handlePointerMove}
         onMouseLeave={() => setHoverIndex(null)}
         onClick={handleClick}
@@ -280,17 +293,43 @@ export function TelemetryOscilloscope({
       <div className="kd-scope-legend">
         <div>
           {activeSample
-            ? 'Click any red stall block in the top flag rail to lock the shared cursor and inspect its Stall Diagnostic.'
+            ? t('oscilloscope.legendHint')
             : 'Waiting for game runtime — frames will appear once a title runs.'}
         </div>
         {activeSample && (
-          <div className="kd-cursor-chip">
-            <span>Frame #{activeSample.frame.frame_index}</span>
-            <span>Total {activeSample.frame.frame_time_ms.toFixed(2)} ms</span>
-            <span>CPU {formatMetricMs(activeSample.frame.cpu_ms, 1)}</span>
-            <span>GPU {formatMetricMs(activeSample.frame.gpu_ms, 1)}</span>
-            <span>Queue {activeSample.frame.shader_queue_depth > 0 ? activeSample.frame.shader_queue_depth : '—'}</span>
-            <span>Commit {describeCommit(activeSample.frame).value}</span>
+          <div className="kd-cursor-chip kd-scope-cursor">
+            <span>
+              <bdi dir="ltr">{t('oscilloscope.cursorFrame', { frame: activeSample.frame.frame_index })}</bdi>
+            </span>
+            <span>
+              <bdi dir="ltr">{t('oscilloscope.cursorTotal', { ms: activeSample.frame.frame_time_ms.toFixed(2) })}</bdi>
+            </span>
+            <span>
+              <bdi dir="ltr">
+                {activeSample.frame.cpu_ms > 0
+                  ? t('oscilloscope.cursorCpu', { ms: activeSample.frame.cpu_ms.toFixed(1) })
+                  : `CPU ${formatMetricMs(activeSample.frame.cpu_ms, 1)}`}
+              </bdi>
+            </span>
+            <span>
+              <bdi dir="ltr">
+                {activeSample.frame.gpu_ms > 0
+                  ? t('oscilloscope.cursorGpu', { ms: activeSample.frame.gpu_ms.toFixed(1) })
+                  : `GPU ${formatMetricMs(activeSample.frame.gpu_ms, 1)}`}
+              </bdi>
+            </span>
+            <span>
+              <bdi dir="ltr">
+                {t('oscilloscope.cursorQueue', {
+                  depth: activeSample.frame.shader_queue_depth > 0 ? activeSample.frame.shader_queue_depth : '—',
+                })}
+              </bdi>
+            </span>
+            <span>
+              <bdi dir="ltr">
+                {t('oscilloscope.cursorCommit', { value: formatCommit(activeSample.frame, t).value })}
+              </bdi>
+            </span>
           </div>
         )}
       </div>
