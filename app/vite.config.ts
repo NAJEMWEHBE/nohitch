@@ -1,6 +1,11 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from 'vite';
+import { fileURLToPath } from 'node:url';
+import { defineConfig, searchForWorkspaceRoot } from 'vite';
 import react from '@vitejs/plugin-react';
+
+// The Auto-Detect engine imports the shared tuner core and its data from ../tools
+// (one source of truth with the Node CLI), so the dev server must be allowed to serve it.
+const sharedToolsDir = fileURLToPath(new URL('../tools', import.meta.url));
 
 export default defineConfig({
   plugins: [react()],
@@ -8,6 +13,9 @@ export default defineConfig({
   server: {
     port: 1420,
     strictPort: true,
+    fs: {
+      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir],
+    },
   },
   test: {
     // Serve real CSS text to tests (tests/offlineFonts.test.ts scans it); vitest stubs CSS as empty by default.
