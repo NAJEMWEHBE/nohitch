@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import cases from './fixtures/overlay-env-cases.json';
+import panelCases from './fixtures/overlay-panel-cases.txt?raw';
 import launcher from '../src-tauri/src/launcher.rs?raw';
 import overlaySource from '../src/contracts/overlay.ts?raw';
 import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
@@ -13,15 +14,24 @@ import {
   OVERLAY_POSITIONS,
   OVERLAY_SCALES,
   OVERLAY_VARS,
+  OVERLAY_DETAILED_COLUMNS,
+  OVERLAY_GRAPH_COLUMNS,
+  OVERLAY_SIMPLE_COLUMNS,
   fpsTone,
   overlayLaunchLines,
   overlayLevelValue,
+  overlayPanel,
   overlayPreviewLines,
+  overlayPreviewPanel,
   overlayPreviewOptions,
   overlayPreviewZoom,
   planOverlayEnv,
   toggleOverlayItem,
   type OverlayChoice,
+  type OverlayItemId,
+  type OverlayLevel,
+  type OverlayPanel,
+  type OverlayPanelFigures,
 } from '../src/contracts/overlay';
 import { OVERLAY_STRINGS, overlayText } from '../src/strings/overlay';
 import { buildRuntimeLaunchRequest, planRuntimeEnv } from '../src/contracts/launch';
@@ -240,7 +250,9 @@ describe('the preview, drawn', () => {
     );
     expect(text(html)).toMatch(/Preview · sample figures/);
     expect(html).toContain('data-corner="bottom-right"');
-    const order = ['FPS', 'Frame time', '1% low', 'Building shaders'].map((l) => text(html).indexOf(l));
+    // As in game: the rate large with "fps" and the frame time on the head row, then the
+    // 1% low and shader building.
+    const order = ['60', 'fps', '16.7 ms', '1% low', 'Building shaders'].map((l) => text(html).indexOf(l));
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(text(html)).not.toContain('Video memory');
@@ -249,6 +261,118 @@ describe('the preview, drawn', () => {
   it('says the overlay is off instead of drawing an empty panel', () => {
     const html = renderToStaticMarkup(createElement(OverlayPreview, { choice: choice({ level: 'off' }), targetFps: 60 }));
     expect(text(html)).toMatch(/Overlay off/);
+  });
+});
+
+/** A panel as the shared cases write it (hud.rs tests `laid_out`). */
+const laidOut = (p: OverlayPanel) => [
+  `columns ${p.columns}`,
+  ...p.rows.map((r) => `${r.band}${r.spans.map((s) => ` [${s.column}]${s.text}`).join('')}`),
+];
+
+/** The cases of tests/fixtures/overlay-panel-cases.txt: name, figures line, the panel's lines. */
+function readPanelCases(source: string) {
+  const out: Array<{ name: string; figures: string; panel: string[] }> = [];
+  for (const raw of source.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    if (line.startsWith('case ')) out.push({ name: line.slice(5), figures: '', panel: [] });
+    else if (out.at(-1)!.figures === '') out.at(-1)!.figures = line;
+    else out.at(-1)!.panel.push(line);
+  }
+  return out;
+}
+
+/** A case's figures line, as the Runtime's test reads it. */
+function caseFigures(line: string): { level: OverlayLevel; items: OverlayItemId[]; figures: OverlayPanelFigures } {
+  let level: OverlayLevel = 'fps';
+  let items: OverlayItemId[] = [];
+  const figures: { -readonly [K in keyof OverlayPanelFigures]: OverlayPanelFigures[K] } = { target: 60 };
+  for (const pair of line.split(/\s+/)) {
+    const [key, value] = pair.split('=');
+    const parts = value.split('/');
+    if (key === 'level') {
+      const [name, list] = value.split(':');
+      level = name as OverlayLevel;
+      items = list ? (list.split(',') as OverlayItemId[]) : [];
+    } else if (key === 'fps') figures.fps = Number(value);
+    else if (key === 'ms') figures.frameMs = Number(value);
+    else if (key === 'low') figures.low = Number(value);
+    else if (key === 'target') figures.target = Number(value);
+    else if (key === 'shaders') figures.shaders = [Number(parts[0]), Number(parts[1])];
+    else if (key === 'gen') figures.generation = [parts[0], Number(parts[1]), Number(parts[2])];
+    else if (key === 'flash') figures.flash = value as OverlayLevel;
+    else throw new Error(`${key} is not a figure`);
+  }
+  return { level, items, figures };
+}
+
+describe('the preview lays out the same panels as the Runtime (shared cases with hud.rs)', () => {
+  const all = readPanelCases(panelCases);
+  it('reads the shared cases', () => {
+    expect(all.length).toBeGreaterThanOrEqual(10);
+  });
+  for (const c of all) {
+    it(c.name, () => {
+      const { level, items, figures } = caseFigures(c.figures);
+      expect(laidOut(overlayPanel(level, items, figures)!)).toEqual(c.panel);
+    });
+  }
+});
+
+describe('the preview panel hugs its content, as in game', () => {
+  const end = (r: OverlayPanel['rows'][number]) =>
+    r.band === 'graph'
+      ? OVERLAY_GRAPH_COLUMNS
+      : Math.max(0, ...r.spans.map((s, n) => s.column + s.text.length * (r.band === 'head' && n === 0 ? 2 : 1)));
+  const fitted = (p: OverlayPanel) => {
+    expect(Math.max(...p.rows.map(end))).toBe(p.columns);
+    for (const r of p.rows) expect(end(r)).toBeLessThanOrEqual(p.columns);
+  };
+
+  it('FPS: the number and "fps" only, wider by a digit past 99', () => {
+    expect(laidOut(overlayPreviewPanel(choice({ level: 'fps' }), 60)!)).toEqual(['columns 8', 'head [0]60 [5]fps']);
+    expect(overlayPreviewPanel(choice({ level: 'fps' }), 144)!.columns).toBe(10);
+    expect(laidOut(overlayPreviewPanel(choice({ level: 'fps' }), 144, { frameGen: 'dlss' })!)).toEqual([
+      'columns 13',
+      'head [0]144 [7]fps',
+      'plain [0]72 base ×2 FG',
+    ]);
+  });
+
+  it('every level is as wide as its widest row, never past the widths the Runtime wraps at', () => {
+    for (const level of ['fps', 'simple', 'detailed', 'custom'] as const) {
+      for (const frameGen of [false, 'dlss', 'fsr'] as const) {
+        for (const target of [30, 60, 144]) {
+          const c = choice({ level, items: ['fps', 'gpu', 'vram', 'cost'] });
+          const p = overlayPreviewPanel(c, target, { frameGen })!;
+          fitted(p);
+          const widest = level === 'simple' ? OVERLAY_SIMPLE_COLUMNS : OVERLAY_DETAILED_COLUMNS;
+          expect(p.columns, `${level} ${frameGen} ${target}`).toBeLessThanOrEqual(widest);
+        }
+      }
+    }
+  });
+
+  it('draws the panel as wide as its columns, the value at the right edge', () => {
+    const html = renderToStaticMarkup(createElement(OverlayPreview, { choice: choice({ level: 'fps' }), targetFps: 60 }));
+    const panel = /<div[^>]*class="kd-ov-panel"[^>]*>/.exec(html)![0];
+    expect(panel).toContain('data-columns="8"');
+    expect(/<div class="kd-ov-grid" style="[^"]*"/.exec(html)![0]).toContain('--kd-ov-columns:8');
+    expect(text(html)).not.toMatch(/FPS 60/);
+    const simple = renderToStaticMarkup(createElement(OverlayPreview, { choice: choice({ level: 'simple' }), targetFps: 60 }));
+    expect(/<div[^>]*class="kd-ov-panel"[^>]*>/.exec(simple)![0]).toContain(
+      `data-columns="${overlayPreviewPanel(choice({ level: 'simple' }), 60)!.columns}"`
+    );
+  });
+});
+
+describe('Auto size is described as the Runtime picks it', () => {
+  it('by the height the game is shown at, not the size it draws at', () => {
+    const hint = overlayText('overlay.sizeHint');
+    expect(hint).toMatch(/shown at/);
+    expect(hint).not.toMatch(/output height/);
+    expect(overlaySource).toMatch(/"auto" means the Runtime\s+\*?\s*picks the size from the height the game is shown at/);
   });
 });
 
@@ -375,9 +499,12 @@ describe('All settings: the preview follows frame generation', () => {
         cacheResetMessage: null,
       })
     );
-  // A preview line's value, by its label.
+  // A preview line's value, by its label: on the label's row, or on the row under it where the
+  // two do not fit on one row (as the Runtime wraps them).
   const previewValue = (html: string, label: string) =>
-    new RegExp(`<span class="kd-ov-label">${label}</span> <span class="kd-ov-value">([^<]*)</span>`)
+    new RegExp(
+      `<span class="kd-ov-label">${label}</span>(?: |</div><div class="kd-ov-line kd-ov-sub[^"]*">)<span class="kd-ov-value">([^<]*)</span>`
+    )
       .exec(html)?.[1]
       ?.replace(/&#x27;/g, "'");
 
@@ -419,7 +546,8 @@ describe('All settings: the preview follows frame generation', () => {
     const fg: TuningProfile = { ...STOCK_PROFILES[1], upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 120 };
     const shown = panel(fg);
     expect(shown).toContain('LARP_FRAME_GENERATION=2x');
-    expect(shown).toContain('120 · 60 base ×2 FG');
+    // As in game: the rate shown large with "fps", the title's own rate under it.
+    expect(shown).toContain('120 fps 60 base ×2 FG');
   });
 
   it('without frame generation, the FPS line is one number', () => {
