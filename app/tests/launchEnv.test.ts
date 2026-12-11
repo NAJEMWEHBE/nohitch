@@ -41,8 +41,8 @@ describe('launch settings -> Runtime environment (shared cases with the Rust lau
     const out = planRuntimeEnv({ telemetry: true, subrenderWorkers: 4 });
     expect(out.warnings).toEqual([
       "Sub-render workers 4: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); " +
-        'LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to up to 8 threads with async compute off ' +
-        '(set LARP_ASYNC_COMPUTE=1 to opt into async compute on 5 threads).',
+        'LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off ' +
+        '(set LARP_ASYNC_COMPUTE=1 to opt into async compute).',
     ]);
   });
 
