@@ -9,6 +9,8 @@
     Stages:
       - Control Deck executable
       - Runtime executable
+      - SDL3.dll beside the Runtime (x64 PE; PlayStation pads through SDL's
+        gamepad API) and its zlib licence as licenses/SDL3-LICENSE.txt
       - Compiled shader-replace/ directory
       - LICENSE (strictly verified GNU GPL-3.0, excluding LGPL/AGPL)
       - README.md
@@ -35,11 +37,20 @@
       Or configure `[profile.release] strip = "symbols"` and `--remap-path-prefix` /
       `trim-paths = "all"` in `.cargo/config.toml`.
 
-.EXAMPLE
-    .\package-nohitch.ps1 -Version 0.2.0 -RepoRoot . -OutputDir .\dist
+.PARAMETER SdlDll
+    SDL3.dll (Windows x64) from the official SDL3-<version>-win32-x64.zip.
+    Required: packaging fails without it. When omitted, SDL3.dll is looked
+    for in the repo root and in target\release.
+
+.PARAMETER SdlLicense
+    SDL's zlib licence text. Defaults to LICENSE.txt beside -SdlDll, which is
+    where SDL's own win32-x64 zip puts it.
 
 .EXAMPLE
-    .\package-nohitch.ps1 -Version 0.2.0 -RepoRoot . -OutputDir .\dist -BuildNsis
+    .\package-nohitch.ps1 -Version 0.2.0 -RepoRoot . -OutputDir .\dist -SdlDll .\sdl\SDL3.dll
+
+.EXAMPLE
+    .\package-nohitch.ps1 -Version 0.2.0 -RepoRoot . -OutputDir .\dist -SdlDll .\sdl\SDL3.dll -BuildNsis
 #>
 
 [CmdletBinding()]
@@ -65,6 +76,12 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$D3D12Dir = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$SdlDll = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$SdlLicense = '',
 
     [Parameter(Mandatory = $false)]
     [string]$LicensePath = '',
@@ -387,6 +404,41 @@ else {
     }
 }
 
+# SDL3.dll beside the Runtime: without it the Runtime reads pads through
+# XInput only, which sees no DualShock 4 or DualSense.
+$resolvedSdlDll = Resolve-ExistingFile -ExplicitPath $SdlDll -Label 'SDL3.dll (pass -SdlDll)' -CandidatePaths @(
+    (Join-Path $resolvedRepo 'SDL3.dll'),
+    (Join-Path $resolvedRepo 'target\release\SDL3.dll')
+)
+if ([System.IO.Path]::GetFileName($resolvedSdlDll) -ne 'SDL3.dll') {
+    throw "-SdlDll must name a file called SDL3.dll (the Runtime loads that name): $resolvedSdlDll"
+}
+# PE machine field: 0x8664 is x64. An x86 or arm64 SDL3.dll would not load.
+$sdlBytes = [System.IO.File]::ReadAllBytes($resolvedSdlDll)
+$sdlMachine = -1
+if (($sdlBytes.Length -ge 0x40) -and ($sdlBytes[0] -eq 0x4D) -and ($sdlBytes[1] -eq 0x5A)) {
+    $peOffset = [System.BitConverter]::ToInt32($sdlBytes, 0x3C)
+    if (($peOffset -gt 0) -and (($peOffset + 6) -le $sdlBytes.Length) -and
+        ($sdlBytes[$peOffset] -eq 0x50) -and ($sdlBytes[$peOffset + 1] -eq 0x45) -and
+        ($sdlBytes[$peOffset + 2] -eq 0) -and ($sdlBytes[$peOffset + 3] -eq 0)) {
+        $sdlMachine = [int][System.BitConverter]::ToUInt16($sdlBytes, $peOffset + 4)
+    }
+}
+if ($sdlMachine -ne 0x8664) {
+    throw "SDL3.dll is not an x64 Windows DLL (PE machine $('0x{0:X4}' -f $sdlMachine)); use SDL3-<version>-win32-x64.zip: $resolvedSdlDll"
+}
+
+$resolvedSdlLicense = Resolve-ExistingFile -ExplicitPath $SdlLicense -Label 'SDL3 licence (pass -SdlLicense)' -CandidatePaths @(
+    (Join-Path (Split-Path -Path $resolvedSdlDll -Parent) 'LICENSE.txt')
+)
+$sdlLicenseFlat = ([System.IO.File]::ReadAllText($resolvedSdlLicense, $Utf8NoBom)) -replace '\s+', ' '
+if (
+    ($sdlLicenseFlat -cnotmatch "This software is provided 'as-is'") -or
+    ($sdlLicenseFlat -cnotmatch 'Permission is granted to anyone to use this software for any purpose')
+) {
+    throw "SDL3 licence verification failed: $resolvedSdlLicense is not SDL's zlib licence text."
+}
+
 $resolvedLicense = Resolve-ExistingFile -ExplicitPath $LicensePath -Label 'LICENSE (GPL-3.0)' -CandidatePaths @(
     (Join-Path $resolvedRepo 'LICENSE'),
     (Join-Path $resolvedRepo 'LICENSE.txt'),
@@ -396,6 +448,12 @@ $resolvedLicense = Resolve-ExistingFile -ExplicitPath $LicensePath -Label 'LICEN
 $resolvedReadme = Resolve-ExistingFile -ExplicitPath $ReadmePath -Label 'README.md' -CandidatePaths @(
     (Join-Path $resolvedRepo 'README.md'),
     (Join-Path $resolvedRepo 'docs\PORTABLE-README.md')
+)
+
+# The default mouse and keyboard layout: the Control Deck sends bindings.ini next to
+# the Runtime as LARP_MNK_BINDINGS; without it menus ignore the mouse.
+$resolvedBindings = Resolve-ExistingFile -ExplicitPath '' -Label 'bindings.ini (assets\bindings.ini)' -CandidatePaths @(
+    (Join-Path $resolvedRepo 'assets\bindings.ini')
 )
 
 # Strictly verify GNU GPL-3.0 license text (reject LGPL / AGPL) before staging
@@ -421,8 +479,15 @@ $zipHash = ''
 try {
     Copy-Item -LiteralPath $resolvedControlDeck -Destination (Join-Path $stageDir 'NoHitch-Control-Deck.exe') -Force
     Copy-Item -LiteralPath $resolvedRuntime -Destination (Join-Path $stageDir 'nohitch-runtime.exe') -Force
+    Copy-Item -LiteralPath $resolvedSdlDll -Destination (Join-Path $stageDir 'SDL3.dll') -Force
+    $stagedLicensesDir = Join-Path $stageDir 'licenses'
+    [void](New-Item -ItemType Directory -Path $stagedLicensesDir -Force)
+    $stagedSdlLicense = Join-Path $stagedLicensesDir 'SDL3-LICENSE.txt'
+    Copy-Item -LiteralPath $resolvedSdlLicense -Destination $stagedSdlLicense -Force
+    Write-Step "Staged SDL3.dll beside nohitch-runtime.exe and licenses\SDL3-LICENSE.txt."
     Copy-Item -LiteralPath $resolvedLicense -Destination (Join-Path $stageDir 'LICENSE') -Force
     Copy-Item -LiteralPath $resolvedReadme -Destination (Join-Path $stageDir 'README.md') -Force
+    Copy-Item -LiteralPath $resolvedBindings -Destination (Join-Path $stageDir 'bindings.ini') -Force
 
     # Copy compiled shader-replace/ while excluding debug/temp junk
     $stagedShadersDir = Join-Path $stageDir 'shader-replace'
@@ -490,16 +555,15 @@ try {
 
     # --- 6. Hygiene checks on staged text files AND staged binaries (ASCII + UTF-16LE) ---
     $textExts = @('.txt', '.md', '.json', '.toml', '.yaml', '.yml', '.ini', '.cfg', '.hlsl', '.glsl', '.xml')
+    # Every staged file with a text extension (bindings.ini, licences, the manifest, shader
+    # folder text), plus LICENSE, which has none: a list kept by hand missed new ones.
     $stagedTextFiles = New-Object System.Collections.Generic.List[string]
-    $stagedTextFiles.Add((Join-Path $stageDir 'README.md'))
     $stagedTextFiles.Add((Join-Path $stageDir 'LICENSE'))
-    $stagedTextFiles.Add($internalManifestPath)
-    foreach ($sf in (Get-ChildItem -LiteralPath $stagedShadersDir -Recurse -File)) {
+    foreach ($sf in (Get-ChildItem -LiteralPath $stageDir -Recurse -File)) {
         if ($textExts -contains $sf.Extension.ToLowerInvariant()) {
             $stagedTextFiles.Add($sf.FullName)
         }
-    }
-    Assert-NoPersonalPathLeaks -FilePaths $stagedTextFiles.ToArray()
+    }    Assert-NoPersonalPathLeaks -FilePaths $stagedTextFiles.ToArray()
 
     $stagedBinaryFiles = New-Object System.Collections.Generic.List[string]
     foreach ($bf in (Get-ChildItem -LiteralPath $stageDir -Recurse -File)) {

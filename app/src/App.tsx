@@ -49,6 +49,7 @@ import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId
 import { hardwareChanged, type ApplyResult } from './contracts/setupSheet';
 import { markQuickGuideSeen, shouldAutoOpenQuickGuide } from './contracts/quickGuide';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
+import { ControlsList } from './components/ControlsList';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { QuickGuidePanel } from './components/QuickGuidePanel';
@@ -795,6 +796,7 @@ export function App() {
                 ) : null}
               </div>
             </div>
+            <ControlsList />
             {launchError ? (
               <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
                 {launchError}

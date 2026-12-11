@@ -297,6 +297,19 @@ pub fn refresh_from_rational(numerator: u32, denominator: u32, mode_hz: Option<f
     }
 }
 
+/// The primary display's current mode in physical pixels (`EnumDisplaySettingsW`,
+/// so desktop scaling does not shrink it); None when it could not be read.
+pub fn primary_display_size() -> Option<(u32, u32)> {
+    #[cfg(windows)]
+    {
+        win32_dxgi::primary_display_size()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(windows)]
 #[allow(dead_code)]
 mod win32_dxgi {
@@ -812,6 +825,13 @@ mod win32_dxgi {
             }
         }
         None
+    }
+
+    pub(super) fn primary_display_size() -> Option<(u32, u32)> {
+        let mut dm = DevModeW::default();
+        let ok = unsafe { EnumDisplaySettingsW(ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) };
+        (ok != 0 && dm.dm_pels_width > 0 && dm.dm_pels_height > 0)
+            .then_some((dm.dm_pels_width, dm.dm_pels_height))
     }
 
     fn query_devmode_hz(device_name_ptr: *const u16) -> Option<f64> {

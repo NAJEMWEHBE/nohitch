@@ -280,6 +280,51 @@ pub fn resolve_runtime_exe(deck_exe: &Path, override_var: Option<OsString>) -> P
         .unwrap_or_else(|| PathBuf::from(RUNTIME_EXE_NAME))
 }
 
+/// The size or the cap the user set himself (`LARP_RESOLUTION`, else
+/// `LARP_RESOLUTION_MAX`), which the Deck then leaves alone.
+pub fn user_output_size() -> Option<OsString> {
+    std::env::var_os("LARP_RESOLUTION")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LARP_RESOLUTION_MAX"))
+}
+
+/// The mouse and keyboard layout the release ships next to the Runtime.
+pub const BINDINGS_FILE_NAME: &str = "bindings.ini";
+
+/// The output sizes the title's own list holds, largest first (the Runtime's
+/// `resolution` setting, `LARP_RESOLUTION`).
+pub const OUTPUT_SIZES: [(u32, u32); 5] = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+/// The output size cap to send as `LARP_RESOLUTION_MAX`: the largest of
+/// [`OUTPUT_SIZES`] that fits the display, so the title is not drawn at a size
+/// the display then shrinks (its settings kept 3840x2160 on a 2560x1440
+/// display, and every frame paid for 4K). A cap, not a size: a smaller size the
+/// player chose stays. None when the user set the size or the cap himself
+/// (`user_value`), when the display was not read, or when it is smaller than
+/// every size.
+pub fn output_size_for(display: Option<(u32, u32)>, user_value: Option<OsString>) -> Option<String> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let (dw, dh) = display?;
+    OUTPUT_SIZES
+        .iter()
+        .find(|&&(w, h)| w <= dw && h <= dh)
+        .map(|&(w, h)| format!("{w}x{h}"))
+}
+
+/// The layout to send as `LARP_MNK_BINDINGS`: `bindings.ini` next to the Runtime,
+/// unless the user already names a layout of his own in that variable (it reaches
+/// the Runtime through the inherited environment). Without it, mouse and keyboard
+/// stay off in the Runtime and menus ignore clicks.
+pub fn mnk_bindings(runtime_dir: &Path, user_value: Option<OsString>) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let file = runtime_dir.join(BINDINGS_FILE_NAME);
+    file.is_file().then_some(file)
+}
+
 /// Checks the inputs and builds the plan. Nothing is started here.
 pub fn build_launch_plan(
     runtime_exe: &Path,
@@ -315,6 +360,12 @@ pub fn build_launch_plan(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(layout) = mnk_bindings(&cwd, std::env::var_os("LARP_MNK_BINDINGS")) {
+        env.push(("LARP_MNK_BINDINGS".to_string(), layout.to_string_lossy().into_owned()));
+    }
+    if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
+        env.push(("LARP_RESOLUTION_MAX".to_string(), size));
+    }
 
     Ok(LaunchPlan {
         program: runtime_exe.to_path_buf(),
@@ -923,7 +974,14 @@ mod tests {
         );
         assert_eq!(plan.cwd, runtime.parent().unwrap());
         assert_eq!(plan.log_path, state.join(LAUNCH_LOG_NAME));
-        let keys: Vec<&str> = plan.env.iter().map(|(k, _)| k.as_str()).collect();
+        // The output size follows this PC's display (and none is sent when it is not read).
+        let size = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size());
+        let sent: Option<&str> =
+            plan.env.iter().find(|(k, _)| k == "LARP_RESOLUTION_MAX").map(|(_, v)| v.as_str());
+        assert_eq!(sent, size.as_deref());
+        assert!(plan.env.iter().all(|(k, _)| k != "LARP_RESOLUTION"), "a cap, never the size");
+        let keys: Vec<&str> =
+            plan.env.iter().map(|(k, _)| k.as_str()).filter(|&k| k != "LARP_RESOLUTION_MAX").collect();
         assert_eq!(keys, vec!["NOHITCH_STATE_DIR", "NOHITCH_TELEMETRY", "LARP_PIPELINE_WORKERS"]);
         assert!(plan.env.contains(&("NOHITCH_TELEMETRY".into(), "0".into())));
         // Held to the Runtime's own 1 to 24, with a warning.
@@ -939,6 +997,55 @@ mod tests {
             .collect();
         others.sort();
         assert_eq!(removed, others);
+    }
+
+    #[test]
+    fn mouse_and_keyboard_layout_next_to_the_runtime_is_sent() {
+        let dir = temp_dir("mnk");
+        // No layout file: nothing sent.
+        assert_eq!(mnk_bindings(&dir, None), None);
+        fs::write(dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
+        assert_eq!(mnk_bindings(&dir, None), Some(dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(mnk_bindings(&dir, Some(OsString::new())), Some(dir.join(BINDINGS_FILE_NAME)));
+        // A layout the user named himself wins: the Deck sends nothing over it.
+        assert_eq!(mnk_bindings(&dir, Some(OsString::from("D:\\mine.ini"))), None);
+    }
+
+    #[test]
+    fn the_plan_sends_the_layout_beside_the_runtime() {
+        if std::env::var_os("LARP_MNK_BINDINGS").is_some_and(|v| !v.is_empty()) {
+            return; // A layout of the user's own: the Deck sends nothing (the test above).
+        }
+        let dir = temp_dir("plan mnk \u{0644}\u{0639}\u{0628}\u{0629}");
+        let runtime = dir.join(RUNTIME_EXE_NAME);
+        fs::copy(system32("where.exe"), &runtime).unwrap();
+        let s = LaunchSettings { telemetry: true, ..Default::default() };
+        let without = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
+        assert!(without.env.iter().all(|(k, _)| k != "LARP_MNK_BINDINGS"));
+        fs::write(dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
+        let plan = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
+        let sent = plan.env.iter().find(|(k, _)| k == "LARP_MNK_BINDINGS").map(|(_, v)| PathBuf::from(v));
+        assert_eq!(sent, Some(dir.join(BINDINGS_FILE_NAME)));
+    }
+
+    #[test]
+    fn output_size_is_the_largest_title_size_that_fits_the_display() {
+        assert_eq!(output_size_for(Some((2560, 1440)), None).as_deref(), Some("2560x1440"));
+        assert_eq!(output_size_for(Some((3840, 2160)), None).as_deref(), Some("3840x2160"));
+        assert_eq!(output_size_for(Some((1920, 1080)), None).as_deref(), Some("1920x1080"));
+        // Ultrawide and 16:10 displays take the largest 16:9 size inside them.
+        assert_eq!(output_size_for(Some((3440, 1440)), None).as_deref(), Some("2560x1440"));
+        assert_eq!(output_size_for(Some((1920, 1200)), None).as_deref(), Some("1920x1080"));
+        assert_eq!(output_size_for(Some((1366, 768)), None).as_deref(), Some("1280x720"));
+        // Smaller than every size, or not read: the title's own setting decides.
+        assert_eq!(output_size_for(Some((1024, 768)), None), None);
+        assert_eq!(output_size_for(None, None), None);
+        // A size the user set himself wins: the Deck sends nothing over it.
+        assert_eq!(output_size_for(Some((2560, 1440)), Some(OsString::from("1920x1080"))), None);
+        assert_eq!(
+            output_size_for(Some((2560, 1440)), Some(OsString::new())).as_deref(),
+            Some("2560x1440")
+        );
     }
 
     #[test]
