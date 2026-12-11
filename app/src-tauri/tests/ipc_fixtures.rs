@@ -12,8 +12,9 @@
 use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
 use nohitch_control_deck_lib::{
-    ClearCacheResult, HostProbeReport, InputModeState, SaveProfileResult, StallEnvelope,
-    TelemetryEnvelope, HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
+    ActionBindingSlots, ClearCacheResult, HostProbeReport, InputModeState, KeymapState,
+    SaveProfileResult, StallEnvelope, TelemetryEnvelope, HOST_PROBE_SCHEMA_VERSION,
+    STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use serde::Serialize;
 use std::fs;
@@ -146,6 +147,32 @@ fn input_mode_state() -> InputModeState {
     }
 }
 
+fn keymap_state() -> KeymapState {
+    KeymapState {
+        keymap_path: format!(r"{STATE_DIR}\bindings.ini"),
+        exists: true,
+        read_only: false,
+        input_mode: "auto".into(),
+        prompt_profile: "auto".into(),
+        profile_indicator: true,
+        menu_mouse: true,
+        sensitivity: 0.045,
+        aim_sensitivity: Some(0.0025),
+        native_aim: true,
+        invert_y: false,
+        sprint_mode: "click".into(),
+        bindings: vec![ActionBindingSlots {
+            output: "A".into(),
+            primary: Some("Enter".into()),
+            secondary: Some("Space".into()),
+            extra_count: 0,
+        }],
+        error_line: Some(2),
+        error_line_text: Some("BadAction = ???".into()),
+        error: Some("Keymap line 2 is invalid: BadAction = ???".into()),
+    }
+}
+
 fn pretty<T: Serialize>(value: &T) -> String {
     let mut text = serde_json::to_string_pretty(value).expect("sample serializes");
     text.push('\n');
@@ -163,6 +190,7 @@ fn samples() -> Vec<(&'static str, String)> {
         ("ClearCacheResult", pretty(&clear_cache_result())),
         ("SaveProfileResult", pretty(&save_profile_result())),
         ("InputModeState", pretty(&input_mode_state())),
+        ("KeymapState", pretty(&keymap_state())),
     ]
 }
 

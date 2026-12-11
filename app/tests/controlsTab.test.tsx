@@ -1,0 +1,289 @@
+/// <reference types="vite/client" />
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../src/App';
+import { ControlsTab, type ControlsTabProps } from '../src/components/ControlsTab';
+import { PlayStationGlyph } from '../src/components/PlayStationGlyph';
+import {
+  CANONICAL_ACTIONS,
+  createDefaultKeymapViewState,
+  type KeymapViewState,
+} from '../src/contracts/controls';
+import {
+  CONTROLS_STRINGS,
+  QUICK_GUIDE_CONTROLS_CARD,
+  getQuickGuideControlsCard,
+  tControls,
+} from '../src/contracts/controlsStrings';
+import { readKeymapState, writePromptProfile } from '../src/services/tauriBridge';
+import deckCss from '../src/styles/deck.css?raw';
+import keymapStateFixture from './fixtures/ipc/KeymapState.json';
+
+const noop = () => {};
+
+function renderTab(over: Partial<ControlsTabProps> = {}): string {
+  const props: ControlsTabProps = {
+    keymapState: createDefaultKeymapViewState(),
+    onSelectPromptProfile: noop,
+    ...over,
+  };
+  return renderToStaticMarkup(createElement(ControlsTab, props));
+}
+
+describe('ControlsTab: grouped Controls Guide and Prompt Profile switcher', () => {
+  it('renders Movement, Camera / Aim, Actions, and Menus / Map groups with Xbox reference column', () => {
+    const html = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+    });
+
+    expect(html).toContain('Movement');
+    expect(html).toContain('Camera / Aim');
+    expect(html).toContain('Actions');
+    expect(html).toContain('Menus / Map');
+    expect(html).toContain('Original game prompt (Xbox)');
+    expect(html).toContain('PC Keyboard &amp; Mouse');
+    // Xbox reference badges beside PC bindings
+    expect(html).toContain('data-action="MoveUp"');
+    expect(html).toContain('data-action="A"');
+    expect(html).toContain('data-action="RT"');
+    expect(html).toContain('Left click');
+    expect(html).toContain('Right click');
+    // Primary + Secondary slot hooks ready for Ticket 05
+    expect(html).toContain('data-slot="primary"');
+    expect(html).toContain('data-slot="secondary"');
+    // Test strip slot ready for Ticket 06
+    expect(html).toContain('data-slot="input-test-strip"');
+  });
+
+  it('renders PlayStation custom inline SVG vector glyphs with aria-labels and zero <text> inside SVGs', () => {
+    const html = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'playstation' },
+    });
+
+    // Every PlayStation SVG shape renders with role="img" and an accessible aria-label, and never uses <text>
+    const svgs = html.match(/<svg[\s\S]*?<\/svg>/g) ?? [];
+    expect(svgs.length).toBeGreaterThanOrEqual(15);
+    for (const svg of svgs) {
+      expect(svg).not.toMatch(/<text\b/i);
+    }
+
+    expect(html).toContain('aria-label="PlayStation Cross"');
+    expect(html).toContain('aria-label="PlayStation Circle"');
+    expect(html).toContain('aria-label="PlayStation Square"');
+    expect(html).toContain('aria-label="PlayStation Triangle"');
+    expect(html).toContain('aria-label="PlayStation L1"');
+    expect(html).toContain('aria-label="PlayStation R1"');
+    expect(html).toContain('aria-label="PlayStation L2"');
+    expect(html).toContain('aria-label="PlayStation R2"');
+    expect(html).toContain('aria-label="PlayStation L3"');
+    expect(html).toContain('aria-label="PlayStation R3"');
+    expect(html).toContain('aria-label="PlayStation Create"');
+    expect(html).toContain('aria-label="PlayStation Options"');
+    expect(html).toContain('aria-label="PlayStation D-Pad Up"');
+
+    // Direct glyph smoke check for all canonical PlayStation shape ids
+    const uniqueShapes = new Set(CANONICAL_ACTIONS.map((a) => a.psShape));
+    for (const shape of uniqueShapes) {
+      const glyphHtml = renderToStaticMarkup(
+        createElement(PlayStationGlyph, { shape, label: `PlayStation ${shape}` })
+      );
+      expect(glyphHtml, shape).toContain('<svg');
+      expect(glyphHtml, shape).toContain('role="img"');
+      expect(glyphHtml, shape).not.toMatch(/<text\b/i);
+    }
+  });
+
+  it('hides optional keyboard-look rows by default and reveals them as unbound when toggled on', () => {
+    const hidden = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+      initialShowOptionalLook: false,
+    });
+    expect(hidden).toContain('Optional keyboard look');
+    expect(hidden).toContain('aria-checked="false"');
+    expect(hidden).not.toContain('data-action="LookUp"');
+    expect(hidden).not.toContain('data-action="LookDown"');
+    expect(hidden).not.toContain('data-action="LookLeft"');
+    expect(hidden).not.toContain('data-action="LookRight"');
+
+    const shown = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+      initialShowOptionalLook: true,
+    });
+    expect(shown).toContain('aria-checked="true"');
+    expect(shown).toContain('data-action="LookUp"');
+    expect(shown).toContain('data-action="LookDown"');
+    expect(shown).toContain('data-action="LookLeft"');
+    expect(shown).toContain('data-action="LookRight"');
+    expect(shown).toContain('Unbound');
+  });
+
+  it('shows Prompt Profile switcher with lock state and one-click Return to Auto button', () => {
+    const autoHtml = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'auto' },
+      detectedFamily: 'playstation',
+    });
+    expect(autoHtml).toMatch(/aria-pressed="true"[^>]*>Auto</);
+    expect(autoHtml).not.toContain('Return to Auto');
+    // Auto with detectedFamily='playstation' renders PlayStation column
+    expect(autoHtml).toContain('aria-label="PlayStation Cross"');
+
+    const lockedHtml = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'xbox' },
+    });
+    expect(lockedHtml).toMatch(/aria-pressed="true"[^>]*>Xbox</);
+    expect(lockedHtml).toContain('Return to Auto');
+  });
+
+  it('shows a broken-line diagnostic banner naming the exact line while keeping last good bindings', () => {
+    const base = createDefaultKeymapViewState();
+    const brokenState: KeymapViewState = {
+      ...base,
+      promptProfile: 'pc',
+      errorLine: 7,
+      errorLineText: 'BadAction = ???',
+      error: 'Keymap line 7 is invalid: BadAction = ???',
+    };
+    const html = renderTab({ keymapState: brokenState });
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('7');
+    expect(html).toContain('BadAction = ???');
+    expect(html).toContain('Last valid bindings');
+    // Last good bindings are still visible on screen
+    expect(html).toContain('Left click');
+    expect(html).toContain('Enter');
+  });
+
+  it('marks Prompt Profile switcher disabled with path notice when LARP_MNK_BINDINGS override is read-only', () => {
+    const html = renderTab({
+      keymapState: {
+        ...createDefaultKeymapViewState(),
+        readOnly: true,
+        keymapPath: 'D:\\Custom\\bindings.ini',
+      },
+    });
+    expect(html).toContain('D:\\Custom\\bindings.ini');
+    expect(html).toContain('disabled=""');
+  });
+
+  it('renders custom bindings including 0xNN decoding and extra-token badge (+N)', () => {
+    const base = createDefaultKeymapViewState();
+    const bindings = base.bindings.map((b) =>
+      b.output === 'A'
+        ? { output: 'A', primary: '0xBA', secondary: 'Space', extra_count: 2 }
+        : b
+    );
+    const html = renderTab({
+      keymapState: { ...base, promptProfile: 'pc', bindings },
+    });
+    expect(html).toContain(';');
+    expect(html).toContain('Space');
+    expect(html).toContain('+2');
+  });
+
+  it('renders custom testStripSlot when provided (Ticket 06 integration seam)', () => {
+    const html = renderTab({
+      testStripSlot: createElement('div', { 'data-testid': 'live-strip' }, 'Press any button to test'),
+    });
+    expect(html).toContain('Press any button to test');
+  });
+
+  it('gives every row a screen-reader aria-label naming action, Xbox prompt, and active binding', () => {
+    const html = renderTab({
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'playstation' },
+    });
+    expect(html).toMatch(/aria-label="[^"]*Confirm[^"]*Xbox[^"]*PlayStation Cross[^"]*"/);
+  });
+});
+
+describe('ControlsTab: Arabic RTL localization, logical CSS, and Quick Guide card contract', () => {
+  it('has 100% key parity between EN and AR dictionaries and covers every canonical action i18n key', () => {
+    const enKeys = Object.keys(CONTROLS_STRINGS.en).sort();
+    const arKeys = Object.keys(CONTROLS_STRINGS.ar).sort();
+    expect(arKeys).toEqual(enKeys);
+    for (const action of CANONICAL_ACTIONS) {
+      expect(CONTROLS_STRINGS.en[action.i18nKey as keyof typeof CONTROLS_STRINGS.en]).toBeTruthy();
+      expect(CONTROLS_STRINGS.ar[action.i18nKey as keyof typeof CONTROLS_STRINGS.ar]).toBeTruthy();
+    }
+    expect(tControls('en', 'quickGuide.controls.title')).toBeTruthy();
+    expect(tControls('ar', 'quickGuide.controls.title')).toBeTruthy();
+  });
+
+  it('renders full Arabic RTL layout (dir="rtl") with translated groups, actions, and PlayStation aria-labels', () => {
+    const html = renderTab({
+      locale: 'ar',
+      keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'playstation' },
+    });
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain('lang="ar"');
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.group.movement']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.group.camera']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.group.actions']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.group.menus']);
+    expect(html).toContain(CONTROLS_STRINGS.ar['controls.optionalLook.label']);
+    expect(html).toContain(`aria-label="${CONTROLS_STRINGS.ar['controls.ps.cross']}"`);
+  });
+
+  it('uses logical CSS properties for all .kd-controls-* rules so RTL mirrors cleanly', () => {
+    const marker = '/* Controls tab & Controls Guide';
+    const start = deckCss.indexOf(marker);
+    expect(start, 'Controls CSS section in deck.css').toBeGreaterThan(-1);
+    const controlsCss = deckCss.slice(start);
+    expect(controlsCss).not.toMatch(/\b(margin|padding|border)-(left|right)\b/);
+    expect(controlsCss).not.toMatch(/text-align\s*:\s*(left|right)\b/);
+  });
+
+  it('exports a ready-to-drop-in Quick Guide Controls card contract (EN + AR)', () => {
+    expect(QUICK_GUIDE_CONTROLS_CARD.id).toBe('controls');
+    expect(QUICK_GUIDE_CONTROLS_CARD.tab).toBe('controls');
+    expect(QUICK_GUIDE_CONTROLS_CARD.titleKey).toBe('quickGuide.controls.title');
+    expect(QUICK_GUIDE_CONTROLS_CARD.summaryKey).toBe('quickGuide.controls.summary');
+    expect(QUICK_GUIDE_CONTROLS_CARD.ctaKey).toBe('quickGuide.controls.cta');
+
+    const enCard = getQuickGuideControlsCard('en');
+    const arCard = getQuickGuideControlsCard('ar');
+    expect(enCard.title).toMatch(/Controls/i);
+    expect(enCard.highlights.length).toBeGreaterThanOrEqual(2);
+    expect(arCard.title).not.toBe(enCard.title);
+    expect(arCard.highlights.length).toBe(enCard.highlights.length);
+  });
+});
+
+describe('App left rail & Tauri IPC bridge for Controls tab', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  afterAll(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('shows the Controls tab in the Control Deck left rail while keeping ControlsList on the main deck', () => {
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      localStorage: { getItem: () => null, setItem() {} },
+    });
+    const html = renderToStaticMarkup(createElement(App));
+    expect(html).toMatch(/class="kd-rail-label">Controls</);
+    expect(html).toContain("This list is the release&#x27;s layout");
+  });
+
+  it('reads KeymapState and writes PromptProfile via the Tauri bridge with exact backend shape', async () => {
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'read_keymap_state') return keymapStateFixture;
+      if (cmd === 'write_prompt_profile') {
+        return { ...keymapStateFixture, prompt_profile: String(args?.profile ?? 'auto'), error: null, error_line: null, error_line_text: null };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+
+    const state = await readKeymapState();
+    expect(invoke).toHaveBeenCalledWith('read_keymap_state');
+    expect(state?.keymap_path).toBe(keymapStateFixture.keymap_path);
+
+    const updated = await writePromptProfile('playstation');
+    expect(invoke).toHaveBeenCalledWith('write_prompt_profile', { profile: 'playstation' });
+    expect(updated?.prompt_profile).toBe('playstation');
+  });
+});

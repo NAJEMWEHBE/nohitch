@@ -45,7 +45,7 @@ pub const AXIS_NAMES: [&str; 10] = [
 ];
 
 /// Named non-alphanumeric key tokens shared between the Runtime parser and Control Deck.
-const NAMED_KEYS: &[(&str, u8)] = &[
+pub const NAMED_KEYS: &[(&str, u8)] = &[
     ("Mouse1", 1),
     ("Mouse2", 2),
     ("Mouse3", 4),
@@ -90,6 +90,332 @@ const NAMED_KEYS: &[(&str, u8)] = &[
     ("F11", 0x7A),
     ("F12", 0x7B),
 ];
+
+/// Virtual-key codes always reserved for NoHitch hotkeys (F1, F9, F10).
+pub const RESERVED_KEY_VKS: [u8; 3] = [0x70, 0x78, 0x79];
+
+/// Virtual-key codes additionally reserved in diagnostics builds (F7, F8).
+pub const DIAGNOSTICS_RESERVED_KEY_VKS: [u8; 2] = [0x76, 0x77];
+
+/// Logical group in the Controls Guide and Quick Controls Overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActionGroup {
+    Movement,
+    Camera,
+    Actions,
+    Menus,
+}
+
+impl ActionGroup {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Movement => "movement",
+            Self::Camera => "camera",
+            Self::Actions => "actions",
+            Self::Menus => "menus",
+        }
+    }
+}
+
+/// Canonical action entry shared between the Runtime and Control Deck.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionSpec {
+    pub output: &'static str,
+    pub group: ActionGroup,
+    pub xbox_prompt: &'static str,
+    pub ps_ascii: &'static str,
+    pub ps_shape: &'static str,
+    pub i18n_key: &'static str,
+    pub linked: bool,
+    pub optional: bool,
+}
+
+/// Single canonical action table in Controls Guide display order.
+/// Mirrors `CANONICAL_ACTIONS` in `app/src/contracts/controls.ts` (enforced by contract test).
+pub const CANONICAL_ACTIONS: &[ActionSpec] = &[
+    // Movement
+    ActionSpec {
+        output: "MoveUp",
+        group: ActionGroup::Movement,
+        xbox_prompt: "LS Up",
+        ps_ascii: "L Stick Up",
+        ps_shape: "l-stick-up",
+        i18n_key: "controls.action.moveUp",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "MoveDown",
+        group: ActionGroup::Movement,
+        xbox_prompt: "LS Down",
+        ps_ascii: "L Stick Down",
+        ps_shape: "l-stick-down",
+        i18n_key: "controls.action.moveDown",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "MoveLeft",
+        group: ActionGroup::Movement,
+        xbox_prompt: "LS Left",
+        ps_ascii: "L Stick Left",
+        ps_shape: "l-stick-left",
+        i18n_key: "controls.action.moveLeft",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "MoveRight",
+        group: ActionGroup::Movement,
+        xbox_prompt: "LS Right",
+        ps_ascii: "L Stick Right",
+        ps_shape: "l-stick-right",
+        i18n_key: "controls.action.moveRight",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "Sprint",
+        group: ActionGroup::Movement,
+        xbox_prompt: "LS",
+        ps_ascii: "L3",
+        ps_shape: "l3",
+        i18n_key: "controls.action.sprint",
+        linked: true,
+        optional: false,
+    },
+    ActionSpec {
+        output: "LS",
+        group: ActionGroup::Movement,
+        xbox_prompt: "LS",
+        ps_ascii: "L3",
+        ps_shape: "l3",
+        i18n_key: "controls.action.ls",
+        linked: true,
+        optional: false,
+    },
+    // Camera / Aim
+    ActionSpec {
+        output: "LT",
+        group: ActionGroup::Camera,
+        xbox_prompt: "LT",
+        ps_ascii: "L2",
+        ps_shape: "l2",
+        i18n_key: "controls.action.lt",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "RT",
+        group: ActionGroup::Camera,
+        xbox_prompt: "RT",
+        ps_ascii: "R2",
+        ps_shape: "r2",
+        i18n_key: "controls.action.rt",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "RS",
+        group: ActionGroup::Camera,
+        xbox_prompt: "RS",
+        ps_ascii: "R3",
+        ps_shape: "r3",
+        i18n_key: "controls.action.rs",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "LookUp",
+        group: ActionGroup::Camera,
+        xbox_prompt: "RS Up",
+        ps_ascii: "R Stick Up",
+        ps_shape: "r-stick-up",
+        i18n_key: "controls.action.lookUp",
+        linked: false,
+        optional: true,
+    },
+    ActionSpec {
+        output: "LookDown",
+        group: ActionGroup::Camera,
+        xbox_prompt: "RS Down",
+        ps_ascii: "R Stick Down",
+        ps_shape: "r-stick-down",
+        i18n_key: "controls.action.lookDown",
+        linked: false,
+        optional: true,
+    },
+    ActionSpec {
+        output: "LookLeft",
+        group: ActionGroup::Camera,
+        xbox_prompt: "RS Left",
+        ps_ascii: "R Stick Left",
+        ps_shape: "r-stick-left",
+        i18n_key: "controls.action.lookLeft",
+        linked: false,
+        optional: true,
+    },
+    ActionSpec {
+        output: "LookRight",
+        group: ActionGroup::Camera,
+        xbox_prompt: "RS Right",
+        ps_ascii: "R Stick Right",
+        ps_shape: "r-stick-right",
+        i18n_key: "controls.action.lookRight",
+        linked: false,
+        optional: true,
+    },
+    // Actions
+    ActionSpec {
+        output: "A",
+        group: ActionGroup::Actions,
+        xbox_prompt: "A",
+        ps_ascii: "Cross",
+        ps_shape: "cross",
+        i18n_key: "controls.action.a",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "B",
+        group: ActionGroup::Actions,
+        xbox_prompt: "B",
+        ps_ascii: "Circle",
+        ps_shape: "circle",
+        i18n_key: "controls.action.b",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "X",
+        group: ActionGroup::Actions,
+        xbox_prompt: "X",
+        ps_ascii: "Square",
+        ps_shape: "square",
+        i18n_key: "controls.action.x",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "Y",
+        group: ActionGroup::Actions,
+        xbox_prompt: "Y",
+        ps_ascii: "Triangle",
+        ps_shape: "triangle",
+        i18n_key: "controls.action.y",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "LB",
+        group: ActionGroup::Actions,
+        xbox_prompt: "LB",
+        ps_ascii: "L1",
+        ps_shape: "l1",
+        i18n_key: "controls.action.lb",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "RB",
+        group: ActionGroup::Actions,
+        xbox_prompt: "RB",
+        ps_ascii: "R1",
+        ps_shape: "r1",
+        i18n_key: "controls.action.rb",
+        linked: false,
+        optional: false,
+    },
+    // Menus / Map
+    ActionSpec {
+        output: "Menu",
+        group: ActionGroup::Menus,
+        xbox_prompt: "Menu",
+        ps_ascii: "Options",
+        ps_shape: "options",
+        i18n_key: "controls.action.menu",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "View",
+        group: ActionGroup::Menus,
+        xbox_prompt: "View",
+        ps_ascii: "Create",
+        ps_shape: "create",
+        i18n_key: "controls.action.view",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "DpadUp",
+        group: ActionGroup::Menus,
+        xbox_prompt: "D-Pad Up",
+        ps_ascii: "D-Pad Up",
+        ps_shape: "dpad-up",
+        i18n_key: "controls.action.dpadUp",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "DpadDown",
+        group: ActionGroup::Menus,
+        xbox_prompt: "D-Pad Down",
+        ps_ascii: "D-Pad Down",
+        ps_shape: "dpad-down",
+        i18n_key: "controls.action.dpadDown",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "DpadLeft",
+        group: ActionGroup::Menus,
+        xbox_prompt: "D-Pad Left",
+        ps_ascii: "D-Pad Left",
+        ps_shape: "dpad-left",
+        i18n_key: "controls.action.dpadLeft",
+        linked: false,
+        optional: false,
+    },
+    ActionSpec {
+        output: "DpadRight",
+        group: ActionGroup::Menus,
+        xbox_prompt: "D-Pad Right",
+        ps_ascii: "D-Pad Right",
+        ps_shape: "dpad-right",
+        i18n_key: "controls.action.dpadRight",
+        linked: false,
+        optional: false,
+    },
+];
+
+/// Looks up a canonical action by Keymap output name (case-insensitive).
+pub fn canonical_action(output: &str) -> Option<&'static ActionSpec> {
+    CANONICAL_ACTIONS
+        .iter()
+        .find(|spec| spec.output.eq_ignore_ascii_case(output.trim()))
+}
+
+/// Returns the parsed virtual-key slice bound to `output` (case-insensitive) in `km`.
+pub fn slots_for_action<'a>(km: &'a ParsedKeymap, output: &str) -> &'a [u8] {
+    let trimmed = output.trim();
+    if trimmed.eq_ignore_ascii_case("Sprint") {
+        return &km.sprint;
+    }
+    if let Some(idx) = BUTTON_NAMES
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(trimmed))
+    {
+        return &km.buttons[idx];
+    }
+    if let Some(idx) = AXIS_NAMES
+        .iter()
+        .position(|n| n.eq_ignore_ascii_case(trimmed))
+    {
+        return &km.axes[idx];
+    }
+    &[]
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1333,5 +1659,90 @@ mod tests {
             Some(PathBuf::from(r"C:\Local").join("NoHitch"))
         );
         assert_eq!(resolve_state_dir(None, None), None);
+    }
+
+    #[test]
+    fn canonical_action_table_covers_every_keymap_output_once_with_expected_groups_and_flags() {
+        let mut expected: HashSet<&str> = HashSet::new();
+        for name in BUTTON_NAMES {
+            expected.insert(name);
+        }
+        for name in AXIS_NAMES {
+            expected.insert(name);
+        }
+        expected.insert("Sprint");
+
+        assert_eq!(CANONICAL_ACTIONS.len(), expected.len());
+
+        let mut seen = HashSet::new();
+        let mut groups = HashSet::new();
+        for spec in CANONICAL_ACTIONS {
+            assert!(
+                seen.insert(spec.output),
+                "duplicate canonical action {}",
+                spec.output
+            );
+            assert!(
+                expected.contains(spec.output),
+                "unexpected canonical action {}",
+                spec.output
+            );
+            assert!(!spec.xbox_prompt.is_empty());
+            assert!(!spec.ps_ascii.is_empty());
+            assert!(spec.ps_ascii.is_ascii());
+            assert!(!spec.ps_shape.is_empty());
+            assert!(spec.i18n_key.starts_with("controls.action."));
+            groups.insert(spec.group);
+        }
+        assert_eq!(groups.len(), 4);
+
+        let optional: Vec<&str> = CANONICAL_ACTIONS
+            .iter()
+            .filter(|a| a.optional)
+            .map(|a| a.output)
+            .collect();
+        assert_eq!(optional, vec!["LookUp", "LookDown", "LookLeft", "LookRight"]);
+        for spec in CANONICAL_ACTIONS.iter().filter(|a| a.optional) {
+            assert_eq!(spec.group, ActionGroup::Camera);
+        }
+
+        let linked: Vec<&str> = CANONICAL_ACTIONS
+            .iter()
+            .filter(|a| a.linked)
+            .map(|a| a.output)
+            .collect();
+        assert_eq!(linked, vec!["Sprint", "LS"]);
+
+        assert_eq!(canonical_action("moveup").map(|a| a.output), Some("MoveUp"));
+        assert!(canonical_action("UnknownAction").is_none());
+    }
+
+    #[test]
+    fn named_keys_round_trip_and_never_collide_with_reserved_vks() {
+        let mut seen_names = HashSet::new();
+        let mut seen_vks = HashSet::new();
+        for &(name, vk) in NAMED_KEYS {
+            assert!(seen_names.insert(name.to_ascii_lowercase()), "dup name {name}");
+            assert!(seen_vks.insert(vk), "dup vk {vk:#04x}");
+            assert!(!RESERVED_KEY_VKS.contains(&vk), "named key {name} is reserved");
+            assert!(
+                !DIAGNOSTICS_RESERVED_KEY_VKS.contains(&vk),
+                "named key {name} is diagnostics-reserved"
+            );
+            assert_eq!(parse_key_token(name), Some(vk));
+            assert_eq!(format_key_token(vk).as_deref(), Some(name));
+        }
+        assert_eq!(RESERVED_KEY_VKS, [0x70, 0x78, 0x79]);
+        assert_eq!(DIAGNOSTICS_RESERVED_KEY_VKS, [0x76, 0x77]);
+    }
+
+    #[test]
+    fn slots_for_action_reads_buttons_axes_and_sprint_from_parsed_keymap() {
+        let km = parse_keymap(SHIPPED).expect("shipped layout parses");
+        assert_eq!(slots_for_action(&km, "A"), &[0x0D, 0x20]);
+        assert_eq!(slots_for_action(&km, "rt"), &[0x01]);
+        assert_eq!(slots_for_action(&km, "Sprint"), &[0x10]);
+        assert_eq!(slots_for_action(&km, "LookUp"), &[] as &[u8]);
+        assert_eq!(slots_for_action(&km, "NoSuchAction"), &[] as &[u8]);
     }
 }

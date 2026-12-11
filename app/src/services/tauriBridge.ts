@@ -1,4 +1,5 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
+import type { KeymapState, PromptProfileValue } from '../contracts/controls';
 import type {
   InputModeValue,
   RuntimeLaunchRequest,
@@ -189,6 +190,24 @@ export async function readInputMode(): Promise<InputModeState | null> {
 export async function writeInputMode(mode: InputModeValue): Promise<InputModeState | null> {
   if (!isTauriDesktop()) return null;
   return await window.__TAURI_INTERNALS__!.invoke<InputModeState>('write_input_mode', { mode });
+}
+
+export type { ActionBindingSlots, KeymapState } from '../contracts/controls';
+
+/** Reads the active Keymap bindings, Prompt Profile, settings, and any broken-line diagnostic. */
+export async function readKeymapState(): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('read_keymap_state');
+  } catch {
+    return null;
+  }
+}
+
+/** Writes `PromptProfile` (`auto` | `playstation` | `xbox` | `pc`) to the per-user Keymap atomically. */
+export async function writePromptProfile(profile: PromptProfileValue): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_prompt_profile', { profile });
 }
 
 /** Saves the profile to `<state folder>/profiles/<id>.json`; returns that path, or null on failure. */
