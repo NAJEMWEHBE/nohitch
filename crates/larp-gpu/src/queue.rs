@@ -1614,11 +1614,14 @@ mod tests {
         assert_eq!(wait(q, gate, 1), S_OK);
         assert_eq!(signal(q, out, 5), S_OK);
         // The title lets go of the signalled fence while the queue holds its
-        // signal: the held signal keeps it.
-        assert_eq!(release_fence(out), 1, "a held signal does not keep its fence");
+        // signal: the held signal keeps it. (The test keeps one more, so the
+        // fence is read below while alive.)
+        assert_eq!(crate::object::add_ref(out), 3);
+        assert_eq!(release_fence(out), 2, "a held signal does not keep its fence");
         assert_eq!(crate::fence::signal(gate, 1), S_OK);
         assert_eq!(crate::fence::value(out), 5);
         // Delivered: the held entries' references are let go.
+        assert_eq!(release_fence(out), 0);
         assert_eq!(release_fence(gate), 0);
         // A queue freed while it holds a wait lets go of the wait's fence.
         let mut late: This = std::ptr::null_mut();
