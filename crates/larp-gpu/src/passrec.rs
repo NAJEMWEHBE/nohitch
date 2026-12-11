@@ -581,6 +581,16 @@ fn forget_input(a: &mut Alloc, host: usize) {
     a.inputs.remove(&host);
 }
 
+/// Forgets the input copies a clear of a texture leaves stale: that of its
+/// host copy `host` and that of its colour twin `twin` (what an unordered
+/// access read of a depth texture copies), if it has one.
+fn forget_cleared(a: &mut Alloc, host: usize, twin: Option<usize>) {
+    forget_input(a, host);
+    if let Some(twin) = twin {
+        forget_input(a, twin);
+    }
+}
+
 // ----------------------------------------------------------------------------
 // Recording, on the title's recording threads
 
@@ -751,10 +761,15 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
         return;
     }
     // The clear writes the texture: a watched execution that reads it next
-    // gets a copy of its own, not the one from before the clear.
-    if let Some(tex) = crate::resource::host_copy_made(resource as This) {
+    // gets a copy of its own, not the one from before the clear. So does one
+    // that reads a depth texture's colour twin, which the depth is copied
+    // into. Only a texture whose host copy is made is asked for its twin.
+    if crate::resource::host_copy_made(resource as This).is_some()
+        && let Some((tex, twin)) = crate::resource::host_side(resource as This)
+    {
         let host = Arc::as_ptr(&tex) as usize;
-        with_alloc(|a| forget_input(a, host));
+        let twin = twin.map(|t| Arc::as_ptr(&t.colour) as usize);
+        with_alloc(|a| forget_cleared(a, host, twin));
     }
     let list_id = list.id();
     let mut exec = Exec {
@@ -2109,7 +2124,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Alloc, drop_frame, forget_input, mib};
+    use super::{Alloc, drop_frame, forget_cleared, forget_input, mib};
 
     #[test]
     fn an_asset_copied_in_a_dropped_frame_is_copied_again() {
@@ -2129,6 +2144,20 @@ mod tests {
         forget_input(&mut a, 9);
         assert!(!a.inputs.contains_key(&9));
         assert!(a.inputs.contains_key(&10));
+    }
+
+    #[test]
+    fn a_cleared_depth_texture_forgets_its_colour_twin_too() {
+        let mut a = Alloc::default();
+        a.inputs.insert(9, (7, "cs:t0 srv".into()));
+        a.inputs.insert(11, (7, "cs:t0 uav".into()));
+        a.inputs.insert(10, (7, "ps:t1".into()));
+        forget_cleared(&mut a, 9, Some(11));
+        assert!(!a.inputs.contains_key(&9));
+        assert!(!a.inputs.contains_key(&11));
+        assert!(a.inputs.contains_key(&10));
+        forget_cleared(&mut a, 10, None);
+        assert!(a.inputs.is_empty());
     }
 
     #[test]
