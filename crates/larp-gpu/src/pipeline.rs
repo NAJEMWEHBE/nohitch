@@ -595,9 +595,10 @@ pub(crate) fn making() -> u64 {
 }
 
 /// For the frame line, since it last asked: draws and dispatches that
-/// stood for their pipeline on the title's threads, the microseconds they
-/// stood, and the pipelines made there (`make::title_stood`).
-pub(crate) fn title_stood() -> [u64; 3] {
+/// waited for their pipeline on the title's threads, the microseconds they
+/// waited, the pipelines made there, and the draws and dispatches dropped
+/// with their pipeline not made (`make::title_stood`).
+pub(crate) fn title_stood() -> [u64; 4] {
     make::title_stood()
 }
 
