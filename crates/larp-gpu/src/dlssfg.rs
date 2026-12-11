@@ -450,8 +450,10 @@ fn available_dlss() -> Result<u32, String> {
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    // One until Streamline says more ([`DLSS_MOST`]).
-    Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
+    // One until Streamline says more on the present thread ([`DLSS_MOST`]);
+    // calling `slDLSSGGetState` here (off the present thread, before the swap
+    // chain exists) triggers Streamline's thread-sync warning.
+    Ok(1)
 }
 
 /// The most frames FSR generates to one of the title's, or why it is not
@@ -1483,35 +1485,95 @@ pub(crate) fn present(
 /// DLSS, through Streamline: the frames generated to each of the title's
 /// as last given to it (0: off); the camera of the last frame given to
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
-/// shown by us and start no pacer.
+/// shown by us and start no pacer; whether DLSS-G was enabled for the present
+/// currently in flight (checked in [`after_present`]); whether tags are
+/// currently held by Streamline (cleared to null on off/resize); and the
+/// watchdog + periodic rate tracker.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+static SL_PRESENT_ON: AtomicBool = AtomicBool::new(false);
+static SL_PRESENT_HUDLESS: AtomicBool = AtomicBool::new(false);
+static SL_TAGGED: AtomicBool = AtomicBool::new(false);
+static SL_WATCHDOG: Mutex<DlssgWatchdog> = Mutex::new(DlssgWatchdog::new());
+static SL_LAST_OFF_REASON: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Number of HUD-less textures in the ring for `eValidUntilPresent`: matches
+/// Streamline's triple-buffered swap chain so frame N+1 never overwrites
+/// frame N's HUD-less colour while DLSS-G reads it, avoiding Streamline's
+/// volatile clone allocation and redundant full-frame copy.
+const SL_HUDLESS_RING: usize = 3;
+
+struct SlHudlessRing {
+    textures: [ID3D12Resource; SL_HUDLESS_RING],
+    next: usize,
+    window: [u32; 2],
+    format: i32,
+    stretch: bool,
+}
+
+/// Clears Streamline's tagged resources once when leaving an active frame
+/// sequence (menus, loading, resize, off, or watchdog re-arm).
+fn clear_streamline_tags() {
+    if SL_TAGGED.swap(false, Relaxed) {
+        let frame = crate::reflex::presenting_frame();
+        if frame != 0 {
+            crate::streamline::clear_tags(frame);
+        }
+    }
+}
+
+/// Logs why DLSS-G is off for the present when the reason changes (or when
+/// leaving an active generating stretch), without per-frame spam.
+fn note_off_reason(reason: &'static str) {
+    let mut last = held(&SL_LAST_OFF_REASON);
+    if *last != Some(reason) {
+        *last = Some(reason);
+        tracing::info!(
+            reason,
+            reflex_mode = crate::reflex::active_mode_name(),
+            "DLSS frame generation: off for present"
+        );
+    }
+}
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
+    clear_streamline_tags();
     crate::streamline::dlssg(false, 1);
+    crate::reflex::set_dlssg_active(false);
     SL_EACH.store(0, Relaxed);
+    SL_PRESENT_ON.store(false, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
     DLSS_SHOWN_EACH.store(0, Relaxed);
     forget_inputs();
     *held(&SL_EARLIER) = None;
+    *held(&SL_WATCHDOG) = DlssgWatchdog::new();
+    *held(&SL_LAST_OFF_REASON) = None;
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
-/// The HUD-less picture for Streamline where the title's picture is
-/// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
-fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
-    static MADE: Mutex<Option<(ID3D12Resource, [u32; 2], i32)>> = Mutex::new(None);
-    let mut made = held(&MADE);
-    if let Some((t, w, f)) = made.as_ref()
-        && *w == window
-        && *f == format.0
+/// The HUD-less picture ring for Streamline: [`SL_HUDLESS_RING`] textures of
+/// the window's size and format in [`PICTURE_REST`] between uses, made again
+/// when size, format or stretch flag changes.
+fn sl_hudless(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT, stretch: bool) -> Option<ID3D12Resource> {
+    static RING: Mutex<Option<SlHudlessRing>> = Mutex::new(None);
+    let mut slot = held(&RING);
+    if let Some(ring) = slot.as_mut()
+        && ring.window == window
+        && ring.format == format.0
+        && ring.stretch == stretch
     {
-        return Some(t.clone());
+        let idx = ring.next;
+        ring.next = (ring.next + 1) % SL_HUDLESS_RING;
+        return Some(ring.textures[idx].clone());
     }
+    let flags = if stretch {
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+    } else {
+        D3D12_RESOURCE_FLAG_NONE
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(window[0]),
@@ -1520,15 +1582,20 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         MipLevels: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        Flags: flags,
         ..Default::default()
     };
-    let t = texture(&desc, PICTURE_REST)?;
-    // The one made before may still be read by lists in flight.
-    if let Some((old, _, _)) = made.replace((t.clone(), window, format.0)) {
+    let textures = [
+        texture(&desc, PICTURE_REST)?,
+        texture(&desc, PICTURE_REST)?,
+        texture(&desc, PICTURE_REST)?,
+    ];
+    let first = textures[0].clone();
+    let new_ring = SlHudlessRing { textures, next: 1 % SL_HUDLESS_RING, window, format: format.0, stretch };
+    if let Some(old) = slot.replace(new_ring) {
         side.retire(Box::new(old));
     }
-    Some(t)
+    Some(first)
 }
 
 /// The title presents a frame with DLSS chosen, `count` frames to be
@@ -1558,33 +1625,45 @@ fn streamline_frame(
         SL_EACH.store(count, Relaxed);
         GENERATED_EACH.store(count, Relaxed);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
+        crate::reflex::set_dlssg_active(true);
         tracing::info!(
             generated_each = count,
+            reflex_mode = crate::reflex::active_mode_name(),
+            reflex_low_latency = ?crate::reflex::low_latency_available(),
             "DLSS frame generation: on, {count} generated to each frame of the title ({}x); Streamline presents \
              and paces",
             count + 1
         );
     }
     if count == 0 {
+        SL_PRESENT_ON.store(false, Relaxed);
         return false;
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
-        counter.fetch_add(1, Relaxed);
+    let off = |earlier: &mut Option<View>, counter: Option<&AtomicU64>, reason: &'static str| {
+        if let Some(c) = counter {
+            c.fetch_add(1, Relaxed);
+        }
+        SL_PRESENT_ON.store(false, Relaxed);
         stepped_aside();
         *earlier = None;
+        clear_streamline_tags();
         crate::streamline::dlssg(false, count);
+        note_off_reason(reason);
         false
     };
-    if plain {
-        return off(&mut earlier, &STEPPED_ASIDE);
+    if held(&SL_WATCHDOG).take_rearm() {
+        return off(&mut earlier, None, "watchdog_rearm (clean off frame before re-enabling with reset)");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
+    if plain {
+        return off(&mut earlier, Some(&STEPPED_ASIDE), "plain_readback");
+    }
+    let Some(inputs) = inputs else { return off(&mut earlier, Some(&NO_INPUTS), "no_inputs (menu/loading)") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA);
+        return off(&mut earlier, Some(&NO_CAMERA), "no_camera");
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -1593,8 +1672,10 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "no_reflex_frame");
     }
+    // Ensure Reflex stays on while DLSS-G is active (NVIDIA requires it).
+    crate::reflex::set_dlssg_active(true);
     let reset = inputs.reset || earlier.is_none();
     let before = earlier.unwrap_or(view);
     let [right, up, forward, position] = view.axes();
@@ -1626,23 +1707,22 @@ fn streamline_frame(
     constants.reset = u8::from(reset);
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "set_constants_failed");
     }
     let mut side = held(&SL_SIDE);
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
+    let Some(p) = side.as_mut() else {
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "no_presenting_side");
+    };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
-    // has the window's size, drawn stretched where not). With it DLSS-G
-    // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
-        p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
-    } else {
-        sl_stretched(p, window, format)
-    };
+    // has the window's size, drawn stretched where not), stored in a 3-slot
+    // ring and tagged `eValidUntilPresent` so Streamline reads it directly
+    // without allocating volatile 4K clones.
     let stretch = size != window;
+    let hudless: Option<ID3D12Resource> = sl_hudless(p, window, format, stretch);
     let mut tagged = false;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
@@ -1674,84 +1754,240 @@ fn streamline_frame(
             crate::streamline::Tag {
                 texture: &inputs.copies.depth,
                 state: INPUT_REST.0 as u32,
+                lifecycle: crate::streamline::ONLY_VALID_NOW,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
             crate::streamline::Tag {
                 texture: &inputs.copies.vectors,
                 state: INPUT_REST.0 as u32,
+                lifecycle: crate::streamline::ONLY_VALID_NOW,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
             hudless.as_ref().map(|kept| crate::streamline::Tag {
                 texture: kept,
                 state: PICTURE_REST.0 as u32,
+                lifecycle: crate::streamline::VALID_UNTIL_PRESENT,
                 extent: extent(window[0], window[1]),
             }),
         );
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
     if !ran || !tagged {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "tag_or_copy_list_failed");
     }
-    crate::streamline::dlssg(true, count);
+    SL_TAGGED.store(true, Relaxed);
+    if !crate::streamline::dlssg(true, count) {
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "dlssg_set_options_failed");
+    }
+    SL_PRESENT_ON.store(true, Relaxed);
+    SL_PRESENT_HUDLESS.store(hudless.is_some(), Relaxed);
+    *held(&SL_LAST_OFF_REASON) = None;
     generating();
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
-    // How DLSS-G stands (as of the last present), each frame: a change of
-    // status is said at once, the rest every ten seconds or so. As Darner
-    // does: on, asked for 2 or more, yet showing one frame a present for
-    // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
-    // next frame), at most SL_STUCK_TRIES times until it shows more again.
-    if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
-        // The panel's shown rate (F9) counts the frames Streamline added to the last present.
-        crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
-        DLSS_SHOWN_EACH.store(presented, Relaxed);
-        // What the menu offers and a count asked for is held to (the most said yet).
-        note_dlss_most(most);
-        static STATUS: AtomicU32 = AtomicU32::new(0);
-        if STATUS.swap(status, Relaxed) != status {
+    false
+}
+
+/// Called on the present thread right after `IDXGISwapChain::Present` returns
+/// (`crate::host::Host::present`), per NVIDIA DLSS-G guide §13.0: polls
+/// `slDLSSGGetState` for the present that just executed, counts actual
+/// generated frames, drives the clean next-frame watchdog, and emits clear
+/// periodic diagnostics.
+/// The frames Streamline generated for one present: its count is of the
+/// frames presented since the last ask, which can span many presents after
+/// one with generation off, so it is held to the `each` asked for.
+const fn generated_this_present(presented: u32, each: u32) -> u32 {
+    let generated = presented.saturating_sub(1);
+    if generated < each { generated } else { each }
+}
+
+pub(crate) fn after_present() {
+    if !SL_PRESENT_ON.swap(false, Relaxed) {
+        return;
+    }
+    let now = Instant::now();
+    static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
+    let frame_interval_ms = held(&LAST_PRESENT)
+        .replace(now)
+        .map_or(16.6, |prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+
+    let Some(state) = crate::streamline::dlssg_state() else {
+        return;
+    };
+    let generated_now = generated_this_present(state.presented, SL_EACH.load(Relaxed));
+    // The panel's shown rate (F9) and diagnostics count the frames Streamline
+    // actually added to this present.
+    crate::overlay::perf::presented_more(u64::from(generated_now));
+    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(generated_now), Relaxed);
+    DLSS_SHOWN_EACH.store(generated_now + 1, Relaxed);
+    // What the menu offers and a count asked for is held to (the most said yet).
+    note_dlss_most(state.most_generated);
+
+    static STATUS: AtomicU32 = AtomicU32::new(0);
+    if STATUS.swap(state.status, Relaxed) != state.status {
+        let reason = crate::streamline::dlssg_status_reason(state.status);
+        if state.status == 0 {
+            tracing::info!(status = "0x0", reason = %reason, "DLSS frame generation: DLSS-G status recovered");
+        } else {
             tracing::warn!(
-                status = format_args!("{status:#x}"),
-                "DLSS frame generation: DLSS-G status changed (0 fine; bits: 1 resolution too low, \
-                 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 GetCurrentBackBufferIndex not called)"
+                status = format_args!("{:#x}", state.status),
+                reason = %reason,
+                reflex_mode = crate::reflex::active_mode_name(),
+                "DLSS frame generation: DLSS-G status changed"
             );
-        }
-        static STUCK: AtomicU32 = AtomicU32::new(0);
-        static TRIES: AtomicU32 = AtomicU32::new(0);
-        const SL_STUCK_AFTER: u32 = 90;
-        const SL_STUCK_TRIES: u32 = 3;
-        if presented >= 2 {
-            STUCK.store(0, Relaxed);
-            TRIES.store(0, Relaxed);
-        } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
-            let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-            if stuck >= SL_STUCK_AFTER {
-                STUCK.store(0, Relaxed);
-                let tries = TRIES.fetch_add(1, Relaxed) + 1;
-                crate::streamline::dlssg(false, count);
-                tracing::warn!(
-                    presents = SL_STUCK_AFTER,
-                    tries,
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: showed one frame a present that long; switched off to be \
-                     switched on again"
-                );
+            // If Reflex was not detected at runtime (bit 1), re-push Reflex options.
+            if state.status & (1 << 1) != 0 {
+                crate::reflex::refresh_streamline_mode();
             }
         }
-        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut last = held(&LAST);
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
-            *last = Some(Instant::now());
-            tracing::info!(
-                status = format_args!("{status:#x}"),
-                presented_each = presented,
-                most_generated = most,
-                hudless = hudless.is_some(),
-                "DLSS frame generation: running"
-            );
+    }
+
+    let action = held(&SL_WATCHDOG).observe(now, state.status, state.presented, frame_interval_ms, true);
+    if let WatchdogAction::Rearm { tries, presents } = action {
+        tracing::warn!(
+            presents,
+            tries,
+            status = format_args!("{:#x}", state.status),
+            vram_warn = state.vram_warn,
+            reflex_mode = crate::reflex::active_mode_name(),
+            "DLSS frame generation: showed one frame per present across steady frames; scheduling clean re-arm on next present"
+        );
+    }
+
+    // Periodic 10 s status line with actual base fps, FG generated fps, shown fps,
+    // Reflex mode, and why FG is not generating if presented_each <= 1.
+    struct WindowStats {
+        since: Instant,
+        presents: u64,
+        generated: u64,
+        over_100ms: u64,
+    }
+    static WINDOW: Mutex<Option<WindowStats>> = Mutex::new(None);
+    let mut win = held(&WINDOW);
+    let w = win.get_or_insert_with(|| WindowStats { since: now, presents: 0, generated: 0, over_100ms: 0 });
+    w.presents += 1;
+    w.generated += u64::from(generated_now);
+    if frame_interval_ms > SL_FRAME_TIMER_RESET_MS {
+        w.over_100ms += 1;
+    }
+    let elapsed = now.duration_since(w.since);
+    if elapsed >= Duration::from_secs(10) || (w.presents == 1 && elapsed == Duration::ZERO) {
+        let secs = elapsed.as_secs_f64();
+        let (base_fps, fg_generated_fps, shown_fps) = if secs >= 0.5 {
+            let base = w.presents as f64 / secs;
+            let gen_fps = w.generated as f64 / secs;
+            (base, gen_fps, base + gen_fps)
+        } else {
+            let base = if frame_interval_ms > 0.0 { 1000.0 / frame_interval_ms } else { 0.0 };
+            let gen_fps = base * f64::from(generated_now);
+            (base, gen_fps, base + gen_fps)
+        };
+        let why_not_generating = if state.presented >= 2 {
+            "generating".to_owned()
+        } else if state.status != 0 {
+            format!("status: {}", crate::streamline::dlssg_status_reason(state.status))
+        } else if w.over_100ms > 0 && frame_interval_ms > SL_FRAME_TIMER_RESET_MS {
+            "frame_over_100ms (Streamline frame timer reset)".to_owned()
+        } else if state.vram_warn {
+            "eWarnOutOfVRAM (VRAM budget tight)".to_owned()
+        } else {
+            "pacer_dropped_interp_or_warming_up".to_owned()
+        };
+        let status_desc = crate::streamline::dlssg_status_reason(state.status);
+        tracing::info!(
+            status = format_args!("{:#x} ({status_desc})", state.status),
+            presented_each = state.presented,
+            most_generated = state.most_generated,
+            base_fps = format_args!("{base_fps:.1}"),
+            fg_generated_fps = format_args!("{fg_generated_fps:.1}"),
+            shown_fps = format_args!("{shown_fps:.1}"),
+            over_100ms = w.over_100ms,
+            vram_warn = state.vram_warn,
+            reflex_mode = crate::reflex::active_mode_name(),
+            reflex_low_latency = ?crate::reflex::low_latency_available(),
+            hudless = SL_PRESENT_HUDLESS.load(Relaxed),
+            state_note = %why_not_generating,
+            "DLSS frame generation: running"
+        );
+        if elapsed >= Duration::from_secs(10) {
+            w.since = now;
+            w.presents = 0;
+            w.generated = 0;
+            w.over_100ms = 0;
         }
     }
-    false
+}
+
+/// Streamline resets its internal frame timer when a frame exceeds 100 ms
+/// (`dlfgPresent.cpp:1323`), which legitimately drops interpolation on that frame.
+const SL_FRAME_TIMER_RESET_MS: f64 = 100.0;
+/// Minimum steady presents showing 1 frame before scheduling a clean re-arm.
+const SL_STUCK_MIN_PRESENTS: u32 = 120;
+/// Initial cooldown before the first re-arm; doubles per consecutive failed
+/// re-arm up to [`SL_STUCK_MAX_COOLDOWN`], never giving up permanently.
+const SL_STUCK_BASE_COOLDOWN: Duration = Duration::from_secs(6);
+const SL_STUCK_MAX_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogAction {
+    None,
+    Rearm { tries: u32, presents: u32 },
+    StatusError(u32),
+}
+
+struct DlssgWatchdog {
+    stuck_presents: u32,
+    stuck_since: Option<Instant>,
+    rearms: u32,
+    rearm_pending: bool,
+}
+
+impl DlssgWatchdog {
+    const fn new() -> Self {
+        Self { stuck_presents: 0, stuck_since: None, rearms: 0, rearm_pending: false }
+    }
+
+    fn cooldown_for(rearms: u32) -> Duration {
+        let shift = rearms.min(4);
+        let secs = SL_STUCK_BASE_COOLDOWN.as_secs().saturating_mul(1u64 << shift);
+        Duration::from_secs(secs.min(SL_STUCK_MAX_COOLDOWN.as_secs()))
+    }
+
+    fn observe(&mut self, now: Instant, status: u32, presented: u32, frame_interval_ms: f64, dlssg_on: bool) -> WatchdogAction {
+        if !dlssg_on {
+            return WatchdogAction::None;
+        }
+        if status != 0 {
+            self.stuck_presents = 0;
+            self.stuck_since = None;
+            return WatchdogAction::StatusError(status);
+        }
+        if presented >= 2 {
+            self.stuck_presents = 0;
+            self.stuck_since = None;
+            self.rearms = 0;
+            return WatchdogAction::None;
+        }
+        if frame_interval_ms > SL_FRAME_TIMER_RESET_MS {
+            return WatchdogAction::None;
+        }
+        let since = *self.stuck_since.get_or_insert(now);
+        self.stuck_presents = self.stuck_presents.saturating_add(1);
+        let cooldown = Self::cooldown_for(self.rearms);
+        if self.stuck_presents >= SL_STUCK_MIN_PRESENTS && now.duration_since(since) >= cooldown {
+            let presents = self.stuck_presents;
+            self.stuck_presents = 0;
+            self.stuck_since = None;
+            self.rearms = self.rearms.saturating_add(1);
+            self.rearm_pending = true;
+            return WatchdogAction::Rearm { tries: self.rearms, presents };
+        }
+        WatchdogAction::None
+    }
+
+    fn take_rearm(&mut self) -> bool {
+        std::mem::take(&mut self.rearm_pending)
+    }
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -1760,7 +1996,9 @@ pub(crate) fn before_resize() {
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
+        clear_streamline_tags();
         crate::streamline::dlssg(false, SL_EACH.load(Relaxed));
+        SL_PRESENT_ON.store(false, Relaxed);
         *held(&SL_EARLIER) = None;
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();
@@ -1935,6 +2173,20 @@ pub(crate) fn report(frames: f64) {
 mod tests {
     use super::*;
 
+    /// Streamline counts the frames presented since the last ask, and the
+    /// ask runs only on presents with generation on: after a menu, re-arm or
+    /// resize the first answer can hold many presents. One present never
+    /// carries more generated frames than the count asked for.
+    #[test]
+    fn one_present_counts_at_most_the_generated_frames_asked_for() {
+        assert_eq!(generated_this_present(2, 1), 1);
+        assert_eq!(generated_this_present(1, 1), 0);
+        assert_eq!(generated_this_present(0, 1), 0);
+        assert_eq!(generated_this_present(40, 1), 1);
+        assert_eq!(generated_this_present(40, 3), 3);
+        assert_eq!(generated_this_present(3, 3), 2);
+    }
+
     /// A frame the generator stepped aside for (a menu with no camera) shows
     /// no generation in the overlay, not "60 fps · 60 base ×2 FG", with
     /// DLSS's and with FSR's; the next frame generated to shows it again
@@ -2053,5 +2305,79 @@ mod tests {
         assert_eq!(most_now(Generator::Dlss, 3), 3);
         note_dlss_most(0);
         assert_eq!(most_now(Generator::Dlss, 1), 3);
+    }
+
+    #[test]
+    fn watchdog_ignores_frames_when_dlssg_off_and_hitches_over_100ms() {
+        let mut w = DlssgWatchdog::new();
+        let t0 = Instant::now();
+        // Frames while DLSS-G is off must never trigger a re-arm.
+        for i in 0..300 {
+            assert_eq!(w.observe(t0 + Duration::from_millis(i * 50), 0, 1, 50.0, false), WatchdogAction::None);
+        }
+        // Frames over 100 ms (Streamline resets its frame timer) must not count as stuck.
+        for i in 0..300 {
+            assert_eq!(w.observe(t0 + Duration::from_millis(i * 120), 0, 1, 120.0, true), WatchdogAction::None);
+        }
+        assert!(!w.take_rearm());
+    }
+
+    #[test]
+    fn watchdog_requires_both_presents_and_cooldown_and_backs_off_without_giving_up() {
+        let mut w = DlssgWatchdog::new();
+        let t0 = Instant::now();
+        // 120 presents in only 2 seconds (60 fps) is under the 6 s cooldown: must not trigger yet.
+        for i in 0..120 {
+            assert_eq!(w.observe(t0 + Duration::from_millis(i * 16), 0, 1, 16.6, true), WatchdogAction::None);
+        }
+        // Once both >= 120 presents AND >= 6 s have elapsed, 1st re-arm triggers.
+        let action = w.observe(t0 + Duration::from_secs(6), 0, 1, 16.6, true);
+        assert!(matches!(action, WatchdogAction::Rearm { tries: 1, .. }), "got {action:?}");
+        assert!(w.take_rearm());
+        assert!(!w.take_rearm());
+
+        // 2nd re-arm needs 12 s backoff (not 6 s).
+        let t1 = t0 + Duration::from_secs(7);
+        for i in 0..120 {
+            assert_eq!(w.observe(t1 + Duration::from_millis(i * 50), 0, 1, 50.0, true), WatchdogAction::None);
+        }
+        assert_eq!(w.observe(t1 + Duration::from_secs(11), 0, 1, 50.0, true), WatchdogAction::None);
+        let action = w.observe(t1 + Duration::from_secs(12), 0, 1, 50.0, true);
+        assert!(matches!(action, WatchdogAction::Rearm { tries: 2, .. }), "got {action:?}");
+        assert!(w.take_rearm());
+
+        // 3rd (24 s) and 4th (30 s cap) must STILL recover (never permanently give up at 3!).
+        let t2 = t1 + Duration::from_secs(13);
+        for i in 0..120 {
+            let _ = w.observe(t2 + Duration::from_millis(i * 50), 0, 1, 50.0, true);
+        }
+        let action = w.observe(t2 + Duration::from_secs(24), 0, 1, 50.0, true);
+        assert!(matches!(action, WatchdogAction::Rearm { tries: 3, .. }), "got {action:?}");
+        assert!(w.take_rearm());
+
+        let t3 = t2 + Duration::from_secs(25);
+        for i in 0..120 {
+            let _ = w.observe(t3 + Duration::from_millis(i * 50), 0, 1, 50.0, true);
+        }
+        let action = w.observe(t3 + Duration::from_secs(30), 0, 1, 50.0, true);
+        assert!(matches!(action, WatchdogAction::Rearm { tries: 4, .. }), "got {action:?}");
+        assert!(w.take_rearm());
+
+        // Generating 2+ frames resets tries and cooldown back to 6 s.
+        assert_eq!(w.observe(t3 + Duration::from_secs(31), 0, 2, 16.6, true), WatchdogAction::None);
+        let t4 = t3 + Duration::from_secs(32);
+        for i in 0..120 {
+            let _ = w.observe(t4 + Duration::from_millis(i * 16), 0, 1, 16.6, true);
+        }
+        let action = w.observe(t4 + Duration::from_secs(6), 0, 1, 16.6, true);
+        assert!(matches!(action, WatchdogAction::Rearm { tries: 1, .. }), "got {action:?}");
+    }
+
+    #[test]
+    fn watchdog_reports_nonzero_status_instead_of_blindly_rearming() {
+        let mut w = DlssgWatchdog::new();
+        let t0 = Instant::now();
+        assert_eq!(w.observe(t0, 1 << 1, 1, 16.6, true), WatchdogAction::StatusError(1 << 1));
+        assert!(!w.take_rearm());
     }
 }
