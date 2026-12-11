@@ -1,4 +1,13 @@
+import { ar } from './locales/ar';
+import { de } from './locales/de';
 import { en } from './locales/en';
+import { es } from './locales/es';
+import { fr } from './locales/fr';
+import { ja } from './locales/ja';
+import { ko } from './locales/ko';
+import { ptBR } from './locales/pt-BR';
+import { ru } from './locales/ru';
+import { zhCN } from './locales/zh-CN';
 import {
   SUPPORTED_LOCALES,
   type LocaleCode,
@@ -27,21 +36,18 @@ export interface LocaleStorage {
   setItem(key: string, value: string): void;
 }
 
-/**
- * Dictionary registry for all supported locales.
- * Stage 1 points non-`en` locales to `en` until Stage 2 lands the 9 locale files.
- */
+/** Dictionary registry for all 10 supported locales. */
 export const LOCALE_DICTIONARIES: Record<LocaleCode, TranslationDictionary> = {
   en,
-  ar: en,
-  es: en,
-  fr: en,
-  de: en,
-  'pt-BR': en,
-  ru: en,
-  ja: en,
-  ko: en,
-  'zh-CN': en,
+  ar,
+  es,
+  fr,
+  de,
+  'pt-BR': ptBR,
+  ru,
+  ja,
+  ko,
+  'zh-CN': zhCN,
 };
 
 const LOCALE_META_BY_CODE: Readonly<Record<LocaleCode, LocaleMeta>> = Object.fromEntries(

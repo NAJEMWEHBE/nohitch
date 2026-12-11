@@ -74,3 +74,14 @@ export function IconStall({ size = 18 }: IconProps) {
     </svg>
   );
 }
+
+export function IconGlobe({ size = 15 }: IconProps) {
+  return (
+    <svg {...baseProps(size)}>
+      <circle cx="12" cy="12" r="9" />
+      <ellipse cx="12" cy="12" rx="4" ry="9" />
+      <line x1="3.5" y1="9" x2="20.5" y2="9" />
+      <line x1="3.5" y1="15" x2="20.5" y2="15" />
+    </svg>
+  );
+}
