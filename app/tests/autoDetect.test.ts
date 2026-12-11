@@ -127,8 +127,9 @@ const runTuner = (c: Case): HardwareProfileRecommendation =>
   });
 
 // Independent statement of the wiring rules from the Runtime contract.
-function expectedUpscaler(t: HardwareProfileRecommendation): string {
-  if (/^DLSS SR/.test(t.upscalerMode)) return 'dlss_sr';
+/** DLSS needs NVIDIA's DLSS model, one of NVIDIA's files: without them, FSR upscales. */
+function expectedUpscaler(t: HardwareProfileRecommendation, files = false): string {
+  if (/^DLSS SR/.test(t.upscalerMode)) return files ? 'dlss_sr' : 'fsr';
   if (/^FSR/.test(t.upscalerMode)) return 'fsr';
   if (/^XeSS/.test(t.upscalerMode)) return 'fsr'; // no Runtime XeSS path: xess -> fsr
   if (/^Native/.test(t.upscalerMode)) return 'native';
@@ -321,7 +322,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
 
   it('parses the probe dxr_tier string for NVIDIA cards whose generation is not in the name', () => {
     const gpu = { adapter: 'NVIDIA Graphics Device', vendorId: 0x10de, vendorProfile: 'nvidia-rtx' };
-    expect(recommendForHost(probe({ gpu, vramGb: 12, dxr: '1.1' }), 32).profile.upscalerMode).toBe('dlss_sr');
+    expect(recommendForHost(probe({ gpu, vramGb: 12, dxr: '1.1' }), { ramGb: 32, nvidiaFrameGenFiles: true }).profile.upscalerMode).toBe('dlss_sr');
     expect(recommendForHost(probe({ gpu, vramGb: 12, dxr: 'None' }), 32).profile.upscalerMode).toBe('fsr');
   });
 
@@ -411,9 +412,10 @@ describe('Auto-Detect choices (bias and VRR)', () => {
       const bare = runChoice(choice, false);
       expect(bare.profile.presentMode, tag).toBe(expectedPresent(t, false));
       expect(bare.profile.targetFps, tag).toBe(expectedTargetFps(t, false));
+      expect(bare.profile.upscalerMode, tag).toBe(expectedUpscaler(t, false));
       expect(app.profile.compileWorkersCap, tag).toBe(t.compileWorkersCap);
       expect(app.profile.subrenderWorkers, tag).toBe(t.subrenderWorkers);
-      expect(app.profile.upscalerMode, tag).toBe(expectedUpscaler(t));
+      expect(app.profile.upscalerMode, tag).toBe(expectedUpscaler(t, true));
       expect(app.overrides['upscaler-quality'], tag).toBe(expectedQuality(t));
       expect(Object.fromEntries(SETTING_IDS.map((id) => [id, app.settings[id].certainty])), tag).toEqual({
         upscaler: t.certainty.upscaler,
@@ -632,15 +634,38 @@ describe('Auto-Detect picks the frame generator', () => {
     expect(r.settings['frame-generation'].reason).toMatch(/^Frame generation: DLSS Frame Generation 2x on/);
   });
 
-  it('RTX 40 without the files: FSR Frame Generation, and the reason names the download', () => {
+  it('RTX 40 without the files: FSR upscaler and FSR Frame Generation, and the reason names the download', () => {
     const r = example(144, 32);
     expect(r.profile.presentMode).toBe('frame_gen_fsr');
-    expect(r.profile.upscalerMode).toBe('dlss_sr');
+    // Without NVIDIA's files the Runtime has no DLSS model, so DLSS would leave the title's
+    // own upscaler and frame generation would refuse to run: FSR upscales instead.
+    expect(r.profile.upscalerMode).toBe('fsr');
+    expect(r.settings.upscaler.reason).toMatch(/^Upscaler: FSR, because .*NVIDIA's DLSS files are not on this PC/);
     expect(r.profile.targetFps).toBe(70);
     expect(r.settings['frame-generation'].reason).toMatch(/^Frame generation: FSR Frame Generation 2x on, because/);
     expect(r.settings['frame-generation'].reason).toMatch(/Get NVIDIA frame generation files/);
     // Reflex is paired with DLSS's frame generation only.
     expect(r.notWired.join(' ')).not.toMatch(/Reflex/);
+  });
+
+  it('RTX 20 and 30 without NVIDIA files: FSR upscales; with them: DLSS Super Resolution', () => {
+    for (const gpu of [GPUS.rtx20, GPUS.rtx30, GPUS.rtx40]) {
+      const p = probe({ gpu, vramGb: 12, hz: 144, cores: 16 });
+      const without = recommendForHost(p, { ramGb: 32 });
+      expect(without.profile.upscalerMode, gpu.adapter).toBe('fsr');
+      expect(without.settings.upscaler.reason, gpu.adapter).toMatch(/NVIDIA's DLSS files are not on this PC/);
+      const withFiles = recommendForHost(p, { ramGb: 32, nvidiaFrameGenFiles: true });
+      expect(withFiles.profile.upscalerMode, gpu.adapter).toBe('dlss_sr');
+    }
+  });
+
+  it('says which NVIDIA cards can run DLSS Frame Generation', () => {
+    const at = (gpu: Gpu) => recommendForHost(probe({ gpu, vramGb: 12, hz: 144, cores: 16 }), 32).dlssFrameGenCard;
+    expect(at(GPUS.rtx40)).toBe(true);
+    expect(at(GPUS.rtx30)).toBe(false);
+    expect(at(GPUS.rtx20)).toBe(false);
+    expect(at(GPUS.rdna3)).toBe(false);
+    expect(recommendForHost(null, 32).dlssFrameGenCard).toBe(false);
   });
 
   it('AMD, Intel and RTX 30 cards get FSR Frame Generation when the display leaves room', () => {

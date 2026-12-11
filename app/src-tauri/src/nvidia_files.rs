@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// The Streamline release the Runtime's structures are from (`SDK_VERSION` in streamline.rs).
 pub const STREAMLINE_VERSION: &str = "2.14.16";
@@ -167,6 +167,19 @@ pub fn tar_args(zip: &Path, into: &Path) -> Vec<OsString> {
 /// Copies the unpacked files from `unpacked` (the zip's layout) into `folder`: first into a
 /// new folder beside it, then swapped in, so a failure leaves the old folder as it was.
 pub fn install(unpacked: &Path, folder: &Path) -> Result<NvidiaFilesStatus, String> {
+    install_with(unpacked, folder, rename)
+}
+
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// [`install`] with the folder moves done by `rename` (the tests make them fail).
+fn install_with(
+    unpacked: &Path,
+    folder: &Path,
+    rename: fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<NvidiaFilesStatus, String> {
     let parent = folder.parent().ok_or("The NVIDIA files folder has no parent folder.")?;
     let name = folder.file_name().ok_or("The NVIDIA files folder has no name.")?.to_string_lossy().into_owned();
     let fresh = parent.join(format!("{name}.new"));
@@ -189,13 +202,22 @@ pub fn install(unpacked: &Path, folder: &Path) -> Result<NvidiaFilesStatus, Stri
         }
     }
     let _ = fs::remove_dir_all(&old);
-    if folder.exists() {
-        fs::rename(folder, &old).map_err(|e| format!("Cannot replace {} ({e}).", folder.display()))?;
+    let moved_old = if folder.exists() { rename(folder, &old) } else { Ok(()) };
+    if let Err(e) = moved_old {
+        // Most often a running game has the old DLLs loaded. The fresh copy is over 100 MB:
+        // never leave it behind.
+        let _ = fs::remove_dir_all(&fresh);
+        return Err(format!(
+            "Cannot replace {} ({e}): a running game may be using NVIDIA's files there. Please close the game first, \
+             then try again; nothing was installed.",
+            folder.display()
+        ));
     }
-    if let Err(e) = fs::rename(&fresh, folder) {
+    if let Err(e) = rename(&fresh, folder) {
         // Put the old files back.
-        let _ = fs::rename(&old, folder);
-        return Err(format!("Cannot place the files in {} ({e}).", folder.display()));
+        let _ = rename(&old, folder);
+        let _ = fs::remove_dir_all(&fresh);
+        return Err(format!("Cannot place the files in {} ({e}); nothing was installed.", folder.display()));
     }
     let _ = fs::remove_dir_all(&old);
     Ok(status_of(folder))
@@ -211,12 +233,87 @@ fn run(program: &str, args: &[OsString]) -> Result<(), String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().map_err(|e| format!("Cannot start {program} ({e})."))?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child = cmd.spawn().map_err(|e| format!("Cannot start {program} ({e})."))?;
+    // Dies with the Deck: closing the Deck mid-download must not leave curl.exe running.
+    let _job = kill_on_close::Job::holding(&child);
+    let out = child.wait_with_output().map_err(|e| format!("{program} did not finish ({e})."))?;
     if out.status.success() {
         return Ok(());
     }
     let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
     Err(format!("{program} failed ({}): {why}", out.status))
+}
+
+/// A Job Object that ends its processes when its handle closes. Windows closes it when the
+/// Deck exits, however it exits, so a download never outlives the Deck. (The Runtime's job
+/// in launcher.rs is the opposite: a game keeps running when the Deck closes.)
+#[cfg(windows)]
+mod kill_on_close {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct Job(HANDLE);
+
+    impl Job {
+        /// Puts `child` in a new kill-on-close job. None when Windows refuses; the program
+        /// still runs, only without that guard.
+        pub fn holding(child: &Child) -> Option<Job> {
+            // SAFETY: null attributes and name are allowed; the handle is owned by the Job.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Job(handle);
+            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: the job handle is open; `info` is a readable structure of the class and
+            // size passed.
+            let limited = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if limited == 0 {
+                return None;
+            }
+            // SAFETY: both handles are open for the duration of the call.
+            let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+            (assigned != 0).then_some(job)
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this Job and closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Without Job Objects the program is not tied to the Deck.
+#[cfg(not(windows))]
+mod kill_on_close {
+    pub struct Job;
+
+    impl Job {
+        pub fn holding(_child: &std::process::Child) -> Option<Job> {
+            None
+        }
+    }
 }
 
 /// Downloads NVIDIA's release into the state folder, checks it against the pinned size and
@@ -381,5 +478,64 @@ mod tests {
         assert!(install(&unpacked, &folder).unwrap_err().contains("sl.dlss_g.dll"));
         assert!(folder.join("keep.dll").is_file());
         assert!(!dir.0.join(format!("{FOLDER_NAME}.new")).exists());
+    }
+
+    #[test]
+    fn install_that_cannot_move_the_old_folder_cleans_up_and_says_close_the_game() {
+        let dir = temp_dir("busy");
+        let unpacked = dir.0.join("unpacked");
+        fake_release(&unpacked, None);
+        let folder = folder_in(&dir.0);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("keep.dll"), b"old").unwrap();
+        // What Windows answers while a running Runtime has the old DLLs loaded.
+        fn busy(from: &Path, to: &Path) -> std::io::Result<()> {
+            if from.extension().is_none() {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        }
+        let err = install_with(&unpacked, &folder, busy).unwrap_err();
+        assert!(err.contains("close the game first"), "{err}");
+        assert!(folder.join("keep.dll").is_file());
+        // The 100 MB-plus fresh copy is not left behind.
+        assert!(!dir.0.join(format!("{FOLDER_NAME}.new")).exists());
+    }
+
+    #[test]
+    fn install_that_cannot_place_the_new_folder_puts_the_old_one_back_and_cleans_up() {
+        let dir = temp_dir("place");
+        let unpacked = dir.0.join("unpacked");
+        fake_release(&unpacked, None);
+        let folder = folder_in(&dir.0);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("keep.dll"), b"old").unwrap();
+        fn refuse_new(from: &Path, to: &Path) -> std::io::Result<()> {
+            if from.extension().is_some_and(|e| e == "new") {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(from, to)
+        }
+        assert!(install_with(&unpacked, &folder, refuse_new).is_err());
+        assert!(folder.join("keep.dll").is_file());
+        assert!(!dir.0.join(format!("{FOLDER_NAME}.new")).exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_download_dies_with_the_deck() {
+        let mut child = Command::new(system32("PING.EXE"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = kill_on_close::Job::holding(&child);
+        assert!(job.is_some(), "the child was not put in a kill-on-close job");
+        // Windows closes the Deck's handles when it exits, as this drop does.
+        let started = std::time::Instant::now();
+        drop(job);
+        let status = child.wait().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        assert!(!status.success());
     }
 }
