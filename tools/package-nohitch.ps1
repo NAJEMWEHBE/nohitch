@@ -153,7 +153,17 @@ function Resolve-ExistingDirectory {
 
 function Get-LowerSha256 {
     param([string]$FilePath)
-    return (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    # .NET, not the hash cmdlet: Windows PowerShell started from PowerShell 7
+    # (CI) inherits a module path where that cmdlet cannot load.
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $hasher.ComputeHash($stream)
+    } finally {
+        $hasher.Dispose()
+        $stream.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
 }
 
 function Get-HygieneRules {
