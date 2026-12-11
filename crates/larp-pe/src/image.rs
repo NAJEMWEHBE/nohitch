@@ -380,13 +380,7 @@ fn parse_tls(
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
-            let va = u64::from_le_bytes(*slot);
-            if va == 0 {
-                break;
-            }
-            callback_rvas.push(va_to_rva(va, image_base)?);
-        }
+        callback_rvas = tls_callbacks(array, image_base)?;
     }
     Ok(Some(TlsInfo {
         directory_rva,
@@ -395,8 +389,62 @@ fn parse_tls(
     }))
 }
 
+/// The RVAs of a TLS callback array (`array` runs from its start to the end
+/// of its section): the callbacks up to the zero that ends it. An array
+/// without that zero, or longer than [`MAX_TLS_CALLBACKS`], is malformed:
+/// the Windows loader would read on past it.
+fn tls_callbacks(array: &[u8], image_base: u64) -> Result<Vec<u32>, PeError> {
+    let mut rvas = Vec::new();
+    for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS + 1) {
+        let va = u64::from_le_bytes(*slot);
+        if va == 0 {
+            return Ok(rvas);
+        }
+        if rvas.len() == MAX_TLS_CALLBACKS {
+            break;
+        }
+        rvas.push(va_to_rva(va, image_base)?);
+    }
+    Err(PeError::Malformed(format!(
+        "TLS callback array has no terminating zero within {MAX_TLS_CALLBACKS} entries or its section"
+    )))
+}
+
 fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u64 = 0x1_4000_0000;
+
+    fn array(vas: &[u64]) -> Vec<u8> {
+        vas.iter().flat_map(|va| va.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn tls_callbacks_end_at_their_zero() {
+        let rvas = tls_callbacks(&array(&[BASE + 0x1000, BASE + 0x2000, 0, BASE + 0x3000]), BASE).unwrap();
+        assert_eq!(rvas, [0x1000, 0x2000]);
+        assert!(tls_callbacks(&array(&[0]), BASE).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tls_callbacks_without_their_zero_are_malformed() {
+        // The section ends before the zero: no partial list.
+        assert!(matches!(tls_callbacks(&array(&[BASE + 0x1000, BASE + 0x2000]), BASE), Err(PeError::Malformed(_))));
+        assert!(matches!(tls_callbacks(&[], BASE), Err(PeError::Malformed(_))));
+        // More callbacks than the cap, then the zero: not cut short.
+        let mut long = vec![BASE + 0x1000; MAX_TLS_CALLBACKS + 1];
+        long.push(0);
+        assert!(matches!(tls_callbacks(&array(&long), BASE), Err(PeError::Malformed(_))));
+        // Exactly the cap, then the zero: fine.
+        let mut full = vec![BASE + 0x1000; MAX_TLS_CALLBACKS];
+        full.push(0);
+        assert_eq!(tls_callbacks(&array(&full), BASE).unwrap().len(), MAX_TLS_CALLBACKS);
+    }
 }
