@@ -105,6 +105,13 @@ export function recommendedState(rec: AutoDetectResult): SettingsState {
   return { profile: rec.profile, overrides: { ...rec.overrides } };
 }
 
+/** The name of a value the detected card cannot run, for the forced-row reason. */
+function forcedWords(id: LaunchSettingId, value: string): string {
+  if (id === 'frame-generation') return 'DLSS Frame Generation';
+  if (id === 'upscaler') return words(id, value).replace(/ \(not sent\)$/, '');
+  return words(id, value);
+}
+
 /**
  * One row per launch setting. Pass the vendor the Deck is set to (`currentVendor`) so rows the
  * detected card cannot run are marked forced; without it no row is forced.
@@ -123,7 +130,7 @@ export function buildSetupSheet(
     const recValue = launchValue(id, target);
     return {
       forced: forced.includes(id)
-        ? `This ${vendorWords} card cannot run ${words(id, nowValue)}, so Apply changes it either way.`
+        ? `This ${vendorWords} card cannot run ${forcedWords(id, nowValue)}, so Apply changes it either way.`
         : null,
       id,
       label: SETTING_LABELS[id],

@@ -709,6 +709,14 @@ test('15. Comparing two Runtime snapshots gates on the Runtime\'s own 1% and 0.1
     assert.match(row1, /\| 58(\.0+)? FPS \| 19(\.0+)? FPS \|/);
     assert.match(row01, /\| 55(\.0+)? FPS \| 6(\.0+)? FPS \|/);
 
+    // A long capture against a Runtime snapshot: each column names its own source.
+    const longBase = path.join(dir, 'long-baseline.jsonl');
+    fs.writeFileSync(longBase, buildJsonlCapture('nohitch.telemetry.v1', Array(300).fill(16.67)), 'utf8');
+    const mixed = runHarnessCli(['--baseline', longBase, '--candidate', worse]);
+    const mixedRow = formatMarkdownScorecard(JSON.parse(mixed.stdout)).split('\n').find((l) => l.startsWith('| 1% Low FPS'));
+    assert.doesNotMatch(mixedRow, /^\| 1% Low FPS \(the Runtime's own\)/);
+    assert.match(mixedRow, /FPS \(CapFrameX integral\) \| 19(\.0+)? FPS \(the Runtime's own\) \|/);
+
     const ok = runHarnessCli(['--baseline', base, '--candidate', same]);
     assert.equal(ok.status, 0, ok.stderr);
   } finally {
