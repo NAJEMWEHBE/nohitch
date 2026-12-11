@@ -638,6 +638,15 @@ test('18. A failed Windows probe is reported as unverified, not as no GPU or no 
   assert.equal(probes.getGpuAdapters(), null);
   assert.equal(probes.getRunningProcesses(), null);
   assert.equal(probes.getMemoryCommit().commitLimitBytes, null);
+
+  // Empty PowerShell output returns null from runBatch; that is also a failed probe, not [].
+  const nullProbes = createWindowsProbes({
+    platform: 'win32',
+    runBatch: () => null,
+  });
+  assert.equal(nullProbes.getGpuAdapters(), null);
+  assert.equal(nullProbes.getRunningProcesses(), null);
+  assert.equal(nullProbes.getMemoryCommit().commitLimitBytes, null);
 });
 
 test('19. Commit thresholds compare raw bytes, not the rounded figure shown', () => {
