@@ -1088,6 +1088,7 @@ pub(crate) unsafe fn resource_at(resource: *const u8) -> larp_hle::wcheap::Resou
         let count = resource.add(8).cast::<u32>().read_unaligned() as usize;
         let stride = (resource.add(0xC).cast::<u16>().read_unaligned() & 0xFFF) as usize;
         larp_hle::wcheap::Resource {
+            buffer: resource as usize,
             mem_flags: resource.add(0x10).cast::<u16>().read_unaligned(),
             bind: resource.add(0xE).cast::<u16>().read_unaligned(),
             memory: resource.add(0x18).cast::<u64>().read_unaligned() as usize,
