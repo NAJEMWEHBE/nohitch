@@ -844,7 +844,7 @@ export function App() {
                       [
                         ['nvidia-rtx', 'NVIDIA RTX · DLSS/Reflex'],
                         ['amd-rdna', 'AMD RDNA · FSR 3.1'],
-                        ['intel-arc', 'Intel Arc · XeSS'],
+                        ['intel-arc', 'Intel Arc · FSR'],
                       ] as const
                     ).map(([id, label]) => (
                       <button
@@ -1067,7 +1067,7 @@ export function App() {
                   ? 'NVIDIA RTX · DLSS/Reflex'
                   : hardwareTier === 'amd-rdna'
                     ? 'AMD Radeon RDNA · FSR 3.1'
-                    : 'Intel Arc · XeSS'
+                    : 'Intel Arc · FSR'
               }
               onRunHostProbe={runRealHostProbe}
               onComplete={() => {

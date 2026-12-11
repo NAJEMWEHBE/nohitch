@@ -210,14 +210,14 @@ const STOCK_PROFILE_SETTINGS: TuningProfile[] = [
 
 /** What each preset is for; the rest of its description is built from what a launch sends. */
 const PROFILE_PURPOSE: Record<string, string> = {
-  'stock-baseline': 'Runtime defaults',
+  'stock-baseline': 'Safe starting point',
   '60-fps-locked': 'Steady 60 FPS',
   '120-fps-high-refresh': 'High refresh',
   'low-commit-safe': 'Fewer compile workers for heavy first-run shader builds',
 };
 
 const UPSCALER_TEXT: Record<TuningProfile['upscalerMode'], string> = {
-  native: 'upscaling off',
+  native: "title's own upscaler (LARP_UPSCALER=off)",
   dlss_sr: 'DLSS Super Resolution',
   fsr: 'FSR upscaling',
   xess: 'Intel XeSS (Not wired yet: no Runtime support, nothing sent)',
@@ -370,7 +370,7 @@ export function classifyStall(input: {
   } else if (commitRatio >= 0.92) {
     category = 'commit_budget_exhaustion';
     summary = 'Windows virtual commit charge crossed 92% of safe Commit Budget during compile load.';
-    remediation = 'Switch to Low-Commit Safe Compile profile or raise Windows commit reserve.';
+    remediation = 'Close other programs or raise the Windows page file size, then relaunch.';
   } else if (input.shaderQueueDepth >= 16) {
     category = 'shader_compile_saturation';
     summary = `Shader pipeline queue backed up (${input.shaderQueueDepth} jobs) and stalled submission.`;

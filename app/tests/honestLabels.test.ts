@@ -67,6 +67,9 @@ describe('Compact Play view', () => {
   it('shows what the vendor buttons and the active upscaler / present line really send', () => {
     const hw = section(html, 'Hardware profile', 'Session pacing summary');
     expect(hw).toMatch(/NVIDIA RTX/);
+    // Intel Arc presets send FSR (XeSS has no Runtime support), so the button names FSR.
+    expect(hw).toMatch(/Intel Arc · FSR/);
+    expect(hw).not.toMatch(/Intel Arc · XeSS/);
     const vendorNote = hw.slice(0, hw.indexOf('NVIDIA RTX'));
     expect(vendorNote).toMatch(/sent at launch/i);
     expect(vendorNote).toMatch(/XeSS/);
