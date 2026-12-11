@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
-use super::pack::{Key, PackRead, PipelinePack, SHARD_LIMIT, WARM_FILE, WarmIndex, key_of};
+use super::pack::{Key, KeyTable, PackRead, PipelinePack, SHARD_LIMIT, WARM_FILE, WarmIndex, key_of};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -158,6 +158,29 @@ fn hw_key() -> String {
         tracing::warn!("pipeline packs: the adapter and driver are not known, the pack is `packs-default`");
         "default".to_owned()
     })
+}
+
+/// Whether this process only reads the pack (the offline status): the cache cap is not
+/// applied and legacy blobs are not migrated into the pack.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// This process only reads the pack (the offline status): the cache cap is not
+/// applied, so no pack of other hardware is deleted by looking, and legacy blobs
+/// are not migrated.
+pub(crate) fn read_only() {
+    READ_ONLY.store(true, Relaxed);
+    PRUNE_ASKED.store(true, Relaxed);
+}
+
+/// Writes what the offline pre-compile has finished: waits up to `wait` for
+/// the writer's queue to be on disk, then flushes the pack, the warm index and
+/// the Played Set.
+pub(crate) fn flush_offline(wait: Duration) {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    flush_metadata();
 }
 
 /// The host device's adapter and user-mode driver version as a folder key
@@ -401,6 +424,74 @@ thread_local! {
     /// [`pipeline`] / the writer thread records a warm-index entry ONLY when the blob is
     /// confirmed persisted on disk.
     static PENDING_KEY: std::cell::Cell<Option<Key>> = const { std::cell::Cell::new(None) };
+    /// Serialized blob length of the last pipeline loaded or compiled on this thread,
+    /// used by `make.rs` to account for exact bytes released by the commit safety valve.
+    static LAST_BLOB_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Cache lookup / compile outcome of the most recent [`pipeline`] call on this thread,
+    /// used by `make.rs` to classify slow title-thread `PipelineMake` calls.
+    static LAST_BLOB_OUTCOME: std::cell::Cell<BlobOutcome> = const { std::cell::Cell::new(BlobOutcome::None) };
+}
+
+/// Outcome of the most recent [`pipeline`] cache lookup or compile on the current thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlobOutcome {
+    None,
+    Pack,
+    Legacy,
+    Queued,
+    CompiledAbsent,
+    CompiledRefused,
+    CompiledDamaged,
+}
+
+impl BlobOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pack => "pack",
+            Self::Legacy => "legacy",
+            Self::Queued => "queued",
+            Self::CompiledAbsent => "compiled_absent",
+            Self::CompiledRefused => "compiled_refused",
+            Self::CompiledDamaged => "compiled_damaged",
+        }
+    }
+}
+
+fn outcome_from_source(source: BlobSource) -> BlobOutcome {
+    match source {
+        BlobSource::Pack => BlobOutcome::Pack,
+        BlobSource::Legacy => BlobOutcome::Legacy,
+        BlobSource::Queued => BlobOutcome::Queued,
+    }
+}
+
+fn outcome_from_need_compile(refused: bool, damaged: bool, absent: bool) -> BlobOutcome {
+    if refused {
+        BlobOutcome::CompiledRefused
+    } else if damaged {
+        BlobOutcome::CompiledDamaged
+    } else if absent {
+        BlobOutcome::CompiledAbsent
+    } else {
+        BlobOutcome::None
+    }
+}
+
+/// Clears the per-thread blob byte count and outcome before a timed `make_here` call.
+pub(crate) fn reset_last_blob_info() {
+    LAST_BLOB_BYTES.set(0);
+    LAST_BLOB_OUTCOME.set(BlobOutcome::None);
+}
+
+/// Returns the cached blob byte length of the most recent [`pipeline`] call on this thread.
+pub(crate) fn last_blob_bytes() -> u64 {
+    LAST_BLOB_BYTES.get()
+}
+
+/// Returns the cache lookup / compile outcome of the most recent [`pipeline`] call on this thread.
+pub(crate) fn last_blob_outcome() -> BlobOutcome {
+    LAST_BLOB_OUTCOME.get()
 }
 
 /// Runs `f` with `pending_key` bound as the active title pipeline key on this thread.
@@ -446,10 +537,21 @@ fn on_disk(name: &str) -> bool {
     on_disk_in(pack(), legacy(), name)
 }
 
+/// Where a cached blob returned by [`read`] / [`read_in`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobSource {
+    /// Still queued in memory waiting for the writer thread to flush to the pack.
+    Queued,
+    /// Already stored in the active hardware-keyed Pipeline Pack.
+    Pack,
+    /// Read from a legacy `blobs/<2>/<30>` file written by an earlier build.
+    Legacy,
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
-    /// The host's blob.
-    Blob(Arc<[u8]>),
+    /// The host's blob, and where it was read from.
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -460,7 +562,7 @@ enum Found {
 /// legacy entry.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let (pack, legacy) = (pack(), legacy());
     if pack.is_none() && legacy.is_none() {
@@ -487,7 +589,7 @@ fn on_disk_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) ->
 fn read_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) -> Found {
     if let Some(pack) = pack {
         match pack.read(&key_of(name)) {
-            PackRead::Blob(blob) => return Found::Blob(blob),
+            PackRead::Blob(blob) => return Found::Blob(blob, BlobSource::Pack),
             PackRead::Damaged => return Found::Damaged,
             PackRead::Absent => {}
         }
@@ -501,7 +603,7 @@ fn read_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) -> Fo
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole { Found::Blob(Arc::from(&bytes[HEADER..]), BlobSource::Legacy) } else { Found::Damaged }
         }
     }
 }
@@ -646,9 +748,87 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Total bytes of graphics and mesh pipeline blobs loaded from cache in this run
+/// (real measured size of hydrated graphics/mesh PSOs).
+pub(crate) fn loaded_graphics_blob_bytes() -> u64 {
+    COUNTS.blob_bytes[1].load(Relaxed) + COUNTS.blob_bytes[2].load(Relaxed)
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+
+/// Verified legacy blobs queued once for migration into the active Pipeline Pack.
+static MIGRATED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a verified cached blob loaded from `source` should be copied once into
+/// the active Pipeline Pack (legacy files are kept untouched and never deleted).
+fn should_migrate_legacy_blob(source: BlobSource, has_pack: bool, read_only: bool) -> bool {
+    source == BlobSource::Legacy && has_pack && !read_only
+}
+
+/// Outcome of attempting to construct a host pipeline from an on-disk cached blob.
+enum CachedLoad<T, E> {
+    Loaded(T, Arc<[u8]>, BlobSource),
+    /// Cached blob was absent, damaged, or refused by the host (`replace` indicates whether
+    /// an existing on-disk entry should be overwritten after full compile).
+    NeedCompile {
+        reason: String,
+        replace: bool,
+        absent: bool,
+        damaged: bool,
+        refused: Option<E>,
+    },
+}
+
+/// Attempts to create a host pipeline from `found` via `create_from_blob` (`create(Some(&blob))`).
+/// When a valid cached blob is present and accepted by the host, returns `CachedLoad::Loaded`
+/// directly so the caller never invokes a full compile (`create(None)`).
+fn try_load_cached_blob<T, E: std::fmt::Display>(
+    found: Found,
+    mut create_from_blob: impl FnMut(&[u8]) -> Result<T, E>,
+) -> CachedLoad<T, E> {
+    match found {
+        Found::Blob(blob, source) => match create_from_blob(&blob) {
+            Ok(pso) => CachedLoad::Loaded(pso, blob, source),
+            Err(e) => CachedLoad::NeedCompile {
+                reason: format!("its blob refused: {e}"),
+                replace: true,
+                absent: false,
+                damaged: false,
+                refused: Some(e),
+            },
+        },
+        Found::Absent => CachedLoad::NeedCompile {
+            reason: "no blob".to_owned(),
+            replace: false,
+            absent: true,
+            damaged: false,
+            refused: None,
+        },
+        Found::Damaged => CachedLoad::NeedCompile {
+            reason: "its blob damaged".to_owned(),
+            replace: true,
+            absent: false,
+            damaged: true,
+            refused: None,
+        },
+    }
+}
+
+/// Whether a pipeline created from a cached blob on disk should record its
+/// `(pending_key, blob_key)` pair in `WarmIndex`: true for every pipeline kind
+/// (graphics, mesh, and compute) whenever the backing blob is persisted on disk.
+fn should_note_warm_on_cached_load(on_disk: bool) -> bool {
+    on_disk
+}
+
+/// Whether a completed non-`Appended` writer [`Stored`] result already has its blob
+/// persisted on disk and should immediately record `(pending_key, blob_key)` in `WarmIndex`.
+/// (`Stored::Appended` is noted by `settle()` strictly after `pack.flush()`.)
+fn should_note_warm_on_store(stored: Stored) -> bool {
+    matches!(stored, Stored::Legacy | Stored::Skipped | Stored::LegacyThere)
+}
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -658,8 +838,9 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let is_compute = kind == "compute";
-    if WARMING.get().0 && !is_compute && on_disk(name) {
+    LAST_BLOB_BYTES.set(0);
+    LAST_BLOB_OUTCOME.set(BlobOutcome::None);
+    if WARMING.get().0 && on_disk(name) {
         // Only note warm immediately if the blob is already persisted on disk (not merely
         // queued); queued entries will be noted by `settle()` once the pack flushes.
         if let Some(pending_key) = PENDING_KEY.get()
@@ -673,53 +854,75 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Some(&blob))
-            };
-            match made {
-                Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
-                    return Ok(pso);
+    let mut load_elapsed = Duration::ZERO;
+    let (found, replace) = match try_load_cached_blob(read(name), |blob| {
+        let created = Instant::now();
+        let _call = call("load", name);
+        let made = create(Some(blob));
+        load_elapsed = created.elapsed();
+        made
+    }) {
+        CachedLoad::Loaded(pso, blob, source) => {
+            let blob_len = blob.len() as u64;
+            LAST_BLOB_BYTES.set(blob_len);
+            LAST_BLOB_OUTCOME.set(outcome_from_source(source));
+            COUNTS.with_blob[kind].add(load_elapsed);
+            COUNTS.blob_bytes[kind].fetch_add(blob_len, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            // Any pipeline (graphics, mesh, or compute) created from a persisted blob
+            // records its `(pending_key, blob_key)` in `WarmIndex` so future warm starts
+            // never re-classify already-packed Played pipelines as cold essentials.
+            if should_note_warm_on_cached_load(on_disk_in(pack(), legacy(), name))
+                && let Some(pending_key) = PENDING_KEY.get()
+            {
+                note_warm_pair(pending_key, key_of(name), crate::shader_cache::build_stamp());
+            }
+            // Migrate a verified legacy blob once into the active Pipeline Pack so future
+            // runs read sequentially from the pack instead of opening individual legacy files.
+            // `store()` skips duplicates if already packed, and legacy files are never deleted.
+            if should_migrate_legacy_blob(source, pack().is_some(), READ_ONLY.load(Relaxed)) {
+                if MIGRATED.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(
+                        "pipeline packs: migrating verified legacy blobs into the active pack once (legacy files kept)"
+                    );
                 }
-                Err(e) => {
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
-                    }
-                    (format!("its blob refused: {e}"), true)
+                let warm_target = PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()));
+                queue(name, blob, false, warm_target);
+            }
+            crate::host::trail(|| {
+                format!(
+                    "pipeline blobs: created {} from its blob in {:.1} ms",
+                    label_now(),
+                    began.elapsed().as_secs_f64() * 1e3
+                )
+            });
+            return Ok(pso);
+        }
+        CachedLoad::NeedCompile { reason, replace, absent, damaged, refused } => {
+            LAST_BLOB_OUTCOME.set(outcome_from_need_compile(refused.is_some(), damaged, absent));
+            if absent {
+                COUNTS.absent.fetch_add(1, Relaxed);
+            }
+            if damaged {
+                COUNTS.damaged.fetch_add(1, Relaxed);
+            }
+            if let Some(e) = refused {
+                let first = {
+                    let mut refused_map = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    let first = refused_map.is_empty();
+                    *refused_map.entry(e.code().0).or_default() += 1;
+                    first
+                };
+                if first {
+                    tracing::warn!(
+                        error = %e,
+                        "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
+                         build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
+                         counts line has them by code"
+                    );
                 }
             }
-        }
-        Found::Absent => {
-            COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
-        }
-        Found::Damaged => {
-            COUNTS.damaged.fetch_add(1, Relaxed);
-            ("its blob damaged".to_owned(), true)
+            (reason, replace)
         }
     };
     let created = Instant::now();
@@ -751,11 +954,11 @@ pub(crate) fn pipeline(
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
         Ok(blob) if !blob.is_empty() => {
-            let warm_target = if !is_compute {
-                PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()))
-            } else {
-                None
-            };
+            LAST_BLOB_BYTES.set(blob.len() as u64);
+            // Compute pipelines too: the title still makes each at every start
+            // (`make::can_pre_skip_warm`), but the offline pre-compile and its
+            // status count the ones whose blob is on disk by the warm index.
+            let warm_target = PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()));
             queue(name, blob, replace, warm_target);
         }
         Ok(_) => {
@@ -1043,9 +1246,11 @@ fn writer() -> bool {
                                 if other == Stored::Legacy {
                                     COUNTS.written.fetch_add(1, Relaxed);
                                     COUNTS.written_bytes.fetch_add((HEADER as u64) + bytes, Relaxed);
-                                    if let Some((pk, stamp)) = warm_target {
-                                        note_warm_pair(pk, key_of(&name), &stamp);
-                                    }
+                                }
+                                if should_note_warm_on_store(other)
+                                    && let Some((pk, stamp)) = warm_target
+                                {
+                                    note_warm_pair(pk, key_of(&name), &stamp);
                                 }
                                 forget(&name);
                                 GATE.done(bytes);
@@ -1216,13 +1421,41 @@ static WARM: RwLock<Option<Arc<WarmIndex>>> = RwLock::new(None);
 /// Keys noted warm since the start, for [`save_soon`].
 static WARM_NOTED: AtomicU64 = AtomicU64::new(0);
 
-fn legacy_has_key(dir: &Path, key: &Key) -> bool {
+/// Scans the 256 `blobs/<xx>/` legacy subdirectories once with `read_dir` instead of
+/// issuing tens of thousands of per-key `std::fs::metadata` syscalls at startup.
+/// On Windows, `DirEntry::metadata()` reads `WIN32_FIND_DATAW` directly from the
+/// directory enumeration buffer (zero extra stat syscalls) while preserving exact
+/// verification (`is_file() && len() > HEADER as u64`, exact 32-hex key, ignoring `.tmp`).
+fn scan_legacy_keys(dir: &Path) -> KeyTable {
+    let mut keys = KeyTable::default();
+    let Ok(buckets) = std::fs::read_dir(dir) else {
+        return keys;
+    };
     let mut hex = String::with_capacity(32);
-    for b in key {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
+    for bucket in buckets.flatten() {
+        let bucket_name = bucket.file_name();
+        let Some(prefix) = bucket_name.to_str() else { continue };
+        if prefix.len() != 2 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(bucket.path()) else { continue };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(rest) = file_name.to_str() else { continue };
+            if rest.len() != 30 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if !entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                continue;
+            }
+            hex.clear();
+            hex.push_str(prefix);
+            hex.push_str(rest);
+            let key = key_of(&hex);
+            keys.insert(u128::from_be_bytes(key));
+        }
     }
-    std::fs::metadata(path_of(dir, &hex)).is_ok_and(|m| m.len() > HEADER as u64)
+    keys
 }
 
 fn warm(stamp: &[u8; 32]) -> Option<Arc<WarmIndex>> {
@@ -1238,8 +1471,14 @@ fn warm(stamp: &[u8; 32]) -> Option<Arc<WarmIndex>> {
         let _ = warm.flush();
     }
     let legacy_dir = legacy();
+    let legacy_keys: std::cell::OnceCell<KeyTable> = std::cell::OnceCell::new();
     let warm = Arc::new(WarmIndex::open_verified(&pack.dir().join(WARM_FILE), *stamp, |blob_key| {
-        pack.contains(blob_key) || legacy_dir.is_some_and(|dir| legacy_has_key(dir, blob_key))
+        pack.contains(blob_key)
+            || legacy_dir.is_some_and(|dir| {
+                legacy_keys
+                    .get_or_init(|| scan_legacy_keys(dir))
+                    .contains(u128::from_be_bytes(*blob_key))
+            })
     }));
     *slot = Some(warm.clone());
     Some(warm)
@@ -1336,6 +1575,7 @@ fn say(at: &str) {
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         refused = %refused,
+        migrated_from_legacy = MIGRATED.load(Relaxed),
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
@@ -1528,7 +1768,7 @@ mod tests {
 
     fn found(f: Found) -> Option<Vec<u8>> {
         match f {
-            Found::Blob(b) => Some(b.to_vec()),
+            Found::Blob(b, _) => Some(b.to_vec()),
             _ => None,
         }
     }
@@ -1633,5 +1873,223 @@ mod tests {
         use windows::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
         assert_eq!(writer_priority(true), THREAD_PRIORITY_NORMAL);
         assert_eq!(writer_priority(false), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    #[test]
+    fn warm_compute_blob_load_never_falls_back_to_full_compile() {
+        let root = scratch("blobs-warm-compute-load");
+        let legacy = root.join("blobs");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+
+        // Case 1: warm compute blob in the active Pipeline Pack loads directly via create(Some(&blob)).
+        let pack_blob = b"cached-compute-pso-pack";
+        pack.append(key_of(A), pack_blob, checksum(pack_blob)).unwrap();
+        pack.flush().unwrap();
+        let mut pack_seen = Vec::new();
+        let res = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |blob| {
+            pack_seen.extend_from_slice(blob);
+            Ok::<&str, &str>("pso-from-pack")
+        });
+        assert!(matches!(res, CachedLoad::Loaded("pso-from-pack", ref b, BlobSource::Pack) if b.as_ref() == pack_blob));
+        assert_eq!(pack_seen, pack_blob);
+
+        // Case 2: warm compute blob in legacy blobs/ loads directly via create(Some(&blob)).
+        let legacy_blob = b"cached-compute-pso-legacy";
+        legacy_entry(&legacy, B, legacy_blob);
+        let res = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), B), |blob| {
+            assert_eq!(blob, legacy_blob);
+            Ok::<&str, &str>("pso-from-legacy")
+        });
+        assert!(matches!(res, CachedLoad::Loaded("pso-from-legacy", ref b, BlobSource::Legacy) if b.as_ref() == legacy_blob));
+
+        // Case 3: refused blob falls back to NeedCompile with replace=true; absent falls back with replace=false.
+        let refused = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |_| {
+            Err::<&str, &str>("driver mismatch")
+        });
+        assert!(matches!(refused, CachedLoad::NeedCompile { replace: true, refused: Some("driver mismatch"), .. }));
+        let absent = try_load_cached_blob(read_in(None, None, B), |_| -> Result<&str, &str> {
+            panic!("create(Some) must not run when blob is absent")
+        });
+        assert!(matches!(absent, CachedLoad::NeedCompile { replace: false, absent: true, .. }));
+
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_blob_migrates_once_into_pack_and_keeps_legacy_file() {
+        let root = scratch("blobs-legacy-migrate-once");
+        let legacy = root.join("blobs");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+        let legacy_blob = b"verified-legacy-pso-bytes";
+        legacy_entry(&legacy, A, legacy_blob);
+        let legacy_path = path_of(&legacy, A);
+        let original_file = std::fs::read(&legacy_path).unwrap();
+
+        // First read comes from Legacy and qualifies for one-time migration (unless read-only or no pack).
+        assert!(!should_migrate_legacy_blob(BlobSource::Legacy, false, false));
+        assert!(!should_migrate_legacy_blob(BlobSource::Legacy, true, true));
+        assert!(!should_migrate_legacy_blob(BlobSource::Pack, true, false));
+        assert!(!should_migrate_legacy_blob(BlobSource::Queued, true, false));
+        let first = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |blob| {
+            Ok::<usize, &str>(blob.len())
+        });
+        let CachedLoad::Loaded(len, blob, source) = first else {
+            panic!("expected legacy blob load");
+        };
+        assert_eq!(len, legacy_blob.len());
+        assert_eq!(source, BlobSource::Legacy);
+        assert!(should_migrate_legacy_blob(source, true, false));
+
+        // Migration appends once into the pack; legacy file stays completely untouched on disk.
+        let stored = store(Some(&pack), Some(&legacy), A, &blob, checksum(&blob), false);
+        assert!(matches!(stored, Stored::Appended(_)));
+        pack.flush().unwrap();
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original_file, "legacy file must be kept untouched");
+
+        // Second read now comes from the Pack -> no further migration, and duplicate store is skipped.
+        let second = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |b| {
+            Ok::<usize, &str>(b.len())
+        });
+        assert!(matches!(second, CachedLoad::Loaded(_, _, BlobSource::Pack)));
+        assert!(!should_migrate_legacy_blob(BlobSource::Pack, true, false));
+        assert_eq!(store(Some(&pack), Some(&legacy), A, &blob, checksum(&blob), false), Stored::Skipped);
+
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn graphics_pack_load_and_skipped_store_both_record_in_warm_index() {
+        let root = scratch("blobs-warm-pack-gfx-and-skipped");
+        let legacy = root.join("blobs");
+        let pack_dir = root.join("packs-test");
+        let pack = PipelinePack::open(&pack_dir, SHARD_LIMIT).unwrap();
+        let stamp = [0x42u8; 32];
+        let warm_path = pack_dir.join(WARM_FILE);
+        let warm = WarmIndex::open_verified(&warm_path, stamp, |k| pack.contains(k));
+
+        // Pre-populate pack with blob `A`.
+        let pack_blob = b"packed-graphics-pso";
+        pack.append(key_of(A), pack_blob, checksum(pack_blob)).unwrap();
+        pack.flush().unwrap();
+
+        // Bug A: a graphics pipeline loaded from the active Pipeline Pack must qualify to record
+        // its `(pending_key, blob_key)` in `WarmIndex` (not only compute pipelines).
+        let loaded = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |b| {
+            Ok::<usize, &str>(b.len())
+        });
+        assert!(matches!(loaded, CachedLoad::Loaded(_, _, BlobSource::Pack)));
+        let pending_gfx_from_pack = key_of("11111111111111111111111111111111");
+        assert!(should_note_warm_on_cached_load(on_disk_in(Some(&pack), Some(&legacy), A)));
+        assert!(!should_note_warm_on_cached_load(false));
+        assert!(warm.note_pair(pending_gfx_from_pack, key_of(A)));
+
+        // Bug B: a duplicate writer `store()` returning `Stored::Skipped` (blob already in pack
+        // under another `pending_key`) must also record `(pending_key, blob_key)` in `WarmIndex`.
+        let stored = store(Some(&pack), Some(&legacy), A, pack_blob, checksum(pack_blob), false);
+        assert_eq!(stored, Stored::Skipped);
+        assert!(should_note_warm_on_store(Stored::Skipped));
+        assert!(should_note_warm_on_store(Stored::Legacy));
+        assert!(should_note_warm_on_store(Stored::LegacyThere));
+        assert!(!should_note_warm_on_store(Stored::Failed));
+        let pending_from_skipped = key_of("22222222222222222222222222222222");
+        assert!(warm.note_pair(pending_from_skipped, key_of(A)));
+
+        warm.flush().unwrap();
+        drop(warm);
+
+        // Reopen verified: both pending keys survive as warm because blob `A` is in the pack.
+        let reopened = WarmIndex::open_verified(&warm_path, stamp, |k| pack.contains(k));
+        assert!(reopened.has(&pending_gfx_from_pack));
+        assert!(reopened.has(&pending_from_skipped));
+
+        drop(reopened);
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn open_verified_with_legacy_read_dir_scan_is_exact_and_drops_missing_or_short_files() {
+        let root = scratch("blobs-open-verified-read-dir");
+        let legacy = root.join("blobs");
+        let pack_dir = root.join("packs-test");
+        let pack = PipelinePack::open(&pack_dir, SHARD_LIMIT).unwrap();
+        let stamp = [0x77u8; 32];
+        let warm_path = pack_dir.join(WARM_FILE);
+
+        const PACK_ONLY: &str = "10000000000000000000000000000001";
+        const LEGACY_OK: &str = "20000000000000000000000000000002";
+        const LEGACY_MISSING: &str = "30000000000000000000000000000003";
+        const LEGACY_SHORT: &str = "40000000000000000000000000000004";
+        const LEGACY_TMP: &str = "50000000000000000000000000000005";
+
+        let pack_blob = b"pack-backed-blob";
+        pack.append(key_of(PACK_ONLY), pack_blob, checksum(pack_blob)).unwrap();
+        pack.flush().unwrap();
+
+        // Valid legacy file (`len > HEADER`).
+        legacy_entry(&legacy, LEGACY_OK, b"valid-legacy-blob");
+        // Truncated legacy file (`len <= HEADER`) — must be treated as missing.
+        let short_path = path_of(&legacy, LEGACY_SHORT);
+        std::fs::create_dir_all(short_path.parent().unwrap()).unwrap();
+        std::fs::write(&short_path, vec![0u8; HEADER]).unwrap();
+        // `.tmp` file beside a valid hex stem — must be ignored.
+        let tmp_path = path_of(&legacy, LEGACY_TMP).with_extension("tmp");
+        std::fs::create_dir_all(tmp_path.parent().unwrap()).unwrap();
+        std::fs::write(&tmp_path, vec![0u8; HEADER + 32]).unwrap();
+
+        // Seed warm-index-v2.bin with all five entries before reopening with verification.
+        let seed = WarmIndex::open_verified(&warm_path, stamp, |_| true);
+        for name in [PACK_ONLY, LEGACY_OK, LEGACY_MISSING, LEGACY_SHORT, LEGACY_TMP] {
+            let k = key_of(name);
+            seed.note_pair(k, k);
+        }
+        seed.flush().unwrap();
+        drop(seed);
+
+        let legacy_keys: std::cell::OnceCell<KeyTable> = std::cell::OnceCell::new();
+        let verified = WarmIndex::open_verified(&warm_path, stamp, |blob_key| {
+            pack.contains(blob_key)
+                || legacy_keys
+                    .get_or_init(|| scan_legacy_keys(&legacy))
+                    .contains(u128::from_be_bytes(*blob_key))
+        });
+        assert!(verified.has(&key_of(PACK_ONLY)), "pack-backed key must remain warm");
+        assert!(verified.has(&key_of(LEGACY_OK)), "valid legacy file must remain warm");
+        assert!(!verified.has(&key_of(LEGACY_MISSING)), "missing legacy file must read as missing");
+        assert!(!verified.has(&key_of(LEGACY_SHORT)), "header-only legacy file must read as missing");
+        assert!(!verified.has(&key_of(LEGACY_TMP)), ".tmp file must not verify as warm");
+
+        drop(verified);
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn blob_outcome_classifies_all_sources_and_compile_reasons_and_resets_cleanly() {
+        assert_eq!(outcome_from_source(BlobSource::Pack), BlobOutcome::Pack);
+        assert_eq!(outcome_from_source(BlobSource::Pack).as_str(), "pack");
+        assert_eq!(outcome_from_source(BlobSource::Legacy), BlobOutcome::Legacy);
+        assert_eq!(outcome_from_source(BlobSource::Legacy).as_str(), "legacy");
+        assert_eq!(outcome_from_source(BlobSource::Queued), BlobOutcome::Queued);
+        assert_eq!(outcome_from_source(BlobSource::Queued).as_str(), "queued");
+
+        assert_eq!(outcome_from_need_compile(true, false, false), BlobOutcome::CompiledRefused);
+        assert_eq!(BlobOutcome::CompiledRefused.as_str(), "compiled_refused");
+        assert_eq!(outcome_from_need_compile(false, true, false), BlobOutcome::CompiledDamaged);
+        assert_eq!(BlobOutcome::CompiledDamaged.as_str(), "compiled_damaged");
+        assert_eq!(outcome_from_need_compile(false, false, true), BlobOutcome::CompiledAbsent);
+        assert_eq!(BlobOutcome::CompiledAbsent.as_str(), "compiled_absent");
+        assert_eq!(outcome_from_need_compile(false, false, false), BlobOutcome::None);
+        assert_eq!(BlobOutcome::None.as_str(), "none");
+
+        LAST_BLOB_BYTES.set(4096);
+        LAST_BLOB_OUTCOME.set(BlobOutcome::CompiledRefused);
+        assert_eq!(last_blob_bytes(), 4096);
+        assert_eq!(last_blob_outcome(), BlobOutcome::CompiledRefused);
+        reset_last_blob_info();
+        assert_eq!(last_blob_bytes(), 0);
+        assert_eq!(last_blob_outcome(), BlobOutcome::None);
     }
 }

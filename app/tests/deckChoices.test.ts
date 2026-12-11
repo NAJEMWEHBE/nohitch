@@ -9,6 +9,7 @@ import {
   saveDeckChoices,
   type DeckChoices,
 } from '../src/contracts/deckChoices';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 
 const custom: DeckChoices = {
@@ -27,6 +28,7 @@ const custom: DeckChoices = {
   overrides: { 'upscaler-quality': 'Balanced', 'shader-prewarm': 'Full Pre-warm', 'dred-mode': 'Always On (Diag)' },
   touched: ['target-fps'],
   hardwareFingerprint: 'example-gpu|4318|24|16|144|32',
+  overlay: { level: 'detailed', items: ['fps', 'gpu'], position: 'bottom-right', scale: '125' },
 };
 
 function memoryStorage(seed: Record<string, string> = {}) {
@@ -118,6 +120,10 @@ describe('the user\'s own settings survive a restart', () => {
     const html = renderToStaticMarkup(createElement(App)).replace(/<[^>]+>/g, ' ');
     expect(html).toMatch(/75\s+FPS/);
     expect(html).toContain('AMD');
+    // Compact Play's overlay picker opens on the saved overlay (detailed, bottom right, 125%).
+    expect(html).toContain('LARP_OVERLAY=detailed');
+    expect(html).toContain('LARP_OVERLAY_POS=bottom-right');
+    expect(html).toContain('LARP_OVERLAY_SCALE=125');
   });
 
   it('a saved DLSS profile restored on an AMD card is switched to FSR, like any other change', async () => {
@@ -145,6 +151,8 @@ describe('All Settings has an editor for every setting sent at launch', () => {
       activeProfile: { ...custom.profile },
       hardwareTier: 'nvidia-rtx',
       overrides: {},
+      overlay: OVERLAY_DEFAULTS,
+      onChangeOverlay: () => {},
       onChangeOverrides: () => {},
       onSelectHardwareTier: () => {},
       onChangeProfile: () => {},
