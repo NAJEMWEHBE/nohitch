@@ -1240,6 +1240,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
     }
+    crate::edges::jitter(jitter, ctx.fsr.is_some());
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

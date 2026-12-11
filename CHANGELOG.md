@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Test switches for stair-stepped edges on lit surfaces, which show with DLSS and with FSR alike. All are off unless set, and none changes the picture by default. `LARP_EDGE_LINEAR=null` or `all` turns point samplers linear (`null`: only the layer's sampler for empty sampler slots). `LARP_EDGE_SCALING=none` shows the picture unscaled instead of stretched to the window. `LARP_EDGE_DPI_AWARE=on` stops Windows from stretching the window by the display's scale setting. The log also says, once, when the jitter the game hands its upscaler stays the same or hardly moves, and whether Windows scales the picture to show it. Whether any of these removes the stair-steps is not measured yet.
+
 ### Fixed
 
 - Mouse and keyboard work out of the box. Menus ignored clicks because the Runtime turns mouse and keyboard on only when `LARP_MNK_BINDINGS` names a layout file, and none shipped. The zip now carries `bindings.ini` (W A S D to move, the mouse for the camera, clicks on menus, Enter for A, Esc for Menu) next to `nohitch-runtime.exe`, and the Control Deck sends it at launch unless you name your own layout in `LARP_MNK_BINDINGS`. The Deck lists the keys under **Controls**, and the README has the same table.

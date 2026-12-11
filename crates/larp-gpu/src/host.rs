@@ -12591,6 +12591,7 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
+            crate::edges::present((p.width, p.height));
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -12712,6 +12713,7 @@ impl Host {
                 }
             }
             p.meter.frame(p.hwnd);
+            crate::edges::present((p.width, p.height));
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -12771,6 +12773,8 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                // Stretched to the window unless `LARP_EDGE_SCALING=none`.
+                Scaling: crate::edges::scaling(),
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
@@ -12847,6 +12851,29 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// knows each monitor's DPI, whatever the process declared of itself (one
 /// that declared nothing is told 96 and a client area scaled to match).
 pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+    shown_size().map(|(dpi, _, height)| (dpi, height))
+}
+
+/// What the window shows of the swap chain's buffers of `buffers` size
+/// (`crate::edges::present`): its client area in the monitor's pixels, the
+/// monitor's DPI, and this thread's DPI awareness, which is the process's
+/// unless the thread set its own.
+pub(crate) fn shown_facts(buffers: (u32, u32)) -> Option<crate::edges::Shown> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetThreadDpiAwarenessContext() -> isize;
+        fn GetAwarenessFromDpiAwarenessContext(context: isize) -> i32;
+    }
+    // SAFETY: plain queries of this thread's DPI context.
+    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+    let (dpi, width, height) = shown_size()?;
+    Some(crate::edges::Shown { buffers, client: (width, height), dpi, awareness })
+}
+
+/// The DPI of the monitor the picture's window is on, and the width and
+/// height of the window's client area in that monitor's pixels, asked as
+/// [`shown_dpi`] says.
+fn shown_size() -> Option<(u32, u32, u32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -12877,7 +12904,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
         if was != 0 {
             SetThreadDpiAwarenessContext(was);
         }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
+        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top && client.right > client.left)
+            .then(|| (y, (client.right - client.left) as u32, (client.bottom - client.top) as u32))
     }
 }
 
