@@ -51,7 +51,7 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
         </div>
         <div className="kd-hero-cell">
           <span className="kd-label">{t('shaders.heroPreciseLabel')}</span>
-          <div className="kd-metric-num is-amber">{inventory.totalPreciseQualifiers.toLocaleString()}</div>
+          <div className="kd-metric-num is-amber">{inventory.totalPreciseQualifiers.toLocaleString('en-US')}</div>
           <span className="kd-metric-foot">
             {t('shaders.heroFaultsFoot', { count: inventory.precisionFaults })}
           </span>
@@ -132,10 +132,10 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
                     </td>
                     <td>{Object.hasOwn(STAGE_KEYS, item.stage) ? t(STAGE_KEYS[item.stage]) : item.stage}</td>
                     <td>
-                      <bdi dir="ltr">{item.lines.toLocaleString()}</bdi>
+                      <bdi dir="ltr">{item.lines.toLocaleString('en-US')}</bdi>
                     </td>
                     <td>
-                      <bdi dir="ltr">{item.preciseCount.toLocaleString()}</bdi>
+                      <bdi dir="ltr">{item.preciseCount.toLocaleString('en-US')}</bdi>
                     </td>
                     <td>
                       <bdi dir="ltr">{item.rayQueries}</bdi>

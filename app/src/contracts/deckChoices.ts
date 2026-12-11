@@ -1,4 +1,5 @@
 import { WIRED_OVERRIDE_VALUES } from './launch';
+import { OVERLAY_DEFAULTS, restoreOverlayChoice, type OverlayChoice } from './overlay';
 import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
 import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
 
@@ -16,6 +17,39 @@ export interface DeckChoices {
   touched: LaunchSettingId[];
   /** This PC's hardware at the last Auto-Detect (null before the first). */
   hardwareFingerprint: string | null;
+  /** The in-game performance overlay (a save from before it loads with the Runtime defaults). */
+  overlay: OverlayChoice;
+}
+
+/** The user's own choices as the Deck holds them while it runs (everything saved but the version). */
+export type DeckOwnChoices = Omit<DeckChoices, 'version'>;
+
+/** What the Deck saves: every own choice, the overlay included. */
+export function choicesToSave(own: DeckOwnChoices): DeckChoices {
+  return {
+    version: 1,
+    hardwareTier: own.hardwareTier,
+    profile: own.profile,
+    overrides: own.overrides,
+    touched: own.touched,
+    hardwareFingerprint: own.hardwareFingerprint,
+    overlay: own.overlay,
+  };
+}
+
+/** The overlay the Deck opens on: the saved one, else a fresh copy of the Runtime defaults. */
+export function openingOverlay(saved: DeckChoices | null): OverlayChoice {
+  return saved?.overlay ?? { ...OVERLAY_DEFAULTS, items: [...OVERLAY_DEFAULTS.items] };
+}
+
+/** Revert all: the first stock profile, no catalog choices, nothing hand-set, the overlay's defaults. */
+export function revertedChoices(): Pick<DeckOwnChoices, 'profile' | 'overrides' | 'touched' | 'overlay'> {
+  return {
+    profile: STOCK_PROFILES[0],
+    overrides: {},
+    touched: [],
+    overlay: { ...OVERLAY_DEFAULTS, items: [...OVERLAY_DEFAULTS.items] },
+  };
 }
 
 export const DECK_CHOICES_STORAGE_KEY = 'nohitch.deck-choices.v1';
@@ -28,7 +62,14 @@ export interface ChoiceStorage {
 
 const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
 const UPSCALERS: TuningProfile['upscalerMode'][] = ['native', 'dlss_sr', 'dlss_rr', 'fsr', 'xess'];
-const PRESENT_MODES: TuningProfile['presentMode'][] = ['tearing_vrr', 'vsync', 'mailbox', 'immediate', 'frame_gen_dlss_g'];
+const PRESENT_MODES: TuningProfile['presentMode'][] = [
+  'tearing_vrr',
+  'vsync',
+  'mailbox',
+  'immediate',
+  'frame_gen_dlss_g',
+  'frame_gen_fsr',
+];
 /** Catalog rows whose choice is kept; anything else in storage is dropped. */
 const KEPT_OVERRIDE_IDS = new Set([
   'window-mode',
@@ -50,7 +91,7 @@ const RANGES = {
   targetFps: [1, 1000],
   compileWorkersCap: [1, 24],
   subrenderWorkers: [5, 8],
-  commitReserveGb: [2, 8],
+  commitReserveGb: [1, 32],
 } as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -115,6 +156,7 @@ export function restoreDeckChoices(raw: unknown): DeckChoices | null {
     overrides,
     touched,
     hardwareFingerprint: typeof fp === 'string' && fp.length > 0 && fp.length <= 300 ? fp : null,
+    overlay: restoreOverlayChoice(raw.overlay),
   };
 }
 

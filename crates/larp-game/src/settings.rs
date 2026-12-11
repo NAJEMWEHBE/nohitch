@@ -249,6 +249,35 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
+    // The performance overlay (`larp_gpu::overlay::hud`) is set by
+    // variables read once at start, not offered in this menu (the Control
+    // Deck sends the first three; Right Shift + F12 and + F11 change the
+    // level in the game):
+    // - LARP_OVERLAY: off, fps (unset: fps), simple, detailed, or
+    //   custom:<items> from fps, frametime, low1, shaders, graph, cpu, gpu,
+    //   draws, pipelines, stall, vram, upscaler, framegen, cost.
+    // - LARP_OVERLAY_POS: top-left (unset), top-right, bottom-left,
+    //   bottom-right.
+    // - LARP_OVERLAY_SCALE: auto (unset: 100 to 1080 lines, 150 at 1440,
+    //   200 at 4K), 100, 125, 150, 200; 125 draws as 150 (whole pixels).
+    // - LARP_OVERLAY_KEYS: the toggle's and the cycle's keys,
+    //   "rshift+f12,rshift+f11" unset; a modifier names its side.
+    // Its colours are against the frame-rate cap below.
+    // Under DLSS, how the title's FidelityFX values reach DLSS can be
+    // changed for an A/B in the game by variables read once at start,
+    // not offered in the menu (`larp_gpu::dlss` `Feed`); unset, each is as
+    // NVIDIA's and AMD's documents give it:
+    // - LARP_DLSS_JITTER_SIGN: a factor on the jitter offset, one for both
+    //   axes or "x,y" ("-1,1" flips x; 0.5 and 2 as in NVIDIA's jitter
+    //   debugging). LARP_DLSS_JITTER=negate, the older switch, is "-1".
+    // - LARP_DLSS_MV_SCALE: factors on the motion-vector scale ("1,-1"
+    //   flips y, "-1" reverses the vectors).
+    // - LARP_DLSS_MV_JITTERED, LARP_DLSS_AUTO_EXPOSURE: on or off, in place
+    //   of the title's context flag.
+    // - LARP_DLSS_RESET=off: none of the title's history resets reach DLSS.
+    // - LARP_DLSS_PRESET: one preset (a letter or its number) for every
+    //   mode; unset, NVIDIA's default for each (K; M at performance, L at
+    //   ultra performance).
     Setting {
         key: "upscaler",
         page: Page::Picture,

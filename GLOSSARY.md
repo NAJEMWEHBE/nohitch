@@ -1,6 +1,6 @@
 # NoHitch
 
-NoHitch is an independent open-source Windows/RTX compatibility runtime and desktop control deck that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
+NoHitch is an independent open-source Windows compatibility **Runtime** and desktop **Control Deck** that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
 
 ## Language
 
@@ -28,6 +28,22 @@ _Avoid_: Cherry-pick, port, hack, tweak
 The automated conversion of a console shader program into validated Windows DXIL (Shader Model 6.6) with a matching host **Binding Interface**.
 _Avoid_: Decompilation, shader hack, transpiler
 
+**Pipeline Compilation**:
+The host GPU driver step that turns translated shaders, a **Binding Interface**, and fixed-function graphics or compute state into a native D3D12 Pipeline State Object (PSO).
+_Avoid_: Shader compilation (when referring to PSOs), PSO building, shader warmup
+
+**Smart Pre-warm**:
+The **Runtime** startup policy that holds the menu and world load only for the **Played Set** (graphics and compute) and drawn quad-mask variants while compiling unplayed compute and graphics pipelines in the background, paired with optional **Full Pre-warm** and **On-Demand** modes.
+_Avoid_: Lazy compile only, partial cache, fast boot hack
+
+**Played Set**:
+The recorded set of graphics, mesh, and compute pipeline keys actually drawn or dispatched in prior sessions (seeded on a first run by a clean-room early-pipeline hash list) that **Smart Pre-warm** prioritizes ahead of unused permutations.
+_Avoid_: Hot list, shader whitelist, menu cache
+
+**Pipeline Pack**:
+An append-only shard file paired with an in-memory index that stores compiled **Pipeline Compilation** blobs on disk without creating one file per pipeline.
+_Avoid_: Blob folder, PSO dump, pipeline archive
+
 **Shader Replacement**:
 A hand-authored or repaired HLSL program compiled to DXIL that substitutes for a specific **Shader Translation** by hash without altering its **Binding Interface** (except declared **Ray Structure Views**).
 _Avoid_: Shader mod, override, patch shader
@@ -53,6 +69,22 @@ _Avoid_: RAM cap, memory limit, pagefile guard
 **Frame Pacing**:
 The consistency of intervals between consecutive presented frames, judged primarily by 1% lows, 0.1% lows, and frametime variance rather than peak average FPS.
 _Avoid_: Frame rate, FPS boost, smoothness
+
+**Base Rate**:
+The frames per second the title itself renders, before any frame generation adds frames. The first performance target is a Base Rate of 60.
+_Avoid_: FPS (alone), real FPS, native FPS
+
+**Shown Rate**:
+The frames per second presented on screen, frame-generated frames included. With 2x frame generation it is about twice the **Base Rate**; the second target is a Shown Rate of 120 on top of a Base Rate of 60.
+_Avoid_: FPS (alone), output FPS, FG FPS
+
+**Freeze**:
+A gap of 0.5 s or more with no frame presented during play, seen by the player as the picture stopping. A **Stall Diagnostic** records each one; a short dip in rate is not a Freeze.
+_Avoid_: Stutter, hitch, lag
+
+**Test Route**:
+A fixed, short stretch of play (walking, turning the camera, a fight, fast driving, saving and loading) played the same way each time with the overlay on Detailed, so runs can be compared. A build passes when the route holds a **Base Rate** average of 60 or more, a 1% low of 50 or more, no **Freeze**, no audio glitch, and a sharp picture to the player's eye.
+_Avoid_: Benchmark, test scene, playtest
 
 **Telemetry Frame**:
 A compact, lock-free snapshot emitted by the **Runtime** containing live frametime, CPU/GPU breakdown, shader compilation queue depth, VRAM and **Commit Budget** pressure, active **Upscaler Mode**, and watchdog state for the **Control Deck**.

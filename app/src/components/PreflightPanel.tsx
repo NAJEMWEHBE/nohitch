@@ -25,7 +25,9 @@ export function PreflightPanel({
       ? t('preflight.statusBlocked')
       : status === 'check'
         ? t('preflight.statusCheck')
-        : t('preflight.statusPass');
+        : status === 'unchecked'
+          ? t('preflight.statusNotChecked')
+          : t('preflight.statusPass');
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -90,7 +92,11 @@ export function PreflightPanel({
                         : 'var(--kd-text-low)',
                 }}
               >
-                {check.status === 'pass' ? t('preflight.statusClear') : check.action ?? statusLabel(check.status)}
+                {check.status === 'pass'
+                  ? t('preflight.statusClear')
+                  : check.status === 'unchecked'
+                    ? t('preflight.statusNotChecked')
+                    : check.action ?? statusLabel(check.status)}
               </span>
             </div>
           ))}

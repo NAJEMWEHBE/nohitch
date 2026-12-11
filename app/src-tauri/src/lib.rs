@@ -15,6 +15,8 @@
 
 pub mod dxgi_probe;
 pub mod launcher;
+pub mod nvidia_files;
+pub mod prewarm;
 
 use dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use serde::{Deserialize, Serialize};
@@ -145,6 +147,12 @@ pub struct HostProbeReport {
     pub save_dir: String,
     pub cache_save_isolated: bool,
     pub cache_save_isolation_reason: Option<String>,
+    /// Parent directory of the Control Deck executable (empty if unavailable).
+    pub install_dir: String,
+    /// True when `install_dir` is outside OneDrive, Program Files, and Windows system folders.
+    pub install_dir_safe: bool,
+    /// Plain-English warning when `install_dir_safe` is false.
+    pub install_dir_warning: Option<String>,
     pub adapter_name: String,
     pub vendor_id: u32,
     pub vendor_tier: String,
@@ -245,6 +253,16 @@ pub fn probe_host_environment_in(
         };
 
     let hardware = dxgi_probe::probe_hardware_for_dir(state_root);
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(strip_windows_verbatim_prefix))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (install_dir_safe, install_dir_warning) = if install_dir.is_empty() {
+        (true, None)
+    } else {
+        assess_install_dir(Path::new(&install_dir))
+    };
 
     HostProbeReport {
         schema: HOST_PROBE_SCHEMA_VERSION.to_string(),
@@ -257,6 +275,9 @@ pub fn probe_host_environment_in(
         save_dir: save_path.to_string_lossy().into_owned(),
         cache_save_isolated,
         cache_save_isolation_reason,
+        install_dir,
+        install_dir_safe,
+        install_dir_warning,
         adapter_name: hardware.adapter_name.clone(),
         vendor_id: hardware.vendor_id,
         vendor_tier: hardware.vendor_profile.clone(),
@@ -499,14 +520,18 @@ pub fn clear_runtime_shader_cache_in(
 }
 
 /// Tauri command: clears ONLY the Runtime's derived shader cache, refusing overlapping/nested
-/// dirs and refusing while the Runtime runs (it reads that cache).
+/// dirs and refusing while the Runtime or offline shader pre-compile runs (they use that cache).
 #[tauri::command]
 fn clear_derived_shader_cache(
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
     cache_dir: Option<String>,
     save_dir: Option<String>,
 ) -> Result<ClearCacheResult, String> {
-    if launcher.status().running {
+    if prewarm.is_running() {
+        return Err(prewarm::PREWARM_RUNNING_CLEAR.into());
+    }
+    if launcher.status_excluding(|| prewarm.active_pids()).running {
         return Err("stop the Runtime first: it reads the shader cache while it runs".into());
     }
     let runtime = resolve_runtime_dirs()?;
@@ -637,6 +662,61 @@ fn ensure_not_dangerous_root(path: &Path) -> Result<(), String> {
         return Err("refusing to clear shader cache at a filesystem root or top-level folder".into());
     }
     Ok(())
+}
+
+/// Checks whether an install directory sits inside a cloud-synced or OS-protected location
+/// (OneDrive, Program Files, or Windows system folders) that can break file writes or cause stalls.
+pub fn assess_install_dir(path: &Path) -> (bool, Option<String>) {
+    if path.as_os_str().is_empty() {
+        return (true, None);
+    }
+    let stripped = strip_windows_verbatim_prefix(path);
+    let raw = stripped.to_string_lossy();
+    let segments: Vec<String> = raw
+        .split(['\\', '/'])
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(str::to_ascii_lowercase)
+        .collect();
+
+    for seg in &segments {
+        if seg == "onedrive" || seg.starts_with("onedrive - ") || seg == "onedrivetemp" {
+            return (
+                false,
+                Some(
+                    r"NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\Games\NoHitch."
+                        .into(),
+                ),
+            );
+        }
+        if seg == "program files"
+            || seg == "program files (x86)"
+            || seg == "progra~1"
+            || seg == "progra~2"
+        {
+            return (
+                false,
+                Some(
+                    r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
+                        .into(),
+                ),
+            );
+        }
+    }
+
+    for pair in segments.windows(2) {
+        if pair[0] == "windows" && (pair[1] == "system32" || pair[1] == "syswow64") {
+            return (
+                false,
+                Some(
+                    r"NoHitch is inside a protected Windows system folder. Move the folder to a plain local path like C:\Games\NoHitch."
+                        .into(),
+                ),
+            );
+        }
+    }
+
+    (true, None)
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -1033,26 +1113,142 @@ fn pick_title_exe() -> Option<String> {
 #[tauri::command]
 fn launch_runtime(
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
     title_exe: String,
     settings: launcher::LaunchSettings,
 ) -> Result<launcher::LaunchOutcome, String> {
+    if prewarm.is_running() {
+        return Err(prewarm::PREWARM_RUNNING_LAUNCH.into());
+    }
     let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
     let runtime = launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR));
     let plan = launcher::build_launch_plan(&runtime, Path::new(title_exe.trim()), &settings, &resolve_state_dir())?;
-    let status = launcher.start(&plan)?;
+    let status = launcher.start_excluding(&plan, || prewarm.active_pids())?;
     Ok(launcher::LaunchOutcome { status, warnings: plan.warnings, sent_env: plan.env })
 }
 
 /// Tauri command: the Runtime child's real state, exit code and last output lines.
 #[tauri::command]
-fn runtime_status(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::RuntimeProcessStatus {
-    launcher.status()
+fn runtime_status(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> launcher::RuntimeProcessStatus {
+    launcher.status_excluding(|| prewarm.active_pids())
 }
 
 /// Tauri command: ends the Runtime child if it is running.
 #[tauri::command]
-fn stop_runtime(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::RuntimeProcessStatus {
-    launcher.stop()
+fn stop_runtime(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> launcher::RuntimeProcessStatus {
+    launcher.stop_excluding(|| prewarm.active_pids())
+}
+
+/// Whether NVIDIA's frame generation files are where a launch would find them: the user's own
+/// `LARP_STREAMLINE_DIR`, the folder the Deck fetched them into, or `streamline` beside the
+/// Runtime (`launcher::nvidia_folder`). Not ready: the Deck's folder and what it lacks.
+pub fn nvidia_frame_gen_status_in(state_dir: &Path, runtime_dir: &Path) -> nvidia_files::NvidiaFilesStatus {
+    match launcher::nvidia_folder(state_dir, runtime_dir, process_env("LARP_STREAMLINE_DIR")) {
+        Some(found) => nvidia_files::NvidiaFilesStatus {
+            ready: true,
+            ..nvidia_files::status_of(&found.path)
+        },
+        None => nvidia_files::status_of(&nvidia_files::folder_in(state_dir)),
+    }
+}
+
+/// The folder the Runtime binary is in.
+fn runtime_dir() -> PathBuf {
+    std::env::current_exe()
+        .map(|deck| launcher::resolve_runtime_exe(&deck, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// Tauri command: whether NVIDIA's frame generation files are in place (DLSS frame
+/// generation needs them; Auto-Detect picks FSR's without them).
+#[tauri::command]
+fn nvidia_frame_gen_status() -> nvidia_files::NvidiaFilesStatus {
+    nvidia_frame_gen_status_in(&resolve_state_dir(), &runtime_dir())
+}
+
+/// Tauri command: downloads NVIDIA's frame generation files from NVIDIA's own release,
+/// checks the pinned size and SHA-256, and places them in the Deck's state folder. The UI
+/// calls it only on the user's click, after showing the size; nothing of NVIDIA's ships
+/// in NoHitch (docs/adr/0006-frame-generation-runtimes.md).
+#[tauri::command]
+async fn get_nvidia_frame_gen_files() -> Result<nvidia_files::NvidiaFilesStatus, String> {
+    let state = resolve_state_dir();
+    tauri::async_runtime::spawn_blocking(move || nvidia_files::fetch(&state))
+        .await
+        .map_err(|e| format!("The download stopped ({e})."))?
+}
+
+/// The Runtime exe beside the Deck (or `NOHITCH_RUNTIME_EXE`).
+fn runtime_exe_path() -> Result<PathBuf, String> {
+    let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
+    Ok(launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+}
+
+/// Tauri command: how many of the shader pipelines the Runtime makes are compiled and on
+/// disk, and how far a running pre-compile is. Runs `nohitch-runtime prewarm --status-only`
+/// unless a pre-compile or a game runs (then the last counts, with a note for a game).
+#[tauri::command]
+async fn get_prewarm_status(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> Result<prewarm::PrewarmStatus, String> {
+    let manager = prewarm.inner().clone();
+    if manager.is_running() {
+        return Ok(manager.snapshot());
+    }
+    if launcher.status_excluding(|| manager.active_pids()).running {
+        return Ok(manager.snapshot_with_note(prewarm::GAME_RUNNING_NOTE));
+    }
+    let state_dir = resolve_state_dir();
+    let runtime = match runtime_exe_path() {
+        Ok(runtime) => runtime,
+        Err(message) => return Ok(manager.check_status(|| Err(message))),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.check_status_command(
+            || prewarm::runtime_command(&runtime, &prewarm::status_args(), &state_dir),
+            prewarm::STATUS_TIMEOUT,
+        )
+    })
+    .await
+    .map_err(|e| format!("Counting shaders stopped ({e})."))
+}
+
+/// Tauri command: starts the offline shader pre-compile (`nohitch-runtime prewarm`), with
+/// `compile_workers_cap` workers (1 to 24) and `commit_reserve_gb` GiB of commit headroom
+/// kept free (1 to 32). Refused while a game runs. One already running is left running.
+#[tauri::command]
+fn start_prewarm(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+    compile_workers_cap: u32,
+    commit_reserve_gb: u32,
+) -> Result<prewarm::PrewarmStatus, String> {
+    // The pre-compile is the same exe a launch finds, so it is asked about first.
+    if prewarm.is_running() {
+        return Ok(prewarm.snapshot());
+    }
+    prewarm::refuse_while_game_runs(launcher.status_excluding(|| prewarm.active_pids()).running)?;
+    let cmd = prewarm::runtime_command(
+        &runtime_exe_path()?,
+        &prewarm::prewarm_args(compile_workers_cap, commit_reserve_gb),
+        &resolve_state_dir(),
+    )?;
+    prewarm.start(cmd)
+}
+
+/// Tauri command: ends the shader pre-compile if it runs; what it finished is kept.
+#[tauri::command]
+fn stop_prewarm(prewarm: tauri::State<'_, prewarm::PrewarmManager>) -> prewarm::PrewarmStatus {
+    prewarm.stop()
 }
 
 /// The Deck's launcher, able to find a Runtime an earlier Deck started (the Runtime keeps
@@ -1071,6 +1267,7 @@ fn deck_launcher() -> launcher::Launcher {
 pub fn run() {
     tauri::Builder::default()
         .manage(deck_launcher())
+        .manage(prewarm::PrewarmManager::default())
         .invoke_handler(tauri::generate_handler![
             probe_host_environment,
             get_hardware_probe,
@@ -1083,6 +1280,11 @@ pub fn run() {
             launch_runtime,
             runtime_status,
             stop_runtime,
+            nvidia_frame_gen_status,
+            get_nvidia_frame_gen_files,
+            get_prewarm_status,
+            start_prewarm,
+            stop_prewarm,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
@@ -1418,7 +1620,73 @@ mod tests {
         assert_eq!(report.total_ram_mb, report.hardware.total_ram_mb);
         #[cfg(windows)]
         assert!(report.total_ram_mb > 0);
+        assert!(!report.install_dir.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn assess_install_dir_flags_onedrive_program_files_and_system_dirs() {
+        let safe_plain = Path::new(r"C:\Games\NoHitch");
+        assert_eq!(assess_install_dir(safe_plain), (true, None));
+
+        let safe_verbatim = Path::new(r"\\?\C:\Games\NoHitch");
+        assert_eq!(assess_install_dir(safe_verbatim), (true, None));
+
+        assert_eq!(assess_install_dir(Path::new("")), (true, None));
+
+        let onedrive_personal = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDrive")
+            .join("Desktop")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_personal);
+        assert!(!ok);
+        let msg = warn.expect("OneDrive warning expected");
+        assert!(msg.contains("OneDrive"), "got: {msg}");
+        assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
+
+        let onedrive_org = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDrive - Company")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_org);
+        assert!(!ok);
+        assert!(warn.expect("OneDrive org warning").contains("OneDrive"));
+
+        let safe_onedrive_backup = Path::new(r"D:\OneDrive Backup\NoHitch");
+        assert_eq!(assess_install_dir(safe_onedrive_backup), (true, None));
+
+        let onedrive_temp = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDriveTemp")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_temp);
+        assert!(!ok, "expected unsafe for OneDriveTemp");
+        assert!(warn.expect("OneDriveTemp warning").contains("OneDrive"));
+
+        for pf in [
+            r"C:\Program Files\NoHitch",
+            r"C:\Program Files (x86)\NoHitch",
+            r"\\?\C:\Program Files\NoHitch",
+            r"C:\PROGRA~1\NoHitch",
+            r"C:\PROGRA~2\NoHitch",
+        ] {
+            let (ok, warn) = assess_install_dir(Path::new(pf));
+            assert!(!ok, "expected unsafe for {pf}");
+            let msg = warn.expect("Program Files warning");
+            assert!(msg.contains("Program Files"), "got: {msg}");
+            assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
+        }
+
+        for sys in [r"C:\Windows\System32\NoHitch", r"C:\Windows\SysWOW64\NoHitch"] {
+            let (ok, warn) = assess_install_dir(Path::new(sys));
+            assert!(!ok, "expected unsafe for {sys}");
+            let msg = warn.expect("Windows system warning");
+            assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
+        }
     }
 }

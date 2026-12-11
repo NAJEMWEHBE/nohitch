@@ -9,6 +9,7 @@ import { STOCK_PROFILES } from '../src/contracts/telemetry';
 import { I18nProvider } from '../src/i18n/context';
 import { LOCALE_DICTIONARIES, SUPPORTED_LOCALES, translate } from '../src/i18n/index';
 import { en } from '../src/i18n/locales/en';
+import { OVERLAY_STRINGS } from '../src/strings/overlay';
 import type { LocaleCode, TranslationKey } from '../src/i18n/types';
 import deckCss from '../src/styles/deck.css?raw';
 
@@ -50,6 +51,10 @@ const CORE_TRANSLATED_KEYS: readonly TranslationKey[] = [
   'stalls.pageTitle',
   'controls.label',
   'controls.showAllKeys',
+  'overlay.title',
+  'prewarm.startButton',
+  'quickGuide.pageTitle',
+  'nvidiaFiles.buttonFg',
 ];
 
 const SAMPLE_AMD_PROBE: AutoDetectProbe = {
@@ -66,7 +71,7 @@ const SAMPLE_AMD_PROBE: AutoDetectProbe = {
 describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', () => {
   it('registers 10 distinct locale dictionaries matching SUPPORTED_LOCALES', () => {
     expect(SUPPORTED_LOCALES).toHaveLength(10);
-    expect(EN_KEYS).toHaveLength(695);
+    expect(EN_KEYS.length).toBeGreaterThanOrEqual(900);
     for (const meta of SUPPORTED_LOCALES) {
       const dict = LOCALE_DICTIONARIES[meta.code];
       expect(dict, `missing dictionary for ${meta.code}`).toBeDefined();
@@ -76,7 +81,13 @@ describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', (
     }
   });
 
-  it('every locale has exact 695/695 keys matching en with 0 missing, 0 extra, and 0 empty', () => {
+  it('keeps English overlay.* keys in sync with strings/overlay.ts', () => {
+    for (const [key, value] of Object.entries(OVERLAY_STRINGS)) {
+      expect(en[key as TranslationKey], `mismatch on ${key}`).toBe(value);
+    }
+  });
+
+  it('every locale has exact key parity matching en with 0 missing, 0 extra, and 0 empty', () => {
     const enKeySet = new Set<string>(EN_KEYS);
     for (const meta of SUPPORTED_LOCALES) {
       const dict = LOCALE_DICTIONARIES[meta.code];

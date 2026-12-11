@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { SetupWizardPanel } from '../src/components/SetupWizardPanel';
 import {
   NOT_WIRED_LABEL,
@@ -45,9 +46,10 @@ describe('wiring helpers', () => {
       expect(isProfileFieldWired(f.field)).toBe(false);
     }
     expect(isProfileFieldWired('compileWorkersCap')).toBe(true);
+    expect(isProfileFieldWired('commitReserveGb')).toBe(true);
     expect(isProfileFieldWired('upscalerMode')).toBe(true);
     expect(isProfileFieldWired('presentMode')).toBe(true);
-    expect(isProfileFieldWired('commitReserveGb')).toBe(false);
+    expect(isProfileFieldWired('vramShieldEnabled')).toBe(false);
     expect(NOT_WIRED_LABEL).toBe('Not wired yet');
   });
 });
@@ -94,6 +96,8 @@ describe('All Settings pause text', () => {
       activeProfile: { ...STOCK_PROFILES[1] },
       hardwareTier: 'nvidia-rtx',
       overrides: {},
+      overlay: OVERLAY_DEFAULTS,
+      onChangeOverlay: () => {},
       onChangeOverrides: () => {},
       onSelectHardwareTier: () => {},
       onChangeProfile: () => {},
@@ -109,6 +113,16 @@ describe('All Settings pause text', () => {
     expect(html).not.toMatch(/zero-overhead/i);
     expect(html).toMatch(/graphs pause/i);
     expect(html).toMatch(/checks the Runtime once a second/i);
+  });
+
+  it('shows Pipeline pre-warm mode and Commit reserve as wired Runtime settings', () => {
+    expect(html).toContain('Sent at launch: LARP_PREWARM_MODE');
+    expect(html).toContain('Smart Pre-warm');
+    expect(html).toContain('Full Pre-warm');
+    expect(html).toContain('On-Demand');
+    expect(html).not.toContain('Pre-warm + Strict');
+    expect(html).toContain('LARP_COMMIT_RESERVE_GB=');
+    expect(html).toContain('LARP_PREWARM_MODE=smart');
   });
 });
 

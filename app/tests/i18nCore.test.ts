@@ -89,6 +89,10 @@ describe('i18n metadata & dictionary', () => {
       'oscilloscope',
       'settings',
       'controls',
+      'overlay',
+      'prewarm',
+      'quickGuide',
+      'nvidiaFiles',
       'backend',
       'language',
     ]) {
@@ -177,6 +181,10 @@ describe('backend message translation', () => {
       'Upscaler quality ultra is not valid', // unknown -> verbatim
       'Upscaler quality ultra has no Runtime scale; LARP_UPSCALER_SCALE not sent.',
       'DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.',
+      'FSR Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.',
+      'Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent.',
+      'Commit reserve 99 GiB: the Runtime takes 1 to 16 GiB, held to 16.',
+      'Commit reserve 2.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent.',
       "Sub-render workers 2: the Runtime takes 5 (the title's own) or 6 to 8; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the title's build allows.",
       'Launching works only in the NoHitch Control Deck desktop app.',
       'Launching works only in the NoHitch Control Deck desktop app (this is the web preview).',
@@ -193,6 +201,17 @@ describe('backend message translation', () => {
 
     const unknownOsError = 'OS error 0x00000005: Access is denied while opening custom handle';
     expect(translateBackendMessage('ar', unknownOsError)).toBe(unknownOsError);
+
+    for (const newWarning of [
+      'FSR Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.',
+      'Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent.',
+      'Commit reserve 99 GiB: the Runtime takes 1 to 16 GiB, held to 16.',
+      'Commit reserve 2.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent.',
+    ]) {
+      const ar = translateBackendMessage('ar', newWarning);
+      expect(ar, `Arabic backend translation missing for ${newWarning}`).not.toBe(newWarning);
+      expect(ar).toMatch(/[\u0600-\u06FF]/);
+    }
   });
 
   it('actually translates matched backend templates when a non-English dictionary provides them', () => {

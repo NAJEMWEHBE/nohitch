@@ -122,6 +122,17 @@ pub fn ready() -> bool {
 /// The version the last context made runs, as the runtime names it.
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
+/// The last dispatch's render and output sizes, each width << 32 | height
+/// (0 before the first): the performance overlay's.
+static SIZES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`SIZES`]: the render size and the output size of the last dispatch.
+pub(crate) fn last_sizes() -> Option<([u32; 2], [u32; 2])> {
+    let unpack = |v: u64| [(v >> 32) as u32, v as u32];
+    let [render, output] = [0, 1].map(|i| SIZES[i].load(Relaxed));
+    (render != 0 && output != 0).then(|| (unpack(render), unpack(output)))
+}
+
 /// The FSR version that answers: the one the last context made runs, else
 /// the newest the runtime offers (the one it picks).
 pub fn version() -> Option<String> {
@@ -334,6 +345,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let pack = |s: [u32; 2]| u64::from(s[0]) << 32 | u64::from(s[1]);
+    SIZES[0].store(pack(title.render), Relaxed);
+    SIZES[1].store(pack(title.upscale), Relaxed);
     let Some(api) = ffx::api() else { return ffx::ERROR };
     let Some(runtime) = ctx.runtime.clone() else {
         SKIPPED.fetch_add(1, Relaxed);

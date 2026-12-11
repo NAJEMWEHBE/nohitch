@@ -34,6 +34,52 @@ export interface TelemetrySimulatorState {
   lastStallFrameIndex: number;
 }
 
+interface SeedTracker {
+  sortedHistory: number[];
+  sortedJitter: number[];
+  keepSample: boolean;
+}
+
+function insertSorted(arr: number[], value: number): void {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  arr.splice(lo, 0, value);
+}
+
+function computePercentileLowsFromSorted(sorted: readonly number[]): { low1: number; low01: number } {
+  const n = sorted.length;
+  if (n === 0) return { low1: 0, low01: 0 };
+  let totalTime = 0;
+  for (let i = 0; i < n; i += 1) totalTime += sorted[i];
+  const cutoff1 = totalTime * 0.99;
+  const cutoff01 = totalTime * 0.999;
+  let running = 0;
+  let frame1 = sorted[n - 1];
+  let frame01 = sorted[n - 1];
+  let found1 = false;
+  for (let i = 0; i < n; i += 1) {
+    const ms = sorted[i];
+    running += ms;
+    if (!found1 && running >= cutoff1) {
+      frame1 = ms;
+      found1 = true;
+    }
+    if (running >= cutoff01) {
+      frame01 = ms;
+      break;
+    }
+  }
+  return {
+    low1: frame1 > 0 ? Number((1000 / frame1).toFixed(1)) : 0,
+    low01: frame01 > 0 ? Number((1000 / frame01).toFixed(1)) : 0,
+  };
+}
+
 export function createInitialTelemetryState(profile: TuningProfile): TelemetrySimulatorState {
   const state: TelemetrySimulatorState = {
     samples: [],
@@ -49,11 +95,19 @@ export function createInitialTelemetryState(profile: TuningProfile): TelemetrySi
     lastStallCategory: null,
     lastStallFrameIndex: 0,
   };
+  const seedFrames = 1000;
+  const keepSamples = 600;
+  const tracker: SeedTracker = {
+    sortedHistory: [],
+    sortedJitter: [],
+    keepSample: false,
+  };
   // Seed a clean 1,000-frame session (~16.7 s at 60 Hz) with smooth ~16.5 ms frames and a single
   // visible 54.8 ms spike so CapFrameX 1% low (~57 FPS) and 0.1% low (18.2 FPS) match the trace exactly.
-  for (let i = 0; i < 1000; i += 1) {
+  for (let i = 0; i < seedFrames; i += 1) {
     if (i === 860) state.pendingStallMs = 54.8;
-    stepTelemetrySimulator(state, profile);
+    tracker.keepSample = i >= seedFrames - keepSamples;
+    stepTelemetrySimulatorInternal(state, profile, keepSamples, tracker);
   }
   return state;
 }
@@ -67,6 +121,15 @@ export function stepTelemetrySimulator(
   state: TelemetrySimulatorState,
   profile: TuningProfile,
   maxSamples = 600
+): TelemetryStreamSample {
+  return stepTelemetrySimulatorInternal(state, profile, maxSamples, null);
+}
+
+function stepTelemetrySimulatorInternal(
+  state: TelemetrySimulatorState,
+  profile: TuningProfile,
+  maxSamples: number,
+  seedTracker: SeedTracker | null
 ): TelemetryStreamSample {
   state.frameIndex += 1;
   const n = deterministicNoise(state.frameIndex);
@@ -140,6 +203,10 @@ export function stepTelemetrySimulator(
   if (state.historyMs.length > 1000) {
     state.historyMs.shift();
   }
+  if (seedTracker && Number.isFinite(frameMs) && frameMs > 0) {
+    insertSorted(seedTracker.sortedHistory, frameMs);
+    insertSorted(seedTracker.sortedJitter, Math.abs(frameMs - baseTarget));
+  }
 
   const isStall = frameMs >= Math.max(50, baseTarget * 3) || hwndOccluded;
   const watchdogState = hwndOccluded
@@ -149,6 +216,24 @@ export function stepTelemetrySimulator(
       : warnings.length > 0
         ? 'degraded'
         : 'healthy';
+
+  let fps1PctLow = 0;
+  let fps01PctLow = 0;
+  let pacingJitterMs = 0;
+  if (!seedTracker) {
+    fps1PctLow = computePercentileLowFps(state.historyMs, 0.99);
+    fps01PctLow = computePercentileLowFps(state.historyMs, 0.999);
+    pacingJitterMs = computeP95JitterMs(state.historyMs, baseTarget);
+  } else if (seedTracker.keepSample) {
+    const lows = computePercentileLowsFromSorted(seedTracker.sortedHistory);
+    fps1PctLow = lows.low1;
+    fps01PctLow = lows.low01;
+    const jitterLen = seedTracker.sortedJitter.length;
+    pacingJitterMs =
+      jitterLen > 0
+        ? Number(seedTracker.sortedJitter[Math.min(jitterLen - 1, Math.floor((jitterLen - 1) * 0.95))].toFixed(2))
+        : 0;
+  }
 
   const frame: TelemetryFrame = {
     schema: 'nohitch.telemetry.v1',
@@ -160,9 +245,9 @@ export function stepTelemetrySimulator(
     cpu_ms: Number(cpuMs.toFixed(2)),
     gpu_ms: Number(gpuMs.toFixed(2)),
     fps_instant: frameMs > 0 ? Number((1000 / frameMs).toFixed(1)) : 0,
-    fps_1pct_low: computePercentileLowFps(state.historyMs, 0.99),
-    fps_01pct_low: computePercentileLowFps(state.historyMs, 0.999),
-    pacing_jitter_ms: computeP95JitterMs(state.historyMs, baseTarget),
+    fps_1pct_low: fps1PctLow,
+    fps_01pct_low: fps01PctLow,
+    pacing_jitter_ms: pacingJitterMs,
     shader_queue_depth: shaderQueue,
     shaders_compiled_total: state.shadersCompiled,
     vram_used_mb: vramUsedMb,
@@ -212,7 +297,13 @@ export function stepTelemetrySimulator(
   }
 
   const entry: TelemetryStreamSample = { frame, stallFlag, shaderEvent };
-  state.samples = [...state.samples, entry].slice(-maxSamples);
+  if (seedTracker) {
+    if (seedTracker.keepSample) {
+      state.samples.push(entry);
+    }
+  } else {
+    state.samples = [...state.samples, entry].slice(-maxSamples);
+  }
   return entry;
 }
 
@@ -222,10 +313,13 @@ export function evaluatePreflightChecks(
   profile: TuningProfile,
   vendor: HardwareVendor = 'nvidia-rtx',
   simulateFault = false,
-  hostProbe: Pick<
-    HostProbeReport,
-    'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
-  > | null = null,
+  hostProbe:
+    | (Pick<
+        HostProbeReport,
+        'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
+      > &
+        Partial<Pick<HostProbeReport, 'install_dir' | 'install_dir_safe' | 'install_dir_warning'>>)
+    | null = null,
   t: TranslateFn = defaultTranslate,
   tBackend: (raw: string) => string = (raw) => raw
 ): { verdict: 'READY' | 'CHECK' | 'BLOCKED'; checks: PreflightCheck[] } {
@@ -261,6 +355,30 @@ export function evaluatePreflightChecks(
       action:
         hostProbe && !hostProbe.state_dir_writable
           ? t('preflight.check.hostProbe.action')
+          : undefined,
+    },
+    {
+      id: 'install-folder',
+      label: t('preflight.check.installFolder.label'),
+      status:
+        hostProbe && hostProbe.install_dir_safe === false
+          ? 'check'
+          : hostProbe && hostProbe.install_dir_safe === true
+            ? 'pass'
+            : 'unchecked',
+      detail:
+        hostProbe && hostProbe.install_dir_safe === false
+          ? hostProbe.install_dir_warning?.trim()
+            ? tBackend(hostProbe.install_dir_warning.trim())
+            : t('preflight.check.installFolder.detailUnsafeDefault')
+          : hostProbe && hostProbe.install_dir_safe === true
+            ? hostProbe.install_dir?.trim()
+              ? t('preflight.check.installFolder.detailSafePath', { path: hostProbe.install_dir.trim() })
+              : t('preflight.check.installFolder.detailSafeGeneric')
+            : t('preflight.check.installFolder.detailUnchecked'),
+      action:
+        hostProbe && hostProbe.install_dir_safe === false
+          ? t('preflight.check.installFolder.action')
           : undefined,
     },
     {
@@ -310,11 +428,9 @@ export function evaluatePreflightChecks(
     {
       id: 'commit-headroom',
       label: t('preflight.check.commitHeadroom.label'),
-      // The Runtime does not read the commit reserve yet, so it cannot move the verdict.
       status: 'pass',
       detail: t('preflight.check.commitHeadroom.detail', {
         reserveGb: profile.commitReserveGb,
-        notWiredLabel,
         compileWorkers: profile.compileWorkersCap,
       }),
       action: undefined,

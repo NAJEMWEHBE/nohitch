@@ -1,0 +1,89 @@
+# The in-game overlay's panel, laid out on its grid, for fixed figures: shared by the
+# Runtime's tests (crates/larp-gpu/src/overlay/hud/tests.rs) and the Deck's preview tests
+# (tests/overlay.test.ts). Change both sides together.
+#
+# A case: "case <name>", then a line of figures, then the panel as both sides must lay it out.
+#   Figures: key=value, split by spaces. level (fps, simple, detailed or custom:<ids>), fps (the
+#   title's rate), ms (frame time), low (1% low), target (frame-rate target, 60 if not given),
+#   shaders=<left>/<per second>, gen=<generator>/<rate shown>/<multiple>, flash=<level shown>.
+#   No figure ends in .5: the two sides round a tie differently.
+#   The panel: "columns <n>" (its width in characters), then a line a row: its band (title,
+#   head, plain, graph) and each span as [column]text. A head row's first span is drawn at
+#   twice the size, two columns a character.
+
+case FPS: two digits, the number and fps only
+  level=fps fps=60
+  columns 8
+  head [0]60 [5]fps
+
+case FPS: one digit keeps the two-digit width, the digit where the units go
+  level=fps fps=5
+  columns 8
+  head [2]5 [5]fps
+
+case FPS: three digits widen the panel by one digit
+  level=fps fps=144 target=144
+  columns 10
+  head [0]144 [7]fps
+
+case FPS: no rate yet
+  level=fps
+  columns 8
+  head [2]- [5]fps
+
+case FPS: frame generation, the rate shown and the title's own under it
+  level=fps fps=58.7 gen=DLSS/117.4/2
+  columns 13
+  head [0]117 [7]fps
+  plain [0]59 base ×2 FG
+
+case FPS: the level's name for a second does not widen it
+  level=fps fps=60 flash=fps
+  columns 8
+  title [0]FPS
+  head [0]60 [5]fps
+
+case Simple: as wide as its 1% low row
+  level=simple fps=60 ms=16.7 low=53 shaders=312/46
+  columns 20
+  head [0]60 [5]fps [13]16.7 ms
+  plain [0]1% low [7]53 fps · 10 s
+  plain [0]Building shaders
+  plain [5]312 left · 46/s
+
+case Simple: a three-digit 1% low stays on its row
+  level=simple fps=144 ms=6.9 low=127 target=144
+  columns 21
+  head [0]144 [7]fps [15]6.9 ms
+  plain [0]1% low [7]127 fps · 10 s
+
+case Simple: before the first figures
+  level=simple
+  columns 15
+  head [2]- [5]fps
+  plain [0]1% low [7]- · 10 s
+
+case Simple: frame generation
+  level=simple fps=58.7 ms=17.0 low=41.2 gen=DLSS/117.4/2
+  columns 20
+  head [0]117 [7]fps [13]17.0 ms
+  plain [7]59 base ×2 FG
+  plain [0]1% low [7]41 fps · 10 s
+
+case Custom: the graph alone
+  level=custom:graph fps=60
+  columns 20
+  graph
+
+case Custom: the FPS and the graph
+  level=custom:fps,graph fps=60
+  columns 20
+  head [0]60 [5]fps
+  graph
+
+case Custom: frame time and 1% low, with the level's name
+  level=custom:frametime,low1 fps=60 ms=16.7 low=53 flash=custom
+  columns 20
+  title [0]Custom
+  plain [0]Frame time [13]16.7 ms
+  plain [0]1% low [7]53 fps · 10 s

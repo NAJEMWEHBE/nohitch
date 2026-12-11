@@ -2,25 +2,27 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { NOT_WIRED_LABEL } from '../src/contracts/launch';
 import { STOCK_PROFILES, clampProfileForHardware, classifyStall, type HardwareVendor } from '../src/contracts/telemetry';
 import { evaluatePreflightChecks } from '../src/services/telemetryFeed';
 
 // Words that claim a setting the Runtime does not read yet is in force.
-const UNWIRED_CLAIMS = /QPC|Reflex|VRAM|commit reserve|Commit Budget|Precision Guard|heap|PSO queue|enforced/i;
+const UNWIRED_CLAIMS = /QPC|Reflex|VRAM|Commit Budget|Precision Guard|heap|PSO queue|enforced/i;
 const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
 
 const check = (id: string, ...args: Parameters<typeof evaluatePreflightChecks>) =>
   evaluatePreflightChecks(...args).checks.find((c) => c.id === id)!;
 
 describe('Preflight only lets settings the Runtime reads move the verdict', () => {
-  it('a low commit reserve is labelled Not wired yet and does not lower the verdict', () => {
+  it('commit reserve and compile workers report their wired Runtime variables', () => {
     const p = { ...STOCK_PROFILES[0], commitReserveGb: 2 };
     const out = evaluatePreflightChecks(85, 0, p, 'nvidia-rtx', false, null);
     expect(out.verdict).toBe('READY');
     const c = out.checks.find((x) => x.id === 'commit-headroom')!;
-    expect(c.detail).toContain(NOT_WIRED_LABEL);
+    expect(c.detail).not.toContain(NOT_WIRED_LABEL);
     expect(c.detail).not.toMatch(/enforced/i);
+    expect(c.detail).toMatch(/LARP_COMMIT_RESERVE_GB/);
     expect(c.detail).toMatch(/LARP_PIPELINE_WORKERS/);
     expect(c.action).toBeUndefined();
   });
@@ -62,6 +64,52 @@ describe('Preflight only lets settings the Runtime reads move the verdict', () =
       expect(c.detail).toMatch(/FSR/);
       expect(c.detail).not.toMatch(/XeSS/);
     }
+  });
+
+  it('surfaces an unsafe install folder (e.g., OneDrive) in Preflight so verdict is CHECK, not READY', () => {
+    const baseProbe = {
+      os: 'windows',
+      arch: 'x86_64',
+      cpu_logical_cores: 16,
+      state_dir_writable: true,
+      cache_save_isolated: true,
+      cache_save_isolation_reason: null,
+    };
+
+    const unsafeOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, {
+      ...baseProbe,
+      install_dir: 'C:\\Users\\%USERNAME%\\OneDrive\\NoHitch',
+      install_dir_safe: false,
+      install_dir_warning:
+        'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.',
+    });
+    expect(unsafeOut.verdict).toBe('CHECK');
+    expect(unsafeOut.verdict).not.toBe('READY');
+    const unsafeRow = unsafeOut.checks.find((c) => c.id === 'install-folder');
+    expect(unsafeRow).toBeDefined();
+    expect(unsafeRow?.label).toBe('Install Folder Safety');
+    expect(unsafeRow?.status).toBe('check');
+    expect(unsafeRow?.detail).toContain('OneDrive');
+
+    const safeOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, {
+      ...baseProbe,
+      install_dir: 'C:\\Games\\NoHitch',
+      install_dir_safe: true,
+      install_dir_warning: null,
+    });
+    expect(safeOut.verdict).toBe('READY');
+    const safeRow = safeOut.checks.find((c) => c.id === 'install-folder');
+    expect(safeRow).toBeDefined();
+    expect(safeRow?.status).toBe('pass');
+    expect(safeRow?.detail).toContain('C:\\Games\\NoHitch');
+
+    const previewOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, null);
+    const previewRow = previewOut.checks.find((c) => c.id === 'install-folder');
+    expect(previewRow).toBeDefined();
+    expect(previewRow?.status).toBe('unchecked');
+    expect(previewRow?.status).not.toBe('pass');
+    expect(previewRow?.detail).toMatch(/Not checked yet/i);
+    expect(previewOut.checks.filter((c) => c.status === 'pass').length).toBeLessThan(previewOut.checks.length);
   });
 });
 
@@ -121,6 +169,8 @@ describe('presets only describe what is sent at launch', () => {
         activeProfile: { ...STOCK_PROFILES[1] },
         hardwareTier: 'nvidia-rtx',
         overrides: {},
+        overlay: OVERLAY_DEFAULTS,
+        onChangeOverlay: () => {},
         onChangeOverrides: () => {},
         onSelectHardwareTier: () => {},
         onChangeProfile: () => {},

@@ -1,3 +1,4 @@
+import * as React from 'react';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { translateBackendMessage } from './backendMessages';
 import {
@@ -81,6 +82,26 @@ export function I18nProvider({ initialLocale, storage, navigatorLanguages, child
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }
 
+function hasActiveReactDispatcher(): boolean {
+  const internals = React as unknown as {
+    __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H?: unknown };
+    __SERVER_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H?: unknown };
+  };
+  const client = internals.__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (client && 'H' in client) return client.H !== null && client.H !== undefined;
+  const server = internals.__SERVER_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  if (server && 'H' in server) return server.H !== null && server.H !== undefined;
+  return true;
+}
+
 export function useI18n(): I18nContextValue {
-  return useContext(I18nContext);
+  if (!hasActiveReactDispatcher()) {
+    return DEFAULT_CONTEXT_VALUE;
+  }
+  try {
+    const value = useContext(I18nContext);
+    return value ?? DEFAULT_CONTEXT_VALUE;
+  } catch {
+    return DEFAULT_CONTEXT_VALUE;
+  }
 }

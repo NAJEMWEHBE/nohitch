@@ -4,7 +4,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { ControlsList } from '../src/components/ControlsList';
+import { OverlaySection } from '../src/components/OverlaySection';
+import { PrewarmControl } from '../src/components/PrewarmControl';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
+import { QuickGuidePanel } from '../src/components/QuickGuidePanel';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { TelemetryOscilloscope } from '../src/components/TelemetryOscilloscope';
 import { I18nProvider } from '../src/i18n/context';
 import { LOCALE_DICTIONARIES, SUPPORTED_LOCALES } from '../src/i18n/index';
@@ -85,6 +89,8 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
           activeProfile: { ...STOCK_PROFILES[1] },
           hardwareTier: 'nvidia-rtx',
           overrides: {},
+          overlay: OVERLAY_DEFAULTS,
+          onChangeOverlay: () => {},
           onChangeOverrides: () => {},
           onSelectHardwareTier: () => {},
           onChangeProfile: () => {},
@@ -136,18 +142,151 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
     expect(html).not.toContain('margin-right:');
   });
 
+  it('renders OverlaySection, PrewarmControl, and QuickGuidePanel in Arabic with bidi isolation and RTL hooks', () => {
+    const overlayHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(OverlaySection, {
+          choice: { ...OVERLAY_DEFAULTS, level: 'detailed' },
+          targetFps: 60,
+          onChange: () => {},
+        })
+      )
+    );
+    expect(overlayHtml).toMatch(/[\u0600-\u06FF]/);
+    expect(overlayHtml).toContain('<bdi dir="ltr">LARP_OVERLAY=');
+    expect(overlayHtml).toContain('kd-ov-panel');
+
+    const prewarmHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(PrewarmControl, {
+          variant: 'settings',
+          status: {
+            state: 'running',
+            total: 100,
+            warm: 10,
+            remaining: 50,
+            compute_remaining: 20,
+            done: 40,
+            rate_per_sec: 12,
+            stage: 'compute',
+            compiled: 40,
+            failed: 0,
+            elapsed_ms: 4200,
+            message: null,
+          },
+          gameRunning: false,
+          desktop: true,
+          onStart: () => {},
+          onStop: () => {},
+        })
+      )
+    );
+    expect(prewarmHtml).toMatch(/[\u0600-\u06FF]/);
+    expect(prewarmHtml).toContain('<bdi dir="ltr">44%</bdi>');
+
+    const guideHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(QuickGuidePanel, {
+          variant: 'page',
+          initialStep: 2,
+          isLiveDesktop: false,
+          paused: false,
+          hostProbe: null,
+          currentSettings: { profile: { ...STOCK_PROFILES[1] }, overrides: {} },
+          touchedSettings: [],
+          hardwareTier: 'nvidia-rtx',
+          titleExe: 'D:\\Titles\\game.exe',
+          preflightVerdict: 'READY',
+          preflightChecks: [],
+          onRunProbe: async () => null,
+          onApplyAutoDetect: () => {},
+          onPickTitle: async () => null,
+          onRunPreflight: async () => null,
+          onOpenPreflightTab: () => {},
+          onOpenAllSettingsTab: () => {},
+          onOpenCompactPlay: () => {},
+          onOpenPitWall: () => {},
+        })
+      )
+    );
+    expect(guideHtml).toMatch(/[\u0600-\u06FF]/);
+    expect(guideHtml).toContain('<bdi dir="ltr">D:\\Titles\\game.exe</bdi>');
+
+    const guideGpuHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(QuickGuidePanel, {
+          variant: 'page',
+          initialStep: 1,
+          isLiveDesktop: true,
+          paused: false,
+          hostProbe: {
+            os: 'windows',
+            arch: 'x86_64',
+            cpu_logical_cores: 16,
+            adapter_name: 'Example Radeon RX 7800 XT',
+            vendor_id: 0x1002,
+            vendor_profile: 'amd-rdna',
+            dedicated_vram_mb: 16 * 1024,
+            dxr_tier: '1.1',
+            display_refresh_hz: 144,
+            total_ram_mb: 32 * 1024,
+            state_dir: 'C:\\State',
+            state_dir_writable: true,
+            cache_dir: 'C:\\Cache',
+            save_dir: 'C:\\Saves',
+            cache_save_isolated: true,
+            cache_save_isolation_reason: null,
+            install_dir: 'C:\\Games\\NoHitch',
+            install_dir_safe: true,
+            install_dir_warning: null,
+          },
+          currentSettings: { profile: { ...STOCK_PROFILES[1] }, overrides: {} },
+          touchedSettings: [],
+          hardwareTier: 'nvidia-rtx',
+          titleExe: '',
+          preflightVerdict: 'READY',
+          preflightChecks: [],
+          onRunProbe: async () => null,
+          onApplyAutoDetect: () => {},
+          onPickTitle: async () => null,
+          onRunPreflight: async () => null,
+          onOpenPreflightTab: () => {},
+          onOpenAllSettingsTab: () => {},
+          onOpenCompactPlay: () => {},
+          onOpenPitWall: () => {},
+        })
+      )
+    );
+    expect(guideGpuHtml).toContain('kd-arrow-dir');
+  });
+
   it('defines locale font stacks in tokens.css and RTL/overflow rules in deck.css', () => {
     for (const lang of ['ar', 'ru', 'ja', 'ko', 'zh-CN']) {
       expect(tokensCss).toContain(`:root:lang(${lang})`);
     }
     expect(deckCss).toContain('border-inline-end');
     expect(deckCss).toContain('border-inline-start');
+    expect(deckCss).toContain('padding-inline-start');
     expect(deckCss).toContain('[dir="rtl"] .kd-key');
     expect(deckCss).toContain('[dir="rtl"] .kd-rocker.is-on .kd-rocker-block');
+    expect(deckCss).toContain('[dir="rtl"] .kd-arrow-dir');
+    expect(deckCss).toContain('.kd-ov-panel');
+    expect(deckCss).toContain('.qg-eyebrow');
     expect(deckCss).toContain(':lang(ar)');
     expect(deckCss).toContain('unicode-bidi: isolate');
     expect(deckCss).not.toMatch(/border-left:/);
     expect(deckCss).not.toMatch(/border-right:/);
+    expect(deckCss).not.toMatch(/padding-left:/);
+    expect(deckCss).not.toMatch(/margin-left:/);
+    expect(deckCss).not.toMatch(/margin-right:/);
     expect(deckCss).not.toMatch(/text-align:\s*left/);
   });
 });
