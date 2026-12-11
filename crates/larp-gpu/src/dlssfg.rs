@@ -1537,11 +1537,19 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
 /// this one, each shown at its time. A frame without inputs (a menu, the
 /// loading screen, one read back at once) has DLSS-G off for its present.
 #[allow(clippy::too_many_arguments)]
+/// Whether the Streamline hudless input truly excludes the UI: Streamline must
+/// receive a tagged hudless buffer AND the title must present a separate UI
+/// overlay plane (`over` non-empty). With a single plane the UI is already
+/// drawn into the scene buffer.
+pub(crate) const fn hudless_is_clean(hudless_tagged: bool, separate_ui_plane: bool) -> bool {
+    hudless_tagged && separate_ui_plane
+}
+
 fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -1741,11 +1749,14 @@ fn streamline_frame(
         let mut last = held(&LAST);
         if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
             *last = Some(Instant::now());
+            let separate_ui_plane = !over.is_empty();
             tracing::info!(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
                 most_generated = most,
-                hudless = hudless.is_some(),
+                hudless = hudless_is_clean(hudless.is_some(), separate_ui_plane),
+                hudless_tagged = hudless.is_some(),
+                separate_ui_plane,
                 "DLSS frame generation: running"
             );
         }
@@ -2052,5 +2063,13 @@ mod tests {
         assert_eq!(most_now(Generator::Dlss, 3), 3);
         note_dlss_most(0);
         assert_eq!(most_now(Generator::Dlss, 1), 3);
+    }
+
+    #[test]
+    fn hudless_log_is_true_only_when_separate_ui_plane_exists() {
+        assert!(hudless_is_clean(true, true));
+        assert!(!hudless_is_clean(true, false), "single plane contains HUD");
+        assert!(!hudless_is_clean(false, true));
+        assert!(!hudless_is_clean(false, false));
     }
 }

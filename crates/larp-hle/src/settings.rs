@@ -207,6 +207,25 @@ fn native_output_for(def: &Setting, target: (u32, u32), cap: Option<f64>) -> Opt
     Some(capped(chosen, cap).unwrap_or(chosen))
 }
 
+/// Parses `LARP_RESOLUTION` through `larp_gpu::display::parse_resolution` so
+/// `display` and `settings` share one parser and one clamping rule.
+fn parse_output_env(s: &Setting, text: &str) -> Option<f64> {
+    use larp_gpu::display::ParsedResolution;
+    let parsed = larp_gpu::display::parse_resolution(text)?;
+    let (w, h) = match parsed {
+        ParsedResolution::Exact(sz) => sz,
+        ParsedResolution::Clamped { requested, supported } => {
+            tracing::warn!(
+                requested = format_args!("{}x{}", requested.0, requested.1),
+                clamped = format_args!("{}x{}", supported.0, supported.1),
+                "settings: LARP_RESOLUTION is not one of the title's supported 16:9 sizes; clamped"
+            );
+            supported
+        }
+    };
+    s.choices.iter().find(|c| size_of(c.value) == (w, h)).map(|c| c.value)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -248,8 +267,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the title's five 16:9 sizes via the single canonical parser
+        // (`larp_gpu::display::parse_resolution`): unsupported WxH values are
+        // clamped to the nearest supported 16:9 size with a warning.
+        Target::OutputSize { .. } => parse_output_env(s, &text),
         // The levels down, 0 to 2, or one of the option's own values.
         Target::TextureDetail => match text.trim() {
             "0" => Some(0.0),
@@ -755,13 +776,14 @@ pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
 }
 
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
-/// `uiResolution` +0x63C, +0x640). Keeping `uiOverlay` off for every output
-/// size makes the title render its UI and post-processing onto its single
-/// back buffer at the real output size (`*run`), instead of allocating a
-/// separate 4K UI plane that inflates GPU work and swap-chain buffers.
-/// Matches `apps/larp` hooks' `backbuffer_budget`, which sizes the block for
-/// two back buffers of `*run`. The size is the run's, from its first apply:
-/// the title makes its back buffers once.
+/// `uiResolution` +0x63C, +0x640). At 4K it stays off (matching the stock
+/// Series X budget). At every non-4K output it stays ON at the run's own
+/// output size (`*run`, not 4K): DLSS/FSR frame generation keeps a clean
+/// HUD-less scene plane (`larp_gpu::dlssfg`) while UI and post-processing run
+/// at the real native size with zero resamples. Matches `apps/larp` hooks'
+/// `backbuffer_budget`, which sizes the block for four buffers of `*run` (two
+/// scene + two UI). The size is the run's, from its first apply: the title
+/// makes its back buffers once.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
@@ -791,8 +813,9 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
+            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
             (w, h) => {
-                write(block, 0x638, Kind::Bool, 0.0);
+                write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, f64::from(w));
                 write(block, 0x640, Kind::U32, f64::from(h));
             }
@@ -949,5 +972,14 @@ mod tests {
         assert_eq!(native_output_for(def, (2560, 1600), None), Some(size(2560, 1440)));
         // An explicit cap still clamps downward if smaller.
         assert_eq!(native_output_for(def, (3840, 2160), Some(size(2560, 1440))), Some(size(2560, 1440)));
+    }
+
+    #[test]
+    fn unsupported_larp_resolution_uses_same_clamp_rule() {
+        let def = output_def();
+        assert_eq!(parse_output_env(def, "2560x1440"), Some(size(2560, 1440)));
+        assert_eq!(parse_output_env(def, "3440x1440"), Some(size(2560, 1440)));
+        assert_eq!(parse_output_env(def, "2560x1600"), Some(size(2560, 1440)));
+        assert_eq!(parse_output_env(def, "invalid"), None);
     }
 }

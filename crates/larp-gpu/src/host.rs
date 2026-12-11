@@ -12994,6 +12994,8 @@ impl Host {
             Some((p.width, p.height)),
             fallback,
         );
+        crate::display::set_live_buffers((width, height));
+        crate::display::note_present_drift(own, (width, height));
         // The first plane is copied where it has the swap chain's size, and
         // drawn stretched where it has not.
         let whole = own == (width, height);
@@ -13185,33 +13187,22 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        let decided = crate::display::decided();
-        let init_win = decided.map(|d| d.window).unwrap_or((width, height));
+        let picture = (width, height);
+        let init_win = crate::display::decided().map(|d| d.window).unwrap_or(picture);
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
             None => window(init_win.0, init_win.1)?,
         };
-        let borderless = borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref());
-        let mon = window_monitor_size(hwnd);
-        let client = window_client_size(hwnd);
-        let will_borderless = borderless
-            && mon.is_some_and(|m| same_shape(decided.map(|d| d.buffers).unwrap_or((width, height)), (m.0 as i32, m.1 as i32)));
-        let (width, height) = if let Some(d) = decided
-            && d.override_used
-            && d.buffers.0 > 0
-            && d.buffers.1 > 0
-        {
-            d.buffers
-        } else if will_borderless {
-            mon.unwrap_or_else(|| decided.map(|d| d.buffers).unwrap_or((width, height)))
-        } else {
-            client
-                .filter(|&(w, h)| w > 0 && h > 0)
-                .or_else(|| decided.map(|d| d.buffers).filter(|&(w, h)| w > 0 && h > 0))
-                .unwrap_or((width, height))
-        };
-        let target_window = if will_borderless { mon.unwrap_or((width, height)) } else { client.unwrap_or((width, height)) };
-        let exact_match = (width, height) == target_window;
+        crate::display::observe_window(hwnd.0);
+        let plan = plan_presenter(PresenterInput {
+            decided: crate::display::decided(),
+            picture,
+            monitor: window_monitor_size(hwnd),
+            client: window_client_size(hwnd),
+            want_borderless: borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref()),
+        });
+        let (width, height) = plan.buffers;
+        let exact_match = plan.exact_match;
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -13275,7 +13266,8 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            start_borderless(hwnd, (width, height));
+            crate::display::set_live_buffers((width, height));
+            start_borderless(hwnd, picture);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -14110,16 +14102,78 @@ fn borderless_at_start(value: Option<&std::ffi::OsStr>) -> bool {
     crate::display::parse_borderless(value.and_then(|v| v.to_str()))
 }
 
+/// Inputs to [`plan_presenter`]: the display decision, the title's first
+/// picture size, the monitor and client sizes of the window's actual monitor
+/// (in the process's coordinate space), and whether borderless was requested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PresenterInput {
+    decided: Option<crate::display::DisplaySizes>,
+    picture: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    client: Option<(u32, u32)>,
+    want_borderless: bool,
+}
+
+/// Swap-chain sizing and borderless decision for [`Host::presenter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresenterPlan {
+    will_borderless: bool,
+    buffers: (u32, u32),
+    target_window: (u32, u32),
+    exact_match: bool,
+}
+
+/// Pure swap-chain sizing plan for [`Host::presenter`]: compares the title's
+/// actual `picture` aspect ratio (never the raw monitor size) against the
+/// window's `monitor` so non-16:9 monitors (21:9, 16:10) stay windowed and
+/// unstretched.
+fn plan_presenter(input: PresenterInput) -> PresenterPlan {
+    let picture = if input.picture.0 > 0 && input.picture.1 > 0 {
+        input.picture
+    } else {
+        input.decided.map(|d| d.title_output).unwrap_or((0, 0))
+    };
+    let will_borderless = input.want_borderless
+        && input.monitor.is_some_and(|m| same_shape(picture, (m.0 as i32, m.1 as i32)));
+    let buffers = if let Some(d) = input.decided
+        && d.override_used
+        && d.buffers.0 > 0
+        && d.buffers.1 > 0
+    {
+        d.buffers
+    } else if will_borderless {
+        input
+            .monitor
+            .or_else(|| input.decided.map(|d| d.buffers).filter(|&(w, h)| w > 0 && h > 0))
+            .unwrap_or(picture)
+    } else {
+        input
+            .client
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| input.decided.map(|d| d.buffers).filter(|&(w, h)| w > 0 && h > 0))
+            .unwrap_or(picture)
+    };
+    let target_window = if will_borderless {
+        input.monitor.unwrap_or(buffers)
+    } else {
+        input.client.filter(|&(w, h)| w > 0 && h > 0).unwrap_or(buffers)
+    };
+    PresenterPlan {
+        will_borderless,
+        buffers,
+        target_window,
+        exact_match: buffers == target_window,
+    }
+}
+
 /// Whether a picture of `picture`'s size fills a monitor of `screen`'s size
 /// without being stretched (the swap chain stretches its buffers to the
 /// window): the same width to height, within 1%.
 fn same_shape(picture: (u32, u32), screen: (i32, i32)) -> bool {
-    let (pw, ph) = (f64::from(picture.0), f64::from(picture.1));
-    let (sw, sh) = (f64::from(screen.0), f64::from(screen.1));
-    if pw <= 0.0 || ph <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+    if screen.0 <= 0 || screen.1 <= 0 {
         return false;
     }
-    ((pw / ph) / (sw / sh) - 1.0).abs() <= 0.01
+    crate::display::same_shape(picture, (screen.0 as u32, screen.1 as u32))
 }
 
 /// The message that asks the picture's window, on its own thread, to become
@@ -14704,6 +14758,111 @@ mod present_tests {
         assert!(!same_shape((2560, 1440), (3440, 1440)), "21:9");
         assert!(!same_shape((1920, 1080), (1920, 1200)), "16:10");
         assert!(!same_shape((2560, 1440), (0, 0)));
+    }
+
+    #[test]
+    fn presenter_sizing_keeps_non_16_9_unstretched_and_matches_native_16_9() {
+        use crate::display::{DisplayInput, WindowMode, decide_sizes};
+
+        // 16:9 1440p monitor at 125% DPI: borderless, 1:1 native buffers and window.
+        let d1440 = decide_sizes(DisplayInput {
+            monitor: (2560, 1440),
+            dpi_scale: 1.25,
+            override_size: None,
+            mode: WindowMode::Borderless,
+        });
+        let p1440 = plan_presenter(PresenterInput {
+            decided: Some(d1440),
+            picture: (2560, 1440),
+            monitor: Some((2560, 1440)),
+            client: Some((2440, 1372)),
+            want_borderless: true,
+        });
+        assert!(p1440.will_borderless);
+        assert_eq!(p1440.buffers, (2560, 1440));
+        assert_eq!(p1440.target_window, (2560, 1440));
+        assert!(p1440.exact_match);
+
+        // 21:9 3440x1440 monitor with 16:9 2560x1440 title picture: must NOT stretch into borderless.
+        let d3440 = decide_sizes(DisplayInput {
+            monitor: (3440, 1440),
+            dpi_scale: 1.0,
+            override_size: None,
+            mode: WindowMode::Borderless,
+        });
+        let p3440 = plan_presenter(PresenterInput {
+            decided: Some(d3440),
+            picture: (2560, 1440),
+            monitor: Some((3440, 1440)),
+            client: Some((2560, 1440)),
+            want_borderless: true,
+        });
+        assert!(!p3440.will_borderless, "21:9 must stay windowed/unstretched");
+        assert_eq!(p3440.buffers, (2560, 1440));
+        assert_eq!(p3440.target_window, (2560, 1440));
+        assert!(p3440.exact_match);
+
+        // 16:10 2560x1600 monitor with 16:9 2560x1440 title picture: must NOT stretch into borderless.
+        let d2560x1600 = decide_sizes(DisplayInput {
+            monitor: (2560, 1600),
+            dpi_scale: 1.25,
+            override_size: None,
+            mode: WindowMode::Borderless,
+        });
+        let p2560x1600 = plan_presenter(PresenterInput {
+            decided: Some(d2560x1600),
+            picture: (2560, 1440),
+            monitor: Some((2560, 1600)),
+            client: Some((2560, 1440)),
+            want_borderless: true,
+        });
+        assert!(!p2560x1600.will_borderless, "16:10 must stay windowed/unstretched");
+        assert_eq!(p2560x1600.buffers, (2560, 1440));
+
+        // Windowed 1920x1080 on 1440p monitor: follows client rect 1:1.
+        let p_win = plan_presenter(PresenterInput {
+            decided: Some(d1440),
+            picture: (1920, 1080),
+            monitor: Some((2560, 1440)),
+            client: Some((1920, 1080)),
+            want_borderless: false,
+        });
+        assert!(!p_win.will_borderless);
+        assert_eq!(p_win.buffers, (1920, 1080));
+        assert_eq!(p_win.target_window, (1920, 1080));
+        assert!(p_win.exact_match);
+
+        // Second 1080p monitor: swap chain sizes to that monitor's physical 1920x1080.
+        let p_second = plan_presenter(PresenterInput {
+            decided: Some(d1440),
+            picture: (2560, 1440),
+            monitor: Some((1920, 1080)),
+            client: Some((1920, 1080)),
+            want_borderless: true,
+        });
+        assert!(p_second.will_borderless);
+        assert_eq!(p_second.buffers, (1920, 1080));
+        assert_eq!(p_second.target_window, (1920, 1080));
+        assert!(p_second.exact_match);
+
+        // Explicit LARP_RESOLUTION=1920x1080 override on 1440p borderless: buffers keep override, stretch enabled.
+        let d_ov = decide_sizes(DisplayInput {
+            monitor: (2560, 1440),
+            dpi_scale: 1.25,
+            override_size: Some((1920, 1080)),
+            mode: WindowMode::Borderless,
+        });
+        let p_ov = plan_presenter(PresenterInput {
+            decided: Some(d_ov),
+            picture: (1920, 1080),
+            monitor: Some((2560, 1440)),
+            client: Some((2560, 1440)),
+            want_borderless: true,
+        });
+        assert!(p_ov.will_borderless);
+        assert_eq!(p_ov.buffers, (1920, 1080));
+        assert_eq!(p_ov.target_window, (2560, 1440));
+        assert!(!p_ov.exact_match);
     }
 
     #[test]
