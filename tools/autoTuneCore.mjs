@@ -74,6 +74,14 @@ export function createAutoTuner(profileData) {
     return whole > 0 && Math.abs(gb - whole) <= T.vramSnapToleranceGb ? whole : gb;
   }
 
+  // Real monitors often report exact rates a hair under the nominal whole Hz (e.g. 239.972 Hz for 240 Hz):
+  // snap within tolerance when comparing refresh-rate gate thresholds.
+  function snapDisplayHz(hz) {
+    const whole = Math.round(hz);
+    const tol = T.displayHzSnapToleranceHz ?? 0.1;
+    return whole > 0 && Math.abs(hz - whole) <= tol + 1e-9 ? whole : hz;
+  }
+
   function normalizeDxrTier(v) {
     if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return D.dxrTier;
     return v >= 10 ? v / 10 : v; // accepts 1.1 or the D3D12 enum value 11
@@ -132,22 +140,25 @@ export function createAutoTuner(profileData) {
 
   // The highest on-screen rate to ask for. With VRR off it is the display itself; otherwise it
   // stays under the refresh so the display does not leave its VRR range.
-  function fpsCap(displayHz, displayHzExact, vrr) {
+  function fpsCap(displayHz, displayHzGate, vrr) {
     if (vrr === 'no') return displayHz;
     const under = displayHz - T.vrrCapHeadroomFps;
-    if (displayHzExact < T.vrrCapFormulaMinHz) return under;
+    if (displayHzGate < T.vrrCapFormulaMinHz) return under;
     const k = T.vrrCapFormulaConstant;
     return Math.min(under, Math.floor((displayHz * k) / (displayHz + k)));
   }
 
   // "certain": the hardware or the user's answer settles it. "estimate": a sensible starting
   // point that was not measured on this PC.
-  function certaintyOf({ upscalerKnown, frameGenBlock, targetFps, displayHz, displayDetected, vrr }) {
+  function certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, vrr }) {
     const sure = (yes) => (yes ? 'certain' : 'estimate');
+    const frameGenHardwareCertain = frameGenBlock === 'fallback'
+      || frameGenBlock === 'vendor'
+      || (gpuGenConfirmed && (frameGenBlock === 'no-dlss' || frameGenBlock === 'arch'));
     return {
       upscaler: sure(upscalerKnown),
       upscalerQuality: 'estimate', // the output resolution is not detected yet
-      frameGeneration: sure(['fallback', 'vendor', 'no-dlss', 'arch'].includes(frameGenBlock)),
+      frameGeneration: sure(frameGenHardwareCertain),
       targetFps: sure(vrr === 'no' && frameGenBlock !== null && displayDetected && targetFps === displayHz),
       compileWorkers: 'estimate',
       subrenderWorkers: 'estimate',
@@ -166,8 +177,10 @@ export function createAutoTuner(profileData) {
     const ramGb = posNum(input.ramGb, D.ramGb);
     const logicalCores = Math.floor(posNum(input.logicalCores, D.logicalCores)) || D.logicalCores;
     const rawHz = posNum(input.displayHz, D.displayHz);
-    const displayDetected = posNum(input.displayHz, 0) >= T.minValidDisplayHz;
-    const displayHzExact = rawHz >= T.minValidDisplayHz ? rawHz : D.displayHz; // gates use the exact rate
+    const rawHzNominal = snapDisplayHz(rawHz);
+    const displayDetected = snapDisplayHz(posNum(input.displayHz, 0)) >= T.minValidDisplayHz;
+    const displayHzExact = rawHzNominal >= T.minValidDisplayHz ? rawHz : D.displayHz;
+    const displayHzGate = rawHzNominal >= T.minValidDisplayHz ? rawHzNominal : D.displayHz; // gates use the nominal rate within tolerance
     const displayHz = Math.round(displayHzExact); // fps targets and text use the rounded rate
     const dxrTier = normalizeDxrTier(input.dxrTier);
     const bias = BIASES.includes(input.bias) ? input.bias : 'balanced';
@@ -224,7 +237,7 @@ export function createAutoTuner(profileData) {
         compileWorkersByCores: cm.compileWorkersByCores,
         subrenderCoresText: cm.subrenderCoresText,
         dred,
-        certainty: certaintyOf({ upscalerKnown: true, frameGenBlock: 'fallback', targetFps, displayHz, displayDetected, vrr }),
+        certainty: certaintyOf({ upscalerKnown: true, gpuGenConfirmed: false, frameGenBlock: 'fallback', targetFps, displayHz, displayDetected, vrr }),
       };
     }
 
@@ -238,13 +251,13 @@ export function createAutoTuner(profileData) {
     const tierWhy = tier === baseTier
       ? vramWhy
       : `${vramWhy}; the ${bias} bias moves it one step ${bias === 'quality' ? 'sharper' : 'lower'} to ${tier}`;
-    const highRefresh = displayHzExact >= T.highRefreshMinHz;
+    const highRefresh = displayHzGate >= T.highRefreshMinHz;
     const reasons = [];
 
     // Upscaler. Frame generation needs DLSS on an architecture that has it, no quality bias,
     // and a frame rate before generation that is still playable; the hardware is checked first.
     const dlss = vendor === 'nvidia' && arch.dlss === true;
-    const outputFpsCap = fpsCap(displayHz, displayHzExact, vrr);
+    const outputFpsCap = fpsCap(displayHz, displayHzGate, vrr);
     const baseFps = Math.floor(outputFpsCap / T.frameGenMultiplier);
     let frameGenBlock = null;
     if (vendor !== 'nvidia') frameGenBlock = 'vendor';
@@ -326,7 +339,8 @@ export function createAutoTuner(profileData) {
     reasons.push(cm.ramReason, cm.cpuReason, dredReason);
 
     // Only an NVIDIA card whose generation is not in its name is a guess.
-    const upscalerKnown = vendor !== 'nvidia' || arch.fromNameRule === true;
+    const gpuGenConfirmed = arch.fromNameRule === true;
+    const upscalerKnown = vendor !== 'nvidia' || gpuGenConfirmed;
 
     return {
       profileId: `${vendor}-${arch.arch}-${vramBucket(vramGb)}-${ramTag}`,
@@ -356,7 +370,7 @@ export function createAutoTuner(profileData) {
       compileWorkersByCores: cm.compileWorkersByCores,
       subrenderCoresText: cm.subrenderCoresText,
       dred,
-      certainty: certaintyOf({ upscalerKnown, frameGenBlock, targetFps, displayHz, displayDetected, vrr }),
+      certainty: certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, vrr }),
     };
   }
 

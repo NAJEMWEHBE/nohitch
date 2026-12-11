@@ -56,6 +56,7 @@
     "integratedNamePattern": "UHD|Iris|\\bHD Graphics|Radeon(\\(TM\\))?\\s*\\d{3,4}[MS]\\b|Radeon(\\(TM\\))?\\s*Graphics|Vega\\s*\\d+\\s*Graphics|Arc(\\(TM\\))?\\s*Graphics|Arc(\\(TM\\))?\\s*1\\d{2}[VTHU]\\b|Basic Render",
     "vramSnapToleranceGb": 0.25,
     "minValidDisplayHz": 24,
+    "displayHzSnapToleranceHz": 0.1,
     "dxrTierRtClass": 1.1,
     "upscalerQualityMinVramGb": 12,
     "upscalerQualityScalePercent": { "Native AA": 100, "Quality": 67, "Balanced": 58, "Performance": 50 },

@@ -325,11 +325,14 @@ test('reported VRAM a hair off the line snaps to the marketed size (DXGI 8100 Mi
   assert.match(d.reason, /with 8 GB VRAM/);
 });
 
-test('display rate: gates use the exact rate, targets the rounded one; junk rates under 24 Hz fall back to 60 Hz', () => {
-  const base = { vendor: 'nvidia', gpuName: 'NVIDIA GeForce RTX 4070', vramGb: 12, ramGb: 32, logicalCores: 16, dxrTier: 1.1 };
+test('display rate: gates snap to the nominal whole Hz within 0.1 Hz, targets use the rounded one; junk rates under 24 Hz fall back to 60 Hz', () => {
+  const base = { vendor: 'nvidia', gpuName: 'Example RTX 4070', vramGb: 12, ramGb: 32, logicalCores: 16, dxrTier: 1.1 };
   assert.equal(recommendHardwareProfile({ ...base, displayHz: 99.5 }).frameGenEnabled, false);
-  assert.equal(recommendHardwareProfile({ ...base, displayHz: 99.5 }).presentMode, 'flip-discard-vsync'); // under 100 Hz
-  assert.equal(recommendHardwareProfile({ ...base, displayHz: 239.76 }).outputFpsCap, 237); // under the 240 Hz formula line
+  assert.equal(recommendHardwareProfile({ ...base, displayHz: 99.5 }).presentMode, 'flip-discard-vsync'); // 0.5 Hz off: stays under 100 Hz
+  assert.equal(recommendHardwareProfile({ ...base, displayHz: 99.95 }).presentMode, 'vrr-tearing-qpc'); // within 0.1 Hz of 100 Hz
+  assert.equal(recommendHardwareProfile({ ...base, displayHz: 239.972 }).outputFpsCap, 225); // within 0.1 Hz of 240 Hz -> formula
+  assert.equal(recommendHardwareProfile({ ...base, displayHz: 239.76 }).outputFpsCap, 237); // 0.24 Hz off: outside 0.1 Hz tolerance
+  assert.equal(recommendHardwareProfile({ ...base, displayHz: 23.976, vrr: 'no' }).displayHz, 24); // within 0.1 Hz of 24 Hz
   assert.equal(recommendHardwareProfile({ ...base, displayHz: 0.4 }).targetFps, 57);
   assert.equal(recommendHardwareProfile({ ...base, displayHz: 143.98 }).targetFps, 70);
 });
@@ -570,12 +573,16 @@ test('certainty of the upscaler: sure from a name rule, an AMD or Intel vendor o
   assert.equal(tag({ gpuName: 'Example NVIDIA Card', dxrTier: 0 }), 'estimate'); // nvidia-unknown
 });
 
-test('certainty of Frame Generation: sure when the hardware rules it out, an estimate otherwise', () => {
+test('certainty of Frame Generation: sure when confirmed hardware rules it out, an estimate otherwise', () => {
   const tag = (over) => rec(over).certainty.frameGeneration;
   assert.equal(tag(EXAMPLE_AMD), 'certain');
+  assert.equal(tag({ vendor: 'amd', gpuName: 'Example Radeon Card' }), 'certain');
+  assert.equal(tag({ vendor: 'intel', gpuName: 'Example Arc Card' }), 'certain');
   assert.equal(tag({ gpuName: 'Example RTX 3080' }), 'certain');
   assert.equal(tag({ gpuName: 'Example GTX 1660', vramGb: 6 }), 'certain');
   assert.equal(tag(EXAMPLE_UNKNOWN), 'certain');
+  assert.equal(tag({ gpuName: 'Example NVIDIA GeForce', dxrTier: 1.1 }), 'estimate'); // rtx-unknown: generation not in name
+  assert.equal(tag({ gpuName: 'Example NVIDIA GeForce', dxrTier: 0 }), 'estimate'); // nvidia-unknown: generation not in name
   assert.equal(tag({ displayHz: 144 }), 'estimate'); // on
   assert.equal(tag({ displayHz: 144, bias: 'quality' }), 'estimate'); // off by choice
   assert.equal(tag({ displayHz: 60 }), 'estimate'); // off by refresh

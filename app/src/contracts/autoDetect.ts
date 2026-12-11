@@ -165,7 +165,10 @@ export function recommendForHost(
   const opts: AutoDetectOptions = typeof options === 'number' ? { ramGb: options } : (options ?? {});
   const ram = resolveRamGb(probe, opts.ramGb);
   const cores = probe && finitePos(probe.cpu_logical_cores) ? Math.floor(probe.cpu_logical_cores) : undefined;
-  const rawHz = probe && finitePos(probe.display_refresh_hz) ? probe.display_refresh_hz : undefined;
+  const probeMode = probe?.probe_mode ?? (typeof probe?.hardware?.probe_mode === 'string' ? probe.hardware.probe_mode : undefined);
+  const rawHz = probeMode !== 'fallback' && probe && finitePos(probe.display_refresh_hz)
+    ? probe.display_refresh_hz
+    : undefined;
   const vramGb = probe && typeof probe.dedicated_vram_mb === 'number' && probe.dedicated_vram_mb >= 0
     ? probe.dedicated_vram_mb / 1024
     : undefined;
@@ -205,7 +208,8 @@ export function recommendForHost(
 
   // ---- Summary ----
   const vramText = vramGb !== undefined ? `${fmtGb(vramGb)} VRAM` : 'VRAM not detected';
-  const rest = `${ramText}, ${coresUsed} logical cores, ${hz} Hz display`;
+  const hzText = rawHz !== undefined ? `${hz} Hz display` : `display rate not detected (${hz} Hz assumed)`;
+  const rest = `${ramText}, ${coresUsed} logical cores, ${hzText}`;
   let hardwareSummary: string;
   let failure = '';
   if (!probe) {
