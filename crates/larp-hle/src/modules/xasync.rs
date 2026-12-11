@@ -228,7 +228,13 @@ impl Queue {
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
                 std::thread::sleep(Duration::from_millis(delay_ms.into()));
-                queue.deliver(port, task);
+                // Terminated while waiting: cancel it, as terminate does
+                // with what was already queued.
+                if queue.terminated.load(Ordering::Acquire) {
+                    task.run(true);
+                } else {
+                    queue.deliver(port, task);
+                }
             });
         }
         S_OK
@@ -1031,3 +1037,37 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+
+    // 0: not run, 1: run canceled, 2: run as live work.
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn record(_: *mut c_void, canceled: bool) {
+        SEEN.store(if canceled { 1 } else { 2 }, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn delayed_callback_after_terminate_runs_canceled() {
+        let mut handle: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut handle), S_OK);
+        let hr = XTaskQueueSubmitDelayedCallback(
+            handle,
+            WORK,
+            100,
+            std::ptr::null_mut(),
+            Some(record),
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(XTaskQueueTerminate(handle, false, std::ptr::null_mut(), None), S_OK);
+        let mut waited = 0;
+        while SEEN.load(Ordering::SeqCst) == 0 && waited < 2000 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 10;
+        }
+        assert_eq!(SEEN.load(Ordering::SeqCst), 1, "callback must see canceled");
+        XTaskQueueCloseHandle(handle);
+    }
+}
