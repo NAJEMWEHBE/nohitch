@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/NAJEMWEHBE/nohitch/actions/workflows/ci.yml"><img src="https://github.com/NAJEMWEHBE/nohitch/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
-  <a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest"><img src="https://img.shields.io/badge/Download-v1.0.1%20(.exe%20%2F%20ZIP)-F59E0B?style=flat-square&labelColor=121417" alt="Download v1.0.1" /></a>
+  <a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest"><img src="https://img.shields.io/badge/Download-v1.0.2%20(.exe%20%2F%20ZIP)-F59E0B?style=flat-square&labelColor=121417" alt="Download v1.0.2" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-22C55E?style=flat-square&labelColor=121417" alt="License: GPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/Engine-Rust%202024%20%2B%20D3D12%20SM%206.6-60A5FA?style=flat-square&labelColor=121417" alt="Rust + D3D12 SM 6.6" />
   <img src="https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD%20%7C%20Intel%20Arc-A78BFA?style=flat-square&labelColor=121417" alt="NVIDIA, AMD, Intel Arc" />
@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest">Download v1.0.1 (.exe)</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest">Download v1.0.2 (.exe)</a></strong> &nbsp;·&nbsp;
   <strong><a href="https://najemwehbe.github.io/nohitch/">Interactive Auto-Tuner</a></strong> &nbsp;·&nbsp;
   <strong><a href="COMPATIBILITY.md">Compatibility</a></strong> &nbsp;·&nbsp;
   <strong><a href="#measured-performance-report">Performance Report</a></strong> &nbsp;·&nbsp;
@@ -32,14 +32,14 @@
 
 ## Download Ready-to-Run Windows x64 Binaries
 
-Skip compiling — grab the prebuilt, SHA-256 verified **[NoHitch v1.0.1 Release](https://github.com/NAJEMWEHBE/nohitch/releases/latest)**:
+Skip compiling — grab the prebuilt, SHA-256 verified **[NoHitch v1.0.2 Release](https://github.com/NAJEMWEHBE/nohitch/releases/latest)**:
 
 | Download | Best For |
 | :--- | :--- |
-| **[`NoHitch-1.0.1-win64.zip`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.1/NoHitch-1.0.1-win64.zip)** | **Most users** — complete portable bundle (Control Deck `.exe`, Runtime `.exe`, DirectX 12 Agility SDK `D3D12\`, compiled `.dxil` shaders, checksums) |
+| **[`NoHitch-1.0.2-win64.zip`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.2/NoHitch-1.0.2-win64.zip)** | **Most users** — complete portable bundle (Control Deck `.exe`, Runtime `.exe`, DirectX 12 Agility SDK `D3D12\`, compiled `.dxil` shaders, checksums) |
 | **[`NoHitch-Control-Deck.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/NoHitch-Control-Deck.exe)** | Standalone native Windows desktop Control Deck |
 | **[`nohitch-runtime.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/nohitch-runtime.exe)** | Standalone Windows x64 compatibility runtime CLI |
-| **[`NoHitch-1.0.1-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.1/NoHitch-1.0.1-win64.sha256.txt)** | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
+| **[`NoHitch-1.0.2-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.2/NoHitch-1.0.2-win64.sha256.txt)** | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
 
 ---
 

@@ -1,5 +1,7 @@
 # NoHitch: All-Settings & Hardware Troubleshooting Field Guide
 
+> **Status (v1.0.2):** the Runtime reads only the compile-worker cap from these settings today. The other settings are saved and shown, and the Control Deck marks them **Not wired yet** until the Runtime reads them.
+
 NoHitch picks safe defaults for your GPU, VRAM, and RAM on first launch.
 Change a knob only when a symptom in section 6 points to it.
 

@@ -11,7 +11,8 @@ export type PresentMode =
   | 'tearing_vrr'
   | 'frame_gen_dlss_g'
   | 'mailbox'
-  | 'immediate';
+  | 'immediate'
+  | 'unknown';
 
 export type WatchdogState = 'healthy' | 'degraded' | 'stalled' | 'recovering';
 
@@ -58,7 +59,8 @@ export type StallCategory =
   | 'shader_compile_saturation'
   | 'dead_hwnd_sleep'
   | 'commit_budget_exhaustion'
-  | 'audio_hle_stall';
+  | 'audio_hle_stall'
+  | 'unclassified';
 
 /** Exact mirror of nohitch.stall.v1 schema (accepts legacy kerosene.stall.v1) */
 export interface StallDiagnostic {
