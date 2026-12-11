@@ -12790,7 +12790,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            start_borderless(hwnd);
+            start_borderless(hwnd, (width, height));
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13570,6 +13570,18 @@ fn borderless_at_start(value: Option<&std::ffi::OsStr>) -> bool {
     !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "windowed")
 }
 
+/// Whether a picture of `picture`'s size fills a monitor of `screen`'s size
+/// without being stretched (the swap chain stretches its buffers to the
+/// window): the same width to height, within 1%.
+fn same_shape(picture: (u32, u32), screen: (i32, i32)) -> bool {
+    let (pw, ph) = (f64::from(picture.0), f64::from(picture.1));
+    let (sw, sh) = (f64::from(screen.0), f64::from(screen.1));
+    if pw <= 0.0 || ph <= 0.0 || sw <= 0.0 || sh <= 0.0 {
+        return false;
+    }
+    ((pw / ph) / (sw / sh) - 1.0).abs() <= 0.01
+}
+
 /// The message that asks the picture's window, on its own thread, to become
 /// borderless at start (0 if it could not be registered).
 fn borderless_message() -> u32 {
@@ -13583,9 +13595,23 @@ fn borderless_message() -> u32 {
 /// not the window's thread, and moving the window sends it messages its
 /// thread must answer while it may be waiting on this one. The window's
 /// procedure ([`alt_enter`]) then switches it as Alt+Enter does.
-fn start_borderless(hwnd: HWND) {
+fn start_borderless(hwnd: HWND, picture: (u32, u32)) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref()) || ASKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: reads only; neither call sends the window a message.
+    let known = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool();
+    let m = monitor.rcMonitor;
+    let screen = (m.right - m.left, m.bottom - m.top);
+    if !known || !same_shape(picture, screen) {
+        tracing::info!(
+            picture = format_args!("{}x{}", picture.0, picture.1),
+            monitor = format_args!("{}x{}", screen.0, screen.1),
+            "window: stays a window, the monitor's shape is not the picture's (borderless would stretch it); Alt+Enter still covers it"
+        );
         return;
     }
     let message = borderless_message();
@@ -13738,6 +13764,17 @@ mod present_tests {
         for off in ["off", "OFF", "0", "false", "windowed", " Windowed "] {
             assert!(!borderless_at_start(Some(OsStr::new(off))), "{off}");
         }
+    }
+
+    #[test]
+    fn borderless_only_where_the_picture_is_not_stretched() {
+        assert!(same_shape((2560, 1440), (2560, 1440)));
+        assert!(same_shape((2560, 1440), (3840, 2160)));
+        assert!(same_shape((1664, 936), (1920, 1080)));
+        assert!(same_shape((1366, 768), (1920, 1080)), "1366x768 is within 1% of 16:9");
+        assert!(!same_shape((2560, 1440), (3440, 1440)), "21:9");
+        assert!(!same_shape((1920, 1080), (1920, 1200)), "16:10");
+        assert!(!same_shape((2560, 1440), (0, 0)));
     }
 
     #[test]
