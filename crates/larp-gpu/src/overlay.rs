@@ -1,8 +1,9 @@
 //! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! menu (`larp_hle::settings`) or quick controls card in the middle, the
+//! performance panel ([`perf`]) in the top left corner, the pipelines'
+//! progress (`crate::pipeline`) in the middle of the top, and the input
+//! switch notice ([`show_notice`]) in the bottom right corner, each shown
+//! and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -89,15 +90,17 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), and its
+/// bottom right corner ([`show_notice`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Notice = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Notice];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -106,7 +109,7 @@ struct Slot {
     panel: Mutex<Option<(u64, Panel)>>,
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -160,6 +163,50 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows `panel` in the bottom right corner from the next present on, in
+/// place of the one shown there. Isolated from the top-left performance
+/// panel ([`Place::Corner`]) and the middle menu ([`Place::Middle`]).
+pub fn show_notice(panel: Panel) {
+    put(Place::Notice, panel);
+}
+
+/// Shows no panel in the bottom right corner from the next present on.
+pub fn hide_notice() {
+    take_away(Place::Notice);
+}
+
+fn snapshot(place: Place) -> Option<Panel> {
+    let slot = &SLOTS[place as usize];
+    if !slot.shown.load(Ordering::Acquire) {
+        return None;
+    }
+    slot.panel
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(_, panel)| panel.clone())
+}
+
+/// Returns a clone of the panel currently shown in the middle place, if any.
+pub fn middle_panel() -> Option<Panel> {
+    snapshot(Place::Middle)
+}
+
+/// Returns a clone of the panel currently shown in the bottom-right notice place, if any.
+pub fn notice_panel() -> Option<Panel> {
+    snapshot(Place::Notice)
+}
+
+/// Returns `true` when every character in every span of `panel` is printable
+/// English ASCII (`0x20..=0x7E`), matching `overlay::font`'s glyph table.
+pub fn is_printable_ascii(panel: &Panel) -> bool {
+    panel.rows.iter().all(|row| {
+        row.spans
+            .iter()
+            .all(|span| span.text.chars().all(|c| (0x20..=0x7E).contains(&(c as u32))))
+    })
 }
 
 /// Whether a panel is to be drawn.
@@ -543,7 +590,29 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+
+    /// Computes the `(x, y)` top-left destination pixel for `place` on a
+    /// `width` x `height` back buffer, returning `None` if the panel with its
+    /// inset does not fit.
+    pub(super) fn place_origin(
+        place: Place,
+        width: u32,
+        height: u32,
+        panel_w: u32,
+        panel_h: u32,
+        inset: u32,
+    ) -> Option<(u32, u32)> {
+        if panel_w.saturating_add(inset) > width || panel_h.saturating_add(inset) > height {
+            return None;
+        }
+        Some(match place {
+            Place::Middle => ((width - panel_w) / 2, (height - panel_h) / 2),
+            Place::Corner => (inset, inset),
+            Place::Top => ((width - panel_w) / 2, inset),
+            Place::Notice => (width - panel_w - inset, height - panel_h - inset),
+        })
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -600,7 +669,7 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => {
+            Place::Corner | Place::Top | Place::Notice => {
                 let look = Look::corner(corner_scale(height));
                 let (w, h) = size(panel, &look);
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
@@ -630,14 +699,7 @@ mod copy {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
-            return None;
-        }
-        let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
-        };
+        let (x, y) = place_origin(place, width, height, f.Width, f.Height, inset)?;
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -655,5 +717,110 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Serializes tests that touch the global overlay slots.
+    static OVERLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn sample_panel(label: &str) -> Panel {
+        Panel {
+            columns: 24,
+            rows: vec![Row {
+                band: Band::Plain,
+                spans: vec![Span {
+                    column: 0,
+                    text: label.to_owned(),
+                    tone: Tone::Value,
+                }],
+            }],
+        }
+    }
+
+    fn clear_all() {
+        hide();
+        hide_corner();
+        hide_top();
+        hide_notice();
+    }
+
+    #[test]
+    fn notice_slot_is_bottom_right_opposite_f9_corner() {
+        assert_eq!(Place::Notice as usize, 3);
+        assert_eq!(
+            copy::place_origin(Place::Corner, 1920, 1080, 300, 120, 16),
+            Some((16, 16))
+        );
+        assert_eq!(
+            copy::place_origin(Place::Notice, 1920, 1080, 240, 48, 16),
+            Some((1920 - 240 - 16, 1080 - 48 - 16))
+        );
+        assert_eq!(
+            copy::place_origin(Place::Middle, 1920, 1080, 900, 600, 0),
+            Some((510, 240))
+        );
+        assert_eq!(
+            copy::place_origin(Place::Top, 1920, 1080, 400, 40, 16),
+            Some((760, 16))
+        );
+        // Oversized panel safely returns None instead of underflowing.
+        assert_eq!(
+            copy::place_origin(Place::Notice, 200, 100, 200, 48, 16),
+            None
+        );
+    }
+
+    #[test]
+    fn notice_slot_is_isolated_from_f9_corner_refresh_and_other_slots() {
+        let _guard = OVERLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_all();
+        assert!(!shown());
+        assert!(notice_panel().is_none());
+
+        // Show notice in Place::Notice, plus panels in Middle and Top.
+        let notice = sample_panel("Controls: PlayStation");
+        let middle = sample_panel("Settings");
+        let top = sample_panel("Pipelines");
+        show_notice(notice.clone());
+        show(middle.clone());
+        show_at_top(top.clone());
+        assert!(shown());
+        assert_eq!(notice_panel(), Some(notice.clone()));
+        assert_eq!(middle_panel(), Some(middle.clone()));
+
+        // Simulate F9 turning on, refreshing 4 times (250 ms ticks), and turning off.
+        for tick in 0..4 {
+            show_in_corner(sample_panel(&format!("FPS 12{tick}")));
+            assert_eq!(
+                notice_panel(),
+                Some(notice.clone()),
+                "F9 corner refresh must never overwrite Place::Notice"
+            );
+            assert_eq!(middle_panel(), Some(middle.clone()));
+        }
+        hide_corner();
+        assert!(shown(), "hiding F9 must not clear global SHOWN while Notice is active");
+        assert_eq!(
+            notice_panel(),
+            Some(notice.clone()),
+            "hiding F9 must never clear Place::Notice"
+        );
+
+        // Hiding Notice must never disturb Corner, Middle, or Top.
+        show_in_corner(sample_panel("FPS 144"));
+        hide_notice();
+        assert!(notice_panel().is_none());
+        assert_eq!(middle_panel(), Some(middle));
+        assert!(SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire));
+        assert!(SLOTS[Place::Top as usize].shown.load(Ordering::Acquire));
+        assert!(shown());
+
+        clear_all();
+        assert!(!shown());
     }
 }

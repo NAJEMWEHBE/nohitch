@@ -13,7 +13,7 @@
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -232,24 +232,26 @@ pub(super) struct Bindings {
     input_mode: InputMode,
     prompt_profile: PromptProfile,
     profile_indicator: bool,
+    parsed: larp_keymap::ParsedKeymap,
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
     let km = larp_keymap::parse_keymap(file).map_err(|e| e.to_string())?;
     let mut buttons = Vec::new();
-    for (keys, bit) in km.buttons.into_iter().zip(BUTTON_BITS) {
-        buttons.extend(keys.into_iter().map(|vk| (vk, bit)));
+    for (keys, bit) in km.buttons.iter().zip(BUTTON_BITS) {
+        buttons.extend(keys.iter().copied().map(|vk| (vk, bit)));
     }
     Ok(Bindings {
         buttons,
-        axes: km.axes,
+        axes: km.axes.clone(),
         sensitivity: km.sensitivity,
-        sprint: km.sprint,
+        sprint: km.sprint.clone(),
         sprint_mode: km.sprint_mode,
         aim: km.aim,
         input_mode: km.input_mode,
         prompt_profile: km.prompt_profile,
         profile_indicator: km.profile_indicator,
+        parsed: km,
     })
 }
 
@@ -303,9 +305,24 @@ fn global_store() -> Option<&'static Arc<KeymapStore>> {
         .as_ref()
 }
 
+/// Active global `KeymapStore`, if a Keymap path is configured.
+pub(crate) fn active_store() -> Option<&'static Arc<KeymapStore>> {
+    global_store()
+}
+
 /// Current snapshot of the active Keymap (`None` while off).
 fn config() -> Option<Arc<Bindings>> {
     global_store()?.snapshot()
+}
+
+/// Current parsed Keymap snapshot (`None` while off).
+pub(crate) fn parsed_keymap() -> Option<larp_keymap::ParsedKeymap> {
+    config().map(|b| b.parsed.clone())
+}
+
+/// Monotonic revision of the active Keymap store (increments on every reload).
+pub(crate) fn keymap_revision() -> u64 {
+    global_store().map_or(0, |s| s.revision())
 }
 
 /// Current Input Mode (`auto`, `controller`, or `kbm`), read from an atomic with no locks.
@@ -314,13 +331,11 @@ pub(crate) fn input_mode() -> InputMode {
 }
 
 /// Current Prompt Profile (`auto`, `playstation`, `xbox`, or `pc`), read from an atomic.
-#[allow(dead_code)] // Consumed by Tickets 03 and 07.
 pub(crate) fn prompt_profile() -> PromptProfile {
     global_store().map_or(PromptProfile::Auto, |s| s.prompt_profile())
 }
 
 /// Whether the bottom-right Prompt Profile switch notice is enabled.
-#[allow(dead_code)] // Consumed by Ticket 07.
 pub(crate) fn profile_indicator() -> bool {
     global_store().map_or(true, |s| s.profile_indicator())
 }
@@ -677,6 +692,60 @@ impl KeymapSource {
     }
 }
 
+/// Whether F10 may write to the active Keymap (`bindings.ini` in the per-user
+/// state folder) or must stay strictly read-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeymapAccess {
+    /// Active Keymap is the per-user state-folder `bindings.ini` and exists on disk.
+    Writable(PathBuf),
+    /// `LARP_MNK_BINDINGS` points to a player-set or shipped path outside the state folder.
+    ReadOnlyOverride(PathBuf),
+    /// No writable per-user Keymap exists yet.
+    NoKeymap,
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in stripped.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let _ = parts.pop();
+        } else {
+            parts.push(seg);
+        }
+    }
+    let joined = parts.join("\\");
+    if cfg!(windows) {
+        joined.to_ascii_lowercase()
+    } else {
+        joined
+    }
+}
+
+/// Determines F10's write permission for `active_path` given `state_dir`.
+/// F10 writes ONLY when `active_path` is `<state_dir>/bindings.ini` and exists on disk.
+pub(crate) fn keymap_access_for(active_path: Option<&Path>, state_dir: Option<&Path>) -> KeymapAccess {
+    let Some(path) = active_path else {
+        return KeymapAccess::NoKeymap;
+    };
+    if let Some(dir) = state_dir {
+        let per_user = larp_keymap::default_keymap_path(dir);
+        if normalize_path_key(path) == normalize_path_key(&per_user) {
+            return if path.is_file() {
+                KeymapAccess::Writable(path.to_path_buf())
+            } else {
+                KeymapAccess::NoKeymap
+            };
+        }
+    }
+    KeymapAccess::ReadOnlyOverride(path.to_path_buf())
+}
+
 /// Resolves the Keymap path: `LARP_MNK_BINDINGS` if non-empty, else `<state_dir>/bindings.ini`.
 pub(crate) fn resolve_keymap_source(
     env_override: Option<OsString>,
@@ -748,6 +817,7 @@ pub(crate) struct KeymapStore {
     invert_y: AtomicBool,
     menu_mouse: AtomicBool,
     loaded: AtomicBool,
+    revision: AtomicU64,
     publish_runtime: bool,
     last_bytes: Mutex<Option<Vec<u8>>>,
 }
@@ -765,9 +835,23 @@ impl KeymapStore {
             invert_y: AtomicBool::new(false),
             menu_mouse: AtomicBool::new(true),
             loaded: AtomicBool::new(false),
+            revision: AtomicU64::new(0),
             publish_runtime: false,
             last_bytes: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parsed_snapshot(&self) -> Option<larp_keymap::ParsedKeymap> {
+        self.snapshot().map(|b| b.parsed.clone())
     }
 
     /// Enables live publishing of aim settings and `InputMode` gating into
@@ -794,6 +878,7 @@ impl KeymapStore {
                     let next = Arc::new(b);
                     *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
                     self.loaded.store(true, Relaxed);
+                    self.revision.fetch_add(1, Relaxed);
                     *self.last_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
                     if self.publish_runtime {
                         crate::mouselook::apply_keymap_state(aim, kbm_ok);
@@ -1271,5 +1356,39 @@ mod tests {
         assert!(!empty.any());
         assert_eq!(empty, MouseActivity::default());
         forget_buttons();
+    }
+
+    #[test]
+    fn keymap_access_distinguishes_per_user_writable_override_readonly_and_missing() {
+        let state_dir = TempDir::new("access-state");
+        let custom_dir = TempDir::new("access-custom");
+        let user_keymap = state_dir.join("bindings.ini");
+        let custom_keymap = custom_dir.join("bindings.ini");
+
+        // Missing per-user keymap -> NoKeymap (read-only).
+        assert_eq!(
+            keymap_access_for(Some(&user_keymap), Some(&state_dir)),
+            KeymapAccess::NoKeymap
+        );
+        assert_eq!(keymap_access_for(None, Some(&state_dir)), KeymapAccess::NoKeymap);
+
+        // Existing per-user keymap -> Writable (even if passed via LARP_MNK_BINDINGS by Deck).
+        fs::write(&user_keymap, "A = Enter\n").unwrap();
+        assert_eq!(
+            keymap_access_for(Some(&user_keymap), Some(&state_dir)),
+            KeymapAccess::Writable(user_keymap.clone())
+        );
+
+        // Custom override path in a different folder -> ReadOnlyOverride.
+        fs::write(&custom_keymap, "A = Space\n").unwrap();
+        assert_eq!(
+            keymap_access_for(Some(&custom_keymap), Some(&state_dir)),
+            KeymapAccess::ReadOnlyOverride(custom_keymap.clone())
+        );
+        // No state dir + custom override -> ReadOnlyOverride.
+        assert_eq!(
+            keymap_access_for(Some(&custom_keymap), None),
+            KeymapAccess::ReadOnlyOverride(custom_keymap)
+        );
     }
 }
