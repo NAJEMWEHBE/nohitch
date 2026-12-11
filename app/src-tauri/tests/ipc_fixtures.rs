@@ -11,6 +11,7 @@
 
 use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
+use nohitch_control_deck_lib::nvidia_files::NvidiaFilesStatus;
 use nohitch_control_deck_lib::{
     ClearCacheResult, HostProbeReport, SaveProfileResult, StallEnvelope, TelemetryEnvelope,
     HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
@@ -137,6 +138,14 @@ fn save_profile_result() -> SaveProfileResult {
     }
 }
 
+fn nvidia_files_status() -> NvidiaFilesStatus {
+    NvidiaFilesStatus {
+        ready: false,
+        folder: format!(r"{STATE_DIR}\streamline"),
+        missing: vec!["sl.interposer.dll".into()],
+    }
+}
+
 fn pretty<T: Serialize>(value: &T) -> String {
     let mut text = serde_json::to_string_pretty(value).expect("sample serializes");
     text.push('\n');
@@ -153,6 +162,7 @@ fn samples() -> Vec<(&'static str, String)> {
         ("LaunchOutcome", pretty(&launch_outcome())),
         ("ClearCacheResult", pretty(&clear_cache_result())),
         ("SaveProfileResult", pretty(&save_profile_result())),
+        ("NvidiaFilesStatus", pretty(&nvidia_files_status())),
     ]
 }
 

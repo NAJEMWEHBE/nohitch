@@ -48,6 +48,7 @@ export const DECK_PRESENT_MODES = Object.freeze([
   "vsync",
   "tearing_vrr",
   "frame_gen_dlss_g",
+  "frame_gen_fsr",
   "mailbox",
   "immediate",
   "unknown",

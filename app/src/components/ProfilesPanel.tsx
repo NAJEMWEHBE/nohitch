@@ -288,11 +288,14 @@ export function ProfilesPanel({
     { id: 'xess', label: 'XeSS (no Runtime support yet)', supported: true },
   ];
 
-  // Only DLSS Frame Gen reaches the Runtime; the other modes have no Runtime knob.
+  // Only the two frame generators reach the Runtime; the other modes have no Runtime knob.
+  // DLSS Frame Gen needs an RTX 40 or 50 card and NVIDIA's files (Auto-Detect fetches them);
+  // FSR Frame Gen runs on any card.
   const presentModes: { id: PresentMode; label: string; supported: boolean }[] = [
     { id: 'tearing_vrr', label: 'VRR Tearing (no Runtime support yet)', supported: true },
     { id: 'vsync', label: 'VSync (no Runtime support yet)', supported: true },
     { id: 'frame_gen_dlss_g', label: 'DLSS Frame Gen', supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'frame_gen_fsr', label: 'FSR Frame Gen', supported: true },
     { id: 'mailbox', label: 'Mailbox (no Runtime support yet)', supported: true },
   ];
 
@@ -366,7 +369,7 @@ export function ProfilesPanel({
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--kd-kerosene)' }}>
-              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS Frame Gen,
+              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS or FSR Frame Gen,
               target FPS, sub-render workers and the compile-worker cap. No Runtime support yet:
               DLSS RR, XeSS, the other present modes, commit reserve, Precision Guard and VRAM shield
               (saved, not sent).
