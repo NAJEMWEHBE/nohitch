@@ -1,0 +1,302 @@
+{
+  "about": "Launch settings -> environment the Runtime gets. Read by app/tests/launchEnv.test.ts (the Deck's preview) and by app/src-tauri/src/launcher.rs tests (what is really sent), so both stay the same. 'env' is the exact ordered list after NOHITCH_STATE_DIR; 'unset' is every Deck-owned LARP_* variable removed from the child's environment; each 'warnings' entry must appear in exactly one warning, and the warning count must match.",
+  "cases": [
+    {
+      "name": "telemetry only: every Deck-owned Runtime variable is removed",
+      "settings": { "telemetry": false },
+      "env": [["NOHITCH_TELEMETRY", "0"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "full DLSS profile with frame generation and DRED always on",
+      "settings": {
+        "telemetry": true,
+        "pipelineWorkers": 8,
+        "targetFps": 120,
+        "upscalerMode": "dlss_sr",
+        "upscalerQuality": "quality",
+        "presentMode": "frame_gen_dlss_g",
+        "subrenderWorkers": 6,
+        "dredAlwaysOn": true
+      },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PIPELINE_WORKERS", "8"],
+        ["LARP_FRAME_RATE", "120"],
+        ["LARP_UPSCALER", "dlss"],
+        ["LARP_UPSCALER_SCALE", "0.6667"],
+        ["LARP_FRAME_GENERATION", "2x"],
+        ["LARP_FRAME_GENERATOR", "dlss"],
+        ["LARP_SUBRENDER_WORKERS", "6"],
+        ["LARP_D3D12_DRED", "1"]
+      ],
+      "unset": [],
+      "warnings": []
+    },
+    {
+      "name": "native means off; no scale and no frame generation without an upscaler; DRED off is unset",
+      "settings": {
+        "telemetry": true,
+        "pipelineWorkers": 6,
+        "targetFps": 60,
+        "upscalerMode": "native",
+        "upscalerQuality": "quality",
+        "presentMode": "tearing_vrr",
+        "subrenderWorkers": 5,
+        "dredAlwaysOn": false
+      },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PIPELINE_WORKERS", "6"],
+        ["LARP_FRAME_RATE", "60"],
+        ["LARP_UPSCALER", "off"],
+        ["LARP_SUBRENDER_WORKERS", "5"]
+      ],
+      "unset": ["LARP_UPSCALER_SCALE", "LARP_FRAME_GENERATION", "LARP_FRAME_GENERATOR", "LARP_D3D12_DRED"],
+      "warnings": []
+    },
+    {
+      "name": "FSR with every quality tier mapping: balanced",
+      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "balanced", "presentMode": "vsync" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "fsr"],
+        ["LARP_UPSCALER_SCALE", "0.58"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "quality tier: performance",
+      "settings": { "telemetry": true, "upscalerMode": "dlss_sr", "upscalerQuality": "performance" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "dlss"],
+        ["LARP_UPSCALER_SCALE", "0.5"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "quality tier: native AA renders at the full output size",
+      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "native_aa" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "fsr"],
+        ["LARP_UPSCALER_SCALE", "1.0"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "XeSS is refused: no upscaler, no scale, no frame generation",
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "xess",
+        "upscalerQuality": "quality",
+        "presentMode": "frame_gen_dlss_g"
+      },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["XeSS", "Frame Generation needs DLSS or FSR"]
+    },
+    {
+      "name": "DLSS Ray Reconstruction is refused",
+      "settings": { "telemetry": true, "upscalerMode": "dlss_rr" },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Ray Reconstruction"]
+    },
+    {
+      "name": "frame generation with native rendering is refused",
+      "settings": { "telemetry": true, "upscalerMode": "native", "presentMode": "frame_gen_dlss_g" },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "off"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Frame Generation needs DLSS or FSR"]
+    },
+    {
+      "name": "compile workers are held to the Runtime's 1 to 24",
+      "settings": { "telemetry": true, "pipelineWorkers": 9999 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PIPELINE_WORKERS", "24"]
+      ],
+      "unset": [
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["held to 24"]
+    },
+    {
+      "name": "compile workers of zero are held to 1",
+      "settings": { "telemetry": true, "pipelineWorkers": 0 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PIPELINE_WORKERS", "1"]
+      ],
+      "unset": [
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["held to 1"]
+    },
+    {
+      "name": "bad numbers are never passed",
+      "settings": {
+        "telemetry": true,
+        "pipelineWorkers": 2.5,
+        "targetFps": 0,
+        "subrenderWorkers": 4,
+        "upscalerMode": "dlss_sr",
+        "upscalerQuality": "ultra"
+      },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_UPSCALER", "dlss"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Compile workers 2.5", "Target FPS 0", "Sub-render workers 4", "Upscaler quality ultra"]
+    },
+    {
+      "name": "frame rate above 1000 and sub-render above 8 are refused",
+      "settings": { "telemetry": true, "targetFps": 1001, "subrenderWorkers": 9 },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Target FPS 1001", "Sub-render workers 9"]
+    },
+    {
+      "name": "unknown upscaler and present modes are refused",
+      "settings": { "telemetry": true, "upscalerMode": "unknown", "presentMode": "triple_buffer" },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Upscaler mode unknown", "Present mode triple_buffer"]
+    },
+    {
+      "name": "a tiny fraction of a worker is not a whole number",
+      "settings": { "telemetry": true, "pipelineWorkers": 1e-17 },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["is not a whole number; LARP_PIPELINE_WORKERS not sent."]
+    },
+    {
+      "name": "a quality named like a built-in object key has no scale",
+      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "constructor" },
+      "env": [["NOHITCH_TELEMETRY", "1"], ["LARP_UPSCALER", "fsr"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Upscaler quality constructor has no Runtime scale; LARP_UPSCALER_SCALE not sent."]
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="NoHitch Logo">
+  <defs>
+    <linearGradient id="nh-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#14171C"/>
+      <stop offset="100%" stop-color="#0B0C0D"/>
+    </linearGradient>
+    <linearGradient id="nh-amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Chassis -->
+  <rect x="4" y="4" width="120" height="120" rx="20" fill="url(#nh-bg)" stroke="#2A2F36" stroke-width="2"/>
+  <rect x="10" y="10" width="108" height="108" rx="15" fill="none" stroke="#1E2229" stroke-width="1"/>
+
+  <!-- Subtle Pit-Wall Grid -->
+  <g stroke="#1C2026" stroke-width="1">
+    <line x1="20" y1="42" x2="108" y2="42"/>
+    <line x1="20" y1="64" x2="108" y2="64"/>
+    <line x1="20" y1="86" x2="108" y2="86"/>
+    <line x1="42" y1="20" x2="42" y2="108"/>
+    <line x1="64" y1="20" x2="64" y2="108"/>
+    <line x1="86" y1="20" x2="86" y2="108"/>
+  </g>
+
+  <!-- Ghosted Stutter Spike (eliminated hitch) -->
+  <path d="M 18 64 L 46 64 L 54 24 L 64 96 L 73 40 L 80 64 L 110 64"
+        fill="none" stroke="#EF4444" stroke-opacity="0.28" stroke-width="2.5"
+        stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+
+  <!-- Geometric Architectural "N" Mark -->
+  <path d="M 32 94 L 32 34 L 45 34 L 83 78 L 83 34 L 96 34 L 96 94 L 83 94 L 45 50 L 45 94 Z"
+        fill="#F3F4F6"/>
+
+  <!-- Locked Zero-Hitch Signal Amber Rail -->
+  <rect x="14" y="59.5" width="100" height="9" rx="4.5" fill="#0B0C0D"/>
+  <rect x="18" y="61.5" width="92" height="5" rx="2.5" fill="url(#nh-amber)"/>
+  <circle cx="18" cy="64" r="4" fill="#F59E0B"/>
+  <circle cx="110" cy="64" r="4" fill="#22C55E"/>
+
+  <!-- Corner Precision Ticks -->
+  <path d="M 20 26 L 20 20 L 26 20" fill="none" stroke="#F59E0B" stroke-width="2" stroke-linecap="square"/>
+  <path d="M 102 108 L 108 108 L 108 102" fill="none" stroke="#343A44" stroke-width="2" stroke-linecap="square"/>
+</svg>
