@@ -283,6 +283,15 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The performance overlay's keys (`larp_gpu::overlay::hud`, Right Shift +
+/// F12 and + F11 unless `LARP_OVERLAY_KEYS` names others): the window's
+/// procedure acts on them, and the title is not given them while held
+/// (nothing allocated).
+fn overlay_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    larp_gpu::overlay::hud::leave_out_taken(&mut keys, |k| k.virtual_key);
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -670,7 +679,7 @@ impl Hub {
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(overlay_keys(keys))));
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
         self.deliver(events);

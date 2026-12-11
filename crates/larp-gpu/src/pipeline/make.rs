@@ -571,6 +571,12 @@ pub(crate) fn title_stood() -> [u64; 4] {
     std::array::from_fn(|i| STOOD[i].swap(0, Ordering::Relaxed))
 }
 
+/// The microseconds of [`STOOD`] as they stand, not taken (the performance
+/// overlay's look at each frame; the frame line takes them to 0).
+pub(crate) fn stood_us_now() -> u64 {
+    STOOD[1].load(Ordering::Relaxed)
+}
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
@@ -1435,6 +1441,24 @@ pub fn wait_until_all_made() {
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
+/// [`FINISHED`] (the performance overlay's rate of making).
+pub(crate) fn finished_total() -> u64 {
+    FINISHED.load(Ordering::Relaxed)
+}
+
+/// When the queue last emptied: microseconds after [`EPOCH`], and one (0:
+/// never).
+static EMPTIED_AT: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// When the queue last emptied, its last pipeline made (the performance
+/// overlay's shader line holds from then).
+pub(crate) fn emptied_at() -> Option<Instant> {
+    let at = EMPTIED_AT.load(Ordering::Relaxed);
+    let epoch = EPOCH.get()?;
+    (at != 0).then(|| *epoch + Duration::from_micros(at - 1))
+}
+
 /// One left the queue made.
 fn finished_pending(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -1443,6 +1467,8 @@ fn finished_pending(p: &Pending) {
         ESSENTIAL_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let epoch = EPOCH.get_or_init(Instant::now);
+        EMPTIED_AT.store(epoch.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
         say_drained();
     }
 }

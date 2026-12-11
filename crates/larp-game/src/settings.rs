@@ -249,6 +249,20 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
+    // The performance overlay (`larp_gpu::overlay::hud`) is set by
+    // variables read once at start, not offered in this menu (the Control
+    // Deck sends the first three; Right Shift + F12 and + F11 change the
+    // level in the game):
+    // - LARP_OVERLAY: off, fps (unset: fps), simple, detailed, or
+    //   custom:<items> from fps, frametime, low1, shaders, graph, cpu, gpu,
+    //   draws, pipelines, stall, vram, upscaler, framegen, cost.
+    // - LARP_OVERLAY_POS: top-left (unset), top-right, bottom-left,
+    //   bottom-right.
+    // - LARP_OVERLAY_SCALE: auto (unset: 100 to 1080 lines, 150 at 1440,
+    //   200 at 4K), 100, 125, 150, 200; 125 draws as 150 (whole pixels).
+    // - LARP_OVERLAY_KEYS: the toggle's and the cycle's keys,
+    //   "rshift+f12,rshift+f11" unset; a modifier names its side.
+    // Its colours are against the frame-rate cap below.
     // Under DLSS, how the title's FidelityFX values reach DLSS can be
     // changed for an A/B in the game by variables read once at start,
     // not offered in the menu (`larp_gpu::dlss` `Feed`); unset, each is as
