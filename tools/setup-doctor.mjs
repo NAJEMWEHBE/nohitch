@@ -199,9 +199,10 @@ function defaultSystem32Dir() {
 }
 
 // The Runtime's real shader cache (runtime-contract.mjs): LARP_CACHE_DIR,
-// else %LOCALAPPDATA%\larp\cache.
+// else %LOCALAPPDATA%\larp\cache; null when the Runtime could not resolve one
+// either (never a temp-folder stand-in).
 function defaultCacheDir(env = process.env) {
-  return resolveCacheDir(env) ?? path.join(os.tmpdir(), 'larp', 'cache');
+  return resolveCacheDir(env);
 }
 
 function normalizeProcessName(name) {
@@ -320,19 +321,27 @@ function probeFolderSafetyOnDisk(targetDir) {
   };
 }
 
-export function createWindowsProbes() {
+// The GPU and process probes return null when the PowerShell batch failed or
+// timed out, and a list (maybe empty) when it ran, so a failed probe is never
+// read as "no GPU" or "no overlays".
+export function createWindowsProbes({
+  platform = process.platform,
+  runBatch = runWindowsTelemetryBatch,
+} = {}) {
   let cachedBatch = undefined;
+  let batchFailed = false;
 
   function getBatch() {
     if (cachedBatch !== undefined) return cachedBatch;
-    if (process.platform !== 'win32') {
+    if (platform !== 'win32') {
       cachedBatch = null;
       return cachedBatch;
     }
     try {
-      cachedBatch = runWindowsTelemetryBatch();
+      cachedBatch = runBatch();
     } catch {
       cachedBatch = null;
+      batchFailed = true;
     }
     return cachedBatch;
   }
@@ -384,6 +393,7 @@ export function createWindowsProbes() {
 
     getRunningProcesses() {
       const batch = getBatch();
+      if (batchFailed) return null;
       if (!batch?.processes) return [];
       const list = Array.isArray(batch.processes) ? batch.processes : [batch.processes];
       return list.filter((p) => p && typeof p.name === 'string');
@@ -404,6 +414,7 @@ export function createWindowsProbes() {
 
     getGpuAdapters() {
       const batch = getBatch();
+      if (batchFailed) return null;
       if (!batch?.gpus) return [];
       const list = Array.isArray(batch.gpus) ? batch.gpus : [batch.gpus];
       return list
@@ -505,6 +516,13 @@ export function checkPagefileCommit(probes, options = {}) {
         ? roundTo(Math.max(0, commitLimitGiB - ramGiB), 1)
         : null;
 
+  // Thresholds compare the unrounded figures (15.97 GiB is under 16); the
+  // rounded ones are only for display.
+  const commitLimitExactGiB =
+    typeof mem.commitLimitBytes === 'number' ? mem.commitLimitBytes / GIB : null;
+  const freeCommitExactGiB =
+    typeof mem.freeCommitBytes === 'number' ? mem.freeCommitBytes / GIB : null;
+
   const isSixteenGbClass = ramGiB != null && ramGiB <= 18;
   const details = {
     ramGiB,
@@ -526,7 +544,7 @@ export function checkPagefileCommit(probes, options = {}) {
     };
   }
 
-  if (commitLimitGiB < minBlocking) {
+  if (commitLimitExactGiB < minBlocking) {
     return {
       id: 'pagefile-commit',
       name: 'Windows Pagefile & Commit Headroom',
@@ -537,7 +555,7 @@ export function checkPagefileCommit(probes, options = {}) {
     };
   }
 
-  if (commitLimitGiB < minRecommended) {
+  if (commitLimitExactGiB < minRecommended) {
     const ramNote = isSixteenGbClass
       ? `16 GB-class PC (${ramGiB} GiB RAM)`
       : `${ramGiB ?? '?'} GiB RAM PC`;
@@ -551,7 +569,7 @@ export function checkPagefileCommit(probes, options = {}) {
     };
   }
 
-  if (freeCommitGiB != null && freeCommitGiB < minFree) {
+  if (freeCommitExactGiB != null && freeCommitExactGiB < minFree) {
     return {
       id: 'pagefile-commit',
       name: 'Windows Pagefile & Commit Headroom',
@@ -588,7 +606,10 @@ export function checkHookOverlayConflicts(probes, options = {}) {
     }
   }
 
-  const processes = probes.getRunningProcesses() || [];
+  // null: the process probe failed, so "no overlay" is unknown, not proven.
+  const processList = probes.getRunningProcesses();
+  const processesUnread = processList === null;
+  const processes = processList || [];
   const conflictingProcesses = [];
   const advisoryProcesses = [];
 
@@ -643,6 +664,7 @@ export function checkHookOverlayConflicts(probes, options = {}) {
     hookFilesFound,
     conflictingProcesses,
     advisoryProcesses,
+    processesUnread,
   };
 
   if (hookFilesFound.length > 0 || conflictingProcesses.length > 0) {
@@ -667,21 +689,23 @@ export function checkHookOverlayConflicts(probes, options = {}) {
       normalizeProcessName(p.name).startsWith('obs'),
     );
 
+    // The probe sees only that OBS is running, not its capture mode, so the only
+    // advice that clears the warning is to close OBS.
     if (hasFiles && (hasOldRtss || hasObs || conflictingProcesses.length > 0)) {
       fix =
-        'Move ReShade or hook DLL files out of the game folder and close or update conflicting overlays like old RTSS or OBS Game Capture before launching.';
+        'Move ReShade or hook DLL files out of the game folder and close or update conflicting overlays like old RTSS, and close OBS, before launching.';
     } else if (hasFiles) {
       fix =
         'Move the detected ReShade or proxy hook DLL files out of the game folder to a backup folder before launching.';
     } else if (hasOldRtss && hasObs) {
       fix =
-        'Update RivaTuner (RTSS) to version 7.3.6 or newer and switch OBS from Game Capture to Window or Display Capture.';
+        'Update RivaTuner (RTSS) to version 7.3.6 or newer and close OBS Studio before launching.';
     } else if (hasOldRtss) {
       fix =
         'Update RivaTuner Statistics Server (RTSS) to version 7.3.6 or newer, or close it while launching.';
     } else if (hasObs) {
       fix =
-        'Switch OBS Studio from Game Capture to Window or Display Capture, or close OBS while testing launch.';
+        'Close OBS Studio before launching, since this check flags OBS whenever it is running.';
     } else {
       fix = 'Close conflicting third-party overlay injectors before launching.';
     }
@@ -692,6 +716,17 @@ export function checkHookOverlayConflicts(probes, options = {}) {
       status: STATUS.FIX_NEEDED,
       summary: `Detected ${parts.join(' and ')}.`,
       fix,
+      details,
+    };
+  }
+
+  if (processesUnread) {
+    return {
+      id: 'hook-overlay-conflicts',
+      name: 'Conflicting Hook & Overlay Detector',
+      status: STATUS.FIX_NEEDED,
+      summary: 'No hook DLLs in the working folder, but Windows could not read the running processes, so overlays were not checked.',
+      fix: 'Run Setup Doctor again; if it keeps failing, close other heavy apps so the Windows probe can finish.',
       details,
     };
   }
@@ -772,8 +807,24 @@ export function checkDisplayAndHags(probes, options = {}) {
   };
 }
 
+// The check probes only the shader cache folder. The save folder is not read
+// here, so neither the name nor a summary claims anything about it.
+const CACHE_CHECK_NAME = 'Shader Cache Folder Safety';
+const SAVE_NOT_CHECKED = 'the save folder is not checked here.';
+
 export function checkCacheAndSaveSafety(probes, options = {}) {
   const cacheDir = options.cacheDir || defaultCacheDir(options.env);
+  if (!cacheDir) {
+    // The Runtime itself stops here ("set LARP_CACHE_DIR and LARP_DATA_DIR").
+    return {
+      id: 'cache-save-safety',
+      name: CACHE_CHECK_NAME,
+      status: STATUS.BLOCKED,
+      summary: 'The Runtime cannot find its shader cache: LARP_CACHE_DIR is not set and neither are LOCALAPPDATA, XDG_CACHE_HOME or HOME.',
+      fix: 'Set LARP_CACHE_DIR (and LARP_DATA_DIR) to folders on a local SSD, or pass --cache-dir, then run Setup Doctor again.',
+      details: { cacheDir: null, writable: false, freeGiB: null },
+    };
+  }
   const layout = shaderCacheLayout(cacheDir);
   const minBlockingGiB =
     options.minFreeDiskBlockingGiB ?? DEFAULT_THRESHOLDS.minFreeDiskBlockingGiB;
@@ -805,10 +856,10 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
   if (!probeResult.writable) {
     return {
       id: 'cache-save-safety',
-      name: 'Shader Cache & Save Folder Safety',
+      name: CACHE_CHECK_NAME,
       status: STATUS.BLOCKED,
-      summary: 'Shader cache and save folder is not writable.',
-      fix: 'Point the shader cache and save folder to a normal local folder you own on an SSD, outside Program Files and Windows.',
+      summary: 'Shader cache folder is not writable.',
+      fix: 'Point the shader cache (LARP_CACHE_DIR) to a normal local folder you own on an SSD, outside Program Files and Windows.',
       details,
     };
   }
@@ -816,7 +867,7 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
   if (freeExactGiB != null && freeExactGiB < minBlockingGiB) {
     return {
       id: 'cache-save-safety',
-      name: 'Shader Cache & Save Folder Safety',
+      name: CACHE_CHECK_NAME,
       status: STATUS.BLOCKED,
       summary: `Cache drive has only ${freeGiB} GiB free (minimum ${minBlockingGiB} GiB required).`,
       fix: `Free at least ${minRecommendedGiB} GiB of disk space on the cache drive or move the shader cache folder to another SSD.`,
@@ -827,10 +878,10 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
   if (!isolation.isolated) {
     return {
       id: 'cache-save-safety',
-      name: 'Shader Cache & Save Folder Safety',
+      name: CACHE_CHECK_NAME,
       status: STATUS.FIX_NEEDED,
       summary: isolation.message,
-      fix: 'Move your shader cache and save folder to a dedicated local folder outside OneDrive, Program Files, and drive roots.',
+      fix: 'Move your shader cache to a dedicated local folder outside OneDrive, Program Files, and drive roots.',
       details,
     };
   }
@@ -838,7 +889,7 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
   if (freeExactGiB != null && freeExactGiB < minRecommendedGiB) {
     return {
       id: 'cache-save-safety',
-      name: 'Shader Cache & Save Folder Safety',
+      name: CACHE_CHECK_NAME,
       status: STATUS.FIX_NEEDED,
       summary: `Cache drive has ${freeGiB} GiB free (recommended ${minRecommendedGiB} GiB+ for shader caches).`,
       fix: `Free at least ${minRecommendedGiB} GiB of disk space on your cache drive so shader caches never truncate.`,
@@ -846,12 +897,22 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
     };
   }
 
-  const spaceText = freeGiB != null ? `${freeGiB} GiB free` : 'disk space available';
+  if (freeGiB == null) {
+    return {
+      id: 'cache-save-safety',
+      name: CACHE_CHECK_NAME,
+      status: STATUS.FIX_NEEDED,
+      summary: `Shader cache folder is writable and outside synced and system folders, but its free space could not be measured; ${SAVE_NOT_CHECKED}`,
+      fix: `Check that the cache drive has at least ${minRecommendedGiB} GiB of free space before launching.`,
+      details,
+    };
+  }
+
   return {
     id: 'cache-save-safety',
-    name: 'Shader Cache & Save Folder Safety',
+    name: CACHE_CHECK_NAME,
     status: STATUS.PASS,
-    summary: `Shader cache and save folder is writable, isolated, and has ${spaceText}.`,
+    summary: `Shader cache folder is writable, outside synced and system folders, and has ${freeGiB} GiB free; ${SAVE_NOT_CHECKED}`,
     fix: null,
     details,
   };
@@ -863,7 +924,19 @@ export function checkGpuAndDriverAge(probes, options = {}) {
   const criticalAgeDays =
     options.criticalDriverAgeDays ?? DEFAULT_THRESHOLDS.criticalDriverAgeDays;
 
-  const adapters = probes.getGpuAdapters() || [];
+  const adapterList = probes.getGpuAdapters();
+  if (adapterList === null) {
+    // The probe failed or timed out: that says nothing about the GPU or its driver.
+    return {
+      id: 'gpu-driver',
+      name: 'GPU Adapter & Driver Age',
+      status: STATUS.FIX_NEEDED,
+      summary: 'Windows could not read the graphics adapters (the probe failed or timed out), so the GPU and driver were not checked.',
+      fix: 'Run Setup Doctor again; if it keeps failing, close other heavy apps so the Windows probe can finish.',
+      details: { adapterCount: null, primaryAdapter: null, probeFailed: true },
+    };
+  }
+  const adapters = adapterList || [];
   const primary = selectPrimaryGpu(adapters);
 
   if (!primary) {
@@ -1048,18 +1121,31 @@ export function parseCliArgs(argv) {
     help: false,
   };
 
+  // A folder flag needs a value; another option after it (or nothing) is a usage
+  // error, never a folder named "--json".
+  const folderValue = (i, flag) => {
+    const value = argv[i + 1];
+    if (value === undefined || value === '' || value.startsWith('--') || value === '-h') {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return value;
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--json') {
       args.json = true;
     } else if (token === '--dlss-g' || token === '--require-dlss-g') {
       args.dlssGRequested = true;
-    } else if (token === '--work-dir' && i + 1 < argv.length) {
-      args.workingDir = argv[++i];
-    } else if (token === '--cache-dir' && i + 1 < argv.length) {
-      args.cacheDir = argv[++i];
-    } else if (token === '--system32' && i + 1 < argv.length) {
-      args.system32Dir = argv[++i];
+    } else if (token === '--work-dir') {
+      args.workingDir = folderValue(i, token);
+      i += 1;
+    } else if (token === '--cache-dir') {
+      args.cacheDir = folderValue(i, token);
+      i += 1;
+    } else if (token === '--system32') {
+      args.system32Dir = folderValue(i, token);
+      i += 1;
     } else if (token === '--help' || token === '-h') {
       args.help = true;
     }
@@ -1068,15 +1154,24 @@ export function parseCliArgs(argv) {
   return args;
 }
 
-export function main(argv = process.argv.slice(2), io = { stdout: process.stdout }) {
-  const parsed = parseCliArgs(argv);
+// A usage error exits 3, apart from the three check verdicts (0, 1, 2).
+export const USAGE_ERROR_EXIT_CODE = 3;
+
+export function main(argv = process.argv.slice(2), io = { stdout: process.stdout, stderr: process.stderr }) {
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+  } catch (err) {
+    (io.stderr ?? process.stderr).write(`Usage error: ${err.message}. Run with --help for options.\n`);
+    return USAGE_ERROR_EXIT_CODE;
+  }
   if (parsed.help) {
     io.stdout.write(
       [
         'NoHitch 1-Click Setup Doctor',
         'Usage: node setup-doctor.mjs [--json] [--dlss-g] [--work-dir <dir>] [--cache-dir <dir>] [--system32 <dir>]',
         '--cache-dir defaults to the Runtime shader cache: LARP_CACHE_DIR, else %LOCALAPPDATA%\\larp\\cache.',
-        'Exit codes: 0 = PASS, 1 = FIX NEEDED, 2 = BLOCKED',
+        'Exit codes: 0 = PASS, 1 = FIX NEEDED, 2 = BLOCKED, 3 = usage error',
         '',
       ].join('\n'),
     );
