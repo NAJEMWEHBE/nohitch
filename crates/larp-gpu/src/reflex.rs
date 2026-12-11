@@ -200,8 +200,13 @@ pub fn set(mode: Mode) {
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
-    if GIVEN.load(Relaxed) != wanted {
-        return "Given to the driver at the title's next frame.".to_owned();
+    let expected = if crate::streamline::active() {
+        effective_streamline_mode(wanted, DLSSG_NEEDS_REFLEX.load(Relaxed))
+    } else {
+        wanted
+    };
+    if let Some(said) = pending_or_forced(wanted, GIVEN.load(Relaxed), expected) {
+        return said;
     }
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
@@ -584,6 +589,18 @@ pub(crate) const fn effective_streamline_mode(wanted: u8, dlssg_on: bool) -> u8 
     }
 }
 
+/// The menu's line while the mode given differs from the one `expected`
+/// (not given yet), or while DLSS-G holds an asked-for Off at On.
+fn pending_or_forced(wanted: u8, given: u8, expected: u8) -> Option<String> {
+    if given != expected {
+        Some("Given to the driver at the title's next frame.".to_owned())
+    } else if expected != wanted {
+        Some("On while DLSS frame generation runs (it needs Reflex).".to_owned())
+    } else {
+        None
+    }
+}
+
 /// Ensures presented frame numbers are strictly monotonic even when ticked
 /// and unticked frames mix (Streamline's present-side tracking breaks if a
 /// presented frame index repeats or goes backwards).
@@ -625,6 +642,21 @@ mod tests {
         assert_eq!(effective_streamline_mode(Mode::Off as u8, true), Mode::On as u8);
         assert_eq!(effective_streamline_mode(Mode::On as u8, true), Mode::On as u8);
         assert_eq!(effective_streamline_mode(Mode::Boost as u8, true), Mode::Boost as u8);
+    }
+
+    #[test]
+    fn the_menu_says_reflex_is_held_on_for_dlss_g_instead_of_pending() {
+        let (off, on) = (Mode::Off as u8, Mode::On as u8);
+        // Off asked, DLSS-G forced On and it was given: not "pending".
+        assert_eq!(pending_or_forced(off, on, on).as_deref(), Some("On while DLSS frame generation runs (it needs Reflex)."));
+        // Off asked and given, nothing forced: nothing to say here.
+        assert_eq!(pending_or_forced(off, off, off), None);
+        // Not yet given: pending.
+        assert_eq!(
+            pending_or_forced(on, Mode::Off as u8, on).as_deref(),
+            Some("Given to the driver at the title's next frame.")
+        );
+        assert_eq!(pending_or_forced(off, off, on).as_deref(), Some("Given to the driver at the title's next frame."));
     }
 
     #[test]
