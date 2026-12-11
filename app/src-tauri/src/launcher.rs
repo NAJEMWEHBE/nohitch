@@ -18,7 +18,35 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Identity of a live Runtime process: OS PID and process creation time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveRuntimeProcess {
+    pub pid: u32,
+    pub started_at: SystemTime,
+}
+
+/// 100-ns ticks between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+
+/// Converts a Win32 `FILETIME` (`dwLowDateTime`, `dwHighDateTime`) into a `SystemTime`.
+pub fn filetime_to_system_time(low: u32, high: u32) -> Option<SystemTime> {
+    let ticks = ((high as u64) << 32) | (low as u64);
+    let unix_ticks = ticks.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+    let secs = unix_ticks / 10_000_000;
+    let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
+/// Converts a `SystemTime` (at or after Unix epoch) into Win32 `FILETIME` parts `(low, high)`.
+pub fn system_time_to_filetime(time: SystemTime) -> Option<(u32, u32)> {
+    let dur = time.duration_since(UNIX_EPOCH).ok()?;
+    let ticks = WINDOWS_TO_UNIX_EPOCH_TICKS
+        .checked_add(dur.as_secs().checked_mul(10_000_000)?)?
+        .checked_add((dur.subsec_nanos() / 100) as u64)?;
+    Some((ticks as u32, (ticks >> 32) as u32))
+}
 
 /// File name of the Runtime binary, expected beside the Control Deck exe.
 pub const RUNTIME_EXE_NAME: &str = "nohitch-runtime.exe";
@@ -489,14 +517,20 @@ mod job {
 /// finds every process of an earlier launch, and nothing else.
 #[cfg(windows)]
 mod scan {
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+    use std::process::Child;
+    use std::time::SystemTime;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        TerminateProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
     /// An open handle to a found Runtime process.
@@ -508,12 +542,36 @@ mod scan {
     // SAFETY: a process handle is a kernel object handle, usable from any thread.
     unsafe impl Send for Found {}
 
+    /// Queries the kernel process creation time (`GetProcessTimes`) for an open handle.
+    pub fn creation_time_for_handle(handle: HANDLE) -> Option<SystemTime> {
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `handle` is an open process handle with query rights; out-pointers are valid.
+        let ok = unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        };
+        if ok == 0 {
+            return None;
+        }
+        super::filetime_to_system_time(creation.dwLowDateTime, creation.dwHighDateTime)
+    }
+
+    pub fn child_started_at(child: &Child) -> Option<SystemTime> {
+        creation_time_for_handle(child.as_raw_handle() as HANDLE)
+    }
+
     impl Found {
         pub fn alive(&self) -> bool {
             let mut code = 0u32;
             // SAFETY: the handle is open and has query rights.
             let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) };
             ok != 0 && code == STILL_ACTIVE as u32
+        }
+
+        pub fn started_at(&self) -> Option<SystemTime> {
+            creation_time_for_handle(self.handle)
         }
 
         pub fn terminate(&self, exit_code: u32) {
@@ -595,11 +653,62 @@ mod scan {
         }
         out
     }
+
+    /// Lists every live process matching `exe_name` (case-insensitive) with its OS creation time
+    /// via Win32 ToolHelp + `GetProcessTimes`. Does not spawn any subprocess and opens only
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`.
+    pub fn find_processes_by_name(exe_name: &str) -> Vec<super::ActiveRuntimeProcess> {
+        let want_name = exe_name.trim().to_lowercase();
+        if want_name.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        // SAFETY: plain ToolHelp snapshot calls on handles we own and close before returning.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut ok = Process32FirstW(snap, &mut e);
+            while ok != 0 {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                if String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase() == want_name {
+                    let pid = e.th32ProcessID;
+                    if pid > 0 {
+                        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                        if !handle.is_null() {
+                            let mut code = 0u32;
+                            let alive = GetExitCodeProcess(handle, &mut code) != 0
+                                && code == STILL_ACTIVE as u32;
+                            let started_at = if alive {
+                                creation_time_for_handle(handle)
+                            } else {
+                                None
+                            };
+                            CloseHandle(handle);
+                            if let Some(started_at) = started_at {
+                                out.push(super::ActiveRuntimeProcess { pid, started_at });
+                            }
+                        }
+                    }
+                }
+                ok = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
 }
 
 #[cfg(not(windows))]
 mod scan {
     use std::path::Path;
+    use std::process::Child;
+    use std::time::SystemTime;
 
     pub type RawProcess = ();
 
@@ -608,9 +717,16 @@ mod scan {
         pub handle: RawProcess,
     }
 
+    pub fn child_started_at(_child: &Child) -> Option<SystemTime> {
+        None
+    }
+
     impl Found {
         pub fn alive(&self) -> bool {
             false
+        }
+        pub fn started_at(&self) -> Option<SystemTime> {
+            None
         }
         pub fn terminate(&self, _exit_code: u32) {}
     }
@@ -618,6 +734,24 @@ mod scan {
     pub fn find(_exe: &Path) -> Vec<Found> {
         Vec::new()
     }
+
+    pub fn find_processes_by_name(_exe_name: &str) -> Vec<super::ActiveRuntimeProcess> {
+        Vec::new()
+    }
+}
+
+/// Lists every live process matching `exe_name` (e.g. `nohitch-runtime.exe`) with its OS start time,
+/// without spawning any subprocess.
+pub fn find_running_runtime_processes_by_name(exe_name: &str) -> Vec<ActiveRuntimeProcess> {
+    scan::find_processes_by_name(exe_name)
+}
+
+/// Finds the newest live process PID matching `exe_name` (e.g. `nohitch-runtime.exe`) without spawning a subprocess.
+pub fn find_running_runtime_pid_by_name(exe_name: &str) -> Option<u32> {
+    scan::find_processes_by_name(exe_name)
+        .into_iter()
+        .max_by_key(|p| (p.started_at, p.pid))
+        .map(|p| p.pid)
 }
 
 /// Exit code given to every process Stop ends (the same code `Child::kill` uses).
@@ -634,6 +768,8 @@ struct Tracked {
     /// even if the job could not take them.
     adopted: Vec<scan::Found>,
     pid: u32,
+    /// OS process creation time (or spawn timestamp fallback on non-Windows).
+    started_at: SystemTime,
     /// The original child's exit code, kept for display.
     exit_code: Option<i32>,
     /// The original child has exited (a successor it started may still run).
@@ -671,6 +807,7 @@ impl Launcher {
             return;
         };
         let pid = first.pid;
+        let started_at = first.started_at().unwrap_or_else(SystemTime::now);
         let Ok(job) = job::Job::new() else {
             return;
         };
@@ -683,6 +820,7 @@ impl Launcher {
             job,
             adopted: found,
             pid,
+            started_at,
             exit_code: None,
             exited: true,
             log_path: log_path.clone(),
@@ -720,6 +858,7 @@ impl Launcher {
         }
 
         let job = job::Job::new().map_err(|e| format!("Could not set up Runtime tracking: {e}"))?;
+        let launched_at = SystemTime::now();
         let mut child = cmd.spawn().map_err(|e| format!("Could not start the Runtime: {e}"))?;
         // Assign at once, before the Runtime gets far enough to relaunch itself: its
         // successor is then born inside the job.
@@ -729,11 +868,13 @@ impl Launcher {
             return Err(format!("Could not track the Runtime process: {e}"));
         }
         let pid = child.id();
+        let started_at = scan::child_started_at(&child).unwrap_or(launched_at);
         *guard = Some(Tracked {
             child: Some(child),
             job,
             adopted: Vec::new(),
             pid,
+            started_at,
             exit_code: None,
             exited: false,
             log_path: plan.log_path.clone(),
@@ -750,6 +891,38 @@ impl Launcher {
             }
             Err(_) => status_of(None),
         }
+    }
+
+    /// Lightweight check returning the active tracked Runtime process identity `(pid, started_at)`
+    /// if alive, without reading the launch log. Always polls `child.try_wait()` so an exited child
+    /// is never returned as alive.
+    pub fn active_process(&self) -> Option<ActiveRuntimeProcess> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        let t = guard.as_mut()?;
+        refresh(t);
+        if !t.exited {
+            let started_at = t
+                .child
+                .as_ref()
+                .and_then(scan::child_started_at)
+                .unwrap_or(t.started_at);
+            return Some(ActiveRuntimeProcess { pid: t.pid, started_at });
+        }
+        t.adopted
+            .iter()
+            .filter(|p| p.alive())
+            .map(|p| ActiveRuntimeProcess {
+                pid: p.pid,
+                started_at: p.started_at().unwrap_or(t.started_at),
+            })
+            .max_by_key(|p| (p.started_at, p.pid))
+    }
+
+    /// Lightweight check returning the active tracked Runtime PID if alive, without reading the launch log.
+    pub fn active_pid(&self) -> Option<u32> {
+        self.active_process().map(|p| p.pid)
     }
 
     /// Ends the child and every process it started, then reports the state.
@@ -1440,5 +1613,88 @@ mod tests {
         assert!(!s.running);
         assert_eq!(s.pid, None);
         assert!(s.log_tail.is_empty());
+    }
+
+    #[test]
+    fn filetime_to_system_time_roundtrip() {
+        let now = SystemTime::now();
+        let (low, high) = system_time_to_filetime(now).expect("now converts to FILETIME");
+        let back = filetime_to_system_time(low, high).expect("FILETIME converts back to SystemTime");
+        let diff = now.duration_since(back).or_else(|_| back.duration_since(now)).unwrap();
+        assert!(
+            diff < Duration::from_secs(1),
+            "FILETIME roundtrip drift too large: {diff:?}"
+        );
+        // Zero FILETIME (year 1601) is before Unix epoch and must return None rather than underflow.
+        assert_eq!(filetime_to_system_time(0, 0), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launcher_active_pid_returns_none_after_child_exits() {
+        let state = temp_dir("active-pid-exit");
+        let quick_plan = LaunchPlan {
+            program: system32("cmd.exe"),
+            args: ["/c", "exit", "0"].map(OsString::from).to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l = Launcher::default();
+        let started = l.start(&quick_plan).unwrap();
+        let child_pid = started.pid.unwrap();
+        assert!(
+            poll(10, || (!procs::alive(child_pid, "cmd.exe")).then_some(())).is_some(),
+            "cmd.exe child never exited"
+        );
+        // Do NOT call status() first: active_pid() / active_process() must reap via try_wait() itself.
+        assert_eq!(l.active_pid(), None);
+        assert_eq!(l.active_process(), None);
+
+        // Also reproduce Round 3 launcher.rs:824 bug: original child exits after starting a successor
+        // inside the job object. active_pid() MUST NEVER return the dead original child PID!
+        let relaunch_plan = LaunchPlan {
+            program: system32("cmd.exe"),
+            args: ["/c", "start", "", "/b", "ping", "-n", "30", "127.0.0.1"]
+                .map(OsString::from)
+                .to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l2 = Launcher::default();
+        let first = l2.start(&relaunch_plan).unwrap();
+        let dead_parent = first.pid.unwrap();
+        let _reaper = procs::Reaper { parents: vec![dead_parent], exe: "ping.exe" };
+        let successor = poll(10, || {
+            procs::snapshot()
+                .into_iter()
+                .find(|p| p.parent == dead_parent && p.exe == "ping.exe")
+                .map(|p| p.pid)
+        })
+        .expect("successor never started");
+        assert!(
+            poll(10, || (!procs::alive(dead_parent, "cmd.exe")).then_some(())).is_some(),
+            "parent cmd.exe never exited"
+        );
+        assert!(procs::alive(successor, "ping.exe"));
+
+        let reported_pid = l2.active_pid();
+        let reported_proc = l2.active_process();
+        l2.stop();
+        assert_ne!(
+            reported_pid,
+            Some(dead_parent),
+            "active_pid() must NEVER return an exited child's PID"
+        );
+        assert_ne!(
+            reported_proc.map(|p| p.pid),
+            Some(dead_parent),
+            "active_process() must NEVER return an exited child's PID"
+        );
     }
 }

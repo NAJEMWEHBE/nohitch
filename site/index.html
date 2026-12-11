@@ -226,7 +226,7 @@
         </div>
 
         <div class="metric-strip" aria-label="Core telemetry metrics">
-          <div class="metric-card accent"><div class="metric-value amber tabular">85</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">.hlsl files in shaders/replace, counted by tools/cross-vendor-audit.mjs</div></div>
+          <div class="metric-card accent"><div class="metric-value amber tabular">12</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">.hlsl files in shaders/replace, counted by tools/cross-vendor-audit.mjs</div></div>
           <div class="metric-card"><div class="metric-value tabular">3 Vendors</div><div class="metric-label">Descriptor Heap Layouts</div><div class="metric-note">AMD &amp; Intel untested on hardware</div></div>
           <div class="metric-card"><div class="metric-value tabular">0 Games</div><div class="metric-label">Tested So Far</div><div class="metric-note">Hardware reports welcome</div></div>
           <div class="metric-card"><div class="metric-value tabular">0 DRM</div><div class="metric-label">Clean-Room GPL-3.0</div><div class="metric-note">No telemetry upload</div></div>
@@ -489,12 +489,12 @@
           lead: 'Every GPU vendor shares one host descriptor window, and the replacement shaders take their slot numbers from named macros.',
           stats: [
             { v: '1M / 2M', k: 'NVIDIA 1M · AMD & Intel 2M heap' },
-            { v: '85', k: 'Replacement shaders (counted by tools/cross-vendor-audit.mjs)' },
+            { v: '12', k: 'Replacement shaders (counted by tools/cross-vendor-audit.mjs)' },
             { v: 'Static', k: 'AMD & Intel checks only; untested on hardware' }
           ],
           points: [
             '<strong>Unified host window [606783, 1000000):</strong> Keeps descriptor indices the same on NVIDIA, AMD and Intel.',
-            '<strong>Named slot macros:</strong> Hardcoded descriptor slot numbers in the 85 replacement shaders were replaced by macros from nohitch_slots.hlsli, generated at build time. The 85 is the count of .hlsl files in shaders/replace from tools/cross-vendor-audit.mjs, which also finds 0 hardcoded slot literals in them.',
+            '<strong>Named slot macros:</strong> Hardcoded descriptor slot numbers in the 12 replacement shaders were replaced by macros from nohitch_slots.hlsli, generated at build time. The 12 is the count of .hlsl files in shaders/replace from tools/cross-vendor-audit.mjs, which also finds 0 hardcoded slot literals in them.',
             '<strong>Parallel DXC (developer build step):</strong> Shaders compile in parallel when you build from source. The release ZIP ships compiled .dxil files.'
           ]
         },
