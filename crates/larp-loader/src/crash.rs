@@ -54,8 +54,16 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
-    eprint!("{text}");
+    say(&text);
     append_to_log(&text);
+}
+
+/// Writes `text` to stderr as far as it goes: a console that cannot be
+/// written (closed, full, read-only) must not panic a crash report or keep
+/// it from the crash log.
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
 fn append_to_log(text: &str) {
@@ -137,18 +145,27 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
         if record.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
             return false;
         }
+        // Only bytes inside the faulting instruction's page are read: the next
+        // page may not be mapped. An instruction that runs on past them is
+        // declined.
         let code = context.Rip as *const u8;
-        match code.cast::<[u8; 3]>().read_unaligned() {
-            [0x0f, 0x01, 0xfc] => ((context.Rax & !63) as *mut u8).write_bytes(0, 64),
-            [0x0f, 0x01, 0xfa] => {}
-            [0x0f, 0x01, 0xfb] => std::thread::yield_now(),
+        let room = 0x1000 - (context.Rip as usize & 0xfff);
+        let mut bytes = [0u8; 32];
+        let n = room.min(bytes.len());
+        std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
+        match &bytes[..n] {
+            [0x0f, 0x01, 0xfc, ..] => {
+                // `console_insn` zeroes every line that may be written; one
+                // it declined is left to fault as on the console.
+                let line = context.Rax & !63;
+                if crate::console_insn::writable_end(line).is_none() {
+                    return false;
+                }
+                (line as *mut u8).write_bytes(0, 64)
+            }
+            [0x0f, 0x01, 0xfa, ..] => {}
+            [0x0f, 0x01, 0xfb, ..] => std::thread::yield_now(),
             _ => {
-                // Only bytes inside the faulting instruction's page are read: the next page may
-                // not be mapped.
-                let room = 0x1000 - (context.Rip as usize & 0xfff);
-                let mut bytes = [0u8; 32];
-                let n = room.min(bytes.len());
-                std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
                 if let Some(pass) = clwb_loop(&bytes[..n]) {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
@@ -170,7 +187,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += len as u64;
                     return true;
                 }
-                let Some(len) = sse4a(code, &mut context.Anonymous.FltSave.XmmRegisters) else {
+                let Some(len) = sse4a(&bytes[..n], &mut context.Anonymous.FltSave.XmmRegisters) else {
                     return false;
                 };
                 context.Rip += len as u64;
@@ -302,28 +319,31 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
-/// the saved XMM registers; returns the instruction's length.
-unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
-    // SAFETY: the caller's code bytes are readable up to the instruction's end.
-    let b = |i: usize| unsafe { code.add(i).read() };
-    let prefix = b(0);
-    let (rex, at) = if b(1) & 0xf0 == 0x40 {
-        (b(1), 2)
+/// the saved XMM registers; returns the instruction's length. `None` too
+/// when `code` ends before the instruction does.
+fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
+    let b = |i: usize| code.get(i).copied();
+    let prefix = b(0)?;
+    if !matches!(prefix, 0x66 | 0xf2) {
+        return None;
+    }
+    let (rex, at) = if b(1)? & 0xf0 == 0x40 {
+        (b(1)?, 2)
     } else {
         (0, 1)
     };
-    if !matches!(prefix, 0x66 | 0xf2) || b(at) != 0x0f || !matches!(b(at + 1), 0x78 | 0x79) {
+    if b(at)? != 0x0f || !matches!(b(at + 1)?, 0x78 | 0x79) {
         return None;
     }
-    let modrm = b(at + 2);
+    let modrm = b(at + 2)?;
     if modrm >> 6 != 3 {
         return None;
     }
     let dst = usize::from((modrm >> 3) & 7 | (rex & 4) << 1);
     let src = usize::from(modrm & 7 | (rex & 1) << 3);
-    let immediate = b(at + 1) == 0x78;
+    let immediate = b(at + 1)? == 0x78;
     let (fields, len) = if immediate {
-        ((b(at + 3), b(at + 4)), at + 5)
+        ((b(at + 3)?, b(at + 4)?), at + 5)
     } else {
         // extrq reads its fields from src's low half, insertq from its high.
         let f = if prefix == 0x66 { xmm[src].Low } else { xmm[src].High as u64 };
@@ -465,7 +485,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
+        say(&format!("{l}\n"));
         text.push_str(&l);
         text.push('\n');
     };
@@ -523,7 +543,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let said = title_output();
-        eprint!("{said}");
+        say(&said);
         text.push_str(&said);
         append_to_log(&text);
     }
@@ -559,7 +579,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if rsp < low || !rsp.is_multiple_of(8) || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
         let mut image = 0;
@@ -657,5 +677,139 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detour::tests::Pages;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_NOACCESS, PAGE_READONLY};
+
+    /// `emulate_amd_only` on an illegal-instruction exception at `rip`.
+    fn emulate_at(rip: usize, rax: u64) -> (bool, CONTEXT) {
+        // SAFETY: zeroed is a valid record and context.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: as above.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        context.0.Rip = rip as u64;
+        context.0.Rax = rax;
+        let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+        // SAFETY: a record and context of ours; the code at `rip` is ours.
+        let done = unsafe { emulate_amd_only(&mut info) };
+        (done, context.0)
+    }
+
+    /// `clzero` on a line that may not be written is left to fault as on the
+    /// console, not written from inside the exception handler.
+    #[test]
+    fn clzero_fallback_writes_only_writable_lines() {
+        let pages = Pages::new(2);
+        let (code, data) = (pages.0, pages.0 + 0x1000);
+        // SAFETY: our pages, writable now.
+        unsafe {
+            std::ptr::copy_nonoverlapping([0x0fu8, 0x01, 0xfc].as_ptr(), code as *mut u8, 3);
+            std::ptr::write_bytes(data as *mut u8, 0xAB, 0x1000);
+        }
+        // A read-only line: declined, unchanged. (First: a thread remembers
+        // a region it found writable, `console_insn::Regions`.)
+        pages.protect(1, PAGE_READONLY);
+        let (done, _) = emulate_at(code, data as u64 + 0x80);
+        assert!(!done);
+        // SAFETY: our page, readable.
+        let line = unsafe { std::slice::from_raw_parts((data + 0x80) as *const u8, 64) };
+        assert!(line.iter().all(|&b| b == 0xAB));
+        // A writable line: zeroed, the instruction stepped over.
+        pages.protect(1, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+        let (done, context) = emulate_at(code, data as u64 + 0x45);
+        assert!(done);
+        assert_eq!(context.Rip, code as u64 + 3);
+        // SAFETY: our page.
+        let line = unsafe { std::slice::from_raw_parts((data + 0x40) as *const u8, 64) };
+        assert!(line.iter().all(|&b| b == 0));
+    }
+
+    /// An instruction at the end of a page before one that may not be read
+    /// is decoded from the bytes of its own page alone, or declined.
+    #[test]
+    fn fallback_decoding_reads_nothing_past_the_page() {
+        let pages = Pages::new(2);
+        let last = pages.0 + 0xFFF;
+        for byte in [0x66u8, 0x0f] {
+            // SAFETY: our page.
+            unsafe { (last as *mut u8).write(byte) };
+            pages.protect(0, PAGE_EXECUTE_READ);
+            pages.protect(1, PAGE_NOACCESS);
+            let (done, _) = emulate_at(last, 0);
+            assert!(!done, "{byte:#x}");
+            pages.protect(0, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+        }
+    }
+
+    /// The walk stops at a stack pointer whose read would end past the stack
+    /// (or past the address space) or that is not aligned for it.
+    #[test]
+    fn unwinding_stops_at_a_stack_pointer_it_cannot_read() {
+        let stack = [0u64; 4];
+        let low = stack.as_ptr() as usize;
+        for (rsp, high) in [
+            (usize::MAX - 3, usize::MAX),
+            (low + 1, low + 32),
+            (low + 32, low + 32),
+        ] {
+            // SAFETY: zeroed is a valid context.
+            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+            // No function table covers this address: the walk reads at rsp.
+            context.Rip = 0x10;
+            context.Rsp = rsp as u64;
+            let mut frames = Vec::with_capacity(MAX_FRAMES);
+            unwind_into(context, low, high, &mut frames);
+            assert_eq!(frames, [0x10], "{rsp:#x}");
+        }
+        // The last aligned slot is still read.
+        let stack = [0u64, 0x20];
+        let low = stack.as_ptr() as usize;
+        // SAFETY: as above.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x10;
+        context.Rsp = (low + 8) as u64;
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(context, low, low + 16, &mut frames);
+        assert_eq!(frames, [0x10, 0x20]);
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> windows_sys::Win32::Foundation::HANDLE;
+        fn SetStdHandle(which: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> i32;
+    }
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+    /// A console that cannot be written (here a read-only file) neither
+    /// panics the report nor keeps it from the crash log.
+    #[test]
+    fn a_failing_stderr_does_not_stop_the_crash_log() {
+        use std::os::windows::io::AsRawHandle;
+        let dir = std::env::temp_dir().join(format!("larp-loader-crash-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("crash.log");
+        log_crashes_to(log.clone());
+        let console = dir.join("console.txt");
+        std::fs::write(&console, "").unwrap();
+        let read_only = std::fs::File::open(&console).unwrap();
+        // SAFETY: swaps the process's stderr handle for a file of ours, and back.
+        let reported = unsafe {
+            let was = GetStdHandle(STD_ERROR_HANDLE);
+            SetStdHandle(STD_ERROR_HANDLE, read_only.as_raw_handle());
+            let reported = std::panic::catch_unwind(|| log_crash("larp: a test failure"));
+            SetStdHandle(STD_ERROR_HANDLE, was);
+            reported
+        };
+        assert!(reported.is_ok());
+        assert!(std::fs::read_to_string(&log).unwrap().contains("larp: a test failure"));
+        drop(read_only);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
