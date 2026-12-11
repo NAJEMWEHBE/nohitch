@@ -45,7 +45,10 @@ const WARNING: Record<string, WarningCode> = {
   vram_over_target: 'vram_pressure',
   pso_backlog: 'pipeline_queue_backpressure',
   compile_saturated: 'pipeline_queue_backpressure',
-  present_failed: 'hwnd_occluded_or_sleep',
+  // The Runtime sets present_failed only for failing HRESULTs (never for an occluded window).
+  present_failed: 'present_failed',
+  audio_late: 'audio_late',
+  frame_gen_stuck: 'frame_gen_stuck',
   samples_dropped: 'telemetry_ring_dropped',
 };
 
@@ -121,6 +124,9 @@ export function adaptRuntimeStall(raw: unknown): StallDiagnostic | null {
   if (!kind) return null;
   const takenUs = num(s.taken_us);
   const frame = num(s.frame);
+  // Only a failing HRESULT (high bit set) is a graphics error; S_OK and status codes are not.
+  const hr = typeof s.hresult === 'string' ? Number.parseInt(s.hresult, 16) : Number.NaN;
+  const hasGraphicsError = Number.isFinite(hr) && hr >= 0x80000000;
   return {
     schema: 'nohitch.stall.v1',
     incident_id: `${takenUs}-${frame}`,
@@ -128,8 +134,8 @@ export function adaptRuntimeStall(raw: unknown): StallDiagnostic | null {
     timestamp_qpc_us: takenUs,
     duration_ms: num(s.stalled_ms),
     category: kind,
-    dxgi_code: typeof s.hresult === 'string' ? s.hresult : null,
-    dxgi_meaning: typeof s.hresult_name === 'string' ? s.hresult_name : null,
+    dxgi_code: hasGraphicsError ? (s.hresult as string) : null,
+    dxgi_meaning: hasGraphicsError && typeof s.hresult_name === 'string' ? s.hresult_name : null,
     cpu_ms: 0,
     gpu_ms: 0,
     shader_queue_depth: num(s.compiles_queued) + num(s.compiles_in_flight),

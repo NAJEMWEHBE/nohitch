@@ -24,6 +24,9 @@ export type WarningCode =
   | 'vram_budget_shield_active'
   | 'shader_replacement_rejected'
   | 'hwnd_occluded_or_sleep'
+  | 'present_failed'
+  | 'audio_late'
+  | 'frame_gen_stuck'
   | 'pacing_clock_anomaly'
   | 'telemetry_ring_dropped'
   | 'rr_descriptor_high_water';
