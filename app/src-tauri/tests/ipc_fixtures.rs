@@ -10,7 +10,7 @@
 //! Option fields carry `Some` values so the UI test can check their JSON types too.
 
 use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
-use nohitch_control_deck_lib::launcher::RuntimeProcessStatus;
+use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
 use nohitch_control_deck_lib::{
     ClearCacheResult, HostProbeReport, SaveProfileResult, StallEnvelope, TelemetryEnvelope,
     HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
@@ -108,6 +108,14 @@ fn runtime_process_status() -> RuntimeProcessStatus {
     }
 }
 
+fn launch_outcome() -> LaunchOutcome {
+    LaunchOutcome {
+        status: RuntimeProcessStatus { running: true, exit_code: None, ..runtime_process_status() },
+        warnings: vec!["XeSS has no Runtime support yet; LARP_UPSCALER not sent.".into()],
+        sent_env: vec![("LARP_PIPELINE_WORKERS".into(), "8".into())],
+    }
+}
+
 fn clear_cache_result() -> ClearCacheResult {
     ClearCacheResult {
         cache_dir: format!(r"{STATE_DIR}\shader-cache"),
@@ -140,6 +148,7 @@ fn samples() -> Vec<(&'static str, String)> {
         ("TelemetryEnvelope", pretty(&telemetry_envelope())),
         ("StallEnvelope", pretty(&stall_envelope())),
         ("RuntimeProcessStatus", pretty(&runtime_process_status())),
+        ("LaunchOutcome", pretty(&launch_outcome())),
         ("ClearCacheResult", pretty(&clear_cache_result())),
         ("SaveProfileResult", pretty(&save_profile_result())),
     ]

@@ -7,7 +7,21 @@ import {
   type TuningProfile,
   type UpscalerMode,
 } from '../contracts/telemetry';
-import { listUnwiredProfileFields } from '../contracts/launch';
+import {
+  DRED_MODE_ALWAYS_ON,
+  DRED_MODE_DEFAULT,
+  RUNTIME_WIRED_CATALOG_IDS,
+  UPSCALER_QUALITY_DEFAULT,
+  launchSettingsFor,
+  listUnwiredProfileFields,
+  planRuntimeEnv,
+} from '../contracts/launch';
+
+/** The Runtime variable each wired catalog row reaches (see contracts/launch.ts). */
+const CATALOG_RUNTIME_VAR: Record<string, string> = {
+  'upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
+  'dred-mode': `Sent at launch: LARP_D3D12_DRED (${DRED_MODE_ALWAYS_ON} only)`,
+};
 
 interface ProfilesPanelProps {
   activeProfile: TuningProfile;
@@ -74,8 +88,8 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
     group: 'Upscaling & Frame Generation',
     name: 'Upscaler quality tier',
     impact: 'Balances internal render resolution sharpness against raw GPU frame time.',
-    safeDefault: 'Quality',
-    value: 'Quality',
+    safeDefault: UPSCALER_QUALITY_DEFAULT,
+    value: UPSCALER_QUALITY_DEFAULT,
     tag: 'All',
     options: ['Native AA', 'Quality', 'Balanced', 'Performance'],
   },
@@ -144,10 +158,10 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
     group: 'Storage & Diagnostics',
     name: 'DRED crash breadcrumbs',
     impact: 'Captures exact GPU page-fault context on stalls (adds 2–5% cost only when armed).',
-    safeDefault: 'Off (Armed on Stall)',
-    value: 'Off (Armed on Stall)',
+    safeDefault: DRED_MODE_DEFAULT,
+    value: DRED_MODE_DEFAULT,
     tag: 'All',
-    options: ['Off (Armed on Stall)', 'Always On (Diag)'],
+    options: [DRED_MODE_DEFAULT, DRED_MODE_ALWAYS_ON],
   },
   {
     id: 'cache-cap',
@@ -177,12 +191,13 @@ export function ProfilesPanel({
   const [selectedGroup, setSelectedGroup] = useState<string>('All');
   const timerRef = useRef<number | null>(null);
 
-  // Only what the Runtime really reads (see contracts/launch.ts); the rest is labelled "not wired yet".
+  // Exactly what Launch sends (contracts/launch.ts mirrors the backend's launcher.rs);
+  // the rest is labelled "no Runtime support yet".
+  const envPlan = planRuntimeEnv(launchSettingsFor(activeProfile, true, overrides));
   const launchArgs = [
     'nohitch-runtime.exe run "<your title .exe>" --execute',
-    `LARP_PIPELINE_WORKERS=${activeProfile.compileWorkersCap}`,
-    'NOHITCH_TELEMETRY=1',
     'NOHITCH_STATE_DIR=<Control Deck state folder>',
+    ...envPlan.set.map(([k, v]) => `${k}=${v}`),
   ];
   const unwiredFields = listUnwiredProfileFields();
   const groups = ['All', ...Array.from(new Set(DEFAULT_SETTINGS_CATALOG.map((s) => s.group)))];
@@ -229,19 +244,21 @@ export function ProfilesPanel({
     setHoldProgress(0);
   };
 
+  // DLSS RR and XeSS have no Runtime support: the Deck never sends them (LARP_UPSCALER takes off, dlss, fsr).
   const upscalers: { id: UpscalerMode; label: string; supported: boolean }[] = [
     { id: 'native', label: 'Native', supported: true },
     { id: 'dlss_sr', label: 'DLSS SR', supported: hardwareTier === 'nvidia-rtx' },
-    { id: 'dlss_rr', label: 'DLSS RR', supported: hardwareTier === 'nvidia-rtx' },
-    { id: 'fsr', label: 'FSR 3.1', supported: true },
-    { id: 'xess', label: 'XeSS', supported: true },
+    { id: 'dlss_rr', label: 'DLSS RR (no Runtime support yet)', supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'fsr', label: 'FSR', supported: true },
+    { id: 'xess', label: 'XeSS (no Runtime support yet)', supported: true },
   ];
 
+  // Only DLSS Frame Gen reaches the Runtime; the other modes have no Runtime knob.
   const presentModes: { id: PresentMode; label: string; supported: boolean }[] = [
-    { id: 'tearing_vrr', label: 'VRR Tearing', supported: true },
-    { id: 'vsync', label: 'VSync', supported: true },
+    { id: 'tearing_vrr', label: 'VRR Tearing (no Runtime support yet)', supported: true },
+    { id: 'vsync', label: 'VSync (no Runtime support yet)', supported: true },
     { id: 'frame_gen_dlss_g', label: 'DLSS Frame Gen', supported: hardwareTier === 'nvidia-rtx' },
-    { id: 'mailbox', label: 'Mailbox', supported: true },
+    { id: 'mailbox', label: 'Mailbox (no Runtime support yet)', supported: true },
   ];
 
   const handleRevertAll = () => {
@@ -314,8 +331,10 @@ export function ProfilesPanel({
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--kd-kerosene)' }}>
-              Not wired yet: only the compile-worker cap reaches the Runtime today. Upscaler, present
-              mode, commit reserve, Precision Guard and VRAM shield are saved but not read.
+              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS Frame Gen,
+              target FPS, sub-render workers and the compile-worker cap. No Runtime support yet:
+              DLSS RR, XeSS, the other present modes, commit reserve, Precision Guard and VRAM shield
+              (saved, not sent).
             </div>
             <div>
               <div className="kd-label" style={{ marginBottom: 8 }}>
@@ -480,7 +499,25 @@ export function ProfilesPanel({
                 </div>
               ))}
             </div>
-            <div className="kd-label">Saved in this profile — not wired yet (the Runtime does not read these)</div>
+            {envPlan.warnings.length > 0 && (
+              <div style={{ border: 'var(--kd-rule)', padding: 12 }}>
+                <div className="kd-label" style={{ marginBottom: 4 }}>
+                  Refused — not sent
+                </div>
+                {envPlan.warnings.map((w) => (
+                  <div key={w} style={{ fontSize: 13, color: 'var(--kd-kerosene)', padding: '2px 0' }}>
+                    {w}
+                  </div>
+                ))}
+              </div>
+            )}
+            {envPlan.unset.length > 0 && (
+              <div className="kd-subtitle">
+                Not sent, and cleared if set elsewhere (the title's settings file decides):{' '}
+                {envPlan.unset.join(', ')}
+              </div>
+            )}
+            <div className="kd-label">Saved in this profile — no Runtime support yet (not sent)</div>
             <div style={{ border: 'var(--kd-rule)', padding: 12 }}>
               {unwiredFields.map((f) => (
                 <div key={f.field} style={{ fontSize: 13, color: 'var(--kd-text-mid)', padding: '2px 0' }}>
@@ -531,7 +568,8 @@ export function ProfilesPanel({
           <div>
             <h2 className="kd-panel-title">Complete All-Settings Catalog (6 groups, hardware-tagged)</h2>
             <div className="kd-subtitle">
-              These choices are saved but not wired yet: the Runtime does not read them today.
+              Upscaler quality and DRED are sent to the Runtime at launch. Every other row is saved
+              but has no Runtime support yet.
             </div>
           </div>
           <div className="kd-row-actions">
@@ -577,8 +615,15 @@ export function ProfilesPanel({
                   <tr key={row.id} className={modified ? 'is-selected' : ''}>
                     <td style={{ fontWeight: 600 }}>
                       {row.name}
-                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--kd-kerosene)', marginTop: 2 }}>
-                        Not wired yet
+                      <div
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: RUNTIME_WIRED_CATALOG_IDS.includes(row.id) ? 'var(--kd-text-mid)' : 'var(--kd-kerosene)',
+                          marginTop: 2,
+                        }}
+                      >
+                        {CATALOG_RUNTIME_VAR[row.id] ?? 'No Runtime support yet'}
                       </div>
                     </td>
                     <td style={{ color: 'var(--kd-text-mid)' }}>

@@ -1024,19 +1024,20 @@ fn pick_title_exe() -> Option<String> {
     }
 }
 
-/// Tauri command: starts `nohitch-runtime.exe run <title_exe> --execute`.
+/// Tauri command: starts `nohitch-runtime.exe run <title_exe> --execute` with the
+/// launch settings as the Runtime's `LARP_*` variables. Returns the child's state, the
+/// settings left out because the Runtime does not take them, and what was set.
 #[tauri::command]
 fn launch_runtime(
     launcher: tauri::State<'_, launcher::Launcher>,
     title_exe: String,
-    pipeline_workers: Option<u32>,
-    telemetry: bool,
-) -> Result<launcher::RuntimeProcessStatus, String> {
+    settings: launcher::LaunchSettings,
+) -> Result<launcher::LaunchOutcome, String> {
     let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
     let runtime = launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR));
-    let settings = launcher::LaunchSettings { pipeline_workers, telemetry };
     let plan = launcher::build_launch_plan(&runtime, Path::new(title_exe.trim()), &settings, &resolve_state_dir())?;
-    launcher.start(&plan)
+    let status = launcher.start(&plan)?;
+    Ok(launcher::LaunchOutcome { status, warnings: plan.warnings, sent_env: plan.env })
 }
 
 /// Tauri command: the Runtime child's real state, exit code and last output lines.

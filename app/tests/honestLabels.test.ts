@@ -10,6 +10,8 @@ import {
   RUNTIME_WIRED_PROFILE_FIELDS,
   isProfileFieldWired,
   listUnwiredProfileFields,
+  planRuntimeEnv,
+  launchSettingsFor,
 } from '../src/contracts/launch';
 import { adaptRuntimeStall } from '../src/contracts/runtimeFeed';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
@@ -37,14 +39,15 @@ afterAll(() => {
 });
 
 describe('wiring helpers', () => {
-  it('only the compile worker cap reaches the Runtime', () => {
-    expect(RUNTIME_WIRED_PROFILE_FIELDS).toEqual(['compileWorkersCap']);
-    expect(isProfileFieldWired('compileWorkersCap')).toBe(true);
+  it('marks exactly the fields sent at launch as wired', () => {
+    for (const f of RUNTIME_WIRED_PROFILE_FIELDS) expect(isProfileFieldWired(f)).toBe(true);
     for (const f of listUnwiredProfileFields()) {
       expect(isProfileFieldWired(f.field)).toBe(false);
     }
-    expect(isProfileFieldWired('upscalerMode')).toBe(false);
-    expect(isProfileFieldWired('presentMode')).toBe(false);
+    expect(isProfileFieldWired('compileWorkersCap')).toBe(true);
+    expect(isProfileFieldWired('upscalerMode')).toBe(true);
+    expect(isProfileFieldWired('presentMode')).toBe(true);
+    expect(isProfileFieldWired('commitReserveGb')).toBe(false);
     expect(NOT_WIRED_LABEL).toBe('Not wired yet');
   });
 });
@@ -52,21 +55,29 @@ describe('wiring helpers', () => {
 describe('Compact Play view', () => {
   const html = renderToStaticMarkup(createElement(App));
 
-  it('labels the presets as not wired, except the worker cap', () => {
+  it('says which preset settings are sent at launch and labels the rest as not wired', () => {
     const quick = section(html, 'Quick Tuning Profile', 'Hardware profile');
+    expect(quick).toMatch(/Sent to the Runtime at launch/i);
+    expect(quick).not.toMatch(/only the compile worker cap/i);
     expect(quick).toContain(NOT_WIRED_LABEL);
-    expect(quick).toMatch(/only the compile worker cap .*reaches the Runtime/i);
+    for (const f of listUnwiredProfileFields()) expect(quick).toContain(f.label);
     for (const p of STOCK_PROFILES) expect(quick).toContain(p.name);
   });
 
-  it('labels the vendor buttons and the upscaler / present line as not wired', () => {
+  it('shows what the vendor buttons and the active upscaler / present line really send', () => {
     const hw = section(html, 'Hardware profile', 'Session pacing summary');
     expect(hw).toMatch(/NVIDIA RTX/);
-    const vendorNote = hw.indexOf(NOT_WIRED_LABEL);
-    expect(vendorNote).toBeGreaterThanOrEqual(0);
-    expect(vendorNote).toBeLessThan(hw.indexOf('NVIDIA RTX'));
+    const vendorNote = hw.slice(0, hw.indexOf('NVIDIA RTX'));
+    expect(vendorNote).toMatch(/sent at launch/i);
+    expect(vendorNote).toMatch(/XeSS/);
+    expect(vendorNote).toContain(NOT_WIRED_LABEL);
     const line = hw.slice(hw.indexOf('Active upscaler'));
-    expect(line).toMatch(/Active upscaler: .* Present: .*Not wired yet/);
+    expect(line).not.toMatch(/saved only/i);
+    // The default profile's line names exactly the upscaler and frame-generation variables a launch sets.
+    const plan = planRuntimeEnv(launchSettingsFor(STOCK_PROFILES[1], true));
+    const sent = plan.set.filter(([k]) => k === 'LARP_UPSCALER' || k.startsWith('LARP_FRAME_GENERAT'));
+    if (sent.length === 0) expect(line).toMatch(/not sent/i);
+    for (const [k, v] of sent) expect(line).toContain(`${k}=${v}`);
   });
 
   it('does not claim the Deck idles at 0 Hz', () => {

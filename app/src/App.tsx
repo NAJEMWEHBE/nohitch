@@ -36,6 +36,8 @@ import {
   NOT_WIRED_LABEL,
   validateTitleExePath,
   type RuntimeProcessStatus,
+  planRuntimeEnv,
+  launchSettingsFor,
 } from './contracts/launch';
 
 const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
@@ -52,7 +54,7 @@ type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls'
 type DeckMode = 'compact' | 'pitwall';
 
 const shaderInventory = rawShaderInventory as ShaderInventory;
-/** Settings a preset changes that the Runtime does not read (everything but the worker cap). */
+/** Settings a preset changes that the Runtime does not read. */
 const unwiredProfileLabels = listUnwiredProfileFields()
   .map((f) => f.label)
   .join(', ');
@@ -68,6 +70,9 @@ export function App() {
   const [hiddenPaused, setHiddenPaused] = useState(false);
   const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);
   const [hostProbe, setHostProbe] = useState<HostProbeReport | null>(null);
+  const activeLaunchVars = planRuntimeEnv(launchSettingsFor(activeProfile, true, settingsOverrides)).set.filter(
+    ([k]) => k === 'LARP_UPSCALER' || k.startsWith('LARP_FRAME_GENERAT')
+  );
   const [preflightRunCount, setPreflightRunCount] = useState(0);
   const [persistenceMode, setPersistenceMode] = useState(false);
   const [simulatePreflightFault, setSimulatePreflightFault] = useState(false);
@@ -86,6 +91,8 @@ export function App() {
   });
   const [runtimeStatus, setRuntimeStatus] = useState<RuntimeProcessStatus | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  // Settings the last launch refused (left out of the Runtime's environment), from the backend.
+  const [launchWarnings, setLaunchWarnings] = useState<string[]>([]);
   // Manual update check: idle until the user clicks "Check Updates". No call on startup.
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | { status: 'idle' | 'checking' }>({ status: 'idle' });
   // The rail collapses to icons at <=1360px (deck.css); the update status then floats beside the rail.
@@ -390,8 +397,10 @@ export function App() {
       target = picked;
     }
     setLaunchState('launching');
+    setLaunchWarnings([]);
     try {
-      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true));
+      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true, settingsOverrides));
+      setLaunchWarnings(st.warnings);
       setRuntimeStatus(st);
       setLaunchState(st.running ? 'hidden-gaming' : 'standby');
     } catch (err) {
@@ -680,6 +689,14 @@ export function App() {
                 {launchError}
               </div>
             ) : null}
+            {launchWarnings.length > 0 ? (
+              <div style={{ fontSize: 13, color: 'var(--kd-kerosene)' }}>
+                <div className="kd-label">Not sent to the Runtime at this launch</div>
+                {launchWarnings.map((w) => (
+                  <div key={w}>{w}</div>
+                ))}
+              </div>
+            ) : null}
             {runtimeStatus && !runtimeStatus.running && runtimeStatus.log_tail.length > 0 ? (
               <div>
                 <div className="kd-label">Runtime output (last lines · full log: {runtimeStatus.log_path})</div>
@@ -754,9 +771,9 @@ export function App() {
                 <div>
                   <h2 className="kd-panel-title">Quick Tuning Profile</h2>
                   <div className="kd-subtitle">
-                    <strong>{NOT_WIRED_LABEL}</strong>: presets also change {unwiredProfileLabels}, which the Runtime
-                    does not read. Only the compile worker cap ({activeProfile.compileWorkersCap}, sent as
-                    LARP_PIPELINE_WORKERS) reaches the Runtime.
+                    Sent to the Runtime at launch: compile workers, target FPS, upscaler, DLSS frame generation and
+                    sub-render workers. <strong>{NOT_WIRED_LABEL}</strong>: presets also change {unwiredProfileLabels},
+                    which the Runtime does not read.
                   </div>
                 </div>
                 <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('profiles')}>
@@ -796,8 +813,8 @@ export function App() {
                 </div>
                 <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   <div className="kd-subtitle">
-                    <strong>{NOT_WIRED_LABEL}</strong>: the vendor buttons change only the saved upscaler and
-                    present mode; the Runtime does not read them.
+                    The vendor buttons pick the upscaler and present mode sent at launch (DLSS or FSR, and DLSS frame
+                    generation). XeSS and DLSS Ray Reconstruction are <strong>{NOT_WIRED_LABEL}</strong>.
                   </div>
                   <div className="kd-detent-group" role="group" aria-label="Compact hardware selector">
                     {(
@@ -819,7 +836,10 @@ export function App() {
                   </div>
                   <div className="kd-subtitle">
                     Active upscaler: <strong>{activeProfile.upscalerMode}</strong> · Present:{' '}
-                    <strong>{activeProfile.presentMode}</strong> · {NOT_WIRED_LABEL} (saved only)
+                    <strong>{activeProfile.presentMode}</strong> ·{' '}
+                    {activeLaunchVars.length > 0
+                      ? `sent as ${activeLaunchVars.map(([k, v]) => `${k}=${v}`).join(', ')}`
+                      : `not sent (${NOT_WIRED_LABEL})`}
                     {activeProfile.telemetryPauseWhenHidden ? ' · Graphs pause while the Deck is hidden.' : ''}
                   </div>
                 </div>

@@ -4,6 +4,11 @@
 //! with only the environment the Runtime actually reads, writes its output to a log in
 //! the state folder, and reports the child's real state and exit code.
 //!
+//! Settings reach the Runtime as `LARP_*` variables, which win over the title's own
+//! settings file. Each value is checked against what the Runtime takes and turned into
+//! its form ([`settings_env`]); a value it does not take is left out with a warning, and
+//! every Deck-owned variable not set is removed from the child's environment.
+//!
 //! The title exe is always a file the user picked; nothing here knows any title by name.
 
 use serde::{Deserialize, Serialize};
@@ -25,16 +30,198 @@ pub const LAUNCH_LOG_NAME: &str = "runtime-launch.log";
 const LOG_TAIL_LINES: usize = 12;
 /// Bytes read from the end of the log to find the tail.
 const LOG_TAIL_BYTES: u64 = 16 * 1024;
-/// Upper bound for the compile-worker setting passed to the Runtime.
-const MAX_PIPELINE_WORKERS: u32 = 256;
+/// The Runtime's compile workers, 1 to 24 (`workers_override` in larp-gpu's pipeline/make.rs).
+const MAX_PIPELINE_WORKERS: f64 = 24.0;
+/// The Runtime's frame-rate cap, a whole number from 1 to 1000 (`env` in larp-hle's settings.rs).
+const MAX_FRAME_RATE: f64 = 1000.0;
+/// The title's own recording threads; the Runtime takes this or one more up to
+/// [`MAX_SUBRENDER_WORKERS`] (`asked` in apps/larp's subrender.rs).
+const BUILT_SUBRENDER_WORKERS: f64 = 5.0;
+/// The most recording threads the Runtime gives any build (fewer where a build has fewer added).
+const MAX_SUBRENDER_WORKERS: f64 = 8.0;
 
-/// Settings sent with a launch: only ones the Runtime reads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Every Runtime variable the Deck decides. Each launch either sets it or removes it
+/// from the child's environment, so a value left in the Deck's own environment never
+/// reaches the Runtime by accident (DRED is on for any value at all, even `0`).
+pub const DECK_RUNTIME_VARS: [&str; 8] = [
+    "LARP_PIPELINE_WORKERS",
+    "LARP_FRAME_RATE",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_D3D12_DRED",
+];
+
+/// Settings sent with a launch, as the Deck has them (camelCase over IPC). Each is
+/// checked and turned into the Runtime's own value by [`settings_env`]; a value the
+/// Runtime does not take is never passed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LaunchSettings {
-    /// `LARP_PIPELINE_WORKERS`.
-    pub pipeline_workers: Option<u32>,
     /// `NOHITCH_TELEMETRY` (`1` or `0`).
     pub telemetry: bool,
+    /// Compile-worker cap: `LARP_PIPELINE_WORKERS`, held to 1 to 24.
+    #[serde(default)]
+    pub pipeline_workers: Option<f64>,
+    /// Target FPS: `LARP_FRAME_RATE`, a whole number from 1 to 1000.
+    #[serde(default)]
+    pub target_fps: Option<f64>,
+    /// Deck upscaler mode: `native`, `dlss_sr` or `fsr` (`LARP_UPSCALER` off, dlss, fsr).
+    #[serde(default)]
+    pub upscaler_mode: Option<String>,
+    /// Catalog upscaler quality: `native_aa`, `quality`, `balanced` or `performance`
+    /// (`LARP_UPSCALER_SCALE`), sent only with DLSS or FSR.
+    #[serde(default)]
+    pub upscaler_quality: Option<String>,
+    /// Deck present mode; only `frame_gen_dlss_g` has a Runtime knob.
+    #[serde(default)]
+    pub present_mode: Option<String>,
+    /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 or 6 to 8.
+    #[serde(default)]
+    pub subrender_workers: Option<f64>,
+    /// Catalog DRED "Always On": `LARP_D3D12_DRED=1`; otherwise the variable is removed.
+    #[serde(default)]
+    pub dred_always_on: bool,
+}
+
+/// What the settings give the Runtime: variables to set (in order), Deck-owned
+/// variables to remove, and a plain-English line for every value left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsEnv {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// A whole number, if `v` is one.
+fn whole(v: f64) -> Option<f64> {
+    (v.is_finite() && v.fract().abs() < f64::EPSILON).then_some(v)
+}
+
+/// The Runtime variables for `s`. Mirrored by `planRuntimeEnv` in the UI's
+/// contracts/launch.ts; both are checked against tests/fixtures/launch-env-cases.json.
+pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
+    fn put(set: &mut Vec<(String, String)>, k: &str, v: String) {
+        set.push((k.to_string(), v));
+    }
+    let mut set: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    put(&mut set, "NOHITCH_TELEMETRY", if s.telemetry { "1" } else { "0" }.to_string());
+
+    if let Some(n) = s.pipeline_workers {
+        match whole(n) {
+            Some(n) => {
+                let held = n.clamp(1.0, MAX_PIPELINE_WORKERS);
+                if !(1.0..=MAX_PIPELINE_WORKERS).contains(&n) {
+                    warnings.push(format!(
+                        "Compile workers {n}: the Runtime takes 1 to {MAX_PIPELINE_WORKERS}, held to {held}."
+                    ));
+                }
+                put(&mut set, "LARP_PIPELINE_WORKERS", format!("{held}"));
+            }
+            None => warnings.push(format!(
+                "Compile workers {n} is not a whole number; LARP_PIPELINE_WORKERS not sent."
+            )),
+        }
+    }
+
+    if let Some(n) = s.target_fps {
+        match whole(n).filter(|n| (1.0..=MAX_FRAME_RATE).contains(n)) {
+            Some(n) => put(&mut set, "LARP_FRAME_RATE", format!("{n}")),
+            None => warnings.push(format!(
+                "Target FPS {n} is not a whole number from 1 to {MAX_FRAME_RATE}; LARP_FRAME_RATE not sent."
+            )),
+        }
+    }
+
+    let upscaler: Option<&str> = match s.upscaler_mode.as_deref() {
+        None => None,
+        Some("native") => Some("off"),
+        Some("dlss_sr") => Some("dlss"),
+        Some("fsr") => Some("fsr"),
+        Some("dlss_rr") => {
+            warnings.push(
+                "DLSS Ray Reconstruction has no Runtime support yet; LARP_UPSCALER not sent, the title's settings file decides."
+                    .to_string(),
+            );
+            None
+        }
+        Some("xess") => {
+            warnings.push(
+                "XeSS has no Runtime support yet; LARP_UPSCALER not sent, the title's settings file decides.".to_string(),
+            );
+            None
+        }
+        Some(other) => {
+            warnings.push(format!(
+                "Upscaler mode {other} is not one the Runtime takes (native, DLSS or FSR); LARP_UPSCALER not sent."
+            ));
+            None
+        }
+    };
+    if let Some(u) = upscaler {
+        put(&mut set, "LARP_UPSCALER", u.to_string());
+    }
+    let upscaling = matches!(upscaler, Some("dlss" | "fsr"));
+
+    if let Some(q) = s.upscaler_quality.as_deref() {
+        let scale = match q {
+            "native_aa" => Some("1.0"),
+            "quality" => Some("0.6667"),
+            "balanced" => Some("0.58"),
+            "performance" => Some("0.5"),
+            _ => None,
+        };
+        match scale {
+            Some(v) if upscaling => put(&mut set, "LARP_UPSCALER_SCALE", v.to_string()),
+            // Nothing is upscaled: there is no render scale to send.
+            Some(_) => {}
+            None => warnings.push(format!(
+                "Upscaler quality {q} has no Runtime scale; LARP_UPSCALER_SCALE not sent."
+            )),
+        }
+    }
+
+    match s.present_mode.as_deref() {
+        Some("frame_gen_dlss_g") if upscaling => {
+            put(&mut set, "LARP_FRAME_GENERATION", "2x".to_string());
+            put(&mut set, "LARP_FRAME_GENERATOR", "dlss".to_string());
+        }
+        Some("frame_gen_dlss_g") => warnings.push(
+            "DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent."
+                .to_string(),
+        ),
+        // No Runtime knob for these.
+        None | Some("vsync" | "tearing_vrr" | "mailbox" | "immediate" | "unknown") => {}
+        Some(other) => warnings.push(format!("Present mode {other} is not one the Deck knows; nothing sent for it.")),
+    }
+
+    if let Some(n) = s.subrender_workers {
+        match whole(n).filter(|n| (BUILT_SUBRENDER_WORKERS..=MAX_SUBRENDER_WORKERS).contains(n)) {
+            Some(n) => put(&mut set, "LARP_SUBRENDER_WORKERS", format!("{n}")),
+            None => warnings.push(format!(
+                "Sub-render workers {n}: the Runtime takes {BUILT_SUBRENDER_WORKERS} (the title's own) or {} to \
+                 {MAX_SUBRENDER_WORKERS}; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the \
+                 title's build allows.",
+                BUILT_SUBRENDER_WORKERS + 1.0
+            )),
+        }
+    }
+
+    // Presence-only in the Runtime: any value, even `0`, turns DRED on.
+    if s.dred_always_on {
+        put(&mut set, "LARP_D3D12_DRED", "1".to_string());
+    }
+
+    let unset = DECK_RUNTIME_VARS
+        .iter()
+        .filter(|&&var| !set.iter().any(|(name, _)| name == var))
+        .map(|&var| var.to_string())
+        .collect();
+    SettingsEnv { set, unset, warnings }
 }
 
 /// Everything needed to start the child, decided before spawning.
@@ -42,9 +229,34 @@ pub struct LaunchSettings {
 pub struct LaunchPlan {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// Variables set for the child.
     pub env: Vec<(String, String)>,
+    /// Variables removed from the child's environment (inherited from the Deck's otherwise).
+    pub env_remove: Vec<String>,
+    /// Settings left out because the Runtime does not take them.
+    pub warnings: Vec<String>,
     pub cwd: PathBuf,
     pub log_path: PathBuf,
+}
+
+/// What `launch_runtime` returns: the child's state, the settings left out, and the
+/// variables that were set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOutcome {
+    #[serde(flatten)]
+    pub status: RuntimeProcessStatus,
+    pub warnings: Vec<String>,
+    pub sent_env: Vec<(String, String)>,
+}
+
+/// Gives `cmd` the plan's environment: removals first, then the values set.
+pub fn apply_env(cmd: &mut Command, plan: &LaunchPlan) {
+    for k in &plan.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &plan.env {
+        cmd.env(k, v);
+    }
 }
 
 /// The child's state as the UI sees it.
@@ -95,14 +307,9 @@ pub fn build_launch_plan(
         ));
     }
 
-    let mut env = vec![
-        ("NOHITCH_STATE_DIR".to_string(), state_dir.to_string_lossy().into_owned()),
-        ("NOHITCH_TELEMETRY".to_string(), if settings.telemetry { "1" } else { "0" }.to_string()),
-    ];
-    if let Some(n) = settings.pipeline_workers {
-        let n = n.clamp(1, MAX_PIPELINE_WORKERS);
-        env.push(("LARP_PIPELINE_WORKERS".to_string(), n.to_string()));
-    }
+    let SettingsEnv { set, unset, warnings } = settings_env(settings);
+    let mut env = vec![("NOHITCH_STATE_DIR".to_string(), state_dir.to_string_lossy().into_owned())];
+    env.extend(set);
 
     let cwd = runtime_exe
         .parent()
@@ -117,6 +324,8 @@ pub fn build_launch_plan(
             OsString::from("--execute"),
         ],
         env,
+        env_remove: unset,
+        warnings,
         cwd,
         log_path: state_dir.join(LAUNCH_LOG_NAME),
     })
@@ -328,9 +537,7 @@ impl Launcher {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
-        for (k, v) in &plan.env {
-            cmd.env(k, v);
-        }
+        apply_env(&mut cmd, plan);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -497,7 +704,7 @@ mod tests {
     fn plan_rejects_bad_inputs() {
         let state = temp_dir("reject");
         let runtime = system32("where.exe");
-        let s = LaunchSettings { pipeline_workers: Some(4), telemetry: true };
+        let s = LaunchSettings { pipeline_workers: Some(4.0), telemetry: true, ..Default::default() };
         assert!(build_launch_plan(&runtime, Path::new("title.exe"), &s, &state)
             .unwrap_err()
             .contains("full path"));
@@ -517,7 +724,7 @@ mod tests {
         let state = temp_dir("plan");
         let runtime = system32("where.exe");
         let title = system32("hostname.exe");
-        let s = LaunchSettings { pipeline_workers: Some(9999), telemetry: false };
+        let s = LaunchSettings { pipeline_workers: Some(9999.0), telemetry: false, ..Default::default() };
         let plan = build_launch_plan(&runtime, &title, &s, &state).unwrap();
         assert_eq!(plan.program, runtime);
         assert_eq!(
@@ -529,7 +736,175 @@ mod tests {
         let keys: Vec<&str> = plan.env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, vec!["NOHITCH_STATE_DIR", "NOHITCH_TELEMETRY", "LARP_PIPELINE_WORKERS"]);
         assert!(plan.env.contains(&("NOHITCH_TELEMETRY".into(), "0".into())));
-        assert!(plan.env.contains(&("LARP_PIPELINE_WORKERS".into(), "256".into())));
+        // Held to the Runtime's own 1 to 24, with a warning.
+        assert!(plan.env.contains(&("LARP_PIPELINE_WORKERS".into(), "24".into())));
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("held to 24"), "{:?}", plan.warnings);
+        let mut removed = plan.env_remove.clone();
+        removed.sort();
+        let mut others: Vec<String> = DECK_RUNTIME_VARS
+            .iter()
+            .filter(|&&v| v != "LARP_PIPELINE_WORKERS")
+            .map(|&v| v.to_string())
+            .collect();
+        others.sort();
+        assert_eq!(removed, others);
+    }
+
+    #[test]
+    fn settings_match_the_cases_shared_with_the_ui() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/launch-env-cases.json")).unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            // The IPC shape: camelCase, with missing values as None.
+            let s: LaunchSettings = serde_json::from_value(c["settings"].clone()).unwrap();
+            let got = settings_env(&s);
+            let want_env: Vec<(String, String)> = serde_json::from_value(c["env"].clone()).unwrap();
+            assert_eq!(got.set, want_env, "{name}");
+            let mut want_unset: Vec<String> = serde_json::from_value(c["unset"].clone()).unwrap();
+            let mut got_unset = got.unset.clone();
+            want_unset.sort();
+            got_unset.sort();
+            assert_eq!(got_unset, want_unset, "{name}");
+            let want_warnings: Vec<String> = serde_json::from_value(c["warnings"].clone()).unwrap();
+            assert_eq!(got.warnings.len(), want_warnings.len(), "{name}: {:?}", got.warnings);
+            for w in &want_warnings {
+                let hits = got.warnings.iter().filter(|x| x.contains(w.as_str())).count();
+                assert_eq!(hits, 1, "{name}: {w} in {:?}", got.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn each_mapping_gives_the_runtime_its_own_value() {
+        let env = |s: LaunchSettings| settings_env(&s).set;
+        let base = || LaunchSettings { telemetry: true, ..Default::default() };
+        fn has(set: &[(String, String)], k: &str, v: &str) -> bool {
+            set.iter().any(|(a, b)| a == k && b == v)
+        }
+
+        let fps = env(LaunchSettings { target_fps: Some(120.0), ..base() });
+        assert!(has(&fps, "LARP_FRAME_RATE", "120"));
+
+        for (deck, runtime) in [("native", "off"), ("dlss_sr", "dlss"), ("fsr", "fsr")] {
+            let set = env(LaunchSettings { upscaler_mode: Some(deck.into()), ..base() });
+            assert!(has(&set, "LARP_UPSCALER", runtime), "{deck}");
+        }
+
+        for (tier, scale) in [("native_aa", "1.0"), ("quality", "0.6667"), ("balanced", "0.58"), ("performance", "0.5")] {
+            let set = env(LaunchSettings {
+                upscaler_mode: Some("dlss_sr".into()),
+                upscaler_quality: Some(tier.into()),
+                ..base()
+            });
+            assert!(has(&set, "LARP_UPSCALER_SCALE", scale), "{tier}");
+            // Every scale is one the Runtime takes (0.33 to 1).
+            let v: f64 = scale.parse().unwrap();
+            assert!((0.33..=1.0).contains(&v), "{tier}");
+        }
+
+        let fg = env(LaunchSettings {
+            upscaler_mode: Some("dlss_sr".into()),
+            present_mode: Some("frame_gen_dlss_g".into()),
+            ..base()
+        });
+        assert!(has(&fg, "LARP_FRAME_GENERATION", "2x"));
+        assert!(has(&fg, "LARP_FRAME_GENERATOR", "dlss"));
+        for mode in ["vsync", "tearing_vrr", "mailbox"] {
+            let set = env(LaunchSettings {
+                upscaler_mode: Some("dlss_sr".into()),
+                present_mode: Some(mode.into()),
+                ..base()
+            });
+            assert!(!set.iter().any(|(k, _)| k.starts_with("LARP_FRAME_GEN")), "{mode}");
+        }
+
+        for n in [5.0, 6.0, 8.0] {
+            let set = env(LaunchSettings { subrender_workers: Some(n), ..base() });
+            assert!(has(&set, "LARP_SUBRENDER_WORKERS", &format!("{n}")), "{n}");
+        }
+
+        let dred = env(LaunchSettings { dred_always_on: true, ..base() });
+        assert!(has(&dred, "LARP_D3D12_DRED", "1"));
+    }
+
+    #[test]
+    fn xess_and_ray_reconstruction_are_refused_not_sent() {
+        for (mode, said) in [("xess", "XeSS"), ("dlss_rr", "Ray Reconstruction")] {
+            let out = settings_env(&LaunchSettings {
+                telemetry: true,
+                upscaler_mode: Some(mode.into()),
+                upscaler_quality: Some("quality".into()),
+                ..Default::default()
+            });
+            assert!(!out.set.iter().any(|(k, _)| k.starts_with("LARP_UPSCALER")), "{mode}: {:?}", out.set);
+            assert!(out.unset.contains(&"LARP_UPSCALER".to_string()), "{mode}");
+            assert_eq!(out.warnings.len(), 1, "{mode}: {:?}", out.warnings);
+            assert!(out.warnings[0].contains(said), "{mode}: {:?}", out.warnings);
+        }
+    }
+
+    #[test]
+    fn dred_off_is_unset_even_when_the_deck_inherited_it() {
+        let state = temp_dir("dred");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+        let set_lines = |dred_always_on: bool| {
+            let s = LaunchSettings { telemetry: true, dred_always_on, ..Default::default() };
+            let plan = build_launch_plan(&runtime, &title, &s, &state).unwrap();
+            let mut cmd = Command::new(system32("cmd.exe"));
+            cmd.args(["/d", "/c", "set", "LARP_"]);
+            // Stand-ins for values the Deck's own environment carries: DRED is on for any
+            // value, even 0, so it must be removed, not set to something.
+            cmd.env("LARP_D3D12_DRED", "0").env("LARP_UPSCALER", "xess");
+            apply_env(&mut cmd, &plan);
+            let out = cmd.output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let off = set_lines(false);
+        assert!(!off.contains("LARP_D3D12_DRED"), "{off}");
+        assert!(!off.contains("LARP_UPSCALER"), "{off}");
+        let on = set_lines(true);
+        assert!(on.lines().any(|l| l.trim() == "LARP_D3D12_DRED=1"), "{on}");
+        assert!(!on.contains("LARP_UPSCALER"), "{on}");
+    }
+
+    #[test]
+    fn launch_settings_arrive_in_the_ui_shape() {
+        let s: LaunchSettings = serde_json::from_value(serde_json::json!({
+            "telemetry": true,
+            "pipelineWorkers": 8,
+            "targetFps": 60,
+            "upscalerMode": "fsr",
+            "upscalerQuality": "balanced",
+            "presentMode": "vsync",
+            "subrenderWorkers": 6,
+            "dredAlwaysOn": true
+        }))
+        .unwrap();
+        assert_eq!(s.pipeline_workers, Some(8.0));
+        assert_eq!(s.upscaler_quality.as_deref(), Some("balanced"));
+        assert!(s.dred_always_on);
+        let bare: LaunchSettings = serde_json::from_value(serde_json::json!({ "telemetry": false })).unwrap();
+        assert_eq!(bare, LaunchSettings::default());
+    }
+
+    #[test]
+    fn launch_outcome_is_the_status_plus_warnings_and_sent_env() {
+        let out = LaunchOutcome {
+            status: Launcher::default().status(),
+            warnings: vec!["XeSS has no Runtime support yet".into()],
+            sent_env: vec![("NOHITCH_TELEMETRY".into(), "1".into())],
+        };
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v["running"], serde_json::Value::Bool(false));
+        assert_eq!(v["pid"], serde_json::Value::Null);
+        assert_eq!(v["warnings"][0], "XeSS has no Runtime support yet");
+        assert_eq!(v["sent_env"][0][0], "NOHITCH_TELEMETRY");
+        assert_eq!(v["sent_env"][0][1], "1");
     }
 
     #[test]
@@ -540,7 +915,7 @@ mod tests {
         let plan = build_launch_plan(
             &system32("where.exe"),
             &system32("hostname.exe"),
-            &LaunchSettings { pipeline_workers: None, telemetry: true },
+            &LaunchSettings { telemetry: true, ..Default::default() },
             &state,
         )
         .unwrap();
@@ -560,6 +935,8 @@ mod tests {
             program: system32("PING.EXE"),
             args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
             env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
             cwd: state.to_path_buf(),
             log_path: state.join(LAUNCH_LOG_NAME),
         };
@@ -665,6 +1042,8 @@ mod tests {
             program: system32("cmd.exe"),
             args: ["/c", "start", "", "/b", "ping", "-n", "30", "127.0.0.1"].map(OsString::from).to_vec(),
             env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
             cwd: state.to_path_buf(),
             log_path: state.join(LAUNCH_LOG_NAME),
         };

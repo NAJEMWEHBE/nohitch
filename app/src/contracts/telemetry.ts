@@ -155,7 +155,8 @@ export const STOCK_PROFILES: TuningProfile[] = [
     presentMode: 'tearing_vrr',
     commitReserveGb: 4,
     compileWorkersCap: 6,
-    subrenderWorkers: 4,
+    // 5 is the title's own recording-thread count; the Runtime takes 5 or 6 to 8, never fewer.
+    subrenderWorkers: 5,
     precisionGuardStrict: true,
     vramShieldEnabled: true,
     telemetryPauseWhenHidden: true,
@@ -200,7 +201,7 @@ export const STOCK_PROFILES: TuningProfile[] = [
     presentMode: 'vsync',
     commitReserveGb: 6,
     compileWorkersCap: 4,
-    subrenderWorkers: 4,
+    subrenderWorkers: 5,
     precisionGuardStrict: true,
     vramShieldEnabled: true,
     telemetryPauseWhenHidden: true,
@@ -380,26 +381,4 @@ export function classifyStall(input: {
     summary,
     remediation,
   };
-}
-
-export function buildRuntimeLaunchArgs(
-  profile: TuningProfile,
-  extraOverrides: Record<string, string> = {}
-): string[] {
-  const base = [
-    `NOHITCH_PROFILE=${profile.id}`,
-    `NOHITCH_TARGET_FPS=${profile.targetFps}`,
-    `NOHITCH_UPSCALER=${profile.upscalerMode}`,
-    `NOHITCH_PRESENT_MODE=${profile.presentMode}`,
-    `NOHITCH_COMMIT_RESERVE_GB=${profile.commitReserveGb}`,
-    `LARP_PIPELINE_WORKERS=${profile.compileWorkersCap}`,
-    `NOHITCH_SUBRENDER_WORKERS=${profile.subrenderWorkers}`,
-    `NOHITCH_PRECISION_GUARD=${profile.precisionGuardStrict ? 'strict' : 'warn'}`,
-    `NOHITCH_VRAM_SHIELD=${profile.vramShieldEnabled ? '1' : '0'}`,
-  ];
-  for (const [k, v] of Object.entries(extraOverrides)) {
-    const key = k.replace(/[^a-z0-9_]/gi, '_').toUpperCase();
-    base.push(`NOHITCH_OPT_${key}=${v}`);
-  }
-  return base;
 }

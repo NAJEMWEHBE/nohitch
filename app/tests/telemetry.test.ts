@@ -4,7 +4,6 @@ import hostProbeFixture from './fixtures/ipc/HostProbeReport.json';
 import type { HostProbeReport } from '../src/services/tauriBridge';
 import {
   STOCK_PROFILES,
-  buildRuntimeLaunchArgs,
   clampProfileForHardware,
   classifyStall,
   computeP95JitterMs,
@@ -202,13 +201,10 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(computePercentileLowFps(state.historyMs, 0.99)).toBeCloseTo(16.1, 1);
   });
 
-  it('flags Preflight CHECK when Strict Precision Guard is turned off and forwards custom overrides', () => {
+  it('flags Preflight CHECK when Strict Precision Guard is turned off', () => {
     const relaxed = { ...STOCK_PROFILES[1], precisionGuardStrict: false };
     const check = evaluatePreflightChecks(85, 0, relaxed, 'nvidia-rtx', false, null);
     expect(check.verdict).toBe('CHECK');
-
-    const args = buildRuntimeLaunchArgs(STOCK_PROFILES[1], { 'hdr-mode': 'SDR Reference' });
-    expect(args).toContain('NOHITCH_OPT_HDR_MODE=SDR Reference');
   });
 
   it('verifies real pure-base shader inventory has 85 shaders, 0 Precision Guard faults, and intact RGB9E5 qualifiers', () => {

@@ -25,10 +25,18 @@ describe('real Runtime launch contract', () => {
     const req = buildRuntimeLaunchRequest(profile, 'D:\\Titles\\title.exe', true);
     expect(req).toEqual({
       titleExe: 'D:\\Titles\\title.exe',
-      pipelineWorkers: profile.compileWorkersCap,
-      telemetry: true,
+      settings: {
+        telemetry: true,
+        pipelineWorkers: profile.compileWorkersCap,
+        targetFps: profile.targetFps,
+        upscalerMode: profile.upscalerMode,
+        upscalerQuality: 'quality',
+        presentMode: profile.presentMode,
+        subrenderWorkers: profile.subrenderWorkers,
+        dredAlwaysOn: false,
+      },
     });
-    expect(buildRuntimeLaunchRequest(profile, 'D:\\Titles\\title.exe', false).telemetry).toBe(false);
+    expect(buildRuntimeLaunchRequest(profile, 'D:\\Titles\\title.exe', false).settings.telemetry).toBe(false);
   });
 
   it('refuses to build a request for an invalid title path', () => {
@@ -36,13 +44,16 @@ describe('real Runtime launch contract', () => {
   });
 
   it('marks every profile field the Runtime ignores as not wired', () => {
-    expect(RUNTIME_WIRED_PROFILE_FIELDS).toEqual(['compileWorkersCap']);
+    expect(RUNTIME_WIRED_PROFILE_FIELDS).toContain('compileWorkersCap');
     const unwired = listUnwiredProfileFields().map((f) => f.field);
-    expect(unwired).toContain('targetFps');
-    expect(unwired).toContain('upscalerMode');
-    expect(unwired).toContain('presentMode');
+    expect(unwired).toContain('commitReserveGb');
+    expect(unwired).toContain('precisionGuardStrict');
     expect(unwired).toContain('vramShieldEnabled');
     expect(unwired).not.toContain('compileWorkersCap');
+    expect(unwired).not.toContain('targetFps');
+    expect(unwired).not.toContain('upscalerMode');
+    expect(unwired).not.toContain('presentMode');
+    expect(unwired).not.toContain('subrenderWorkers');
   });
 
   it('gives a usable bar width even when a budget is zero', () => {
