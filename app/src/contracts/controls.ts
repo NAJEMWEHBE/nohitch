@@ -1,7 +1,7 @@
 // The mouse and keyboard layout the release ships next to the Runtime (assets/bindings.ini),
 // plus the canonical action table and key-token contract shared with `crates/larp-keymap`.
 import shipped from '../../../assets/bindings.ini?raw';
-import type { ControlsLocale, ControlsStringKey } from './controlsStrings';
+import { tControls, type ControlsLocale, type ControlsStringKey } from './controlsStrings';
 
 export const SHIPPED_LAYOUT: string = shipped;
 
@@ -782,4 +782,19 @@ export function parseLayout(text: string): Layout {
     else layout.rows.push({ input, label: LABELS[input] ?? input, keys });
   }
   return layout;
+}
+
+export function psLabelKey(shape: PlayStationShapeId): ControlsStringKey {
+  return `controls.ps.${shape}` as ControlsStringKey;
+}
+
+/** Visible short label for a PlayStation button/stick next to its glyph, localized for Arabic. */
+export function psVisibleLabel(
+  locale: ControlsLocale,
+  prompt: { psShape: PlayStationShapeId; psAscii: string }
+): string {
+  if (locale === 'en') return prompt.psAscii;
+  const full = tControls(locale, psLabelKey(prompt.psShape));
+  const prefix = `${tControls(locale, 'controls.profile.playstation')} `;
+  return full.startsWith(prefix) ? full.slice(prefix.length) : full;
 }

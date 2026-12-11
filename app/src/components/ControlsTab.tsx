@@ -21,6 +21,8 @@ import {
   CANONICAL_ACTIONS,
   PROMPT_PROFILE_OPTIONS,
   formatKeyDisplay,
+  psLabelKey,
+  psVisibleLabel,
   resolveEffectiveProfile,
   type ActionBindingSlots,
   type ActionGroup,
@@ -130,17 +132,6 @@ const SPRINT_LABEL_KEY: Record<SprintModeValue, ControlsStringKey> = {
   tap: 'controls.feel.sprint.tap',
   holda: 'controls.feel.sprint.holda',
 };
-
-function psLabelKey(shape: CanonicalActionSpec['psShape']): ControlsStringKey {
-  return `controls.ps.${shape}` as ControlsStringKey;
-}
-
-function psVisibleLabel(locale: ControlsLocale, action: CanonicalActionSpec): string {
-  if (locale === 'en') return action.psAscii;
-  const full = tControls(locale, psLabelKey(action.psShape));
-  const prefix = `${tControls(locale, 'controls.profile.playstation')} `;
-  return full.startsWith(prefix) ? full.slice(prefix.length) : full;
-}
 
 function actionLabelFor(output: string, locale: ControlsLocale): string {
   const spec = CANONICAL_ACTIONS.find(

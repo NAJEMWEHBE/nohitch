@@ -431,8 +431,8 @@ pub(super) struct Menu {
 /// Lock-free mirror of `State.menu.open` so the poll loop avoids taking `STATE` twice per poll.
 static OPEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(test)]
-pub(super) fn reset_open_flag_for_test() {
+/// Resets [`OPEN`] to `false`. Callers must hold [`state()`] while replacing or clearing `State`.
+pub(super) fn reset_open_flag() {
     OPEN.store(false, Ordering::Release);
 }
 

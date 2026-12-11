@@ -30,6 +30,13 @@ export const DEFAULT_AIM_SENSITIVITY = 0.0015;
 /** Engine default stick/wheel mouse sensitivity (`bindings.ini` / `ParsedKeymap::default`). */
 export const DEFAULT_WHEEL_SENSITIVITY = 0.045;
 
+/** Valid finite bounds for `Sensitivity` (`crates/larp-keymap/src/lib.rs`). */
+export const SENSITIVITY_MIN = 0.0001;
+export const SENSITIVITY_MAX = 1.0;
+/** Valid finite bounds for `AimSensitivity` (`crates/larp-keymap/src/lib.rs`). */
+export const AIM_SENSITIVITY_MIN = 0.00005;
+export const AIM_SENSITIVITY_MAX = 0.05;
+
 export const AIM_SENSITIVITY_MIN_PERCENT = 20;
 export const AIM_SENSITIVITY_MAX_PERCENT = 400;
 export const WHEEL_SENSITIVITY_MIN_PERCENT = 20;
@@ -661,7 +668,7 @@ export function buildSettingPatch(
     return { kind: 'setting', key, value: formatTrimmedDecimal(value, 5) };
   }
   if (key === 'Sensitivity' && typeof value === 'number') {
-    return { kind: 'setting', key, value: value.toFixed(3) };
+    return { kind: 'setting', key, value: formatTrimmedDecimal(value, 4) };
   }
   if (typeof value === 'boolean') {
     return { kind: 'setting', key, value: value ? 'on' : 'off' };
@@ -731,11 +738,17 @@ export function applyPatchesToKeymapView(
     const v = patch.value.trim().toLowerCase();
     const boolVal = v === 'on' || v === '1' || v === 'true' || v === 'yes';
     if (k === 'aimsensitivity') {
-      const parsed = Number.parseFloat(patch.value);
-      if (Number.isFinite(parsed) && parsed > 0) next = { ...next, aimSensitivity: parsed };
+      const trimmed = patch.value.trim();
+      const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+      if (Number.isFinite(parsed) && parsed >= AIM_SENSITIVITY_MIN && parsed <= AIM_SENSITIVITY_MAX) {
+        next = { ...next, aimSensitivity: parsed };
+      }
     } else if (k === 'sensitivity') {
-      const parsed = Number.parseFloat(patch.value);
-      if (Number.isFinite(parsed) && parsed > 0) next = { ...next, sensitivity: parsed };
+      const trimmed = patch.value.trim();
+      const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+      if (Number.isFinite(parsed) && parsed >= SENSITIVITY_MIN && parsed <= SENSITIVITY_MAX) {
+        next = { ...next, sensitivity: parsed };
+      }
     } else if (k === 'inverty') {
       next = { ...next, invertY: boolVal };
     } else if (k === 'menumouse') {

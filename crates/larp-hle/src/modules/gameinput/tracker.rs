@@ -439,13 +439,13 @@ mod tests {
         let mut pads = none();
         pads[0] = idle(PadFamily::PlayStation);
         assert_eq!(run.poll(pads, &[]), InputFamily::PlayStation);
-        assert_eq!(run.poll(pads, &[b'W']), InputFamily::Pc);
+        assert_eq!(run.poll(pads, b"W"), InputFamily::Pc);
         // Holding the key does not keep winning over a later press.
         pads[0] = pressed(PadFamily::PlayStation);
-        assert_eq!(run.poll(pads, &[b'W']), InputFamily::PlayStation);
+        assert_eq!(run.poll(pads, b"W"), InputFamily::PlayStation);
         // A new key while W is still held is new input.
         pads[0] = idle(PadFamily::PlayStation);
-        assert_eq!(run.poll(pads, &[b'W', b'E']), InputFamily::Pc);
+        assert_eq!(run.poll(pads, b"WE"), InputFamily::Pc);
     }
 
     #[test]
@@ -454,7 +454,7 @@ mod tests {
         let mut pads = none();
         pads[0] = idle(PadFamily::Xbox);
         run.poll(pads, &[]);
-        run.poll(pads, &[b'W']);
+        run.poll(pads, b"W");
         assert_eq!(run.poll(pads, &[]), InputFamily::Pc);
         // A drifting stick under the dead zone, for a long time.
         pads[0] = stick(PadFamily::Xbox, DEAD_ZONE * 0.6);
@@ -467,7 +467,7 @@ mod tests {
         let mut pads = none();
         pads[0] = idle(PadFamily::PlayStation);
         run.poll(pads, &[]);
-        assert_eq!(run.poll(pads, &[b'W']), InputFamily::Pc);
+        assert_eq!(run.poll(pads, b"W"), InputFamily::Pc);
         // A flick: past the dead zone for one poll.
         pads[0] = stick(PadFamily::PlayStation, 0.9);
         assert_eq!(run.poll(pads, &[]), InputFamily::Pc);
@@ -580,21 +580,22 @@ mod tests {
         assert!(!report.roster_changed(&pads));
 
         let mut sent = Vec::new();
-        let mut update = |report: &mut Report, now: u64, pads: &[Option<(PadFamily, PadState)>; PADS], keys: &[u8], ok: bool| {
-            report.update(now, pads, keys, &Mice::default(), InputMode::Auto, PromptProfile::Auto, SdlTypes::Ok, |s| {
-                if ok {
-                    sent.push(s);
-                }
-                ok
-            })
-        };
-        assert_eq!(update(&mut report, 8 * MS, &pads, &[], true), InputFamily::PlayStation);
-        // Nothing changed: nothing sent.
-        update(&mut report, 16 * MS, &pads, &[], true);
-        // A key: keyboard and mouse, but the cell is busy; sent at the next poll.
-        update(&mut report, 24 * MS, &pads, &[b'W'], false);
-        update(&mut report, 32 * MS, &pads, &[b'W'], true);
-        drop(update);
+        {
+            let mut update = |report: &mut Report, now: u64, pads: &[Option<(PadFamily, PadState)>; PADS], keys: &[u8], ok: bool| {
+                report.update(now, pads, keys, &Mice::default(), InputMode::Auto, PromptProfile::Auto, SdlTypes::Ok, |s| {
+                    if ok {
+                        sent.push(s);
+                    }
+                    ok
+                })
+            };
+            assert_eq!(update(&mut report, 8 * MS, &pads, &[], true), InputFamily::PlayStation);
+            // Nothing changed: nothing sent.
+            update(&mut report, 16 * MS, &pads, &[], true);
+            // A key: keyboard and mouse, but the cell is busy; sent at the next poll.
+            update(&mut report, 24 * MS, &pads, b"W", false);
+            update(&mut report, 32 * MS, &pads, b"W", true);
+        }
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert_eq!(
             sent[0],
@@ -637,12 +638,12 @@ mod tests {
         pads[0] = stick(PadFamily::PlayStation, 0.9);
         assert_eq!(run.hold(4, pads, &[]), InputFamily::PlayStation);
         // Key tapped at ~40ms while stick stays pushed.
-        assert_eq!(run.poll(pads, &[b'W']), InputFamily::Pc);
+        assert_eq!(run.poll(pads, b"W"), InputFamily::Pc);
         // Keep holding stick past HOLD_US (100ms): must reclaim PlayStation.
         assert_eq!(run.hold(16, pads, &[]), InputFamily::PlayStation);
 
         // 2. Stick already held past HOLD_US, key tapped, stick stays pushed -> reclaims on next poll.
-        assert_eq!(run.poll(pads, &[b'E']), InputFamily::Pc);
+        assert_eq!(run.poll(pads, b"E"), InputFamily::Pc);
         assert_eq!(run.poll(pads, &[]), InputFamily::PlayStation);
 
         // 3. Continuous mouse motion started before a pad button tap, crossing HOLD_US after -> must reclaim Pc.

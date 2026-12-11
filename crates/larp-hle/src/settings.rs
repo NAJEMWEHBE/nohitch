@@ -132,8 +132,8 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 #[cfg(test)]
 pub(crate) fn install_empty_menu_for_test() {
-    menu::reset_open_flag_for_test();
-    *state() = Some(State {
+    let mut guard = state();
+    *guard = Some(State {
         path: PathBuf::from("test-settings.ini"),
         file: file::File::parse(""),
         opts: Vec::new(),
@@ -142,12 +142,14 @@ pub(crate) fn install_empty_menu_for_test() {
         live: false,
         applied: false,
     });
+    menu::reset_open_flag();
 }
 
 #[cfg(test)]
 pub(crate) fn clear_menu_for_test() {
-    menu::reset_open_flag_for_test();
-    *state() = None;
+    let mut guard = state();
+    *guard = None;
+    menu::reset_open_flag();
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
@@ -428,7 +430,8 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
-    *state() = Some(State {
+    let mut guard = state();
+    *guard = Some(State {
         path,
         file,
         opts,
@@ -437,6 +440,7 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
     });
+    menu::reset_open_flag();
 }
 
 /// The output size this run asks for (the environment's); `None` where the
@@ -908,5 +912,35 @@ mod tests {
         assert_eq!(output_cap_of(output_def(), " 1920X1080 "), Some(size(1920, 1080)));
         assert_eq!(output_cap_of(output_def(), "3440x1440"), None);
         assert_eq!(output_cap_of(output_def(), ""), None);
+    }
+
+    #[test]
+    fn load_resets_menu_open_flag_when_replacing_open_menu_state() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_empty_menu_for_test();
+        assert!(!menu::is_open());
+
+        assert!(menu::input(menu::TOGGLE, true));
+        assert!(menu::is_open(), "F10 toggle should open the menu");
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "larp_settings_reset_open_{}_{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::write(&temp_path, "");
+        load(temp_path.clone());
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert!(
+            !menu::is_open(),
+            "settings::load must reset menu OPEN when replacing State"
+        );
+        larp_gpu::overlay::hide();
+        clear_menu_for_test();
+        assert!(!menu::is_open());
     }
 }
