@@ -37,6 +37,15 @@ describe('launch settings -> Runtime environment (shared cases with the Rust lau
     }
   });
 
+  it('warns with the async compute trade-off and opt-in wording when subrenderWorkers is out of range', () => {
+    const out = planRuntimeEnv({ telemetry: true, subrenderWorkers: 4 });
+    expect(out.warnings).toEqual([
+      "Sub-render workers 4: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); " +
+        'LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to up to 8 threads with async compute off ' +
+        '(set LARP_ASYNC_COMPUTE=1 to opt into async compute on 5 threads).',
+    ]);
+  });
+
   it('never sends LARP_D3D12_DRED unless DRED is always on (the Runtime turns it on for any value, even 0)', () => {
     const off = planRuntimeEnv({ telemetry: true, dredAlwaysOn: false });
     expect(off.set.some(([k]) => k === 'LARP_D3D12_DRED')).toBe(false);

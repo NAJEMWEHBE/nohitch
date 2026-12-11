@@ -163,10 +163,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
     let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    if list.has_needs_direct_retry() {
+        return false;
+    }
     if !first && !written {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    if list.has_needs_direct_retry() {
+        return false;
+    }
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },

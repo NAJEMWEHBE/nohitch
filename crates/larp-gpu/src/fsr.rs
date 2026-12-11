@@ -357,17 +357,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     };
     let mut code = ffx::ERROR;
     let mut ran = false;
+    let named = title.resources.map(|r| r.resource as This);
+    // Each resource stated as the title states it, where that holds
+    // the runtime's use; else moved for the dispatch (module comment).
+    let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+    let moved: Vec<(usize, u32, u32)> = (0..7)
+        .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+        .filter(|&i| title.resources[i].state & needs(i) == 0)
+        .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+        .collect();
+    if moved.iter().any(|&(_, from, to)| {
+        !crate::barriers::is_compute_layout(crate::barriers::state_layout(from))
+            || !crate::barriers::is_compute_layout(crate::barriers::state_layout(to))
+    }) {
+        crate::list::promote_to_direct(title_list);
+    }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }

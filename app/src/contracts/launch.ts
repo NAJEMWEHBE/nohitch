@@ -330,9 +330,10 @@ export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
       set.push(['LARP_SUBRENDER_WORKERS', String(n)]);
     } else {
       warnings.push(
-        `Sub-render workers ${n}: the Runtime takes ${BUILT_SUBRENDER_WORKERS} (the title's own) or ` +
-          `${BUILT_SUBRENDER_WORKERS + 1} to ${MAX_SUBRENDER_WORKERS}; LARP_SUBRENDER_WORKERS not sent, ` +
-          "so the Runtime uses as many as the title's build allows."
+        `Sub-render workers ${n}: the Runtime takes ${BUILT_SUBRENDER_WORKERS} (the title's own, async compute on) or ` +
+          `${BUILT_SUBRENDER_WORKERS + 1} to ${MAX_SUBRENDER_WORKERS} (async compute off); LARP_SUBRENDER_WORKERS not sent, ` +
+          `so the Runtime defaults to up to ${MAX_SUBRENDER_WORKERS} threads with async compute off ` +
+          `(set LARP_ASYNC_COMPUTE=1 to opt into async compute on ${BUILT_SUBRENDER_WORKERS} threads).`
       );
     }
   }
