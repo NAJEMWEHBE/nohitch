@@ -245,6 +245,56 @@ describe('the display question only matters when it changes the FPS target', () 
   });
 });
 
+describe('unticking a row releases the hand-set rows its links pulled in', () => {
+  it('FPS route: tick then untick the FPS row leaves a hand-set upscaler alone', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 70 });
+    const rows = buildSetupSheet(current({ upscalerMode: 'native', presentMode: 'vsync', targetFps: 141 }), rec, ['upscaler'], 'nvidia-rtx');
+    const open = defaultTicks(rows);
+    const on = toggleTick(rows, open, 'target-fps', []);
+    expect(on).toEqual(expect.arrayContaining(['target-fps', 'frame-generation', 'upscaler']));
+    expect(toggleTick(rows, on, 'target-fps', [])).toEqual(open);
+  });
+
+  it('safe fallback: tick then untick the upscaler leaves hand-set frame generation and FPS alone', () => {
+    const rec = recommendForHost(null);
+    const rows = buildSetupSheet(current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 120 }), rec, ['frame-generation', 'target-fps'], 'nvidia-rtx');
+    const open = defaultTicks(rows);
+    const on = toggleTick(rows, open, 'upscaler', []);
+    expect(on).toEqual(expect.arrayContaining(['upscaler', 'frame-generation', 'target-fps']));
+    expect(toggleTick(rows, on, 'upscaler', [])).toEqual(open);
+  });
+
+  it('a hand-set row the user ticked on purpose stays ticked when another row is unticked', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 70 });
+    const rows = buildSetupSheet(current({ upscalerMode: 'native', presentMode: 'vsync', targetFps: 141 }), rec, ['upscaler'], 'nvidia-rtx');
+    const withUpscaler = toggleTick(rows, defaultTicks(rows), 'upscaler', []);
+    const both = toggleTick(rows, withUpscaler, 'target-fps', ['upscaler']);
+    expect(toggleTick(rows, both, 'target-fps', ['upscaler'])).toContain('upscaler');
+  });
+
+  it('over every probe, start and hand-set pair: tick then untick any unticked row gives back the opening ticks', () => {
+    const starts = [current(), current({ upscalerMode: 'native', presentMode: 'vsync', targetFps: 144 }), current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 120 })];
+    const handSets: LaunchSettingId[][] = [[], ['upscaler'], ['frame-generation', 'target-fps'], ['upscaler', 'target-fps']];
+    for (const [name, p] of Object.entries(PROBES)) {
+      for (const vrr of ['yes', 'unsure'] as const) {
+        const rec = recommendForHost(p, { vrr });
+        for (const start of starts) {
+          for (const hand of handSets) {
+            const rows = buildSetupSheet(start, rec, hand, 'nvidia-rtx');
+            const open = defaultTicks(rows, { vrrAnswered: vrr !== 'unsure' });
+            for (const r of rows) {
+              if (r.same || open.includes(r.id)) continue;
+              const opts = { vrrAnswered: vrr !== 'unsure' };
+              const on = toggleTick(rows, open, r.id, [], opts);
+              expect(toggleTick(rows, on, r.id, [], opts), `${name}/${vrr}/${hand}/${r.id}`).toEqual(open);
+            }
+          }
+        }
+      }
+    }
+  });
+});
+
 describe('a start with frame generation on and no upscaler (selectable in All Settings)', () => {
   it('unticking the upscaler leaves nothing ticked: an "Already set" row is never pulled in', () => {
     const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
