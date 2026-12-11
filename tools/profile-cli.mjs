@@ -476,8 +476,9 @@ export function validateProfile(profile) {
   return { valid: errors.length === 0, errors };
 }
 
-function normalizeRefreshHz(hz) {
-  const clamped = Math.max(30, Math.min(1000, hz));
+/** Rounds to a whole Hz when within 0.01 of one, else to 2 decimals, within min..1000 (a display's refresh: 30). */
+function normalizeRefreshHz(hz, min = 30) {
+  const clamped = Math.max(min, Math.min(1000, hz));
   const nearestInt = Math.round(clamped);
   if (Math.abs(clamped - nearestInt) <= 0.01) return nearestInt;
   return Math.round(clamped * 100) / 100;
@@ -824,7 +825,12 @@ export function clampDeckProfileForHardware(profile, hardware = {}) {
 
   const fpsBefore = next.targetFps;
   if (typeof next.targetFps === "number" && Number.isFinite(next.targetFps)) {
-    applyClamp("targetFps", normalizeRefreshHz(next.targetFps), "Clamped targetFps to the valid refresh range (30-1000 Hz)");
+    const fpsRange = DECK_RANGES.targetFps;
+    applyClamp(
+      "targetFps",
+      normalizeRefreshHz(Math.max(fpsRange.min, Math.min(fpsRange.max, next.targetFps)), fpsRange.min),
+      `Clamped targetFps to the Deck's range (${fpsRange.min}-${fpsRange.max} FPS)`
+    );
     if (refreshHz !== undefined && refreshHz !== null) {
       const ceiling = normalizeRefreshHz(refreshHz);
       if (next.targetFps > ceiling) {
