@@ -12,6 +12,7 @@ import {
   type OverlayChoice,
   type OverlayItemId,
   type OverlayLevel,
+  type OverlayPreviewOptions,
   type OverlayScale,
 } from '../contracts/overlay';
 import { overlayText, type OverlayStringKey } from '../strings/overlay';
@@ -39,14 +40,14 @@ function SampleGraph() {
 export function OverlayPreview({
   choice,
   targetFps,
-  frameGen = false,
+  preview,
 }: {
   choice: OverlayChoice;
   targetFps: number;
-  frameGen?: boolean;
+  preview?: OverlayPreviewOptions;
 }) {
   const noteId = useId();
-  const lines = overlayPreviewLines(choice, targetFps, { frameGen });
+  const lines = overlayPreviewLines(choice, targetFps, preview);
   const partTime = lines.filter((l) => l.onlyWhile);
   const zoom = overlayPreviewZoom(choice.scale);
   return (
@@ -133,13 +134,13 @@ function LevelPicker({ choice, onChange }: { choice: OverlayChoice; onChange: (n
 interface OverlaySectionProps {
   choice: OverlayChoice;
   targetFps: number;
-  /** The launch turns frame generation on (the preview's FPS line shows the base FPS too). */
-  frameGen?: boolean;
+  /** The upscaler and frame generator the launch sends, which the preview names as in game. */
+  preview?: OverlayPreviewOptions;
   onChange: (next: OverlayChoice) => void;
 }
 
 /** The full section (All settings): level, custom lines, corner, size, hotkeys and the preview. */
-export function OverlaySection({ choice, targetFps, frameGen = false, onChange }: OverlaySectionProps) {
+export function OverlaySection({ choice, targetFps, preview, onChange }: OverlaySectionProps) {
   const hintId = useId();
   return (
     <div className="kd-panel">
@@ -244,7 +245,7 @@ export function OverlaySection({ choice, targetFps, frameGen = false, onChange }
           <SentLine choice={choice} />
         </div>
 
-        <OverlayPreview choice={choice} targetFps={targetFps} frameGen={frameGen} />
+        <OverlayPreview choice={choice} targetFps={targetFps} preview={preview} />
       </div>
     </div>
   );

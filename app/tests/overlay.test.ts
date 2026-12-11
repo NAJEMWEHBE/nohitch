@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import cases from './fixtures/overlay-env-cases.json';
 import launcher from '../src-tauri/src/launcher.rs?raw';
-import overlaySource from '../src/contracts/overlay.ts?raw';import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
+import overlaySource from '../src/contracts/overlay.ts?raw';
+import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
 import {
   OVERLAY_DEFAULTS,
@@ -16,13 +17,14 @@ import {
   overlayLaunchLines,
   overlayLevelValue,
   overlayPreviewLines,
+  overlayPreviewOptions,
   overlayPreviewZoom,
   planOverlayEnv,
   toggleOverlayItem,
   type OverlayChoice,
 } from '../src/contracts/overlay';
 import { OVERLAY_STRINGS, overlayText } from '../src/strings/overlay';
-import { buildRuntimeLaunchRequest } from '../src/contracts/launch';
+import { buildRuntimeLaunchRequest, planRuntimeEnv } from '../src/contracts/launch';
 import { DECK_CHOICES_STORAGE_KEY, loadDeckChoices, restoreDeckChoices, saveDeckChoices } from '../src/contracts/deckChoices';
 import { STOCK_PROFILES, type TuningProfile } from '../src/contracts/telemetry';
 import { launchRuntime } from '../src/services/tauriBridge';
@@ -133,7 +135,7 @@ describe('the live preview shows the right lines per level', () => {
   });
 
   it('with frame generation on, the FPS line shows the shown and the base FPS', () => {
-    expect(overlayPreviewLines(choice({ level: 'fps' }), 144, { frameGen: true })[0].value).toBe('144 · 72 base ×2 FG');
+    expect(overlayPreviewLines(choice({ level: 'fps' }), 144, { frameGen: 'dlss' })[0].value).toBe('144 · 72 base ×2 FG');
     expect(overlayPreviewLines(choice({ level: 'fps' }), 144)[0].value).toBe('144');
   });
 
@@ -152,7 +154,7 @@ describe('the live preview shows the right lines per level', () => {
       pipelines: '1204 made · 0 wait · 0 drop',
       stall: '41 ms · shader wait · 12 s ago',
       vram: '6.2 / 9.8 GB',
-      upscaler: 'DLSS K · Quality | 1707x960 → 2560x1440',
+      upscaler: 'DLSS K · Quality | 1712×960 → 2560×1440',
       framegen: 'off',
       cost: '0.08 ms · GPU 0.05',
     });
@@ -167,16 +169,70 @@ describe('the live preview shows the right lines per level', () => {
   });
 
   it('with frame generation, its own line names it; the base rate sits under FPS only when that line is not drawn', () => {
-    const detailed = overlayPreviewLines(choice({ level: 'detailed' }), 60, { frameGen: true });
+    const detailed = overlayPreviewLines(choice({ level: 'detailed' }), 60, { frameGen: 'dlss' });
     expect(detailed.find((l) => l.id === 'framegen')!.value).toBe('DLSS · 30 → 60 fps');
     expect(detailed.find((l) => l.id === 'fps')!.value).toBe('60');
-    expect(overlayPreviewLines(choice({ level: 'simple' }), 60, { frameGen: true })[0].value).toBe('60 · 30 base ×2 FG');
+    expect(overlayPreviewLines(choice({ level: 'simple' }), 60, { frameGen: 'dlss' })[0].value).toBe('60 · 30 base ×2 FG');
   });
 
   it('the upscaler sizes are drawn on a row of their own, as in game', () => {
     const html = renderToStaticMarkup(createElement(OverlayPreview, { choice: choice({ level: 'detailed' }), targetFps: 60 }));
-    expect(html).toMatch(/<div class="kd-ov-line kd-ov-sub"><span class="kd-ov-value">1707x960 → 2560x1440<\/span><\/div>/);
+    expect(html).toMatch(/<div class="kd-ov-line kd-ov-sub"><span class="kd-ov-value">1712×960 → 2560×1440<\/span><\/div>/);
   });
+});
+
+// The Runtime's strings: hud.rs `panel` (frame generation: `{name} · {base} → {shown} fps`, the
+// upscaler's name or "the game's own", sizes `{w}×{h} → {w}×{h}`), dlssfg.rs `Generator::name`,
+// dlss.rs `overlay_figures` / `perf_quality` / `preset_for` / `fsr_mode`, and the render size to
+// the nearest multiple of 16 (settings.rs `upscaler_mode`).
+describe('the preview names the upscaler and the frame generator the launch sends, as the Runtime does', () => {
+  const detailed = (opts: Parameters<typeof overlayPreviewLines>[2]) => {
+    const lines = overlayPreviewLines(choice({ level: 'detailed' }), 60, opts);
+    const at = (id: string) => lines.find((l) => l.id === id)!;
+    return { upscaler: at('upscaler'), framegen: at('framegen'), fps: at('fps') };
+  };
+
+  it('FSR frame generation is named FSR, DLSS frame generation DLSS', () => {
+    expect(detailed({ upscaler: 'fsr', frameGen: 'fsr' }).framegen.value).toBe('FSR · 30 → 60 fps');
+    expect(detailed({ upscaler: 'dlss', frameGen: 'dlss' }).framegen.value).toBe('DLSS · 30 → 60 fps');
+    expect(detailed({ upscaler: 'dlss', frameGen: false }).framegen.value).toBe('off');
+    expect(overlayPreviewLines(choice({ level: 'simple' }), 60, { frameGen: 'fsr' })[0].value).toBe('60 · 30 base ×2 FG');
+  });
+
+  it('the upscaler line names DLSS, FSR or the game\'s own', () => {
+    const dlss = detailed({ upscaler: 'dlss' }).upscaler;
+    expect([dlss.value, dlss.sub]).toEqual(['DLSS K · Quality', '1712×960 → 2560×1440']);
+    const fsr = detailed({ upscaler: 'fsr' }).upscaler;
+    expect([fsr.value, fsr.sub]).toEqual(['FSR 4.0 · Quality', '1712×960 → 2560×1440']);
+    const native = detailed({ upscaler: 'off' }).upscaler;
+    expect([native.value, native.sub]).toEqual(["the game's own", undefined]);
+  });
+
+  it('the mode and DLSS preset follow the render scale sent (LARP_UPSCALER_SCALE)', () => {
+    const at = (upscaler: 'dlss' | 'fsr', upscalerScale: number) => {
+      const l = detailed({ upscaler, upscalerScale }).upscaler;
+      return `${l.value} | ${l.sub}`;
+    };
+    expect(at('dlss', 1)).toBe('DLSS K · DLAA | 2560×1440 → 2560×1440');
+    expect(at('dlss', 0.58)).toBe('DLSS K · Balanced | 1488×832 → 2560×1440');
+    expect(at('dlss', 0.5)).toBe('DLSS M · Perf | 1280×720 → 2560×1440');
+    expect(at('fsr', 1)).toBe('FSR 4.0 · Native AA | 2560×1440 → 2560×1440');
+    expect(at('fsr', 0.58)).toBe('FSR 4.0 · Balanced | 1488×832 → 2560×1440');
+    expect(at('fsr', 0.5)).toBe('FSR 4.0 · Perf | 1280×720 → 2560×1440');
+  });
+
+  it('reads the upscaler, the scale and the generator from the launch plan', () => {
+    const plan = (upscalerMode: string, presentMode: string, upscalerQuality?: string) =>
+      overlayPreviewOptions(planRuntimeEnv({ telemetry: true, upscalerMode, presentMode, upscalerQuality }).set);
+    expect(plan('fsr', 'frame_gen_fsr')).toEqual({ upscaler: 'fsr', frameGen: 'fsr' });
+    expect(plan('dlss_sr', 'frame_gen_dlss_g', 'performance')).toEqual({ upscaler: 'dlss', upscalerScale: 0.5, frameGen: 'dlss' });
+    expect(plan('native', 'vsync')).toEqual({ upscaler: 'off', frameGen: false });
+    // Not sent: the title's settings file decides, so the preview keeps its sample.
+    expect(plan('xess', 'vsync')).toEqual({ frameGen: false });
+  });
+});
+
+describe('the preview, drawn', () => {
 
   it('draws the panel, labelled as a preview with sample figures, in the chosen corner', () => {
     const html = renderToStaticMarkup(
@@ -303,6 +359,43 @@ describe('the launch carries the overlay lines', () => {
 });
 
 describe('All settings: the preview follows frame generation', () => {
+  const panelHtml = (profile: TuningProfile, level: OverlayChoice['level'] = 'fps') =>
+    renderToStaticMarkup(
+      createElement(ProfilesPanel, {
+        activeProfile: profile,
+        hardwareTier: 'nvidia-rtx',
+        overrides: {},
+        overlay: choice({ level }),
+        onChangeOverlay: () => {},
+        onChangeOverrides: () => {},
+        onSelectHardwareTier: () => {},
+        onChangeProfile: () => {},
+        onRevertStock: () => {},
+        onCacheReset: () => {},
+        cacheResetMessage: null,
+      })
+    );
+  // A preview line's value, by its label.
+  const previewValue = (html: string, label: string) =>
+    new RegExp(`<span class="kd-ov-label">${label}</span> <span class="kd-ov-value">([^<]*)</span>`)
+      .exec(html)?.[1]
+      ?.replace(/&#x27;/g, "'");
+
+  it('FSR upscaling with FSR Frame Gen: the preview names FSR on both lines, as the Runtime does', () => {
+    const fsr: TuningProfile = { ...STOCK_PROFILES[1], upscalerMode: 'fsr', presentMode: 'frame_gen_fsr', targetFps: 120 };
+    const html = panelHtml(fsr, 'detailed');
+    expect(text(html)).toContain('LARP_FRAME_GENERATOR=fsr');
+    expect(previewValue(html, 'Frame generation')).toBe('FSR · 60 → 120 fps');
+    expect(previewValue(html, 'Upscaler')).toMatch(/^FSR 4\.0 · /);
+  });
+
+  it("native upscaling: the preview's upscaler line says the game's own", () => {
+    const native: TuningProfile = { ...STOCK_PROFILES[1], upscalerMode: 'native', presentMode: 'vsync', targetFps: 120 };
+    const html = panelHtml(native, 'detailed');
+    expect(previewValue(html, 'Upscaler')).toBe("the game's own");
+    expect(previewValue(html, 'Frame generation')).toBe('off');
+  });
+
   const panel = (profile: TuningProfile) =>
     text(
       renderToStaticMarkup(
@@ -506,6 +599,58 @@ describe('the LARP_OVERLAY* contract block (what the Deck sends, what the Runtim
     expect(block).toMatch(/At Off, Right Shift\+F12 brings back the last level that was not Off/);
     expect(block).toMatch(/FPS only when the game started Off and no level was picked since/);
     expect(block).not.toMatch(/At Off it shows FPS/);
+  });
+});
+
+// The Runtime's parity test reads this file's key lines: `check_keys_in_contract` in
+// crates/larp-gpu/src/overlay/hud/tests.rs (feat/overlay-runtime). The same rules, here.
+function runtimeKeyCheck(contract: string): string | null {
+  const bullet = (key: string): string | null => {
+    const at = contract.indexOf(key);
+    if (at < 0) return null;
+    const rest = contract.slice(at + key.length);
+    const ends = [rest.indexOf('\n * -'), rest.indexOf('\n *\n'), rest.indexOf('*/')].filter((i) => i >= 0);
+    const end = ends.length > 0 ? Math.min(...ends) : rest.length;
+    return rest.slice(0, end).split(/\s+/).filter((w) => w !== '' && w !== '*').join(' ');
+  };
+  const f11 = bullet('Right Shift+F11:');
+  if (f11 === null) return 'no `Right Shift+F11:` line';
+  const pieces = f11.split('->');
+  if (pieces.length < 2) return `Right Shift+F11 names no cycle: ${f11}`;
+  const word = (w: string | undefined) => (w ?? '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  const chain = [word(pieces[0].split(/\s+/).filter(Boolean).at(-1))];
+  for (const piece of pieces.slice(1)) {
+    const words = piece.split(/\s+/).filter(Boolean);
+    chain.push(word(words[0]));
+    if (words.length > 1) break;
+  }
+  const runtimeCycle = 'Off -> FPS -> Simple -> Detailed -> Custom -> Off';
+  if (chain.join(' -> ') !== runtimeCycle) return `Right Shift+F11's cycle is ${chain.join(' -> ')}; the Runtime's is ${runtimeCycle}`;
+  const f12 = bullet('Right Shift+F12:');
+  if (f12 === null) return 'no `Right Shift+F12:` line';
+  if (!(f12.includes('the level it had') && f12.includes('FPS'))) return `Right Shift+F12 should say the level it had, and FPS: ${f12}`;
+  return null;
+}
+
+describe("the key lines pass the Runtime's parity check (hud/tests.rs check_keys_in_contract)", () => {
+  it('the port agrees with the Runtime on its own examples', () => {
+    const line = (f12: string, f11: string) => `/*\n * - Right Shift+F12: ${f12}\n * - Right Shift+F11: ${f11}\n *\n */`;
+    const good = line(
+      'hide the panel, or show it again at the level it had (FPS if it\n *   was never on).',
+      'the next level in the cycle Off -> FPS -> Simple -> Detailed -> Custom -> Off; Custom only\n *   when LARP_OVERLAY set one (else Detailed -> Off).'
+    );
+    expect(runtimeKeyCheck(good)).toBeNull();
+    const noCustom = line(
+      'hide the panel, or show it again at the level it had. At Off it shows FPS.',
+      'the next level in the cycle Off -> FPS -> Simple -> Detailed -> Off.'
+    );
+    expect(runtimeKeyCheck(noCustom)).toContain('Custom');
+    expect(runtimeKeyCheck(line('show it again at the level it had, FPS where none', 'Off -> Simple -> FPS -> Detailed -> Custom -> Off'))).not.toBeNull();
+    expect(runtimeKeyCheck(line('hide the panel, or show it again at the level it had.', 'Off -> FPS -> Simple -> Detailed -> Custom -> Off'))).toContain('F12');
+  });
+
+  it('contracts/overlay.ts passes it', () => {
+    expect(runtimeKeyCheck(overlaySource.replace(/\r\n/g, '\n'))).toBeNull();
   });
 });
 

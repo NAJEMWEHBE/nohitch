@@ -75,12 +75,13 @@
  * The Deck never sends LARP_OVERLAY_KEYS and never removes it.
  *
  * Hotkeys (the Runtime's defaults; "Right Shift" is the right Shift key only):
- * - Right Shift+F12 at any level but Off: hide the panel (Off).
- * - At Off, Right Shift+F12 brings back the last level that was not Off: the start level, or the
+ * - Right Shift+F12: hide the panel, or show it again at the level it had.
+ *   At any level but Off, it hides the panel (Off).
+ *   At Off, Right Shift+F12 brings back the last level that was not Off: the start level, or the
  *   level last picked in game. That is FPS only when the game started Off and no level was picked since.
- * - Right Shift+F11: the next level in the cycle Off -> FPS -> Simple -> Detailed -> Off.
- * - Custom is in the cycle only when it was the start level. When the game started on Custom, the
- *   cycle for the whole session is Off -> FPS -> Simple -> Detailed -> Custom -> Off.
+ * - Right Shift+F11: the next level in the cycle Off -> FPS -> Simple -> Detailed -> Custom -> Off.
+ *   Custom is in the cycle only when it was the start level (LARP_OVERLAY set one). Else the
+ *   cycle is Off -> FPS -> Simple -> Detailed -> Off.
  * - A level picked in game lasts for that session only; the next launch starts on LARP_OVERLAY.
  *
  * END OF LARP_OVERLAY* ENV CONTRACT
@@ -308,24 +309,75 @@ export function fpsLineValue(shownFps: number, base: boolean): string {
   return base ? `${shownFps} · ${Math.round(shownFps / 2)} base ×2 FG` : String(shownFps);
 }
 
+/** What the launch sends that the preview's upscaler and frame generation lines show. */
+export interface OverlayPreviewOptions {
+  /**
+   * The frame generator the launch turns on (`LARP_FRAME_GENERATOR`: `dlss` or `fsr`), or false.
+   * Its own line then names it, and the FPS line shows the base FPS too unless the frame
+   * generation line is drawn (as in game).
+   */
+  frameGen?: 'dlss' | 'fsr' | false;
+  /** The upscaler the launch sends (`LARP_UPSCALER`); `off` is the title's own. Default: DLSS. */
+  upscaler?: 'dlss' | 'fsr' | 'off';
+  /** The render scale the launch sends (`LARP_UPSCALER_SCALE`). Default: 2/3 (quality). */
+  upscalerScale?: number;
+}
+
+/** The preview's options from a launch's variables (`planRuntimeEnv(...).set`). */
+export function overlayPreviewOptions(set: ReadonlyArray<readonly [string, string]>): OverlayPreviewOptions {
+  const sent = new Map(set);
+  const options: OverlayPreviewOptions = {};
+  const upscaler = sent.get('LARP_UPSCALER');
+  if (upscaler === 'dlss' || upscaler === 'fsr' || upscaler === 'off') options.upscaler = upscaler;
+  const scale = Number(sent.get('LARP_UPSCALER_SCALE'));
+  if (sent.has('LARP_UPSCALER_SCALE') && scale > 0 && scale <= 1) options.upscalerScale = scale;
+  const generator = sent.has('LARP_FRAME_GENERATION') ? sent.get('LARP_FRAME_GENERATOR') : undefined;
+  options.frameGen = generator === 'dlss' || generator === 'fsr' ? generator : false;
+  return options;
+}
+
+/** The preview's output size; the render size follows the scale. */
+const PREVIEW_OUTPUT = [2560, 1440] as const;
+
+/**
+ * The upscaler line as the Runtime draws it (`overlay_figures` in its dlss.rs): DLSS's preset and
+ * mode (`perf_quality`, `preset_for`, `mode_name`), FSR's version and mode by the output's width
+ * over the render's (`fsr_mode`), and the render size to the nearest multiple of 16 pixels.
+ * The FSR version is a sample: the Runtime shows the one the card runs.
+ */
+function previewUpscaler(upscaler: 'dlss' | 'fsr', scale: number): { value: string; sub: string } {
+  const [w, h] = PREVIEW_OUTPUT;
+  const render = [w, h].map((side) => Math.max(16, Math.round((side * scale) / 16) * 16));
+  const sub = `${render[0]}×${render[1]} → ${w}×${h}`;
+  if (upscaler === 'fsr') {
+    const ratio = w / render[0];
+    const mode =
+      ratio < 1.15 ? 'Native AA' : ratio < 1.6 ? 'Quality' : ratio < 1.85 ? 'Balanced' : ratio < 2.5 ? 'Perf' : 'Ultra Perf';
+    return { value: `FSR 4.0 · ${mode}`, sub };
+  }
+  const [mode, preset] =
+    scale >= 0.98 ? ['DLAA', 'K'] : scale >= 0.65 ? ['Quality', 'K'] : scale >= 0.57 ? ['Balanced', 'K'] : scale >= 0.49 ? ['Perf', 'M'] : ['Ultra Perf', 'L'];
+  return { value: `DLSS ${preset} · ${mode}`, sub };
+}
+
 /**
  * The preview's lines for a choice: the Runtime's order, labels and colours, with sample
  * figures built from the target FPS (the FPS line sits at target, so it shows green). Each
- * value has the format the Runtime's panel draws (`panel` in its hud.rs).
- * `frameGen`: the launch turns frame generation on. Its own line then names it, and the FPS line
- * shows the base FPS too unless the frame generation line is drawn (as in game).
+ * value has the format the Runtime's panel draws (`panel` in its hud.rs). The upscaler and
+ * frame generation lines name what the launch sends ([`OverlayPreviewOptions`]), as in game.
  */
 export function overlayPreviewLines(
   choice: OverlayChoice,
   targetFps: number,
-  { frameGen = false }: { frameGen?: boolean } = {}
+  { frameGen = false, upscaler = 'dlss', upscalerScale = 2 / 3 }: OverlayPreviewOptions = {}
 ): OverlayLine[] {
   const fps = targetFps;
   const frameMs = 1000 / targetFps;
   const low = Math.round(fps * 0.88);
   const ids = overlayItemsFor(choice);
+  const upscaling = upscaler === 'off' ? null : previewUpscaler(upscaler, upscalerScale);
   const sample: Record<OverlayItemId, string> = {
-    fps: fpsLineValue(fps, frameGen && !ids.includes('framegen')),
+    fps: fpsLineValue(fps, frameGen !== false && !ids.includes('framegen')),
     frametime: `${frameMs.toFixed(1)} ms`,
     low1: `${low} fps · 10 s`,
     shaders: '312 left · 46/s',
@@ -336,8 +388,9 @@ export function overlayPreviewLines(
     pipelines: '1204 made · 0 wait · 0 drop',
     stall: '41 ms · shader wait · 12 s ago',
     vram: '6.2 / 9.8 GB',
-    upscaler: 'DLSS K · Quality',
-    framegen: frameGen ? `DLSS · ${Math.round(fps / 2)} → ${fps} fps` : 'off',
+    upscaler: upscaling ? upscaling.value : "the game's own",
+    // The generator's name as the Runtime gives it (`Generator::name` in its dlssfg.rs).
+    framegen: frameGen ? `${frameGen === 'fsr' ? 'FSR' : 'DLSS'} · ${Math.round(fps / 2)} → ${fps} fps` : 'off',
     cost: '0.08 ms · GPU 0.05',
   };
   // The Runtime's colours where the preview has them: the FPS rule for FPS and the 1% low,
@@ -355,7 +408,7 @@ export function overlayPreviewLines(
       label: item.label,
       value: sample[id],
       tone: tone[id] ?? 'plain',
-      ...(id === 'upscaler' ? { sub: '1707x960 → 2560x1440' } : {}),
+      ...(id === 'upscaler' && upscaling ? { sub: upscaling.sub } : {}),
       ...(item.onlyWhile ? { onlyWhile: true as const } : {}),
     };
   });
