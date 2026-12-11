@@ -391,7 +391,7 @@ export function recommendForHost(
   }
 
   const prewarmReason =
-    'Pipeline pre-warm: Smart Pre-warm, because it pre-compiles essential compute and Played Set pipelines up front for fast startup and builds unused permutations gently in the background.';
+    'Pipeline pre-warm: Smart Pre-warm, because it pre-compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front for fast startup and builds unused permutations gently in the background.';
 
   const subrenderReason = `Sub-render workers: ${subrenderWorkers}, the setting for processors with ${t.subrenderCoresText} logical cores (${cores !== undefined ? `this one has ${coresUsed}` : `${coresUsed} assumed`}).`;
 
