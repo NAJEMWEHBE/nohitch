@@ -1031,10 +1031,8 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
     }
     for &(words, compare) in &f.samplers {
-        let mut s = StaticSampler::from_words(words);
-        if compare {
-            s.filter |= 0x80;
-        }
+        let s = StaticSampler::from_words(words);
+        let s = if compare { s.with_comparison() } else { s };
         host.samplers.push(words);
         host.static_samplers.push(s);
     }

@@ -19,18 +19,26 @@ import {
   parseTargetFps,
   planRuntimeEnv,
 } from '../contracts/launch';
+import { useI18n } from '../i18n/context';
+import {
+  formatProfileDescription,
+  formatProfileName,
+  formatSettingsGroupLabel,
+  formatUnwiredProfileFieldLabel,
+} from '../i18n/formatters';
+import type { TranslationKey } from '../i18n/types';
+import { LanguageSwitcher } from './LanguageSwitcher';
 import { overlayLaunchLines, overlayPreviewOptions, type OverlayChoice } from '../contracts/overlay';
 import { OverlaySection } from './OverlaySection';
-
 import type { PrewarmStatus } from '../contracts/prewarm';
 import { isTauriDesktop } from '../services/tauriBridge';
 import { PrewarmControl } from './PrewarmControl';
 
-/** The Runtime variable each wired catalog row reaches (see contracts/launch.ts). */
-const CATALOG_RUNTIME_VAR: Record<string, string> = {
-  'upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
-  'shader-prewarm': 'Sent at launch: LARP_PREWARM_MODE',
-  'dred-mode': `Sent at launch: LARP_D3D12_DRED (${DRED_MODE_ALWAYS_ON} only)`,
+/** The Runtime variable key each wired catalog row reaches (see contracts/launch.ts). */
+const CATALOG_RUNTIME_VAR_KEYS: Readonly<Record<string, TranslationKey>> = {
+  'upscaler-quality': 'settings.wired.upscaler-quality',
+  'shader-prewarm': 'settings.wired.shader-prewarm',
+  'dred-mode': 'settings.wired.dred-mode',
 };
 
 /**
@@ -39,6 +47,7 @@ const CATALOG_RUNTIME_VAR: Record<string, string> = {
  * entry outside 1 to 1000 puts the saved value back.
  */
 export function TargetFpsField({ value, onCommit }: { value: number; onCommit: (fps: number) => void }) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState<string | null>(null);
   const commit = () => {
     if (draft === null) return;
@@ -50,7 +59,7 @@ export function TargetFpsField({ value, onCommit }: { value: number; onCommit: (
     <input
       type="number"
       className="kd-input"
-      aria-label="Target FPS"
+      aria-label={t('profiles.targetFpsAria')}
       min={1}
       max={1000}
       step={1}
@@ -89,6 +98,8 @@ interface ProfilesPanelProps {
   prewarmError?: string | null;
 }
 
+type CatalogTag = 'All' | 'NVIDIA' | 'AMD' | 'Intel' | 'DXR' | 'VRR' | 'HDR' | 'Ultrawide' | 'Frame-Gen';
+
 interface SettingCatalogRow {
   id: string;
   group:
@@ -99,134 +110,220 @@ interface SettingCatalogRow {
     | 'Audio & Input'
     | 'Storage & Diagnostics';
   name: string;
+  nameKey: TranslationKey;
   impact: string;
+  impactKey: TranslationKey;
   safeDefault: string;
   value: string;
-  tag: 'All' | 'NVIDIA' | 'AMD' | 'Intel' | 'DXR' | 'VRR' | 'HDR' | 'Ultrawide' | 'Frame-Gen';
-  options: string[];
+  tag: CatalogTag;
+  options: readonly { value: string; labelKey: TranslationKey }[];
 }
+
+const TAG_KEYS: Readonly<Record<CatalogTag, TranslationKey>> = {
+  All: 'settings.tag.All',
+  NVIDIA: 'settings.tag.NVIDIA',
+  AMD: 'settings.tag.AMD',
+  Intel: 'settings.tag.Intel',
+  DXR: 'settings.tag.DXR',
+  VRR: 'settings.tag.VRR',
+  HDR: 'settings.tag.HDR',
+  Ultrawide: 'settings.tag.Ultrawide',
+  'Frame-Gen': 'settings.tag.Frame-Gen',
+};
 
 const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
   {
     id: 'window-mode',
     group: 'Display & Ultrawide/HDR',
     name: 'Window mode',
+    nameKey: 'settings.item.window-mode.name',
     impact: 'Borderless switches windows fastest while preserving DXGI Independent Flip.',
+    impactKey: 'settings.item.window-mode.impact',
     safeDefault: 'Borderless',
     value: 'Borderless',
     tag: 'All',
-    options: ['Borderless', 'Fullscreen', 'Windowed'],
+    options: [
+      { value: 'Borderless', labelKey: 'settings.item.window-mode.opt.borderless' },
+      { value: 'Fullscreen', labelKey: 'settings.item.window-mode.opt.fullscreen' },
+      { value: 'Windowed', labelKey: 'settings.item.window-mode.opt.windowed' },
+    ],
   },
   {
     id: 'ultrawide-aspect',
     group: 'Display & Ultrawide/HDR',
     name: 'Ultrawide aspect & HUD anchor',
+    nameKey: 'settings.item.ultrawide-aspect.name',
     impact: 'Fills 21:9 or 32:9 natively without stretching cutscenes or HUD elements.',
+    impactKey: 'settings.item.ultrawide-aspect.impact',
     safeDefault: 'Auto (Centre HUD)',
     value: 'Auto (Centre HUD)',
     tag: 'Ultrawide',
-    options: ['Auto (Centre HUD)', 'Edge HUD', 'Standard 16:9'],
+    options: [
+      { value: 'Auto (Centre HUD)', labelKey: 'settings.item.ultrawide-aspect.opt.auto' },
+      { value: 'Edge HUD', labelKey: 'settings.item.ultrawide-aspect.opt.edge' },
+      { value: 'Standard 16:9', labelKey: 'settings.item.ultrawide-aspect.opt.standard169' },
+    ],
   },
   {
     id: 'hdr-mode',
     group: 'Display & Ultrawide/HDR',
     name: 'HDR peak & tonemap',
+    nameKey: 'settings.item.hdr-mode.name',
     impact: 'Matches display EDID peak nits and avoids cutscene overexposure.',
+    impactKey: 'settings.item.hdr-mode.impact',
     safeDefault: 'Match Windows HDR',
     value: 'Match Windows HDR',
     tag: 'HDR',
-    options: ['Match Windows HDR', 'SDR Reference', 'Force scRGB'],
+    options: [
+      { value: 'Match Windows HDR', labelKey: 'settings.item.hdr-mode.opt.matchWindows' },
+      { value: 'SDR Reference', labelKey: 'settings.item.hdr-mode.opt.sdrReference' },
+      { value: 'Force scRGB', labelKey: 'settings.item.hdr-mode.opt.forceScRgb' },
+    ],
   },
   {
     id: 'upscaler-quality',
     group: 'Upscaling & Frame Generation',
     name: 'Upscaler quality tier',
+    nameKey: 'settings.item.upscaler-quality.name',
     impact: 'Balances internal render resolution sharpness against raw GPU frame time.',
+    impactKey: 'settings.item.upscaler-quality.impact',
     safeDefault: UPSCALER_QUALITY_DEFAULT,
     value: UPSCALER_QUALITY_DEFAULT,
     tag: 'All',
-    options: ['Native AA', 'Quality', 'Balanced', 'Performance'],
+    options: [
+      { value: 'Native AA', labelKey: 'settings.item.upscaler-quality.opt.nativeAa' },
+      { value: 'Quality', labelKey: 'settings.item.upscaler-quality.opt.quality' },
+      { value: 'Balanced', labelKey: 'settings.item.upscaler-quality.opt.balanced' },
+      { value: 'Performance', labelKey: 'settings.item.upscaler-quality.opt.performance' },
+    ],
   },
   {
     id: 'fg-floor',
     group: 'Upscaling & Frame Generation',
     name: 'Frame Generation base floor',
+    nameKey: 'settings.item.fg-floor.name',
     impact: 'Drops cleanly to 60 Locked if base framerate falls under threshold.',
+    impactKey: 'settings.item.fg-floor.impact',
     safeDefault: '50 FPS floor',
     value: '50 FPS floor',
     tag: 'Frame-Gen',
-    options: ['45 FPS floor', '50 FPS floor', '60 FPS floor'],
+    options: [
+      { value: '45 FPS floor', labelKey: 'settings.item.fg-floor.opt.45' },
+      { value: '50 FPS floor', labelKey: 'settings.item.fg-floor.opt.50' },
+      { value: '60 FPS floor', labelKey: 'settings.item.fg-floor.opt.60' },
+    ],
   },
   {
     id: 'rt-quality',
     group: 'Graphics & Ray Tracing',
     name: 'Ray Structure View quality',
+    nameKey: 'settings.item.rt-quality.name',
     impact: 'Controls inline RayQuery BVH density, shadows, and compaction budget.',
+    impactKey: 'settings.item.rt-quality.impact',
     safeDefault: 'Medium (Compacted)',
     value: 'Medium (Compacted)',
     tag: 'DXR',
-    options: ['Off', 'Medium (Compacted)', 'High (Compacted)'],
+    options: [
+      { value: 'Off', labelKey: 'settings.item.rt-quality.opt.off' },
+      { value: 'Medium (Compacted)', labelKey: 'settings.item.rt-quality.opt.medium' },
+      { value: 'High (Compacted)', labelKey: 'settings.item.rt-quality.opt.high' },
+    ],
   },
   {
     id: 'shader-prewarm',
     group: 'Graphics & Ray Tracing',
     name: 'Pipeline pre-warm mode',
+    nameKey: 'settings.item.shader-prewarm.name',
     impact:
       'Smart Pre-warm compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front and builds the rest gently in the background; Full Pre-warm compiles every pipeline before play; On-Demand skips pre-warming.',
+    impactKey: 'settings.item.shader-prewarm.impact',
     safeDefault: PREWARM_MODE_DEFAULT,
     value: PREWARM_MODE_DEFAULT,
     tag: 'All',
-    options: ['Smart Pre-warm', 'Full Pre-warm', 'On-Demand'],
+    options: [
+      { value: 'Smart Pre-warm', labelKey: 'settings.item.shader-prewarm.opt.smart' },
+      { value: 'Full Pre-warm', labelKey: 'settings.item.shader-prewarm.opt.full' },
+      { value: 'On-Demand', labelKey: 'settings.item.shader-prewarm.opt.onDemand' },
+    ],
   },
   {
     id: 'dstorage-stream',
     group: 'Performance & Commit Budget',
     name: 'DirectStorage & mip streaming',
+    nameKey: 'settings.item.dstorage-stream.name',
     impact: 'Reuses async I/O queues with bounded staging memory to stop traversal stutter.',
+    impactKey: 'settings.item.dstorage-stream.impact',
     safeDefault: 'Balanced (2x Queue)',
     value: 'Balanced (2x Queue)',
     tag: 'All',
-    options: ['Balanced (2x Queue)', 'Low-RAM Conservative', 'High-Throughput'],
+    options: [
+      { value: 'Balanced (2x Queue)', labelKey: 'settings.item.dstorage-stream.opt.balanced' },
+      { value: 'Low-RAM Conservative', labelKey: 'settings.item.dstorage-stream.opt.lowRam' },
+      { value: 'High-Throughput', labelKey: 'settings.item.dstorage-stream.opt.highThroughput' },
+    ],
   },
   {
     id: 'audio-engine',
     group: 'Audio & Input',
     name: 'Audio mixer & XMA decoder',
+    nameKey: 'settings.item.audio-engine.name',
     impact: 'Prevents buffer underruns and audio crackling during heavy shader bursts.',
+    impactKey: 'settings.item.audio-engine.impact',
     safeDefault: 'Safe Multi-Buffer',
     value: 'Safe Multi-Buffer',
     tag: 'All',
-    options: ['Safe Multi-Buffer', 'Low-Latency', 'Spatial Headphones'],
+    options: [
+      { value: 'Safe Multi-Buffer', labelKey: 'settings.item.audio-engine.opt.safeMultiBuffer' },
+      { value: 'Low-Latency', labelKey: 'settings.item.audio-engine.opt.lowLatency' },
+      { value: 'Spatial Headphones', labelKey: 'settings.item.audio-engine.opt.spatialHeadphones' },
+    ],
   },
   {
     id: 'input-mode',
     group: 'Audio & Input',
     name: 'Input & 1:1 mouse/controller',
+    nameKey: 'settings.item.input-mode.name',
     impact: 'Seamless switching between Xbox/DualSense controllers and raw 1:1 mouse look.',
+    impactKey: 'settings.item.input-mode.impact',
     safeDefault: 'Auto (KBM + Gamepad)',
     value: 'Auto (KBM + Gamepad)',
     tag: 'All',
-    options: ['Auto (KBM + Gamepad)', 'Controller Priority', 'Raw Mouse Priority'],
+    options: [
+      { value: 'Auto (KBM + Gamepad)', labelKey: 'settings.item.input-mode.opt.auto' },
+      { value: 'Controller Priority', labelKey: 'settings.item.input-mode.opt.controller' },
+      { value: 'Raw Mouse Priority', labelKey: 'settings.item.input-mode.opt.rawMouse' },
+    ],
   },
   {
     id: 'dred-mode',
     group: 'Storage & Diagnostics',
     name: 'DRED crash breadcrumbs',
+    nameKey: 'settings.item.dred-mode.name',
     impact: 'Always On sends LARP_D3D12_DRED=1 so the Runtime records GPU page-fault context; Off sends nothing.',
+    impactKey: 'settings.item.dred-mode.impact',
     safeDefault: DRED_MODE_DEFAULT,
     value: DRED_MODE_DEFAULT,
     tag: 'All',
-    options: [DRED_MODE_DEFAULT, DRED_MODE_ALWAYS_ON],
+    options: [
+      { value: DRED_MODE_DEFAULT, labelKey: 'settings.item.dred-mode.opt.off' },
+      { value: DRED_MODE_ALWAYS_ON, labelKey: 'settings.item.dred-mode.opt.alwaysOn' },
+    ],
   },
   {
     id: 'cache-cap',
     group: 'Storage & Diagnostics',
     name: 'Derived shader cache cap',
+    nameKey: 'settings.item.cache-cap.name',
     impact: 'Limits local cache folder outside the repo; never touches persistent saves.',
+    impactKey: 'settings.item.cache-cap.impact',
     safeDefault: '10 GB cap',
     value: '10 GB cap',
     tag: 'All',
-    options: ['5 GB cap', '10 GB cap', '20 GB cap'],
+    options: [
+      { value: '5 GB cap', labelKey: 'settings.item.cache-cap.opt.5gb' },
+      { value: '10 GB cap', labelKey: 'settings.item.cache-cap.opt.10gb' },
+      { value: '20 GB cap', labelKey: 'settings.item.cache-cap.opt.20gb' },
+    ],
   },
 ];
 
@@ -249,6 +346,7 @@ export function ProfilesPanel({
   onRefreshPrewarm,
   prewarmError = null,
 }: ProfilesPanelProps) {
+  const { t, tBackend } = useI18n();
   const [holdProgress, setHoldProgress] = useState(0);
   const [settingsSearch, setSettingsSearch] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('All');
@@ -258,8 +356,8 @@ export function ProfilesPanel({
   // the rest is labelled "no Runtime support yet".
   const envPlan = planRuntimeEnv(launchSettingsFor(activeProfile, true, overrides));
   const launchArgs = [
-    'nohitch-runtime.exe run "<your title .exe>" --execute',
-    'NOHITCH_STATE_DIR=<Control Deck state folder>',
+    t('launch.commandPlaceholder'),
+    t('launch.stateDirPlaceholder'),
     ...envPlan.set.map(([k, v]) => `${k}=${v}`),
     ...overlayLaunchLines(overlay),
     ...LAUNCHER_EXTRAS,
@@ -287,12 +385,21 @@ export function ProfilesPanel({
       if (hardwareTier !== 'nvidia-rtx' && row.tag === 'Frame-Gen') return false;
       if (selectedGroup !== 'All' && row.group !== selectedGroup) return false;
       const shownGroup = getHardwareGroupLabel(row.group, hardwareTier);
-      if (q && !`${row.name} ${row.impact} ${shownGroup} ${row.tag}`.toLowerCase().includes(q)) {
+      const translatedGroup = formatSettingsGroupLabel(row.group, hardwareTier, t);
+      const translatedName = t(row.nameKey);
+      const translatedImpact = t(row.impactKey);
+      const translatedTag = t(TAG_KEYS[row.tag]);
+      if (
+        q &&
+        !`${row.name} ${row.impact} ${shownGroup} ${row.tag} ${translatedName} ${translatedImpact} ${translatedGroup} ${translatedTag}`
+          .toLowerCase()
+          .includes(q)
+      ) {
         return false;
       }
       return true;
     });
-  }, [settingsSearch, selectedGroup, hardwareTier]);
+  }, [settingsSearch, selectedGroup, hardwareTier, t]);
 
   const startHold = () => {
     if (timerRef.current !== null) return;
@@ -317,22 +424,22 @@ export function ProfilesPanel({
 
   // DLSS RR and XeSS have no Runtime support: the Deck never sends them (LARP_UPSCALER takes off, dlss, fsr).
   const upscalers: { id: UpscalerMode; label: string; supported: boolean }[] = [
-    { id: 'native', label: 'Native', supported: true },
-    { id: 'dlss_sr', label: 'DLSS SR', supported: hardwareTier === 'nvidia-rtx' },
-    { id: 'dlss_rr', label: 'DLSS RR (no Runtime support yet)', supported: hardwareTier === 'nvidia-rtx' },
-    { id: 'fsr', label: 'FSR', supported: true },
-    { id: 'xess', label: 'XeSS (no Runtime support yet)', supported: true },
+    { id: 'native', label: t('profiles.upscaler.native'), supported: true },
+    { id: 'dlss_sr', label: t('profiles.upscaler.dlss_sr'), supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'dlss_rr', label: t('profiles.upscaler.dlss_rr'), supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'fsr', label: t('profiles.upscaler.fsr'), supported: true },
+    { id: 'xess', label: t('profiles.upscaler.xess'), supported: true },
   ];
 
   // Only the two frame generators reach the Runtime; the other modes have no Runtime knob.
   // DLSS Frame Gen needs an RTX 40 or 50 card and NVIDIA's files (Auto-Detect fetches them);
   // FSR Frame Gen runs on any card.
   const presentModes: { id: PresentMode; label: string; supported: boolean }[] = [
-    { id: 'tearing_vrr', label: 'VRR Tearing (no Runtime support yet)', supported: true },
-    { id: 'vsync', label: 'VSync (no Runtime support yet)', supported: true },
-    { id: 'frame_gen_dlss_g', label: 'DLSS Frame Gen', supported: hardwareTier === 'nvidia-rtx' },
-    { id: 'frame_gen_fsr', label: 'FSR Frame Gen', supported: true },
-    { id: 'mailbox', label: 'Mailbox (no Runtime support yet)', supported: true },
+    { id: 'tearing_vrr', label: t('profiles.present.tearing_vrr'), supported: true },
+    { id: 'vsync', label: t('profiles.present.vsync'), supported: true },
+    { id: 'frame_gen_dlss_g', label: t('profiles.present.frame_gen_dlss_g'), supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'frame_gen_fsr', label: t('profiles.present.frame_gen_fsr'), supported: true },
+    { id: 'mailbox', label: t('profiles.present.mailbox'), supported: true },
   ];
 
   const handleRevertAll = () => {
@@ -342,24 +449,26 @@ export function ProfilesPanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <LanguageSwitcher variant="settings" />
+
       <div className="kd-panel">
         <div className="kd-panel-head">
-          <h2 className="kd-panel-title">Hardware target &amp; Tuning Profile</h2>
+          <h2 className="kd-panel-title">{t('profiles.hwTargetTitle')}</h2>
           <button type="button" className="kd-key is-muted" onClick={handleRevertAll}>
-            Revert all to Stock Baseline
+            {t('profiles.revertAllStock')}
           </button>
         </div>
         <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div>
             <div className="kd-label" style={{ marginBottom: 8 }}>
-              GPU vendor profile (picks the upscalers offered and what is sent at launch)
+              {t('profiles.gpuVendorLabel')}
             </div>
-            <div className="kd-detent-group" role="group" aria-label="Hardware vendor">
+            <div className="kd-detent-group" role="group" aria-label={t('profiles.gpuVendorAria')}>
               {(
                 [
-                  ['nvidia-rtx', 'NVIDIA RTX (30/40/50)'],
-                  ['amd-rdna', 'AMD Radeon RDNA'],
-                  ['intel-arc', 'Intel Arc'],
+                  ['nvidia-rtx', t('profiles.vendorNvidia')],
+                  ['amd-rdna', t('profiles.vendorAmd')],
+                  ['intel-arc', t('profiles.vendorIntel')],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -376,9 +485,9 @@ export function ProfilesPanel({
 
           <div>
             <div className="kd-label" style={{ marginBottom: 8 }}>
-              Active Tuning Profile
+              {t('profiles.activeProfileLabel')}
             </div>
-            <div className="kd-detent-group" role="group" aria-label="Tuning Profile">
+            <div className="kd-detent-group" role="group" aria-label={t('profiles.activeProfileAria')}>
               {STOCK_PROFILES.map((preset) => (
                 <button
                   key={preset.id}
@@ -386,12 +495,12 @@ export function ProfilesPanel({
                   className={`kd-detent-btn ${activeProfile.id === preset.id ? 'is-active' : ''}`}
                   onClick={() => onChangeProfile({ ...preset })}
                 >
-                  {preset.name}
+                  {formatProfileName(preset, t)}
                 </button>
               ))}
             </div>
             <p className="kd-subtitle" style={{ marginTop: 10 }}>
-              {activeProfile.description}
+              {formatProfileDescription(activeProfile, t)}
             </p>
           </div>
         </div>
@@ -400,19 +509,16 @@ export function ProfilesPanel({
       <div className="kd-bay">
         <div className="kd-panel">
           <div className="kd-panel-head">
-            <h2 className="kd-panel-title">Core Runtime &amp; Pacing dials</h2>
-            <span className="kd-label">Every change is reversible</span>
+            <h2 className="kd-panel-title">{t('profiles.coreDialsTitle')}</h2>
+            <span className="kd-label">{t('profiles.reversibleLabel')}</span>
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--kd-kerosene)' }}>
-              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS or FSR Frame Gen,
-              target FPS, sub-render workers, commit reserve and the compile-worker cap. No Runtime support yet:
-              DLSS RR, XeSS, the other present modes, Precision Guard and VRAM shield
-              (saved, not sent).
+              {t('profiles.wiredSummaryBanner')}
             </div>
             <div>
               <div className="kd-label" style={{ marginBottom: 8 }}>
-                Upscaler Mode
+                {t('profiles.upscalerModeLabel')}
               </div>
               <div className="kd-detent-group">
                 {upscalers
@@ -432,7 +538,7 @@ export function ProfilesPanel({
 
             <div>
               <div className="kd-label" style={{ marginBottom: 8 }}>
-                Frame Pacing presentation mode
+                {t('profiles.presentModeLabel')}
               </div>
               <div className="kd-detent-group">
                 {presentModes
@@ -450,14 +556,14 @@ export function ProfilesPanel({
               </div>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 16 }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <span className="kd-label">
-                  Commit reserve ({activeProfile.commitReserveGb} GB)
+                  {t('profiles.commitReserveLabel', { gb: activeProfile.commitReserveGb })}
                 </span>
                 <input
                   type="range"
-                  aria-label="Commit reserve"
+                  aria-label={t('profiles.commitReserveAria')}
                   min={1}
                   max={32}
                   step={1}
@@ -470,11 +576,11 @@ export function ProfilesPanel({
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <span className="kd-label">
-                  Pipeline compile workers cap ({activeProfile.compileWorkersCap} threads)
+                  {t('profiles.compileWorkersLabel', { count: activeProfile.compileWorkersCap })}
                 </span>
                 <input
                   type="range"
-                  aria-label="Compile workers"
+                  aria-label={t('profiles.compileWorkersAria')}
                   min={1}
                   max={24}
                   step={1}
@@ -486,7 +592,9 @@ export function ProfilesPanel({
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <span className="kd-label">Target FPS ({activeProfile.targetFps} FPS)</span>
+                <span className="kd-label">
+                  {t('profiles.targetFpsLabel', { fps: activeProfile.targetFps })}
+                </span>
                 <TargetFpsField
                   value={activeProfile.targetFps}
                   onCommit={(fps) =>
@@ -497,11 +605,11 @@ export function ProfilesPanel({
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <span className="kd-label">
-                  Sub-render workers ({activeProfile.subrenderWorkers} threads)
+                  {t('profiles.subrenderWorkersLabel', { count: activeProfile.subrenderWorkers })}
                 </span>
                 <input
                   type="range"
-                  aria-label="Sub-render workers"
+                  aria-label={t('profiles.subrenderWorkersAria')}
                   min={5}
                   max={8}
                   step={1}
@@ -514,16 +622,16 @@ export function ProfilesPanel({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
                 <div>
-                  <div style={{ fontWeight: 600 }}>Strict Precision Guard</div>
-                  <div className="kd-subtitle">Block shaders that strip required precise qualifiers</div>
+                  <div style={{ fontWeight: 600 }}>{t('profiles.precisionGuardTitle')}</div>
+                  <div className="kd-subtitle">{t('profiles.precisionGuardSubtitle')}</div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={activeProfile.precisionGuardStrict}
-                  aria-label="Strict Precision Guard"
+                  aria-label={t('profiles.precisionGuardAria')}
                   className={`kd-rocker ${activeProfile.precisionGuardStrict ? 'is-on' : ''}`}
                   onClick={() =>
                     onChangeProfile({
@@ -536,20 +644,20 @@ export function ProfilesPanel({
                 </button>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
                 <div>
                   <div style={{ fontWeight: 600 }}>
                     {hardwareTier === 'nvidia-rtx'
-                      ? 'VRAM Budget Shield (512 MiB upscaler & Frame Gen headroom)'
-                      : 'VRAM Budget Shield (512 MiB upscaler headroom)'}
+                      ? t('profiles.vramShieldNvidiaTitle')
+                      : t('profiles.vramShieldOtherTitle')}
                   </div>
-                  <div className="kd-subtitle">Prevents D3D12 residency stalls on 8–10 GB cards</div>
+                  <div className="kd-subtitle">{t('profiles.vramShieldSubtitle')}</div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={activeProfile.vramShieldEnabled}
-                  aria-label="VRAM Budget Shield"
+                  aria-label={t('profiles.vramShieldAria')}
                   className={`kd-rocker ${activeProfile.vramShieldEnabled ? 'is-on' : ''}`}
                   onClick={() =>
                     onChangeProfile({
@@ -562,18 +670,16 @@ export function ProfilesPanel({
                 </button>
               </div>
 
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
                 <div>
-                  <div style={{ fontWeight: 600 }}>Pause graphs while the Deck is hidden</div>
-                  <div className="kd-subtitle">
-                    Graphs pause; the Deck checks the Runtime once a second while the game runs.
-                  </div>
+                  <div style={{ fontWeight: 600 }}>{t('profiles.pauseHiddenTitle')}</div>
+                  <div className="kd-subtitle">{t('profiles.pauseHiddenSubtitle')}</div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={activeProfile.telemetryPauseWhenHidden}
-                  aria-label="Pause graphs while hidden"
+                  aria-label={t('profiles.pauseHiddenAria')}
                   className={`kd-rocker ${activeProfile.telemetryPauseWhenHidden ? 'is-on' : ''}`}
                   onClick={() =>
                     onChangeProfile({
@@ -591,47 +697,55 @@ export function ProfilesPanel({
 
         <div className="kd-panel">
           <div className="kd-panel-head">
-            <h2 className="kd-panel-title">Runtime environment &amp; cache reset</h2>
+            <h2 className="kd-panel-title">{t('profiles.runtimeEnvTitle')}</h2>
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div className="kd-label">Sent to the Runtime at launch</div>
-            <div style={{ border: 'var(--kd-rule)', backgroundColor: 'var(--kd-asphalt-950)', padding: 12 }}>
+            <div className="kd-label">{t('profiles.sentAtLaunchLabel')}</div>
+            <div
+              dir="ltr"
+              style={{
+                border: 'var(--kd-rule)',
+                backgroundColor: 'var(--kd-asphalt-950)',
+                padding: 12,
+                textAlign: 'start',
+              }}
+            >
               {launchArgs.map((arg) => (
                 <div key={arg} style={{ fontSize: 13, color: 'var(--kd-text-hi)', padding: '2px 0' }}>
-                  {arg}
+                  <bdi dir="ltr">{arg}</bdi>
                 </div>
               ))}
             </div>
             {envPlan.warnings.length > 0 && (
               <div style={{ border: 'var(--kd-rule)', padding: 12 }}>
                 <div className="kd-label" style={{ marginBottom: 4 }}>
-                  Refused — not sent
+                  {t('profiles.refusedNotSentLabel')}
                 </div>
                 {envPlan.warnings.map((w) => (
                   <div key={w} style={{ fontSize: 13, color: 'var(--kd-kerosene)', padding: '2px 0' }}>
-                    {w}
+                    {tBackend(w)}
                   </div>
                 ))}
               </div>
             )}
             {envPlan.unset.length > 0 && (
               <div className="kd-subtitle">
-                Not sent, and cleared if set elsewhere (the title's settings file decides):{' '}
-                {envPlan.unset.join(', ')}
+                {t('profiles.unsetVarsNote', { vars: envPlan.unset.join(', ') })}
               </div>
             )}
-            <div className="kd-label">Saved in this profile — no Runtime support yet (not sent)</div>
+            <div className="kd-label">{t('profiles.savedUnwiredLabel')}</div>
             <div style={{ border: 'var(--kd-rule)', padding: 12 }}>
               {unwiredFields.map((f) => (
                 <div key={f.field} style={{ fontSize: 13, color: 'var(--kd-text-mid)', padding: '2px 0' }}>
-                  {f.label}: {String(activeProfile[f.field])}
+                  <bdi>{formatUnwiredProfileFieldLabel(f.field, f.label, t)}</bdi>:{' '}
+                  <bdi dir="ltr">{String(activeProfile[f.field])}</bdi>
                 </div>
               ))}
             </div>
 
             <div style={{ borderTop: 'var(--kd-rule)', paddingTop: 14 }}>
               <div className="kd-label" style={{ marginBottom: 8 }}>
-                Shader cache (hold 600 ms to clear)
+                {t('profiles.cacheMaintenanceLabel')}
               </div>
               <div className="kd-cache-actions">
                 <div>
@@ -656,11 +770,11 @@ export function ProfilesPanel({
                     onBlur={stopHold}
                   >
                     <span className="kd-key-fill" style={{ height: `${holdProgress}%` }} />
-                    <span>Hold to clear derived shader cache</span>
+                    <span>{t('profiles.cacheClearButton')}</span>
                   </button>
                   {cacheResetMessage && (
                     <div className="kd-subtitle" style={{ color: 'var(--kd-kerosene)', marginTop: 8 }}>
-                      {cacheResetMessage}
+                      {tBackend(cacheResetMessage)}
                     </div>
                   )}
                 </div>
@@ -689,30 +803,27 @@ export function ProfilesPanel({
       <div className="kd-panel">
         <div className="kd-panel-head" style={{ flexWrap: 'wrap' }}>
           <div>
-            <h2 className="kd-panel-title">Complete All-Settings Catalog (6 groups, hardware-tagged)</h2>
-            <div className="kd-subtitle">
-              Upscaler quality, pipeline pre-warm mode and DRED are sent to the Runtime at launch. Every other row is
-              saved but has no Runtime support yet.
-            </div>
+            <h2 className="kd-panel-title">{t('settings.catalogTitle')}</h2>
+            <div className="kd-subtitle">{t('settings.catalogSubtitle')}</div>
           </div>
           <div className="kd-row-actions">
             <select
               className="kd-input"
-              aria-label="Filter settings group"
+              aria-label={t('settings.filterGroupAria')}
               value={selectedGroup}
               onChange={(e) => setSelectedGroup(e.target.value)}
             >
               {groups.map((g) => (
                 <option key={g} value={g}>
-                  {getHardwareGroupLabel(g, hardwareTier)}
+                  {formatSettingsGroupLabel(g, hardwareTier, t)}
                 </option>
               ))}
             </select>
             <input
               type="search"
               className="kd-input"
-              placeholder="Search all settings..."
-              aria-label="Search all settings"
+              placeholder={t('settings.searchPlaceholder')}
+              aria-label={t('settings.searchAria')}
               value={settingsSearch}
               onChange={(e) => setSettingsSearch(e.target.value)}
             />
@@ -722,22 +833,26 @@ export function ProfilesPanel({
           <table className="kd-table">
             <thead>
               <tr>
-                <th>Setting</th>
-                <th>Group</th>
-                <th>Hardware</th>
-                <th>Plain-English impact</th>
-                <th>Value</th>
-                <th>Revert</th>
+                <th>{t('settings.colSetting')}</th>
+                <th>{t('settings.colGroup')}</th>
+                <th>{t('settings.colHardware')}</th>
+                <th>{t('settings.colImpact')}</th>
+                <th>{t('settings.colValue')}</th>
+                <th>{t('settings.colRevert')}</th>
               </tr>
             </thead>
             <tbody>
               {visibleSettings.map((row) => {
                 const current = overrides[row.id] ?? row.value;
                 const modified = current !== row.safeDefault;
+                const rowName = t(row.nameKey);
+                const wiredBadge = Object.hasOwn(CATALOG_RUNTIME_VAR_KEYS, row.id)
+                  ? t(CATALOG_RUNTIME_VAR_KEYS[row.id])
+                  : t('settings.noRuntimeSupportYet');
                 return (
                   <tr key={row.id} className={modified ? 'is-selected' : ''}>
                     <td style={{ fontWeight: 600 }}>
-                      {row.name}
+                      {rowName}
                       <div
                         style={{
                           fontSize: 11,
@@ -746,11 +861,11 @@ export function ProfilesPanel({
                           marginTop: 2,
                         }}
                       >
-                        {CATALOG_RUNTIME_VAR[row.id] ?? 'No Runtime support yet'}
+                        {wiredBadge}
                       </div>
                     </td>
                     <td style={{ color: 'var(--kd-text-mid)' }}>
-                      {getHardwareGroupLabel(row.group, hardwareTier)}
+                      {formatSettingsGroupLabel(row.group, hardwareTier, t)}
                     </td>
                     <td>
                       <span
@@ -763,21 +878,21 @@ export function ProfilesPanel({
                           color: 'var(--kd-text-mid)',
                         }}
                       >
-                        {row.tag}
+                        {t(TAG_KEYS[row.tag])}
                       </span>
                     </td>
-                    <td style={{ color: 'var(--kd-text-mid)' }}>{row.impact}</td>
+                    <td style={{ color: 'var(--kd-text-mid)' }}>{t(row.impactKey)}</td>
                     <td>
                       <select
                         className="kd-input"
                         style={{ height: 30, fontSize: 13 }}
-                        aria-label={row.name}
+                        aria-label={rowName}
                         value={current}
                         onChange={(e) => onChangeOverrides({ ...overrides, [row.id]: e.target.value })}
                       >
                         {row.options.map((opt) => (
-                          <option key={opt} value={opt}>
-                            {opt}
+                          <option key={opt.value} value={opt.value}>
+                            {t(opt.labelKey)}
                           </option>
                         ))}
                       </select>
@@ -794,7 +909,7 @@ export function ProfilesPanel({
                           onChangeOverrides(next);
                         }}
                       >
-                        Reset
+                        {t('settings.resetButton')}
                       </button>
                     </td>
                   </tr>
