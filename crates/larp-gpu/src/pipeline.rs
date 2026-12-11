@@ -685,6 +685,23 @@ pub(crate) fn title_stood() -> [u64; 4] {
     make::title_stood()
 }
 
+/// For the performance overlay at each frame: the microseconds of
+/// [`title_stood`] as they stand (not taken), and the pipelines made of
+/// those ever queued.
+pub(crate) fn waited_us_now() -> u64 {
+    make::stood_us_now()
+}
+
+pub(crate) fn finished_total() -> u64 {
+    make::finished_total()
+}
+
+/// When the queue of host pipelines last emptied (the performance
+/// overlay's).
+pub(crate) fn emptied_at() -> Option<std::time::Instant> {
+    make::emptied_at()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

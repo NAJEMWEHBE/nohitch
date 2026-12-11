@@ -1010,6 +1010,12 @@ pub(crate) fn drain_work() -> [u64; 3] {
     std::array::from_fn(|i| AT_DRAIN[i].swap(0, Relaxed))
 }
 
+/// The drains' microseconds as they stand, not taken (the performance
+/// overlay's look at each frame).
+pub(crate) fn drain_us_now() -> u64 {
+    AT_DRAIN[2].load(Relaxed)
+}
+
 /// Runs `read` on each of `items`, spread over the threads kept for the
 /// refreshes (`crate::shadow::wide_run`) and this one, and returns when
 /// all are done. The reads of a drain have nothing to do with one another

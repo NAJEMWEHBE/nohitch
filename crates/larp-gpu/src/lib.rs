@@ -126,8 +126,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, is_shown_window, on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
-    window_input,
+    alt_enter, before_title, is_shown_window, on_every_report, on_failure, on_frame_thread, on_report, on_window_gone,
+    on_window_input, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
