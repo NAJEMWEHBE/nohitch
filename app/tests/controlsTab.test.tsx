@@ -2,7 +2,7 @@
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { App, pollInputDeviceState } from '../src/App';
+import { App, pollInputDeviceState, resetKeymapAndRefreshInputMode } from '../src/App';
 import { ControlsTab, type ControlsTabProps } from '../src/components/ControlsTab';
 import { DeviceBadge } from '../src/components/DeviceBadge';
 import { PlayStationGlyph } from '../src/components/PlayStationGlyph';
@@ -401,6 +401,35 @@ describe('App left rail & Tauri IPC bridge for Controls tab', () => {
     const updated = await writePromptProfile('playstation');
     expect(invoke).toHaveBeenCalledWith('write_prompt_profile', { profile: 'playstation' });
     expect(updated?.prompt_profile).toBe('playstation');
+  });
+
+  it('refreshes InputMode via readInputMode when handleResetKeymap runs', async () => {
+    const calls: string[] = [];
+    const invoke = vi.fn(async (cmd: string) => {
+      calls.push(cmd);
+      if (cmd === 'reset_keymap') {
+        return { ...keymapStateFixture, input_mode: 'auto', error: null, error_line: null, error_line_text: null };
+      }
+      if (cmd === 'read_input_mode') {
+        return { mode: 'auto', keymap_path: keymapStateFixture.keymap_path, read_only: false, error: null };
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+
+    const res = await resetKeymapAndRefreshInputMode();
+    expect(calls).toEqual(['reset_keymap', 'read_input_mode']);
+    expect(res.keymap?.input_mode).toBe('auto');
+    expect(res.inputMode?.mode).toBe('auto');
+
+    const resetFnStart = appSource.indexOf('const handleResetKeymap = () => {');
+    const resetFnEnd = appSource.indexOf('// One-time migration of legacy input-mode', resetFnStart);
+    expect(resetFnStart).toBeGreaterThan(-1);
+    expect(resetFnEnd).toBeGreaterThan(resetFnStart);
+    const resetBody = appSource.slice(resetFnStart, resetFnEnd);
+    expect(resetBody).toContain('resetKeymapAndRefreshInputMode');
+    expect(resetBody).toContain('readInputMode');
+    expect(resetBody).toContain('applyInputModeState');
   });
 });
 

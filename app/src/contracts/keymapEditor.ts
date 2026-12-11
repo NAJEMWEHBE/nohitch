@@ -492,8 +492,18 @@ export function bindActionSlot(
     else if (sameKey(row.secondary, canonicalToken)) conflictSlot = 'secondary';
     if (!conflictSlot) continue;
 
-    const patchPrimary = conflictSlot === 'primary' ? oldTargetValue : row.primary;
-    const patchSecondary = conflictSlot === 'secondary' ? oldTargetValue : row.secondary;
+    const canPlacePrevious =
+      oldTargetValue !== null &&
+      !nextBindings.some((holder) => {
+        if (holder.output.toLowerCase() === row.output.toLowerCase()) return false;
+        const holderSpec = ACTION_BY_LOWER.get(holder.output.toLowerCase());
+        if (otherSpec?.linked && holderSpec?.linked) return false;
+        return sameKey(holder.primary, oldTargetValue) || sameKey(holder.secondary, oldTargetValue);
+      });
+    const replacementValue = canPlacePrevious ? oldTargetValue : null;
+
+    const patchPrimary = conflictSlot === 'primary' ? replacementValue : row.primary;
+    const patchSecondary = conflictSlot === 'secondary' ? replacementValue : row.secondary;
     const dedupSecondary =
       patchPrimary && patchSecondary && sameKey(patchPrimary, patchSecondary)
         ? null
@@ -517,7 +527,7 @@ export function bindActionSlot(
         otherAction: otherSpec?.output ?? row.output,
         otherSlot: conflictSlot,
         boundKey: canonicalToken,
-        replacedWith: oldTargetValue,
+        replacedWith: replacementValue,
       };
     }
   }
@@ -619,6 +629,13 @@ export type KeymapSettingKey =
   | 'PromptProfile'
   | 'InputMode';
 
+function formatTrimmedDecimal(value: number, places: number): string {
+  return value
+    .toFixed(places)
+    .replace(/(\.\d*?[1-9])0+$/, '$1')
+    .replace(/\.0+$/, '');
+}
+
 export function buildSettingPatch(
   key: 'AimSensitivity' | 'Sensitivity',
   value: number
@@ -641,7 +658,7 @@ export function buildSettingPatch(
   value: number | boolean | string
 ): KeymapPatchInput {
   if (key === 'AimSensitivity' && typeof value === 'number') {
-    return { kind: 'setting', key, value: value.toFixed(4) };
+    return { kind: 'setting', key, value: formatTrimmedDecimal(value, 5) };
   }
   if (key === 'Sensitivity' && typeof value === 'number') {
     return { kind: 'setting', key, value: value.toFixed(3) };

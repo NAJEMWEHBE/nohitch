@@ -163,6 +163,16 @@ enum ControlDraft {
     SprintMode(SprintMode),
 }
 
+/// Active edit session for a Controls page row; tracks whether the user
+/// stepped away from the initial value so Confirm-without-change never
+/// rewrites the player's `bindings.ini`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ControlsEdit {
+    initial: ControlDraft,
+    draft: ControlDraft,
+    changed: bool,
+}
+
 #[derive(Clone, Copy)]
 enum ControlRow {
     Setting(ControlItem),
@@ -335,9 +345,27 @@ fn step_wheel_sensitivity(cur: f32, dir: i32) -> f32 {
 }
 
 fn format_decimal(v: f32, places: usize) -> String {
-    let s = format!("{v:.places$}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    trimmed.to_owned()
+    let format_at = |p: usize| -> String {
+        let s = format!("{v:.p$}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-" {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let mut out = format_at(places);
+    if v.is_finite() && v > 0.0 {
+        let mut p = places;
+        while out == "0" && p < 8 {
+            p += 1;
+            out = format_at(p);
+        }
+        if out == "0" {
+            out = format!("{v}");
+        }
+    }
+    out
 }
 
 fn controls_rows(effective: InputFamily, keymap: Option<&ParsedKeymap>) -> Vec<ControlRow> {
@@ -385,7 +413,7 @@ pub(super) struct Menu {
     /// (0 the default).
     edit: Option<usize>,
     /// While a Controls page setting is being edited.
-    controls_edit: Option<ControlDraft>,
+    controls_edit: Option<ControlsEdit>,
     /// Backend data source for the Controls page (`Live` in production).
     controls_source: ControlsSource,
     /// What was held at the last poll.
@@ -578,18 +606,24 @@ fn act_on_controls(s: &mut State, act: u32) {
     let rows = controls_rows(effective, km.as_ref());
     let at = s.menu.cursor[CONTROLS_PAGE].min(rows.len().saturating_sub(1));
 
-    if let Some(draft) = s.menu.controls_edit {
+    if let Some(mut edit) = s.menu.controls_edit {
         let Some(ControlRow::Setting(item)) = rows.get(at).copied() else {
             s.menu.controls_edit = None;
             return;
         };
         if act & (UP | LEFT) != 0 {
-            s.menu.controls_edit = Some(item.step(draft, -1));
+            edit.draft = item.step(edit.draft, -1);
+            edit.changed = true;
+            s.menu.controls_edit = Some(edit);
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.controls_edit = Some(item.step(draft, 1));
+            edit.draft = item.step(edit.draft, 1);
+            edit.changed = true;
+            s.menu.controls_edit = Some(edit);
         } else if act & CONFIRM != 0 {
             s.menu.controls_edit = None;
-            save_control_setting(s, item, draft);
+            if edit.changed && edit.draft != edit.initial {
+                save_control_setting(s, item, edit.draft);
+            }
         } else if act & BACK != 0 {
             s.menu.controls_edit = None;
         }
@@ -612,7 +646,12 @@ fn act_on_controls(s: &mut State, act: u32) {
                 let access = s.menu.controls_source.access();
                 match access {
                     KeymapAccess::Writable(_) => {
-                        s.menu.controls_edit = Some(item.current_draft(&effective_km));
+                        let draft = item.current_draft(&effective_km);
+                        s.menu.controls_edit = Some(ControlsEdit {
+                            initial: draft,
+                            draft,
+                            changed: false,
+                        });
                     }
                     other => {
                         s.menu.note = readonly_hint(&other);
@@ -832,6 +871,7 @@ fn build_controls_panel(s: &State) -> Panel {
                 let draft = if selected {
                     s.menu
                         .controls_edit
+                        .map(|e| e.draft)
                         .unwrap_or_else(|| item.current_draft(&effective_km))
                 } else {
                     item.current_draft(&effective_km)
@@ -1346,5 +1386,67 @@ A = Enter, Space
                 }
             }
         }
+    }
+
+    #[test]
+    fn f10_controls_page_confirm_without_change_preserves_file_verbatim() {
+        let dir = TempDir::new("confirm-noop");
+        let path = dir.0.join("bindings.ini");
+        let initial = "\
+# Keep exact custom precision
+Sensitivity = 0.0456
+AimSensitivity = 0.00155
+MoveUp = W
+";
+        fs::write(&path, initial).unwrap();
+        let store = Arc::new(KeymapStore::new(path.clone()));
+        assert_eq!(
+            store.reload_now(),
+            crate::modules::gameinput::mnk::ReloadStatus::Loaded
+        );
+
+        let mut s = test_state(ControlsSource::Injected {
+            store: Some(Arc::clone(&store)),
+            state_dir: Some(dir.0.clone()),
+            active_family: InputFamily::Pc,
+            sdl_types: SdlTypes::Ok,
+        });
+        s.menu.page = CONTROLS_PAGE;
+        // Navigate to row 3 (AimSensitivity) and Confirm-Confirm without moving left/right.
+        s.menu.cursor[CONTROLS_PAGE] = 3;
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        assert_eq!(s.menu.note, None);
+
+        // Navigate to row 4 (Sensitivity = 0.0456) and Confirm-Confirm without moving left/right.
+        s.menu.cursor[CONTROLS_PAGE] = 4;
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(fs::read_to_string(&path).unwrap(), initial);
+        assert_eq!(s.menu.note, None);
+    }
+
+    #[test]
+    fn f10_format_decimal_never_rounds_tiny_positive_values_to_zero() {
+        let sens_str = format_decimal(0.0004, 3);
+        assert_ne!(sens_str, "0", "0.0004 must not round to 0");
+        let parsed_sens = larp_keymap::parse_keymap(&format!("Sensitivity = {sens_str}\n"))
+            .expect("formatted tiny Sensitivity must remain parseable");
+        assert!(parsed_sens.sensitivity > 0.0);
+
+        let aim_str = format_decimal(0.00004, 4);
+        assert_ne!(aim_str, "0", "0.00004 must not round to 0");
+        let parsed_aim = larp_keymap::parse_keymap(&format!("AimSensitivity = {aim_str}\n"))
+            .expect("formatted tiny AimSensitivity must remain parseable");
+        assert!(parsed_aim.aim.sensitivity.unwrap() > 0.0);
+
+        let item_sens = ControlItem::Sensitivity.ini_value(ControlDraft::Float(0.0004));
+        assert_ne!(item_sens, "0");
+        assert!(larp_keymap::parse_keymap(&format!("Sensitivity = {item_sens}\n")).is_ok());
+
+        let item_aim = ControlItem::AimSensitivity.ini_value(ControlDraft::Float(0.00004));
+        assert_ne!(item_aim, "0");
+        assert!(larp_keymap::parse_keymap(&format!("AimSensitivity = {item_aim}\n")).is_ok());
     }
 }

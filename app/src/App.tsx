@@ -83,6 +83,7 @@ import { IconControls, IconDeck, IconPreflight, IconProfiles, IconSetup, IconSha
 import {
   createDefaultKeymapViewState,
   mergeKeymapUpdate,
+  type KeymapState,
   type KeymapViewState,
   type PromptProfileValue,
 } from './contracts/controls';
@@ -122,6 +123,16 @@ export async function pollInputDeviceState(): Promise<{
     badge: describeDeviceBadge({ runtime, probe }),
     detectedFamily: resolveDetectedInputFamily({ runtime, probe }),
   };
+}
+
+/** Resets the per-user Keymap to shipped defaults and refreshes Input Mode from disk. */
+export async function resetKeymapAndRefreshInputMode(): Promise<{
+  keymap: KeymapState | null;
+  inputMode: InputModeState | null;
+}> {
+  const keymap = await resetKeymap();
+  const inputMode = await readInputMode();
+  return { keymap, inputMode };
 }
 
 export interface AppProps {
@@ -225,10 +236,13 @@ export function App(props: AppProps) {
 
   const handleResetKeymap = () => {
     setKeymapView((prev) => createResetKeymapState(prev.keymapPath));
+    setInputMode(INPUT_MODE_DEFAULT);
+    setInputModeError(null);
     if (!isLiveDesktop) return;
-    void resetKeymap()
-      .then((state) => {
-        if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+    void resetKeymapAndRefreshInputMode()
+      .then(({ keymap, inputMode: modeState }) => {
+        if (keymap) setKeymapView((prev) => mergeKeymapUpdate(prev, keymap));
+        applyInputModeState(modeState);
       })
       .catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
@@ -236,6 +250,7 @@ export function App(props: AppProps) {
         void readKeymap().then((state) => {
           if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
         });
+        void readInputMode().then((modeState) => applyInputModeState(modeState));
       });
   };
 

@@ -21,6 +21,11 @@ describe('controls: the shipped mouse and keyboard layout', () => {
   it('is the file the release ships', () => {
     expect(SHIPPED_LAYOUT).toBe(shippedFile);
     expect(shippedFile).toMatch(/^A = Enter, Space$/m);
+    expect(shippedFile).not.toMatch(/Delete the file to turn mouse and keyboard off/i);
+    expect(shippedFile).toMatch(/per-user Keymap/i);
+    expect(shippedFile).toMatch(/Reset to Defaults/i);
+    expect(shippedFile).toMatch(/Controls tab/i);
+    expect(shippedFile).toMatch(/F10/);
   });
 
   it('lists each pad input with its keys, in the file order', () => {
