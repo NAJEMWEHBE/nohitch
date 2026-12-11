@@ -259,7 +259,11 @@ pub fn free_disk_reading(free_disk_gb: Option<f64>) -> (f64, DiskSpaceStatus) {
         Some(gb) => {
             let status = evaluate_free_disk_gb(gb);
             // The small nudge keeps values such as 250.5 from flooring to 250.49.
-            let shown = if gb.is_finite() { (gb * 100.0 + 1e-6).floor() / 100.0 } else { 0.0 };
+            let shown = if gb.is_finite() {
+                (gb * 100.0 + 1e-6).floor() / 100.0
+            } else {
+                0.0
+            };
             (shown, status)
         }
         None => (0.0, DiskSpaceStatus::Unknown),
