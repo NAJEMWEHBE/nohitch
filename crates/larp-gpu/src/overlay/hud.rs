@@ -1312,13 +1312,9 @@ pub(crate) fn on() -> bool {
 /// no frame (nor a stall), and the figures before it are gone.
 pub fn set_level(new: Level) {
     let was = level();
-    LEVEL.store(new as u8, Ordering::Release);
+    switch_level(was, new, || lock(&SAMPLER).restart(), || LEVEL.store(new as u8, Ordering::Release));
     if new != Level::Off {
         LAST_ON.store(new as u8, Ordering::Relaxed);
-        if was == Level::Off {
-            // After the store: a frame noted between the two is dropped too.
-            lock(&SAMPLER).restart();
-        }
     }
     if new != was {
         tracing::info!(level = new.name(), "performance overlay: level");
@@ -1327,6 +1323,19 @@ pub fn set_level(new: Level) {
         }
         wake();
     }
+}
+
+/// Stores the level `new` (`store`), `was` the level before it; on again
+/// after Off, the frames are counted anew (`restart`) first. A present
+/// notes frames only once it sees the overlay on, so none is noted between
+/// the two; were the level stored first, a present could see it on and
+/// note a frame from the last before Off across the gap, a stall the
+/// restart would keep.
+fn switch_level(was: Level, new: Level, restart: impl FnOnce(), store: impl FnOnce()) {
+    if new != Level::Off && was == Level::Off {
+        restart();
+    }
+    store();
 }
 
 /// How long a new level's name shows.
@@ -1449,8 +1458,7 @@ struct Sampler {
     stall: Option<(Instant, f32, Cause)>,
 }
 
-static SAMPLER: Mutex<Sampler> =
-    Mutex::new(Sampler { last: None, frames: VecDeque::new(), usual_ms: 0.0, seen: [0; 3], stall: None });
+static SAMPLER: Mutex<Sampler> = Mutex::new(Sampler::new());
 
 /// Frames counted, and microseconds the overlay took on the present's
 /// threads and on its own, since the start.
@@ -1476,6 +1484,10 @@ pub(crate) fn frame() {
 }
 
 impl Sampler {
+    const fn new() -> Sampler {
+        Sampler { last: None, frames: VecDeque::new(), usual_ms: 0.0, seen: [0; 3], stall: None }
+    }
+
     /// Counts the frames anew, from the next: no last frame, none kept, no
     /// usual time. The last stall stays (it was one).
     fn restart(&mut self) {

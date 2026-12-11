@@ -538,6 +538,53 @@ fn off_and_on_again_counts_no_frame_across_the_gap() {
     assert_eq!(s.frames.len(), 2, "the frames before Off are gone");
 }
 
+/// On again after Off, the frames are counted anew before the level is
+/// stored: a present that sees the overlay on at once, between the two
+/// steps, notes no frame across the gap (so no stall).
+#[test]
+fn on_again_the_frames_restart_before_the_level_shows() {
+    let frame = Duration::from_micros(16_667);
+    let t0 = Instant::now();
+    let sampler = std::cell::RefCell::new(Sampler::new());
+    for i in 0..200 {
+        sampler.borrow_mut().note(t0 + frame * i, [0; 3]);
+    }
+    let level = std::cell::Cell::new(Level::Off);
+    let back = t0 + frame * 200 + Duration::from_secs(5);
+    switch_level(
+        Level::Off,
+        Level::Fps,
+        || sampler.borrow_mut().restart(),
+        || {
+            level.set(Level::Fps);
+            // A present that passes `on()` now notes its frame.
+            if level.get() != Level::Off {
+                sampler.borrow_mut().note(back, [0; 3]);
+            }
+        },
+    );
+    let s = sampler.borrow();
+    assert_eq!(s.stall, None, "no stall across the gap");
+    assert!(s.frames.is_empty(), "no frame spans the gap: {:?}", s.frames.iter().map(|f| f.1).collect::<Vec<_>>());
+    assert_eq!(s.last, Some(back), "the frames count from the one after the gap");
+}
+
+/// The level stored, and the frames restarted only from Off to on.
+#[test]
+fn only_on_again_after_off_restarts_the_frames() {
+    for (was, new, restarts) in [
+        (Level::Off, Level::Fps, true),
+        (Level::Off, Level::Detailed, true),
+        (Level::Off, Level::Off, false),
+        (Level::Fps, Level::Simple, false),
+        (Level::Simple, Level::Off, false),
+    ] {
+        let (restarted, stored) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+        switch_level(was, new, || restarted.set(true), || stored.set(true));
+        assert_eq!((restarted.get(), stored.get()), (restarts, true), "{was:?} -> {new:?}");
+    }
+}
+
 #[test]
 fn a_stall_and_its_cause() {
     assert!(is_stall(84.0, 16.7));
