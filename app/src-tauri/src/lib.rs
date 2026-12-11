@@ -520,14 +520,18 @@ pub fn clear_runtime_shader_cache_in(
 }
 
 /// Tauri command: clears ONLY the Runtime's derived shader cache, refusing overlapping/nested
-/// dirs and refusing while the Runtime runs (it reads that cache).
+/// dirs and refusing while the Runtime or offline shader pre-compile runs (they use that cache).
 #[tauri::command]
 fn clear_derived_shader_cache(
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
     cache_dir: Option<String>,
     save_dir: Option<String>,
 ) -> Result<ClearCacheResult, String> {
-    if launcher.status().running {
+    if prewarm.is_running() {
+        return Err(prewarm::PREWARM_RUNNING_CLEAR.into());
+    }
+    if launcher.status_excluding(|| prewarm.active_pids()).running {
         return Err("stop the Runtime first: it reads the shader cache while it runs".into());
     }
     let runtime = resolve_runtime_dirs()?;
@@ -1109,26 +1113,36 @@ fn pick_title_exe() -> Option<String> {
 #[tauri::command]
 fn launch_runtime(
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
     title_exe: String,
     settings: launcher::LaunchSettings,
 ) -> Result<launcher::LaunchOutcome, String> {
+    if prewarm.is_running() {
+        return Err(prewarm::PREWARM_RUNNING_LAUNCH.into());
+    }
     let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
     let runtime = launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR));
     let plan = launcher::build_launch_plan(&runtime, Path::new(title_exe.trim()), &settings, &resolve_state_dir())?;
-    let status = launcher.start(&plan)?;
+    let status = launcher.start_excluding(&plan, || prewarm.active_pids())?;
     Ok(launcher::LaunchOutcome { status, warnings: plan.warnings, sent_env: plan.env })
 }
 
 /// Tauri command: the Runtime child's real state, exit code and last output lines.
 #[tauri::command]
-fn runtime_status(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::RuntimeProcessStatus {
-    launcher.status()
+fn runtime_status(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> launcher::RuntimeProcessStatus {
+    launcher.status_excluding(|| prewarm.active_pids())
 }
 
 /// Tauri command: ends the Runtime child if it is running.
 #[tauri::command]
-fn stop_runtime(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::RuntimeProcessStatus {
-    launcher.stop()
+fn stop_runtime(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> launcher::RuntimeProcessStatus {
+    launcher.stop_excluding(|| prewarm.active_pids())
 }
 
 /// Whether NVIDIA's frame generation files are where a launch would find them: the user's own
@@ -1190,7 +1204,7 @@ async fn get_prewarm_status(
     if manager.is_running() {
         return Ok(manager.snapshot());
     }
-    if launcher.status().running {
+    if launcher.status_excluding(|| manager.active_pids()).running {
         return Ok(manager.snapshot_with_note(prewarm::GAME_RUNNING_NOTE));
     }
     let state_dir = resolve_state_dir();
@@ -1199,10 +1213,10 @@ async fn get_prewarm_status(
         Err(message) => return Ok(manager.check_status(|| Err(message))),
     };
     tauri::async_runtime::spawn_blocking(move || {
-        manager.check_status(|| {
-            let cmd = prewarm::runtime_command(&runtime, &prewarm::status_args(), &state_dir)?;
-            prewarm::run_status_command(cmd, prewarm::STATUS_TIMEOUT)
-        })
+        manager.check_status_command(
+            || prewarm::runtime_command(&runtime, &prewarm::status_args(), &state_dir),
+            prewarm::STATUS_TIMEOUT,
+        )
     })
     .await
     .map_err(|e| format!("Counting shaders stopped ({e})."))
@@ -1222,7 +1236,7 @@ fn start_prewarm(
     if prewarm.is_running() {
         return Ok(prewarm.snapshot());
     }
-    prewarm::refuse_while_game_runs(launcher.status().running)?;
+    prewarm::refuse_while_game_runs(launcher.status_excluding(|| prewarm.active_pids()).running)?;
     let cmd = prewarm::runtime_command(
         &runtime_exe_path()?,
         &prewarm::prewarm_args(compile_workers_cap, commit_reserve_gb),
