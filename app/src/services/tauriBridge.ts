@@ -138,11 +138,12 @@ export async function clearDerivedShaderCache(dirs: ClearCacheDirs = {}): Promis
     return 'Preview mode — no local files were modified (the desktop app clears only the Runtime shader cache).';
   }
   // Keys match the Rust command's `cache_dir` / `save_dir` parameters (Tauri maps them to camelCase).
-  const args: Record<string, string> = {};
-  if (dirs.cacheDir?.trim()) args.cacheDir = dirs.cacheDir;
-  if (dirs.saveDir?.trim()) args.saveDir = dirs.saveDir;
+  // An empty or missing folder is sent as undefined, which JSON drops, so the backend uses its default.
   try {
-    const result = await window.__TAURI_INTERNALS__!.invoke<ClearCacheResult>('clear_derived_shader_cache', args);
+    const result = await window.__TAURI_INTERNALS__!.invoke<ClearCacheResult>('clear_derived_shader_cache', {
+      cacheDir: dirs.cacheDir?.trim() ? dirs.cacheDir : undefined,
+      saveDir: dirs.saveDir?.trim() ? dirs.saveDir : undefined,
+    });
     return describeClearCacheResult(result);
   } catch (err) {
     return `Cache clear refused: ${String(err)}`;
