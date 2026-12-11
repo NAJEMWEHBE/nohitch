@@ -77,6 +77,96 @@ function isValidOctet(s) {
   return /^\d{1,3}$/.test(s) && Number(s) <= 255;
 }
 
+function isEmailLocalChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 46 ||
+    c === 95 ||
+    c === 37 ||
+    c === 43 ||
+    c === 45
+  );
+}
+
+function isDomainLabelChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 45
+  );
+}
+
+function isAsciiLetter(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+// Linear-time email scanner: anchors at each '@', walks backward no further than the
+// previous match's end (so adjacent addresses separated by '+' both redact), and scans
+// domain labels linearly with zero regex backtracking.
+function scrubEmails(text) {
+  let at = text.indexOf('@', 0);
+  if (at === -1) return { text, redactions: 0 };
+  let out = '';
+  let lastEnd = 0;
+  let redactions = 0;
+  const len = text.length;
+
+  while (at !== -1) {
+    let localStart = at;
+    while (localStart > lastEnd && isEmailLocalChar(text[localStart - 1])) {
+      localStart -= 1;
+    }
+    if (localStart === at) {
+      at = text.indexOf('@', at + 1);
+      continue;
+    }
+
+    const labels = [];
+    let pos = at + 1;
+    while (pos < len) {
+      const start = pos;
+      while (pos < len && isDomainLabelChar(text[pos])) pos += 1;
+      if (pos === start) break;
+      labels.push({ start, end: pos });
+      if (pos < len && text[pos] === '.') {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+
+    let matchEnd = -1;
+    for (let j = labels.length - 1; j >= 1; j -= 1) {
+      let letterEnd = labels[j].start;
+      while (letterEnd < labels[j].end && isAsciiLetter(text[letterEnd])) {
+        letterEnd += 1;
+      }
+      if (letterEnd - labels[j].start >= 2) {
+        matchEnd = letterEnd;
+        break;
+      }
+    }
+
+    if (matchEnd !== -1) {
+      out += text.slice(lastEnd, localStart) + T.USER;
+      redactions += 1;
+      lastEnd = matchEnd;
+      at = text.indexOf('@', matchEnd);
+    } else {
+      at = text.indexOf('@', at + 1);
+    }
+  }
+
+  if (redactions === 0) return { text, redactions: 0 };
+  return { text: out + text.slice(lastEnd), redactions };
+}
+
 function buildRules(identities) {
   const ids = identities || defaultIdentities();
   const hosts = cleanList(ids.hostnames);
@@ -89,10 +179,8 @@ function buildRules(identities) {
     { re: /\bsk-[A-Za-z0-9_-]{16,}/g, to: T.SECRET },
     { re: /\bAIza[0-9A-Za-z_-]{30,}/g, to: T.SECRET },
     { re: /\bAKIA[0-9A-Z]{16}\b/g, to: T.SECRET },
-    // Email addresses. The lookbehind starts a match only at the start of a run
-    // of local-part characters, so a long run with no @ is scanned once, not
-    // once per position (quadratic); the same strings match.
-    { re: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, to: T.USER },
+    // Email addresses: linear-time scan permitting restarts at the previous match's end.
+    { fn: scrubEmails },
     // Windows user profile paths (backslash, forward slash, or JSON-escaped), including usernames with spaces.
     { re: /\b[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)(?:[^\\/\r\n"'<>|:*?]+(?=(?:\\+|\/+))|[^\\/\s"'<>|:*?]+)/gi, to: T.PATH },
     // UNC paths: \\server\share\... (also JSON-escaped \\\\server\\share).
@@ -121,7 +209,14 @@ export function scrubTextDetailed(input, options = {}) {
   const rules = options._rules || buildRules(options.identities);
   let text = input;
   let redactions = 0;
-  for (const { re, to } of rules) {
+  for (const rule of rules) {
+    if (rule.fn) {
+      const res = rule.fn(text);
+      text = res.text;
+      redactions += res.redactions;
+      continue;
+    }
+    const { re, to } = rule;
     re.lastIndex = 0;
     text = text.replace(re, (...args) => {
       const out = typeof to === 'function' ? to(...args) : to;

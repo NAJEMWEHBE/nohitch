@@ -72,3 +72,100 @@ test('the installer check takes only the exact -Version, never a pre-release or 
     'NoHitch_0.2.0-beta.1_x64-setup.exe': true,
   });
 });
+
+test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the ZIP, SHA256SUMS.txt, and text hygiene scan', { skip: !IS_WINDOWS }, () => {
+  const repoRoot = path.resolve(__dirname, '..');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-pkg-d3d12ma-'));
+  try {
+    const fakeRepo = path.join(dir, 'repo');
+    const outDir = path.join(dir, 'out');
+    const shadersDir = path.join(fakeRepo, 'target', 'shader-replace');
+    const d3d12maDir = path.join(fakeRepo, 'crates', 'larp-gpu', 'd3d12ma');
+    fs.mkdirSync(shadersDir, { recursive: true });
+    fs.mkdirSync(d3d12maDir, { recursive: true });
+
+    const deckExe = path.join(fakeRepo, 'nohitch-control-deck.exe');
+    const runtimeExe = path.join(fakeRepo, 'larp.exe');
+    fs.writeFileSync(deckExe, 'MZ_CLEAN_DECK', 'ascii');
+    fs.writeFileSync(runtimeExe, 'MZ_CLEAN_RUNTIME', 'ascii');
+    fs.writeFileSync(path.join(shadersDir, '0000000000000001.dxil'), 'DXIL', 'ascii');
+    fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(fakeRepo, 'LICENSE'));
+    fs.writeFileSync(path.join(fakeRepo, 'README.md'), '# Clean Test README\n', 'utf8');
+    fs.copyFileSync(path.join(repoRoot, 'crates', 'larp-gpu', 'd3d12ma', 'LICENSE.txt'), path.join(d3d12maDir, 'LICENSE.txt'));
+    fs.copyFileSync(path.join(repoRoot, 'crates', 'larp-gpu', 'd3d12ma', 'NOTICES.txt'), path.join(d3d12maDir, 'NOTICES.txt'));
+
+    const runPkg = (targetOut) =>
+      spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          SCRIPT_PATH,
+          '-Version',
+          '0.2.0',
+          '-RepoRoot',
+          fakeRepo,
+          '-OutputDir',
+          targetOut,
+          '-ControlDeckExe',
+          deckExe,
+          '-RuntimeExe',
+          runtimeExe,
+          '-ShaderReplaceDir',
+          shadersDir,
+        ],
+        { encoding: 'utf8', windowsHide: true, cwd: dir }
+      );
+
+    const ok = runPkg(outDir);
+    assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
+
+    const zipPath = path.join(outDir, 'NoHitch-0.2.0-win64.zip');
+    const inspectScript = path.join(dir, 'inspect.ps1');
+    fs.writeFileSync(
+      inspectScript,
+      [
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        `$z = [System.IO.Compression.ZipFile]::OpenRead('${zipPath.replace(/'/g, "''")}')`,
+        'try {',
+        '  $entries = @($z.Entries | ForEach-Object { $_.FullName })',
+        '  $manifestEntry = $z.GetEntry("NoHitch-0.2.0-win64/SHA256SUMS.txt")',
+        '  $sr = New-Object System.IO.StreamReader($manifestEntry.Open())',
+        '  try { $manifest = $sr.ReadToEnd() } finally { $sr.Dispose() }',
+        '  [pscustomobject]@{ entries = $entries; manifest = $manifest } | ConvertTo-Json -Compress',
+        '} finally { $z.Dispose() }',
+        '',
+      ].join('\r\n'),
+      'ascii'
+    );
+    const inspected = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', inspectScript],
+      { encoding: 'utf8', windowsHide: true, cwd: dir }
+    );
+    assert.equal(inspected.status, 0, inspected.stderr);
+    const parsed = JSON.parse(inspected.stdout.trim());
+    assert.ok(
+      parsed.entries.includes('NoHitch-0.2.0-win64/third-party/D3D12MemoryAllocator/LICENSE.txt'),
+      `ZIP missing LICENSE.txt: ${parsed.entries.join(', ')}`
+    );
+    assert.ok(
+      parsed.entries.includes('NoHitch-0.2.0-win64/third-party/D3D12MemoryAllocator/NOTICES.txt'),
+      `ZIP missing NOTICES.txt: ${parsed.entries.join(', ')}`
+    );
+    assert.match(parsed.manifest, /third-party\/D3D12MemoryAllocator\/LICENSE\.txt/);
+    assert.match(parsed.manifest, /third-party\/D3D12MemoryAllocator\/NOTICES\.txt/);
+
+    // Hygiene scan must inspect the staged D3D12MA notice files too.
+    const dirtyToken = 'ghp_' + 'AbCdEf1234567890GhIjKlMnOpQrStUvWxYz';
+    fs.appendFileSync(path.join(d3d12maDir, 'NOTICES.txt'), `\n${dirtyToken}\n`, 'utf8');
+    const bad = runPkg(path.join(dir, 'out-dirty'));
+    assert.notEqual(bad.status, 0, 'Expected hygiene failure when NOTICES.txt contains a token');
+    assert.match(`${bad.stdout}\n${bad.stderr}`, /Hygiene check failed.*NOTICES\.txt/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

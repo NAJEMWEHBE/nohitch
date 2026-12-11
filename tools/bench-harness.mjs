@@ -1159,21 +1159,24 @@ export function getUsageText() {
   ].join('\n');
 }
 
-// True when two paths name one file: the same resolved path (case-insensitive on Windows),
-// or, when both exist, the same real path or the same device and inode (links, junctions).
-function isSameFile(a, b) {
-  const ra = path.resolve(a);
-  const rb = path.resolve(b);
+// True when two paths name one file: when both exist, the same OS-resolved real path or
+// the same device and inode (checked on the raw paths BEFORE lexical path.resolve collapses
+// symlink + ".." segments), falling back to lexical resolution (case-insensitive on Windows).
+export function isSameFile(a, b, ops = fs) {
   const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
-  if (fold(ra) === fold(rb)) return true;
   try {
-    if (fold(fs.realpathSync.native(ra)) === fold(fs.realpathSync.native(rb))) return true;
-    const sa = fs.statSync(ra, { bigint: true });
-    const sb = fs.statSync(rb, { bigint: true });
-    return sa.ino !== 0n && sa.dev === sb.dev && sa.ino === sb.ino;
+    if (fold(ops.realpathSync.native(a)) === fold(ops.realpathSync.native(b))) return true;
   } catch {
-    return false;
+    // Fall through to stat / lexical check.
   }
+  try {
+    const sa = ops.statSync(a, { bigint: true });
+    const sb = ops.statSync(b, { bigint: true });
+    if (sa.ino !== 0n && sa.dev === sb.dev && sa.ino === sb.ino) return true;
+  } catch {
+    // Fall through to lexical check.
+  }
+  return fold(path.resolve(a)) === fold(path.resolve(b));
 }
 
 export function runCli(argv, io = { stdout: process.stdout, stderr: process.stderr }) {

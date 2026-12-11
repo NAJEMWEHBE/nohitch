@@ -653,9 +653,17 @@ test('32. a LAN IP after a hyphen in a host or file name is caught; SVG path dat
 test('33. a Linux user-home path is caught; generic placeholders are not', () => {
   const linuxHome = '/' + ['home', 'jdoe', 'build', 'crash.log'].join('/');
   assert.deepEqual(scanText(`log at ${linuxHome}`).map((h) => h.rule), ['linux-user-path']);
+  // Username terminating at a quote, whitespace, or end of input (no trailing slash).
+  const bareHome = '/' + ['home', 'builduser'].join('/');
+  assert.deepEqual(scanText(`HOME="${bareHome}"`).map((h) => h.rule), ['linux-user-path']);
+  assert.deepEqual(scanText(`HOME='${bareHome}'`).map((h) => h.rule), ['linux-user-path']);
+  assert.deepEqual(scanText(`cd ${bareHome} && ls`).map((h) => h.rule), ['linux-user-path']);
+  assert.deepEqual(scanText(`HOME=${bareHome}`).map((h) => h.rule), ['linux-user-path']);
   for (const placeholder of ['<user>', '$USER', '${USER}', '%USERNAME%', '{user}']) {
     const sample = '/' + ['home', placeholder, 'x'].join('/');
     assert.deepEqual(scanText(sample), [], sample);
+    const barePlaceholder = '/' + ['home', placeholder].join('/');
+    assert.deepEqual(scanText(`HOME="${barePlaceholder}"`), [], barePlaceholder);
   }
   assert.deepEqual(scanText('see ' + 'docs' + '/' + ['home', 'page.md'].join('/')), [], 'a relative docs/home/ path is not a home folder');
 });
@@ -669,6 +677,29 @@ test('34. a HEAD or index copy over --max-file-bytes is reported, not silently s
   assert.equal(r.code, 1, r.stdout);
   const g2 = gateOf(r.report, 2).findings.map((f) => `${f.where} ${f.rule}`);
   assert.ok(g2.includes('HEAD:logs/run.log unscanned-large-file'), g2.join('\n'));
+
+  // Replacing the working file with a symlink to an identical external file must NOT skip
+  // the HEAD unscanned-large-file finding.
+  const symRepo = baseline(t);
+  commit(symRepo, { 'logs/run.log': big }, 'chore: add a log');
+  const extDir = fs.mkdtempSync(path.join(TMP_BASE, 'ra-symtarget-'));
+  t.after(() => fs.rmSync(extDir, { recursive: true, force: true }));
+  const target = path.join(extDir, 'same.log');
+  fs.writeFileSync(target, big);
+  fs.rmSync(path.join(symRepo, 'logs/run.log'));
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(target, path.join(symRepo, 'logs/run.log'), 'file');
+    symlinkCreated = true;
+  } catch (err) {
+    if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+  }
+  if (symlinkCreated) {
+    const sr = audit(symRepo, '--max-file-bytes', '40000');
+    assert.equal(sr.code, 1, sr.stdout);
+    const sg2 = gateOf(sr.report, 2).findings.map((f) => `${f.where} ${f.rule}`);
+    assert.ok(sg2.includes('HEAD:logs/run.log unscanned-large-file'), sg2.join('\n'));
+  }
 
   // A copy within the limit is still scanned as before.
   const small = baseline(t);
