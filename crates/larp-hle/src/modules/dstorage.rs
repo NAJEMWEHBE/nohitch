@@ -743,16 +743,17 @@ struct Lane {
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
-    /// Enqueued, not yet submitted.
+    /// Enqueued, not yet submitted, and since when the oldest waits.
     unsubmitted: Vec<Command>,
+    unsubmitted_since: Option<std::time::Instant>,
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
-    /// address ([`Request::address_destination`]).
-    running: BTreeMap<u64, Option<(usize, usize)>>,
+    /// address ([`Request::address_destination`]), and when it started.
+    running: BTreeMap<u64, (Option<(usize, usize)>, std::time::Instant)>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
 }
@@ -778,8 +779,9 @@ unsafe impl Send for Job {}
 
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
+static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+
 fn scheduler() -> Option<&'static Scheduler> {
-    static SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let scheduler = SCHEDULER
         .get_or_init(|| {
@@ -892,7 +894,7 @@ impl Lanes {
             return None;
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
-        lane.running.insert(seq, request.address_destination());
+        lane.running.insert(seq, (request.address_destination(), std::time::Instant::now()));
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -912,7 +914,7 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(Some((at, len))) = lane.running.remove(&job.seq) {
+            if let Some((Some((at, len)), _)) = lane.running.remove(&job.seq) {
                 self.in_flight.remove_range(at, len);
             }
             if let Err(hr) = result {
@@ -944,6 +946,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        lane.unsubmitted_since = None;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -967,6 +970,7 @@ impl Lane {
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
+            unsubmitted_since: None,
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
@@ -1026,7 +1030,13 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     let dropped_unsubmitted = std::mem::take(&mut lane.unsubmitted);
+    lane.unsubmitted_since = None;
     let dropped_reads = std::mem::take(&mut lane.reads);
+    // Their entries stay pending for good (a load that lasts too long
+    // says how many).
+    let unwritten = lane.statuses.len()
+        + dropped_unsubmitted.iter().filter(|c| matches!(c, Command::Status(_))).count();
+    LEFT_PENDING.fetch_add(unwritten as u64, Ordering::Relaxed);
     lane.statuses.clear(); // releases their arrays
     for cmd in dropped_unsubmitted {
         if let Command::Read(r, _) = cmd
@@ -1090,6 +1100,59 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
         return false;
     };
     scheduler.lock().in_flight.overlaps(at, len)
+}
+
+/// Status entries a queue's close left pending for good.
+static LEFT_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What a load that lasts too long says of storage requests
+/// (`larp_gpu::loading`): each queue's requests not done, with the age of
+/// the oldest at each stage. Starts nothing (no workers if none ran).
+pub(crate) fn waiting_lines() -> Vec<String> {
+    match SCHEDULER.get().and_then(Option::as_ref) {
+        Some(scheduler) => lanes_lines(&scheduler.lock()),
+        None => vec!["storage: no request queue was made".to_owned()],
+    }
+}
+
+fn lanes_lines(lanes: &Lanes) -> Vec<String> {
+    let s = |d: std::time::Duration| format!("{:.1} s", d.as_secs_f64());
+    let oldest = |ages: &mut dyn Iterator<Item = std::time::Duration>| ages.max().map_or(String::new(), |a| format!(" (oldest {})", s(a)));
+    let mut ids: Vec<_> = lanes.lanes.keys().copied().collect();
+    ids.sort_unstable();
+    let mut lines: Vec<String> = ids
+        .iter()
+        .filter_map(|id| {
+            let lane = &lanes.lanes[id];
+            (lane.entries() > 0).then(|| {
+                format!(
+                    "storage queue {id} ({} priority{}): {} enqueued, not submitted{}; {} reads waiting for a worker{}; \
+                     {} reads running{}; {} status entries not written{}",
+                    ["low", "normal", "high"][lane.class.min(2)],
+                    if lane.closed { ", closed" } else { "" },
+                    lane.unsubmitted.len(),
+                    lane.unsubmitted_since.map_or(String::new(), |t| format!(" (for {})", s(t.elapsed()))),
+                    lane.reads.len(),
+                    oldest(&mut lane.reads.iter().map(|r| r.2.age())),
+                    lane.running.len(),
+                    oldest(&mut lane.running.values().map(|r| r.1.elapsed())),
+                    lane.statuses.len(),
+                    oldest(&mut lane.statuses.iter().map(|st| st.1.submitted.age())),
+                )
+            })
+        })
+        .collect();
+    if lines.is_empty() {
+        lines.push("storage: no request enqueued, waiting or running".to_owned());
+    }
+    lines.push(format!(
+        "storage: staging {} of {} bytes held{}; {} status entries were left pending for good by a queue's close",
+        lanes.staged,
+        lanes.staging,
+        if lanes.starved { ", a start waits for room" } else { "" },
+        LEFT_PENDING.load(Ordering::Relaxed)
+    ));
+    lines
 }
 
 // Request options.
@@ -1229,6 +1292,7 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    lane.unsubmitted_since.get_or_insert_with(std::time::Instant::now);
     lane.unsubmitted.push(command);
     if let Some((at, len)) = dest {
         lanes.in_flight.insert_range(at, len);
@@ -1773,5 +1837,41 @@ mod tests {
             }
         }
         assert_eq!(idx.len, oracle.len());
+    }
+
+    /// A load that lasts too long names each queue's requests not done,
+    /// stage by stage, with the age of the oldest.
+    #[test]
+    fn waiting_requests_are_listed_by_queue_with_their_age() {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            in_flight: IntervalIndex::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 4096,
+            staging: STAGING,
+            starved: true,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+        };
+        assert_eq!(lanes_lines(&lanes)[0], "storage: no request enqueued, waiting or running");
+        // SAFETY: a plain-data request; never run.
+        let request: Request = unsafe { std::mem::zeroed() };
+        let mut lane = Lane::new(0, 64);
+        lane.reads.push_back((1, request, Stamp::now(), None));
+        lane.reads.push_back((2, request, Stamp::now(), None));
+        lane.running.insert(0, (None, std::time::Instant::now() - std::time::Duration::from_secs(200)));
+        lane.unsubmitted.push(Command::Read(request, None));
+        lane.unsubmitted_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+        lanes.lanes.insert(7, lane);
+        let lines = lanes_lines(&lanes);
+        let queue = &lines[0];
+        assert!(queue.starts_with("storage queue 7 (normal priority): 1 enqueued, not submitted (for 3."), "{queue}");
+        assert!(queue.contains("; 2 reads waiting for a worker (oldest 0."), "{queue}");
+        assert!(queue.contains("; 1 reads running (oldest 200."), "{queue}");
+        assert!(queue.contains("; 0 status entries not written"), "{queue}");
+        assert!(lines[1].starts_with("storage: staging 4096 of "), "{}", lines[1]);
+        assert!(lines[1].contains("a start waits for room"), "{}", lines[1]);
     }
 }

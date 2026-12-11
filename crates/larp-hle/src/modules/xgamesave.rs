@@ -491,8 +491,58 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
+/// Reads the named blobs (all of them for `None`) of a container. A read
+/// is a load request: the frames that follow are watched
+/// (`larp_gpu::loading`), and the read is said in that report.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    larp_gpu::loading::requested("a game save was read");
+    let began = std::time::Instant::now();
+    let result = read_blobs_of(c, names);
+    *LAST_READ.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastRead {
+        at: std::time::Instant::now(),
+        ms: began.elapsed().as_millis() as u64,
+        blobs: result.as_ref().map_or(0, Vec::len),
+        bytes: result.as_ref().map_or(0, |b| b.iter().map(|(_, d)| d.len()).sum()),
+        hr: result.as_ref().err().copied(),
+    });
+    result
+}
+
+/// The last save read, for a load that lasts too long.
+struct LastRead {
+    at: std::time::Instant,
+    ms: u64,
+    blobs: usize,
+    bytes: usize,
+    hr: Option<HRESULT>,
+}
+
+static LAST_READ: Mutex<Option<LastRead>> = Mutex::new(None);
+
+/// What a load that lasts too long says of game saves: the last read, and
+/// whether a save operation holds the saves' lock now.
+pub(crate) fn waiting_lines() -> Vec<String> {
+    let lock = match SAVES.try_lock() {
+        Ok(_) => "free",
+        Err(std::sync::TryLockError::Poisoned(_)) => "free (poisoned)",
+        Err(std::sync::TryLockError::WouldBlock) => "held by a save operation",
+    };
+    let last = LAST_READ.lock().unwrap_or_else(|e| e.into_inner());
+    let read = match &*last {
+        None => "no save was read".to_owned(),
+        Some(r) => format!(
+            "the last read {} s ago took {} ms: {} blobs, {} bytes, {}",
+            r.at.elapsed().as_secs(),
+            r.ms,
+            r.blobs,
+            r.bytes,
+            r.hr.map_or("succeeded".to_owned(), |hr| format!("failed {:#010x}", hr as u32))
+        ),
+    };
+    vec![format!("game save: {read}; the saves' lock is {lock}")]
+}
+
+fn read_blobs_of(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
@@ -922,3 +972,23 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reading a save is a load request: it arms the loading watch, and
+    /// the read (here of a container that does not exist) is in its report.
+    #[test]
+    fn a_save_read_arms_the_loading_watch_and_is_reported() {
+        let missing = Container {
+            name: "none".to_owned(),
+            dir: std::env::temp_dir().join("larp-test-no-such-save-container"),
+        };
+        assert_eq!(read(&missing, None).err(), Some(BLOB_NOT_FOUND));
+        assert_eq!(larp_gpu::loading::armed_by(), Some("a game save was read"));
+        let line = &waiting_lines()[0];
+        assert!(line.starts_with("game save: the last read 0 s ago took "), "{line}");
+        assert!(line.ends_with("0 blobs, 0 bytes, failed 0x80830008; the saves' lock is free"), "{line}");
+    }
+}
