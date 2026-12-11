@@ -1,14 +1,90 @@
 #!/usr/bin/env node
 /**
  * NoHitch All-Settings Profile & Hardware-Clamping CLI
- * Pure Node.js ESM built-ins only (node:fs, node:path, node:url).
+ * Pure Node.js ESM built-ins only (node:fs, node:os, node:path, node:url).
+ *
+ * On-disk format: the Control Deck's TuningProfile (app/src/contracts/telemetry.ts),
+ * the same flat camelCase JSON the Deck saves through `save_tuning_profile` to
+ * `<state>/profiles/<name>.json`. Every file this CLI writes is in that format.
+ * Older files in the snake_case `nohitch.profile.v1` format (the built-in presets
+ * below, and files written by earlier versions of this CLI) are still read and
+ * converted to the Deck format before anything is written.
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+/** Legacy snake_case preset schema: read-only for files, still used by the built-in presets. */
 export const SCHEMA_VERSION = "nohitch.profile.v1";
+export const LEGACY_SCHEMA_VERSION = SCHEMA_VERSION;
+
+/** Optional tag a Deck profile may carry (TUNING_PROFILE_SCHEMA_VERSION in app/src-tauri/src/lib.rs). */
+export const TUNING_PROFILE_SCHEMA_VERSION = "nohitch.tuning_profile.v1";
+
+/** Fields of TuningProfile in app/src/contracts/telemetry.ts, in the Deck's order. */
+export const DECK_PROFILE_FIELDS = Object.freeze([
+  "id",
+  "name",
+  "description",
+  "targetFps",
+  "targetFrameMs",
+  "upscalerMode",
+  "presentMode",
+  "commitReserveGb",
+  "compileWorkersCap",
+  "subrenderWorkers",
+  "precisionGuardStrict",
+  "vramShieldEnabled",
+  "telemetryPauseWhenHidden",
+]);
+
+/** UpscalerMode union in app/src/contracts/telemetry.ts. */
+export const DECK_UPSCALER_MODES = Object.freeze(["native", "dlss_sr", "dlss_rr", "fsr", "xess", "unknown"]);
+
+/** PresentMode union in app/src/contracts/telemetry.ts. */
+export const DECK_PRESENT_MODES = Object.freeze([
+  "vsync",
+  "tearing_vrr",
+  "frame_gen_dlss_g",
+  "mailbox",
+  "immediate",
+  "unknown",
+]);
+
+/**
+ * Numeric ranges. commitReserveGb and compileWorkersCap are the Deck's own slider
+ * ranges (app/src/components/ProfilesPanel.tsx). targetFps uses the refresh range
+ * this CLI already enforced; the Deck has no control for it or subrenderWorkers.
+ */
+export const DECK_RANGES = Object.freeze({
+  targetFps: Object.freeze({ min: 30, max: 1000, integer: false }),
+  targetFrameMs: Object.freeze({ min: 1, max: 33.34, integer: false }),
+  commitReserveGb: Object.freeze({ min: 2, max: 8, integer: true }),
+  compileWorkersCap: Object.freeze({ min: 2, max: 16, integer: true }),
+  subrenderWorkers: Object.freeze({ min: 1, max: 32, integer: true }),
+});
+
+const DECK_BOOLEAN_FIELDS = Object.freeze(["precisionGuardStrict", "vramShieldEnabled", "telemetryPauseWhenHidden"]);
+
+/** Deck values used when an old snake_case file has no equivalent field (STOCK_PROFILES 'stock-baseline'). */
+const DECK_LEGACY_DEFAULTS = Object.freeze({
+  targetFps: 60,
+  commitReserveGb: 4,
+  subrenderWorkers: 4,
+  precisionGuardStrict: true,
+  vramShieldEnabled: true,
+  telemetryPauseWhenHidden: true,
+});
+
+const LEGACY_UPSCALER_TO_DECK = Object.freeze({ dlss: "dlss_sr", fsr3: "fsr", xess: "xess", native: "native" });
+const LEGACY_PRESENT_TO_DECK = Object.freeze({
+  "vrr-tearing": "tearing_vrr",
+  fifo: "vsync",
+  "fifo-relaxed": "vsync",
+  mailbox: "mailbox",
+});
 
 export const VALID_VENDORS = Object.freeze(["nvidia", "amd", "intel"]);
 export const VALID_UPSCALERS = Object.freeze(["dlss", "fsr3", "xess", "native"]);
@@ -400,12 +476,20 @@ export function validateProfile(profile) {
   return { valid: errors.length === 0, errors };
 }
 
-export function clampProfileForVendor(profile, hardware = {}) {
-  if (!isPlainObject(profile) || !isPlainObject(profile.settings)) {
-    throw new TypeError("clampProfileForVendor requires a profile object with a settings map");
-  }
+function normalizeRefreshHz(hz) {
+  const clamped = Math.max(30, Math.min(1000, hz));
+  const nearestInt = Math.round(clamped);
+  if (Math.abs(clamped - nearestInt) <= 0.01) return nearestInt;
+  return Math.round(clamped * 100) / 100;
+}
 
-  const { vendor, vramGb, ramGb, refreshHz, vrr } = hardware;
+function round2(value) {
+  return Math.round(value * 100) / 100;
+}
+
+/** Checks the hardware hints shared by both clamp functions; returns the lower-cased vendor. */
+function normalizeHardware(hardware) {
+  const { vendor, vramGb, ramGb, refreshHz } = hardware;
   let normalizedVendor;
 
   if (vendor !== undefined && vendor !== null) {
@@ -424,6 +508,16 @@ export function clampProfileForVendor(profile, hardware = {}) {
   if (refreshHz !== undefined && refreshHz !== null && (typeof refreshHz !== "number" || !Number.isFinite(refreshHz) || refreshHz < 30 || refreshHz > 1000)) {
     throw new RangeError(`refreshHz must be a finite number between 30 and 1000 (got ${refreshHz})`);
   }
+  return normalizedVendor;
+}
+
+export function clampProfileForVendor(profile, hardware = {}) {
+  if (!isPlainObject(profile) || !isPlainObject(profile.settings)) {
+    throw new TypeError("clampProfileForVendor requires a profile object with a settings map");
+  }
+
+  const { vramGb, ramGb, refreshHz, vrr } = hardware;
+  const normalizedVendor = normalizeHardware(hardware);
 
   const next = cloneJson(profile);
   const changes = [];
@@ -505,13 +599,6 @@ export function clampProfileForVendor(profile, hardware = {}) {
     }
   }
 
-  const normalizeRefreshHz = (hz) => {
-    const clamped = Math.max(30, Math.min(1000, hz));
-    const nearestInt = Math.round(clamped);
-    if (Math.abs(clamped - nearestInt) <= 0.01) return nearestInt;
-    return Math.round(clamped * 100) / 100;
-  };
-
   if (typeof next.settings.frame_cap_hz === "number" && Number.isFinite(next.settings.frame_cap_hz)) {
     const rawCap = next.settings.frame_cap_hz;
     let safeCap = rawCap;
@@ -538,6 +625,247 @@ export function clampProfileForVendor(profile, hardware = {}) {
   }
 
   return { profile: next, clamped: changes.length > 0, changes };
+}
+
+// ---------------------------------------------------------------------------
+// Control Deck TuningProfile schema (the on-disk format)
+// ---------------------------------------------------------------------------
+
+/** Validates a profile in the Control Deck's TuningProfile format. */
+export function validateDeckProfile(profile) {
+  const errors = [];
+  if (!isPlainObject(profile)) {
+    return { valid: false, errors: ["profile must be a plain JSON object"] };
+  }
+
+  const allowed = new Set([...DECK_PROFILE_FIELDS, "schema"]);
+  for (const key of Object.keys(profile)) {
+    if (!allowed.has(key)) errors.push(`unknown property "${key}"`);
+  }
+  if ("schema" in profile && profile.schema !== TUNING_PROFILE_SCHEMA_VERSION) {
+    errors.push(`schema, when present, must be "${TUNING_PROFILE_SCHEMA_VERSION}" (got ${JSON.stringify(profile.schema)})`);
+  }
+  for (const field of DECK_PROFILE_FIELDS) {
+    if (!(field in profile)) errors.push(`missing required field "${field}"`);
+  }
+
+  if (typeof profile.id !== "string" || !PRESET_ID_RE.test(profile.id)) {
+    errors.push(`id must match ${PRESET_ID_RE}`);
+  } else if (WINDOWS_RESERVED_RE.test(profile.id)) {
+    errors.push(`id must not be a reserved Windows device name ("${profile.id}")`);
+  }
+  if (typeof profile.name !== "string" || profile.name.trim().length === 0 || profile.name.length > 120) {
+    errors.push("name must be a non-empty string up to 120 characters");
+  }
+  if (typeof profile.description !== "string" || profile.description.length > 500) {
+    errors.push("description must be a string up to 500 characters");
+  }
+
+  if (!DECK_UPSCALER_MODES.includes(profile.upscalerMode)) {
+    errors.push(`upscalerMode must be one of ${DECK_UPSCALER_MODES.join(", ")} (got ${JSON.stringify(profile.upscalerMode)})`);
+  }
+  if (!DECK_PRESENT_MODES.includes(profile.presentMode)) {
+    errors.push(`presentMode must be one of ${DECK_PRESENT_MODES.join(", ")} (got ${JSON.stringify(profile.presentMode)})`);
+  }
+
+  for (const [field, range] of Object.entries(DECK_RANGES)) {
+    const val = profile[field];
+    if (typeof val !== "number" || !Number.isFinite(val) || (range.integer && !Number.isInteger(val))) {
+      errors.push(`${field} must be a finite ${range.integer ? "integer" : "number"}`);
+    } else if (val < range.min || val > range.max) {
+      errors.push(`${field} must be between ${range.min} and ${range.max} (got ${val})`);
+    }
+  }
+
+  for (const field of DECK_BOOLEAN_FIELDS) {
+    if (typeof profile[field] !== "boolean") errors.push(`${field} must be a boolean`);
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
+/** True for the old snake_case `nohitch.profile.v1` shape (built-in presets, older CLI files). */
+export function isLegacyProfile(profile) {
+  return isPlainObject(profile) && (profile.schema === LEGACY_SCHEMA_VERSION || isPlainObject(profile.settings));
+}
+
+/**
+ * Converts an old snake_case profile to the Deck format. Fields with no Deck
+ * equivalent are listed in droppedFields; Deck fields with no old equivalent get
+ * the Deck's stock-baseline value and are listed in defaultedFields.
+ */
+export function legacyToDeckProfile(legacy) {
+  const validation = validateProfile(legacy);
+  if (!validation.valid) {
+    throw new Error(`Invalid ${LEGACY_SCHEMA_VERSION} profile: ${validation.errors.join("; ")}`);
+  }
+  const s = legacy.settings;
+  const droppedFields = [];
+  const defaultedFields = ["commitReserveGb", "subrenderWorkers", "precisionGuardStrict", "vramShieldEnabled", "telemetryPauseWhenHidden"];
+
+  const mapped = new Set(["id", "name", "description", "settings.upscaler", "settings.present_mode", "settings.frame_cap_hz", "settings.pso_workers"]);
+
+  let targetFps = s.frame_cap_hz;
+  if (!(targetFps > 0)) {
+    targetFps = DECK_LEGACY_DEFAULTS.targetFps;
+    defaultedFields.unshift("targetFps");
+  }
+  targetFps = normalizeRefreshHz(targetFps);
+
+  let presentMode = LEGACY_PRESENT_TO_DECK[s.present_mode];
+  if (s.frame_gen === "dlss-fg") {
+    presentMode = "frame_gen_dlss_g";
+    mapped.add("settings.frame_gen");
+  }
+
+  const range = DECK_RANGES.compileWorkersCap;
+  const profile = {
+    id: legacy.id,
+    name: legacy.name,
+    description: legacy.description,
+    targetFps,
+    targetFrameMs: round2(1000 / targetFps),
+    upscalerMode: LEGACY_UPSCALER_TO_DECK[s.upscaler],
+    presentMode,
+    commitReserveGb: DECK_LEGACY_DEFAULTS.commitReserveGb,
+    compileWorkersCap: Math.max(range.min, Math.min(range.max, s.pso_workers)),
+    subrenderWorkers: DECK_LEGACY_DEFAULTS.subrenderWorkers,
+    precisionGuardStrict: DECK_LEGACY_DEFAULTS.precisionGuardStrict,
+    vramShieldEnabled: DECK_LEGACY_DEFAULTS.vramShieldEnabled,
+    telemetryPauseWhenHidden: DECK_LEGACY_DEFAULTS.telemetryPauseWhenHidden,
+  };
+
+  for (const key of Object.keys(legacy)) {
+    if (key !== "settings" && !mapped.has(key)) droppedFields.push(key);
+  }
+  for (const key of Object.keys(s)) {
+    if (!mapped.has(`settings.${key}`)) droppedFields.push(`settings.${key}`);
+  }
+
+  return { profile, droppedFields, defaultedFields };
+}
+
+/**
+ * Returns any supported profile in the Deck format, fields in the Deck's order.
+ * format is "deck" or "legacy". A Deck profile's optional schema tag is not written back,
+ * because the Deck itself saves the bare TuningProfile object.
+ */
+export function toDeckProfile(input) {
+  if (!isPlainObject(input)) throw new TypeError("profile must be a plain JSON object");
+  if (isLegacyProfile(input)) {
+    return { format: "legacy", ...legacyToDeckProfile(input) };
+  }
+  const profile = {};
+  for (const field of DECK_PROFILE_FIELDS) {
+    if (field in input) profile[field] = cloneJson(input[field]);
+  }
+  for (const key of Object.keys(input)) {
+    if (key !== "schema" && !(key in profile)) profile[key] = cloneJson(input[key]);
+  }
+  return { format: "deck", profile, droppedFields: [], defaultedFields: [] };
+}
+
+/** Validates either format: the Deck format, or an old snake_case file. */
+export function validateAnyProfile(profile) {
+  if (isLegacyProfile(profile)) return { format: "legacy", ...validateProfile(profile) };
+  return { format: "deck", ...validateDeckProfile(profile) };
+}
+
+/**
+ * Hardware clamps on a Deck-format profile, using Deck values. Mirrors
+ * clampProfileForHardware in app/src/contracts/telemetry.ts for vendors, and this
+ * CLI's RAM, VRAM, refresh and VRR guards where a Deck field exists for them.
+ */
+export function clampDeckProfileForHardware(profile, hardware = {}) {
+  if (!isPlainObject(profile)) {
+    throw new TypeError("clampDeckProfileForHardware requires a Deck profile object");
+  }
+  const { vramGb, ramGb, refreshHz, vrr } = hardware;
+  const vendor = normalizeHardware(hardware);
+
+  const next = cloneJson(profile);
+  const changes = [];
+  const applyClamp = (key, after, reason) => {
+    const before = next[key];
+    if (JSON.stringify(before) === JSON.stringify(after)) return false;
+    next[key] = after;
+    changes.push({ key, before, after, reason });
+    return true;
+  };
+
+  if (vendor === "amd" || vendor === "intel") {
+    const label = vendor === "amd" ? "AMD Radeon" : "Intel Arc";
+    const replacement = vendor === "amd" ? "fsr" : "xess";
+    if (next.upscalerMode === "dlss_sr" || next.upscalerMode === "dlss_rr") {
+      applyClamp("upscalerMode", replacement, `NVIDIA DLSS is unsupported on ${label}; clamped upscalerMode to ${replacement}`);
+    }
+    if (next.presentMode === "frame_gen_dlss_g") {
+      applyClamp("presentMode", "tearing_vrr", `NVIDIA DLSS Frame Generation is unsupported on ${label}; switched presentMode to tearing_vrr`);
+    }
+  }
+
+  if (vramGb !== undefined && vramGb !== null) {
+    if (vramGb <= 12) {
+      applyClamp("vramShieldEnabled", true, `GPUs with <= 12 GB VRAM (${vramGb} GB detected) keep the VRAM Budget Shield on`);
+    }
+    if (vramGb <= 8 && next.presentMode === "frame_gen_dlss_g") {
+      applyClamp("presentMode", "tearing_vrr", `Disabled DLSS Frame Generation on <= 8 GB VRAM (${vramGb} GB detected) to prevent VRAM overflow`);
+    }
+  }
+
+  if (ramGb !== undefined && ramGb !== null) {
+    if (ramGb <= 16 && next.compileWorkersCap > 2) {
+      applyClamp("compileWorkersCap", 2, `16 GB RAM commit-budget guard (${ramGb} GB detected): clamped compileWorkersCap to 2`);
+    } else if (ramGb > 16 && ramGb <= 24 && next.compileWorkersCap > 4) {
+      applyClamp("compileWorkersCap", 4, `<= 24 GB RAM guard (${ramGb} GB detected): clamped compileWorkersCap to 4`);
+    }
+  }
+
+  const fpsBefore = next.targetFps;
+  if (typeof next.targetFps === "number" && Number.isFinite(next.targetFps)) {
+    applyClamp("targetFps", normalizeRefreshHz(next.targetFps), "Clamped targetFps to the valid refresh range (30-1000 Hz)");
+    if (refreshHz !== undefined && refreshHz !== null) {
+      const ceiling = normalizeRefreshHz(refreshHz);
+      if (next.targetFps > ceiling) {
+        applyClamp("targetFps", ceiling, `Clamped targetFps to monitor refresh ceiling (${ceiling} Hz from ${refreshHz} Hz)`);
+      }
+    }
+    if (next.targetFps !== fpsBefore) {
+      applyClamp("targetFrameMs", round2(1000 / next.targetFps), "Recomputed targetFrameMs from the clamped targetFps");
+    }
+  }
+
+  if (typeof vrr === "boolean") {
+    if (vrr && ["vsync", "mailbox", "immediate", "unknown"].includes(next.presentMode)) {
+      applyClamp("presentMode", "tearing_vrr", "Switched presentMode to tearing_vrr per --vrr on");
+    } else if (!vrr && next.presentMode === "tearing_vrr") {
+      applyClamp("presentMode", "vsync", "Switched presentMode to fixed-Hz vsync per --vrr off");
+    }
+  }
+
+  return { profile: next, clamped: changes.length > 0, changes };
+}
+
+/**
+ * The Deck's state folder, resolved the same way as state_dir() in
+ * app/src-tauri/src/dxgi_probe.rs: NOHITCH_STATE_DIR, then KEROSENE_STATE_DIR, then
+ * %LOCALAPPDATA%\NoHitch on Windows ($XDG_STATE_HOME/nohitch or ~/.local/state/nohitch
+ * elsewhere), then <temp>/NoHitch.
+ */
+export function resolveDeckStateDir(env = process.env, platform = process.platform, tmpDir = os.tmpdir()) {
+  const pick = (value) => (typeof value === "string" && value.trim().length > 0 ? value.trim() : null);
+  const explicit = pick(env.NOHITCH_STATE_DIR) || pick(env.KEROSENE_STATE_DIR);
+  if (explicit) return explicit;
+  if (platform === "win32") {
+    const base = pick(env.LOCALAPPDATA);
+    if (base) return path.win32.join(base, "NoHitch");
+  } else {
+    const xdg = pick(env.XDG_STATE_HOME);
+    if (xdg) return path.posix.join(xdg, "nohitch");
+    const home = pick(env.HOME);
+    if (home) return path.posix.join(home, ".local/state/nohitch");
+  }
+  return path.join(tmpDir, "NoHitch");
 }
 
 function flattenForDiff(obj, prefix = "", out = new Map()) {
@@ -615,20 +943,47 @@ function resolveProfilePaths(stateDir) {
   };
 }
 
+/** Converts to a valid Deck profile or throws with every validation error. */
+function requireDeckProfile(profile, label) {
+  let converted;
+  try {
+    converted = toDeckProfile(profile);
+  } catch (err) {
+    throw new Error(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const validation = validateDeckProfile(converted.profile);
+  if (!validation.valid) {
+    throw new Error(`${label}: ${validation.errors.join("; ")}`);
+  }
+  return converted.profile;
+}
+
+/** A stored file in the Deck format when it can be converted, otherwise unchanged. */
+function deckOrRaw(stored) {
+  try {
+    const converted = toDeckProfile(stored);
+    return validateDeckProfile(converted.profile).valid ? converted.profile : stored;
+  } catch {
+    return stored;
+  }
+}
+
+/**
+ * Writes `profile` (Deck format, or an old snake_case profile converted to it) to
+ * `<stateDir>/profiles/active.json`, the file the Deck loads by default, and keeps
+ * the old active profile as `previous.json`, also in the Deck format when it can be
+ * converted (a file in an unknown shape is kept as it was rather than lost).
+ */
 export function applyProfileAtomic(stateDir, profile) {
   const { activePath, previousPath } = resolveProfilePaths(stateDir);
-  const validation = validateProfile(profile);
-  if (!validation.valid) {
-    throw new Error(`Invalid profile: ${validation.errors.join("; ")}`);
-  }
+  const applied = requireDeckProfile(profile, "Invalid profile");
 
   let previous = null;
   if (fs.existsSync(activePath)) {
-    previous = JSON.parse(fs.readFileSync(activePath, "utf8"));
+    previous = deckOrRaw(JSON.parse(fs.readFileSync(activePath, "utf8")));
     writeJsonAtomic(previousPath, previous);
   }
 
-  const applied = cloneJson(profile);
   writeJsonAtomic(activePath, applied);
 
   return {
@@ -646,13 +1001,12 @@ export function revertProfileAtomic(stateDir) {
     throw new Error(`No previous profile found at ${previousPath}`);
   }
 
-  const restored = JSON.parse(fs.readFileSync(previousPath, "utf8"));
-  const validation = validateProfile(restored);
-  if (!validation.valid) {
-    throw new Error(`Stored previous profile is invalid: ${validation.errors.join("; ")}`);
-  }
+  const restored = requireDeckProfile(
+    JSON.parse(fs.readFileSync(previousPath, "utf8")),
+    "Stored previous profile is invalid"
+  );
 
-  const revertedFrom = fs.existsSync(activePath) ? JSON.parse(fs.readFileSync(activePath, "utf8")) : null;
+  const revertedFrom = fs.existsSync(activePath) ? deckOrRaw(JSON.parse(fs.readFileSync(activePath, "utf8"))) : null;
   writeJsonAtomic(activePath, restored);
   fs.rmSync(previousPath, { force: true });
 
@@ -736,10 +1090,15 @@ const USAGE_TEXT = [
   "Usage:",
   "  profile-cli list [--json]",
   "  profile-cli show <preset> [--json]",
-  "  profile-cli apply <preset|file.json> --state-dir <dir> [--vendor nvidia|amd|intel] [--vram-gb N] [--ram-gb N] [--refresh-hz N] [--vrr on|off] [--json]",
-  "  profile-cli revert --state-dir <dir> [--json]",
+  "  profile-cli apply <preset|file.json> [--state-dir <dir>] [--vendor nvidia|amd|intel] [--vram-gb N] [--ram-gb N] [--refresh-hz N] [--vrr on|off] [--json]",
+  "  profile-cli revert [--state-dir <dir>] [--json]",
   "  profile-cli validate <file> [--json]",
   "  profile-cli diff <fileA|presetA> <fileB|presetB> [--json]",
+  "",
+  "Files are written in the Control Deck's TuningProfile format to <state-dir>/profiles/active.json",
+  "(previous.json keeps the one before). Without --state-dir the Deck's own state folder is used:",
+  "NOHITCH_STATE_DIR, KEROSENE_STATE_DIR, then %LOCALAPPDATA%\\NoHitch.",
+  "Old snake_case (nohitch.profile.v1) files are still read and converted.",
 ].join("\n");
 
 export function runCli(argv, io = { stdout: process.stdout, stderr: process.stderr }) {
@@ -785,25 +1144,28 @@ export function runCli(argv, io = { stdout: process.stdout, stderr: process.stde
       if (args.length < 1) throw new Error("show requires a <preset> argument");
       const preset = getBuiltinPreset(args[0]);
       if (!preset) throw new Error(`Unknown preset "${args[0]}"`);
-      if (jsonMode) writeOut(JSON.stringify({ ok: true, profile: preset }, null, 2));
+      if (jsonMode) writeOut(JSON.stringify({ ok: true, profile: preset, deckProfile: toDeckProfile(preset).profile }, null, 2));
       else writeOut(`${preset.name} (${preset.id})\n${preset.description}\n${JSON.stringify(preset.settings, null, 2)}`);
       return 0;
     }
 
     if (command === "apply") {
       if (args.length < 1) throw new Error("apply requires a <preset> argument");
-      if (!flags.stateDir) throw new Error("apply requires --state-dir <dir>");
+      const stateDir = flags.stateDir ?? resolveDeckStateDir();
 
-      const baseProfile = loadProfileFromPresetOrFile(args[0]);
+      const converted = toDeckProfile(loadProfileFromPresetOrFile(args[0]));
       const needsClamp = flags.vendor !== undefined || flags.vramGb !== undefined || flags.ramGb !== undefined || flags.refreshHz !== undefined || flags.vrr !== undefined;
       const clampResult = needsClamp
-        ? clampProfileForVendor(baseProfile, { vendor: flags.vendor, vramGb: flags.vramGb, ramGb: flags.ramGb, refreshHz: flags.refreshHz, vrr: flags.vrr })
-        : { profile: baseProfile, clamped: false, changes: [] };
+        ? clampDeckProfileForHardware(converted.profile, { vendor: flags.vendor, vramGb: flags.vramGb, ramGb: flags.ramGb, refreshHz: flags.refreshHz, vrr: flags.vrr })
+        : { profile: converted.profile, clamped: false, changes: [] };
 
-      const applyResult = applyProfileAtomic(flags.stateDir, clampResult.profile);
+      const applyResult = applyProfileAtomic(stateDir, clampResult.profile);
       const output = {
         ok: true,
         preset: clampResult.profile.id,
+        sourceFormat: converted.format,
+        droppedFields: converted.droppedFields,
+        defaultedFields: converted.defaultedFields,
         clamped: clampResult.clamped,
         changes: clampResult.changes,
         activePath: applyResult.activePath,
@@ -823,8 +1185,7 @@ export function runCli(argv, io = { stdout: process.stdout, stderr: process.stde
     }
 
     if (command === "revert") {
-      if (!flags.stateDir) throw new Error("revert requires --state-dir <dir>");
-      const result = revertProfileAtomic(flags.stateDir);
+      const result = revertProfileAtomic(flags.stateDir ?? resolveDeckStateDir());
       const output = { ok: true, activePath: result.activePath, restored: result.restored, revertedFrom: result.revertedFrom, diff: result.diff };
       writeOut(jsonMode ? JSON.stringify(output, null, 2) : `Reverted active profile to "${result.restored.id}" at ${result.activePath}`);
       return 0;
@@ -833,20 +1194,23 @@ export function runCli(argv, io = { stdout: process.stdout, stderr: process.stde
     if (command === "validate") {
       if (args.length < 1) throw new Error("validate requires a <file> argument");
       const loaded = loadProfileFromFile(args[0]);
-      const result = validateProfile(loaded);
+      const result = validateAnyProfile(loaded);
       if (jsonMode) {
         writeOut(JSON.stringify({ ok: result.valid, ...result }, null, 2));
       } else if (result.valid) {
-        writeOut(`VALID: ${args[0]} (${loaded.id})`);
+        writeOut(`VALID (${result.format} format): ${args[0]} (${loaded.id})`);
       } else {
-        writeErr(`INVALID: ${args[0]}\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
+        writeErr(`INVALID (${result.format} format): ${args[0]}\n${result.errors.map((e) => `  - ${e}`).join("\n")}`);
       }
       return result.valid ? 0 : 1;
     }
 
     if (command === "diff") {
       if (args.length < 2) throw new Error("diff requires <fileA> and <fileB> arguments");
-      const changes = diffProfiles(loadProfileFromPresetOrFile(args[0]), loadProfileFromPresetOrFile(args[1]));
+      const changes = diffProfiles(
+        toDeckProfile(loadProfileFromPresetOrFile(args[0])).profile,
+        toDeckProfile(loadProfileFromPresetOrFile(args[1])).profile
+      );
       if (jsonMode) {
         writeOut(JSON.stringify({ ok: true, count: changes.length, changes }, null, 2));
       } else if (changes.length === 0) {

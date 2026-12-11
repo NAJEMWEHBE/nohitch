@@ -17,6 +17,7 @@ import {
   getBuiltinPreset,
   listBuiltinPresets,
   revertProfileAtomic,
+  toDeckProfile,
   validateProfile,
 } from "./profile-cli.mjs";
 
@@ -242,10 +243,11 @@ test("rejects path traversal and reserved Windows device names", () => {
 test("applyProfileAtomic -> second applyProfileAtomic -> revertProfileAtomic restores exact prior profile with zero .tmp. leftovers", () => {
   const stateDir = makeTempDir();
   try {
-    const first = getBuiltinPreset("nvidia-rtx-flagship");
-    const second = getBuiltinPreset("competitive-low-latency");
+    // Built-in presets are written in the Control Deck's format.
+    const first = toDeckProfile(getBuiltinPreset("nvidia-rtx-flagship")).profile;
+    const second = toDeckProfile(getBuiltinPreset("competitive-low-latency")).profile;
 
-    const res1 = applyProfileAtomic(stateDir, first);
+    const res1 = applyProfileAtomic(stateDir, getBuiltinPreset("nvidia-rtx-flagship"));
     assert.equal(res1.previousPath, null);
     assert.deepEqual(JSON.parse(fs.readFileSync(res1.activePath, "utf8")), first);
 
@@ -335,11 +337,14 @@ test("CLI end-to-end: apply with hardware clamping -> second apply -> revert --j
     const data1 = JSON.parse(apply1.stdout);
     assert.equal(data1.ok, true);
     assert.equal(data1.clamped, true);
-    assert.equal(data1.profile.settings.upscaler, "fsr3");
-    assert.equal(data1.profile.settings.frame_gen, "none");
-    assert.equal(data1.profile.settings.pso_workers, 2);
-    assert.equal(data1.profile.settings.frame_cap_hz, 144);
-    assert.ok(data1.profile.settings.vram_headroom_mb >= 512);
+    // Written in the Control Deck's format: fsr, no DLSS Frame Gen, 2 workers, 144 Hz, VRAM shield on.
+    assert.equal(data1.profile.upscalerMode, "fsr");
+    assert.equal(data1.profile.presentMode, "tearing_vrr");
+    assert.equal(data1.profile.compileWorkersCap, 2);
+    assert.equal(data1.profile.targetFps, 144);
+    assert.equal(data1.profile.targetFrameMs, 6.94);
+    assert.equal(data1.profile.vramShieldEnabled, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(data1.activePath, "utf8")), data1.profile);
 
     const apply2 = runCliSubprocess([
       "apply",
@@ -395,7 +400,8 @@ test("CLI end-to-end: validate and diff commands plus path safety errors", () =>
     assert.equal(diffRun.status, 0, diffRun.stderr);
     const diffData = JSON.parse(diffRun.stdout);
     assert.equal(diffData.ok, true);
-    assert.ok(diffData.changes.some((c) => c.key === "settings.upscaler" && c.before === "fsr3" && c.after === "xess"));
+    // diff compares both files in the Control Deck's format.
+    assert.ok(diffData.changes.some((c) => c.key === "upscalerMode" && c.before === "fsr" && c.after === "xess"));
 
     const traversalRun = runCliSubprocess([
       "apply",
@@ -429,8 +435,7 @@ test("CLI --vrr off and --vrr on update vrr_tearing and present_mode cleanly", (
     ]);
     assert.equal(offRun.status, 0, offRun.stderr);
     const offData = JSON.parse(offRun.stdout);
-    assert.equal(offData.profile.settings.vrr_tearing, false);
-    assert.equal(offData.profile.settings.present_mode, "fifo");
+    assert.equal(offData.profile.presentMode, "vsync");
 
     const onRun = runCliSubprocess([
       "apply",
@@ -447,8 +452,13 @@ test("CLI --vrr off and --vrr on update vrr_tearing and present_mode cleanly", (
     ]);
     assert.equal(onRun.status, 0, onRun.stderr);
     const onData = JSON.parse(onRun.stdout);
-    assert.equal(onData.profile.settings.vrr_tearing, true);
-    assert.equal(onData.profile.settings.present_mode, "vrr-tearing");
+    assert.equal(onData.profile.presentMode, "tearing_vrr");
+    // --vrr on also restores tearing_vrr after a fixed-Hz profile.
+    const vsyncFile = path.join(stateDir, "vsync.json");
+    fs.writeFileSync(vsyncFile, JSON.stringify({ ...offData.profile, presentMode: "mailbox" }, null, 2));
+    const onFromMailbox = runCliSubprocess(["apply", vsyncFile, "--state-dir", stateDir, "--vrr", "on", "--json"]);
+    assert.equal(onFromMailbox.status, 0, onFromMailbox.stderr);
+    assert.equal(JSON.parse(onFromMailbox.stdout).profile.presentMode, "tearing_vrr");
 
     const badVrr = runCliSubprocess([
       "apply",
@@ -460,6 +470,259 @@ test("CLI --vrr off and --vrr on update vrr_tearing and present_mode cleanly", (
       "--json",
     ]);
     assert.equal(badVrr.status, 1);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Control Deck tuning-profile schema (source of truth: app/src/contracts/telemetry.ts)
+// ---------------------------------------------------------------------------
+
+// Exact copy of STOCK_PROFILES['60-fps-locked'] from app/src/contracts/telemetry.ts.
+const DECK_FIXTURE = Object.freeze({
+  id: "60-fps-locked",
+  name: "60 FPS Locked",
+  description: "Vendor-matched upscaling and monotonic QPC pacing for flat 16.67 ms frametimes.",
+  targetFps: 60,
+  targetFrameMs: 16.67,
+  upscalerMode: "dlss_sr",
+  presentMode: "tearing_vrr",
+  commitReserveGb: 4,
+  compileWorkersCap: 8,
+  subrenderWorkers: 6,
+  precisionGuardStrict: true,
+  vramShieldEnabled: true,
+  telemetryPauseWhenHidden: true,
+});
+
+// Exact copy of STOCK_PROFILES['120-fps-high-refresh'] from app/src/contracts/telemetry.ts.
+const DECK_FIXTURE_120 = Object.freeze({
+  id: "120-fps-high-refresh",
+  name: "120 FPS High Refresh",
+  description: "High-refresh target (8.33 ms) using vendor-matched frame pacing and 512 MiB VRAM headroom.",
+  targetFps: 120,
+  targetFrameMs: 8.33,
+  upscalerMode: "dlss_sr",
+  presentMode: "frame_gen_dlss_g",
+  commitReserveGb: 4,
+  compileWorkersCap: 6,
+  subrenderWorkers: 6,
+  precisionGuardStrict: true,
+  vramShieldEnabled: true,
+  telemetryPauseWhenHidden: true,
+});
+
+function cloneFixture() {
+  return JSON.parse(JSON.stringify(DECK_FIXTURE));
+}
+
+// Writes a profile the way the Deck's save_tuning_profile does: <state>/profiles/<name>.json.
+function writeDeckSavedProfile(stateDir, profileName, profile) {
+  const profilesDir = path.join(stateDir, "profiles");
+  fs.mkdirSync(profilesDir, { recursive: true });
+  const filePath = path.join(profilesDir, `${profileName}.json`);
+  fs.writeFileSync(filePath, JSON.stringify(profile, null, 2));
+  return filePath;
+}
+
+function readJson(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+test("Deck schema: profile-cli validates, applies and reverts a Deck-saved profile exactly in the Deck's format", async () => {
+  const cli = await import("./profile-cli.mjs");
+  assert.equal(typeof cli.validateDeckProfile, "function", "validateDeckProfile must be exported");
+  const v = cli.validateDeckProfile(cloneFixture());
+  assert.equal(v.valid, true, v.errors.join("; "));
+
+  const stateDir = makeTempDir();
+  try {
+    // The Deck saved its active profile (default profile name "active").
+    const deckSaved = writeDeckSavedProfile(stateDir, "active", DECK_FIXTURE);
+
+    const valRun = runCliSubprocess(["validate", deckSaved, "--json"]);
+    assert.equal(valRun.status, 0, valRun.stderr || valRun.stdout);
+    const valData = JSON.parse(valRun.stdout);
+    assert.equal(valData.valid, true);
+    assert.equal(valData.format, "deck");
+
+    // Apply a second Deck-format profile from a file: the Deck's profile moves to previous.json untouched.
+    const otherFile = path.join(stateDir, "other.json");
+    fs.writeFileSync(otherFile, JSON.stringify(DECK_FIXTURE_120, null, 2));
+    const applyRun = runCliSubprocess(["apply", otherFile, "--state-dir", stateDir, "--json"]);
+    assert.equal(applyRun.status, 0, applyRun.stderr);
+    const applyData = JSON.parse(applyRun.stdout);
+    assert.deepEqual(applyData.profile, { ...DECK_FIXTURE_120 });
+    assert.deepEqual(readJson(path.join(stateDir, "profiles", "active.json")), { ...DECK_FIXTURE_120 });
+    assert.deepEqual(readJson(path.join(stateDir, "profiles", "previous.json")), { ...DECK_FIXTURE });
+    assert.deepEqual(
+      Object.keys(readJson(path.join(stateDir, "profiles", "active.json"))),
+      Object.keys(DECK_FIXTURE_120),
+      "written file must use exactly the Deck's field names in the Deck's order"
+    );
+
+    // Revert restores the Deck's own file exactly.
+    const revertRun = runCliSubprocess(["revert", "--state-dir", stateDir, "--json"]);
+    assert.equal(revertRun.status, 0, revertRun.stderr);
+    assert.deepEqual(JSON.parse(revertRun.stdout).restored, { ...DECK_FIXTURE });
+    assert.deepEqual(readJson(path.join(stateDir, "profiles", "active.json")), { ...DECK_FIXTURE });
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("Deck schema: a Deck profile carrying the optional nohitch.tuning_profile.v1 tag is accepted and written back without it", async () => {
+  const cli = await import("./profile-cli.mjs");
+  const tagged = { schema: "nohitch.tuning_profile.v1", ...cloneFixture() };
+  assert.equal(cli.validateDeckProfile(tagged).valid, true);
+  assert.deepEqual(cli.toDeckProfile(tagged).profile, { ...DECK_FIXTURE });
+  assert.equal(cli.validateDeckProfile({ ...tagged, schema: "nohitch.profile.v1" }).valid, false);
+});
+
+test("Deck schema: applying a built-in preset writes a profile the Deck can load (Deck field names and allowed values only)", async () => {
+  const cli = await import("./profile-cli.mjs");
+  const stateDir = makeTempDir();
+  try {
+    const run = runCliSubprocess(["apply", "nvidia-rtx-flagship", "--state-dir", stateDir, "--json"]);
+    assert.equal(run.status, 0, run.stderr);
+    const written = readJson(path.join(stateDir, "profiles", "active.json"));
+    assert.deepEqual(Object.keys(written), Object.keys(DECK_FIXTURE));
+    assert.equal(written.id, "nvidia-rtx-flagship");
+    assert.equal(written.upscalerMode, "dlss_sr");
+    assert.equal(written.presentMode, "frame_gen_dlss_g");
+    assert.equal(written.targetFps, 240);
+    assert.equal(written.targetFrameMs, 4.17);
+    assert.equal(written.compileWorkersCap, 8);
+    const v = cli.validateDeckProfile(written);
+    assert.equal(v.valid, true, v.errors.join("; "));
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("Deck schema: an old snake_case profile file is still read, and rewritten in the Deck schema", async () => {
+  const cli = await import("./profile-cli.mjs");
+  const stateDir = makeTempDir();
+  try {
+    // An old CLI-written active.json (legacy nohitch.profile.v1 format).
+    const legacy = getBuiltinPreset("low-ram-16gb-safe");
+    const profilesDir = path.join(stateDir, "profiles");
+    fs.mkdirSync(profilesDir, { recursive: true });
+    fs.writeFileSync(path.join(profilesDir, "active.json"), JSON.stringify(legacy, null, 2));
+
+    const deckFile = path.join(stateDir, "deck.json");
+    fs.writeFileSync(deckFile, JSON.stringify(DECK_FIXTURE, null, 2));
+    const run = runCliSubprocess(["apply", deckFile, "--state-dir", stateDir, "--json"]);
+    assert.equal(run.status, 0, run.stderr);
+
+    const previous = readJson(path.join(profilesDir, "previous.json"));
+    assert.deepEqual(Object.keys(previous), Object.keys(DECK_FIXTURE));
+    assert.equal(previous.id, "low-ram-16gb-safe");
+    assert.equal(previous.upscalerMode, "fsr");
+    assert.equal(previous.presentMode, "tearing_vrr");
+    assert.equal(previous.compileWorkersCap, 2);
+    assert.equal(previous.targetFps, 120);
+    assert.equal(cli.validateDeckProfile(previous).valid, true);
+
+    const migrated = cli.toDeckProfile(legacy);
+    assert.equal(migrated.format, "legacy");
+    assert.deepEqual(migrated.profile, previous);
+    assert.ok(migrated.droppedFields.includes("settings.stream_budget_mb"));
+
+    // validate on an old file still works and says it is the legacy format.
+    const legacyFile = path.join(stateDir, "legacy.json");
+    fs.writeFileSync(legacyFile, JSON.stringify(legacy, null, 2));
+    const valRun = runCliSubprocess(["validate", legacyFile, "--json"]);
+    assert.equal(valRun.status, 0, valRun.stderr);
+    assert.equal(JSON.parse(valRun.stdout).format, "legacy");
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("Deck schema: rejects snake_case keys, legacy enum values and values outside the Deck's ranges", async () => {
+  const { validateDeckProfile } = await import("./profile-cli.mjs");
+  const bad = {
+    ...cloneFixture(),
+    upscalerMode: "fsr3",
+    presentMode: "vrr-tearing",
+    compileWorkersCap: 17,
+    commitReserveGb: 9,
+    compile_workers_cap: 4,
+  };
+  const r = validateDeckProfile(bad);
+  assert.equal(r.valid, false);
+  assert.ok(r.errors.some((e) => /upscalerMode/.test(e)));
+  assert.ok(r.errors.some((e) => /presentMode/.test(e)));
+  assert.ok(r.errors.some((e) => /compileWorkersCap/.test(e)));
+  assert.ok(r.errors.some((e) => /commitReserveGb/.test(e)));
+  assert.ok(r.errors.some((e) => /unknown property "compile_workers_cap"/.test(e)));
+
+  const missing = cloneFixture();
+  delete missing.telemetryPauseWhenHidden;
+  assert.ok(validateDeckProfile(missing).errors.some((e) => /telemetryPauseWhenHidden/.test(e)));
+});
+
+test("Deck schema: hardware clamps on a Deck profile use Deck values (AMD -> fsr, no DLSS Frame Gen, 16 GB RAM worker cap, refresh ceiling)", async () => {
+  const { clampDeckProfileForHardware, validateDeckProfile } = await import("./profile-cli.mjs");
+  const amd = clampDeckProfileForHardware({ ...DECK_FIXTURE_120 }, { vendor: "amd", ramGb: 16, refreshHz: 59.94, vrr: false });
+  assert.equal(amd.profile.upscalerMode, "fsr");
+  assert.equal(amd.profile.presentMode, "vsync");
+  assert.equal(amd.profile.compileWorkersCap, 2);
+  assert.equal(amd.profile.targetFps, 59.94);
+  assert.equal(amd.profile.targetFrameMs, 16.68);
+  assert.equal(validateDeckProfile(amd.profile).valid, true);
+
+  const intel = clampDeckProfileForHardware({ ...DECK_FIXTURE_120 }, { vendor: "intel" });
+  assert.equal(intel.profile.upscalerMode, "xess");
+  assert.equal(intel.profile.presentMode, "tearing_vrr");
+  assert.ok(intel.changes.some((c) => c.key === "upscalerMode"));
+
+  const nvidia = clampDeckProfileForHardware({ ...DECK_FIXTURE_120 }, { vendor: "nvidia", vramGb: 24 });
+  assert.equal(nvidia.clamped, false);
+  assert.deepEqual(nvidia.profile, { ...DECK_FIXTURE_120 });
+});
+
+test("Deck schema: profile-cli field list and allowed values match TuningProfile in app/src/contracts/telemetry.ts", async () => {
+  const { DECK_PROFILE_FIELDS, DECK_UPSCALER_MODES, DECK_PRESENT_MODES } = await import("./profile-cli.mjs");
+  const tsPath = fileURLToPath(new URL("../app/src/contracts/telemetry.ts", import.meta.url));
+  const src = fs.readFileSync(tsPath, "utf8");
+
+  const iface = /export interface TuningProfile \{([\s\S]*?)\n\}/.exec(src);
+  assert.ok(iface, "TuningProfile interface not found");
+  const fields = [...iface[1].matchAll(/^\s*(\w+)\??:/gm)].map((m) => m[1]);
+  assert.deepEqual([...(DECK_PROFILE_FIELDS ?? [])], fields);
+
+  const unionOf = (name) => {
+    const m = new RegExp(`export type ${name} =([\\s\\S]*?);`).exec(src);
+    assert.ok(m, `${name} union not found`);
+    return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  };
+  assert.deepEqual([...(DECK_UPSCALER_MODES ?? [])], unionOf("UpscalerMode"));
+  assert.deepEqual([...(DECK_PRESENT_MODES ?? [])], unionOf("PresentMode"));
+  assert.deepEqual(Object.keys(DECK_FIXTURE), fields, "fixture must carry every Deck field");
+});
+
+test("Deck schema: without --state-dir, apply writes to the Deck's own state folder (resolved like dxgi_probe::state_dir)", async () => {
+  const { resolveDeckStateDir } = await import("./profile-cli.mjs");
+  assert.equal(resolveDeckStateDir({ NOHITCH_STATE_DIR: " X:\\nh ", KEROSENE_STATE_DIR: "Y:\\k" }, "win32"), "X:\\nh");
+  assert.equal(resolveDeckStateDir({ KEROSENE_STATE_DIR: "Y:\\k", LOCALAPPDATA: "Z:\\L" }, "win32"), "Y:\\k");
+  assert.equal(resolveDeckStateDir({ LOCALAPPDATA: "Z:\\L" }, "win32"), "Z:\\L\\NoHitch");
+  assert.equal(resolveDeckStateDir({ XDG_STATE_HOME: "/s", HOME: "/h" }, "linux"), "/s/nohitch");
+  assert.equal(resolveDeckStateDir({ HOME: "/h" }, "linux"), "/h/.local/state/nohitch");
+  assert.equal(resolveDeckStateDir({}, "win32", "T"), path.join("T", "NoHitch"));
+
+  const stateDir = makeTempDir();
+  try {
+    const deckFile = path.join(stateDir, "deck.json");
+    fs.writeFileSync(deckFile, JSON.stringify(DECK_FIXTURE, null, 2));
+    const run = spawnSync(process.execPath, [CLI_PATH, "apply", deckFile, "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, NOHITCH_STATE_DIR: stateDir },
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(readJson(path.join(stateDir, "profiles", "active.json")), { ...DECK_FIXTURE });
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
