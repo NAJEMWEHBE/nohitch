@@ -1116,6 +1116,12 @@ pub(crate) fn note_world_draws(draws_per_frame: u64) {
     make::note_world_draws(draws_per_frame);
 }
 
+/// Records how many logical CPUs are left free outside the title's thread-placement core mask
+/// so in-world Background Tail can scale its guaranteed worker floor (`2..=4`).
+pub fn set_free_tail_cores(free_cores: usize) {
+    make::set_free_tail_cores(free_cores);
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

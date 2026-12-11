@@ -273,6 +273,8 @@ fn chosen() -> Option<usize> {
          as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
          libraries' threads) runs on all of the process's processors"
     );
+    let free_cores = ((allowed as u64) & !wanted).count_ones() as usize;
+    larp_gpu::pipeline::set_free_tail_cores(free_cores);
     Some(wanted as usize)
 }
 

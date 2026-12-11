@@ -279,6 +279,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     if crate::hooks::upscaler_mode(image.base(), &mode) {
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
+        // The samplers' mip bias, said with what DLSS is fed.
+        if let Some(m) = larp_game::hooks::hooks(hash).and_then(|h| h.mip_counts.as_ref()) {
+            dlss::mip_bias_at(image.base() + m.mip_bias);
+        }
         // Each generator's answer: DLSS's where Streamline is set up,
         // AMD's where its runtime loads (`larp_hle::ffx::prepare`).
         for line in larp_hle::dlssfg::prepare() {
