@@ -202,8 +202,7 @@ impl Pending {
                 made
             }
         };
-        let in_played = super::played::is_played(&self.key);
-        let effective_played = in_played || self.created_in_world.load(Ordering::Relaxed);
+        let effective_played = effective_played(self);
         let offline = OFFLINE.load(Ordering::Relaxed);
         let keep_compute = should_keep_compute(prewarm_mode(), self.computes(), effective_played, offline);
         let keep_played_gfx = keep_played_graphics_now(self.computes(), effective_played);
@@ -1754,11 +1753,15 @@ fn try_warm_skip_with(p: &Pending, keep_in_memory: bool, has_warm: impl FnOnce(&
     released
 }
 
+fn effective_played(p: &Pending) -> bool {
+    super::played::is_played(&p.key) || p.created_in_world.load(Ordering::Relaxed)
+}
+
 fn try_warm_skip(p: &Pending) -> bool {
-    let effective_played = super::played::is_played(&p.key) || p.created_in_world.load(Ordering::Relaxed);
+    let played = effective_played(p);
     let keep_in_memory =
-        should_keep_compute(prewarm_mode(), p.computes(), effective_played, OFFLINE.load(Ordering::Relaxed))
-            || keep_played_graphics_now(p.computes(), effective_played);
+        should_keep_compute(prewarm_mode(), p.computes(), played, OFFLINE.load(Ordering::Relaxed))
+            || keep_played_graphics_now(p.computes(), played);
     try_warm_skip_with(p, keep_in_memory, |key| {
         super::blobs::warm_has_key(key, crate::shader_cache::build_stamp())
     })
@@ -2398,6 +2401,15 @@ impl Queue {
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
+/// Whether queueing `p` at `priority` increments `ESSENTIAL_WAITING` (which gates
+/// `HOLD`, `wait_until_all_made`, the top progress overlay, and the watchdog feeder).
+/// In-world newly created pipelines (`created_in_world == true`) enter `QUEUED` so workers
+/// build them ahead of `TAIL`, but do NOT count toward `ESSENTIAL_WAITING` unless a live
+/// draw or dispatch actively requests them (`REQUESTED`).
+fn counts_for_essential_waiting(priority: u8, created_in_world: bool) -> bool {
+    priority >= REQUESTED || (priority == QUEUED && !created_in_world)
+}
+
 /// Queues `p`, or promotes it to a higher tier. Queue changes and worker claims
 /// happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
@@ -2417,7 +2429,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        if priority >= QUEUED && !p.essential_counted.swap(true, Ordering::Relaxed) {
+        if counts_for_essential_waiting(priority, p.created_in_world.load(Ordering::Relaxed))
+            && !p.essential_counted.swap(true, Ordering::Relaxed)
+        {
             ESSENTIAL_WAITING.fetch_add(1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
@@ -3611,6 +3625,25 @@ mod tests {
         // OnDemand never queues; Full always queues.
         assert_eq!(inworld_created_priority(PrewarmMode::OnDemand, false, false, false, true), None);
         assert_eq!(inworld_created_priority(PrewarmMode::Full, false, false, false, true), Some(QUEUED));
+
+        // In-world newly created pipelines do NOT increment ESSENTIAL_WAITING (so bursts
+        // never flash the top progress overlay, feed the watchdog, or block wait_until_all_made),
+        // while pre-world QUEUED and live REQUESTED draws still count normally.
+        assert!(!counts_for_essential_waiting(QUEUED, true));
+        assert!(counts_for_essential_waiting(QUEUED, false));
+        assert!(counts_for_essential_waiting(REQUESTED, true));
+        assert!(counts_for_essential_waiting(REQUESTED, false));
+        assert!(!counts_for_essential_waiting(TAIL, false));
+        assert!(!counts_for_essential_waiting(TAIL_WARM, false));
+        assert!(!counts_for_essential_waiting(TAIL_WARM_GFX, false));
+
+        // Setting `created_in_world` makes an unplayed Pending count as `effective_played`
+        // across `Pending::make` and `try_warm_skip`.
+        let vs = super::super::shader("vertex", b"w7-inworld-created-vs");
+        let p = Pending::new(vec![vs], None);
+        assert!(!effective_played(&p));
+        p.created_in_world.store(true, Ordering::Relaxed);
+        assert!(effective_played(&p));
 
         // In-world newly created graphics pipelines keep under the in-world commit guard
         // (`reserve + 2 GiB`) and stop keeping if headroom falls below it.
