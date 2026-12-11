@@ -848,9 +848,9 @@ export function App() {
                 <div>
                   <h2 className="kd-panel-title">Quick Tuning Profile</h2>
                   <div className="kd-subtitle">
-                    Sent to the Runtime at launch: compile workers, target FPS, upscaler, DLSS frame generation and
-                    sub-render workers. <strong>{NOT_WIRED_LABEL}</strong>: presets also change {unwiredProfileLabels},
-                    which the Runtime does not read.
+                    Sent to the Runtime at launch: compile workers, commit reserve, target FPS, upscaler, DLSS frame
+                    generation and sub-render workers. <strong>{NOT_WIRED_LABEL}</strong>: presets also change{' '}
+                    {unwiredProfileLabels}, which the Runtime does not read.
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 8 }}>

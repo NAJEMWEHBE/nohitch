@@ -244,6 +244,8 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       'Frame generation',
       'Target FPS',
       'Compile workers',
+      'Commit reserve',
+      'Pipeline pre-warm',
       'Sub-render workers',
       'DRED',
     ]);
@@ -256,15 +258,17 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       });
       expect(r.reasons[3]).toContain(`${r.profile.targetFps} FPS`);
       expect(r.reasons[4]).toContain(`${r.profile.compileWorkersCap}`);
-      expect(r.reasons[5]).toContain(`${r.profile.subrenderWorkers}`);
-      expect(r.reasons[6]).toMatch(/^DRED: off/);
+      expect(r.reasons[5]).toContain(`${r.profile.commitReserveGb} GB`);
+      expect(r.reasons[6]).toMatch(/^Pipeline pre-warm: Smart Pre-warm/);
+      expect(r.reasons[7]).toContain(`${r.profile.subrenderWorkers}`);
+      expect(r.reasons[8]).toMatch(/^DRED: off/);
     }
   });
 
-  it('lists tuner advice the Runtime cannot use yet', () => {
+  it('lists tuner advice the Runtime cannot use yet (commit reserve is now wired)', () => {
     const r = recommendForHost(probe({ gpu: GPUS.rdna2, vramGb: 8, hz: 60 }), 16);
     const text = r.notWired.join(' ');
-    expect(text).toMatch(/commit reserve/i);
+    expect(text).not.toMatch(/commit reserve/i);
     expect(text).toMatch(/VRAM Budget Shield/);
     expect(text).toMatch(/descriptor heap/i);
     for (const line of r.notWired) expect(line).not.toMatch(/DRED.*\bon\b/i);
@@ -274,15 +278,27 @@ describe('Auto-Detect engine (recommendForHost)', () => {
     const p32 = probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16, totalRamMb: 32 * 1024 - 300 });
     const withRam = recommendForHost(p32);
     expect(withRam.profile.compileWorkersCap).toBe(12); // not the low-RAM cap of 4
+    expect(withRam.profile.commitReserveGb).toBe(4);
+    expect(withRam.settings['commit-reserve'].certainty).toBe('certain');
     expect(withRam.hardwareSummary).toMatch(/32 GB RAM/);
+
+    const p16 = probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16, totalRamMb: 16 * 1024 });
+    const ram16 = recommendForHost(p16);
+    expect(ram16.profile.commitReserveGb).toBe(6);
+    expect(ram16.settings['commit-reserve'].certainty).toBe('certain');
 
     const noRam = recommendForHost(probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16 }));
     expect(noRam.profile.compileWorkersCap).toBe(4); // assumed 16 GB: low-RAM cap
+    expect(noRam.profile.commitReserveGb).toBe(6);
+    expect(noRam.settings['commit-reserve'].certainty).toBe('estimate');
     expect(noRam.hardwareSummary).toMatch(/RAM not detected/);
     expect(noRam.reasons[4]).toMatch(/RAM was not detected/);
+    expect(noRam.settings['commit-reserve'].reason).toMatch(/RAM was not detected/);
 
     const override = recommendForHost(p32, 8);
     expect(override.profile.compileWorkersCap).toBe(4);
+    expect(override.profile.commitReserveGb).toBe(6);
+    expect(override.settings['commit-reserve'].certainty).toBe('certain');
   });
 
   it('parses the probe dxr_tier string for NVIDIA cards whose generation is not in the name', () => {
@@ -325,6 +341,8 @@ const SETTING_IDS: AutoDetectSettingId[] = [
   'frame-generation',
   'target-fps',
   'compile-workers',
+  'commit-reserve',
+  'prewarm-mode',
   'subrender-workers',
   'dred',
 ];
@@ -365,12 +383,16 @@ describe('Auto-Detect choices (bias and VRR)', () => {
       expect(app.profile.subrenderWorkers, tag).toBe(t.subrenderWorkers);
       expect(app.profile.upscalerMode, tag).toBe(expectedUpscaler(t));
       expect(app.overrides['upscaler-quality'], tag).toBe(expectedQuality(t));
+      expect(app.overrides['shader-prewarm'], tag).toBe('Smart Pre-warm');
+      expect(app.profile.commitReserveGb, tag).toBe(t.commitReserveGb);
       expect(Object.fromEntries(SETTING_IDS.map((id) => [id, app.settings[id].certainty])), tag).toEqual({
         upscaler: t.certainty.upscaler,
         'upscaler-quality': t.certainty.upscalerQuality,
         'frame-generation': t.certainty.frameGeneration,
         'target-fps': t.certainty.targetFps,
         'compile-workers': t.certainty.compileWorkers,
+        'commit-reserve': t.certainty.commitReserve,
+        'prewarm-mode': t.certainty.prewarmMode,
         'subrender-workers': t.certainty.subrenderWorkers,
         dred: t.certainty.dred,
       });
@@ -407,6 +429,8 @@ describe('Auto-Detect choices (bias and VRR)', () => {
         'frame-generation': fg ? 'Frame generation: DLSS Frame Generation 2x on' : 'Frame generation: off',
         'target-fps': `Target FPS: ${r.profile.targetFps} FPS (`,
         'compile-workers': `Compile workers: ${r.profile.compileWorkersCap},`,
+        'commit-reserve': `Commit reserve: ${r.profile.commitReserveGb} GB,`,
+        'prewarm-mode': 'Pipeline pre-warm: Smart Pre-warm,',
         'subrender-workers': `Sub-render workers: ${r.profile.subrenderWorkers},`,
         dred: 'DRED: off',
       };
