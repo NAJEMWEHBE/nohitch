@@ -8,8 +8,11 @@
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
-//! `*.h` under `shaders/`, and `nohitch_slots.hlsli`); and a `.views` or
-//! `.interface` file beside a source is copied beside the output. A file
+//! `*.h` under `shaders/`, and `nohitch_slots.hlsli`), and every one when
+//! the compiler or its flags differ from the last full build's (noted in
+//! `shader-replace.stamp` beside the folder); and a `.views` or
+//! `.interface` file beside a source is copied beside the output. An
+//! output whose source is gone (taken out or renamed) is removed. A file
 //! that fails, or is misnamed, fails the build, with every failure named.
 //!
 //! The sources take the host's view heap slots from `nohitch_slots.hlsli`,
@@ -104,6 +107,9 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
+/// dxc's flags for every file, besides its profile and include folder.
+const FLAGS: [&str; 6] = ["-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"];
+
 /// One file compiled, with `include` named for `#include`; written beside
 /// the output under a name no other compile has (this process, this
 /// thread) and renamed, so a reader never sees half a file, and on failure
@@ -111,7 +117,8 @@ fn dxc() -> PathBuf {
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, include: &Path, thread: usize) -> Result<(), String> {
     let part = to.with_extension(format!("dxil.{}-{thread}.part", std::process::id()));
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile])
+        .args(FLAGS)
         .arg("-I")
         .arg(include)
         .arg(from)
@@ -191,13 +198,9 @@ fn write_slots_header(dir: &Path) -> Result<PathBuf, String> {
 fn note_nv_slots(source: &Path, note: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let dir = source.parent().unwrap_or(Path::new("."));
-    let mut all = text.clone();
-    for name in replace_out::includes(&text) {
-        if let Ok(included) = std::fs::read_to_string(dir.join(name)) {
-            all.push('\n');
-            all.push_str(&included);
-        }
-    }
+    // Includes beside the source, and theirs; the slots header is not
+    // there (it is in `$OUT_DIR/hlsl`), so its names are not counted.
+    let all = replace_out::with_includes(&text, |name| std::fs::read_to_string(dir.join(name)).ok());
     match replace_out::nv_slot_note(&all) {
         Some(wanted) => {
             if std::fs::read_to_string(note).ok().as_deref() != Some(wanted.as_str()) {
@@ -228,15 +231,43 @@ fn replacements() {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let hlsl = out_dir.join("hlsl");
     let header = write_slots_header(&hlsl).unwrap_or_else(|e| panic!("replacement shaders: {e}"));
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
+    // A tree without replacement sources builds without them; one whose
+    // sources cannot be read does not build.
+    let entries = match std::fs::read_dir(&sources) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!("cargo:warning=replacement shaders: {} not found; none compiled", sources.display());
+            return;
+        }
+        Err(e) => panic!("replacement shaders: {}: {e}", sources.display()),
     };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut files: Vec<PathBuf> = entries
+        .map(|e| e.map(|e| e.path()).unwrap_or_else(|e| panic!("replacement shaders: {}: {e}", sources.display())))
+        .collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut failed: Vec<String> = Vec::new();
+    // Outputs whose source was taken out or renamed: the layer would load them.
+    let names = |paths: &[PathBuf]| -> Vec<String> {
+        paths.iter().filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_owned)).collect()
+    };
+    let source_names = names(&files);
+    let made: Vec<PathBuf> = std::fs::read_dir(&out).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let made_names = names(&made);
+    let sources_by_name: Vec<&str> = source_names.iter().map(String::as_str).collect();
+    let made_by_name: Vec<&str> = made_names.iter().map(String::as_str).collect();
+    for stale in replace_out::stale_outputs(&sources_by_name, &made_by_name) {
+        if let Err(e) = std::fs::remove_file(out.join(stale)) {
+            failed.push(format!("{}: a stale output not removed: {e}", out.join(stale).display()));
+        }
+    }
     let mut include = modified(&header);
     newest_include(&shaders, &mut include);
-    let mut failed: Vec<String> = Vec::new();
+    // A compiler or flags other than the last full build's: every output is stale.
+    let dxc = dxc();
+    let stamp_path = out.with_extension("stamp");
+    let stamp = replace_out::compiler_stamp(&dxc, &FLAGS);
+    let same_compiler = std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str());
     let mut stale: Vec<Job> = Vec::new();
     let mut sources_seen = 0;
     for path in &files {
@@ -267,7 +298,7 @@ fn replacements() {
             failed.push(e);
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        if same_compiler && modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
         stale.push(Job { from: path.clone(), to, profile });
@@ -275,7 +306,10 @@ fn replacements() {
     let threads = jobs(stale.len());
     let started = Instant::now();
     if !stale.is_empty() {
-        failed.extend(compile_all(&dxc(), &hlsl, &stale, threads));
+        failed.extend(compile_all(&dxc, &hlsl, &stale, threads));
+    }
+    if failed.is_empty() && !same_compiler {
+        std::fs::write(&stamp_path, &stamp).unwrap_or_else(|e| panic!("{}: {e}", stamp_path.display()));
     }
     let secs = started.elapsed().as_secs_f64();
     let report = format!(
