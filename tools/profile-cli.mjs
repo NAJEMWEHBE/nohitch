@@ -54,16 +54,16 @@ export const DECK_PRESENT_MODES = Object.freeze([
 ]);
 
 /**
- * Numeric ranges. commitReserveGb and compileWorkersCap are the Deck's own slider
- * ranges (app/src/components/ProfilesPanel.tsx). targetFps uses the refresh range
- * this CLI already enforced; the Deck has no control for it or subrenderWorkers.
+ * Numeric ranges: the Deck's own editors (app/src/components/ProfilesPanel.tsx), which are
+ * the ranges the Runtime takes (planRuntimeEnv in app/src/contracts/launch.ts): compile
+ * workers 1..24, Target FPS 1..1000 (so 1 to 1000 ms a frame), sub-render workers 5..8.
  */
 export const DECK_RANGES = Object.freeze({
-  targetFps: Object.freeze({ min: 30, max: 1000, integer: false }),
-  targetFrameMs: Object.freeze({ min: 1, max: 33.34, integer: false }),
+  targetFps: Object.freeze({ min: 1, max: 1000, integer: false }),
+  targetFrameMs: Object.freeze({ min: 1, max: 1000, integer: false }),
   commitReserveGb: Object.freeze({ min: 2, max: 8, integer: true }),
-  compileWorkersCap: Object.freeze({ min: 2, max: 16, integer: true }),
-  subrenderWorkers: Object.freeze({ min: 1, max: 32, integer: true }),
+  compileWorkersCap: Object.freeze({ min: 1, max: 24, integer: true }),
+  subrenderWorkers: Object.freeze({ min: 5, max: 8, integer: true }),
 });
 
 const DECK_BOOLEAN_FIELDS = Object.freeze(["precisionGuardStrict", "vramShieldEnabled", "telemetryPauseWhenHidden"]);
@@ -72,7 +72,7 @@ const DECK_BOOLEAN_FIELDS = Object.freeze(["precisionGuardStrict", "vramShieldEn
 const DECK_LEGACY_DEFAULTS = Object.freeze({
   targetFps: 60,
   commitReserveGb: 4,
-  subrenderWorkers: 4,
+  subrenderWorkers: 5,
   precisionGuardStrict: true,
   vramShieldEnabled: true,
   telemetryPauseWhenHidden: true,
@@ -849,13 +849,13 @@ export function clampDeckProfileForHardware(profile, hardware = {}) {
 
 /**
  * The Deck's state folder, resolved the same way as state_dir() in
- * app/src-tauri/src/dxgi_probe.rs: NOHITCH_STATE_DIR, then KEROSENE_STATE_DIR, then
- * %LOCALAPPDATA%\NoHitch on Windows ($XDG_STATE_HOME/nohitch or ~/.local/state/nohitch
- * elsewhere), then <temp>/NoHitch.
+ * app/src-tauri/src/dxgi_probe.rs: NOHITCH_STATE_DIR, then %LOCALAPPDATA%\NoHitch on
+ * Windows ($XDG_STATE_HOME/nohitch or ~/.local/state/nohitch elsewhere), then
+ * <temp>/NoHitch. The legacy KEROSENE_STATE_DIR is not read: the Runtime never writes there.
  */
 export function resolveDeckStateDir(env = process.env, platform = process.platform, tmpDir = os.tmpdir()) {
   const pick = (value) => (typeof value === "string" && value.trim().length > 0 ? value.trim() : null);
-  const explicit = pick(env.NOHITCH_STATE_DIR) || pick(env.KEROSENE_STATE_DIR);
+  const explicit = pick(env.NOHITCH_STATE_DIR);
   if (explicit) return explicit;
   if (platform === "win32") {
     const base = pick(env.LOCALAPPDATA);
@@ -1098,7 +1098,7 @@ const USAGE_TEXT = [
   "",
   "Files are written in the Control Deck's TuningProfile format to <state-dir>/profiles/active.json",
   "(previous.json keeps the one before). Without --state-dir the Deck's own state folder is used:",
-  "NOHITCH_STATE_DIR, KEROSENE_STATE_DIR, then %LOCALAPPDATA%\\NoHitch.",
+  "NOHITCH_STATE_DIR, then %LOCALAPPDATA%\\NoHitch.",
   "Old snake_case (nohitch.profile.v1) files are still read and converted.",
 ].join("\n");
 
