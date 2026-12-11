@@ -554,7 +554,7 @@ impl SprintMode {
 /// Sprint as the pad does it, while the player moves with a sprint key held
 /// (never standing still, where the stick's click is another action).
 #[derive(Default)]
-struct Sprint {
+pub(super) struct Sprint {
     /// Since when sprint has been wanted.
     since: Option<Instant>,
 }
@@ -586,7 +586,7 @@ impl Sprint {
     }
 }
 
-fn lock_sprint() -> MutexGuard<'static, Sprint> {
+pub(super) fn lock_sprint() -> MutexGuard<'static, Sprint> {
     static SPRINT: OnceLock<Mutex<Sprint>> = OnceLock::new();
     SPRINT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -673,5 +673,24 @@ mod tests {
         assert!(!moves(&axes([0.0; 4])));
         assert!(moves(&axes([1.0, 0.0, 0.0, 0.0])));
         assert!(moves(&axes([1.0, 1.0, 0.0, 1.0])));
+    }
+
+    #[test]
+    fn a_hold_restarts_the_sprint_click() {
+        // Moving with sprint held all through a hold longer than the click.
+        let mut sprint = Sprint::default();
+        let mut poll = |t: Instant, holding: bool| {
+            let buttons = sprint.step(true, t, SprintMode::Click);
+            let typed = PadState { buttons, ..Default::default() };
+            super::super::unless_held(typed, holding, &mut sprint).buttons
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for n in [0, 60, 120, 200] {
+            assert_eq!(poll(ms(n), true), 0, "held at {n} ms");
+        }
+        // After the hold, the click comes as from a standing start.
+        assert_eq!(poll(ms(220), false), 0);
+        assert_eq!(poll(ms(220) + SPRINT_DELAY, false), LEFT_STICK);
     }
 }
