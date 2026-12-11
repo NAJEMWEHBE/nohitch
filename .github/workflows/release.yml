@@ -39,6 +39,14 @@ env:
   # GitHub lists for that release asset. Bump both together.
   SDL3_VERSION: "3.4.22"
   SDL3_ZIP_SHA256: "274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417"
+  # AMD's FidelityFX runtime ships in fidelityfx\ beside nohitch-runtime.exe (FSR
+  # upscaling and FSR frame generation; the Control Deck sends it as LARP_FSR_PATH).
+  # AMD's prebuilt DLLs from the FidelityFX SDK's Kits/FidelityFX/signedbin, MIT
+  # per the SDK's docs/license.md (docs/adr/0006-frame-generation-runtimes.md).
+  # The tag has no release assets, so the files come from the tag's commit; each
+  # file's SHA-256 is pinned in the fetch step. Bump all three together.
+  FFX_SDK_VERSION: "2.4.0"
+  FFX_SDK_COMMIT: "7539ae8b6568ad29ed78a753404351daf3b5cca7"
 
 defaults:
   run:
@@ -248,6 +256,33 @@ jobs:
             Write-Host ("Staged {0}  sha256 {1}" -f $f, (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant())
           }
 
+      # AMD's FidelityFX runtime (MIT). Every file is checked against its pinned
+      # SHA-256 before it is staged. NVIDIA's frame generation files are never
+      # fetched here: the Control Deck downloads them on the user's click.
+      - name: Fetch AMD FidelityFX SDK ${{ env.FFX_SDK_VERSION }} runtime (FSR) and its licence
+        run: |
+          $pins = [ordered]@{
+            'amd_fidelityfx_loader_dx12.dll'          = 'e2191d3c0828be45eb8affd4e3ec0378f2293adc345b772a7170edcf3b021ecb'
+            'amd_fidelityfx_upscaler_dx12.dll'        = 'aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace'
+            'amd_fidelityfx_framegeneration_dx12.dll' = 'e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6'
+            'license.md'                              = '32357259b965d6a8001e9e508ba60eda6034027c5923a7d226ffbaff813c2bfb'
+          }
+          $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$($env:FFX_SDK_COMMIT)/Kits/FidelityFX"
+          $redist = Join-Path $env:GITHUB_WORKSPACE 'fidelityfx-redist'
+          if (Test-Path -LiteralPath $redist) { Remove-Item -LiteralPath $redist -Recurse -Force }
+          New-Item -ItemType Directory -Path $redist -Force | Out-Null
+          foreach ($name in $pins.Keys) {
+            $sub = if ($name -eq 'license.md') { 'docs' } else { 'signedbin' }
+            $dst = Join-Path $redist $name
+            Invoke-WebRequest -Uri "$base/$sub/$name" -OutFile $dst -UseBasicParsing
+            $hash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne $pins[$name]) {
+              Remove-Item -LiteralPath $redist -Recurse -Force
+              throw "$name SHA-256 is $hash, expected $($pins[$name])."
+            }
+            Write-Host "Verified $name SHA-256 $hash"
+          }
+
       - name: Package with binary hygiene gate
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
@@ -262,6 +297,7 @@ jobs:
             -D3D12Dir (Join-Path $env:GITHUB_WORKSPACE 'd3d12-redist') `
             -SdlDll (Join-Path $env:GITHUB_WORKSPACE 'sdl3-redist/SDL3.dll') `
             -SdlLicense (Join-Path $env:GITHUB_WORKSPACE 'sdl3-redist/LICENSE.txt') `
+            -FidelityFxDir (Join-Path $env:GITHUB_WORKSPACE 'fidelityfx-redist') `
             -LicensePath LICENSE `
             -ReadmePath README.md
 
@@ -310,7 +346,7 @@ jobs:
             '',
             '| File | What it is |',
             '| --- | --- |',
-            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, ``SDL3.dll`` (SDL $($env:SDL3_VERSION), zlib licence in ``licenses\``; DualShock 4 and DualSense pads), DirectX 12 Agility SDK 1.620.2 (``D3D12\``), compiled ``.dxil`` shader replacements, LICENSE, README, SHA256SUMS.txt |",
+            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, ``SDL3.dll`` (SDL $($env:SDL3_VERSION), zlib licence in ``licenses\``; DualShock 4 and DualSense pads), AMD FidelityFX SDK $($env:FFX_SDK_VERSION) runtime (``fidelityfx\``, MIT licence in ``licenses\``; FSR upscaling and frame generation; NVIDIA's DLSS frame generation files are not included, the Control Deck downloads them from NVIDIA when you click), DirectX 12 Agility SDK 1.620.2 (``D3D12\``), compiled ``.dxil`` shader replacements, LICENSE, README, SHA256SUMS.txt |",
             '| `NoHitch-Control-Deck.exe` | Control Deck on its own |',
             '| `nohitch-runtime.exe` | Runtime on its own |',
             "| ``NoHitch-$v-win64.sha256.txt`` | SHA-256 of every file above |",

@@ -1,8 +1,9 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
-//! across the top of the picture ([`progress`]). Translating a shader and
+//! Host pipelines are made by workers, from the start on: listed pipelines
+//! from earlier runs ([`listed`], `super::created`) and pipelines the title
+//! creates are queued by priority tier, and the title is kept at its menu
+//! until its essential pipelines finish ([`holding_input`]; all queued
+//! pipelines in `Full` mode, none in `OnDemand`), with the count across the
+//! top of the picture ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
 //! made at the first draw, each held the title's thread for its making
@@ -1044,18 +1045,82 @@ fn queue_at(p: &Arc<Pending>, priority: u8) {
 
 /// Decides which queue tier a newly listed or created pipeline enters under `mode`.
 /// Returns `None` in `OnDemand` mode (wait for first draw/dispatch).
-pub(crate) fn initial_priority(mode: PrewarmMode, is_compute: bool, in_played_set: bool) -> Option<u8> {
+///
+/// In `Smart` mode, only pipelines in the Played Set (both graphics and compute)
+/// enter the blocking `QUEUED` (Essential) tier; unplayed compute and graphics
+/// pipelines enter `TAIL` (with unplayed compute sorted first in Background Tail).
+pub(crate) fn initial_priority(mode: PrewarmMode, _is_compute: bool, in_played_set: bool) -> Option<u8> {
     match mode {
         PrewarmMode::OnDemand => None,
         PrewarmMode::Full => Some(QUEUED),
         PrewarmMode::Smart => {
-            if is_compute || in_played_set {
+            if in_played_set {
                 Some(QUEUED)
             } else {
                 Some(TAIL)
             }
         }
     }
+}
+
+/// Whether `listed()` should pre-create the quad-mask variant for a graphics pipeline.
+///
+/// In `Full` mode, keeps target-set expansion for exhaustive pre-warming.
+/// In `Smart` mode, restricts quad-mask pre-warming to pipelines actually recorded in
+/// `quad-pipelines.txt` (`base_in_quads`) or whose quad-mask key is in the Played Set
+/// (`quad_in_played`), avoiding target-set fan-out into thousands of uncached variants.
+pub(crate) fn should_prewarm_quad_variant(
+    mode: PrewarmMode,
+    base_in_quads: bool,
+    quad_in_played: bool,
+    target_set_matches: bool,
+) -> bool {
+    match mode {
+        PrewarmMode::OnDemand => false,
+        PrewarmMode::Full => target_set_matches,
+        PrewarmMode::Smart => base_in_quads || quad_in_played,
+    }
+}
+
+/// Queue tier for a pre-warmed quad-mask variant once [`should_prewarm_quad_variant`] is true.
+pub(crate) fn quad_variant_priority(mode: PrewarmMode, base_in_quads: bool, quad_in_played: bool) -> Option<u8> {
+    match mode {
+        PrewarmMode::OnDemand => None,
+        PrewarmMode::Full => Some(QUEUED),
+        PrewarmMode::Smart => (base_in_quads || quad_in_played).then_some(QUEUED),
+    }
+}
+
+/// Whether a listed/created pipeline can skip allocation and queueing completely on a warm-index hit.
+/// Compute pipelines stay live in memory so they are never warm-skipped.
+pub(crate) fn can_pre_skip_warm(is_compute: bool, is_warm: bool) -> bool {
+    !is_compute && is_warm
+}
+
+/// Zero-allocation pre-queue warm skip for `created()`: if an unasked, unqueued
+/// graphics/mesh pipeline is already indexed in the active Pipeline Pack warm index,
+/// mark it warmed immediately without pushing into `QUEUE` or waking worker threads.
+fn pre_skip_warm_pending(p: &Pending, has_warm: impl FnOnce(&str) -> bool) -> bool {
+    if p.computes() || p.made.get().is_some() || p.asked.load(Ordering::Relaxed) != u64::MAX {
+        return false;
+    }
+    if p.warmed.load(Ordering::Relaxed) {
+        return true;
+    }
+    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    if !has_warm(&p.key) {
+        return false;
+    }
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.asked.load(Ordering::Relaxed) != u64::MAX || p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    if !p.warmed.swap(true, Ordering::Relaxed) {
+        super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+    }
+    true
 }
 
 /// Returns `(primary_shader_hash, secondary_shader_hash)` for shader-group batch ordering
@@ -1072,6 +1137,18 @@ pub(crate) fn sort_by_shader_group(batch: &mut [Arc<Pending>]) {
     batch.sort_by(|a, b| shader_group_key(a).cmp(&shader_group_key(b)).then_with(|| a.key.cmp(&b.key)));
 }
 
+/// Sorts Background Tail pipelines with unplayed compute pipelines ahead of unplayed
+/// graphics permutations (since a late compute miss is costlier than a graphics miss),
+/// then clustered by shared shader hashes.
+pub(crate) fn sort_tail_by_compute_then_shader_group(batch: &mut [Arc<Pending>]) {
+    batch.sort_by(|a, b| {
+        (!a.computes())
+            .cmp(&(!b.computes()))
+            .then_with(|| shader_group_key(a).cmp(&shader_group_key(b)))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+}
+
 /// Hands `p` to the workers according to the active [`PrewarmMode`].
 fn queue(p: &Arc<Pending>, in_played_set: bool) {
     if let Some(prio) = initial_priority(prewarm_mode(), p.computes(), in_played_set) {
@@ -1086,6 +1163,11 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
+    if pre_skip_warm_pending(&p, |key| {
+        super::blobs::warm_has_key(key, crate::shader_cache::build_stamp())
+    }) {
+        return p;
+    }
     let in_played = is_in_seed_or_played(&p.key);
     queue(&p, in_played);
     p
@@ -1147,15 +1229,15 @@ fn try_warm_skip(p: &Pending) -> bool {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// With each listed pipeline the quad mask variant ([`Pending::quad_of`])
-/// if it draws to a target set a variant was drawn with. The title sets a
-/// quad sample mask for the fading draws of its G-buffer draw lists, LOD
-/// cross-fades and entity alpha, and one title pipeline serves its masked
-/// and unmasked draws:
-/// which pipelines fade is said only at the draw, but a creation
-/// says what it draws to. In one run 382 of the 451 pipelines with a
-/// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do.
+/// With each listed pipeline, in `Full` mode also queues the quad mask variant
+/// ([`Pending::quad_of`]) if it draws to a target set a variant was drawn with;
+/// in `Smart` mode queues only the exact quad mask variants recorded in
+/// `quad-pipelines.txt` or present in the Played Set (avoiding target-set
+/// fan-out into thousands of uncached clones). The title sets a quad sample
+/// mask for the fading draws of its G-buffer draw lists, LOD cross-fades and
+/// entity alpha, and one title pipeline serves its masked and unmasked draws:
+/// which pipelines fade is said only at the draw, so any brand-new quad draw
+/// records itself via `created::note_quad` and waits on demand.
 fn listed() {
     let mode = prewarm_mode();
     if mode == PrewarmMode::OnDemand {
@@ -1169,43 +1251,78 @@ fn listed() {
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
-        let [mut essential_count, mut tail_count, mut variants, mut without_shader] = [0u64; 4];
+        let stamp = crate::shader_cache::build_stamp();
+        ensure_played_loaded();
+        let target_sets: HashSet<String> = if mode == PrewarmMode::Full {
+            list.iter()
+                .filter(|listed| with_variant.contains(&listed.key()))
+                .filter_map(|listed| Some(listed.graphics()?.target_set()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let [mut essential_count, mut tail_count, mut variants, mut without_shader, mut pre_skipped] = [0u64; 5];
         let mut essential_batch: Vec<Arc<Pending>> = Vec::new();
         let mut tail_batch: Vec<Arc<Pending>> = Vec::new();
         for listed in &list {
-            let shaders: Option<Vec<Arc<Shader>>> = listed
-                .shaders
-                .iter()
-                .map(|(stage, hash)| containers.get(hash).map(|container| super::shader(stage, container)))
-                .collect();
-            let Some(shaders) = shaders else {
+            if !listed.shaders.iter().all(|(_, hash)| containers.contains_key(hash)) {
                 without_shader += 1;
                 continue;
-            };
-            let graphics = listed.graphics();
-            let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-            let p = shared(Pending::new(shaders, graphics));
-            let in_played = is_in_seed_or_played(&p.key);
-            match initial_priority(mode, p.computes(), in_played) {
-                Some(QUEUED) => {
-                    essential_batch.push(p.clone());
-                    essential_count += 1;
-                }
-                Some(TAIL) => {
-                    tail_batch.push(p.clone());
-                    tail_count += 1;
-                }
-                _ => {}
             }
-            if variant {
+            let listed_is_compute = matches!(listed.shaders.as_slice(), [("compute", _)]);
+            let graphics = listed.graphics();
+            let base_key = key_of(
+                listed.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
+                graphics.as_deref(),
+            );
+            let base_warm = can_pre_skip_warm(listed_is_compute, super::blobs::warm_has_key(&base_key, stamp));
+            let base_in_quads = with_variant.contains(&base_key);
+            let target_set_matches = mode == PrewarmMode::Full
+                && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
+            let q_key = graphics.as_ref().map(|_| quad_key(&base_key));
+            let quad_in_played = q_key.as_deref().is_some_and(super::played::is_played);
+            let want_quad = q_key.is_some()
+                && should_prewarm_quad_variant(mode, base_in_quads, quad_in_played, target_set_matches);
+            let quad_warm = want_quad
+                && can_pre_skip_warm(false, super::blobs::warm_has_key(q_key.as_deref().unwrap_or(""), stamp));
+
+            if base_warm {
+                pre_skipped += 1;
+            }
+            if want_quad && quad_warm {
+                pre_skipped += 1;
+            }
+            let need_base = !base_warm;
+            let need_quad = want_quad && !quad_warm;
+            if !need_base && !need_quad {
+                continue;
+            }
+
+            let shaders: Vec<Arc<Shader>> = listed
+                .shaders
+                .iter()
+                .map(|(stage, hash)| super::shader(stage, &containers[hash]))
+                .collect();
+            let p = shared(Pending::new(shaders, graphics));
+            if need_base {
+                let in_played = super::played::is_played(&p.key);
+                match initial_priority(mode, p.computes(), in_played) {
+                    Some(QUEUED) => {
+                        essential_batch.push(p.clone());
+                        essential_count += 1;
+                    }
+                    Some(TAIL) => {
+                        tail_batch.push(p.clone());
+                        tail_count += 1;
+                    }
+                    _ => {}
+                }
+            } else if !p.warmed.swap(true, Ordering::Relaxed) {
+                super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            }
+            if need_quad {
                 let q = shared(Pending::quad_of(&p));
-                let q_played = is_in_seed_or_played(&q.key) || in_played;
-                match initial_priority(mode, false, q_played) {
+                match quad_variant_priority(mode, base_in_quads, quad_in_played) {
                     Some(QUEUED) => {
                         essential_batch.push(q);
                         variants += 1;
@@ -1219,7 +1336,7 @@ fn listed() {
             }
         }
         sort_by_shader_group(&mut essential_batch);
-        sort_by_shader_group(&mut tail_batch);
+        sort_tail_by_compute_then_shader_group(&mut tail_batch);
         for p in &essential_batch {
             queue_at(p, QUEUED);
         }
@@ -1231,6 +1348,7 @@ fn listed() {
             listed = list.len(),
             essential = essential_count,
             tail = tail_count,
+            pre_skipped,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
@@ -1253,8 +1371,9 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 static HOLD: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title gets no input yet: from its first creation of a
-/// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
+/// pipeline until essential pipelines ([`ESSENTIAL_WAITING`]; all queued
+/// pipelines in `Full` mode) have stayed at zero for [`HOLD_EMPTY`] with
+/// the listed pipelines queued. The title's menu shows and its world
 /// does not start; the menu's own first batch is created within 4 s of
 /// the first creation (58,003 graphics pipelines), far
 /// faster than the workers make it, so a queue that long empty has no
@@ -1279,7 +1398,8 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// Returns when no pipeline is queued or being made: called on the
+/// Returns when no essential pipeline is queued or being made
+/// (`ESSENTIAL_WAITING == 0`, or immediately in `OnDemand` mode): called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
 /// (`frame_render_phases_create`).
@@ -1456,15 +1576,20 @@ fn wait(p: &Pending, frame: u64) -> bool {
 
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
-/// Non-essential graphics/mesh pipeline queued for the gentle Background Tail (Smart Pre-warm).
+/// Unplayed compute or graphics/mesh pipeline queued for the gentle Background Tail
+/// (Smart Pre-warm; unplayed compute is always popped ahead of unplayed graphics).
 const TAIL: u8 = 1;
-/// Essential pipeline (compute, Played Set, or all pipelines in Full Pre-warm).
+/// Essential pipeline (Played Set compute/graphics and drawn quad-mask variants in
+/// Smart Pre-warm, or all listed/created pipelines in Full Pre-warm).
 const QUEUED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of essential and tail.
 const REQUESTED: u8 = 3;
 const MAKING: u8 = 4;
 
 struct Queue {
+    /// Unplayed compute pipelines in Background Tail (always popped before `tail`).
+    tail_compute: VecDeque<Arc<Pending>>,
+    /// Unplayed graphics/mesh pipelines in Background Tail.
     tail: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
@@ -1473,6 +1598,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            tail_compute: VecDeque::new(),
             tail: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
@@ -1490,6 +1616,7 @@ impl Queue {
         match priority {
             REQUESTED => self.requested.push_back(p.clone()),
             QUEUED => self.queued.push_back(p.clone()),
+            _ if p.computes() => self.tail_compute.push_back(p.clone()),
             _ => self.tail.push_back(p.clone()),
         }
         Some(prev == NOT_QUEUED)
@@ -1497,6 +1624,7 @@ impl Queue {
 
     /// Pops the highest-priority pending pipeline. When `allow_tail` is false,
     /// leaves Background Tail entries untouched so gameplay frame pacing stays protected.
+    /// Within Background Tail, unplayed compute pipelines always pop ahead of graphics.
     /// Returns `(pipeline, is_tail)`.
     fn pop_with_tail(&mut self, allow_tail: bool) -> Option<(Arc<Pending>, bool)> {
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
@@ -1511,12 +1639,19 @@ impl Queue {
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, false));
         }
-        if allow_tail
-            && let Some(p) = std::iter::from_fn(|| self.tail.pop_front())
+        if allow_tail {
+            if let Some(p) = std::iter::from_fn(|| self.tail_compute.pop_front())
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
-        {
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            return Some((p, true));
+            {
+                p.queue_state.store(MAKING, Ordering::Relaxed);
+                return Some((p, true));
+            }
+            if let Some(p) = std::iter::from_fn(|| self.tail.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
+            {
+                p.queue_state.store(MAKING, Ordering::Relaxed);
+                return Some((p, true));
+            }
         }
         None
     }
@@ -1535,19 +1670,19 @@ impl Queue {
             return true;
         }
         if allow_tail {
-            while self.tail.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != TAIL) {
-                self.tail.pop_front();
-            }
-            return !self.tail.is_empty();
+            return self.has_tail_work();
         }
         false
     }
 
     fn has_tail_work(&mut self) -> bool {
+        while self.tail_compute.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != TAIL) {
+            self.tail_compute.pop_front();
+        }
         while self.tail.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != TAIL) {
             self.tail.pop_front();
         }
-        !self.tail.is_empty()
+        !self.tail_compute.is_empty() || !self.tail.is_empty()
     }
 
     #[cfg(test)]
@@ -1586,7 +1721,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
 }
 
 /// How long a worker pauses when only Background Tail work exists and tail is temporarily
-/// throttled (e.g. during a gameplay frame-time spike or bulk hold).
+/// throttled (e.g. during a gameplay frame-time spike, live pipeline wait, or tight commit budget).
 const TAIL_RECHECK: Duration = Duration::from_millis(100);
 
 /// A worker's next pipeline, with the compile slot it is made under, whether the worker
@@ -1716,11 +1851,13 @@ fn worker_count() -> usize {
     let asked = workers_override(std::env::var("LARP_PIPELINE_WORKERS").ok().as_deref());
     let workers = asked.unwrap_or((logical * 3 / 4).clamp(2, MOST_WORKERS));
     let commit_gb = available_commit_bytes().map(|b| b as f64 / GIB as f64);
+    let reserve_gb = commit_reserve_bytes() / GIB;
     tracing::info!(
         workers,
         asked = asked.is_some(),
+        commit_reserve_gb = reserve_gb,
         commit_headroom_gb = format_args!("{:.1}", commit_gb.unwrap_or(f64::NAN)),
-        "host pipeline workers: started (compiles at once held to one per GiB of commit headroom over 2 GiB)"
+        "host pipeline workers: started (compiles at once held to one per 512 MiB of commit headroom above commit_reserve_gb)"
     );
     workers
 }
@@ -2111,12 +2248,137 @@ mod tests {
 
     #[test]
     fn initial_priority_splits_essential_from_tail_in_smart_mode() {
-        assert_eq!(initial_priority(PrewarmMode::Smart, true, false), Some(QUEUED));
+        // In Smart mode, ONLY Played Set pipelines (compute or graphics) block startup;
+        // unplayed compute and unplayed graphics both route to Background Tail.
+        assert_eq!(initial_priority(PrewarmMode::Smart, true, true), Some(QUEUED));
+        assert_eq!(initial_priority(PrewarmMode::Smart, true, false), Some(TAIL));
         assert_eq!(initial_priority(PrewarmMode::Smart, false, true), Some(QUEUED));
         assert_eq!(initial_priority(PrewarmMode::Smart, false, false), Some(TAIL));
         assert_eq!(initial_priority(PrewarmMode::Full, false, false), Some(QUEUED));
+        assert_eq!(initial_priority(PrewarmMode::Full, true, false), Some(QUEUED));
         assert_eq!(initial_priority(PrewarmMode::OnDemand, true, true), None);
         assert_eq!(initial_priority(PrewarmMode::OnDemand, false, false), None);
+    }
+
+    #[test]
+    fn smart_mode_prewarms_only_exact_quad_variants_not_target_set_clones() {
+        // Smart mode ignores target_set_matches fan-out and pre-warms only known-drawn or played quad variants.
+        assert!(!should_prewarm_quad_variant(PrewarmMode::Smart, false, false, true));
+        assert!(should_prewarm_quad_variant(PrewarmMode::Smart, true, false, false));
+        assert!(should_prewarm_quad_variant(PrewarmMode::Smart, false, true, false));
+        assert_eq!(quad_variant_priority(PrewarmMode::Smart, false, false), None);
+        assert_eq!(quad_variant_priority(PrewarmMode::Smart, true, false), Some(QUEUED));
+        assert_eq!(quad_variant_priority(PrewarmMode::Smart, false, true), Some(QUEUED));
+
+        // Full mode preserves target-set expansion; OnDemand never pre-warms.
+        assert!(should_prewarm_quad_variant(PrewarmMode::Full, false, false, true));
+        assert!(!should_prewarm_quad_variant(PrewarmMode::Full, true, true, false));
+        assert_eq!(quad_variant_priority(PrewarmMode::Full, false, false), Some(QUEUED));
+        assert!(!should_prewarm_quad_variant(PrewarmMode::OnDemand, true, true, true));
+        assert_eq!(quad_variant_priority(PrewarmMode::OnDemand, true, true), None);
+    }
+
+    #[test]
+    fn tail_batch_sorts_unplayed_compute_before_graphics_and_groups_by_shader() {
+        let vs_a = super::super::shader("vertex", b"tail-vs-a");
+        let vs_b = super::super::shader("vertex", b"tail-vs-b");
+        let cs_a = super::super::shader("compute", b"tail-cs-a");
+        let cs_b = super::super::shader("compute", b"tail-cs-b");
+
+        let g1 = Arc::new(Pending::new(vec![vs_b], None));
+        let g2 = Arc::new(Pending::new(vec![vs_a], None));
+        let c1 = Arc::new(Pending::new(vec![cs_b], None));
+        let c2 = Arc::new(Pending::new(vec![cs_a], None));
+        let mut batch = vec![g1, c1, g2, c2];
+        sort_tail_by_compute_then_shader_group(&mut batch);
+
+        assert!(batch[0].computes(), "compute pipeline must sort first in Background Tail");
+        assert!(batch[1].computes(), "second compute pipeline must precede graphics in Background Tail");
+        assert!(!batch[2].computes());
+        assert!(!batch[3].computes());
+    }
+
+    #[test]
+    fn queue_tail_always_pops_unplayed_compute_before_unplayed_graphics_regardless_of_push_order() {
+        // Reproduces cold first run (no listed() sort) and created()-vs-listed() race:
+        // even when graphics pipelines are pushed into TAIL before compute pipelines,
+        // Queue::pop_with_tail must always drain unplayed compute ahead of graphics.
+        let vs_a = super::super::shader("vertex", b"q-tail-vs-a");
+        let vs_b = super::super::shader("vertex", b"q-tail-vs-b");
+        let cs = super::super::shader("compute", b"q-tail-cs");
+
+        let g1 = Arc::new(Pending::new(vec![vs_a], None));
+        let g2 = Arc::new(Pending::new(vec![vs_b], None));
+        let c1 = Arc::new(Pending::new(vec![cs], None));
+
+        let mut q = Queue::new();
+        assert_eq!(q.push(&g1, TAIL), Some(true));
+        assert_eq!(q.push(&g2, TAIL), Some(true));
+        assert_eq!(q.push(&c1, TAIL), Some(true));
+        // Even if a second push arrives from listed() for already-queued items, compute still pops first.
+        assert_eq!(q.push(&g1, TAIL), None);
+        assert_eq!(q.push(&c1, TAIL), None);
+
+        // Tail gate still protects gameplay when allow_tail is false.
+        assert!(!q.has_work_with_tail(false));
+        assert!(q.pop_with_tail(false).is_none());
+        assert!(q.has_tail_work());
+
+        let (p1, t1) = q.pop_with_tail(true).unwrap();
+        let (p2, t2) = q.pop_with_tail(true).unwrap();
+        let (p3, t3) = q.pop_with_tail(true).unwrap();
+        assert!(t1 && t2 && t3);
+        assert!(Arc::ptr_eq(&p1, &c1), "compute tail item must pop first");
+        assert!(Arc::ptr_eq(&p2, &g1));
+        assert!(Arc::ptr_eq(&p3, &g2));
+        assert!(!q.has_tail_work());
+        assert!(q.pop_with_tail(true).is_none());
+    }
+
+    #[test]
+    fn can_pre_skip_warm_only_skips_warm_non_compute() {
+        assert!(can_pre_skip_warm(false, true));
+        assert!(!can_pre_skip_warm(false, false));
+        assert!(!can_pre_skip_warm(true, true));
+        assert!(!can_pre_skip_warm(true, false));
+    }
+
+    #[test]
+    fn pre_skip_warm_pending_skips_unasked_graphics_once_and_never_compute_or_asked() {
+        let vs = super::super::shader("vertex", b"pre-skip-vs");
+        let cs = super::super::shader("compute", b"pre-skip-cs");
+
+        let gfx = Pending::new(vec![vs.clone()], None);
+        let before = super::super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+        assert!(pre_skip_warm_pending(&gfx, |_| true));
+        assert!(gfx.warmed.load(Ordering::Relaxed));
+        assert_eq!(gfx.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        let after_first = super::super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+        assert!(after_first > before);
+        // Second call on already-warmed pipeline returns true without calling has_warm or double-counting.
+        assert!(pre_skip_warm_pending(&gfx, |_| panic!("must not re-query warm index once warmed")));
+
+        // Warm miss stays un-warmed.
+        let gfx_miss = Pending::new(vec![vs.clone()], None);
+        assert!(!pre_skip_warm_pending(&gfx_miss, |_| false));
+        assert!(!gfx_miss.warmed.load(Ordering::Relaxed));
+
+        // Already-asked graphics pipeline is never pre-skipped.
+        let gfx_asked = Pending::new(vec![vs.clone()], None);
+        gfx_asked.asked.store(7, Ordering::Relaxed);
+        assert!(!pre_skip_warm_pending(&gfx_asked, |_| true));
+        assert!(!gfx_asked.warmed.load(Ordering::Relaxed));
+
+        // Already-queued graphics pipeline is never pre-skipped.
+        let gfx_queued = Pending::new(vec![vs], None);
+        gfx_queued.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(!pre_skip_warm_pending(&gfx_queued, |_| true));
+        assert!(!gfx_queued.warmed.load(Ordering::Relaxed));
+
+        // Compute pipeline is never pre-skipped (must remain live in memory).
+        let comp = Pending::new(vec![cs], None);
+        assert!(!pre_skip_warm_pending(&comp, |_| true));
+        assert!(!comp.warmed.load(Ordering::Relaxed));
     }
 
     #[test]

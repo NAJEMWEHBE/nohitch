@@ -25,6 +25,8 @@ import {
   launchRuntime,
   getRuntimeStatus,
   stopRuntime,
+  getNvidiaFrameGenStatus,
+  getNvidiaFrameGenFiles,
   type HostProbeReport,
 } from './services/tauriBridge';
 import {
@@ -1151,6 +1153,7 @@ export function App() {
               </div>
             </div>
             <QuickGuidePanel
+              nvidiaStatus={getNvidiaFrameGenStatus}
               variant="page"
               isLiveDesktop={isLiveDesktop}
               paused={hiddenPaused || launchState === 'hidden-gaming'}
@@ -1217,6 +1220,8 @@ export function App() {
               vendor={hardwareTier}
               autoStart={autoDetectStart}
               detectProbe={probeHostEnvironment}
+              nvidiaStatus={getNvidiaFrameGenStatus}
+              getNvidiaFiles={isTauriDesktop() ? getNvidiaFrameGenFiles : undefined}
               onDetected={(probe) => {
                 setAutoDetectStart(false);
                 if (probe) {
@@ -1298,6 +1303,7 @@ export function App() {
 
       {showWelcomeGuide && (
         <QuickGuidePanel
+          nvidiaStatus={getNvidiaFrameGenStatus}
           variant="modal"
           isLiveDesktop={isLiveDesktop}
           paused={hiddenPaused || launchState === 'hidden-gaming'}
