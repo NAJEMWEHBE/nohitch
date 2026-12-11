@@ -47,10 +47,11 @@ describe('launch settings -> Runtime environment (shared cases with the Rust lau
 });
 
 describe('building the launch request from the profile and the settings catalog', () => {
-  it('carries the profile and the two wired catalog choices', () => {
+  it('carries the profile and the three wired catalog choices', () => {
     const p = STOCK_PROFILES.find((x) => x.id === '120-fps-high-refresh')!;
     const req = buildRuntimeLaunchRequest(p, TITLE, true, {
       'upscaler-quality': 'Performance',
+      'shader-prewarm': 'Full Pre-warm',
       'dred-mode': 'Always On (Diag)',
       'hdr-mode': 'SDR Reference',
     });
@@ -65,15 +66,27 @@ describe('building the launch request from the profile and the settings catalog'
         presentMode: 'frame_gen_dlss_g',
         subrenderWorkers: p.subrenderWorkers,
         dredAlwaysOn: true,
+        prewarmMode: 'full',
+        commitReserveGb: p.commitReserveGb,
       },
     });
   });
 
-  it('uses the catalog defaults when nothing is overridden: Quality, DRED off', () => {
+  it('uses the catalog defaults when nothing is overridden: Quality, Smart Pre-warm, DRED off', () => {
     const req = buildRuntimeLaunchRequest(STOCK_PROFILES[0], TITLE, false);
     expect(req.settings.upscalerQuality).toBe('quality');
+    expect(req.settings.prewarmMode).toBe('smart');
+    expect(req.settings.commitReserveGb).toBe(STOCK_PROFILES[0].commitReserveGb);
     expect(req.settings.dredAlwaysOn).toBe(false);
     expect(req.settings.telemetry).toBe(false);
+  });
+
+  it('maps every pre-warm mode option of the catalog', () => {
+    const mode = (m: string) =>
+      buildRuntimeLaunchRequest(STOCK_PROFILES[1], TITLE, true, { 'shader-prewarm': m }).settings.prewarmMode;
+    expect(mode('Smart Pre-warm')).toBe('smart');
+    expect(mode('Full Pre-warm')).toBe('full');
+    expect(mode('On-Demand')).toBe('on_demand');
   });
 
   it('maps every upscaler quality tier of the catalog', () => {
@@ -100,20 +113,21 @@ describe('building the launch request from the profile and the settings catalog'
 describe('wired and unwired labels', () => {
   it('lists as wired only the profile fields that reach a Runtime variable', () => {
     expect([...RUNTIME_WIRED_PROFILE_FIELDS].sort()).toEqual(
-      ['compileWorkersCap', 'presentMode', 'subrenderWorkers', 'targetFps', 'upscalerMode'].sort()
+      ['commitReserveGb', 'compileWorkersCap', 'presentMode', 'subrenderWorkers', 'targetFps', 'upscalerMode'].sort()
     );
     const unwired = listUnwiredProfileFields().map((f) => f.field);
     expect(unwired.sort()).toEqual(
-      ['commitReserveGb', 'precisionGuardStrict', 'telemetryPauseWhenHidden', 'vramShieldEnabled'].sort()
+      ['precisionGuardStrict', 'telemetryPauseWhenHidden', 'vramShieldEnabled'].sort()
     );
   });
 
   it('lists as wired only the catalog rows that reach a Runtime variable', () => {
-    expect([...RUNTIME_WIRED_CATALOG_IDS].sort()).toEqual(['dred-mode', 'upscaler-quality']);
+    expect([...RUNTIME_WIRED_CATALOG_IDS].sort()).toEqual(['dred-mode', 'shader-prewarm', 'upscaler-quality']);
     const unwired = listUnwiredCatalogIds([
       'window-mode',
       'upscaler-quality',
       'fg-floor',
+      'shader-prewarm',
       'dred-mode',
       'cache-cap',
     ]);

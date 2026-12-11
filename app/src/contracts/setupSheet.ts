@@ -19,6 +19,8 @@ export const SETTING_LABELS: Record<LaunchSettingId, string> = {
   'frame-generation': 'Frame generation',
   'target-fps': 'Target FPS',
   'compile-workers': 'Compile workers',
+  'commit-reserve': 'Commit reserve',
+  'prewarm-mode': 'Pipeline pre-warm',
   'subrender-workers': 'Sub-render workers',
   dred: 'GPU crash breadcrumbs (DRED)',
 };
@@ -30,6 +32,8 @@ const SETTING_VARS: Record<LaunchSettingId, readonly string[]> = {
   'frame-generation': ['LARP_FRAME_GENERATION', 'LARP_FRAME_GENERATOR'],
   'target-fps': ['LARP_FRAME_RATE'],
   'compile-workers': ['LARP_PIPELINE_WORKERS'],
+  'commit-reserve': ['LARP_COMMIT_RESERVE_GB'],
+  'prewarm-mode': ['LARP_PREWARM_MODE'],
   'subrender-workers': ['LARP_SUBRENDER_WORKERS'],
   dred: ['LARP_D3D12_DRED'],
 };
@@ -93,6 +97,8 @@ function words(id: LaunchSettingId, value: string): string {
       return value === 'on' ? 'On (DLSS 2x)' : 'Off';
     case 'target-fps':
       return `${value} FPS`;
+    case 'commit-reserve':
+      return `${value} GB`;
     case 'dred':
       return value === DRED_MODE_ALWAYS_ON ? 'On' : 'Off';
     default:
@@ -329,7 +335,7 @@ export interface ApplyResult {
   applied: LaunchSettingId[];
   /** The hand-set list without the applied rows. */
   touched: LaunchSettingId[];
-  /** "Applied N of 7. Sent at the next launch: ..." */
+  /** "Applied N of 9. Sent at the next launch: ..." */
   summary: string;
 }
 
@@ -363,6 +369,12 @@ export function applyTicked(
         break;
       case 'compile-workers':
         profile.compileWorkersCap = rec.profile.compileWorkersCap;
+        break;
+      case 'commit-reserve':
+        profile.commitReserveGb = rec.profile.commitReserveGb;
+        break;
+      case 'prewarm-mode':
+        overrides['shader-prewarm'] = rec.overrides['shader-prewarm'];
         break;
       case 'subrender-workers':
         profile.subrenderWorkers = rec.profile.subrenderWorkers;
