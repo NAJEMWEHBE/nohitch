@@ -12142,6 +12142,13 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// Swap-chain buffer count: Streamline's DLSS-G proxy needs triple buffering
+/// (matching NVIDIA Streamline_Sample) so presents sent ahead do not stall
+/// behind interpolated frames.
+pub(crate) const fn swap_chain_buffer_count(streamline_active: bool) -> u32 {
+    if streamline_active { 3 } else { BUFFERS }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -13016,7 +13023,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(swap_chain_buffer_count(crate::streamline::active()), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13042,6 +13049,7 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         if crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now) {
             p.meter.frame(p.hwnd);
+            crate::edges::present((p.width, p.height));
             return Some(false);
         }
         // SAFETY: our swap chain, list and a live source texture.
@@ -13175,8 +13183,12 @@ impl Host {
                     // gate above: nothing shown, no frame counted.
                     return None;
                 }
+                // Poll DLSS-G state after `Present` on the present thread
+                // (NVIDIA DLSS-G programming guide §13.0).
+                crate::dlssfg::after_present();
             }
             p.meter.frame(p.hwnd);
+            crate::edges::present((p.width, p.height));
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -13225,6 +13237,7 @@ impl Host {
                 sync_interval = crate::dxgi::pick_sync_interval(host_hz, guest_hz, TEARING.load(Ordering::Relaxed)),
                 "display: the sync interval the rates call for (presents at 0, paced by the frame clock)"
             );
+            let buffers = swap_chain_buffer_count(crate::streamline::active());
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13234,14 +13247,18 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Stretched to the window unless `LARP_EDGE_SCALING=none`, which
+            // falls back to the stretch if DXGI refuses it.
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let made = crate::edges::make_swap_chain(|scaling| {
+                factory.CreateSwapChainForHwnd(queue, hwnd, &DXGI_SWAP_CHAIN_DESC1 { Scaling: scaling, ..desc }, None, None)
+            });
+            let swap_chain = made?.cast::<IDXGISwapChain3>()?;
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -13262,6 +13279,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers,
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
@@ -13312,6 +13330,29 @@ static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// knows each monitor's DPI, whatever the process declared of itself (one
 /// that declared nothing is told 96 and a client area scaled to match).
 pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+    shown_size().map(|(dpi, _, height)| (dpi, height))
+}
+
+/// What the window shows of the swap chain's buffers of `buffers` size
+/// (`crate::edges::present`): its client area in the monitor's pixels, the
+/// monitor's DPI, and this thread's DPI awareness, which is the process's
+/// unless the thread set its own.
+pub(crate) fn shown_facts(buffers: (u32, u32)) -> Option<crate::edges::Shown> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetThreadDpiAwarenessContext() -> isize;
+        fn GetAwarenessFromDpiAwarenessContext(context: isize) -> i32;
+    }
+    // SAFETY: plain queries of this thread's DPI context.
+    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+    let (dpi, width, height) = shown_size()?;
+    Some(crate::edges::Shown { buffers, client: (width, height), dpi, awareness })
+}
+
+/// The DPI of the monitor the picture's window is on, and the width and
+/// height of the window's client area in that monitor's pixels, asked as
+/// [`shown_dpi`] says.
+fn shown_size() -> Option<(u32, u32, u32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -13342,7 +13383,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
         if was != 0 {
             SetThreadDpiAwarenessContext(was);
         }
-        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top).then(|| (y, (client.bottom - client.top) as u32))
+        (asked >= 0 && y > 0 && sized.is_ok() && client.bottom > client.top && client.right > client.left)
+            .then(|| (y, (client.right - client.left) as u32, (client.bottom - client.top) as u32))
     }
 }
 
@@ -14760,6 +14802,12 @@ mod present_tests {
         assert_eq!(advance_state(&state, classify_present(0, true)), Some((STATE_OCCLUDED, STATE_SHOWN)));
         assert_eq!(occluded_backoff(state.load(Ordering::Relaxed)), None);
         assert_eq!(gate_checked(&state, true, |_| unreachable!()), PresentGate::Present);
+    }
+
+    #[test]
+    fn swap_chain_uses_three_buffers_with_streamline_and_two_without() {
+        assert_eq!(swap_chain_buffer_count(true), 3);
+        assert_eq!(swap_chain_buffer_count(false), 2);
     }
 
     #[test]
