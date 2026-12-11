@@ -1,7 +1,7 @@
 // Auto-Detect's setup sheet: the current launch settings against the recommended ones, one row
 // each, and what Apply does with the rows the user ticked. Pure functions: the panel only shows
 // the rows and passes the ticks back.
-import type { AutoDetectResult, Certainty } from './autoDetect';
+import { recommendForHost, type AutoDetectBias, type AutoDetectProbe, type AutoDetectResult, type Certainty } from './autoDetect';
 import { DRED_MODE_ALWAYS_ON, launchSettingsFor, planRuntimeEnv } from './launch';
 import {
   LAUNCH_SETTING_IDS,
@@ -142,7 +142,8 @@ export function buildSetupSheet(
 /**
  * Rows ticked when the sheet opens: every changed row the user did not set by hand. Until
  * the G-SYNC/FreeSync question is answered the FPS cap row waits: a cap just under the
- * refresh rate suits a VRR display but repeats frames on a fixed-refresh one.
+ * refresh rate suits a VRR display but repeats frames on a fixed-refresh one. A row linked
+ * to a row that waits, or to a value set by hand, waits with it.
  */
 export function defaultTicks(
   rows: readonly SheetRow[],
@@ -151,31 +152,12 @@ export function defaultTicks(
   const set = new Set(
     rows.filter((r) => !r.same && !r.userSet && (vrrAnswered || r.id !== 'target-fps')).map((r) => r.id)
   );
-  return normalizeTicks(rows, [...dropLonePairMember(rows, set)]);
-}
-
-/**
- * Frame generation and the upscaler must change together. When the ticks hold one of the pair
- * but not the other (the other was set by hand), the ticked one is dropped, rather than ticking
- * the hand-set value. A forced row is never dropped.
- */
-function dropLonePairMember(rows: readonly SheetRow[], ticked: Iterable<LaunchSettingId>): Set<LaunchSettingId> {
-  const set = new Set(ticked);
-  if (!frameGenWithoutUpscaler(rows, withForced(rows, set))) return set;
-  const pair: Array<[LaunchSettingId, LaunchSettingId]> = [
-    ['frame-generation', 'upscaler'],
-    ['upscaler', 'frame-generation'],
-  ];
-  for (const [id, partner] of pair) {
-    const forced = rows.some((r) => r.id === id && r.forced);
-    if (set.has(id) && !set.has(partner) && !forced) set.delete(id);
-  }
-  return set;
+  return resolveLinks(rows, set, 'drop');
 }
 
 /**
  * Keeps the ticks true when settings change while the sheet is open: a row the user has just
- * set by hand is unticked, a row that now matches drops out, and the pair stays whole.
+ * set by hand is unticked, a row that now matches drops out, and linked rows stay together.
  */
 export function reconcileTicks(
   rows: readonly SheetRow[],
@@ -185,7 +167,7 @@ export function reconcileTicks(
 ): LaunchSettingId[] {
   const fresh = touched.filter((id) => !prevTouched.includes(id));
   const kept = ticked.filter((id) => !fresh.includes(id) && rows.some((r) => r.id === id && !r.same));
-  return normalizeTicks(rows, [...dropLonePairMember(rows, kept)]);
+  return resolveLinks(rows, kept, 'drop');
 }
 
 /** The ticks plus every forced row: a forced row is always ticked. */
@@ -197,43 +179,79 @@ function withForced(rows: readonly SheetRow[], ticked: Iterable<LaunchSettingId>
 
 const UPSCALING = new Set(['dlss_sr', 'fsr']);
 
-/** True when the ticks would leave frame generation on with no upscaler (the Runtime refuses it). */
-function frameGenWithoutUpscaler(rows: readonly SheetRow[], ticked: ReadonlySet<LaunchSettingId>): boolean {
-  const pick = (id: LaunchSettingId) => {
-    const row = rows.find((r) => r.id === id);
-    if (!row) return '';
-    return ticked.has(id) ? row.recValue : row.nowValue;
-  };
-  return pick('frame-generation') === 'on' && !UPSCALING.has(pick('upscaler'));
+const rowOf = (rows: readonly SheetRow[], id: LaunchSettingId) => rows.find((r) => r.id === id);
+
+/** A ticked row that would change without the row it depends on. */
+interface BrokenLink {
+  ticked: LaunchSettingId;
+  partner: LaunchSettingId;
 }
 
 /**
- * Frame generation needs an upscaler: when the ticks would leave it on with none, the partner
- * row is ticked too (frame generation pulls the upscaler in, and an upscaler turned off pulls
- * frame generation off).
+ * Settings that change together:
+ * - Frame generation needs an upscaler: the Runtime refuses frame generation with none.
+ * - Frame generation and the FPS target are one decision: with frame generation on, the
+ *   target is the game's own rate, half the cap. When both rows differ, they tick together,
+ *   or frame generation would run at the full cap (or go off and leave the halved rate).
+ *   A forced frame-generation row leaves an FPS target set by hand as it is.
  */
-export function normalizeTicks(rows: readonly SheetRow[], ticked: readonly LaunchSettingId[]): LaunchSettingId[] {
+function brokenLink(rows: readonly SheetRow[], set: ReadonlySet<LaunchSettingId>): BrokenLink | null {
+  const value = (id: LaunchSettingId) => {
+    const row = rowOf(rows, id);
+    if (!row) return '';
+    return set.has(id) ? row.recValue : row.nowValue;
+  };
+  if (value('frame-generation') === 'on' && !UPSCALING.has(value('upscaler'))) {
+    if (set.has('frame-generation')) return { ticked: 'frame-generation', partner: 'upscaler' };
+    if (set.has('upscaler')) return { ticked: 'upscaler', partner: 'frame-generation' };
+  }
+  const fg = rowOf(rows, 'frame-generation');
+  const fps = rowOf(rows, 'target-fps');
+  if (fg && fps && !fg.same && !fps.same && set.has(fg.id) !== set.has(fps.id)) {
+    if (fg.forced && fps.userSet) return null;
+    return set.has(fg.id) ? { ticked: fg.id, partner: fps.id } : { ticked: fps.id, partner: fg.id };
+  }
+  return null;
+}
+
+/**
+ * Mends every broken link. 'add' ticks the partner (the user ticked a row: its partner comes
+ * along); 'drop' unticks the lone row (it waits with its partner). A forced row is never
+ * dropped: its partner is ticked instead.
+ */
+function resolveLinks(
+  rows: readonly SheetRow[],
+  ticked: Iterable<LaunchSettingId>,
+  mode: 'add' | 'drop'
+): LaunchSettingId[] {
   const set = withForced(rows, ticked);
-  if (frameGenWithoutUpscaler(rows, set)) {
-    set.add(set.has('frame-generation') ? 'upscaler' : 'frame-generation');
+  for (let i = 0; i < LAUNCH_SETTING_IDS.length * 2; i++) {
+    const link = brokenLink(rows, set);
+    if (!link) break;
+    if (mode === 'add' || rowOf(rows, link.ticked)?.forced) set.add(link.partner);
+    else set.delete(link.ticked);
   }
   return LAUNCH_SETTING_IDS.filter((id) => set.has(id));
 }
 
-/** Ticks or unticks one row, keeping frame generation and the upscaler together. A forced row stays ticked. */
+/** The ticks with every forced row, and the partners linked rows need. */
+export function normalizeTicks(rows: readonly SheetRow[], ticked: readonly LaunchSettingId[]): LaunchSettingId[] {
+  return resolveLinks(rows, ticked, 'add');
+}
+
+/** Ticks or unticks one row, keeping linked rows together. A forced row stays ticked. */
 export function toggleTick(
   rows: readonly SheetRow[],
   ticked: readonly LaunchSettingId[],
   id: LaunchSettingId
 ): LaunchSettingId[] {
-  if (!ticked.includes(id)) return normalizeTicks(rows, [...ticked, id]);
-  if (rows.find((r) => r.id === id)?.forced) return normalizeTicks(rows, ticked);
-  const set = new Set(ticked.filter((t) => t !== id));
-  if (frameGenWithoutUpscaler(rows, set)) {
-    set.delete(id === 'upscaler' ? 'frame-generation' : 'upscaler');
-  }
-  // A partner that is forced cannot go: normalizing then puts this row back.
-  return normalizeTicks(rows, [...set]);
+  if (!ticked.includes(id)) return resolveLinks(rows, [...ticked, id], 'add');
+  if (rowOf(rows, id)?.forced) return resolveLinks(rows, ticked, 'add');
+  return resolveLinks(
+    rows,
+    ticked.filter((t) => t !== id),
+    'drop'
+  );
 }
 
 export interface ApplyResult {
@@ -316,6 +334,16 @@ export function applyTicked(
     touched: touched.filter((id) => !applied.includes(id)),
     summary,
   };
+}
+
+/**
+ * True when the G-SYNC/FreeSync answer changes the recommended FPS target. On the safe
+ * fallback (no probe, an unconfirmed or integrated GPU) it does not, so the sheet neither
+ * holds the FPS row nor asks the question for it.
+ */
+export function vrrChangesTarget(probe: AutoDetectProbe | null, bias: AutoDetectBias): boolean {
+  const target = (vrr: 'yes' | 'no') => recommendForHost(probe, { bias, vrr }).profile.targetFps;
+  return target('yes') !== target('no');
 }
 
 /** True only when a saved Auto-Detect fingerprint exists and this PC's hardware differs from it. */

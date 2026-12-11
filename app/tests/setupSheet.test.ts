@@ -10,6 +10,7 @@ import {
   normalizeTicks,
   reconcileTicks,
   toggleTick,
+  vrrChangesTarget,
 } from '../src/contracts/setupSheet';
 import { STOCK_PROFILES, clampProfileForHardware, type HardwareVendor } from '../src/contracts/telemetry';
 
@@ -141,7 +142,8 @@ describe('Apply changes only the ticked rows', () => {
 
 describe('frame generation and the upscaler tick together', () => {
   const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
-  const native = current({ upscalerMode: 'native', presentMode: 'vsync' });
+  // Same FPS target as the recommendation, so only the upscaler link is in play here.
+  const native = current({ upscalerMode: 'native', presentMode: 'vsync', targetFps: rec.profile.targetFps });
 
   it('ticking frame generation while the upscaler is off ticks the upscaler too', () => {
     const rows = buildSetupSheet(native, rec, ['upscaler', 'frame-generation']);
@@ -192,6 +194,53 @@ describe('a hand-set value is never pulled in, and a value the detected GPU cann
   });
 });
 
+describe('frame generation and the FPS target change together', () => {
+  // With frame generation on, the target is the game's own rate (half the cap), so the two are one decision.
+  const detectAndApply = (state: SettingsState, bias: 'quality' | 'balanced', vrr: 'yes' | 'unsure') => {
+    const rec = recommendForHost(PROBES.rtx40, { bias, vrr });
+    const rows = buildSetupSheet(state, rec, [], 'nvidia-rtx');
+    const out = applyTicked(state, rec, defaultTicks(rows, { vrrAnswered: vrr !== 'unsure' }), [], 'nvidia-rtx');
+    return { rec, state: out.state, env: new Map(planRuntimeEnv(launchSettingsFor(out.state.profile, true, out.state.overrides)).set) };
+  };
+
+  it('while the display answer is Not sure, frame generation waits with the FPS row (no 2x at the full cap)', () => {
+    const first = detectAndApply(current(), 'quality', 'yes');
+    const second = detectAndApply(first.state, 'balanced', 'unsure');
+    expect(second.env.get('LARP_FRAME_GENERATION')).toBe(first.env.get('LARP_FRAME_GENERATION'));
+    expect(second.env.get('LARP_FRAME_RATE')).toBe(first.env.get('LARP_FRAME_RATE'));
+  });
+
+  it('while the display answer is Not sure, frame generation does not go off and leave the halved rate', () => {
+    const first = detectAndApply(current(), 'balanced', 'yes');
+    const second = detectAndApply(first.state, 'quality', 'unsure');
+    expect(second.env.get('LARP_FRAME_GENERATION')).toBe(first.env.get('LARP_FRAME_GENERATION'));
+    expect(second.env.get('LARP_FRAME_RATE')).toBe(first.env.get('LARP_FRAME_RATE'));
+  });
+
+  it('ticking frame generation ticks the FPS row; unticking the FPS row unticks frame generation', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 70 });
+    const rows = buildSetupSheet(current({ upscalerMode: 'dlss_sr', presentMode: 'vsync', targetFps: 141 }), rec, []);
+    expect(toggleTick(rows, [], 'frame-generation').sort()).toEqual(['frame-generation', 'target-fps']);
+    expect(toggleTick(rows, ['frame-generation', 'target-fps'], 'target-fps')).toEqual([]);
+  });
+
+  it('a hand-set FPS target keeps frame generation unticked', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 70 });
+    const rows = buildSetupSheet(current({ upscalerMode: 'dlss_sr', presentMode: 'vsync', targetFps: 141 }), rec, ['target-fps']);
+    expect(defaultTicks(rows)).not.toContain('frame-generation');
+  });
+});
+
+describe('the display question only matters when it changes the FPS target', () => {
+  it('a confirmed RTX card: yes and no give different targets', () => {
+    expect(vrrChangesTarget(PROBES.rtx40, 'balanced')).toBe(true);
+  });
+  it('an integrated GPU, or no probe: the safe 60 FPS either way', () => {
+    expect(vrrChangesTarget(PROBES.integrated, 'balanced')).toBe(false);
+    expect(vrrChangesTarget(PROBES.none, 'balanced')).toBe(false);
+  });
+});
+
 describe('ticks stay true while settings change under an open sheet', () => {
   it('a row the user sets by hand while the sheet is open is unticked; a row that now matches drops out', () => {
     const rec = fakeRec({ targetFps: 141, compileWorkersCap: 12, upscalerMode: 'native', presentMode: 'vsync' });
@@ -235,6 +284,12 @@ describe('every tick combination gives a setup the Runtime takes whole', () => {
           const ticked = normalizeTicks(rows, picked);
           const out = applyTicked(start, rec, ticked, [], vendor);
           const tag = `${probeName}/${startName}/${picked.join(',')}`;
+          // Frame generation and the FPS target change together when both differ.
+          const fgRow = rows.find((r) => r.id === 'frame-generation')!;
+          const fpsRow = rows.find((r) => r.id === 'target-fps')!;
+          if (!fgRow.same && !fpsRow.same) {
+            expect(ticked.includes('frame-generation'), `${tag}: FG without its FPS`).toBe(ticked.includes('target-fps'));
+          }
           // Nothing changes that the sheet did not show as ticked (by the user, or forced).
           for (const id of ids) {
             if (launchValue(id, start) !== launchValue(id, out.state)) {
