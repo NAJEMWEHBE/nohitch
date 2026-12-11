@@ -33,6 +33,12 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   NODE_VERSION: "22"
+  # SDL3.dll ships beside nohitch-runtime.exe (DualShock 4 and DualSense pads,
+  # crates/larp-hle/src/modules/gameinput/sdl.rs). Official libsdl-org build;
+  # the SHA-256 is of SDL3-<version>-win32-x64.zip and equals the digest
+  # GitHub lists for that release asset. Bump both together.
+  SDL3_VERSION: "3.4.22"
+  SDL3_ZIP_SHA256: "274a51d063f1e66dc4a529af80e52e5f9de382be3f045b84f0560d76b277f417"
 
 defaults:
   run:
@@ -219,6 +225,29 @@ jobs:
             Write-Host "Verified & staged $dll ($($sig.SignerCertificate.Subject))"
           }
 
+      # SDL's Windows DLL is not Authenticode-signed, so the pinned SHA-256 of
+      # the release zip is the check. Nothing is extracted before it matches.
+      - name: Fetch SDL ${{ env.SDL3_VERSION }} (SDL3.dll and its zlib licence)
+        run: |
+          $zipName = "SDL3-$($env:SDL3_VERSION)-win32-x64.zip"
+          $zip = Join-Path $env:RUNNER_TEMP $zipName
+          $ext = Join-Path $env:RUNNER_TEMP "sdl3-$($env:SDL3_VERSION)"
+          $redist = Join-Path $env:GITHUB_WORKSPACE 'sdl3-redist'
+          foreach ($d in @($ext, $redist)) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+          New-Item -ItemType Directory -Path $redist -Force | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/libsdl-org/SDL/releases/download/release-$($env:SDL3_VERSION)/SDL3-$($env:SDL3_VERSION)-win32-x64.zip" -OutFile $zip -UseBasicParsing
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:SDL3_ZIP_SHA256) { throw "$zipName SHA-256 is $hash, expected $($env:SDL3_ZIP_SHA256)." }
+          Write-Host "Verified $zipName SHA-256 $hash"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $ext)
+          foreach ($f in @('SDL3.dll', 'LICENSE.txt')) {
+            $src = Join-Path $ext $f
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing $f in ${zipName}" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $redist $f) -Force
+            Write-Host ("Staged {0}  sha256 {1}" -f $f, (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant())
+          }
+
       - name: Package with binary hygiene gate
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
@@ -231,6 +260,8 @@ jobs:
             -RuntimeExe target/release/larp.exe `
             -ShaderReplaceDir target/shader-replace `
             -D3D12Dir (Join-Path $env:GITHUB_WORKSPACE 'd3d12-redist') `
+            -SdlDll (Join-Path $env:GITHUB_WORKSPACE 'sdl3-redist/SDL3.dll') `
+            -SdlLicense (Join-Path $env:GITHUB_WORKSPACE 'sdl3-redist/LICENSE.txt') `
             -LicensePath LICENSE `
             -ReadmePath README.md
 
@@ -279,7 +310,7 @@ jobs:
             '',
             '| File | What it is |',
             '| --- | --- |',
-            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, DirectX 12 Agility SDK 1.620.2 (`D3D12\\`), compiled `.dxil` shader replacements, LICENSE, README, SHA256SUMS.txt |",
+            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, ``SDL3.dll`` (SDL $($env:SDL3_VERSION), zlib licence in ``licenses\``; DualShock 4 and DualSense pads), DirectX 12 Agility SDK 1.620.2 (``D3D12\``), compiled ``.dxil`` shader replacements, LICENSE, README, SHA256SUMS.txt |",
             '| `NoHitch-Control-Deck.exe` | Control Deck on its own |',
             '| `nohitch-runtime.exe` | Runtime on its own |',
             "| ``NoHitch-$v-win64.sha256.txt`` | SHA-256 of every file above |",

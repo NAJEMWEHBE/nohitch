@@ -147,6 +147,37 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// The most the title's own output size may be this run: `LARP_RESOLUTION_MAX`,
+/// one of the output size's choices by its text. The Control Deck sends the
+/// largest that fits the display, so a size saved larger than the display (4K
+/// on a 2560x1440 one, where every frame paid for 4K and was then shrunk) is
+/// held to it, while a smaller size the player chose stays.
+fn output_cap() -> Option<f64> {
+    static CAP: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let text = std::env::var("LARP_RESOLUTION_MAX").ok()?;
+        let def = SETTINGS.iter().find(|d| matches!(d.target, Target::OutputSize { .. }))?;
+        let cap = output_cap_of(def, &text);
+        if cap.is_none() {
+            tracing::warn!("settings: LARP_RESOLUTION_MAX={text} is none of the output sizes, ignored");
+        }
+        cap
+    })
+}
+
+/// `text` as one of `def`'s output sizes.
+fn output_cap_of(def: &Setting, text: &str) -> Option<f64> {
+    def.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+}
+
+/// The output size to put in place of the title's own `was`: `cap`, when
+/// `was` is larger in either side.
+fn capped(was: f64, cap: Option<f64>) -> Option<f64> {
+    let cap = cap?;
+    let ((w, h), (cw, ch)) = (size_of(was), size_of(cap));
+    (w > cw || h > ch).then_some(cap)
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -595,7 +626,23 @@ pub unsafe fn applying(block: *mut u8) {
             continue;
         };
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                o.title = Some(was);
+                if matches!(o.def.target, Target::OutputSize { .. })
+                    && let Some(v) = capped(was, output_cap())
+                {
+                    // SAFETY: as below.
+                    unsafe { put(block, o.def.target, v) };
+                    if first {
+                        ours.push(format!(
+                            "{} {} (the title's {}, larger than LARP_RESOLUTION_MAX)",
+                            o.def.key,
+                            o.number(v),
+                            o.number(was)
+                        ));
+                    }
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -804,4 +851,34 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output_def() -> &'static Setting {
+        SETTINGS.iter().find(|d| matches!(d.target, Target::OutputSize { .. })).unwrap()
+    }
+
+    #[test]
+    fn a_saved_size_larger_than_the_cap_is_held_to_it() {
+        let cap = output_cap_of(output_def(), "2560x1440");
+        assert_eq!(cap, Some(size(2560, 1440)));
+        assert_eq!(capped(size(3840, 2160), cap), Some(size(2560, 1440)));
+        // A smaller size the player chose stays, and so does the same size.
+        assert_eq!(capped(size(1920, 1080), cap), None);
+        assert_eq!(capped(size(2560, 1440), cap), None);
+        // Larger in one side only is still larger.
+        assert_eq!(capped(size(2560, 1600), cap), Some(size(2560, 1440)));
+        // No cap: the title keeps its own.
+        assert_eq!(capped(size(3840, 2160), None), None);
+    }
+
+    #[test]
+    fn the_cap_is_one_of_the_output_sizes() {
+        assert_eq!(output_cap_of(output_def(), " 1920X1080 "), Some(size(1920, 1080)));
+        assert_eq!(output_cap_of(output_def(), "3440x1440"), None);
+        assert_eq!(output_cap_of(output_def(), ""), None);
+    }
 }

@@ -1,6 +1,6 @@
 # 0003. Separate Headless Telemetry Producer From Tauri v2 Desktop Control Deck
 
-Kerosene splits runtime observability into two decoupled pieces: a zero-allocation, headless Rust `Telemetry Frame` producer inside the `Runtime` (writing atomic versioned snapshots / optional named shared memory) and a **Tauri v2 (WebView2 + Rust)** `Control Deck` desktop application that polls at 10–60 Hz only when visible and drops to 0 Hz (`MemoryUsageTargetLevel=Low` or closed) while a D3D12 title runs full-screen.
+NoHitch splits runtime observability into two decoupled pieces: a zero-allocation, headless Rust `Telemetry Frame` producer inside the `Runtime` (writing atomic versioned snapshots / optional named shared memory) and a **Tauri v2 (WebView2 + Rust)** `Control Deck` desktop application that polls at 10–60 Hz only when visible and drops to 0 Hz (`MemoryUsageTargetLevel=Low` or closed) while a D3D12 title runs full-screen.
 
 ## Considered Options
 
@@ -12,4 +12,4 @@ Kerosene splits runtime observability into two decoupled pieces: a zero-allocati
 ## Consequences
 
 - `Control Deck` never renders or shows toasts/modals while the game is foregrounded.
-- All UI-to-Runtime data flows strictly through versioned contracts (`kerosene.telemetry.v1` and `kerosene.stall.v1`), so the web UI can also run standalone with deterministic replay telemetry during development, automated tests, and visual reviews.
+- All UI-to-Runtime data flows strictly through versioned contracts (`nohitch.telemetry.v1` and `nohitch.stall.v1`), so the web UI can also run standalone with deterministic replay telemetry during development, automated tests, and visual reviews.

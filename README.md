@@ -41,6 +41,27 @@ Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.c
 | **[`nohitch-runtime.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/nohitch-runtime.exe)** | Runtime CLI on its own |
 | **[`NoHitch-1.1.0-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.sha256.txt)** | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
 
+### Controls
+
+Console titles read a controller. An Xbox controller works as it is; a PlayStation controller needs `SDL3.dll` next to `nohitch-runtime.exe` (release zips after 1.1.0 ship it; the standalone exe downloads do not). With no controller, the keyboard and mouse play as one: click the game window first, then press **Enter** to confirm (or click a menu item).
+
+The layout is `bindings.ini` next to `nohitch-runtime.exe` (in release zips after 1.1.0); the Control Deck sends it at launch (`LARP_MNK_BINDINGS`) and lists it under **Controls**. Edit the file to change a key, or delete it to turn mouse and keyboard off.
+
+| Controller | Keyboard and mouse |
+|---|---|
+| Move | W A S D |
+| Camera | Mouse |
+| A (confirm) | Enter or Space |
+| B (back) | Backspace or Ctrl |
+| X / Y | R / F |
+| Left / right bumper | Q / E |
+| Left / right trigger (aim / fire) | Right click / Left click |
+| Left / right stick click | Shift / Middle click |
+| Menu / View | Esc / Tab |
+| D-pad | Arrow keys |
+
+The game starts borderless over your display when the display has the picture's 16:9 shape (otherwise in a window, so the picture is not stretched). **Alt+Enter** switches it to a window and back; set `LARP_BORDERLESS=off` to start in a window.
+
 ---
 
 ## What the Code Does
@@ -165,6 +186,10 @@ NoHitch borrows working habits from these open-source graphics and compatibility
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors — original base of the compatibility runtime (GPL-3.0-or-later).
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (GPL-2.0-only) — used upstream as a behavioral reference; fixes were written anew in VIctory's code.
 - **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and contributors (GPL-3.0) — upstream source of mouse/keyboard bindings and 1:1 look hooks (`v2026.12.04.01`).
+
+## Third-Party Components
+
+- **[SDL](https://www.libsdl.org/)** (Simple DirectMedia Layer) 3 by Sam Lantinga and contributors, zlib licence. `nohitch-runtime.exe` loads `SDL3.dll` from its own folder to read DualShock 4 and DualSense pads. Release zips after 1.1.0 ship the official Windows x64 `SDL3.dll` there, with its licence as `licenses/SDL3-LICENSE.txt`; the pinned version and SHA-256 are in `.github/workflows/release.yml`.
 
 ---
 

@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- Mouse and keyboard work out of the box. Menus ignored clicks because the Runtime turns mouse and keyboard on only when `LARP_MNK_BINDINGS` names a layout file, and none shipped. The zip now carries `bindings.ini` (W A S D to move, the mouse for the camera, clicks on menus, Enter for A, Esc for Menu) next to `nohitch-runtime.exe`, and the Control Deck sends it at launch unless you name your own layout in `LARP_MNK_BINDINGS`. The Deck lists the keys under **Controls**, and the README has the same table.
+
+- The title no longer renders at 4K on a smaller display. Its settings file can hold 3840x2160 on a 2560x1440 display, so every frame paid for 4K and was then shrunk. The Control Deck now sends `LARP_RESOLUTION_MAX`, the largest of the title's five sizes that fits your main display, and the Runtime holds a saved size larger than that to it; a smaller size you chose stays. Setting `LARP_RESOLUTION` or `LARP_RESOLUTION_MAX` yourself turns this off.
+
+- The game starts borderless over its monitor instead of in a window whose title bar and edges push part of the picture off screen, when the monitor has the picture's shape (a 21:9 or 16:10 monitor keeps the window, since borderless would stretch the picture). Alt+Enter still switches between the two; `LARP_BORDERLESS=off` starts in a window.
+
+- A `bindings.ini` saved as "UTF-8 with BOM" (Notepad's choice) no longer turns mouse and keyboard off: the Runtime read the byte-order mark as part of the first line and refused the file.
+
+- PlayStation pads (DualShock 4 and DualSense) work from the release zip: it now ships `SDL3.dll` (official SDL 3.4.22 Windows x64 build, zlib licence in `licenses/SDL3-LICENSE.txt`) beside `nohitch-runtime.exe`. Before, the Runtime found no `SDL3.dll` and read pads through XInput only, which sees neither. `tools/package-nohitch.ps1` takes `-SdlDll` (and `-SdlLicense`) and refuses to package without an x64 `SDL3.dll`; the release workflow downloads the pinned SDL zip and checks its SHA-256 first.
+
 ## [1.1.0] - 2026-12-11
 
 ### Fixed

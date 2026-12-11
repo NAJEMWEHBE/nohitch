@@ -27,6 +27,15 @@ export const DECK_RUNTIME_VARS = [
   'LARP_COMMIT_RESERVE_GB',
 ] as const;
 
+/**
+ * The variables the backend's launcher adds beside the settings, from what it
+ * finds at launch (shown in the launch preview as placeholders).
+ */
+export const LAUNCHER_EXTRAS = [
+  'LARP_MNK_BINDINGS=<bindings.ini next to nohitch-runtime.exe, when it is there>',
+  'LARP_RESOLUTION_MAX=<largest output size that fits your main display>',
+] as const;
+
 /** The Runtime's limits for the values the Deck sends. */
 const MAX_PIPELINE_WORKERS = 24;
 const MAX_FRAME_RATE = 1000;

@@ -10,6 +10,7 @@ import {
 import {
   DRED_MODE_ALWAYS_ON,
   DRED_MODE_DEFAULT,
+  LAUNCHER_EXTRAS,
   PREWARM_MODE_DEFAULT,
   RUNTIME_WIRED_CATALOG_IDS,
   UPSCALER_QUALITY_DEFAULT,
@@ -234,6 +235,7 @@ export function ProfilesPanel({
     'nohitch-runtime.exe run "<your title .exe>" --execute',
     'NOHITCH_STATE_DIR=<Control Deck state folder>',
     ...envPlan.set.map(([k, v]) => `${k}=${v}`),
+    ...LAUNCHER_EXTRAS,
   ];
   const unwiredFields = listUnwiredProfileFields();
   const groups = ['All', ...Array.from(new Set(DEFAULT_SETTINGS_CATALOG.map((s) => s.group)))];

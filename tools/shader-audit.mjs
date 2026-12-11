@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Kerosene Shader Replacement & Precision Guard Auditor.
+ * NoHitch Shader Replacement & Precision Guard Auditor.
  * Verifies shaders/replace/*.hlsl for:
  *  1. RGB9E5 Precision Guard preservation — checks EVERY float bias-pack line in RGB9E5 blocks
  *     (catches partial strips, not only full-file strips!)
