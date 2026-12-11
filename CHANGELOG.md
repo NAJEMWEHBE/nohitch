@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- DLSS now uses NVIDIA's default preset for each mode: K at DLAA, Quality and Balanced, M at Performance, L at Ultra Performance. Before, it asked for preset M (NVIDIA's Performance model) in every mode, so the default Quality setting ran the Performance model. `LARP_DLSS_PRESET` still forces one preset for every mode; `LARP_DLSS_PRESET=M` gives the old picture. Whether this changes the stair-stepped lit edges reported with DLSS is not measured yet (no game run behind this change).
+- The log now warns once if the title asks for a history reset on 30 upscaler dispatches in a row. With a reset every frame, DLSS or FSR keeps no history, and edges alias and flicker.
+
 - Mouse and keyboard work out of the box. Menus ignored clicks because the Runtime turns mouse and keyboard on only when `LARP_MNK_BINDINGS` names a layout file, and none shipped. The zip now carries `bindings.ini` (W A S D to move, the mouse for the camera, clicks on menus, Enter for A, Esc for Menu) next to `nohitch-runtime.exe`, and the Control Deck sends it at launch unless you name your own layout in `LARP_MNK_BINDINGS`. The Deck lists the keys under **Controls**, and the README has the same table.
 
 - The title's output size is held to what fits your display. Its saved settings can hold 3840x2160 on a 2560x1440 display, which sizes its output and the targets made from it at 4K (the frame cost of that is not measured; the interface plane stays at 3840x2160 either way). The Control Deck now sends `LARP_RESOLUTION_MAX`, the largest of the title's five sizes that fits your main display, and the Runtime holds a saved size larger than that to it; a smaller size you chose stays. Setting `LARP_RESOLUTION` or `LARP_RESOLUTION_MAX` yourself turns this off.
@@ -20,6 +23,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - A `bindings.ini` saved as "UTF-8 with BOM" (Notepad's choice) no longer turns mouse and keyboard off: the Runtime read the byte-order mark as part of the first line and refused the file.
 
 - PlayStation pads (DualShock 4 and DualSense) work from the release zip: it now ships `SDL3.dll` (official SDL 3.4.22 Windows x64 build, zlib licence in `licenses/SDL3-LICENSE.txt`) beside `nohitch-runtime.exe`. Before, the Runtime found no `SDL3.dll` and read pads through XInput only, which sees neither. `tools/package-nohitch.ps1` takes `-SdlDll` (and `-SdlLicense`) and refuses to package without an x64 `SDL3.dll`; the release workflow downloads the pinned SDL zip and checks its SHA-256 first.
+
+### Added
+
+- Variables to A/B test how the title's FidelityFX values reach DLSS, read at start. Unset, each value is passed as NVIDIA's and AMD's documents give it, and every value was checked against both: `LARP_DLSS_JITTER_SIGN` (a factor on the jitter, one for both axes or `x,y`, e.g. `-1,1`; `LARP_DLSS_JITTER=negate` still works and means `-1`), `LARP_DLSS_MV_SCALE` (factors on the motion-vector scale, e.g. `1,-1`), `LARP_DLSS_MV_JITTERED=on|off`, `LARP_DLSS_AUTO_EXPOSURE=on|off` and `LARP_DLSS_RESET=off`. The start line names the ones that are set. `LARP_DLSS_PRESET` takes only the presets DLSS still runs (E, F, J, K, L, M, or their numbers); any other value is refused with a warning and each mode keeps its default.
 
 ## [1.1.0] - 2026-12-11
 
