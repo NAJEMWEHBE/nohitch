@@ -117,6 +117,53 @@ pub fn includes(source: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `source` followed by the text of every file it includes, directly or
+/// through another include, each once (a cycle ends where it repeats);
+/// `read` gives a file's text by its included name, `None` for one that is
+/// not a source's (the slots header, which names every slot).
+pub fn with_includes(source: &str, read: impl Fn(&str) -> Option<String>) -> String {
+    let mut all = source.to_owned();
+    let mut seen: Vec<String> = Vec::new();
+    let mut queue: Vec<String> = includes(source).into_iter().map(str::to_owned).collect();
+    while let Some(name) = queue.pop() {
+        if seen.contains(&name) {
+            continue;
+        }
+        if let Some(text) = read(&name) {
+            queue.extend(includes(&text).into_iter().map(str::to_owned));
+            all.push('\n');
+            all.push_str(&text);
+        }
+        seen.push(name);
+    }
+    all
+}
+
+/// The files of the output folder (`outputs`, by name) the build made from
+/// a source no longer in `sources` (the names in `shaders/replace`): the
+/// layer would still load them. Only names the build gives, `<16 hex
+/// digits>.<stage>.<dxil|slots|views|interface>`; anything else is left.
+#[allow(dead_code)]
+pub fn stale_outputs<'a>(sources: &[&str], outputs: &[&'a str]) -> Vec<&'a str> {
+    orphaned_outputs(outputs, sources)
+}
+
+/// What the compiled outputs depend on besides their sources: the
+/// compiler `dxc` (its path, and the size and time of it and of
+/// `dxcompiler.dll` beside it, which does the compiling) and its `flags`.
+/// When it changes every replacement is compiled again.
+pub fn compiler_stamp(dxc: &Path, flags: &[&str]) -> String {
+    let file = |path: &Path| match std::fs::metadata(path) {
+        Ok(m) => {
+            let time = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            format!("{} {} {:?}\n", path.display(), m.len(), time)
+        }
+        Err(_) => format!("{} -\n", path.display()),
+    };
+    let library = dxc.with_file_name("dxcompiler.dll");
+    format!("{}{}flags {}\n", file(dxc), file(&library), flags.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +218,45 @@ mod tests {
     }
 
     #[test]
+    fn the_note_sees_slots_in_nested_includes() {
+        let files = |name: &str| match name {
+            "a.hlsli" => Some("#include \"b.hlsli\"\n".to_owned()),
+            "b.hlsli" => Some("#include \"a.hlsli\"\nx = ResourceDescriptorHeap[NOHITCH_NULL_SLOT];\n".to_owned()),
+            _ => None,
+        };
+        let all = with_includes("#include \"a.hlsli\"\n#include \"nohitch_slots.hlsli\"\n", files);
+        assert_eq!(nv_slot_note(&all).as_deref(), Some("999999\n"));
+        // Each file once, cycles included.
+        assert_eq!(all.matches("ResourceDescriptorHeap").count(), 1);
+    }
+
+    #[test]
+    fn outputs_without_their_source_are_stale() {
+        let sources = ["0123456789abcdef.compute.hlsl", "0123456789abcdef.compute.views", "trace.hlsli", "README.md"];
+        let outputs = [
+            "0123456789abcdef.compute.dxil",
+            "0123456789abcdef.compute.slots",
+            "0123456789abcdef.compute.views",
+            "0123456789abcdef.compute.interface",
+            "fedcba9876543210.pixel.dxil",
+            "fedcba9876543210.pixel.slots",
+            "fedcba9876543210.pixel.views",
+            "fedcba9876543210.pixel.dxil.123-0.part",
+            "notes.txt",
+            "FEDCBA9876543210.pixel.dxil",
+        ];
+        assert_eq!(
+            stale_outputs(&sources, &outputs),
+            [
+                "0123456789abcdef.compute.interface",
+                "fedcba9876543210.pixel.dxil",
+                "fedcba9876543210.pixel.slots",
+                "fedcba9876543210.pixel.views",
+            ]
+        );
+    }
+
+    #[test]
     fn outputs_whose_source_is_gone_are_orphans() {
         let sources = ["0123456789abcdef.compute.hlsl", "0123456789abcdef.compute.views", "1111111111111111.pixel.hlsl"];
         let outputs = [
@@ -199,6 +285,24 @@ mod tests {
                 "1111111111111111.pixel.views",
             ]
         );
+    }
+
+    #[test]
+    fn the_compiler_stamp_follows_the_compiler_and_its_flags() {
+        let dir = std::env::temp_dir().join(format!("larp-stamp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dxc = dir.join("dxc.exe");
+        std::fs::write(&dxc, b"one").unwrap();
+        let first = compiler_stamp(&dxc, &["-O3"]);
+        assert_eq!(compiler_stamp(&dxc, &["-O3"]), first);
+        assert_ne!(compiler_stamp(&dxc, &["-O2"]), first);
+        std::fs::write(&dxc, b"other build").unwrap();
+        assert_ne!(compiler_stamp(&dxc, &["-O3"]), first);
+        // The compiler's library beside it counts too.
+        let second = compiler_stamp(&dxc, &["-O3"]);
+        std::fs::write(dir.join("dxcompiler.dll"), b"lib").unwrap();
+        assert_ne!(compiler_stamp(&dxc, &["-O3"]), second);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
