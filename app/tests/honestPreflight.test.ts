@@ -7,20 +7,21 @@ import { STOCK_PROFILES, clampProfileForHardware, classifyStall, type HardwareVe
 import { evaluatePreflightChecks } from '../src/services/telemetryFeed';
 
 // Words that claim a setting the Runtime does not read yet is in force.
-const UNWIRED_CLAIMS = /QPC|Reflex|VRAM|commit reserve|Commit Budget|Precision Guard|heap|PSO queue|enforced/i;
+const UNWIRED_CLAIMS = /QPC|Reflex|VRAM|Commit Budget|Precision Guard|heap|PSO queue|enforced/i;
 const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
 
 const check = (id: string, ...args: Parameters<typeof evaluatePreflightChecks>) =>
   evaluatePreflightChecks(...args).checks.find((c) => c.id === id)!;
 
 describe('Preflight only lets settings the Runtime reads move the verdict', () => {
-  it('a low commit reserve is labelled Not wired yet and does not lower the verdict', () => {
+  it('commit reserve and compile workers report their wired Runtime variables', () => {
     const p = { ...STOCK_PROFILES[0], commitReserveGb: 2 };
     const out = evaluatePreflightChecks(85, 0, p, 'nvidia-rtx', false, null);
     expect(out.verdict).toBe('READY');
     const c = out.checks.find((x) => x.id === 'commit-headroom')!;
-    expect(c.detail).toContain(NOT_WIRED_LABEL);
+    expect(c.detail).not.toContain(NOT_WIRED_LABEL);
     expect(c.detail).not.toMatch(/enforced/i);
+    expect(c.detail).toMatch(/LARP_COMMIT_RESERVE_GB/);
     expect(c.detail).toMatch(/LARP_PIPELINE_WORKERS/);
     expect(c.action).toBeUndefined();
   });
