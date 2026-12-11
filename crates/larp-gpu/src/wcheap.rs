@@ -650,6 +650,24 @@ fn open() -> std::sync::MutexGuard<'static, BTreeMap<usize, Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// An unlock of mode `mode` at `ptr` in the open write locks `open`:
+/// whether it closed the last lock opened there (`None` if none was seen
+/// open).
+fn closed(open: &mut BTreeMap<usize, Open>, ptr: usize, mode: u8) -> Option<bool> {
+    // A read lock is not noted open ([`locked`]): its unlock takes nothing
+    // off, or it would close a write lock still open at the same pointer.
+    if mode == 1 {
+        return None;
+    }
+    let entry = open.get_mut(&ptr)?;
+    entry.openers -= 1;
+    let last = entry.openers == 0;
+    if last {
+        open.remove(&ptr);
+    }
+    Some(last)
+}
+
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
 /// but read) over the heap ends what is final there before the title has
 /// its pointer, and is noted open.
@@ -776,20 +794,7 @@ pub fn unlocking(lock: Lock) {
     if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
         return;
     }
-    let seen = {
-        let mut open = open();
-        match open.get_mut(&lock.ptr) {
-            None => None,
-            Some(entry) => {
-                entry.openers -= 1;
-                let last = entry.openers == 0;
-                if last {
-                    open.remove(&lock.ptr);
-                }
-                Some(last)
-            }
-        }
-    };
+    let seen = closed(&mut open(), lock.ptr, lock.mode);
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
@@ -1566,5 +1571,23 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod closed_tests {
+    use super::{BTreeMap, Open, closed};
+
+    #[test]
+    fn a_read_unlock_leaves_an_open_write_lock_open() {
+        let mut open = BTreeMap::new();
+        // A write lock opened at 0x1000 (a read lock there is not noted).
+        open.insert(0x1000, Open { end: 0x2000, openers: 1 });
+        assert_eq!(closed(&mut open, 0x1000, 1), None);
+        assert_eq!(open.get(&0x1000).map(|o| o.openers), Some(1));
+        // The write lock's own unlock closes it.
+        assert_eq!(closed(&mut open, 0x1000, 0), Some(true));
+        assert!(open.is_empty());
+        assert_eq!(closed(&mut open, 0x1000, 0), None);
     }
 }
