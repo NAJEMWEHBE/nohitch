@@ -55,6 +55,16 @@ enum Const {
     Aggregate(Vec<u32>),
 }
 
+/// Simplified operand view for test assertions on emitted `dx.op.*` calls.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CallArg {
+    Int(i64),
+    Float(f32),
+    Undef,
+    Dynamic,
+}
+
 /// LLVM binary opcodes (the same codes serve the float forms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bin {
@@ -709,6 +719,57 @@ impl Module {
             }
         }
         (rpo, preds, idom)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extracts_of_func(&self, func_name: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for inst in &self.insts {
+            if let Op::Extract(V::Inst(src), idx) = inst.op
+                && let Op::Call(f, _) = &self.insts[src as usize].op
+                && self.funcs[*f as usize].name == func_name
+            {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn resolve_call_arg(&self, v: V) -> CallArg {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(x) => CallArg::Int(x),
+                Const::Float(bits) => CallArg::Float(f32::from_bits(bits)),
+                Const::Undef => CallArg::Undef,
+                Const::Aggregate(_) => CallArg::Dynamic,
+            },
+            V::Inst(id) => {
+                let inst = &self.insts[id as usize];
+                if let Op::Cast(Cast::Bitcast, inner) = inst.op
+                    && self.types[inst.ty.0 as usize] == TypeDef::Float
+                    && let Some(bits) = self.int_value(inner)
+                {
+                    CallArg::Float(f32::from_bits(bits as u32))
+                } else {
+                    CallArg::Dynamic
+                }
+            }
+            _ => CallArg::Dynamic,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn all_calls(&self) -> Vec<(String, Vec<CallArg>)> {
+        let mut out = Vec::new();
+        for inst in &self.insts {
+            if let Op::Call(f, args) = &inst.op {
+                let name = self.funcs[*f as usize].name.clone();
+                let resolved = args.iter().map(|&a| self.resolve_call_arg(a)).collect();
+                out.push((name, resolved));
+            }
+        }
+        out
     }
 
     pub fn write(&self) -> Vec<u8> {
