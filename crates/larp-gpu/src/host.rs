@@ -1868,6 +1868,25 @@ fn held_place(copy: usize, fed: bool) -> usize {
     if fed { HELD_LATELY } else { (copy >> 6) % HELD_LATELY }
 }
 
+/// Per-list GPU-write epoch counter, incremented whenever `Shadow::gpu_writes`
+/// records a shader or on-card write into a shadow copy on the list.
+#[derive(Default)]
+pub(crate) struct GpuWriteEpoch(std::sync::atomic::AtomicU64);
+
+impl GpuWriteEpoch {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    pub(crate) fn note(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -1976,7 +1995,7 @@ pub(crate) struct HostList {
     refresh_epoch: std::sync::atomic::AtomicU64,
     /// Moved wherever a GPU write into a shadow copy (`Shadow::gpu_writes`,
     /// including on-card copies such as `copy_owned`) is recorded on this list.
-    gpu_write_epoch: std::sync::atomic::AtomicU64,
+    gpu_write_epoch: GpuWriteEpoch,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -6501,7 +6520,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
-                gpu_write_epoch: std::sync::atomic::AtomicU64::new(0),
+                gpu_write_epoch: GpuWriteEpoch::new(),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11417,12 +11436,12 @@ impl HostList {
     /// Notes that a GPU write (shader UAV write or on-card copy such as
     /// `list::copy_owned`) modified a shadow copy on this list.
     pub(crate) fn note_gpu_write(&self) {
-        self.gpu_write_epoch.fetch_add(1, Ordering::Relaxed);
+        self.gpu_write_epoch.note();
     }
 
     /// How many GPU writes into shadow copies this list has recorded so far.
     pub(crate) fn gpu_write_epoch(&self) -> u64 {
-        self.gpu_write_epoch.load(Ordering::Relaxed)
+        self.gpu_write_epoch.get()
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of

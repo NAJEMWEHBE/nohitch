@@ -1616,7 +1616,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }
-        // The only writes into the title's persistent tables.
+        // Descriptor copies into the title's persistent tables (direct view
+        // writes notify `tablefill::written` from `write_words`).
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }
