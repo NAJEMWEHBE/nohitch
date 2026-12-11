@@ -177,7 +177,11 @@ describe('a hand-set value is never pulled in, and a value the detected GPU cann
     const start = current({ upscalerMode: 'dlss_sr', presentMode: 'vsync' });
     const rows = buildSetupSheet(start, amd, ['upscaler'], 'nvidia-rtx');
     const up = rows.find((r) => r.id === 'upscaler')!;
-    expect(up.forced).toMatch(/AMD/);
+    expect(up.forced).toBe('This AMD card cannot run DLSS, so Apply changes it either way.');
+    const fg = buildSetupSheet(current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' }), amd, [], 'nvidia-rtx').find((r) => r.id === 'frame-generation')!;
+    expect(fg.forced).toBe('This AMD card cannot run DLSS Frame Generation, so Apply changes it either way.');
+    const rr = buildSetupSheet(current({ upscalerMode: 'dlss_rr' }), amd, [], 'nvidia-rtx').find((r) => r.id === 'upscaler')!;
+    expect(rr.forced).toBe('This AMD card cannot run DLSS Ray Reconstruction, so Apply changes it either way.');
     expect(defaultTicks(rows)).toContain('upscaler');
     expect(toggleTick(rows, defaultTicks(rows), 'upscaler')).toContain('upscaler');
     const out = applyTicked(start, amd, ['target-fps'], ['upscaler'], 'nvidia-rtx');

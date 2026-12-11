@@ -923,9 +923,8 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
     deltas,
     // The lows the gates judged: the Runtime's own figures when a capture was too short.
     lows: {
-      source: baseLows.runtime || candLows.runtime ? 'runtime' : 'capframex',
-      baseline: { low1Fps: baseLows.shown1, low01Fps: baseLows.shown01 },
-      candidate: { low1Fps: candLows.shown1, low01Fps: candLows.shown01 },
+      baseline: { source: baseLows.runtime ? 'runtime' : 'capframex', low1Fps: baseLows.shown1, low01Fps: baseLows.shown01 },
+      candidate: { source: candLows.runtime ? 'runtime' : 'capframex', low1Fps: candLows.shown1, low01Fps: candLows.shown01 },
     },
     gates,
     failures,
@@ -1005,13 +1004,17 @@ export function formatMarkdownScorecard(report) {
     lines.push(`| Mean FPS | ${fmtVal(bm.meanFps, 'FPS')} | ${fmtVal(cm.meanFps, 'FPS')} | ${fmtDelta(d.meanFps, 'FPS')} |`);
     // Show the lows the gates judged, so each row's values match its delta.
     const lows = report.lows ?? {
-      source: 'capframex',
-      baseline: { low1Fps: bm.low1Fps, low01Fps: bm.low01Fps },
-      candidate: { low1Fps: cm.low1Fps, low01Fps: cm.low01Fps },
+      baseline: { source: 'capframex', low1Fps: bm.low1Fps, low01Fps: bm.low01Fps },
+      candidate: { source: 'capframex', low1Fps: cm.low1Fps, low01Fps: cm.low01Fps },
     };
-    const lowsLabel = lows.source === 'runtime' ? "the Runtime's own" : 'CapFrameX integral';
-    lines.push(`| 1% Low FPS (${lowsLabel}) | ${fmtVal(lows.baseline.low1Fps, 'FPS')} | ${fmtVal(lows.candidate.low1Fps, 'FPS')} | ${fmtDelta(d.low1Fps, 'FPS')} |`);
-    lines.push(`| 0.1% Low FPS (${lowsLabel}) | ${fmtVal(lows.baseline.low01Fps, 'FPS')} | ${fmtVal(lows.candidate.low01Fps, 'FPS')} | ${fmtDelta(d.low01Fps, 'FPS')} |`);
+    const sourceWords = (s) => (s === 'runtime' ? "the Runtime's own" : 'CapFrameX integral');
+    // One source: named once in the metric. Mixed: each value names its own.
+    const mixed = lows.baseline.source !== lows.candidate.source;
+    const lowsLabel = mixed ? '' : ` (${sourceWords(lows.baseline.source)})`;
+    const cell = (side, key) =>
+      fmtVal(side[key], 'FPS') + (mixed ? ` (${sourceWords(side.source)})` : '');
+    lines.push(`| 1% Low FPS${lowsLabel} | ${cell(lows.baseline, 'low1Fps')} | ${cell(lows.candidate, 'low1Fps')} | ${fmtDelta(d.low1Fps, 'FPS')} |`);
+    lines.push(`| 0.1% Low FPS${lowsLabel} | ${cell(lows.baseline, 'low01Fps')} | ${cell(lows.candidate, 'low01Fps')} | ${fmtDelta(d.low01Fps, 'FPS')} |`);
     lines.push(`| Median Frametime | ${fmtVal(bm.medianFrametimeMs, 'ms')} | ${fmtVal(cm.medianFrametimeMs, 'ms')} | ${fmtDelta(d.medianFrametimeMs, 'ms')} |`);
     lines.push(`| P95 Pacing Jitter | ${fmtVal(bm.p95PacingJitterMs, 'ms')} | ${fmtVal(cm.p95PacingJitterMs, 'ms')} | ${fmtDelta(d.p95PacingJitterMs, 'ms')} |`);
     lines.push(`| Stall Count (>${bm.stallThresholdMs} ms) | ${fmtVal(bm.stallCount)} | ${fmtVal(cm.stallCount)} | ${fmtDelta(d.stallCount)} |`);
