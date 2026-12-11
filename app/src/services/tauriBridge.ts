@@ -7,6 +7,7 @@ import {
   type TelemetryEnvelope,
 } from '../contracts/runtimeFeed';
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
+import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -165,6 +166,30 @@ export async function clearDerivedShaderCache(dirs: ClearCacheDirs = {}): Promis
     return describeClearCacheResult(result);
   } catch (err) {
     return `Cache clear refused: ${String(err)}`;
+  }
+}
+
+/** Whether NVIDIA's frame generation files are in place; null outside the desktop app or on failure. */
+export async function getNvidiaFrameGenStatus(): Promise<NvidiaFilesStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<NvidiaFilesStatus>('nvidia_frame_gen_status');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Downloads NVIDIA's frame generation files from NVIDIA's own release, checks the pinned
+ * SHA-256 and places them where the Runtime looks. Call only on the user's click, after
+ * showing the size. Throws the backend's plain-English reason on failure.
+ */
+export async function getNvidiaFrameGenFiles(): Promise<NvidiaFilesStatus> {
+  if (!isTauriDesktop()) throw new Error('Downloading works only in the NoHitch Control Deck desktop app.');
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<NvidiaFilesStatus>('get_nvidia_frame_gen_files');
+  } catch (err) {
+    throw new Error(String(err));
   }
 }
 

@@ -17,6 +17,71 @@ import {
   type SheetRow,
 } from '../contracts/setupSheet';
 import type { HardwareVendor } from '../contracts/telemetry';
+import {
+  NVIDIA_LICENCE_URL,
+  STREAMLINE_VERSION,
+  STREAMLINE_ZIP_BYTES,
+  describeNvidiaFiles,
+  downloadSizeText,
+  nvidiaFilesButton,
+  type NvidiaFilesStatus,
+} from '../contracts/nvidiaFiles';
+
+type NvidiaPhase = 'idle' | 'confirm' | 'downloading';
+
+/**
+ * NVIDIA's frame generation files: what is there, and the download, which starts only after
+ * the user has seen its size and source and pressed Download.
+ */
+function NvidiaFilesBox(props: {
+  status: NvidiaFilesStatus | null;
+  /** An RTX 40 or 50: the files bring DLSS frame generation too, not only the DLSS upscaler. */
+  frameGenCard: boolean;
+  phase: NvidiaPhase;
+  error: string | null;
+  onAsk: () => void;
+  onDownload: () => void;
+  onCancel: () => void;
+}) {
+  const size = downloadSizeText(STREAMLINE_ZIP_BYTES);
+  return (
+    <div className="kd-subtitle" role="group" aria-label="NVIDIA's files" style={{ marginBottom: 12 }}>
+      <div>{describeNvidiaFiles(props.status, props.frameGenCard)}</div>
+      {!props.status?.ready && props.phase === 'idle' && (
+        <button type="button" className="kd-key" style={{ marginTop: 8 }} onClick={props.onAsk}>
+          {nvidiaFilesButton(props.frameGenCard)} ({size})
+        </button>
+      )}
+      {props.phase === 'confirm' && (
+        <div style={{ marginTop: 8 }}>
+          <div>
+            Download {size} from NVIDIA's own GitHub release (Streamline {STREAMLINE_VERSION})? The files come under{' '}
+            <a href={NVIDIA_LICENCE_URL} target="_blank" rel="noreferrer">
+              NVIDIA's licence
+            </a>
+            , are checked against a pinned SHA-256, and stay on this PC.
+          </div>
+          <button type="button" className="kd-key" style={{ marginTop: 8, marginRight: 8 }} onClick={props.onDownload}>
+            Download {size}
+          </button>
+          <button type="button" className="kd-key is-muted" style={{ marginTop: 8 }} onClick={props.onCancel}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {props.phase === 'downloading' && (
+        <div role="status" style={{ marginTop: 8 }}>
+          Downloading {size} from NVIDIA…
+        </div>
+      )}
+      {props.error && (
+        <div role="alert" style={{ marginTop: 8 }}>
+          {props.error}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const BIAS_CHOICES: ReadonlyArray<[AutoDetectBias, string]> = [
   ['performance', 'Performance'],
@@ -213,6 +278,10 @@ export interface AutoDetectPanelProps {
   onApply: (result: ApplyResult) => void;
   /** Start detecting as soon as the panel shows (the Detect key on the Compact Play deck). */
   autoStart?: boolean;
+  /** Whether NVIDIA's frame generation files are in place; read with each detect. */
+  nvidiaStatus?: () => Promise<NvidiaFilesStatus | null>;
+  /** Downloads NVIDIA's frame generation files (only ever on the user's click). */
+  getNvidiaFiles?: () => Promise<NvidiaFilesStatus>;
 }
 
 type Phase = 'idle' | 'detecting' | 'sheet';
@@ -227,8 +296,15 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   // Rows the user ticked on purpose; unticking another row never releases these.
   const [picks, setPicks] = useState<LaunchSettingId[]>([]);
   const [resultLine, setResultLine] = useState<string | null>(null);
+  const [nvidia, setNvidia] = useState<NvidiaFilesStatus | null>(null);
+  const [nvidiaPhase, setNvidiaPhase] = useState<NvidiaPhase>('idle');
+  const [nvidiaError, setNvidiaError] = useState<string | null>(null);
+  const nvidiaFrameGenFiles = nvidia?.ready === true;
 
-  const rec = useMemo(() => recommendForHost(probe, { bias, vrr }), [probe, bias, vrr]);
+  const rec = useMemo(
+    () => recommendForHost(probe, { bias, vrr, nvidiaFrameGenFiles }),
+    [probe, bias, vrr, nvidiaFrameGenFiles]
+  );
   const rows = useMemo(
     () => buildSetupSheet(props.current, rec, props.touched, props.vendor),
     [props.current, rec, props.touched, props.vendor]
@@ -264,9 +340,11 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
       setPhase('detecting');
       setResultLine(null);
       const found = await props.detectProbe();
+      const files = props.nvidiaStatus ? await props.nvidiaStatus() : null;
       setProbe(found);
+      setNvidia(files);
       props.onDetected(found);
-      const next = recommendForHost(found, { bias, vrr });
+      const next = recommendForHost(found, { bias, vrr, nvidiaFrameGenFiles: files?.ready === true });
       setPicks([]);
       setTicked(
         defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
@@ -289,13 +367,35 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   const reaim = (nextBias: AutoDetectBias, nextVrr: VrrAnswer) => {
     setBias(nextBias);
     setVrr(nextVrr);
-    const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr });
+    const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr, nvidiaFrameGenFiles });
     setPicks([]);
     setTicked(
       defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
         vrrAnswered: nextVrr !== 'unsure' || !vrrChangesTarget(probe, nextBias),
       })
     );
+  };
+
+  // NVIDIA's files arrived: DLSS frame generation is now on offer, and its ticks start fresh.
+  const downloadNvidia = async () => {
+    if (!props.getNvidiaFiles) return;
+    setNvidiaPhase('downloading');
+    setNvidiaError(null);
+    try {
+      const status = await props.getNvidiaFiles();
+      setNvidia(status);
+      const next = recommendForHost(probe, { bias, vrr, nvidiaFrameGenFiles: status.ready });
+      setPicks([]);
+      setTicked(
+        defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+          vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(probe, bias),
+        })
+      );
+    } catch (err) {
+      setNvidiaError(`NVIDIA's files were not installed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setNvidiaPhase('idle');
+    }
   };
 
   return (
@@ -316,6 +416,17 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
       </div>
       {(phase === 'sheet' || resultLine) && (
         <div className="kd-panel-body">
+          {phase === 'sheet' && rec.vendor === 'nvidia-rtx' && props.getNvidiaFiles && (
+            <NvidiaFilesBox
+              status={nvidia}
+              frameGenCard={rec.dlssFrameGenCard}
+              phase={nvidiaPhase}
+              error={nvidiaError}
+              onAsk={() => setNvidiaPhase('confirm')}
+              onDownload={() => void downloadNvidia()}
+              onCancel={() => setNvidiaPhase('idle')}
+            />
+          )}
           {phase === 'sheet' ? (
             <SetupSheetView
               hardwareSummary={rec.hardwareSummary}

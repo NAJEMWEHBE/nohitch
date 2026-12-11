@@ -65,7 +65,16 @@ export interface AutoDetectOptions {
   ramGb?: number;
   bias?: AutoDetectBias;
   vrr?: VrrAnswer;
+  /**
+   * NVIDIA's frame generation files are in place (the backend's `nvidia_frame_gen_status`).
+   * Without them an RTX card gets the FSR upscaler instead of DLSS (the DLSS model is one of
+   * the files), and an RTX 40 or 50 card FSR's frame generation instead of DLSS's.
+   */
+  nvidiaFrameGenFiles?: boolean;
 }
+
+/** FSR generates one picture to each of the title's frames (2x). */
+const FSR_MULTIPLIER = 2;
 
 /** One reason line per setting, always in this order, each starting "<label>: ". */
 export const AUTO_DETECT_REASON_LABELS = [
@@ -95,6 +104,11 @@ const REASON_ORDER: readonly AutoDetectSettingId[] = [
 
 export interface AutoDetectResult {
   vendor: AutoDetectVendor;
+  /**
+   * The card can run DLSS Frame Generation (an NVIDIA RTX 40 or 50). NVIDIA's files bring
+   * it DLSS frame generation and the DLSS upscaler; an older RTX card gains the upscaler only.
+   */
+  dlssFrameGenCard: boolean;
   hardwareSummary: string;
   profile: TuningProfile;
   overrides: { 'upscaler-quality': UpscalerQuality; 'shader-prewarm': PrewarmModeOption; 'dred-mode': 'Off' };
@@ -204,13 +218,35 @@ export function recommendForHost(
 
   // ---- Wired settings ----
   const vendor: AutoDetectVendor = fallback ? 'unknown' : (VENDOR_KEY[t.vendor] ?? 'unknown');
-  const upscalerMode = fallback ? 'native' : mapUpscaler(t);
+  const nvidiaFiles = opts.nvidiaFrameGenFiles === true;
+  const tunedUpscaler = fallback ? 'native' : mapUpscaler(t);
+  // DLSS needs NVIDIA's DLSS model, which comes with NVIDIA's files. Without it the Runtime
+  // keeps the title's own upscaler, and frame generation needs the layer's upscaler on: FSR.
+  const dlssWithoutFiles = tunedUpscaler === 'dlss_sr' && !nvidiaFiles;
+  const upscalerMode: TuningProfile['upscalerMode'] = dlssWithoutFiles ? 'fsr' : tunedUpscaler;
   const quality: UpscalerQuality = upscalerMode === 'native' ? 'Native AA' : t.upscalerQuality;
-  const frameGen = t.frameGenEnabled && vendor === 'nvidia-rtx' && upscalerMode !== 'native';
-  const presentMode: TuningProfile['presentMode'] = frameGen
+  // Frame generation: DLSS's on an RTX 40 or 50 card once NVIDIA's files are here, FSR's
+  // everywhere else; both need an upscaler on, no quality aim, and a frame rate before
+  // generation of at least the minimum. The tuner's own verdict is for DLSS's.
+  const dlssCard = t.frameGenEnabled && vendor === 'nvidia-rtx';
+  // The card itself can run DLSS Frame Generation (an RTX 40 or 50), whatever the display.
+  const dlssFrameGenCard = !fallback && vendor === 'nvidia-rtx'
+    && !['vendor', 'no-dlss', 'arch'].includes(t.frameGenBlock ?? '');
+  const fsrBase = Math.floor(t.outputFpsCap / FSR_MULTIPLIER);
+  let generator: 'dlss' | 'fsr' | null = null;
+  if (!fallback && upscalerMode !== 'native' && t.bias !== 'quality') {
+    if (dlssCard && nvidiaFiles) generator = 'dlss';
+    else if (fsrBase >= T.frameGenMinBaseFps) generator = 'fsr';
+  }
+  const frameGen = generator !== null;
+  const presentMode: TuningProfile['presentMode'] = generator === 'dlss'
     ? 'frame_gen_dlss_g'
-    : !fallback && t.presentMode === 'vrr-tearing-qpc' ? 'tearing_vrr' : 'vsync';
-  const targetFps = clampInt(t.targetFps, RUNTIME_RANGES.targetFps.min, RUNTIME_RANGES.targetFps.max);
+    : generator === 'fsr'
+      ? 'frame_gen_fsr'
+      : !fallback && t.presentMode === 'vrr-tearing-qpc' ? 'tearing_vrr' : 'vsync';
+  // The title's own rate: before generation when frames are generated, else the cap.
+  const tunedFps = generator === 'dlss' ? t.targetFps : generator === 'fsr' ? fsrBase : t.outputFpsCap;
+  const targetFps = clampInt(tunedFps, RUNTIME_RANGES.targetFps.min, RUNTIME_RANGES.targetFps.max);
   const targetFrameMs = Math.round((1000 / targetFps) * 100) / 100;
   const compileWorkersCap = clampInt(t.compileWorkersCap, RUNTIME_RANGES.compileWorkers.min, RUNTIME_RANGES.compileWorkers.max);
   const commitReserveGb = clampInt(t.commitReserveGb, RUNTIME_RANGES.commitReserveGb.min, RUNTIME_RANGES.commitReserveGb.max);
@@ -238,6 +274,8 @@ export function recommendForHost(
   let upscalerReason: string;
   if (fallback) {
     upscalerReason = `Upscaler: Native (off), because GPU detection failed (${failure}), so no vendor upscaler is used on hardware we cannot confirm.`;
+  } else if (dlssWithoutFiles) {
+    upscalerReason = `Upscaler: FSR, because ${gpuName} (${t.archLabel}) can run DLSS Super Resolution but NVIDIA's DLSS files are not on this PC yet (getting NVIDIA's files switches it to DLSS), and FSR runs on any modern GPU.`;
   } else if (upscalerMode === 'dlss_sr' && t.arch === 'rtx-unknown') {
     upscalerReason = `Upscaler: DLSS Super Resolution, because ${gpuName} reports ray tracing tier ${T.dxrTierRtClass} or higher, which points to a GeForce RTX card although its generation is not in the name.`;
   } else if (upscalerMode === 'dlss_sr') {
@@ -265,40 +303,52 @@ export function recommendForHost(
     qualityReason = `Upscaler quality: ${quality} (${scale}), because ${vramText} is under ${minVram} GB, so a lower internal resolution saves memory.`;
   }
 
-  const multiplier = T.frameGenMultiplier;
+  const multiplier = generator === 'dlss' ? T.frameGenMultiplier : FSR_MULTIPLIER;
   const minBase = T.frameGenMinBaseFps;
   const presentText = presentMode === 'tearing_vrr'
     ? 'frames are presented with VRR and tearing allowed'
     : 'frames are locked to vsync';
+  // Why frame generation is off.
   let frameGenWhy: string;
-  switch (t.frameGenBlock) {
-    case null:
-      frameGenWhy = '';
-      break;
-    case 'fallback':
-      frameGenWhy = 'the GPU is not confirmed';
-      break;
-    case 'vendor':
-      frameGenWhy = 'DLSS Frame Generation is NVIDIA-only';
-      break;
-    case 'no-dlss':
-      frameGenWhy = `${t.archLabel} cannot run DLSS`;
-      break;
-    case 'arch':
-      frameGenWhy = t.arch === 'rtx-unknown'
-        ? 'the GPU generation is not in its name and only confirmed RTX 40 or RTX 50 cards get it'
-        : `${t.archLabel} is not RTX 40 or RTX 50 (Frame Generation needs Ada or Blackwell)`;
-      break;
-    case 'bias':
-      frameGenWhy = 'you asked for quality, so every frame on screen is a fully rendered one';
-      break;
-    case 'refresh':
-      frameGenWhy = `the ${hz} Hz display allows a ${t.outputFpsCap} FPS cap, which would leave the game ${Math.floor(t.outputFpsCap / multiplier)} FPS before generation, under the ${minBase} it needs`;
-      break;
+  if (fallback) {
+    frameGenWhy = 'the GPU is not confirmed';
+  } else if (upscalerMode === 'native') {
+    frameGenWhy = 'no upscaler is used and the Runtime generates frames only with one';
+  } else if (t.bias === 'quality') {
+    frameGenWhy = 'you asked for quality, so every frame on screen is a fully rendered one';
+  } else {
+    frameGenWhy = `the ${hz} Hz display allows a ${t.outputFpsCap} FPS cap, which would leave the game ${fsrBase} FPS before generation, under the ${minBase} it needs`;
   }
-  const frameGenReason = frameGen
-    ? `Frame generation: DLSS Frame Generation ${multiplier}x on, because ${t.archLabel} supports it and the display leaves room for ${targetFps} FPS before generation (at least ${minBase} is needed).`
-    : `Frame generation: off, because ${frameGenWhy}; ${presentText}.`;
+  // Why FSR's frame generation rather than DLSS's.
+  let notDlssWhy: string;
+  if (dlssCard) {
+    notDlssWhy = `NVIDIA's DLSS frame generation files are not on this PC yet (Get NVIDIA frame generation files switches it to DLSS)`;
+  } else {
+    switch (t.frameGenBlock) {
+      case 'vendor':
+        notDlssWhy = "DLSS Frame Generation is NVIDIA-only while FSR's runs on any card";
+        break;
+      case 'no-dlss':
+        notDlssWhy = `${t.archLabel} cannot run DLSS`;
+        break;
+      case 'arch':
+        notDlssWhy = t.arch === 'rtx-unknown'
+          ? 'the GPU generation is not in its name and only confirmed RTX 40 or RTX 50 cards get DLSS Frame Generation'
+          : `${t.archLabel} is not RTX 40 or RTX 50 (DLSS Frame Generation needs Ada or Blackwell)`;
+        break;
+      default:
+        notDlssWhy = `DLSS Frame Generation at ${T.frameGenMultiplier}x leaves too few frames before generation on this display`;
+    }
+  }
+  const roomText = `the display leaves room for ${targetFps} FPS before generation (at least ${minBase} is needed)`;
+  let frameGenReason: string;
+  if (generator === 'dlss') {
+    frameGenReason = `Frame generation: DLSS Frame Generation ${multiplier}x on, because ${t.archLabel} supports it and ${roomText}.`;
+  } else if (generator === 'fsr') {
+    frameGenReason = `Frame generation: FSR Frame Generation ${multiplier}x on, because ${notDlssWhy}, and ${roomText}.`;
+  } else {
+    frameGenReason = `Frame generation: off, because ${frameGenWhy}; ${presentText}.`;
+  }
 
   const display = rawHz !== undefined && Math.round(rawHz) === hz ? `${hz} Hz` : `assumed ${hz} Hz`;
   const fpsHead = `Target FPS: ${targetFps} FPS (${targetFrameMs} ms per frame)`;
@@ -341,7 +391,7 @@ export function recommendForHost(
   }
 
   const prewarmReason =
-    'Pipeline pre-warm: Smart Pre-warm, because it pre-compiles essential compute and Played Set pipelines up front for fast startup and builds unused permutations gently in the background.';
+    'Pipeline pre-warm: Smart Pre-warm, because it pre-compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front for fast startup and builds unused permutations gently in the background.';
 
   const subrenderReason = `Sub-render workers: ${subrenderWorkers}, the setting for processors with ${t.subrenderCoresText} logical cores (${cores !== undefined ? `this one has ${coresUsed}` : `${coresUsed} assumed`}).`;
 
@@ -350,8 +400,9 @@ export function recommendForHost(
   const settings: AutoDetectResult['settings'] = {
     upscaler: { reason: upscalerReason, certainty: t.certainty.upscaler },
     'upscaler-quality': { reason: qualityReason, certainty: t.certainty.upscalerQuality },
-    'frame-generation': { reason: frameGenReason, certainty: t.certainty.frameGeneration },
-    'target-fps': { reason: fpsReason, certainty: t.certainty.targetFps },
+    // Only the safe profile settles frame generation; otherwise the display and the aim decide.
+    'frame-generation': { reason: frameGenReason, certainty: fallback ? 'certain' : 'estimate' },
+    'target-fps': { reason: fpsReason, certainty: frameGen ? 'estimate' : t.certainty.targetFps },
     'compile-workers': { reason: compileReason, certainty: t.certainty.compileWorkers },
     'commit-reserve': { reason: commitReserveReason, certainty: t.certainty.commitReserve },
     'prewarm-mode': { reason: prewarmReason, certainty: t.certainty.prewarmMode },
@@ -369,7 +420,7 @@ export function recommendForHost(
     notWired.push('Low-Commit Safe Compile with sparse tiled-UMA eviction: on for low system RAM (not wired to the Runtime yet).');
   }
   notWired.push(`Descriptor heap: ${t.descriptorHeapMode} (not wired to the Runtime yet).`);
-  if (frameGen) {
+  if (generator === 'dlss') {
     notWired.push(`NVIDIA Reflex low-latency mode${t.vrr === 'no' ? '' : ' with VRR'}: paired with Frame Generation by the tuner (not wired to the Runtime yet).`);
   }
   if (!fallback && t.vendor === 'intel') {
@@ -394,6 +445,7 @@ export function recommendForHost(
 
   return {
     vendor,
+    dlssFrameGenCard,
     hardwareSummary,
     profile,
     overrides: { 'upscaler-quality': quality, 'shader-prewarm': 'Smart Pre-warm', 'dred-mode': 'Off' },

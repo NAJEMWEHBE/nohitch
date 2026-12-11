@@ -6,10 +6,14 @@ export type UpscalerMode =
   | 'xess'
   | 'unknown';
 
+/** `frame_gen_dlss_g`: NVIDIA DLSS frame generation (RTX 40/50, NVIDIA's files fetched on
+ *  the user's click); `frame_gen_fsr`: AMD FSR frame generation (any card; AMD's runtime
+ *  ships beside the Runtime). Both need upscaling on. */
 export type PresentMode =
   | 'vsync'
   | 'tearing_vrr'
   | 'frame_gen_dlss_g'
+  | 'frame_gen_fsr'
   | 'mailbox'
   | 'immediate'
   | 'unknown';
@@ -234,6 +238,7 @@ export function describeProfile(p: TuningProfile): string {
   const parts = [
     UPSCALER_TEXT[p.upscalerMode] ?? p.upscalerMode,
     ...(p.presentMode === 'frame_gen_dlss_g' && upscaling ? ['DLSS Frame Generation'] : []),
+    ...(p.presentMode === 'frame_gen_fsr' && upscaling ? ['FSR Frame Generation'] : []),
     `${p.targetFps} FPS target`,
     `${p.compileWorkersCap} compile workers`,
     `${p.commitReserveGb} GB commit reserve`,

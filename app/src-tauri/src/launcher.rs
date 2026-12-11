@@ -79,7 +79,8 @@ pub struct LaunchSettings {
     /// (`LARP_UPSCALER_SCALE`), sent only with DLSS or FSR.
     #[serde(default)]
     pub upscaler_quality: Option<String>,
-    /// Deck present mode; only `frame_gen_dlss_g` has a Runtime knob.
+    /// Deck present mode; only `frame_gen_dlss_g` and `frame_gen_fsr` have a Runtime knob
+    /// (`LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR` dlss or fsr).
     #[serde(default)]
     pub present_mode: Option<String>,
     /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 or 6 to 8.
@@ -326,18 +327,26 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
         }
     }
 
-    match s.present_mode.as_deref() {
-        Some("frame_gen_dlss_g") if upscaling => {
+    // The present modes that turn frame generation on, and the generator each sends.
+    // (the generator sent, its name).
+    let generator = match s.present_mode.as_deref() {
+        Some("frame_gen_dlss_g") => Some(("dlss", "DLSS")),
+        Some("frame_gen_fsr") => Some(("fsr", "FSR")),
+        _ => None,
+    };
+    match (s.present_mode.as_deref(), generator) {
+        (_, Some((value, _))) if upscaling => {
             put(&mut set, "LARP_FRAME_GENERATION", "2x".to_string());
-            put(&mut set, "LARP_FRAME_GENERATOR", "dlss".to_string());
+            put(&mut set, "LARP_FRAME_GENERATOR", value.to_string());
         }
-        Some("frame_gen_dlss_g") => warnings.push(
-            "DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent."
-                .to_string(),
-        ),
+        (_, Some((_, name))) => warnings.push(format!(
+            "{name} Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent."
+        )),
         // No Runtime knob for these.
-        None | Some("vsync" | "tearing_vrr" | "mailbox" | "immediate" | "unknown") => {}
-        Some(other) => warnings.push(format!("Present mode {other} is not one the Deck knows; nothing sent for it.")),
+        (None | Some("vsync" | "tearing_vrr" | "mailbox" | "immediate" | "unknown"), None) => {}
+        (Some(other), None) => {
+            warnings.push(format!("Present mode {other} is not one the Deck knows; nothing sent for it."))
+        }
     }
 
     if let Some(n) = s.subrender_workers {
@@ -493,6 +502,148 @@ pub fn mnk_bindings(runtime_dir: &Path, user_value: Option<OsString>) -> Option<
     file.is_file().then_some(file)
 }
 
+/// The folder beside the Runtime that holds AMD's FidelityFX runtime (shipped in the zip;
+/// docs/adr/0006-frame-generation-runtimes.md).
+pub const FIDELITYFX_DIR_NAME: &str = "fidelityfx";
+/// AMD's loader, which the Runtime loads from `LARP_FSR_PATH` (larp-gpu's ffx.rs).
+pub const FIDELITYFX_LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
+/// The Runtime's own default folder for NVIDIA's files, beside it (larp-gpu's streamline.rs).
+pub const STREAMLINE_BESIDE_RUNTIME: &str = "streamline";
+/// Streamline's interposer, the file streamline.rs loads first.
+const STREAMLINE_INTERPOSER: &str = "sl.interposer.dll";
+
+/// The folder to send as `LARP_FSR_PATH`: `fidelityfx` beside the Runtime when AMD's loader
+/// is in it, unless the user names a folder himself (it reaches the Runtime through the
+/// inherited environment). Without it FSR upscaling and FSR frame generation are off.
+pub fn fsr_path(runtime_dir: &Path, user_value: Option<OsString>) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let dir = runtime_dir.join(FIDELITYFX_DIR_NAME);
+    dir.join(FIDELITYFX_LOADER).is_file().then_some(dir)
+}
+
+/// Where the Runtime finds NVIDIA's frame generation files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaFolder {
+    pub path: PathBuf,
+    /// The Deck sends it as `LARP_STREAMLINE_DIR` (the Runtime would not look there itself).
+    pub send: bool,
+}
+
+/// NVIDIA's frame generation files for this launch: the user's own `LARP_STREAMLINE_DIR`
+/// when it holds Streamline's interposer, else the folder the Deck fetched them into (sent),
+/// else `streamline` beside the Runtime (which the Runtime finds itself). None: DLSS frame
+/// generation cannot run.
+pub fn nvidia_folder(state_dir: &Path, runtime_dir: &Path, user_value: Option<OsString>) -> Option<NvidiaFolder> {
+    if let Some(v) = user_value.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(v);
+        return path.join(STREAMLINE_INTERPOSER).is_file().then_some(NvidiaFolder { path, send: false });
+    }
+    let fetched = crate::nvidia_files::folder_in(state_dir);
+    if crate::nvidia_files::status_of(&fetched).ready {
+        return Some(NvidiaFolder { path: fetched, send: true });
+    }
+    let beside = runtime_dir.join(STREAMLINE_BESIDE_RUNTIME);
+    beside.join(STREAMLINE_INTERPOSER).is_file().then_some(NvidiaFolder { path: beside, send: false })
+}
+
+/// The folder to send as `LARP_DLSS_PATH`: NVIDIA's files folder when it holds the DLSS
+/// upscaling model, unless the user names a folder himself.
+pub fn dlss_path(nvidia: Option<&NvidiaFolder>, user_value: Option<OsString>) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let folder = nvidia?;
+    folder.path.join(crate::nvidia_files::DLSS_MODEL).is_file().then(|| folder.path.clone())
+}
+
+/// The warning when DLSS frame generation is asked for, NVIDIA's files are not there and
+/// FSR's frame generation can run instead.
+pub const NO_NVIDIA_FILES_WARNING: &str = "DLSS Frame Generation needs NVIDIA's frame generation files (Auto-Detect: \
+     Get NVIDIA frame generation files); LARP_FRAME_GENERATOR=fsr sent instead, so FSR generates the frames.";
+/// The warning when DLSS upscaling is asked for, NVIDIA's DLSS model is not there and FSR
+/// can upscale instead.
+pub const NO_DLSS_MODEL_WARNING: &str = "DLSS upscaling needs NVIDIA's DLSS model, nvngx_dlss.dll (Auto-Detect \
+     downloads NVIDIA's files); LARP_UPSCALER=fsr sent instead, so FSR upscales.";
+
+/// The vendors' files this launch has (ADR 0006).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VendorFiles {
+    /// Streamline's interposer: DLSS frame generation can run.
+    pub streamline: bool,
+    /// NVIDIA's DLSS upscaling model (`nvngx_dlss.dll`): DLSS upscaling can run.
+    pub dlss_model: bool,
+    /// AMD's FidelityFX loader: FSR upscaling and FSR frame generation can run.
+    pub fidelityfx: bool,
+}
+
+/// Whether the folder the user named holds `file`.
+fn user_folder_holds(user_value: Option<&OsString>, file: &str) -> bool {
+    user_value.is_some_and(|v| !v.is_empty() && Path::new(v).join(file).is_file())
+}
+
+/// Where the vendors' files are missing, asks for FSR instead of DLSS (the Runtime would
+/// otherwise keep the title's own upscaler, and frame generation needs the layer's upscaler
+/// on), and says what will really run. Returns the warnings.
+pub fn fall_back_to_fsr(env: &mut [(String, String)], files: VendorFiles) -> Vec<String> {
+    const FIDELITYFX: &str = "AMD's FidelityFX runtime (fidelityfx\\ beside the Runtime)";
+    const DLSS_MODEL_TEXT: &str = "NVIDIA's DLSS model, nvngx_dlss.dll (Auto-Detect downloads NVIDIA's files)";
+    let mut warnings = Vec::new();
+    let generating = env.iter().any(|(k, _)| k == "LARP_FRAME_GENERATOR");
+    // Said when no upscaler of the layer runs while a generator is asked for.
+    let no_frames = if generating { ", and frame generation cannot run without it, so no frames are generated" } else { "" };
+
+    // Whether an upscaler of the layer will really run.
+    let upscaling = match env.iter_mut().find(|(k, _)| k == "LARP_UPSCALER") {
+        Some((_, v)) if v == "dlss" && !files.dlss_model => {
+            *v = "fsr".to_string();
+            if files.fidelityfx {
+                warnings.push(NO_DLSS_MODEL_WARNING.to_string());
+            } else {
+                warnings.push(format!(
+                    "DLSS upscaling needs {DLSS_MODEL_TEXT}; LARP_UPSCALER=fsr sent instead, but {FIDELITYFX} \
+                     is not there either, so the title's own upscaler stays{no_frames}."
+                ));
+            }
+            files.fidelityfx
+        }
+        Some((_, v)) if v == "dlss" => true,
+        Some((_, v)) if v == "fsr" && !files.fidelityfx => {
+            warnings.push(format!(
+                "FSR upscaling needs {FIDELITYFX}, which is not there, so the title's own upscaler stays{no_frames}."
+            ));
+            false
+        }
+        Some((_, v)) => v == "fsr",
+        None => false,
+    };
+
+    if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "LARP_FRAME_GENERATOR") {
+        if v == "dlss" && !files.streamline {
+            *v = "fsr".to_string();
+            if files.fidelityfx && upscaling {
+                warnings.push(NO_NVIDIA_FILES_WARNING.to_string());
+            } else {
+                let why = if files.fidelityfx {
+                    "no upscaler of the layer runs".to_string()
+                } else {
+                    format!("{FIDELITYFX} is not there")
+                };
+                warnings.push(format!(
+                    "DLSS Frame Generation needs NVIDIA's frame generation files (Auto-Detect: Get NVIDIA frame \
+                     generation files); LARP_FRAME_GENERATOR=fsr sent instead, but {why}, so no frames are generated."
+                ));
+            }
+        } else if v == "fsr" && upscaling && !files.fidelityfx {
+            warnings.push(format!(
+                "FSR Frame Generation needs {FIDELITYFX}, which is not there, so no frames are generated."
+            ));
+        }
+    }
+    warnings
+}
+
 /// Checks the inputs and builds the plan. Nothing is started here.
 pub fn build_launch_plan(
     runtime_exe: &Path,
@@ -534,6 +685,31 @@ pub fn build_launch_plan(
     if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
         env.push(("LARP_RESOLUTION_MAX".to_string(), size));
     }
+    // The vendors' runtimes for upscaling and frame generation (ADR 0006).
+    let user_fsr = std::env::var_os("LARP_FSR_PATH");
+    let fsr_sent = fsr_path(&cwd, user_fsr.clone());
+    if let Some(dir) = &fsr_sent {
+        env.push(("LARP_FSR_PATH".to_string(), dir.to_string_lossy().into_owned()));
+    }
+    let nvidia = nvidia_folder(state_dir, &cwd, std::env::var_os("LARP_STREAMLINE_DIR"));
+    if let Some(folder) = nvidia.as_ref().filter(|f| f.send) {
+        env.push(("LARP_STREAMLINE_DIR".to_string(), folder.path.to_string_lossy().into_owned()));
+    }
+    let user_dlss = std::env::var_os("LARP_DLSS_PATH");
+    let dlss_sent = dlss_path(nvidia.as_ref(), user_dlss.clone());
+    if let Some(dir) = &dlss_sent {
+        env.push(("LARP_DLSS_PATH".to_string(), dir.to_string_lossy().into_owned()));
+    }
+    // Without NVIDIA's files DLSS would run nothing: FSR's instead, and the warnings say
+    // what really runs. NGX looks for the DLSS model in the Runtime's own folder first.
+    let files = VendorFiles {
+        streamline: nvidia.is_some(),
+        dlss_model: dlss_sent.is_some()
+            || user_folder_holds(user_dlss.as_ref(), crate::nvidia_files::DLSS_MODEL)
+            || cwd.join(crate::nvidia_files::DLSS_MODEL).is_file(),
+        fidelityfx: fsr_sent.is_some() || user_folder_holds(user_fsr.as_ref(), FIDELITYFX_LOADER),
+    };
+    warnings.extend(fall_back_to_fsr(&mut env, files));
     // The overlay: only what differs from the Runtime's defaults, never over the user's own value.
     let overlay = overlay_env(settings.overlay.as_ref(), std::env::var_os);
     env.extend(overlay.set);
@@ -1198,6 +1374,200 @@ mod tests {
         let plan = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
         let sent = plan.env.iter().find(|(k, _)| k == "LARP_MNK_BINDINGS").map(|(_, v)| PathBuf::from(v));
         assert_eq!(sent, Some(dir.join(BINDINGS_FILE_NAME)));
+    }
+
+    /// `name` beside `dir`, made with its folders.
+    fn touch(dir: &Path, name: &str) {
+        let p = dir.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"x").unwrap();
+    }
+
+    #[test]
+    fn amds_runtime_beside_the_runtime_is_sent_as_larp_fsr_path() {
+        let dir = temp_dir("fsr");
+        assert_eq!(fsr_path(&dir, None), None);
+        touch(&dir, &format!("{FIDELITYFX_DIR_NAME}\\{FIDELITYFX_LOADER}"));
+        assert_eq!(fsr_path(&dir, None), Some(dir.join(FIDELITYFX_DIR_NAME)));
+        assert_eq!(fsr_path(&dir, Some(OsString::new())), Some(dir.join(FIDELITYFX_DIR_NAME)));
+        // A folder the user named himself wins.
+        assert_eq!(fsr_path(&dir, Some(OsString::from(r"D:\amd"))), None);
+    }
+
+    #[test]
+    fn nvidia_files_are_found_where_the_deck_put_them_or_beside_the_runtime() {
+        let state = temp_dir("nv-state");
+        let runtime = temp_dir("nv-runtime");
+        assert_eq!(nvidia_folder(&state, &runtime, None), None);
+        // Beside the Runtime: the Runtime looks there itself, so nothing is sent.
+        touch(&runtime, &format!("{STREAMLINE_BESIDE_RUNTIME}\\sl.interposer.dll"));
+        assert_eq!(
+            nvidia_folder(&state, &runtime, None),
+            Some(NvidiaFolder { path: runtime.join(STREAMLINE_BESIDE_RUNTIME), send: false })
+        );
+        // Fetched by the Deck (every file there): sent, and it comes first.
+        let fetched = crate::nvidia_files::folder_in(&state);
+        for f in crate::nvidia_files::FILES {
+            touch(&fetched, f);
+        }
+        let found = nvidia_folder(&state, &runtime, None).unwrap();
+        assert_eq!(found, NvidiaFolder { path: fetched.clone(), send: true });
+        assert_eq!(dlss_path(Some(&found), None), Some(fetched.clone()));
+        assert_eq!(dlss_path(Some(&found), Some(OsString::from(r"D:\dlss"))), None);
+        assert_eq!(dlss_path(None, None), None);
+        // The user's own folder wins when it holds the interposer.
+        let mine = temp_dir("nv-mine");
+        assert_eq!(nvidia_folder(&state, &runtime, Some(mine.as_os_str().to_os_string())), None);
+        touch(&mine, "sl.interposer.dll");
+        assert_eq!(
+            nvidia_folder(&state, &runtime, Some(mine.as_os_str().to_os_string())),
+            Some(NvidiaFolder { path: mine.to_path_buf(), send: false })
+        );
+    }
+
+    #[test]
+    fn the_plan_sends_the_vendors_runtimes_and_falls_back_to_fsr_without_nvidias_files() {
+        for var in ["LARP_STREAMLINE_DIR", "LARP_FSR_PATH", "LARP_DLSS_PATH"] {
+            if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                return; // The user's own folders: the Deck sends nothing over them (tests above).
+            }
+        }
+        let dir = temp_dir("plan fg");
+        let state = temp_dir("plan fg state");
+        let runtime = dir.join(RUNTIME_EXE_NAME);
+        fs::copy(system32("where.exe"), &runtime).unwrap();
+        let title = system32("hostname.exe");
+        let dlss = LaunchSettings {
+            telemetry: true,
+            upscaler_mode: Some("dlss_sr".into()),
+            present_mode: Some("frame_gen_dlss_g".into()),
+            ..Default::default()
+        };
+        let value = |plan: &LaunchPlan, key: &str| plan.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+
+        // Nothing beside the Runtime and nothing fetched: no folders sent, FSR asked for instead,
+        // and the warnings say plainly that FSR cannot run either.
+        let bare = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        assert_eq!(value(&bare, "LARP_FSR_PATH"), None);
+        assert_eq!(value(&bare, "LARP_STREAMLINE_DIR"), None);
+        assert_eq!(value(&bare, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&bare, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(bare.warnings.len(), 2, "{:?}", bare.warnings);
+        assert!(bare.warnings[0].contains("the title's own upscaler stays"), "{:?}", bare.warnings);
+        assert!(bare.warnings[1].contains("no frames are generated"), "{:?}", bare.warnings);
+        assert!(bare.warnings.iter().all(|w| !w.contains("FSR generates the frames")), "{:?}", bare.warnings);
+
+        // AMD's runtime in the zip, NVIDIA's files missing: FSR upscales and FSR generates.
+        // (Sending DLSS here would leave the title's own upscaler, and frame generation needs
+        // the layer's upscaler on.)
+        touch(&dir, &format!("{FIDELITYFX_DIR_NAME}\\{FIDELITYFX_LOADER}"));
+        let zip = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        assert_eq!(value(&zip, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&zip, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(value(&zip, "LARP_DLSS_PATH"), None);
+        assert_eq!(zip.warnings, vec![NO_DLSS_MODEL_WARNING.to_string(), NO_NVIDIA_FILES_WARNING.to_string()]);
+
+        // RTX 20 or 30 with FSR frame generation and no NVIDIA files: only the upscaler changes.
+        let fsr_gen = LaunchSettings { present_mode: Some("frame_gen_fsr".into()), ..dlss.clone() };
+        let older = build_launch_plan(&runtime, &title, &fsr_gen, &state).unwrap();
+        assert_eq!(value(&older, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&older, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(older.warnings, vec![NO_DLSS_MODEL_WARNING.to_string()]);
+
+        // NVIDIA's DLSS model beside the Runtime (the Runtime's own folder, searched first):
+        // DLSS upscales, and only the generator falls back.
+        touch(&dir, crate::nvidia_files::DLSS_MODEL);
+        let beside = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        assert_eq!(value(&beside, "LARP_UPSCALER").as_deref(), Some("dlss"));
+        assert_eq!(value(&beside, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(beside.warnings, vec![NO_NVIDIA_FILES_WARNING.to_string()]);
+        fs::remove_file(dir.join(crate::nvidia_files::DLSS_MODEL)).unwrap();
+
+        // NVIDIA's files fetched: both folders sent, DLSS upscales and generates.
+        let fetched = crate::nvidia_files::folder_in(&state);
+        for f in crate::nvidia_files::FILES {
+            touch(&fetched, f);
+        }
+        let ready = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        let fsr_dir = dir.join(FIDELITYFX_DIR_NAME).to_string_lossy().into_owned();
+        assert_eq!(value(&ready, "LARP_FSR_PATH"), Some(fsr_dir));
+        let fetched_dir = fetched.to_string_lossy().into_owned();
+        assert_eq!(value(&ready, "LARP_STREAMLINE_DIR"), Some(fetched_dir.clone()));
+        assert_eq!(value(&ready, "LARP_DLSS_PATH"), Some(fetched_dir));
+        assert_eq!(value(&ready, "LARP_UPSCALER").as_deref(), Some("dlss"));
+        assert_eq!(value(&ready, "LARP_FRAME_GENERATOR").as_deref(), Some("dlss"));
+        assert!(ready.warnings.is_empty(), "{:?}", ready.warnings);
+
+        // FSR upscaling and FSR frame generation never need NVIDIA's files.
+        let fsr = LaunchSettings {
+            upscaler_mode: Some("fsr".into()),
+            present_mode: Some("frame_gen_fsr".into()),
+            ..dlss.clone()
+        };
+        let state2 = temp_dir("plan fg state2");
+        let plan = build_launch_plan(&runtime, &title, &fsr, &state2).unwrap();
+        assert_eq!(value(&plan, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&plan, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    /// The launch's env with these Runtime variables.
+    fn env_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_fsr_fallback_tells_the_truth_about_what_runs() {
+        let get = |env: &[(String, String)], key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let none = VendorFiles::default();
+        let amd = VendorFiles { fidelityfx: true, ..none };
+        let all = VendorFiles { streamline: true, dlss_model: true, fidelityfx: true };
+
+        // Everything there: nothing changes, nothing to say.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        assert!(fall_back_to_fsr(&mut env, all).is_empty());
+        assert_eq!(get(&env, "LARP_UPSCALER").as_deref(), Some("dlss"));
+        assert_eq!(get(&env, "LARP_FRAME_GENERATOR").as_deref(), Some("dlss"));
+
+        // AMD's runtime only: FSR for both, and the warnings say FSR runs.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        let said = fall_back_to_fsr(&mut env, amd);
+        assert_eq!(said, vec![NO_DLSS_MODEL_WARNING.to_string(), NO_NVIDIA_FILES_WARNING.to_string()]);
+        assert_eq!(get(&env, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(get(&env, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+
+        // Nothing there: FSR is asked for, but no warning claims it runs.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        let said = fall_back_to_fsr(&mut env, none);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().all(|w| w.contains("FidelityFX") && w.contains("not there")), "{said:?}");
+        assert!(said.iter().all(|w| !w.contains("so FSR")), "{said:?}");
+        assert!(said[1].contains("no frames are generated"), "{said:?}");
+
+        // NVIDIA's frame generation files without the DLSS model and without AMD's runtime:
+        // no layer upscaler runs, so DLSS frame generation cannot either.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        let said = fall_back_to_fsr(&mut env, VendorFiles { streamline: true, ..none });
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("frame generation cannot run"), "{said:?}");
+        assert_eq!(get(&env, "LARP_FRAME_GENERATOR").as_deref(), Some("dlss"));
+
+        // FSR asked for and AMD's runtime missing: said, nothing changed.
+        let mut env = env_of(&[("LARP_UPSCALER", "fsr"), ("LARP_FRAME_GENERATOR", "fsr")]);
+        let said = fall_back_to_fsr(&mut env, none);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("FSR upscaling needs AMD's FidelityFX runtime"), "{said:?}");
+        assert!(said[0].contains("no frames are generated"), "{said:?}");
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "fsr")]);
+        let said = fall_back_to_fsr(&mut env, VendorFiles { dlss_model: true, ..none });
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("FSR Frame Generation needs AMD's FidelityFX runtime"), "{said:?}");
+
+        // No upscaler or generator sent: nothing to say.
+        let mut env = env_of(&[("LARP_UPSCALER", "off")]);
+        assert!(fall_back_to_fsr(&mut env, none).is_empty());
+        let mut env: Vec<(String, String)> = Vec::new();
+        assert!(fall_back_to_fsr(&mut env, none).is_empty());
     }
 
     #[test]

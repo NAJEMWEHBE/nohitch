@@ -265,14 +265,17 @@ export function formatHardwareSnapshot(probe: HostProbeReport): {
 /**
  * Runs the real balanced Auto-Detect recommendation + setup sheet + apply pipeline
  * for Card 2's one-click Apply recommended settings action.
+ * @param nvidiaFrameGenFiles NVIDIA's files are in place (the backend's `nvidia_frame_gen_status`):
+ *   without them an RTX card is recommended the FSR upscaler, as in Auto-Detect.
  */
 export function computeQuickGuideRecommendation(
   probe: AutoDetectProbe | null,
   current: SettingsState,
   touched: readonly LaunchSettingId[],
-  vendor: HardwareVendor
+  vendor: HardwareVendor,
+  nvidiaFrameGenFiles = false
 ): QuickGuideRecommendationBundle {
-  const rec = recommendForHost(probe, { bias: 'balanced', vrr: 'unsure' });
+  const rec = recommendForHost(probe, { bias: 'balanced', vrr: 'unsure', nvidiaFrameGenFiles });
   const rows = buildSetupSheet(current, rec, touched, vendor);
   const vrrMatters = vrrChangesTarget(probe, 'balanced');
   const vrrAnswered = !vrrMatters;
