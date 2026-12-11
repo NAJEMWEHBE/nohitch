@@ -529,16 +529,16 @@ pub const LOW_LEAST: usize = 100;
 /// The 1% low of the frames' times (milliseconds), time-based: the
 /// slowest frames taken in turn until they make up 1% of all the frames'
 /// time, and the frame rate of the last one taken. None under
-/// [`LOW_LEAST`] frames.
-pub fn one_percent_low(times_ms: &[f32]) -> Option<f32> {
+/// [`LOW_LEAST`] frames. The times are sorted where they are (slowest
+/// first), with nothing allocated.
+pub fn one_percent_low(times_ms: &mut [f32]) -> Option<f32> {
     if times_ms.len() < LOW_LEAST {
         return None;
     }
     let total: f64 = times_ms.iter().map(|&t| f64::from(t)).sum();
-    let mut sorted = times_ms.to_vec();
-    sorted.sort_by(|a, b| b.total_cmp(a));
+    times_ms.sort_unstable_by(|a, b| b.total_cmp(a));
     let mut sum = 0.0;
-    for t in sorted {
+    for &t in times_ms.iter() {
         sum += f64::from(t);
         if sum >= total * 0.01 {
             return Some(1000.0 / t.max(0.001));
@@ -1683,7 +1683,8 @@ impl Maker {
         self.turned_on(TURNED_ON.load(Ordering::Acquire));
         let mut f = Figures { target: target(), ..Figures::default() };
         // The 1% low's frame times, copied under the sampler's lock (which
-        // the present takes each frame) and sorted after it is let go.
+        // the present takes each frame) and sorted in that copy after it is
+        // let go.
         let mut times = Vec::new();
         {
             let s = lock(&SAMPLER);
@@ -1705,7 +1706,7 @@ impl Maker {
             f.stall = s.stall.map(|(at, ms, cause)| (ms, cause, now.duration_since(at).as_secs() as u32));
         }
         if items.has(Item::Low) {
-            f.low = one_percent_low(&times);
+            f.low = one_percent_low(&mut times);
         }
         f.flash = lock(&FLASH).filter(|&(_, until)| now < until).map(|(l, _)| l);
         // Pipelines: those made a second over the last second, and the queue.
