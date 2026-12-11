@@ -1,11 +1,23 @@
 //! Compiled host pipelines kept on disk, one cached blob each.
 //!
-//! Each host pipeline's own cache, `GetCachedBlob`, is kept in a file of
-//! its own, named by a hash of all that its host description holds
+//! Each host pipeline's own cache, `GetCachedBlob`, is kept under a name
+//! that is a hash of all that its host description holds
 //! ([`name`]: kind, root signature, the translated shaders' code, which
 //! changes when a translation does, and the graphics state), and handed
 //! back at creation as `D3D12_CACHED_PIPELINE_STATE`. A pipeline is
 //! written once, when it is made, and nothing written is written again.
+//!
+//! Since v1.2.0 the blobs are records of the Pipeline Pack of the PC's
+//! hardware and driver (`super::pack`, decision 0005): appended to a few
+//! shard files instead of a file each, found by an in-memory index, their
+//! checksum worked out by the thread that made the pipeline
+//! ([`queue`]). The writer flushes the pack when its queue runs dry and
+//! every few MiB, and lets a blob go from the queue only once flushed. The
+//! legacy entries below are still read when the pack lacks a pipeline, so
+//! a cache of an earlier version is not compiled again, and written only
+//! when the pack cannot be. The lists of the title's creations, the Played
+//! Set and the warm index (`warm_has_key`) are saved by a thread of their
+//! own, `larp-pipeline-meta`, never by the blobs' writer.
 //!
 //! The host's pipeline library, which this replaced, is written whole at
 //! every save: 5.35 GB with the pipelines of earlier translations in it,
@@ -29,8 +41,7 @@
 //!   [`blob_queue_limit_bytes`]: an eighth of the PC's commit headroom, 16
 //!   to 256 MiB). A pipeline worker whose blob does not fit waits for room;
 //!   a title thread lets its blob go (it is compiled again by the next run)
-//!   rather than stall a frame. A save of the list of the title's creations
-//!   is taken before any queued blob.
+//!   rather than stall a frame.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -44,12 +55,14 @@
 //!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
 //!   ([`prepare_host`]); with its own cache a blob holds no driver data.
 //! - The list of the title's creations (`created`) is appended to by the
-//!   writer (at most every 20 s, from the sweep), and at the end.
+//!   metadata flusher (at most every 20 s, from the sweep), and at the end.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+
+use super::pack::{PackRead, PipelinePack, SHARD_LIMIT, WARM_FILE, WarmIndex, key_of};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -73,22 +86,96 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
 /// made for ([`vkd3d_host`]).
-fn entries() -> Option<PathBuf> {
+fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
-    Some(
-        ENTRIES
-            .get_or_init(|| {
-                if crate::pix::capturing() {
-                    dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
-                } else {
-                    dir.join("blobs")
+    Some(ENTRIES.get_or_init(|| {
+        if crate::pix::capturing() {
+            dir.join("blobs-pix")
+        } else if let Some(host) = vkd3d_host() {
+            dir.join(format!("blobs-{host}"))
+        } else {
+            dir.join("blobs")
+        }
+    }))
+}
+
+/// The legacy entries' folder to read from: with a pack, only if it was
+/// there at the start (a cache made by the packs pays no stat of a file
+/// per pipeline); without one, the folder the writer then fills.
+fn legacy() -> Option<&'static Path> {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    let dir = entries()?;
+    if pack().is_none() {
+        return Some(dir);
+    }
+    THERE.get_or_init(|| dir.is_dir()).then_some(dir)
+}
+
+/// The Pipeline Pack of this run's hardware and driver
+/// (`packs-<`[`hw_key`]`>` in the cache's folder), opened on first use;
+/// `None` without a cache folder or if it cannot be opened (the legacy
+/// entries are then read and written as before).
+static PACK: OnceLock<Option<PipelinePack>> = OnceLock::new();
+
+fn pack() -> Option<&'static PipelinePack> {
+    let dir = DIR.get()?;
+    let pack = PACK
+        .get_or_init(|| {
+            let folder = format!("packs-{}", hw_key());
+            match PipelinePack::open(&dir.join(&folder), SHARD_LIMIT) {
+                Ok(pack) => {
+                    tracing::info!(folder, pipelines = pack.len(), "pipeline packs: this hardware and driver's pack");
+                    PRUNE_DUE.store(true, Relaxed);
+                    Some(pack)
                 }
-            })
-            .clone(),
-    )
+                Err(e) => {
+                    tracing::warn!(error = %e, folder, "pipeline packs: not opened, pipelines are kept in legacy entries");
+                    None
+                }
+            }
+        })
+        .as_ref();
+    // Once opened: the cache cap is applied by the metadata flusher.
+    if PRUNE_DUE.load(Relaxed) && !PRUNE_ASKED.swap(true, Relaxed) {
+        meta_kick();
+    }
+    pack
+}
+
+/// The pack folder's key: `pix` with the GPU capture library in the
+/// process, vkd3d-proton's host under Wine ([`vkd3d_host`]), else the
+/// adapter and its driver ([`adapter_key`]), or `default` when they are not
+/// to be had.
+fn hw_key() -> String {
+    if crate::pix::capturing() {
+        return "pix".to_owned();
+    }
+    if let Some(host) = vkd3d_host() {
+        return host.to_owned();
+    }
+    adapter_key().unwrap_or_else(|| {
+        tracing::warn!("pipeline packs: the adapter and driver are not known, the pack is `packs-default`");
+        "default".to_owned()
+    })
+}
+
+/// The host device's adapter and user-mode driver version as a folder key
+/// (`pack::hw_key_from`).
+fn adapter_key() -> Option<String> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIDevice, IDXGIFactory4,
+    };
+    use windows::core::Interface;
+    let device = &crate::host::host()?.device;
+    // SAFETY: plain queries of the live device's adapter.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).map_or(0, |v| v as u64);
+        Some(super::pack::hw_key_from(desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision, driver))
+    }
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -332,13 +419,14 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
+/// Whether the entry named `name` is queued for the writer, in the pack, or
+/// a legacy entry at its full header's length (a damaged one is found when
+/// it is read).
 fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    on_disk_in(pack(), legacy(), name)
 }
 
 /// What [`read`] found for a pipeline.
@@ -351,16 +439,44 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in the pack, or a
+/// legacy entry.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else { return Found::Absent };
+    let (pack, legacy) = (pack(), legacy());
+    if pack.is_none() && legacy.is_none() {
+        return Found::Absent;
+    }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(&dir, name));
-    let found = match bytes {
+    let found = read_in(pack, legacy, name);
+    COUNTS.read.add(began.elapsed());
+    found
+}
+
+/// Whether the entry named `name` is in `pack` (flushed), or else at its
+/// full header's length among the `legacy` entries.
+fn on_disk_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) -> bool {
+    pack.is_some_and(|p| p.contains(&key_of(name)))
+        || legacy.is_some_and(|dir| std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+}
+
+/// The entry named `name`: in `pack`, else among the `legacy` entries a
+/// run before the packs wrote. A damaged pack record is damaged (its
+/// pipeline is made again and a new record appended), not looked for
+/// among the legacy entries.
+fn read_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) -> Found {
+    if let Some(pack) = pack {
+        match pack.read(&key_of(name)) {
+            PackRead::Blob(blob) => return Found::Blob(blob),
+            PackRead::Damaged => return Found::Damaged,
+            PackRead::Absent => {}
+        }
+    }
+    let Some(dir) = legacy else { return Found::Absent };
+    match std::fs::read(path_of(dir, name)) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
@@ -370,9 +486,61 @@ fn read(name: &str) -> Found {
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
-    };
-    COUNTS.read.add(began.elapsed());
-    found
+    }
+}
+
+/// What [`store`] did with an entry.
+#[derive(Debug, PartialEq, Eq)]
+enum Stored {
+    /// Appended to the pack's writer: the record's bytes. Found once the
+    /// pack is flushed.
+    Appended(u64),
+    /// The pack has it already.
+    Skipped,
+    /// Written as a legacy entry (no pack, or the pack's writer failed).
+    Legacy,
+    /// A legacy entry of the name is there already.
+    LegacyThere,
+    Failed,
+}
+
+/// Stores the entry named `name` (the writer's thread): appended to `pack`
+/// unless it has one already (or over it, `replace`: the one there was
+/// refused or damaged), with the `checksum` its maker worked out. Without
+/// a pack, or if its writer fails, as a legacy entry in `legacy`.
+fn store(
+    pack: Option<&PipelinePack>,
+    legacy: Option<&Path>,
+    name: &str,
+    blob: &[u8],
+    checksum: u64,
+    replace: bool,
+) -> Stored {
+    if let Some(pack) = pack {
+        let key = key_of(name);
+        if !replace && pack.contains(&key) {
+            return Stored::Skipped;
+        }
+        match pack.append(key, blob, checksum) {
+            Ok(bytes) => return Stored::Appended(bytes),
+            Err(e) => {
+                if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %e, "pipeline packs: a record was not written, the run goes on in legacy entries");
+                }
+            }
+        }
+    }
+    let Some(dir) = legacy else { return Stored::Failed };
+    match write_legacy(dir, name, blob, replace) {
+        Ok(true) => Stored::Legacy,
+        Ok(false) => Stored::LegacyThere,
+        Err(e) => {
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, "pipeline blobs: an entry was not written");
+            }
+            Stored::Failed
+        }
+    }
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -576,6 +744,9 @@ struct Entry {
     name: String,
     blob: Arc<[u8]>,
     replace: bool,
+    /// The blob's checksum (`pack::checksum`), worked out by the thread
+    /// that made the pipeline so the writer does no hashing.
+    checksum: u64,
 }
 
 /// What the writer takes next from a [`ByteGate`].
@@ -658,7 +829,6 @@ impl<T> ByteGate<T> {
     }
 
     /// The writer's next job if there is one now.
-    #[cfg(test)]
     pub(crate) fn try_next(&self) -> Option<Next<T>> {
         Self::take(&mut self.lock())
     }
@@ -709,11 +879,13 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     if !writer() {
         return;
     }
+    // On this thread, before the queue: the writer only copies bytes.
+    let checksum = super::pack::checksum(&blob);
     let before = mark_queued(&mut QUEUED.lock().unwrap_or_else(|e| e.into_inner()), name, &blob);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     let bytes = blob.len() as u64;
     let limit = blob_queue_limit_bytes(super::make::available_commit_bytes().unwrap_or(u64::MAX));
-    match GATE.push(Entry { name: name.to_owned(), blob, replace }, bytes, limit, super::make::on_worker()) {
+    match GATE.push(Entry { name: name.to_owned(), blob, replace, checksum }, bytes, limit, super::make::on_worker()) {
         Ok(waited) => {
             if waited {
                 COUNTS.waited.fetch_add(1, Relaxed);
@@ -787,6 +959,10 @@ fn writer() -> bool {
             // Below the title's threads and ours that it waits for, but at
             // normal while the title waits for pipelines made in bulk.
             let mut bulk = None;
+            // Appended to the pack and not yet flushed: still found in the
+            // queue ([`QUEUED`]) until they are.
+            let mut unflushed: Vec<(String, u64)> = Vec::new();
+            let mut unflushed_bytes = 0;
             loop {
                 let now = super::make::bulk_building();
                 if bulk != Some(now) {
@@ -796,17 +972,45 @@ fn writer() -> bool {
                         let _ = SetThreadPriority(GetCurrentThread(), writer_priority(now));
                     }
                 }
-                match GATE.next() {
-                    Next::Entry(Entry { name, blob, replace }, bytes) => {
-                        write(&name, &blob, replace);
-                        forget(&name);
+                // Flushed whenever the queue runs dry, and every few MiB.
+                let next = match GATE.try_next() {
+                    Some(next) => next,
+                    None => {
+                        settle(&mut unflushed);
+                        unflushed_bytes = 0;
+                        GATE.next()
+                    }
+                };
+                match next {
+                    Next::Entry(Entry { name, blob, replace, checksum }, bytes) => {
+                        let _zone = larp_tracy::zone!("pipeline blob: write");
+                        let began = Instant::now();
+                        let stored = store(pack(), entries(), &name, &blob, checksum, replace);
+                        COUNTS.write.add(began.elapsed());
                         drop(blob);
-                        GATE.done(bytes);
+                        match stored {
+                            Stored::Appended(record) => {
+                                COUNTS.written.fetch_add(1, Relaxed);
+                                COUNTS.written_bytes.fetch_add(record, Relaxed);
+                                unflushed.push((name, bytes));
+                                unflushed_bytes += record;
+                                if unflushed_bytes >= FLUSH_AT {
+                                    settle(&mut unflushed);
+                                    unflushed_bytes = 0;
+                                }
+                            }
+                            other => {
+                                if other == Stored::Legacy {
+                                    COUNTS.written.fetch_add(1, Relaxed);
+                                    COUNTS.written_bytes.fetch_add((HEADER as u64) + bytes, Relaxed);
+                                }
+                                forget(&name);
+                                GATE.done(bytes);
+                            }
+                        }
                     }
-                    Next::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
+                    // The lists are the metadata flusher's: never a blob's wait.
+                    Next::Created => meta_kick(),
                 }
             }
         });
@@ -820,16 +1024,35 @@ fn writer() -> bool {
     })
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
-    let _zone = larp_tracy::zone!("pipeline blob: write");
-    let path = path_of(&dir, name);
-    if !replace && path.is_file() {
+/// The bytes appended to the pack between flushes at most, while the
+/// writer's queue does not run dry.
+const FLUSH_AT: u64 = 4 << 20;
+
+/// Flushes the pack, so the records appended are found in it, and only
+/// then lets them go from the queue ([`forget`]) and frees their room.
+fn settle(unflushed: &mut Vec<(String, u64)>) {
+    if unflushed.is_empty() {
         return;
     }
-    let began = Instant::now();
+    if let Some(Err(e)) = pack().map(PipelinePack::flush)
+        && COUNTS.write_failed.fetch_add(1, Relaxed) == 0
+    {
+        tracing::warn!(error = %e, "pipeline packs: records were not written, they are compiled again by the next run");
+    }
+    for (name, bytes) in unflushed.drain(..) {
+        forget(&name);
+        GATE.done(bytes);
+    }
+}
+
+/// Writes the legacy entry named `name` in `dir`: to a temporary name
+/// beside it, renamed over it when whole. `Ok(false)` when one is there and
+/// not to be replaced.
+fn write_legacy(dir: &Path, name: &str, blob: &[u8], replace: bool) -> std::io::Result<bool> {
+    let path = path_of(dir, name);
+    if !replace && path.is_file() {
+        return Ok(false);
+    }
     let tmp = path.with_extension("tmp");
     let written = path
         .parent()
@@ -841,50 +1064,189 @@ fn write(name: &str, blob: &[u8], replace: bool) {
             file.write_all(blob)
         })
         .and_then(|()| std::fs::rename(&tmp, &path));
-    COUNTS.write.add(began.elapsed());
-    match written {
-        Ok(()) => {
-            COUNTS.written.fetch_add(1, Relaxed);
-            COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
-                tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
-            }
-        }
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| true)
+}
+
+/// The metadata flusher's wake-ups: a save of the lists asked for any
+/// number of times is one save.
+static META: ByteGate<()> = ByteGate::new();
+
+/// The cache cap is to be applied: once, after the pack is opened; and
+/// whether the metadata flusher was woken for it.
+static PRUNE_DUE: AtomicBool = AtomicBool::new(false);
+static PRUNE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Wakes the metadata flusher ([`meta_thread`]), started on first use.
+fn meta_kick() {
+    if meta_thread() {
+        META.ask_created();
     }
 }
 
-/// Called once a second by the host's sweep: at most
-/// every 20 s, when the title created pipelines the list lacks or
-/// entries were written since the last time, the writer appends to the
-/// list and says the counts.
+/// Starts the metadata flusher, `larp-pipeline-meta`, on first use;
+/// whether it runs. It saves the lists of the title's creations
+/// (`super::created::save`), the Played Set and the warm index, and applies
+/// the cache cap: on a thread of its own, below normal priority, so that
+/// none of it waits behind a blob or holds one up.
+fn meta_thread() -> bool {
+    static META_THREAD: OnceLock<bool> = OnceLock::new();
+    *META_THREAD.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("larp-pipeline-meta".into()).spawn(|| {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            loop {
+                if let Next::Created = META.next() {
+                    meta_flush();
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "pipeline lists: no thread to save them, they are saved at the end");
+                false
+            }
+        }
+    })
+}
+
+/// One round of the metadata flusher.
+fn meta_flush() {
+    // Once the pack is open (the flag is left set until then).
+    if let (Some(dir), Some(Some(pack))) = (DIR.get(), PACK.get())
+        && PRUNE_DUE.swap(false, Relaxed)
+    {
+        let cap = super::pack::cache_cap_bytes(std::env::var("LARP_PIPELINE_CACHE_CAP_GB").ok().as_deref());
+        let removed = super::pack::prune(dir, pack.dir(), cap);
+        if !removed.is_empty() {
+            tracing::info!(
+                folders = removed.len(),
+                cap_gb = cap >> 30,
+                "pipeline packs: packs of other hardware or drivers deleted, oldest first, under the cache cap"
+            );
+        }
+    }
+    save_created();
+    flush_metadata();
+    say("a save of the list");
+}
+
+/// Flushes the pack's appended records, then writes the warm index's
+/// buffered keys and, if it changed, the Played Set. On the calling thread:
+/// the metadata flusher, and the end. A key is noted warm once its blob is
+/// queued; the pack is flushed first so the warm index on disk runs ahead
+/// of it as little as may be (a warm key whose blob was lost costs one
+/// compile at its first draw, and is then kept).
+pub(crate) fn flush_metadata() {
+    // `PACK.get()`, not `pack()`: the end never opens a pack.
+    if let Some(Some(pack)) = PACK.get()
+        && let Err(e) = pack.flush()
+    {
+        tracing::warn!(error = %e, "pipeline packs: records were not written, they are compiled again by the next run");
+    }
+    let warm = WARM.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(Err(e)) = warm.map(|w| w.flush()) {
+        tracing::warn!(error = %e, "warm index: not written, its keys are found again by the next run");
+    }
+    if let Some(dir) = DIR.get() {
+        super::played::save_if_dirty(dir);
+    }
+}
+
+/// The warm index of this run's build stamp: in the pack's folder, opened
+/// on first use and again if the stamp changes.
+static WARM: RwLock<Option<Arc<WarmIndex>>> = RwLock::new(None);
+
+/// Keys noted warm since the start, for [`save_soon`].
+static WARM_NOTED: AtomicU64 = AtomicU64::new(0);
+
+fn warm(stamp: &[u8; 32]) -> Option<Arc<WarmIndex>> {
+    if let Some(warm) = WARM.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|w| w.stamp() == stamp) {
+        return Some(warm.clone());
+    }
+    let pack = pack()?;
+    let mut slot = WARM.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(warm) = slot.as_ref() {
+        if warm.stamp() == stamp {
+            return Some(warm.clone());
+        }
+        let _ = warm.flush();
+    }
+    let warm = Arc::new(WarmIndex::open(&pack.dir().join(WARM_FILE), *stamp));
+    *slot = Some(warm.clone());
+    Some(warm)
+}
+
+/// Whether the title pipeline with `pending_key` (`make::key_of`) has its
+/// blob kept under `build_stamp` (the translator's build and every Shader
+/// Replacement): a warm start then passes it over without a Commit Budget
+/// slot, a shader decoded or a root signature made. An in-memory lookup;
+/// `false` without a cache folder.
+#[allow(dead_code)] // Called by the warm-skip fast path (lane 3).
+pub(crate) fn warm_has_key(pending_key: &str, build_stamp: &[u8; 32]) -> bool {
+    let key = key_of(pending_key);
+    if let Some(warm) = WARM.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|w| w.stamp() == build_stamp) {
+        return warm.has(&key);
+    }
+    warm(build_stamp).is_some_and(|w| w.has(&key))
+}
+
+/// Notes the title pipeline with `pending_key` warm under `build_stamp`;
+/// written by the next [`flush_metadata`].
+#[allow(dead_code)] // Called by the warm-skip fast path (lane 3).
+pub(crate) fn note_warm_key(pending_key: &str, build_stamp: &[u8; 32]) {
+    if warm(build_stamp).is_some_and(|w| w.note(key_of(pending_key))) {
+        WARM_NOTED.fetch_add(1, Relaxed);
+    }
+}
+
+/// Called once a second by the host's sweep: at most every 20 s, when the
+/// title created pipelines the list lacks, entries were written, keys were
+/// noted warm or played since the last time, the metadata flusher saves
+/// the lists and says the counts.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    // Nothing is kept without a cache folder: no save to wake for.
+    if DIR.get().is_none() {
+        return;
+    }
     let now = crate::host::now_ms();
     if now < LAST.load(Relaxed) + 20_000 {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    let noted = WARM_NOTED.load(Relaxed);
+    if !super::created::waiting()
+        && !super::played::dirty()
+        && WRITTEN.load(Relaxed) == written
+        && NOTED.load(Relaxed) == noted
+    {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    if writer() {
-        GATE.ask_created();
-    }
+    NOTED.store(noted, Relaxed);
+    meta_kick();
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title`): waits up to 2 s for the writer's queue to be
+/// written (the pack flushed), writes the warm index and the Played Set,
+/// then says the counts. The lists of the title's creations are saved
+/// next, on this thread (`save_created`).
 pub(crate) fn end() {
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    flush_metadata();
     say("the end");
 }
 
@@ -1092,6 +1454,119 @@ mod tests {
         mark_queued(&mut queued, "r", &newer);
         unmark_refused(&mut queued, "r", &refused, before);
         assert!(queued.as_ref().and_then(|q| q.get("r")).is_some_and(|b| Arc::ptr_eq(b, &newer)));
+    }
+
+    use super::super::pack::{PipelinePack, SHARD_LIMIT, checksum, key_of, tests::scratch};
+
+    /// A legacy entry as v1.1.0 wrote it: `blobs/<2 hex>/<30 hex>`.
+    fn legacy_entry(dir: &Path, name: &str, blob: &[u8]) {
+        let path = path_of(dir, name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = header(blob).to_vec();
+        bytes.extend_from_slice(blob);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn found(f: Found) -> Option<Vec<u8>> {
+        match f {
+            Found::Blob(b) => Some(b.to_vec()),
+            _ => None,
+        }
+    }
+
+    const A: &str = "0123456789abcdef0123456789abcdef";
+    const B: &str = "fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn legacy_entries_are_read_when_the_pack_lacks_them() {
+        let root = scratch("blobs-legacy");
+        let legacy = root.join("blobs");
+        legacy_entry(&legacy, A, b"legacy blob A");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+        assert_eq!(found(read_in(Some(&pack), Some(&legacy), A)), Some(b"legacy blob A".to_vec()));
+        assert!(on_disk_in(Some(&pack), Some(&legacy), A));
+        assert!(matches!(read_in(Some(&pack), Some(&legacy), B), Found::Absent));
+        assert!(!on_disk_in(Some(&pack), Some(&legacy), B));
+        // No pack at all (it could not be opened): the legacy entries still serve.
+        assert_eq!(found(read_in(None, Some(&legacy), A)), Some(b"legacy blob A".to_vec()));
+        // A damaged legacy entry is damaged, as before.
+        let path = path_of(&legacy, B);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [0u8; HEADER + 4]).unwrap();
+        assert!(matches!(read_in(Some(&pack), Some(&legacy), B), Found::Damaged));
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_pack_is_read_before_legacy_entries() {
+        let root = scratch("blobs-pack-first");
+        let legacy = root.join("blobs");
+        legacy_entry(&legacy, A, b"old");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+        let blob = b"new from the pack";
+        pack.append(key_of(A), blob, checksum(blob)).unwrap();
+        pack.flush().unwrap();
+        assert_eq!(found(read_in(Some(&pack), Some(&legacy), A)), Some(blob.to_vec()));
+        // In the pack only, with no legacy folder at all.
+        assert_eq!(found(read_in(Some(&pack), None, A)), Some(blob.to_vec()));
+        assert!(on_disk_in(Some(&pack), None, A));
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_pack_record_is_damaged_not_a_legacy_fallback() {
+        let root = scratch("blobs-pack-damaged");
+        let legacy = root.join("blobs");
+        legacy_entry(&legacy, A, b"legacy");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+        pack.append(key_of(A), b"payload", checksum(b"payload") ^ 1).unwrap();
+        pack.flush().unwrap();
+        // The pipeline is then made again and its record replaced.
+        assert!(matches!(read_in(Some(&pack), Some(&legacy), A), Found::Damaged));
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_writer_appends_to_the_pack_and_skips_what_it_has() {
+        let root = scratch("blobs-store");
+        let legacy = root.join("blobs");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+        let record = |payload: u64| super::super::pack::HEADER_LEN + payload + super::super::pack::TRAILER_LEN;
+        let blob = b"first";
+        assert_eq!(store(Some(&pack), Some(&legacy), A, blob, checksum(blob), false), Stored::Appended(record(5)));
+        pack.flush().unwrap();
+        // Written once: a second without `replace` is passed over.
+        assert_eq!(store(Some(&pack), Some(&legacy), A, b"again", checksum(b"again"), false), Stored::Skipped);
+        // A refused or damaged one is replaced: appended, and found from then on.
+        assert_eq!(
+            store(Some(&pack), Some(&legacy), A, b"replaced", checksum(b"replaced"), true),
+            Stored::Appended(record(8))
+        );
+        pack.flush().unwrap();
+        assert_eq!(found(read_in(Some(&pack), Some(&legacy), A)), Some(b"replaced".to_vec()));
+        // No file per pipeline is made beside the pack.
+        assert!(!legacy.exists());
+        drop(pack);
+        // Without a pack the writer keeps the legacy layout.
+        assert_eq!(store(None, Some(&legacy), B, b"legacy", checksum(b"legacy"), false), Stored::Legacy);
+        assert_eq!(found(read_in(None, Some(&legacy), B)), Some(b"legacy".to_vec()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_metadata_flusher_has_its_own_gate() {
+        // A save of the lists asked of the metadata gate never enters the
+        // blob writer's queue, so it never runs ahead of a queued blob.
+        let blobs = ByteGate::<u32>::new();
+        let meta = ByteGate::<()>::new();
+        blobs.push(1, 10, 100, false).unwrap();
+        meta.ask_created();
+        assert_eq!(blobs.try_next(), Some(Next::Entry(1, 10)));
+        assert_eq!(blobs.try_next(), None);
+        assert_eq!(meta.try_next(), Some(Next::Created));
     }
 
     #[test]
