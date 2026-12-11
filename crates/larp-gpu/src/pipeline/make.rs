@@ -322,6 +322,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::created::note_quad(&base.key);
     }
     if p.made.get().is_none() {
+        let stood = Instant::now();
         start(p, REQUESTED);
         if waits_for_all() {
             wait_for(p, frame);
@@ -331,8 +332,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 wait_lasting(p, frame);
             }
         }
+        STOOD[0].fetch_add(1, Ordering::Relaxed);
+        STOOD[1].fetch_add(stood.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
     p.made.get()?.as_ref()
+}
+
+/// Since the frame line last took them ([`title_stood`]), in every build:
+/// draws and dispatches whose pipeline was not made when they asked
+/// ([`ready`]), the microseconds they stood in it, and the pipelines the
+/// asking threads made themselves ([`make_here`]). A stall's report notes
+/// a making or a wait only while it lasts: a title thread that made one
+/// pipeline after another from its blob stood "between submissions" for
+/// seconds with nothing noted at the moment the report looked.
+static STOOD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`STOOD`], taken.
+pub(crate) fn title_stood() -> [u64; 3] {
+    std::array::from_fn(|i| STOOD[i].swap(0, Ordering::Relaxed))
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -666,6 +683,7 @@ fn make_here(p: &Pending) {
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+    STOOD[2].fetch_add(1, Ordering::Relaxed);
     finished();
 }
 
