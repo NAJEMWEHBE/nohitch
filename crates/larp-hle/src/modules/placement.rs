@@ -367,23 +367,56 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: in [`Mode::Fast`] and [`Mode::Free`]
+/// not passed on (the module's text; the answer is the mask the thread is
+/// taken to have: the better cores, or the process's own when nothing is
+/// bound); in [`Mode::Title`] the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
+    let kept = match mask_answer(mode(), bound_to()) {
+        MaskAnswer::Host => {
+            return host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask);
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        MaskAnswer::Bound(bound) => bound,
+        MaskAnswer::Kept => process_mask(),
+    };
+    SAID.call_once(|| {
+        tracing::debug!(
+            asked = listed(mask as u64),
+            "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+        )
+    });
+    kept
+}
+
+/// What [`SetThreadAffinityMask`] does with a title's mask.
+enum MaskAnswer {
+    /// The host's call, as it is (`title`).
+    Host,
+    /// Not passed on; the thread is bound to these processors (`fast`).
+    Bound(usize),
+    /// Not passed on; the thread keeps the process's processors.
+    Kept,
+}
+
+fn mask_answer(mode: Mode, bound: Option<usize>) -> MaskAnswer {
+    match (mode, bound) {
+        (_, Some(bound)) => MaskAnswer::Bound(bound),
+        (Mode::Title, None) => MaskAnswer::Host,
+        (Mode::Fast | Mode::Free, None) => MaskAnswer::Kept,
     }
+}
+
+/// The processors the process may run on (an unbound thread's), or all of
+/// the first 64 if the host will not say.
+fn process_mask() -> usize {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 || allowed == 0 {
+        return usize::MAX;
+    }
+    allowed
 }
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
@@ -509,5 +542,20 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affinity_mask_passes_only_in_title_mode() {
+        // fast with nothing bound (a host whose cores are all alike), and free:
+        // the title's mask of one console processor is not passed on.
+        assert!(matches!(mask_answer(Mode::Fast, None), MaskAnswer::Kept));
+        assert!(matches!(mask_answer(Mode::Free, None), MaskAnswer::Kept));
+        assert!(matches!(mask_answer(Mode::Fast, Some(0b1100)), MaskAnswer::Bound(0b1100)));
+        assert!(matches!(mask_answer(Mode::Title, None), MaskAnswer::Host));
     }
 }

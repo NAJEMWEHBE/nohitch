@@ -141,12 +141,28 @@ static PROMPT: u8 = 0;
 
 /// There is nobody to ask: granted when the quota has room, else declined.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = if bytes <= space().total_free {
-        S_OK
-    } else {
-        E_ABORT
-    };
-    xasync::finished(block, (&raw const PROMPT).cast(), hr)
+    xasync::finished(block, (&raw const PROMPT).cast(), granted(bytes, space()))
+}
+
+/// The prompt's answer without anybody to ask: `bytes` must be writable now,
+/// within the quota and on the host disk.
+fn granted(bytes: u64, space: SpaceInfo) -> HRESULT {
+    if bytes <= space.available_free { S_OK } else { E_ABORT }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_prompt_declines_when_the_disk_is_full() {
+        let mib = 1 << 20;
+        let full_disk = SpaceInfo { available_free: 0, total_free: 1024 * mib, used: 0, total: 1024 * mib };
+        assert_eq!(granted(mib, full_disk), E_ABORT);
+        let room = SpaceInfo { available_free: 1024 * mib, ..full_disk };
+        assert_eq!(granted(mib, room), S_OK);
+        assert_eq!(granted(2048 * mib, room), E_ABORT);
+    }
 }
 
 extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
