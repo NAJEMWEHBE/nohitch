@@ -210,7 +210,9 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
   });
 
     expect(shaderInventory.precisionFaults).toBe(0);
+    const smoke = shaderInventory.items.find((i) => i.hash === 'e4a9f58e3acfcf7b');
     expect(smoke).toBeDefined();
+    expect(smoke?.preciseCount).toBeGreaterThan(300);
   });
 });
 
