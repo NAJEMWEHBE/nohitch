@@ -42,9 +42,23 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
     if sgd5::is_sgd5(data) {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
+    // A record's deflate stream (`n - 12` bytes from 12 past its marker,
+    // `n` the u32 before the marker: `larp_game::sgd5`) may keep its
+    // container in a stored block, as is: found there, it is the record's,
+    // already listed.
+    let packed: Vec<std::ops::Range<usize>> = out
+        .iter()
+        .filter_map(|s| match s {
+            Source::Packed(r) => {
+                let n = data.get(r.offset.checked_sub(4)?..r.offset)?;
+                Some(r.offset + 12..r.offset + u32::from_le_bytes(n.try_into().ok()?) as usize)
+            }
+            Source::Raw { .. } => None,
+        })
+        .collect();
     // Exactly the bytes the parser checked: what follows a container is not
     // part of it (nor of its hash).
-    let raw = memchr::memmem::find_iter(data, b"DXBC").filter_map(|offset| {
+    let raw = memchr::memmem::find_iter(data, b"DXBC").filter(|at| !packed.iter().any(|r| r.contains(at))).filter_map(|offset| {
         let size = Container::parse(&data[offset..]).ok()?.size;
         Some(Source::Raw {
             offset,
@@ -77,21 +91,22 @@ struct Totals {
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
+    let mut unread = Vec::new();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
+        let walk = crate::walk::files(root)?;
+        unread.extend(walk.unread);
+        for entry in walk.files {
             let path = entry.path();
             if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
                 eprintln!("skipping large file {}", path.display());
                 continue;
             }
-            let Ok(data) = std::fs::read(path) else {
-                continue;
+            let data = match std::fs::read(path) {
+                Ok(data) => data,
+                Err(e) => {
+                    unread.push((path.to_path_buf(), e.to_string()));
+                    continue;
+                }
             };
             let mut found_here = 0;
             for source in sources(&data) {
@@ -223,7 +238,63 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     if t.containers == 0 {
         println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
+    crate::walk::report_unread(&unread);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty container: the header alone, no parts.
+    fn container() -> Vec<u8> {
+        let mut c = b"DXBC".to_vec();
+        c.extend([0u8; 16]);
+        c.extend(1u16.to_le_bytes());
+        c.extend(0u16.to_le_bytes());
+        c.extend(32u32.to_le_bytes());
+        c.extend(0u32.to_le_bytes());
+        c
+    }
+
+    /// An SGD5 file of one record whose deflate stream keeps `content` in
+    /// a stored (uncompressed) block, so its bytes lie in the file as they are.
+    fn sgd5_stored(content: &[u8]) -> Vec<u8> {
+        let len = content.len() as u16;
+        let mut deflate = vec![0x01];
+        deflate.extend(len.to_le_bytes());
+        deflate.extend((!len).to_le_bytes());
+        deflate.extend(content);
+        let n = (deflate.len() + 12) as u32;
+        let mut file = b"SGD5".to_vec();
+        file.push(5);
+        file.extend(b"name\0");
+        file.push(0x32);
+        file.extend(n.to_le_bytes());
+        file.extend(0x000D_DCE7_u32.to_le_bytes());
+        file.extend(n.to_le_bytes());
+        file.extend((content.len() as u32).to_le_bytes());
+        file.extend(deflate);
+        file
+    }
+
+    #[test]
+    fn a_container_in_a_stored_record_is_found_once() {
+        let mut file = sgd5_stored(&container());
+        let found = sources(&file);
+        assert_eq!(found.len(), 1, "{:?}", found.iter().map(Source::label).collect::<Vec<_>>());
+        assert!(matches!(found[0], Source::Packed(_)));
+        assert_eq!(found[0].bytes().unwrap().as_ref(), container());
+        // One stored as is outside any record is still found.
+        file.extend(container());
+        assert_eq!(sources(&file).len(), 2);
+    }
+
+    #[test]
+    fn a_survey_of_a_root_that_cannot_be_read_fails() {
+        let missing = std::env::temp_dir().join(format!("larp-survey-missing-{}", std::process::id()));
+        assert!(run(vec![missing], false, false).is_err());
+    }
 }
 
 fn format_instruction(i: &Instruction, wave64: bool) -> String {

@@ -11,11 +11,38 @@ use larp_pe::{ImageInfo, ImportSymbol};
 
 #[derive(Default)]
 struct DllStats {
-    functions: BTreeSet<ImportSymbol>,
+    functions: BTreeSet<Function>,
     hle: usize,
     host: usize,
     missing: usize,
     images: BTreeSet<PathBuf>,
+}
+
+/// An imported function by name or ordinal; the hint, which differs from
+/// image to image, is not part of it.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Function {
+    Name(String),
+    Ordinal(u16),
+}
+
+impl DllStats {
+    /// Counts the dll's function `symbol`, classed `class`, once across
+    /// all images.
+    fn count(&mut self, symbol: &ImportSymbol, class: Option<Provenance>) {
+        let function = match symbol {
+            ImportSymbol::Name { name, .. } => Function::Name(name.clone()),
+            ImportSymbol::Ordinal(o) => Function::Ordinal(*o),
+        };
+        if self.functions.insert(function) {
+            match class {
+                Some(Provenance::Hle) => self.hle += 1,
+                Some(Provenance::Host) => self.host += 1,
+                Some(Provenance::Title) => unreachable!("census maps no title DLLs"),
+                None => self.missing += 1,
+            }
+        }
+    }
 }
 
 pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> {
@@ -32,13 +59,17 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
 
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
+        let walk = crate::walk::files(root)?;
+        failed.extend(walk.unread);
+        for entry in walk.files {
             let path = entry.path();
-            if !entry.file_type().is_file() || !looks_like_pe(path) {
-                continue;
+            match looks_like_pe(path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(e) => {
+                    failed.push((path.to_path_buf(), e.to_string()));
+                    continue;
+                }
             }
             let info = match std::fs::read(path)
                 .map_err(anyhow::Error::from)
@@ -63,15 +94,7 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
                             .or_default()
                             .insert(path.to_path_buf());
                     }
-                    // Count each dll!function once across all images.
-                    if stats.functions.insert(e.symbol.clone()) {
-                        match class {
-                            Some(Provenance::Hle) => stats.hle += 1,
-                            Some(Provenance::Host) => stats.host += 1,
-                            Some(Provenance::Title) => unreachable!("census maps no title DLLs"),
-                            None => stats.missing += 1,
-                        }
-                    }
+                    stats.count(&e.symbol, class);
                 }
             }
         }
@@ -113,12 +136,47 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_function_is_counted_once_whatever_its_hint() {
+        let mut stats = DllStats::default();
+        let named = |hint| ImportSymbol::Name { hint, name: "Sleep".to_owned() };
+        stats.count(&named(1), None);
+        stats.count(&named(7), None);
+        stats.count(&ImportSymbol::Ordinal(7), Some(Provenance::Host));
+        assert_eq!((stats.functions.len(), stats.missing, stats.host), (2, 1, 1));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_opened_is_no_non_match() {
+        let dir = std::env::temp_dir().join(format!("larp-census-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, bytes, pe) in [("pe.bin", &b"MZ\x90\0"[..], true), ("short.bin", b"M", false), ("other.bin", b"ELF", false)] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            assert_eq!(looks_like_pe(&dir.join(name)).unwrap(), pe, "{name}");
+        }
+        assert!(looks_like_pe(&dir.join("missing.bin")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_read_fails_the_census() {
+        let missing = std::env::temp_dir().join(format!("larp-census-missing-{}", std::process::id()));
+        assert!(run(vec![missing], false, false).is_err());
+    }
+}
+
 /// Cheap pre-filter: an `MZ` header, regardless of extension (console
-/// packages do not always use .exe/.dll).
-fn looks_like_pe(path: &Path) -> bool {
+/// packages do not always use .exe/.dll). A file under two bytes is no
+/// match; one that cannot be opened or read is an error.
+fn looks_like_pe(path: &Path) -> std::io::Result<bool> {
     let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ"
+    match std::fs::File::open(path)?.read_exact(&mut magic) {
+        Ok(()) => Ok(&magic == b"MZ"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }

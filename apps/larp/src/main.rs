@@ -19,6 +19,7 @@ mod shader;
 mod shaders;
 mod subrender;
 mod translate;
+mod walk;
 
 use std::path::PathBuf;
 
