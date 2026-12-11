@@ -55,8 +55,6 @@ pub(crate) const DEFAULT_SENS: f32 = 0.0015;
 /// cameras did not run (a map, a cut-scene), and the camera must not jump.
 const STALE_US: u64 = 100_000;
 
-pub use crate::modules::gameinput::mnk::{MouseActivity, take_mouse_activity};
-
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SENS.to_bits());
@@ -89,7 +87,10 @@ fn ptr_ok(at: u64) -> bool {
 
 /// Normalizes `AimSensitivity` into the safe radians-per-count range.
 pub(crate) fn normalize_aim_sensitivity(sensitivity: Option<f32>) -> f32 {
-    sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05)
+    sensitivity
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(DEFAULT_SENS)
+        .clamp(larp_keymap::AIM_SENSITIVITY_MIN, larp_keymap::AIM_SENSITIVITY_MAX)
 }
 
 /// Live native mouse look sensitivity (radians per mouse count).
@@ -417,7 +418,6 @@ fn apply_raw_motion(dx: i32, dy: i32) {
     if dx != 0 || dy != 0 {
         RAW_DX.fetch_add(dx, Ordering::Relaxed);
         RAW_DY.fetch_add(dy, Ordering::Relaxed);
-        crate::modules::gameinput::mnk::record_mouse_motion(dx, dy);
         let mag = u64::from(dx.unsigned_abs()).saturating_add(u64::from(dy.unsigned_abs()));
         crate::modules::gameinput::tracker::NATIVE_LOOK.motion(mag);
     }
@@ -1411,8 +1411,9 @@ mod tests {
 
     #[test]
     fn boot_without_keymap_hooks_idle_until_keymap_activates_and_controller_gates_deltas_and_ui() {
+        use crate::modules::gameinput::tracker::NATIVE_LOOK;
         let _guard = lock_globals();
-        let _ = take_mouse_activity();
+        let before = NATIVE_LOOK.read();
 
         // Boot without Keymap: hooks installed, but KBM is not allowed yet.
         apply_keymap_state(AimSettings::default(), false);
@@ -1421,7 +1422,7 @@ mod tests {
         assert!(!captured(), "must not capture cursor before Keymap activates");
         apply_raw_motion(30, -15);
         assert_eq!(take_delta(0x1000), (0, 0));
-        assert_eq!(take_mouse_activity(), MouseActivity::default());
+        assert_eq!(NATIVE_LOOK.read(), before);
         assert_eq!(resolve_ui_mode(true, true, kbm_allowed(), false, false, true), UiMode::None);
         assert_eq!(resolve_ui_mode(true, true, kbm_allowed(), false, true, true), UiMode::None);
 
@@ -1432,20 +1433,20 @@ mod tests {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         apply_raw_motion(12, -8);
         assert_eq!(take_delta(0x1000), (12, -8));
-        assert_eq!(take_mouse_activity().motion_counts, 20);
+        assert_eq!(NATIVE_LOOK.read().motion - before.motion, 20);
         assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, false, true), UiMode::Menu);
         assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::Map);
 
         // Queue a delta and then switch to Controller Only: capture releases and deltas drop.
         apply_raw_motion(25, 10);
-        let _ = take_mouse_activity();
         apply_keymap_state(AimSettings::default(), false);
         assert!(!captured(), "Controller Only must release cursor capture immediately");
         assert_eq!(take_delta(0x1000), (0, 0), "Controller Only must drop queued raw deltas");
         assert_eq!(take_delta(0x2000), (0, 0), "Controller Only must drop latched blending deltas");
+        let after_disable = NATIVE_LOOK.read();
         apply_raw_motion(40, -40);
         assert_eq!(take_delta(0x1000), (0, 0));
-        assert_eq!(take_mouse_activity(), MouseActivity::default());
+        assert_eq!(NATIVE_LOOK.read(), after_disable);
         assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, false, true), UiMode::None);
         assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::None);
 
@@ -1465,7 +1466,6 @@ mod tests {
         use larp_gpu::livetelemetry::InputFamily;
 
         let _guard = lock_globals();
-        let _ = take_mouse_activity();
 
         // Enable native mouse look and capture cursor (in-world Auto / KBM).
         apply_keymap_state(AimSettings::default(), true);

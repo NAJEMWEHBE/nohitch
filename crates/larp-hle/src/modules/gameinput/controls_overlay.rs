@@ -5,7 +5,7 @@
 //! All rendered text is strictly printable English ASCII (`0x20..=0x7E`),
 //! matching `larp_gpu::overlay`'s bitmap font.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use larp_gpu::livetelemetry::{InputFamily, SdlTypes};
@@ -229,6 +229,21 @@ pub(crate) fn build_notice_panel(family: InputFamily) -> Panel {
     }
 }
 
+/// Lightweight atomic signature of the live card inputs.
+pub(crate) type CardSignature = (InputFamily, PromptProfile, InputMode, SdlTypes, u64);
+
+/// Lock-free atomic signature of the live Quick Controls card state.
+pub(crate) fn live_signature() -> CardSignature {
+    let profile_setting = super::mnk::prompt_profile();
+    (
+        effective_family(active_family(), profile_setting),
+        profile_setting,
+        super::mnk::input_mode(),
+        sdl_types(),
+        super::mnk::keymap_revision(),
+    )
+}
+
 /// Snapshot of live state needed to render the F1 Quick Controls card.
 #[derive(Clone, Debug)]
 pub(crate) struct CardContext {
@@ -236,8 +251,9 @@ pub(crate) struct CardContext {
     pub(crate) profile_setting: PromptProfile,
     pub(crate) input_mode: InputMode,
     pub(crate) sdl_types: SdlTypes,
-    pub(crate) keymap: Option<ParsedKeymap>,
+    pub(crate) keymap: Option<Arc<ParsedKeymap>>,
     pub(crate) keymap_revision: u64,
+    pub(crate) hud_keys: larp_gpu::overlay::hud::Keys,
 }
 
 impl CardContext {
@@ -250,10 +266,11 @@ impl CardContext {
             sdl_types: sdl_types(),
             keymap: super::mnk::parsed_keymap(),
             keymap_revision: super::mnk::keymap_revision(),
+            hud_keys: larp_gpu::overlay::hud::keys(),
         }
     }
 
-    pub(crate) fn signature(&self) -> (InputFamily, PromptProfile, InputMode, SdlTypes, u64) {
+    pub(crate) fn signature(&self) -> CardSignature {
         (
             self.effective,
             self.profile_setting,
@@ -296,14 +313,16 @@ impl QuickControlsCard {
         self.last_signature = None;
     }
 
-    /// Processes one poll of `F1` against F10's state.
+    /// Processes one poll of `F1` against F10's state, invoking `build_ctx` ONLY
+    /// when the card opens or refreshes due to a changed signature.
     /// Returns `(overlay_action, send_controls_shortcut_to_f10)`.
-    pub(crate) fn step(
+    pub(crate) fn step_with(
         &mut self,
         f1_held: bool,
         f10_open: bool,
         f10_toggle_pressed: bool,
-        ctx: &CardContext,
+        sig: CardSignature,
+        build_ctx: impl FnOnce() -> CardContext,
     ) -> (CardAction, bool) {
         let f1_pressed = f1_held && !self.held;
         self.held = f1_held;
@@ -321,20 +340,33 @@ impl QuickControlsCard {
         if f1_pressed {
             self.open = !self.open;
             if self.open {
+                let ctx = build_ctx();
                 self.last_signature = Some(ctx.signature());
-                return (CardAction::Show(build_quick_controls_panel(ctx)), false);
+                return (CardAction::Show(build_quick_controls_panel(&ctx)), false);
             }
             self.last_signature = None;
             return (CardAction::Hide, false);
         }
-        if self.open {
-            let sig = ctx.signature();
-            if self.last_signature != Some(sig) {
-                self.last_signature = Some(sig);
-                return (CardAction::Show(build_quick_controls_panel(ctx)), false);
-            }
+        if self.open && self.last_signature != Some(sig) {
+            let ctx = build_ctx();
+            self.last_signature = Some(ctx.signature());
+            return (CardAction::Show(build_quick_controls_panel(&ctx)), false);
         }
         (CardAction::None, false)
+    }
+
+    /// Processes one poll of `F1` against F10's state using a pre-built context.
+    #[cfg(test)]
+    pub(crate) fn step(
+        &mut self,
+        f1_held: bool,
+        f10_open: bool,
+        f10_toggle_pressed: bool,
+        ctx: &CardContext,
+    ) -> (CardAction, bool) {
+        self.step_with(f1_held, f10_open, f10_toggle_pressed, ctx.signature(), || {
+            ctx.clone()
+        })
     }
 }
 
@@ -353,19 +385,18 @@ pub(crate) fn dismiss_for_f10() {
         .on_f10_opened();
 }
 
-/// Processes `F1` on the global quick-controls card, updating `larp_gpu::overlay`'s
-/// middle place when F10 is closed, and returning `true` when `F1` should be sent to
-/// an already-open F10 menu as `settings::CONTROLS_SHORTCUT`.
-pub(crate) fn handle_f1_poll(
+/// Processes `F1` on the global quick-controls card using live state, avoiding any
+/// `KeymapStore` snapshot lookup unless the card is opening or its atomic signature changed.
+pub(crate) fn handle_f1_poll_live(
     f1_held: bool,
     f10_open: bool,
     f10_toggle_pressed: bool,
-    ctx: &CardContext,
 ) -> bool {
+    let sig = live_signature();
     let (action, shortcut) = QUICK_CARD
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .step(f1_held, f10_open, f10_toggle_pressed, ctx);
+        .step_with(f1_held, f10_open, f10_toggle_pressed, sig, CardContext::live);
     match action {
         CardAction::Show(panel) => larp_gpu::overlay::show(panel),
         CardAction::Hide => larp_gpu::overlay::hide(),
@@ -470,7 +501,7 @@ fn push_group(
         out.push(HalfEntry::Action {
             label: action_short_label(spec.output),
             xbox: spec.xbox_prompt,
-            active: active_binding_text(spec, ctx.effective, ctx.keymap.as_ref()),
+            active: active_binding_text(spec, ctx.effective, ctx.keymap.as_deref()),
         });
     }
 }
@@ -653,11 +684,16 @@ pub(crate) fn build_quick_controls_panel(ctx: &CardContext) -> Panel {
         band: Band::Rule,
         spans: Vec::new(),
     });
+    let footer = format!(
+        "F1 hide  F10 settings  {} perf  {} cycle",
+        ctx.hud_keys.toggle.label(),
+        ctx.hud_keys.cycle.label(),
+    );
     rows.push(Row {
         band: Band::Plain,
         spans: vec![Span {
             column: 1,
-            text: "F1 hide   F10 settings & live controls   F9 perf".to_owned(),
+            text: clip_ascii(&footer, (COLUMNS - 2) as usize),
             tone: Tone::Dim,
         }],
     });
@@ -770,8 +806,9 @@ mod tests {
             profile_setting: PromptProfile::Auto,
             input_mode: InputMode::Auto,
             sdl_types: SdlTypes::Ok,
-            keymap: Some(shipped_keymap()),
+            keymap: Some(Arc::new(shipped_keymap())),
             keymap_revision: 1,
+            hud_keys: larp_gpu::overlay::hud::Keys::default(),
         }
     }
 
@@ -1004,8 +1041,9 @@ mod tests {
             profile_setting: PromptProfile::Pc,
             input_mode: InputMode::Kbm,
             sdl_types: SdlTypes::Ok,
-            keymap: Some(km),
+            keymap: Some(Arc::new(km)),
             keymap_revision: 2,
+            hud_keys: larp_gpu::overlay::hud::Keys::default(),
         };
         let panel = build_quick_controls_panel(&ctx);
         assert!(is_printable_ascii(&panel));
@@ -1015,5 +1053,80 @@ mod tests {
             text.contains("Mouse4"),
             "rebound RT key must show live: {text}"
         );
+    }
+
+    #[test]
+    fn quick_controls_card_footer_lists_real_hud_perf_keys() {
+        let panel = build_quick_controls_panel(&sample_ctx(InputFamily::PlayStation));
+        let footer = panel
+            .rows
+            .last()
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            footer.contains("RShift+F12") && footer.contains("RShift+F11"),
+            "F1 card footer must list real performance HUD keys, got: {footer}"
+        );
+        assert!(
+            !footer.contains("F9 perf"),
+            "F1 card footer must not hardcode F9 perf, got: {footer}"
+        );
+        assert!(is_printable_ascii(&panel));
+
+        // Custom HUD keys from LARP_OVERLAY_KEYS also appear in the footer.
+        let mut custom = sample_ctx(InputFamily::Pc);
+        custom.hud_keys = larp_gpu::overlay::hud::parse_keys("rctrl+home, f6").unwrap();
+        let custom_panel = build_quick_controls_panel(&custom);
+        let custom_footer = custom_panel
+            .rows
+            .last()
+            .unwrap()
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            custom_footer.contains("RCtrl+Home") && custom_footer.contains("F6"),
+            "custom HUD keys must show in footer: {custom_footer}"
+        );
+    }
+
+    #[test]
+    fn closed_card_skips_keymap_context_build() {
+        let mut card = QuickControlsCard::new();
+        let ctx = sample_ctx(InputFamily::PlayStation);
+        let sig = ctx.signature();
+        let mut builds = 0usize;
+
+        // While card is closed and F1 is not pressed, build_ctx must NEVER run.
+        for _ in 0..10 {
+            let (act, _) = card.step_with(false, false, false, sig, || {
+                builds += 1;
+                ctx.clone()
+            });
+            assert_eq!(act, CardAction::None);
+        }
+        assert_eq!(builds, 0, "closed card must never build CardContext");
+
+        // Pressing F1 opens the card and builds once.
+        let (act, _) = card.step_with(true, false, false, sig, || {
+            builds += 1;
+            ctx.clone()
+        });
+        assert!(matches!(act, CardAction::Show(_)));
+        assert_eq!(builds, 1);
+
+        // While card stays open with unchanged signature, build_ctx must NOT run again.
+        let (act, _) = card.step_with(false, false, false, sig, || {
+            builds += 1;
+            ctx.clone()
+        });
+        assert_eq!(act, CardAction::None);
+        assert_eq!(builds, 1, "open card with unchanged signature must not rebuild");
     }
 }

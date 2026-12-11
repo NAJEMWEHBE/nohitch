@@ -132,6 +132,7 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 
 #[cfg(test)]
 pub(crate) fn install_empty_menu_for_test() {
+    menu::reset_open_flag_for_test();
     *state() = Some(State {
         path: PathBuf::from("test-settings.ini"),
         file: file::File::parse(""),
@@ -145,6 +146,7 @@ pub(crate) fn install_empty_menu_for_test() {
 
 #[cfg(test)]
 pub(crate) fn clear_menu_for_test() {
+    menu::reset_open_flag_for_test();
     *state() = None;
 }
 

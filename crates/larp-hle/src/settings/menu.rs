@@ -5,6 +5,8 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, When};
@@ -88,7 +90,7 @@ impl ControlsSource {
         }
     }
 
-    fn keymap(&self) -> Option<ParsedKeymap> {
+    fn keymap(&self) -> Option<Arc<ParsedKeymap>> {
         match self {
             Self::Live => mnk::parsed_keymap(),
             #[cfg(test)]
@@ -426,9 +428,17 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-/// Whether the F10 settings menu is currently open.
+/// Lock-free mirror of `State.menu.open` so the poll loop avoids taking `STATE` twice per poll.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn reset_open_flag_for_test() {
+    OPEN.store(false, Ordering::Release);
+}
+
+/// Whether the F10 settings menu is currently open (lock-free).
 pub fn is_open() -> bool {
-    state().as_ref().is_some_and(|s| s.menu.open)
+    OPEN.load(Ordering::Acquire)
 }
 
 /// The options of graphics page `page`, by index into the state's: not one given
@@ -467,6 +477,7 @@ pub fn input(held: u32, anything: bool) -> bool {
         } else {
             controls_overlay::dismiss_for_f10();
             s.menu.open = true;
+            OPEN.store(true, Ordering::Release);
             s.menu.swallow = false;
             show(s);
         }
@@ -504,6 +515,7 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    OPEN.store(false, Ordering::Release);
     s.menu.edit = None;
     s.menu.controls_edit = None;
     s.menu.return_page = None;
@@ -598,12 +610,13 @@ fn act_on(s: &mut State, act: u32) {
 
 fn act_on_controls(s: &mut State, act: u32) {
     let km = s.menu.controls_source.keymap();
-    let effective_km = km.clone().unwrap_or_default();
+    let default_km = ParsedKeymap::default();
+    let effective_km: &ParsedKeymap = km.as_deref().unwrap_or(&default_km);
     let effective = effective_family(
         s.menu.controls_source.active_family(),
         effective_km.prompt_profile,
     );
-    let rows = controls_rows(effective, km.as_ref());
+    let rows = controls_rows(effective, km.as_deref());
     let at = s.menu.cursor[CONTROLS_PAGE].min(rows.len().saturating_sub(1));
 
     if let Some(mut edit) = s.menu.controls_edit {
@@ -646,7 +659,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 let access = s.menu.controls_source.access();
                 match access {
                     KeymapAccess::Writable(_) => {
-                        let draft = item.current_draft(&effective_km);
+                        let draft = item.current_draft(effective_km);
                         s.menu.controls_edit = Some(ControlsEdit {
                             initial: draft,
                             draft,
@@ -824,7 +837,8 @@ fn build_title_row(page: usize) -> Row {
 
 fn build_controls_panel(s: &State) -> Panel {
     let km = s.menu.controls_source.keymap();
-    let effective_km = km.clone().unwrap_or_default();
+    let default_km = ParsedKeymap::default();
+    let effective_km: &ParsedKeymap = km.as_deref().unwrap_or(&default_km);
     let effective = effective_family(
         s.menu.controls_source.active_family(),
         effective_km.prompt_profile,
@@ -832,7 +846,7 @@ fn build_controls_panel(s: &State) -> Panel {
     let access = s.menu.controls_source.access();
     let is_writable = matches!(access, KeymapAccess::Writable(_));
     let sdl = s.menu.controls_source.sdl_types();
-    let list = controls_rows(effective, km.as_ref());
+    let list = controls_rows(effective, km.as_deref());
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
 
@@ -872,9 +886,9 @@ fn build_controls_panel(s: &State) -> Panel {
                     s.menu
                         .controls_edit
                         .map(|e| e.draft)
-                        .unwrap_or_else(|| item.current_draft(&effective_km))
+                        .unwrap_or_else(|| item.current_draft(effective_km))
                 } else {
-                    item.current_draft(&effective_km)
+                    item.current_draft(effective_km)
                 };
                 let val_str = if selected && s.menu.controls_edit.is_some() {
                     format!("< {} >", item.display(draft))
@@ -900,7 +914,7 @@ fn build_controls_panel(s: &State) -> Panel {
                 spans.push(span(WHEN_AT, "Xbox: RS", Tone::Dim));
             }
             ControlRow::Action(spec) => {
-                let active = active_binding_text(spec, effective, km.as_ref());
+                let active = active_binding_text(spec, effective, km.as_deref());
                 spans.push(span(LABEL_AT, action_short_label(spec.output), label_tone));
                 spans.push(span(VALUE_AT, clip_ascii(&active, 24), Tone::Value));
                 let xbox_ref = format!("Xbox: {}", spec.xbox_prompt);
@@ -926,7 +940,7 @@ fn build_controls_panel(s: &State) -> Panel {
         Some(ControlRow::Action(spec)) => format!(
             "Game prompt: Xbox {}. Active control: {} (rebind PC keys in Control Deck).",
             spec.xbox_prompt,
-            active_binding_text(spec, effective, km.as_ref())
+            active_binding_text(spec, effective, km.as_deref())
         ),
         None => String::new(),
     };
@@ -1448,5 +1462,20 @@ MoveUp = W
         let item_aim = ControlItem::AimSensitivity.ini_value(ControlDraft::Float(0.00004));
         assert_ne!(item_aim, "0");
         assert!(larp_keymap::parse_keymap(&format!("AimSensitivity = {item_aim}\n")).is_ok());
+    }
+
+    #[test]
+    fn settings_is_open_reads_atomically_without_relocking_state() {
+        let _test_lock = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _state_guard = state();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let open = is_open();
+            let _ = tx.send(open);
+        });
+        let result = rx.recv_timeout(Duration::from_millis(150));
+        drop(_state_guard);
+        let _ = handle.join();
+        assert!(result.is_ok(), "settings::is_open() must not acquire the settings mutex");
     }
 }

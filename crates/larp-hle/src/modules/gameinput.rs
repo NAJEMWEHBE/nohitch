@@ -309,9 +309,11 @@ fn extract_f1_key(mut keys: Vec<KeyState>) -> (bool, Vec<KeyState>) {
 /// procedure acts on them, and the title is not given them while held
 /// (nothing allocated). `LARP_OVERLAY_KEYS` values that collide with F1,
 /// F9, or F10 are refused with a warning in `larp_gpu::overlay::hud`.
-fn overlay_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+/// Returns `(stripped_any, remaining_keys)`.
+fn overlay_keys(mut keys: Vec<KeyState>) -> (bool, Vec<KeyState>) {
+    let before = keys.len();
     larp_gpu::overlay::hud::leave_out_taken(&mut keys, |k| k.virtual_key);
-    keys
+    (keys.len() < before, keys)
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -372,11 +374,10 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>, f1_held: bool) -> (PadState, V
     ];
     let f10_was_open = menu::is_open();
     let f10_toggle_held = keys.iter().any(|k| k.virtual_key == 0x79);
-    let f1_shortcut = controls_overlay::handle_f1_poll(
+    let f1_shortcut = controls_overlay::handle_f1_poll_live(
         f1_held,
         f10_was_open,
         f10_toggle_held,
-        &controls_overlay::CardContext::live(),
     );
     let mut held = KEYS
         .iter()
@@ -395,7 +396,13 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>, f1_held: bool) -> (PadState, V
     let anything = !keys.is_empty() || pad.pressed();
     let taken = menu::input(held, anything);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
+    if taken {
+        (PadState::default(), Vec::new())
+    } else {
+        let mut keys = keys;
+        keys.retain(|k| k.virtual_key != 0x79);
+        (pad, keys)
+    }
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -726,13 +733,36 @@ impl Hub {
         stats::host_pads(&pads, poll_now);
         let mode = mnk::input_mode();
         let prompt_profile = mnk::prompt_profile();
-        // The device touched last, from the pads before the Input Mode gate
-        // and the merge (`tracker`).
-        let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        // Strip NoHitch hotkeys (diagnostics, HUD overlay, F9 perf, F1 quick card)
+        // before device tracking so hotkeys never flip active_family to PC.
+        #[cfg(feature = "diagnostics")]
+        let keys = record_keys(keys);
+        let (overlay_stripped, keys) = overlay_keys(keys);
+        let (f1_held, keys) = extract_f1_key(perf_key(keys));
+        // Build the tracker's key list into a stack buffer (no per-poll Vec) omitting F10
+        // and any active HUD chord modifier.
+        let hud_mods = if overlay_stripped {
+            let hk = larp_gpu::overlay::hud::keys();
+            [hk.toggle.modifier.vk(), hk.cycle.modifier.vk()]
+        } else {
+            [0, 0]
+        };
+        let mut held_buf = [0u8; 256];
+        let mut held_len = 0usize;
+        for k in &keys {
+            let vk = k.virtual_key;
+            if vk == 0x79 || (overlay_stripped && vk != 0 && hud_mods.contains(&vk)) {
+                continue;
+            }
+            if held_len < held_buf.len() {
+                held_buf[held_len] = vk;
+                held_len += 1;
+            }
+        }
         let active = report.update(
             poll_now,
             &slots,
-            &held,
+            &held_buf[..held_len],
             &tracker::Mice::now(),
             mode,
             prompt_profile,
@@ -752,10 +782,6 @@ impl Hub {
             controls_overlay::NoticeAction::None => {}
         }
         let pads = gate_pads(mode, pads);
-        #[cfg(feature = "diagnostics")]
-        let keys = record_keys(keys);
-        let keys = overlay_keys(keys);
-        let (f1_held, keys) = extract_f1_key(perf_key(keys));
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), keys, f1_held));
         let events = self.state().poll(&self.devices, mode, pad, keys);
         stats::polled();
@@ -1865,5 +1891,73 @@ mod tests {
 
         controls_overlay::reset_quick_card_for_test();
         crate::settings::clear_menu_for_test();
+    }
+
+    #[test]
+    fn hotkeys_and_controller_only_mode_never_flip_active_family_to_pc() {
+        use std::sync::{Arc, Mutex};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        struct FakeSource {
+            pads: Arc<Mutex<[Option<(tracker::PadFamily, PadState)>; PADS]>>,
+            keys: Arc<Mutex<Vec<KeyState>>>,
+        }
+        impl Source for FakeSource {
+            fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
+                self.pads.lock().unwrap()[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.keys.lock().unwrap().clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+
+        let pads = Arc::new(Mutex::new([
+            Some((tracker::PadFamily::PlayStation, PadState::default())),
+            None,
+            None,
+            None,
+        ]));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(Box::new(FakeSource {
+            pads: Arc::clone(&pads),
+            keys: Arc::clone(&keys),
+        }));
+
+        // Initial poll establishes PlayStation as active family.
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // Pressing F1, F9, F10, or HUD overlay chord (RShift+F12 / RShift+F11) must NOT flip to PC.
+        for hotkey_seq in [
+            vec![key(controls_overlay::VK_F1)],
+            vec![key(0x78)], // F9
+            vec![key(0x79)], // F10
+            vec![key(0xA1), key(0x7B)], // RShift + F12
+            vec![key(0xA1), key(0x7A)], // RShift + F11
+        ] {
+            *keys.lock().unwrap() = hotkey_seq.clone();
+            hub.poll();
+            assert_eq!(
+                controls_overlay::active_family(),
+                InputFamily::PlayStation,
+                "hotkey {hotkey_seq:?} must not flip active_family to PC"
+            );
+            *keys.lock().unwrap() = Vec::new();
+            hub.poll();
+        }
+        // Toggle F9 back off if it was toggled.
+        let _ = perf_key(vec![key(0x78)]);
+        let _ = perf_key(vec![]);
+        larp_gpu::overlay::hide();
+        controls_overlay::reset_quick_card_for_test();
     }
 }

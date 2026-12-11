@@ -135,6 +135,13 @@ function psLabelKey(shape: CanonicalActionSpec['psShape']): ControlsStringKey {
   return `controls.ps.${shape}` as ControlsStringKey;
 }
 
+function psVisibleLabel(locale: ControlsLocale, action: CanonicalActionSpec): string {
+  if (locale === 'en') return action.psAscii;
+  const full = tControls(locale, psLabelKey(action.psShape));
+  const prefix = `${tControls(locale, 'controls.profile.playstation')} `;
+  return full.startsWith(prefix) ? full.slice(prefix.length) : full;
+}
+
 function actionLabelFor(output: string, locale: ControlsLocale): string {
   const spec = CANONICAL_ACTIONS.find(
     (a) => a.output.toLowerCase() === output.toLowerCase()
@@ -1028,7 +1035,7 @@ export function ControlsTab({
                                   shape={action.psShape}
                                   label={tControls(locale, psLabelKey(action.psShape))}
                                 />
-                                <span className="kd-controls-ps-name">{action.psAscii}</span>
+                                <span className="kd-controls-ps-name">{psVisibleLabel(locale, action)}</span>
                               </span>
                             ) : effectiveProfile === 'xbox' ? (
                               <span className="kd-controls-xbox-badge is-active" dir="ltr">

@@ -157,6 +157,7 @@ impl Tracker {
     /// One poll at `now_us`: the host's pad slots with their families, the
     /// virtual keys held, the mouse paths' counters. Returns the family
     /// touched last.
+    #[cfg(test)]
     pub(crate) fn observe(
         &mut self,
         now_us: u64,
@@ -164,7 +165,24 @@ impl Tracker {
         keys: &[u8],
         mice: &Mice,
     ) -> InputFamily {
+        self.observe_in_mode(now_us, pads, keys, mice, InputMode::Auto)
+    }
+
+    /// One poll at `now_us` respecting `mode`:
+    /// - `InputMode::Controller`: keyboard and mouse never flip `active_family` to PC.
+    /// - `InputMode::Kbm`: physical pad inputs/plugs never flip `active_family` away from PC.
+    /// - `InputMode::Auto`: both pads and keyboard/mouse compete by latest threshold crossing.
+    pub(crate) fn observe_in_mode(
+        &mut self,
+        now_us: u64,
+        pads: &[Option<(PadFamily, PadState)>; PADS],
+        keys: &[u8],
+        mice: &Mice,
+        mode: InputMode,
+    ) -> InputFamily {
         let now = now_us;
+        let allow_pads = mode != InputMode::Kbm;
+        let allow_kbm = mode != InputMode::Controller;
         // Input that crossed its threshold, and when; of several, the latest.
         let mut best: Option<(u64, InputFamily)> = None;
         let mut offer = |at: u64, family: InputFamily| {
@@ -174,13 +192,12 @@ impl Tracker {
         };
 
         for (slot, pad) in pads.iter().enumerate() {
-            let Some((family, state)) = pad else {
+            let Some((family, state)) = pad.filter(|_| allow_pads) else {
                 self.connected[slot] = None;
                 self.buttons_since[slot] = None;
                 self.analog_since[slot] = None;
                 continue;
             };
-            let family = *family;
             if self.connected[slot] != Some(family) {
                 // Plugged in (or another pad in the slot).
                 offer(now, family.input_family());
@@ -198,38 +215,48 @@ impl Tracker {
             if analog {
                 let since = *self.analog_since[slot].get_or_insert(now);
                 if now.saturating_sub(since) >= HOLD_US {
-                    offer(since, family.input_family());
+                    // Offer 1 µs behind `now` so a fresh discrete press on the same poll wins,
+                    // while ongoing stick input cleanly reclaims on subsequent polls.
+                    offer(now.saturating_sub(1), family.input_family());
                 }
             } else {
                 self.analog_since[slot] = None;
             }
         }
 
-        if keys.iter().any(|k| !self.keys.contains(k)) {
-            offer(now, InputFamily::Pc);
-        }
-        self.keys.clear();
-        self.keys.extend_from_slice(keys);
-
-        let counters = total(mice);
-        if let Some(before) = self.mice.map(|m| total(&m)) {
-            if counters.clicks != before.clicks || counters.wheel != before.wheel {
+        if allow_kbm {
+            if keys.iter().any(|k| !self.keys.contains(k)) {
                 offer(now, InputFamily::Pc);
             }
-            if counters.motion != before.motion {
-                let started = match self.motion {
-                    Some((started, last)) if now.saturating_sub(last) <= MOTION_GAP_US => started,
-                    _ => now,
-                };
-                self.motion = Some((started, now));
-            } else if self.motion.is_some_and(|(_, last)| now.saturating_sub(last) > MOTION_GAP_US) {
-                self.motion = None;
+            self.keys.clear();
+            self.keys.extend_from_slice(keys);
+        } else {
+            self.keys.clear();
+        }
+
+        let counters = total(mice);
+        if allow_kbm {
+            if let Some(before) = self.mice.map(|m| total(&m)) {
+                if counters.clicks != before.clicks || counters.wheel != before.wheel {
+                    offer(now, InputFamily::Pc);
+                }
+                if counters.motion != before.motion {
+                    let started = match self.motion {
+                        Some((started, last)) if now.saturating_sub(last) <= MOTION_GAP_US => started,
+                        _ => now,
+                    };
+                    self.motion = Some((started, now));
+                } else if self.motion.is_some_and(|(_, last)| now.saturating_sub(last) > MOTION_GAP_US) {
+                    self.motion = None;
+                }
+                if let Some((started, last)) = self.motion
+                    && now.saturating_sub(started) >= HOLD_US
+                {
+                    offer(last.saturating_sub(1), InputFamily::Pc);
+                }
             }
-            if let Some((started, _)) = self.motion
-                && now.saturating_sub(started) >= HOLD_US
-            {
-                offer(started, InputFamily::Pc);
-            }
+        } else {
+            self.motion = None;
         }
         self.mice = Some(*mice);
 
@@ -306,7 +333,7 @@ impl Report {
         sdl_types: SdlTypes,
         publish: impl FnOnce(InputTelemetry) -> bool,
     ) -> InputFamily {
-        let active = self.tracker.observe(now_us, pads, keys, mice);
+        let active = self.tracker.observe_in_mode(now_us, pads, keys, mice, mode);
         let key = (active, mode, profile, Report::families(pads), sdl_types);
         if self.sent != Some(key) {
             let pads = pads
@@ -598,5 +625,122 @@ mod tests {
         cell.wheel(0);
         cell.wheel(2);
         assert_eq!(cell.read(), MouseCounters { motion: 4, clicks: 1, wheel: 3 });
+    }
+
+    #[test]
+    fn continuous_stick_and_mouse_motion_reclaim_active_family_after_interruption() {
+        // 1. Stick held before a key tap, crossing HOLD_US after the key tap -> must reclaim PlayStation.
+        let mut run = Run::new();
+        let mut pads = none();
+        pads[0] = idle(PadFamily::PlayStation);
+        assert_eq!(run.poll(pads, &[]), InputFamily::PlayStation);
+        pads[0] = stick(PadFamily::PlayStation, 0.9);
+        assert_eq!(run.hold(4, pads, &[]), InputFamily::PlayStation);
+        // Key tapped at ~40ms while stick stays pushed.
+        assert_eq!(run.poll(pads, &[b'W']), InputFamily::Pc);
+        // Keep holding stick past HOLD_US (100ms): must reclaim PlayStation.
+        assert_eq!(run.hold(16, pads, &[]), InputFamily::PlayStation);
+
+        // 2. Stick already held past HOLD_US, key tapped, stick stays pushed -> reclaims on next poll.
+        assert_eq!(run.poll(pads, &[b'E']), InputFamily::Pc);
+        assert_eq!(run.poll(pads, &[]), InputFamily::PlayStation);
+
+        // 3. Continuous mouse motion started before a pad button tap, crossing HOLD_US after -> must reclaim Pc.
+        let mut run = Run::new();
+        let mut pads = none();
+        pads[0] = idle(PadFamily::Xbox);
+        assert_eq!(run.poll(pads, &[]), InputFamily::Xbox);
+        for _ in 0..4 {
+            run.mice.native_look.motion += 5;
+            run.poll(pads, &[]);
+        }
+        // Pad button tapped mid-motion while mouse keeps moving.
+        pads[0] = pressed(PadFamily::Xbox);
+        run.mice.native_look.motion += 5;
+        assert_eq!(run.poll(pads, &[]), InputFamily::Xbox);
+        pads[0] = idle(PadFamily::Xbox);
+        let mut fam = InputFamily::Xbox;
+        for _ in 0..16 {
+            run.mice.native_look.motion += 5;
+            fam = run.poll(pads, &[]);
+        }
+        assert_eq!(fam, InputFamily::Pc, "continuous mouse motion must reclaim active_family");
+
+        // 4. Continuous mouse motion already past HOLD_US, interrupted by pad press, keeps moving -> reclaims Pc.
+        pads[0] = pressed(PadFamily::Xbox);
+        assert_eq!(run.poll(pads, &[]), InputFamily::Xbox);
+        pads[0] = idle(PadFamily::Xbox);
+        run.mice.native_look.motion += 5;
+        assert_eq!(run.poll(pads, &[]), InputFamily::Pc);
+
+        // 5. Mouse STOPS moving, then pad button pressed -> pad stays active even during MOTION_GAP_US coast window.
+        pads[0] = pressed(PadFamily::Xbox);
+        assert_eq!(run.poll(pads, &[]), InputFamily::Xbox);
+        pads[0] = idle(PadFamily::Xbox);
+        assert_eq!(run.hold(4, pads, &[]), InputFamily::Xbox);
+    }
+
+    #[test]
+    fn report_update_respects_input_mode_controller_and_kbm_gates() {
+        let mut report = Report::new();
+        let mut pads = none();
+        pads[0] = idle(PadFamily::PlayStation);
+        let mut mice = Mice::default();
+
+        // Start in Controller Only with PlayStation pad connected.
+        let active = report.update(
+            8 * MS,
+            &pads,
+            &[],
+            &mice,
+            InputMode::Controller,
+            PromptProfile::Auto,
+            SdlTypes::Ok,
+            |_| true,
+        );
+        assert_eq!(active, InputFamily::PlayStation);
+
+        // Keys, mouse clicks, wheel, and motion in Controller Only must NEVER flip active_family to PC.
+        mice.stick_mouse.clicks += 3;
+        mice.stick_mouse.wheel += 2;
+        mice.native_look.motion += 50;
+        let active = report.update(
+            16 * MS,
+            &pads,
+            &[b'W', b'E', 0x20],
+            &mice,
+            InputMode::Controller,
+            PromptProfile::Auto,
+            SdlTypes::Ok,
+            |_| true,
+        );
+        assert_eq!(active, InputFamily::PlayStation);
+
+        // Returning to Auto with no new input must NOT fire a stale click delta from Controller Only.
+        let active = report.update(
+            24 * MS,
+            &pads,
+            &[],
+            &mice,
+            InputMode::Auto,
+            PromptProfile::Auto,
+            SdlTypes::Ok,
+            |_| true,
+        );
+        assert_eq!(active, InputFamily::PlayStation);
+
+        // In KB & Mouse Only, physical pad button presses must NEVER flip active_family away from PC.
+        pads[0] = pressed(PadFamily::PlayStation);
+        let active = report.update(
+            32 * MS,
+            &pads,
+            &[],
+            &mice,
+            InputMode::Kbm,
+            PromptProfile::Auto,
+            SdlTypes::Ok,
+            |_| true,
+        );
+        assert_eq!(active, InputFamily::Pc);
     }
 }
