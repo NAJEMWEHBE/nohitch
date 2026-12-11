@@ -329,15 +329,6 @@ fn stacks(why: &str) {
     dump();
 }
 
-/// Every thread's stack for a load that lasts too long
-/// ([`crate::loading`]): once per such load, apart from the stall's once a
-/// run.
-pub(crate) fn stacks_for_load() {
-    let Some(dump) = STACKS.get() else { return };
-    tracing::warn!("loading too long: every thread's stack follows");
-    dump();
-}
-
 /// The name a thread was given (`SetThreadDescription`), if any.
 fn name_of(thread: u32) -> String {
     use windows_sys::Win32::Foundation::CloseHandle;

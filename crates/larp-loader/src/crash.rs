@@ -592,6 +592,408 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
+/// Pins a loaded module by an address inside it so `RtlVirtualUnwind` can
+/// inspect its unwind tables without racing a concurrent `FreeLibrary`.
+struct PinnedModule(HMODULE);
+
+impl PinnedModule {
+    fn pin(address: usize) -> Option<PinnedModule> {
+        let mut module: HMODULE = std::ptr::null_mut();
+        // SAFETY: increments the module's reference count when `address`
+        // falls inside a loaded image; balanced by `FreeLibrary` on drop.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                address as *const u16,
+                &mut module,
+            )
+        };
+        (ok != 0 && !module.is_null()).then_some(PinnedModule(module))
+    }
+}
+
+impl Drop for PinnedModule {
+    fn drop(&mut self) {
+        // SAFETY: balances the reference acquired in `PinnedModule::pin`.
+        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+    }
+}
+
+/// All 16 x86-64 integer registers of `context`, in Windows `UNWIND_INFO`
+/// register-index order (0 = Rax .. 15 = R15).
+fn gprs_mut(context: &mut CONTEXT) -> [&mut u64; 16] {
+    [
+        &mut context.Rax,
+        &mut context.Rcx,
+        &mut context.Rdx,
+        &mut context.Rbx,
+        &mut context.Rsp,
+        &mut context.Rbp,
+        &mut context.Rsi,
+        &mut context.Rdi,
+        &mut context.R8,
+        &mut context.R9,
+        &mut context.R10,
+        &mut context.R11,
+        &mut context.R12,
+        &mut context.R13,
+        &mut context.R14,
+        &mut context.R15,
+    ]
+}
+
+fn gpr_at(context: &CONTEXT, reg: u8) -> u64 {
+    match reg {
+        0 => context.Rax,
+        1 => context.Rcx,
+        2 => context.Rdx,
+        3 => context.Rbx,
+        4 => context.Rsp,
+        5 => context.Rbp,
+        6 => context.Rsi,
+        7 => context.Rdi,
+        8 => context.R8,
+        9 => context.R9,
+        10 => context.R10,
+        11 => context.R11,
+        12 => context.R12,
+        13 => context.R13,
+        14 => context.R14,
+        15 => context.R15,
+        _ => 0,
+    }
+}
+
+/// Checks that every stack address `RtlVirtualUnwind` will read for `entry`
+/// lies inside `[copy_start, copy_end)` before calling it against a copied
+/// stack buffer.
+///
+/// # Safety
+/// `entry` must be a valid `IMAGE_RUNTIME_FUNCTION_ENTRY` inside `image`
+/// (pinned for the duration of this call).
+unsafe fn unwind_fits_in_copy(
+    image: u64,
+    mut entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY,
+    context: &CONTEXT,
+    copy_start: usize,
+    copy_end: usize,
+) -> bool {
+    const UNW_FLAG_CHAININFO: u8 = 4;
+    let in_range = |addr: usize, len: usize| -> bool {
+        addr >= copy_start && addr.checked_add(len).is_some_and(|end| end <= copy_end)
+    };
+    let mut sp = context.Rsp as usize;
+    if !in_range(sp, 8) {
+        return false;
+    }
+    let mut first = true;
+    let mut used_machframe = false;
+    for _ in 0..8 {
+        if entry.is_null() {
+            return false;
+        }
+        // SAFETY: `entry` belongs to the pinned image.
+        let rf = unsafe { *entry };
+        // SAFETY: `UnwindInfoAddress` is the standard union field in PE x64 pdata.
+        let mut unwind_rva = unsafe { rf.Anonymous.UnwindInfoAddress };
+        let mut hops = 0;
+        while unwind_rva & 1 != 0 {
+            if hops >= 8 {
+                return false;
+            }
+            hops += 1;
+            let indirect = (image as usize).wrapping_add((unwind_rva & !1) as usize)
+                as *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY;
+            // SAFETY: indirect runtime function entry within the same image.
+            let target = unsafe { *indirect };
+            // SAFETY: as above.
+            unwind_rva = unsafe { target.Anonymous.UnwindInfoAddress };
+        }
+        let info_ptr = (image as usize).wrapping_add(unwind_rva as usize) as *const u8;
+        // SAFETY: `UNWIND_INFO` header is 4 bytes inside the image's `.xdata`.
+        let (b0, prolog_size, count, b3) = unsafe {
+            (*info_ptr, *info_ptr.add(1), *info_ptr.add(2) as usize, *info_ptr.add(3))
+        };
+        let version = b0 & 7;
+        let flags = b0 >> 3;
+        if version != 1 && version != 2 {
+            return false;
+        }
+        let frame_reg = b3 & 0xF;
+        let frame_off = ((b3 >> 4) as usize) * 16;
+        let prolog_offset = if first {
+            let rel = context.Rip.saturating_sub(image.wrapping_add(u64::from(rf.BeginAddress)));
+            if rel < u64::from(prolog_size) {
+                Some(rel as u8)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let codes_ptr = unsafe { info_ptr.add(4) } as *const u16;
+        let mut idx = 0usize;
+        while idx < count {
+            // SAFETY: `idx < count`, within `UNWIND_INFO`'s code array.
+            let code = unsafe { codes_ptr.add(idx).read_unaligned() };
+            let code_off = (code & 0xFF) as u8;
+            let op = ((code >> 8) & 0xF) as u8;
+            let op_info = ((code >> 12) & 0xF) as u8;
+            let active = prolog_offset.is_none_or(|p| code_off <= p);
+            match op {
+                // UWOP_PUSH_NONVOL
+                0 => {
+                    if active {
+                        if !in_range(sp, 8) {
+                            return false;
+                        }
+                        sp += 8;
+                    }
+                    idx += 1;
+                }
+                // UWOP_ALLOC_LARGE
+                1 => {
+                    let (slots, size) = if op_info == 0 {
+                        if idx + 1 >= count {
+                            return false;
+                        }
+                        // SAFETY: `idx + 1 < count`.
+                        let w = unsafe { codes_ptr.add(idx + 1).read_unaligned() } as usize;
+                        (2, w * 8)
+                    } else if op_info == 1 {
+                        if idx + 2 >= count {
+                            return false;
+                        }
+                        // SAFETY: `idx + 2 < count`.
+                        let lo = unsafe { codes_ptr.add(idx + 1).read_unaligned() } as usize;
+                        let hi = unsafe { codes_ptr.add(idx + 2).read_unaligned() } as usize;
+                        (3, lo | (hi << 16))
+                    } else {
+                        return false;
+                    };
+                    if active {
+                        let Some(next) = sp.checked_add(size) else {
+                            return false;
+                        };
+                        if next > copy_end {
+                            return false;
+                        }
+                        sp = next;
+                    }
+                    idx += slots;
+                }
+                // UWOP_ALLOC_SMALL
+                2 => {
+                    let size = (op_info as usize + 1) * 8;
+                    if active {
+                        let Some(next) = sp.checked_add(size) else {
+                            return false;
+                        };
+                        if next > copy_end {
+                            return false;
+                        }
+                        sp = next;
+                    }
+                    idx += 1;
+                }
+                // UWOP_SET_FPREG
+                3 => {
+                    if active && frame_reg != 0 {
+                        let freg = gpr_at(context, frame_reg) as usize;
+                        if freg < copy_start || freg > copy_end || freg < frame_off {
+                            return false;
+                        }
+                        let next = freg - frame_off;
+                        if next < copy_start || next > copy_end {
+                            return false;
+                        }
+                        sp = next;
+                    }
+                    idx += 1;
+                }
+                // UWOP_SAVE_NONVOL
+                4 => {
+                    if idx + 1 >= count {
+                        return false;
+                    }
+                    if active {
+                        // SAFETY: `idx + 1 < count`.
+                        let off = unsafe { codes_ptr.add(idx + 1).read_unaligned() } as usize * 8;
+                        let Some(addr) = sp.checked_add(off) else {
+                            return false;
+                        };
+                        if !in_range(addr, 8) {
+                            return false;
+                        }
+                    }
+                    idx += 2;
+                }
+                // UWOP_SAVE_NONVOL_FAR
+                5 => {
+                    if idx + 2 >= count {
+                        return false;
+                    }
+                    if active {
+                        // SAFETY: `idx + 2 < count`.
+                        let lo = unsafe { codes_ptr.add(idx + 1).read_unaligned() } as usize;
+                        let hi = unsafe { codes_ptr.add(idx + 2).read_unaligned() } as usize;
+                        let Some(addr) = sp.checked_add(lo | (hi << 16)) else {
+                            return false;
+                        };
+                        if !in_range(addr, 8) {
+                            return false;
+                        }
+                    }
+                    idx += 3;
+                }
+                // UWOP_EPILOG (v2)
+                6 => idx += 1,
+                // UWOP_SPARE_CODE (v2)
+                7 => idx += 2,
+                // UWOP_SAVE_XMM128
+                8 => {
+                    if idx + 1 >= count {
+                        return false;
+                    }
+                    if active {
+                        // SAFETY: `idx + 1 < count`.
+                        let off = unsafe { codes_ptr.add(idx + 1).read_unaligned() } as usize * 16;
+                        let Some(addr) = sp.checked_add(off) else {
+                            return false;
+                        };
+                        if !in_range(addr, 16) {
+                            return false;
+                        }
+                    }
+                    idx += 2;
+                }
+                // UWOP_SAVE_XMM128_FAR
+                9 => {
+                    if idx + 2 >= count {
+                        return false;
+                    }
+                    if active {
+                        // SAFETY: `idx + 2 < count`.
+                        let lo = unsafe { codes_ptr.add(idx + 1).read_unaligned() } as usize;
+                        let hi = unsafe { codes_ptr.add(idx + 2).read_unaligned() } as usize;
+                        let Some(addr) = sp.checked_add(lo | (hi << 16)) else {
+                            return false;
+                        };
+                        if !in_range(addr, 16) {
+                            return false;
+                        }
+                    }
+                    idx += 3;
+                }
+                // UWOP_PUSH_MACHFRAME
+                10 => {
+                    if active {
+                        let frame_bytes = if op_info == 0 { 40 } else { 48 };
+                        if !in_range(sp, frame_bytes) {
+                            return false;
+                        }
+                        used_machframe = true;
+                    }
+                    idx += 1;
+                }
+                _ => return false,
+            }
+        }
+        first = false;
+        if flags & UNW_FLAG_CHAININFO == 0 {
+            break;
+        }
+        let aligned_codes = (count + 1) & !1;
+        // SAFETY: chained `IMAGE_RUNTIME_FUNCTION_ENTRY` follows the aligned code array.
+        entry = unsafe { codes_ptr.add(aligned_codes) }
+            .cast::<windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY>();
+    }
+    used_machframe || in_range(sp, 8)
+}
+
+/// Unwinds `context` against a copied snapshot of another thread's stack
+/// (`copied` holds the bytes that were at `[copy_start, copy_start + copied.len())`
+/// while that thread was suspended, with matching `mod 16` alignment).
+///
+/// Called after the target thread has been resumed, so `RtlLookupFunctionEntry`
+/// and `RtlVirtualUnwind` never run while a thread is suspended and never read
+/// the live stack of the running thread.
+pub(crate) fn unwind_from_copy(
+    context: CONTEXT,
+    copy_start: usize,
+    copied: &[u8],
+    frames: &mut Vec<u64>,
+) {
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    if copied.len() < 8 {
+        return;
+    }
+    let copy_end = copy_start.saturating_add(copied.len());
+    let buf_start = copied.as_ptr() as usize;
+    let buf_end = buf_start + copied.len();
+    let delta = buf_start.wrapping_sub(copy_start);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < copy_start || rsp + 8 > copy_end {
+            break;
+        }
+        let _pinned = PinnedModule::pin(context.Rip as usize);
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            let off = rsp - copy_start;
+            let bytes: [u8; 8] = copied[off..off + 8].try_into().expect("8 bytes checked above");
+            context.Rip = u64::from_le_bytes(bytes);
+            context.Rsp += 8;
+        } else {
+            // SAFETY: `entry` belongs to `image` (pinned while `_pinned` lives).
+            if !unsafe { unwind_fits_in_copy(image, entry, context, copy_start, copy_end) } {
+                break;
+            }
+            // Relocate every register pointing into the copied stack slice so
+            // `RtlVirtualUnwind` reads exclusively from `copied`, never the
+            // resumed thread's live stack.
+            for reg in gprs_mut(context) {
+                let v = *reg as usize;
+                if v >= copy_start && v <= copy_end {
+                    *reg = v.wrapping_add(delta) as u64;
+                }
+            }
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to the pinned `image`, `context` is
+            // 16-byte aligned, and every stack access was checked to lie
+            // within `copied`.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    context.Rip,
+                    entry,
+                    context,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                )
+            };
+            // Translate any remaining pointers into `copied` back to the
+            // original stack's address space.
+            for reg in gprs_mut(context) {
+                let v = *reg as usize;
+                if v >= buf_start && v <= buf_end {
+                    *reg = v.wrapping_sub(delta) as u64;
+                }
+            }
+        }
+        if context.Rip == 0 || (context.Rsp as usize) < rsp {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))

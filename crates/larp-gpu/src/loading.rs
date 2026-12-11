@@ -12,8 +12,9 @@
 //! warnings: how long, the pipelines queued and being made, what each of
 //! the waiters registered by the system layer reports ([`on_waiting`]:
 //! storage requests and file reads with their age, async calls, the last
-//! save read), what every thread of ours noted it waits for (the stall
-//! report's lines), and every thread's stack. It changes nothing.
+//! save read), and what every thread of ours noted it waits for (the stall
+//! report's lines). It never suspends threads while the title is rendering,
+//! and changes nothing.
 //!
 //! A window whose draws reach [`LOW_DRAWS`] a frame starts the 30 s again
 //! (frames still in flight when the load was asked for are full ones);
@@ -181,7 +182,6 @@ pub(crate) fn tick() {
             tracing::warn!("{line}");
         }
         crate::stall::say("loading too long");
-        crate::stall::stacks_for_load();
     }
 }
 
