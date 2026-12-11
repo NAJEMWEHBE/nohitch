@@ -1028,9 +1028,10 @@ pub mod prewarm;
 mod rootsig_cache;
 
 /// Has the blobs' writer append to the lists of the title's creations
-/// (`blobs::save_soon`); called by the host's sweep.
+/// (`blobs::save_soon`) and runs the in-world commit safety valve; called by the host's sweep.
 pub(crate) fn save_lists_soon() {
     blobs::save_soon();
+    make::check_commit_safety_valve();
 }
 
 /// The pipelines' part of the report when the host device is removed
@@ -1111,6 +1112,19 @@ pub(crate) fn note_frame_pacing(frame_time_us: u32, target_interval_us: u32) {
 /// Tail can ramp to full normal-priority speed while the user is not viewing gameplay.
 pub(crate) fn note_present_occluded(occluded: bool) {
     make::note_present_occluded(occluded);
+}
+
+/// Records the average draws per frame from the host's 1-second frame counter so pipeline
+/// commit guards can distinguish pre-world menu/loading from active in-world gameplay and
+/// run the in-world commit safety valve.
+pub(crate) fn note_world_draws(draws_per_frame: u64) {
+    make::note_world_draws(draws_per_frame);
+}
+
+/// Records how many logical CPUs are left free outside the title's thread-placement core mask
+/// so in-world Background Tail can scale its guaranteed worker floor (`2..=4`).
+pub fn set_free_tail_cores(free_cores: usize) {
+    make::set_free_tail_cores(free_cores);
 }
 
 /// Before the host device is made (`blobs::prepare_host`).
