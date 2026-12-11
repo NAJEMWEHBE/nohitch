@@ -19,7 +19,7 @@ import {
   parseTargetFps,
   planRuntimeEnv,
 } from '../contracts/launch';
-import { overlayLaunchLines, type OverlayChoice } from '../contracts/overlay';
+import { overlayLaunchLines, overlayPreviewOptions, type OverlayChoice } from '../contracts/overlay';
 import { OverlaySection } from './OverlaySection';
 
 /** The Runtime variable each wired catalog row reaches (see contracts/launch.ts). */
@@ -643,7 +643,7 @@ export function ProfilesPanel({
       <OverlaySection
         choice={overlay}
         targetFps={activeProfile.targetFps}
-        frameGen={envPlan.set.some(([k]) => k === 'LARP_FRAME_GENERATION')}
+        preview={overlayPreviewOptions(envPlan.set)}
         onChange={onChangeOverlay}
       />
 
