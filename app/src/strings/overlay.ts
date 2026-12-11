@@ -20,7 +20,8 @@ export const OVERLAY_STRINGS = {
   'overlay.levelHint.simple': 'FPS, frame time, 1% low, and shader building while it runs.',
   'overlay.levelHint.detailed':
     'Simple plus the frame-time graph, CPU and GPU time, draws, pipelines, the last stall, video memory, upscaler, frame generation and the overlay cost.',
-  'overlay.levelHint.custom': 'Only the lines you tick below.',
+  'overlay.levelHint.custom':
+    'Only the lines you tick below. In game, Right Shift + F11 then steps Off, FPS, Simple, Detailed, Custom.',
   'overlay.items': 'Custom lines',
   'overlay.itemsHint': 'At least one line stays ticked.',
   'overlay.item.fps': 'FPS',
