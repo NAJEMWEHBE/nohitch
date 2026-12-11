@@ -76,7 +76,9 @@ function readZip(zipPath) {
 }
 
 /** Temp inputs for one packager run. `sdl`: 'x64' | 'x86' | null; `sdlLicense`: 'beside' | 'explicit' | null. */
-function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit' } = {}) {
+const BINDINGS_STUB = '# test layout\nA = Enter\n';
+
+function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-pkg-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const inDir = path.join(root, 'in');
@@ -95,6 +97,10 @@ function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit' } = {}) {
   fs.writeFileSync(files.license, GPL3_STUB);
   fs.writeFileSync(files.readme, '# NoHitch test readme\n');
   fs.writeFileSync(path.join(shaders, 'a.dxil'), Buffer.from('DXBC fake shader', 'latin1'));
+  if (bindings) {
+    fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'assets', 'bindings.ini'), BINDINGS_STUB);
+  }
 
   const args = [
     '-Version', VERSION,
@@ -150,6 +156,24 @@ test('SDL3.dll ships beside nohitch-runtime.exe with its zlib licence, both in S
   const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
   assert.match(sums, new RegExp(`^${sha256(inputs.sdlBytes)}  SDL3\\.dll$`, 'm'), sums);
   assert.match(sums, new RegExp(`^${sha256(Buffer.from(ZLIB_STUB))}  licenses/SDL3-LICENSE\\.txt$`, 'm'), sums);
+});
+
+test('bindings.ini (mouse and keyboard layout) ships beside nohitch-runtime.exe, in SHA256SUMS.txt', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t);
+  const res = runPackager(inputs.args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  assert.equal(zip.get(`${PACKAGE}/bindings.ini`)?.toString('utf8'), BINDINGS_STUB, [...zip.keys()].join('\n'));
+  const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
+  assert.match(sums, new RegExp(`^${sha256(Buffer.from(BINDINGS_STUB))}  bindings\\.ini$`, 'm'), sums);
+});
+
+test('packaging fails, and writes no zip, without assets/bindings.ini', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t, { bindings: false });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /bindings\.ini/, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath), 'no zip may be written without bindings.ini');
 });
 
 test('packaging fails, and writes no zip, when SDL3.dll is not given', { skip: !IS_WINDOWS }, (t) => {

@@ -450,6 +450,12 @@ $resolvedReadme = Resolve-ExistingFile -ExplicitPath $ReadmePath -Label 'README.
     (Join-Path $resolvedRepo 'docs\PORTABLE-README.md')
 )
 
+# The default mouse and keyboard layout: the Control Deck sends bindings.ini next to
+# the Runtime as LARP_MNK_BINDINGS; without it menus ignore the mouse.
+$resolvedBindings = Resolve-ExistingFile -ExplicitPath '' -Label 'bindings.ini (assets\bindings.ini)' -CandidatePaths @(
+    (Join-Path $resolvedRepo 'assets\bindings.ini')
+)
+
 # Strictly verify GNU GPL-3.0 license text (reject LGPL / AGPL) before staging
 $licenseText = [System.IO.File]::ReadAllText($resolvedLicense, $Utf8NoBom)
 if (
@@ -481,6 +487,7 @@ try {
     Write-Step "Staged SDL3.dll beside nohitch-runtime.exe and licenses\SDL3-LICENSE.txt."
     Copy-Item -LiteralPath $resolvedLicense -Destination (Join-Path $stageDir 'LICENSE') -Force
     Copy-Item -LiteralPath $resolvedReadme -Destination (Join-Path $stageDir 'README.md') -Force
+    Copy-Item -LiteralPath $resolvedBindings -Destination (Join-Path $stageDir 'bindings.ini') -Force
 
     # Copy compiled shader-replace/ while excluding debug/temp junk
     $stagedShadersDir = Join-Path $stageDir 'shader-replace'
