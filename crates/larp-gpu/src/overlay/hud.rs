@@ -916,8 +916,217 @@ pub struct Drawn {
 }
 
 /// Draws `panel` with the font's pixels `k` across (graph row `graph`, if
-/// any, left clear for the strip).
+/// any, left clear for the strip), from nothing ([`Drawer::draw`]).
 pub fn draw(panel: &Panel, graph: Option<usize>, k: u32) -> Drawn {
+    let mut drawer = Drawer::default();
+    let drawn = drawer.draw(panel, graph, k);
+    drop(drawer);
+    Arc::unwrap_or_clone(drawn)
+}
+
+/// A glyph at one size, ready to lay: the runs of its pixels and of its
+/// outline's, each (row, first column, past the last) from the glyph's top
+/// left corner.
+struct Tile {
+    set: Vec<(i32, i32, i32)>,
+    outline: Vec<(i32, i32, i32)>,
+}
+
+/// The runs of `w` x `h` pixels where `at` is true, each moved by `offset`.
+fn runs(w: usize, h: usize, at: impl Fn(usize, usize) -> bool, offset: i32) -> Vec<(i32, i32, i32)> {
+    let mut out = Vec::new();
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            if !at(x, y) {
+                x += 1;
+                continue;
+            }
+            let from = x;
+            while x < w && at(x, y) {
+                x += 1;
+            }
+            out.push((y as i32 + offset, from as i32 + offset, x as i32 + offset));
+        }
+    }
+    out
+}
+
+impl Tile {
+    /// `c` with the font's pixels `size` across (`super::font::crisp`), and
+    /// its outline: the pixels not of the glyph within `ring` of one that is.
+    fn new(c: char, size: usize, ring: usize) -> Tile {
+        let (w, h, set) = super::font::crisp(c, size);
+        let r = ring as i64;
+        let set_at = |x: i64, y: i64| {
+            (0..w as i64).contains(&x) && (0..h as i64).contains(&y) && set[y as usize * w + x as usize]
+        };
+        let outline = runs(
+            w + 2 * ring,
+            h + 2 * ring,
+            |x, y| {
+                let (x, y) = (x as i64 - r, y as i64 - r);
+                !set_at(x, y) && (-r..=r).any(|dy| (-r..=r).any(|dx| set_at(x + dx, y + dy)))
+            },
+            -(ring as i32),
+        );
+        Tile { set: runs(w, h, |x, y| set[y * w + x], 0), outline }
+    }
+}
+
+/// Draws the overlay's panels, keeping from one to the next what need not
+/// be drawn again: each glyph and its outline at each size it was drawn
+/// at, and the last panel's picture, whose rows the next panel did not
+/// change it keeps as they are. Its pictures are those
+/// [`draw_plainly`] draws (a test holds it to that).
+#[derive(Default)]
+pub(crate) struct Drawer {
+    /// By character, the font's pixels across (`k`) and the glyph's size
+    /// (1, or 2 for a head row's first span).
+    glyphs: std::collections::HashMap<(char, u32, u32), Tile>,
+    last: Option<(Panel, Option<usize>, u32, Arc<Drawn>)>,
+    /// Rows drawn by the last [`Drawer::draw`] (the rest were kept).
+    pub(crate) rows_drawn: usize,
+}
+
+impl Drawer {
+    /// [`draw`]: `panel` at `k`; where the last panel had the same rows
+    /// (bands) at the same size, only the rows whose text changed are drawn
+    /// anew over a copy of its picture.
+    pub(crate) fn draw(&mut self, panel: &Panel, graph: Option<usize>, k: u32) -> Arc<Drawn> {
+        let k = k.max(1);
+        let look = Look::hud(k);
+        let supported = |band: &Band| match band {
+            Band::Plain | Band::Head | Band::Title => true,
+            Band::Bars(bars) => bars.is_empty(),
+            Band::Selected | Band::Rule | Band::Meter { .. } => false,
+        };
+        if !panel.rows.iter().all(|r| supported(&r.band)) {
+            self.last = None;
+            self.rows_drawn = panel.rows.len();
+            return Arc::new(draw_plainly(panel, graph, k));
+        }
+        let (w, h) = super::size(panel, &look);
+        let (width, height) = (look.px(w).max(1), look.px(h).max(1));
+        let mut tops = Vec::with_capacity(panel.rows.len());
+        let mut y = super::top(panel, &look);
+        for row in &panel.rows {
+            tops.push(y);
+            y += super::row_height(&row.band, &look);
+        }
+        let Drawer { glyphs, last, rows_drawn } = self;
+        let kept = last.as_ref().filter(|(p, g, lk, d)| {
+            *lk == k
+                && *g == graph
+                && p.columns == panel.columns
+                && p.rows.len() == panel.rows.len()
+                && p.rows.iter().zip(&panel.rows).all(|(a, b)| a.band == b.band)
+                && (d.image.width, d.image.height) == (width, height)
+        });
+        let ground = texel(GROUND, GROUND_ALPHA);
+        let (mut image, kept_rows) = match kept {
+            Some((p, _, _, d)) => (d.image.clone(), Some(&p.rows)),
+            None => {
+                let mut image = Image::blank(width, height);
+                image.texels.fill(ground);
+                (image, None)
+            }
+        };
+        let fill = |image: &mut Image, x0: u32, y0: u32, x1: u32, y1: u32, t: u32| {
+            let (x0, x1) = (x0.min(width), x1.min(width));
+            if x0 < x1 {
+                for y in y0..y1.min(height) {
+                    let at = (y * width) as usize;
+                    image.texels[at + x0 as usize..at + x1 as usize].fill(t);
+                }
+            }
+        };
+        let lay = |image: &mut Image, x: i32, y: i32, runs: &[(i32, i32, i32)], t: u32| {
+            for &(dy, a, b) in runs {
+                let row = y + dy;
+                if row < 0 || row >= height as i32 {
+                    continue;
+                }
+                let (a, b) = ((x + a).clamp(0, width as i32), (x + b).clamp(0, width as i32));
+                if a < b {
+                    let at = (row as u32 * width) as usize;
+                    image.texels[at + a as usize..at + b as usize].fill(t);
+                }
+            }
+        };
+        let ring = if k >= 4 { 2 } else { 1 };
+        let one = look.px(1).max(1);
+        *rows_drawn = 0;
+        for (i, row) in panel.rows.iter().enumerate() {
+            if kept_rows.is_some_and(|rows| rows[i] == *row) {
+                continue;
+            }
+            *rows_drawn += 1;
+            let rh = super::row_height(&row.band, &look);
+            let (y0, y1) = (look.px(tops[i]), look.px(tops[i] + rh));
+            if kept_rows.is_some() {
+                fill(&mut image, 0, y0, width, y1, ground);
+            }
+            match row.band {
+                Band::Title => fill(&mut image, one, y0, width - one, y1, texel(super::TITLE_BAND, 255)),
+                Band::Head | Band::Plain => {}
+                // The graph's row: left clear below.
+                _ => continue,
+            }
+            // As `super::raster` places text: glyphs in the middle of their
+            // row; in a head row the first span's twice the size and the
+            // others on its baseline. Every outline of the row first, then
+            // every glyph over them.
+            let head = row.band == Band::Head;
+            let first = tops[i] + rh.saturating_sub(super::GLYPH_H * if head { 2 } else { 1 }) / 2;
+            let mut placed: Vec<(i32, i32, (char, u32, u32), u32)> = Vec::new();
+            for (n, span) in row.spans.iter().enumerate() {
+                let (big, at) = match (head, n) {
+                    (true, 0) => (2, first),
+                    (true, _) => (1, first + 14),
+                    (false, _) => (1, first),
+                };
+                let colour = texel(super::tone(span.tone), 255);
+                for (j, c) in span.text.chars().enumerate() {
+                    let column = u32::from(span.column) + j as u32 * big;
+                    if column + big > u32::from(panel.columns) {
+                        break;
+                    }
+                    if c == ' ' {
+                        continue;
+                    }
+                    let left = look.margin + column * super::CELL_W + big;
+                    let key = (c, k, big);
+                    glyphs.entry(key).or_insert_with(|| Tile::new(c, (k * big) as usize, ring));
+                    placed.push((look.px(left) as i32, look.px(at) as i32, key, colour));
+                }
+            }
+            for &(x, y, key, _) in &placed {
+                lay(&mut image, x, y, &glyphs[&key].outline, texel([0, 0, 0], 255));
+            }
+            for &(x, y, key, colour) in &placed {
+                lay(&mut image, x, y, &glyphs[&key].set, colour);
+            }
+        }
+        let rect = graph.map(|index| {
+            let rh = super::row_height(&panel.rows[index].band, &look);
+            let (x0, x1) = (look.px(look.margin), look.px(w - look.margin));
+            let (y0, y1) = (look.px(tops[index]), look.px(tops[index] + rh).min(height));
+            (x0, y0, x1 - x0, y1 - y0)
+        });
+        if let Some((x, y, w, h)) = rect {
+            fill(&mut image, x, y, x + w, y + h, 0);
+        }
+        let drawn = Arc::new(Drawn { image, graph: rect });
+        *last = Some((panel.clone(), graph, k, drawn.clone()));
+        drawn
+    }
+}
+
+/// Draws `panel` with the font's pixels `k` across, plainly: the overlay
+/// module's raster at the overlay's look, every pixel made anew (what
+/// [`Drawer`] must draw; it draws a panel with rows it does not know so).
+pub(crate) fn draw_plainly(panel: &Panel, graph: Option<usize>, k: u32) -> Drawn {
     let look = Look::hud(k);
     let picture = super::raster(panel, look);
     let mut image = Image::blank(picture.width, picture.height);
@@ -1318,7 +1527,7 @@ pub(crate) fn graph_frames(n: usize) -> Vec<(f32, bool)> {
 /// The panel drawn last by the overlay's thread, numbered.
 pub(crate) struct Body {
     pub(crate) number: u64,
-    pub(crate) drawn: Drawn,
+    pub(crate) drawn: Arc<Drawn>,
     /// The font's pixels across it was drawn at.
     pub(crate) k: u32,
 }
@@ -1403,6 +1612,7 @@ fn run() {
 #[derive(Default)]
 struct Maker {
     number: u64,
+    drawer: Drawer,
     shaders: ShaderLine,
     /// Pipelines made so far, by when (the last second's), for their rate.
     made: VecDeque<(Instant, u64)>,
@@ -1435,7 +1645,7 @@ impl Maker {
             return;
         };
         let k = pixels_across();
-        let drawn = draw(&panel, graph, k);
+        let drawn = self.drawer.draw(&panel, graph, k);
         self.number += 1;
         *lock(&BODY) = Some(Arc::new(Body { number: self.number, drawn, k }));
     }
