@@ -220,16 +220,20 @@ pub fn run(
     }
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
+    let mut unread = Vec::new();
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+        let walk = crate::walk::files(root)?;
+        unread.extend(walk.unread);
+        for entry in walk.files {
+            if entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
+            let data = match std::fs::read(entry.path()) {
+                Ok(data) => data,
+                Err(e) => {
+                    unread.push((entry.path().to_path_buf(), e.to_string()));
+                    continue;
+                }
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
@@ -335,6 +339,7 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
+    crate::walk::report_unread(&unread);
     Ok(())
 }
 
@@ -641,11 +646,7 @@ fn check(
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
             if let Ok(dir) = std::env::var("LARP_EMIT_DUMP") {
-                let n = t
-                    .failed
-                    .get(&format!("validator: {first}"))
-                    .map_or(0, |f| f.0);
-                if n < 3 {
+                if let Some(n) = dump_slot(&format!("validator: {first}")) {
                     let name = format!(
                         "{dir}/{}_{n}",
                         first
@@ -837,6 +838,20 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
+/// The slot, 0 to 2, of the next shader whose validation failed for
+/// `reason` to be dumped (`LARP_EMIT_DUMP`), the whole batch over, every
+/// worker's; `None` once three are taken. Each slot is one shader's pair
+/// of files, so no worker writes over another's.
+fn dump_slot(reason: &str) -> Option<usize> {
+    static TAKEN: std::sync::LazyLock<Mutex<BTreeMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
+    let mut taken = lock(&TAKEN);
+    let n = taken.entry(reason.to_owned()).or_default();
+    (*n < 3).then(|| {
+        *n += 1;
+        *n - 1
+    })
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -846,6 +861,25 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn dump_slots_are_unique_across_workers() {
+        let slots: Vec<Option<usize>> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..8).map(|_| s.spawn(|| dump_slot("validator: a reason only this test gives"))).collect();
+            asks.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        let mut taken: Vec<usize> = slots.iter().flatten().copied().collect();
+        taken.sort_unstable();
+        assert_eq!(taken, [0, 1, 2]);
+        assert_eq!(dump_slot("validator: another reason only this test gives"), Some(0));
+    }
+
+    #[test]
+    fn a_batch_over_a_root_that_cannot_be_read_fails() {
+        let missing = std::env::temp_dir().join(format!("larp-translate-missing-{}", std::process::id()));
+        let e = run(vec![missing.clone()], false, false, false, Some(1)).unwrap_err();
+        assert!(format!("{e:#}").contains(&missing.display().to_string()), "{e:#}");
+    }
 
     #[test]
     fn threads_are_held_to_1_to_24() {
