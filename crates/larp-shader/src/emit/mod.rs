@@ -708,8 +708,8 @@ fn emit_forms(
         // lost the card in a submission of two programs that had just moved to it
         // (a particle light-atlas pass and its trail form); those programs are taken by an earlier
         // form and never get here. A program left at 64 lanes is refused by a host of 32-lane
-        // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
-        // way. On an RTX 5070 this brings an opaque tiling pass and a visibility pass to
+        // waves (its pipeline fails with E_INVALIDARG), so it never runs either
+        // way. On a host of 32-lane waves this brings an opaque tiling pass and a visibility pass to
         // 32 lanes.
         let deep = form(ir::without_skips(p, true));
         let bases = [
