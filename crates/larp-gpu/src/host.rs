@@ -13925,4 +13925,18 @@ mod present_tests {
         assert!(!is_shown_window(hwnd.0));
         assert!(!is_shown_window(std::ptr::null_mut()));
     }
+
+    /// The frame line says, per frame, the work that held frames in a
+    /// world's first minute: textures read and detiled for submissions,
+    /// and draws or dispatches standing for their pipeline on the title's
+    /// threads (with the pipelines those threads made).
+    #[test]
+    fn the_frame_line_says_the_heavy_work_per_frame() {
+        let text = heavy_work(2.0, [10, 40_000_000, 1_500_000], [6, 900_000, 4]);
+        assert!(text.contains("textures detiled for submissions 5.0 (20.0 MB, 750.0 ms)"), "{text}");
+        assert!(text.contains("draws and dispatches waiting for their pipeline 3.0 (450.0 ms, 2.0 made on title threads)"), "{text}");
+        // No frame counted: per frame is the count itself, never a division by 0.
+        let none = heavy_work(0.0, [1, 0, 0], [0; 3]);
+        assert!(none.contains("textures detiled for submissions 1.0 (0.0 MB, 0.0 ms)"), "{none}");
+    }
 }
