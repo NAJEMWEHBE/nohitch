@@ -7,7 +7,7 @@ description = "NoHitch Control Deck — live DXGI host probe, telemetry bridge, 
 authors = ["NoHitch Contributors"]
 license = "GPL-3.0-or-later"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.92"
 
 [lib]
 name = "nohitch_control_deck_lib"
