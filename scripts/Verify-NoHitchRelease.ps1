@@ -71,6 +71,24 @@ function Find-Manifest {
     return $null
 }
 
+function Get-Sha256Hex {
+    param([string]$FilePath)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
 function Test-SafeRelativeName {
     param([string]$Name)
     if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
@@ -164,7 +182,7 @@ foreach ($rawLine in $lines) {
         continue
     }
 
-    $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = Get-Sha256Hex -FilePath $filePath
     if ($actual -eq $expected) {
         Write-Host "PASS  $name" -ForegroundColor Green
         $passed++

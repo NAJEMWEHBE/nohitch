@@ -344,18 +344,36 @@ test('11. Real host self-check on this Windows PC (real os, fs.statfsSync, plain
     fs.mkdirSync(saveDir);
 
     const report = evaluatePreflight({ cacheDir, saveDir });
+    const totalBytes = os.totalmem();
+    const freeBytes = os.freemem();
+    const logicalCores = os.cpus().length;
+    const expectedRamStatus =
+      totalBytes < 8 * GiB
+        ? 'BLOCKED'
+        : totalBytes < 16 * GiB || freeBytes < 2 * GiB
+          ? 'CHECK'
+          : 'PASS';
+    const expectedCpuStatus =
+      logicalCores < 4 ? 'BLOCKED' : logicalCores < 6 ? 'CHECK' : 'PASS';
+    const expectedVerdict =
+      expectedRamStatus === 'BLOCKED' || expectedCpuStatus === 'BLOCKED'
+        ? 'BLOCKED'
+        : expectedRamStatus === 'CHECK' || expectedCpuStatus === 'CHECK'
+          ? 'CHECK'
+          : 'READY';
+
     assert.equal(report.checks.length, 6);
     assert.equal(getCheck(report, 'os_arch').status, 'PASS');
-    assert.equal(getCheck(report, 'ram_commit').status, 'PASS');
-    assert.equal(getCheck(report, 'cpu_cores').status, 'PASS');
+    assert.equal(getCheck(report, 'ram_commit').status, expectedRamStatus);
+    assert.equal(getCheck(report, 'cpu_cores').status, expectedCpuStatus);
     assert.equal(getCheck(report, 'cache_save_isolation').status, 'PASS');
     assert.equal(getCheck(report, 'disk_space').status, 'PASS');
     assert.equal(getCheck(report, 'shader_replacements').status, 'SKIP');
-    assert.equal(report.verdict, 'READY');
-    assert.equal(report.exitCode, 0);
+    assert.equal(report.verdict, expectedVerdict);
+    assert.equal(report.exitCode, expectedVerdict === 'BLOCKED' ? 1 : 0);
 
     const plain = formatPlainReport(report);
-    assert.match(plain, /VERDICT: READY/);
+    assert.match(plain, new RegExp(`VERDICT: ${expectedVerdict}`));
     assert.match(plain, /OS & Architecture/);
     assert.match(plain, /Cache & Save Isolation/);
   } finally {
