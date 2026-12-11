@@ -4,9 +4,10 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'dev/**']
+  # Work branches (dev/...) take draft PRs from each PC's slice; their checks run here.
   pull_request:
-    branches: [main]
+    branches: [main, 'dev/**']
   workflow_dispatch:
 
 concurrency:
