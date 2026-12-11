@@ -1,7 +1,7 @@
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { PrewarmControl, type PrewarmControlProps } from '../src/components/PrewarmControl';
+import { PrewarmControl, PrewarmControlView, type PrewarmControlProps } from '../src/components/PrewarmControl';
 import { EMPTY_PREWARM_STATUS, type PrewarmStatus } from '../src/contracts/prewarm';
 
 const make = (over: Partial<PrewarmStatus> = {}): PrewarmStatus => ({ ...EMPTY_PREWARM_STATUS, ...over });
@@ -35,7 +35,7 @@ const plain = (over: Partial<PrewarmControlProps> = {}) =>
     .replace(/&#x27;/g, "'")
     .replace(/\s+/g, ' ');
 
-/** Every <button> element in the tree the component returns (it has no hooks, so it can be called directly). */
+/** Every <button> element in the tree the hook-free view returns. */
 function buttons(over: Partial<PrewarmControlProps> = {}): ReactElement<Record<string, unknown>>[] {
   const found: ReactElement<Record<string, unknown>>[] = [];
   const walk = (node: ReactNode): void => {
@@ -45,7 +45,7 @@ function buttons(over: Partial<PrewarmControlProps> = {}): ReactElement<Record<s
     if (el.type === 'button') found.push(el);
     walk(el.props.children as ReactNode);
   };
-  walk(PrewarmControl(props(over)));
+  walk(PrewarmControlView(props(over)));
   return found;
 }
 
