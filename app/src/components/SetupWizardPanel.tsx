@@ -37,7 +37,7 @@ const SETUP_STEPS: SetupStep[] = [
   {
     id: 'folders',
     title: 'Cache & save isolation',
-    detail: 'Verifies writable cache and state folders outside the source tree.',
+    detail: 'Verifies the shader cache and save folders are separate, so clearing the cache cannot touch saves.',
     eta: '50–58 s',
   },
 ];

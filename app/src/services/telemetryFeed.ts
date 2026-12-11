@@ -9,6 +9,7 @@ import {
   type TuningProfile,
   type WarningCode,
 } from '../contracts/telemetry';
+import type { HostProbeReport } from './tauriBridge';
 
 export interface TelemetryStreamSample {
   frame: TelemetryFrame;
@@ -219,14 +220,10 @@ export function evaluatePreflightChecks(
   profile: TuningProfile,
   vendor: HardwareVendor = 'nvidia-rtx',
   simulateFault = false,
-  hostProbe: {
-    os: string;
-    arch: string;
-    logical_cores: number;
-    state_dir_writable: boolean;
-    cache_dir_writable: boolean;
-    live_telemetry_fresh: boolean;
-  } | null = null
+  hostProbe: Pick<
+    HostProbeReport,
+    'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
+  > | null = null
 ): { verdict: 'READY' | 'CHECK' | 'BLOCKED'; checks: PreflightCheck[] } {
   const upscalerInvalidForVendor =
     vendor !== 'nvidia-rtx' &&
@@ -239,17 +236,17 @@ export function evaluatePreflightChecks(
     {
       id: 'd3d12-agility',
       label: 'Host OS & Runtime Probe',
-      status: hostProbe
-        ? hostProbe.state_dir_writable && hostProbe.cache_dir_writable
-          ? 'pass'
-          : 'blocked'
-        : 'pass',
+      status: hostProbe && !hostProbe.state_dir_writable ? 'blocked' : 'pass',
       detail: hostProbe
-        ? `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.logical_cores} threads · GPU D3D12 check runs when Runtime attaches.`
+        ? `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.cpu_logical_cores} logical cores · ${
+            hostProbe.state_dir_writable
+              ? 'state folder is writable'
+              : 'NoHitch cannot write to its state folder'
+          } · GPU D3D12 check runs when Runtime attaches.`
         : 'Browser preview: run inside Tauri desktop to probe host OS, folders, and live Runtime.',
       action:
-        hostProbe && (!hostProbe.state_dir_writable || !hostProbe.cache_dir_writable)
-          ? 'Choose writable cache/state folder'
+        hostProbe && !hostProbe.state_dir_writable
+          ? 'Choose a writable state folder (NOHITCH_STATE_DIR)'
           : undefined,
     },
     {
@@ -307,12 +304,18 @@ export function evaluatePreflightChecks(
     {
       id: 'clean-paths',
       label: 'Cache & Save Isolation',
-      status: hostProbe && !hostProbe.cache_dir_writable ? 'blocked' : 'pass',
+      status: hostProbe && !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
       detail: hostProbe
-        ? hostProbe.cache_dir_writable
-          ? 'Host cache & state folders verified writable outside source tree.'
-          : 'Host cache folder is not writable.'
+        ? hostProbe.cache_save_isolated
+          ? 'Shader cache and save folders are separate, so clearing the cache cannot touch saves.'
+          : `Shader cache and save folders are not safely apart, so the cache will not be cleared${
+              hostProbe.cache_save_isolation_reason ? ` (${hostProbe.cache_save_isolation_reason})` : ''
+            }.`
         : 'Derived cache separated from persistent saves and outside source tree.',
+      action:
+        hostProbe && !hostProbe.cache_save_isolated
+          ? 'Keep the shader cache and save folders apart'
+          : undefined,
     },
   ];
 

@@ -3,6 +3,18 @@
 All notable changes to NoHitch are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Control Deck **Preflight** no longer shows "BLOCKED" on every desktop PC. The UI read host-probe fields the backend never sends (`logical_cores`, `cache_dir_writable`, `live_telemetry_fresh`). It now uses the real ones: logical cores (`cpu_logical_cores`), a writable state folder (`state_dir_writable`) and shader cache kept apart from saves (`cache_save_isolated`, with the backend's reason when they overlap).
+- Tuning profiles are now really saved to the state folder. The UI sent `profileId` / `payloadJson`, which the backend's `save_tuning_profile` does not take, so every save was refused without a message.
+- **Hold to clear derived shader cache** shows a plain sentence ("Cleared 12 shader cache files (3.0 MB). Saves were not touched.") instead of trying to show the backend's raw result object.
+
+### Added
+
+- UI ↔ backend contract tests. `app/tests/ipcContract.test.ts` fails when the UI invokes a command the backend does not register (the v1.0.1 fault), sends argument names the command does not take, or reads a field the backend does not send. The field check uses JSON samples written by `app/src-tauri/tests/ipc_fixtures.rs`, which itself fails when the samples drift from the Rust types.
+
 ## [1.0.2] - 2026-12-11
 
 ### Fixed
