@@ -12130,6 +12130,13 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// Swap-chain buffer count: Streamline's DLSS-G proxy needs triple buffering
+/// (matching NVIDIA Streamline_Sample) so presents sent ahead do not stall
+/// behind interpolated frames.
+pub(crate) const fn swap_chain_buffer_count(streamline_active: bool) -> u32 {
+    if streamline_active { 3 } else { BUFFERS }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -13004,7 +13011,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(swap_chain_buffer_count(crate::streamline::active()), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13164,6 +13171,9 @@ impl Host {
                     // gate above: nothing shown, no frame counted.
                     return None;
                 }
+                // Poll DLSS-G state after `Present` on the present thread
+                // (NVIDIA DLSS-G programming guide §13.0).
+                crate::dlssfg::after_present();
             }
             p.meter.frame(p.hwnd);
             crate::edges::present((p.width, p.height));
@@ -13215,6 +13225,7 @@ impl Host {
                 sync_interval = crate::dxgi::pick_sync_interval(host_hz, guest_hz, TEARING.load(Ordering::Relaxed)),
                 "display: the sync interval the rates call for (presents at 0, paced by the frame clock)"
             );
+            let buffers = swap_chain_buffer_count(crate::streamline::active());
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13224,7 +13235,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -13256,6 +13267,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers,
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
@@ -14778,6 +14790,12 @@ mod present_tests {
         assert_eq!(advance_state(&state, classify_present(0, true)), Some((STATE_OCCLUDED, STATE_SHOWN)));
         assert_eq!(occluded_backoff(state.load(Ordering::Relaxed)), None);
         assert_eq!(gate_checked(&state, true, |_| unreachable!()), PresentGate::Present);
+    }
+
+    #[test]
+    fn swap_chain_uses_three_buffers_with_streamline_and_two_without() {
+        assert_eq!(swap_chain_buffer_count(true), 3);
+        assert_eq!(swap_chain_buffer_count(false), 2);
     }
 
     #[test]
