@@ -52,15 +52,22 @@ pub struct Packet {
     pub skip: u32,
 }
 
-pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
+fn raw_packet_header(data: &[u8], index: usize) -> Option<u32> {
     let start = index.checked_mul(PACKET_BYTES)?;
     let b = data.get(start..)?.get(..4)?;
-    let h = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-    Some(Packet {
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn decode_packet_header(h: u32) -> Packet {
+    Packet {
         frames: h >> 26,
         first_frame_bit: (h >> 11) & 0x7fff,
         skip: h & 0xff,
-    })
+    }
+}
+
+pub fn packet(data: &[u8], index: usize) -> Option<Packet> {
+    raw_packet_header(data, index).map(decode_packet_header)
 }
 
 /// One frame's bits gathered out of its packets.
@@ -75,6 +82,138 @@ pub struct Frame {
     pub next: Option<usize>,
 }
 
+/// Borrowed view of one frame's bits gathered into a [`Framer`]'s reusable
+/// scratch buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRef<'a> {
+    /// The frame from its length field on, MSB first.
+    pub data: &'a [u8],
+    pub bits: usize,
+    /// Bit offset in the buffer where it starts, and where the next frame
+    /// starts (`None` when the buffer has no further frame).
+    pub start: usize,
+    pub next: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FramerState {
+    /// Packet index holding `bit_offset`.
+    packet: usize,
+    /// Raw big-endian header word of `packet` (detects in-place buffer reuse).
+    raw_header: u32,
+    /// Parsed header of `packet`.
+    header: Packet,
+    /// Zero-based index of the frame starting at `bit_offset` within `packet`.
+    frame_in_packet: u32,
+    /// Expected bit offset of the next sequential frame.
+    bit_offset: usize,
+    /// Identity of the buffer passed on the previous call.
+    buf_ptr: usize,
+    buf_len: usize,
+}
+
+/// Reusable zero-allocation XMA2 packet framer.
+///
+/// Tracks `(packet, frame_in_packet, bit_offset)` across sequential frames so
+/// multi-packet scans parse each packet header at most once (`O(N)`) and copy
+/// frame payloads 64 bits at a time into a single reusable scratch buffer.
+#[derive(Debug, Clone, Default)]
+pub struct Framer {
+    scratch: Vec<u8>,
+    state: Option<FramerState>,
+    #[cfg(test)]
+    header_parses: usize,
+    #[cfg(test)]
+    frame_rescans: usize,
+}
+
+impl Framer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drops the cached sequential position while retaining the scratch
+    /// buffer's allocation.
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
+    #[cfg(test)]
+    fn header_parses(&self) -> usize {
+        self.header_parses
+    }
+
+    #[cfg(test)]
+    fn frame_rescans(&self) -> usize {
+        self.frame_rescans
+    }
+
+    #[cfg(test)]
+    fn scratch_ptr(&self) -> *const u8 {
+        self.scratch.as_ptr()
+    }
+
+    #[cfg(test)]
+    fn scratch_capacity(&self) -> usize {
+        self.scratch.capacity()
+    }
+
+    /// Reads the frame starting at bit `start` of `data` into the framer's
+    /// reusable scratch buffer.
+    pub fn read_frame<'a>(&'a mut self, data: &[u8], start: usize) -> Option<FrameRef<'a>> {
+        let index = start / PACKET_BITS;
+        let cached = self.state.filter(|st| {
+            st.bit_offset == start
+                && st.packet == index
+                && st.buf_ptr == data.as_ptr() as usize
+                && st.buf_len == data.len()
+                && raw_packet_header(data, index) == Some(st.raw_header)
+        });
+        let cached_skip = cached.map(|st| (st.packet, st.header.skip));
+
+        let mut parses = 0usize;
+        let mut cursor = Cursor { data, pos: start };
+        let len_word = cursor.bits_fast(LENGTH_BITS, cached_skip, &mut parses)?;
+        let bits = len_word as usize;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            self.state = None;
+            #[cfg(test)]
+            {
+                self.header_parses += parses;
+            }
+            return None;
+        }
+        if cursor
+            .copy_frame_into(bits, len_word, &mut self.scratch, cached_skip, &mut parses)
+            .is_none()
+        {
+            self.state = None;
+            #[cfg(test)]
+            {
+                self.header_parses += parses;
+            }
+            return None;
+        }
+        let end = cursor.pos;
+
+        let mut rescans = 0usize;
+        let (next, next_state) =
+            resolve_next_frame(data, start, end, cached, &mut parses, &mut rescans);
+        self.state = next_state;
+        #[cfg(test)]
+        {
+            self.header_parses += parses;
+            self.frame_rescans += rescans;
+        }
+        Some(FrameRef {
+            data: &self.scratch,
+            bits,
+            start,
+            next,
+        })
+    }
+}
+
 /// Bit positions in a buffer of packets, skipping each packet's header and
 /// the packets of other streams.
 struct Cursor<'a> {
@@ -83,79 +222,272 @@ struct Cursor<'a> {
 }
 
 impl Cursor<'_> {
-    fn bit(&mut self) -> Option<u32> {
+    fn advance_boundary(
+        &mut self,
+        cached_skip: Option<(usize, u32)>,
+        parses: &mut usize,
+    ) -> Option<()> {
         if self.pos.is_multiple_of(PACKET_BITS) {
             // Leaving a packet: jump over the other streams' packets.
             let previous = self.pos / PACKET_BITS;
             if previous > 0 {
-                let skip = packet(self.data, previous - 1)?.skip as usize;
-                self.pos = (previous + skip) * PACKET_BITS;
+                let prev_pkt = previous - 1;
+                let skip = match cached_skip {
+                    Some((p, s)) if p == prev_pkt => s as usize,
+                    _ => {
+                        *parses += 1;
+                        packet(self.data, prev_pkt)?.skip as usize
+                    }
+                };
+                self.pos = (previous + skip).checked_mul(PACKET_BITS)?;
             }
-            self.pos += HEADER_BITS;
+            self.pos = self.pos.checked_add(HEADER_BITS)?;
         }
-        let byte = *self.data.get(self.pos / 8)?;
-        let bit = (byte >> (7 - self.pos % 8)) & 1;
-        self.pos += 1;
-        Some(bit as u32)
+        Some(())
     }
 
-    fn bits(&mut self, n: u32) -> Option<u32> {
-        (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
+    fn bits_fast(
+        &mut self,
+        mut n: u32,
+        cached_skip: Option<(usize, u32)>,
+        parses: &mut usize,
+    ) -> Option<u32> {
+        let data_bits = self.data.len().saturating_mul(8);
+        let mut out = 0u32;
+        while n > 0 {
+            self.advance_boundary(cached_skip, parses)?;
+            let pkt_end = ((self.pos / PACKET_BITS) + 1).checked_mul(PACKET_BITS)?;
+            let take = (n as usize).min(pkt_end - self.pos);
+            if self.pos.checked_add(take)? > data_bits {
+                return None;
+            }
+            let byte_idx = self.pos >> 3;
+            let bit_off = (self.pos & 7) as u32;
+            let raw = load_be_u64(self.data, byte_idx);
+            let val = ((raw << bit_off) >> (64 - take as u32)) as u32;
+            out = (out << take as u32) | val;
+            self.pos += take;
+            n -= take as u32;
+        }
+        Some(out)
+    }
+
+    /// Copies a frame whose `LENGTH_BITS`-bit length prefix `len_word` was just
+    /// read by `bits_fast` into `out` (reusing its allocation), 64 bits at a time.
+    fn copy_frame_into(
+        &mut self,
+        bits: usize,
+        len_word: u32,
+        out: &mut Vec<u8>,
+        cached_skip: Option<(usize, u32)>,
+        parses: &mut usize,
+    ) -> Option<()> {
+        let out_bytes = bits.div_ceil(8);
+        out.clear();
+        out.resize(out_bytes, 0);
+
+        let data_bits = self.data.len().saturating_mul(8);
+        let mut dst_byte = 0usize;
+        let mut acc: u64 = (len_word as u64) << (64 - LENGTH_BITS);
+        let mut acc_bits: u32 = LENGTH_BITS;
+        let mut remaining = bits - LENGTH_BITS as usize;
+
+        while remaining > 0 {
+            self.advance_boundary(cached_skip, parses)?;
+            let pkt_end = ((self.pos / PACKET_BITS) + 1).checked_mul(PACKET_BITS)?;
+            let mut avail = remaining.min(pkt_end - self.pos);
+            if self.pos.checked_add(avail)? > data_bits {
+                return None;
+            }
+            while avail > 0 {
+                let byte_idx = self.pos >> 3;
+                let bit_off = (self.pos & 7) as u32;
+                let (raw, max_k) = if byte_idx + 8 <= self.data.len() {
+                    let bytes: [u8; 8] = self.data[byte_idx..byte_idx + 8].try_into().unwrap();
+                    (u64::from_be_bytes(bytes), 64 - bit_off as usize)
+                } else {
+                    let rem = self.data.len() - byte_idx;
+                    let mut buf = [0u8; 8];
+                    buf[..rem].copy_from_slice(&self.data[byte_idx..]);
+                    (u64::from_be_bytes(buf), rem * 8 - bit_off as usize)
+                };
+                let k = avail.min(max_k);
+                let shifted = raw << bit_off;
+                let val_hi = if k == 64 {
+                    shifted
+                } else {
+                    shifted & (!0u64 << (64 - k))
+                };
+                let space = 64 - acc_bits;
+                if (k as u32) < space {
+                    acc |= val_hi >> acc_bits;
+                    acc_bits += k as u32;
+                } else {
+                    let full = acc | (val_hi >> acc_bits);
+                    out[dst_byte..dst_byte + 8].copy_from_slice(&full.to_be_bytes());
+                    dst_byte += 8;
+                    acc = if space == 64 { 0 } else { val_hi << space };
+                    acc_bits = k as u32 - space;
+                }
+                self.pos += k;
+                avail -= k;
+                remaining -= k;
+            }
+        }
+        if acc_bits > 0 {
+            let rem_bytes = (acc_bits as usize).div_ceil(8);
+            let bytes = acc.to_be_bytes();
+            out[dst_byte..dst_byte + rem_bytes].copy_from_slice(&bytes[..rem_bytes]);
+        }
+        Some(())
+    }
+}
+
+#[inline]
+fn load_be_u64(data: &[u8], byte_idx: usize) -> u64 {
+    if byte_idx + 8 <= data.len() {
+        u64::from_be_bytes(data[byte_idx..byte_idx + 8].try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 8];
+        let rem = data.len().saturating_sub(byte_idx);
+        buf[..rem].copy_from_slice(&data[byte_idx..byte_idx + rem]);
+        u64::from_be_bytes(buf)
     }
 }
 
 /// Reads the frame starting at bit `start` (a frame start inside a packet's
 /// payload) of `data`, a buffer of whole packets of one stream.
 pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
-    let mut cursor = Cursor { data, pos: start };
-    let bits = cursor.bits(LENGTH_BITS)? as usize;
-    if bits <= LENGTH_BITS as usize || bits == 0x7fff {
-        return None;
-    }
-    let mut out = vec![0u8; bits.div_ceil(8)];
-    let mut cursor = Cursor { data, pos: start };
-    for i in 0..bits {
-        out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
-    }
-    let end = cursor.pos;
-    let next = next_frame(data, start, end);
+    let mut framer = Framer::new();
+    let frame = framer.read_frame(data, start)?;
+    let bits = frame.bits;
+    let start = frame.start;
+    let next = frame.next;
     Some(Frame {
-        data: out,
+        data: framer.scratch,
         bits,
         start,
         next,
     })
 }
 
-/// Where the frame after the one at `start`..`end` begins: right after it,
-/// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
-fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+/// Computes where the frame after `start..end` begins, and returns the next
+/// cached [`FramerState`] when sequential framing can continue in O(1).
+fn resolve_next_frame(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    cached: Option<FramerState>,
+    parses: &mut usize,
+    rescans: &mut usize,
+) -> (Option<usize>, Option<FramerState>) {
     let index = start / PACKET_BITS;
-    let header = packet(data, index)?;
-    let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
-    let mut number = 0;
-    while at < start {
-        let mut cursor = Cursor { data, pos: at };
-        let bits = cursor.bits(LENGTH_BITS)? as usize;
-        // The same rule as `read_frame`: a length that does not cover its own
-        // field is not a frame. A zero length would never move `at`, so a
-        // damaged packet would loop here for good.
-        if bits <= LENGTH_BITS as usize {
-            return None;
+    let (raw_header, header, number) = match cached {
+        Some(st) => (st.raw_header, st.header, st.frame_in_packet),
+        None => {
+            *parses += 1;
+            let Some(raw) = raw_packet_header(data, index) else {
+                return (None, None);
+            };
+            let header = decode_packet_header(raw);
+            let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+            let mut number = 0u32;
+            while at < start {
+                *rescans += 1;
+                let mut cursor = Cursor { data, pos: at };
+                let Some(bits) =
+                    cursor.bits_fast(LENGTH_BITS, Some((index, header.skip)), parses)
+                else {
+                    return (None, None);
+                };
+                let bits = bits as usize;
+                // The same rule as `read_frame`: a length that does not cover its own
+                // field is not a frame. A zero length would never move `at`, so a
+                // damaged packet would loop here for good.
+                if bits <= LENGTH_BITS as usize {
+                    return (None, None);
+                }
+                at += bits;
+                number += 1;
+            }
+            (raw, header, number)
         }
-        at += bits;
-        number += 1;
-    }
+    };
+
     let last = number + 1 >= header.frames;
-    let mut end = end;
+    let buf_ptr = data.as_ptr() as usize;
+    let buf_len = data.len();
+
     if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) {
         // The next frame begins in the next packet of this stream.
-        let next = (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
-        let header = packet(data, next)?;
-        end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+        let last_pkt = (end - 1) / PACKET_BITS;
+        let skip = if last_pkt == index {
+            header.skip as usize
+        } else {
+            *parses += 1;
+            let Some(p) = packet(data, last_pkt) else {
+                return (None, None);
+            };
+            p.skip as usize
+        };
+        let next_pkt = last_pkt + 1 + skip;
+        *parses += 1;
+        let Some(next_raw) = raw_packet_header(data, next_pkt) else {
+            return (None, None);
+        };
+        let next_header = decode_packet_header(next_raw);
+        let next_pos = next_pkt * PACKET_BITS + HEADER_BITS + next_header.first_frame_bit as usize;
+        if next_pos / 8 < buf_len {
+            let state = FramerState {
+                packet: next_pkt,
+                raw_header: next_raw,
+                header: next_header,
+                frame_in_packet: 0,
+                bit_offset: next_pos,
+                buf_ptr,
+                buf_len,
+            };
+            (Some(next_pos), Some(state))
+        } else {
+            (None, None)
+        }
+    } else if end / 8 < buf_len {
+        let end_pkt = end / PACKET_BITS;
+        if end_pkt == index {
+            let state = FramerState {
+                packet: index,
+                raw_header,
+                header,
+                frame_in_packet: number + 1,
+                bit_offset: end,
+                buf_ptr,
+                buf_len,
+            };
+            (Some(end), Some(state))
+        } else {
+            // Crossed into a later packet without landing on a packet boundary.
+            *parses += 1;
+            let state = raw_packet_header(data, end_pkt).and_then(|next_raw| {
+                let next_header = decode_packet_header(next_raw);
+                let first_pos =
+                    end_pkt * PACKET_BITS + HEADER_BITS + next_header.first_frame_bit as usize;
+                // In valid streams `end == first_pos` (first frame of `end_pkt`);
+                // if `end <= first_pos`, the reference scanner also yields `number = 0`.
+                (end <= first_pos).then_some(FramerState {
+                    packet: end_pkt,
+                    raw_header: next_raw,
+                    header: next_header,
+                    frame_in_packet: 0,
+                    bit_offset: end,
+                    buf_ptr,
+                    buf_len,
+                })
+            });
+            (Some(end), state)
+        }
+    } else {
+        (None, None)
     }
-    (end / 8 < data.len()).then_some(end)
 }
 
 // Bitstream reading inside a frame.
@@ -1017,4 +1349,416 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
 
 fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Original bit-by-bit stateless reference implementation for differential testing.
+    struct RefCursor<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl RefCursor<'_> {
+        fn bit(&mut self) -> Option<u32> {
+            if self.pos.is_multiple_of(PACKET_BITS) {
+                let previous = self.pos / PACKET_BITS;
+                if previous > 0 {
+                    let skip = packet(self.data, previous - 1)?.skip as usize;
+                    self.pos = (previous + skip) * PACKET_BITS;
+                }
+                self.pos += HEADER_BITS;
+            }
+            let byte = *self.data.get(self.pos / 8)?;
+            let bit = (byte >> (7 - self.pos % 8)) & 1;
+            self.pos += 1;
+            Some(bit as u32)
+        }
+
+        fn bits(&mut self, n: u32) -> Option<u32> {
+            (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
+        }
+    }
+
+    fn ref_read_frame(data: &[u8], start: usize) -> Option<Frame> {
+        let mut cursor = RefCursor { data, pos: start };
+        let bits = cursor.bits(LENGTH_BITS)? as usize;
+        if bits <= LENGTH_BITS as usize || bits == 0x7fff {
+            return None;
+        }
+        let mut out = vec![0u8; bits.div_ceil(8)];
+        let mut cursor = RefCursor { data, pos: start };
+        for i in 0..bits {
+            out[i / 8] |= (cursor.bit()? as u8) << (7 - i % 8);
+        }
+        let end = cursor.pos;
+        let next = ref_next_frame(data, start, end);
+        Some(Frame {
+            data: out,
+            bits,
+            start,
+            next,
+        })
+    }
+
+    fn ref_next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
+        let index = start / PACKET_BITS;
+        let header = packet(data, index)?;
+        let mut at = index * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+        let mut number = 0;
+        while at < start {
+            let mut cursor = RefCursor { data, pos: at };
+            let bits = cursor.bits(LENGTH_BITS)? as usize;
+            if bits <= LENGTH_BITS as usize {
+                return None;
+            }
+            at += bits;
+            number += 1;
+        }
+        let last = number + 1 >= header.frames;
+        let mut end = end;
+        if end.is_multiple_of(PACKET_BITS) || (last && end / PACKET_BITS == index) {
+            let next =
+                (end - 1) / PACKET_BITS + 1 + packet(data, (end - 1) / PACKET_BITS)?.skip as usize;
+            let header = packet(data, next)?;
+            end = next * PACKET_BITS + HEADER_BITS + header.first_frame_bit as usize;
+        }
+        (end / 8 < data.len()).then_some(end)
+    }
+
+    /// Deterministic PRNG (xorshift64*) for synthetic XMA2 packet streams.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    fn write_bits_msb(buf: &mut [u8], bit_pos: usize, value: u64, count: usize) {
+        for i in 0..count {
+            let bit = ((value >> (count - 1 - i)) & 1) as u8;
+            let pos = bit_pos + i;
+            if bit != 0 {
+                buf[pos / 8] |= 1 << (7 - (pos % 8));
+            } else {
+                buf[pos / 8] &= !(1 << (7 - (pos % 8)));
+            }
+        }
+    }
+
+    fn write_packet_header(buf: &mut [u8], pkt: usize, frames: u32, first_frame_bit: u32, skip: u32) {
+        let h = ((frames & 0x3f) << 26) | ((first_frame_bit & 0x7fff) << 11) | (skip & 0xff);
+        let off = pkt * PACKET_BYTES;
+        buf[off..off + 4].copy_from_slice(&h.to_be_bytes());
+    }
+
+    /// Builds a valid multi-packet XMA2 stream with arbitrary frame lengths,
+    /// cross-packet frames, packet-boundary-aligned frames, trailing padding,
+    /// and interleaved skipped packets of other streams.
+    fn build_synthetic_stream(
+        frame_lens: &[usize],
+        skips: &[u32],
+        pad_after_indices: &[usize],
+        seed: u64,
+    ) -> Vec<u8> {
+        let mut rng = Rng(seed);
+        let payload_bits = PACKET_BITS - HEADER_BITS;
+
+        // First lay out packets for our stream and track header metadata.
+        struct PktMeta {
+            frames: u32,
+            first_frame_bit: Option<u32>,
+            skip: u32,
+            data: Vec<u8>,
+        }
+
+        let mut pkts: Vec<PktMeta> = vec![PktMeta {
+            frames: 0,
+            first_frame_bit: None,
+            skip: skips.first().copied().unwrap_or(0),
+            data: vec![0u8; PACKET_BYTES],
+        }];
+        let mut cur_pkt = 0usize;
+        let mut bit_in_payload = 0usize;
+
+        for (fi, &flen) in frame_lens.iter().enumerate() {
+            assert!(flen > LENGTH_BITS as usize && flen < 0x7fff);
+            // Start a new packet if at the end of the current payload.
+            if bit_in_payload == payload_bits {
+                cur_pkt += 1;
+                pkts.push(PktMeta {
+                    frames: 0,
+                    first_frame_bit: None,
+                    skip: skips.get(cur_pkt).copied().unwrap_or(0),
+                    data: vec![0u8; PACKET_BYTES],
+                });
+                bit_in_payload = 0;
+            }
+            if pkts[cur_pkt].first_frame_bit.is_none() {
+                pkts[cur_pkt].first_frame_bit = Some(bit_in_payload as u32);
+            }
+            pkts[cur_pkt].frames += 1;
+
+            // Emit the 15-bit length field followed by random payload bits.
+            let mut left = flen;
+            let mut is_len = true;
+            while left > 0 {
+                if bit_in_payload == payload_bits {
+                    cur_pkt += 1;
+                    pkts.push(PktMeta {
+                        frames: 0,
+                        first_frame_bit: None,
+                        skip: skips.get(cur_pkt).copied().unwrap_or(0),
+                        data: vec![0u8; PACKET_BYTES],
+                    });
+                    bit_in_payload = 0;
+                }
+                let room = payload_bits - bit_in_payload;
+                if is_len {
+                    let take = (LENGTH_BITS as usize).min(room);
+                    let shift = LENGTH_BITS as usize - take;
+                    let val = (flen as u64) >> shift;
+                    write_bits_msb(&mut pkts[cur_pkt].data, HEADER_BITS + bit_in_payload, val, take);
+                    bit_in_payload += take;
+                    left -= take;
+                    if take < LENGTH_BITS as usize {
+                        // Finish the rest of the 15-bit length in the next packet.
+                        let rem_len = LENGTH_BITS as usize - take;
+                        cur_pkt += 1;
+                        pkts.push(PktMeta {
+                            frames: 0,
+                            first_frame_bit: None,
+                            skip: skips.get(cur_pkt).copied().unwrap_or(0),
+                            data: vec![0u8; PACKET_BYTES],
+                        });
+                        bit_in_payload = 0;
+                        let mask = (1u64 << rem_len) - 1;
+                        write_bits_msb(
+                            &mut pkts[cur_pkt].data,
+                            HEADER_BITS,
+                            (flen as u64) & mask,
+                            rem_len,
+                        );
+                        bit_in_payload += rem_len;
+                        left -= rem_len;
+                    }
+                    is_len = false;
+                } else {
+                    let take = left.min(room).min(64);
+                    let word = rng.next_u64();
+                    write_bits_msb(&mut pkts[cur_pkt].data, HEADER_BITS + bit_in_payload, word, take);
+                    bit_in_payload += take;
+                    left -= take;
+                }
+            }
+
+            // Optionally leave padding at the end of this packet and force the next frame to a new packet.
+            if pad_after_indices.contains(&fi) && bit_in_payload < payload_bits {
+                bit_in_payload = payload_bits;
+            }
+        }
+
+        // Flatten into a single buffer with `skip` dummy packets between stream packets.
+        let mut out = Vec::new();
+        for (i, p) in pkts.iter().enumerate() {
+            let skip = if i + 1 < pkts.len() { p.skip } else { 0 };
+            let mut pkt_bytes = p.data.clone();
+            let ffb = p.first_frame_bit.unwrap_or(0);
+            write_packet_header(&mut pkt_bytes, 0, p.frames, ffb, skip);
+            out.extend_from_slice(&pkt_bytes);
+            for _ in 0..skip {
+                // Other stream's garbage packet.
+                out.extend_from_slice(&[0xA5; PACKET_BYTES]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn differential_old_vs_new_across_edge_cases() {
+        // Covers:
+        // - tiny frames (16..23 bits), unaligned bit offsets (0..7)
+        // - frames straddling 1 packet boundary and 2 packet boundaries (> 20000 bits)
+        // - frames whose 15-bit length field itself straddles a packet boundary
+        // - frames ending exactly on a packet boundary
+        // - packets with trailing padding (`last == true` before packet end)
+        // - non-zero `skip` (interleaved other-stream packets)
+        let payload_bits = PACKET_BITS - HEADER_BITS;
+        let frame_lens = vec![
+            16,
+            17,
+            19,
+            63,
+            64,
+            65,
+            127,
+            128,
+            129,
+            513,
+            1024,
+            // Force a frame to end exactly at `payload_bits` of packet 0 (sum so far = 1956):
+            payload_bits - 1956,
+            // Next packet starts cleanly at bit 0:
+            // Fill up to 7 bits before the end of packet 1 so the NEXT frame's 15-bit length straddles!
+            payload_bits - 7,
+            // Length field straddles packet 1 -> packet 2, plus payload:
+            777,
+            // Huge frame spanning 2 packet boundaries:
+            20_000,
+            // Several unaligned frames + trailing padded packet:
+            311,
+            419,
+            523,
+            // Final frames after padding:
+            1000,
+            37,
+        ];
+        let skips = vec![0, 2, 1, 0, 3, 0, 1];
+        let pad_after = vec![16]; // pad after frame 16 before frame 17
+        let data = build_synthetic_stream(&frame_lens, &skips, &pad_after, 0xCAFE_BABE_1234_5678);
+
+        let first = HEADER_BITS + packet(&data, 0).unwrap().first_frame_bit as usize;
+        let mut at = Some(first);
+        let mut framer = Framer::new();
+        let mut count = 0usize;
+
+        while let Some(pos) = at {
+            let old = ref_read_frame(&data, pos).expect("reference failed");
+            let new_stateless = read_frame(&data, pos).expect("stateless read_frame failed");
+            let new_stateful = framer.read_frame(&data, pos).expect("Framer::read_frame failed");
+
+            assert_eq!(new_stateless.bits, old.bits, "frame {count} bits mismatch");
+            assert_eq!(new_stateless.start, old.start, "frame {count} start mismatch");
+            assert_eq!(new_stateless.next, old.next, "frame {count} next mismatch");
+            assert_eq!(new_stateless.data, old.data, "frame {count} stateless data mismatch");
+
+            assert_eq!(new_stateful.bits, old.bits, "frame {count} stateful bits mismatch");
+            assert_eq!(new_stateful.start, old.start, "frame {count} stateful start mismatch");
+            assert_eq!(new_stateful.next, old.next, "frame {count} stateful next mismatch");
+            assert_eq!(new_stateful.data, old.data.as_slice(), "frame {count} stateful data mismatch");
+
+            assert_eq!(old.bits, frame_lens[count]);
+            at = old.next;
+            count += 1;
+        }
+        assert_eq!(count, frame_lens.len());
+    }
+
+    #[test]
+    fn differential_corrupt_and_truncated_inputs() {
+        let mut data = build_synthetic_stream(&[200, 300, 400], &[0], &[], 42);
+        // Truncate mid-frame and compare old vs new at every frame start.
+        data.truncate(100);
+        let mut framer = Framer::new();
+        for start in [0, 32, 33, 232, 700, 799, 800, 16384] {
+            let old = ref_read_frame(&data, start);
+            let new = framer.read_frame(&data, start);
+            assert_eq!(new.is_some(), old.is_some(), "presence mismatch at start={start}");
+            if let (Some(o), Some(n)) = (old, new) {
+                assert_eq!(n.bits, o.bits);
+                assert_eq!(n.start, o.start);
+                assert_eq!(n.next, o.next);
+                assert_eq!(n.data, o.data.as_slice());
+            }
+        }
+
+        // 0x7fff sentinel length must return None in both.
+        let mut sentinel = vec![0u8; PACKET_BYTES];
+        write_packet_header(&mut sentinel, 0, 1, 0, 0);
+        write_bits_msb(&mut sentinel, HEADER_BITS, 0x7fff, LENGTH_BITS as usize);
+        assert!(ref_read_frame(&sentinel, HEADER_BITS).is_none());
+        assert!(framer.read_frame(&sentinel, HEADER_BITS).is_none());
+
+        // Length <= 15 must return None in both.
+        write_bits_msb(&mut sentinel, HEADER_BITS, 15, LENGTH_BITS as usize);
+        assert!(ref_read_frame(&sentinel, HEADER_BITS).is_none());
+        assert!(framer.read_frame(&sentinel, HEADER_BITS).is_none());
+    }
+
+    #[test]
+    fn linear_header_parses_and_zero_per_frame_allocs_across_512_packets() {
+        // 512 packets, ~10 frames per packet (~5,120 frames total).
+        let target_packets = 530usize;
+        let frames_per_packet = 10usize;
+        let mut rng = Rng(0x1337_BEEF_9999_0001);
+        let mut frame_lens = Vec::with_capacity(target_packets * frames_per_packet);
+        for _ in 0..target_packets * frames_per_packet {
+            // ~1500..1700 bits each (~10 frames per 16,352-bit packet payload).
+            let len = 1500 + (rng.next_u64() as usize % 200);
+            frame_lens.push(len);
+        }
+        let data = build_synthetic_stream(&frame_lens, &[], &[], 0xABCD_EF01_2345_6789);
+        let actual_packets = data.len() / PACKET_BYTES;
+        assert!(actual_packets >= 512, "expected >= 512 packets, got {actual_packets}");
+
+        let first = HEADER_BITS + packet(&data, 0).unwrap().first_frame_bit as usize;
+        let mut framer = Framer::new();
+
+        // Warm up scratch to max frame size once, then verify zero reallocations across all remaining frames.
+        let mut at = Some(first);
+        let mut count = 0usize;
+        let mut stable_ptr: Option<*const u8> = None;
+        let mut stable_cap = 0usize;
+
+        while let Some(pos) = at {
+            let f = framer.read_frame(&data, pos).expect("valid frame");
+            let (bits, next) = (f.bits, f.next);
+            assert_eq!(bits, frame_lens[count]);
+            if count == 0 {
+                // Pre-size check: after the first high-water frame, the scratch
+                // buffer must never reallocate again.
+                stable_cap = framer.scratch_capacity();
+                stable_ptr = Some(framer.scratch_ptr());
+            } else if framer.scratch_capacity() > stable_cap {
+                stable_cap = framer.scratch_capacity();
+                stable_ptr = Some(framer.scratch_ptr());
+            } else {
+                assert_eq!(
+                    Some(framer.scratch_ptr()),
+                    stable_ptr,
+                    "scratch buffer reallocated on frame {count}"
+                );
+            }
+            at = next;
+            count += 1;
+        }
+        assert_eq!(count, frame_lens.len());
+        // O(N) guarantee: at most 1 packet header parse per packet (with <= 1 slack),
+        // and ZERO backward frame rescans!
+        assert!(
+            framer.header_parses() <= actual_packets + 1,
+            "expected O(N) header parses (<= {}), got {}",
+            actual_packets + 1,
+            framer.header_parses()
+        );
+        assert_eq!(
+            framer.frame_rescans(),
+            0,
+            "expected zero backward frame rescans during sequential framing"
+        );
+
+        // Second pass over all 512 packets after reset(): scratch pointer & capacity
+        // must remain 100% invariant (strictly zero heap allocations per frame).
+        let warmed_ptr = framer.scratch_ptr();
+        let warmed_cap = framer.scratch_capacity();
+        framer.reset();
+        let mut at = Some(first);
+        let mut pass2 = 0usize;
+        while let Some(pos) = at {
+            let f = framer.read_frame(&data, pos).expect("valid frame pass 2");
+            let next = f.next;
+            assert_eq!(framer.scratch_ptr(), warmed_ptr);
+            assert_eq!(framer.scratch_capacity(), warmed_cap);
+            at = next;
+            pass2 += 1;
+        }
+        assert_eq!(pass2, frame_lens.len());
+    }
 }

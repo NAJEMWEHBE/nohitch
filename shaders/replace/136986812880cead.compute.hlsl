@@ -101,6 +101,7 @@
 //   types it; the console's image_load gives the word itself.
 //
 // Names are from what the console code does with each value; what the title calls them is not known.
+#include "nohitch_slots.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -112,8 +113,8 @@ SamplerState samp1 : register(s1, space0);   // table 0 +0x300's (0x70c: 0, 0xc0
 SamplerState samp2 : register(s2, space0);   // table 0 +0x320's (0xbc8: 0x1b6, 0xc00000, 0x18500000, 0)
 SamplerState samp3 : register(s3, space0);   // table 0 +0x400's (0xc4c: 0, 0xc00000, 0x14500000, 0)
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_SLOT = NOHITCH_NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = NOHITCH_HEAP_VIEW_SLOT;
 static const uint MAX_BYTE = 2147483584u;
 
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }

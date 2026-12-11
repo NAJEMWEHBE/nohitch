@@ -11,6 +11,9 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+pub mod layout;
+pub mod sharded_views;
+pub mod slot_table;
 pub(crate) mod stage;
 
 /// Offline translation as on a host whose view heap ends in the null slot
@@ -18,8 +21,15 @@ pub(crate) mod stage;
 /// heap (`host::probe_view_limit`), the heap's null slot and the end of the
 /// title's slots.
 pub fn translate_as_host(null_slot: u32) {
-    larp_shader::emit::set_view_heap_limit(null_slot);
-    larp_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));
+    match layout::HeapLayout::for_capacity(null_slot.saturating_add(1)) {
+        Ok(layout) => host::set_translator_slots(layout),
+        // (No host heap is that small: the host's slots at its end.)
+        Err(_) => {
+            larp_shader::emit::set_view_heap_limit(null_slot);
+            larp_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));
+            larp_shader::emit::set_view_title_resume(0);
+        }
+    }
 }
 
 const HEAP_IIDS: [Iid; 4] = [

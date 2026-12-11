@@ -21,6 +21,7 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod sparse_uma;
 pub mod speech;
 pub mod storage;
 pub mod waits;

@@ -1,0 +1,1009 @@
+#!/usr/bin/env node
+/**
+ * NoHitch Automated Telemetry Benchmark & Regression Gate
+ *
+ * Clean-room, zero-dependency Node.js CLI and library for analyzing
+ * `nohitch.telemetry.v1` (and legacy `kerosene.telemetry.v1`) JSON/JSONL
+ * frame-pacing telemetry captures and enforcing performance regression gates.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+export const TOOL_NAME = 'nohitch-bench-harness';
+export const TOOL_VERSION = '1.0.0';
+
+export const SUPPORTED_SCHEMAS = Object.freeze(
+  new Set(['nohitch.telemetry.v1', 'kerosene.telemetry.v1'])
+);
+
+export const LEGACY_SCHEMA = 'kerosene.telemetry.v1';
+
+export const DEFAULT_THRESHOLDS = Object.freeze({
+  maxLow1DropPct: 2,
+  maxLow01DropPct: 3,
+  maxCommitMb: null,
+  maxNewStalls: 0,
+  stallThresholdMs: 50,
+});
+
+const FLOAT_EPSILON = 1e-9;
+const BYTES_PER_MIB = 1024 * 1024;
+
+function isFiniteNonNegative(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function round(value, digits = 3) {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return null;
+  }
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function extractSchemaFromObject(obj) {
+  if (!isPlainObject(obj)) return null;
+  const candidates = [
+    obj.schema,
+    obj.schema_version,
+    obj.schemaVersion,
+    obj.format,
+    isPlainObject(obj.meta) ? obj.meta.schema : undefined,
+    isPlainObject(obj.meta) ? obj.meta.schema_version : undefined,
+    isPlainObject(obj.header) ? obj.header.schema : undefined,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
+function isNonFrameEventType(record) {
+  const kind = record.type ?? record.event ?? record.kind;
+  if (typeof kind !== 'string') return false;
+  const normalized = kind.toLowerCase();
+  return (
+    normalized === 'header' ||
+    normalized === 'meta' ||
+    normalized === 'metadata' ||
+    normalized === 'session_start' ||
+    normalized === 'session_end' ||
+    normalized === 'summary' ||
+    normalized === 'marker'
+  );
+}
+
+/**
+ * Extract frametime in milliseconds from a single telemetry record.
+ * Returns:
+ *   { status: 'absent' }              - record has no frametime field
+ *   { status: 'valid', ms: number }   - valid positive finite frametime in ms
+ *   { status: 'non_positive' }        - finite numeric frametime <= 0
+ *   { status: 'malformed' }           - frametime field present but invalid
+ */
+function extractFrametime(record) {
+  const msCandidates = [
+    ['frametime_ms', record.frametime_ms],
+    ['frame_time_ms', record.frame_time_ms],
+    ['frametimeMs', record.frametimeMs],
+    ['frameTimeMs', record.frameTimeMs],
+    ['frame_ms', record.frame_ms],
+    ['dt_ms', record.dt_ms],
+    ['frame.frametime_ms', isPlainObject(record.frame) ? record.frame.frametime_ms : undefined],
+    ['timing.frametime_ms', isPlainObject(record.timing) ? record.timing.frametime_ms : undefined],
+  ];
+
+  for (const [, raw] of msCandidates) {
+    if (raw !== undefined) {
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+        return { status: 'malformed' };
+      }
+      if (raw <= 0) {
+        return { status: 'non_positive' };
+      }
+      return { status: 'valid', ms: raw };
+    }
+  }
+
+  const usCandidates = [
+    record.frametime_us,
+    record.frame_time_us,
+    record.frametimeUs,
+    record.frameTimeUs,
+  ];
+  for (const raw of usCandidates) {
+    if (raw !== undefined) {
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+        return { status: 'malformed' };
+      }
+      if (raw <= 0) {
+        return { status: 'non_positive' };
+      }
+      return { status: 'valid', ms: raw / 1000 };
+    }
+  }
+
+  const nsCandidates = [
+    record.frametime_ns,
+    record.frame_time_ns,
+    record.frametimeNs,
+    record.frameTimeNs,
+  ];
+  for (const raw of nsCandidates) {
+    if (raw !== undefined) {
+      if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+        return { status: 'malformed' };
+      }
+      if (raw <= 0) {
+        return { status: 'non_positive' };
+      }
+      return { status: 'valid', ms: raw / 1_000_000 };
+    }
+  }
+
+  return { status: 'absent' };
+}
+
+function extractVramMiB(record) {
+  const mibCandidates = [
+    record.vram_mib,
+    record.vramMiB,
+    record.vram_mb,
+    record.vramMb,
+    record.vram_used_mib,
+    record.vramUsedMiB,
+    record.gpu_vram_mib,
+    record.peak_vram_mib,
+    isPlainObject(record.memory) ? record.memory.vram_mib : undefined,
+    isPlainObject(record.memory) ? record.memory.vramMiB : undefined,
+    isPlainObject(record.memory) ? record.memory.vram_mb : undefined,
+    isPlainObject(record.gpu) ? record.gpu.vram_mib : undefined,
+  ];
+  for (const value of mibCandidates) {
+    if (isFiniteNonNegative(value)) return value;
+  }
+
+  const byteCandidates = [
+    record.vram_bytes,
+    record.vramBytes,
+    record.vram_used_bytes,
+    isPlainObject(record.memory) ? record.memory.vram_bytes : undefined,
+    isPlainObject(record.gpu) ? record.gpu.vram_bytes : undefined,
+  ];
+  for (const value of byteCandidates) {
+    if (isFiniteNonNegative(value)) return value / BYTES_PER_MIB;
+  }
+  return null;
+}
+
+function extractCommitMiB(record) {
+  const mibCandidates = [
+    record.commit_mib,
+    record.commitMiB,
+    record.commit_mb,
+    record.commitMb,
+    record.commit_used_mib,
+    record.commitUsedMiB,
+    record.mem_commit_mib,
+    record.private_commit_mib,
+    record.peak_commit_mib,
+    isPlainObject(record.memory) ? record.memory.commit_mib : undefined,
+    isPlainObject(record.memory) ? record.memory.commitMiB : undefined,
+    isPlainObject(record.memory) ? record.memory.commit_mb : undefined,
+    isPlainObject(record.process) ? record.process.commit_mib : undefined,
+  ];
+  for (const value of mibCandidates) {
+    if (isFiniteNonNegative(value)) return value;
+  }
+
+  const byteCandidates = [
+    record.commit_bytes,
+    record.commitBytes,
+    record.commit_used_bytes,
+    isPlainObject(record.memory) ? record.memory.commit_bytes : undefined,
+    isPlainObject(record.process) ? record.process.commit_bytes : undefined,
+  ];
+  for (const value of byteCandidates) {
+    if (isFiniteNonNegative(value)) return value / BYTES_PER_MIB;
+  }
+  return null;
+}
+
+function extractShaderQueueDepth(record) {
+  const candidates = [
+    record.shader_queue_depth,
+    record.shaderQueueDepth,
+    record.shader_queue,
+    record.shaderQueue,
+    record.shader_pending,
+    record.shaderPending,
+    record.pso_queue_depth,
+    record.psoQueueDepth,
+    record.max_shader_queue_depth,
+    isPlainObject(record.shader) ? record.shader.queue_depth : undefined,
+    isPlainObject(record.shaders) ? record.shaders.queue_depth : undefined,
+    isPlainObject(record.shaders) ? record.shaders.queueDepth : undefined,
+    isPlainObject(record.pipeline) ? record.pipeline.shader_queue_depth : undefined,
+  ];
+  for (const value of candidates) {
+    if (isFiniteNonNegative(value)) return value;
+  }
+  return null;
+}
+
+/**
+ * Parse raw JSON or JSONL telemetry content into normalized frames and counters.
+ */
+export function parseTelemetryContent(text, sourceName = '<memory>') {
+  if (typeof text !== 'string' || text.trim().length === 0) {
+    throw new Error(`Telemetry capture "${sourceName}" is empty.`);
+  }
+
+  const trimmed = text.replace(/^\uFEFF/, '').trim();
+  const schemasFound = new Set();
+  const records = [];
+  let malformedLines = 0;
+  let format = 'jsonl';
+
+  // Try parsing as a single JSON document first (object or array).
+  let parsedSingle = null;
+  let singleJsonOk = false;
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      parsedSingle = JSON.parse(trimmed);
+      singleJsonOk = true;
+    } catch {
+      singleJsonOk = false;
+    }
+  }
+
+  if (singleJsonOk) {
+    format = 'json';
+    if (Array.isArray(parsedSingle)) {
+      for (const item of parsedSingle) {
+        if (isPlainObject(item)) {
+          const s = extractSchemaFromObject(item);
+          if (s) schemasFound.add(s);
+          records.push(item);
+        } else {
+          malformedLines += 1;
+        }
+      }
+    } else if (isPlainObject(parsedSingle)) {
+      const topSchema = extractSchemaFromObject(parsedSingle);
+      if (topSchema) schemasFound.add(topSchema);
+
+      const arrayField =
+        parsedSingle.frames ??
+        parsedSingle.samples ??
+        parsedSingle.records ??
+        parsedSingle.events;
+
+      if (Array.isArray(arrayField)) {
+        // Also collect any top-level summary/telemetry fields without treating as a frame
+        records.push({
+          type: 'header',
+          vram_mib: extractVramMiB(parsedSingle) ?? undefined,
+          commit_mib: extractCommitMiB(parsedSingle) ?? undefined,
+          shader_queue_depth: extractShaderQueueDepth(parsedSingle) ?? undefined,
+        });
+        for (const item of arrayField) {
+          if (isPlainObject(item)) {
+            const s = extractSchemaFromObject(item);
+            if (s) schemasFound.add(s);
+            records.push(item);
+          } else {
+            malformedLines += 1;
+          }
+        }
+      } else {
+        // Single JSON object line representing one telemetry record
+        records.push(parsedSingle);
+      }
+    } else {
+      throw new Error(`Telemetry capture "${sourceName}" must be a JSON object, array, or JSONL stream.`);
+    }
+  } else {
+    // Parse as JSONL (newline-delimited JSON)
+    const lines = trimmed.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (!isPlainObject(parsed)) {
+          malformedLines += 1;
+          continue;
+        }
+        const s = extractSchemaFromObject(parsed);
+        if (s) schemasFound.add(s);
+        records.push(parsed);
+      } catch {
+        malformedLines += 1;
+      }
+    }
+  }
+
+  // Validate schema
+  if (schemasFound.size === 0) {
+    throw new Error(
+      `Telemetry capture "${sourceName}" is missing a recognized schema header (expected one of: ${[
+        ...SUPPORTED_SCHEMAS,
+      ].join(', ')}).`
+    );
+  }
+
+  for (const s of schemasFound) {
+    if (!SUPPORTED_SCHEMAS.has(s)) {
+      throw new Error(
+        `Unsupported telemetry schema "${s}" in "${sourceName}" (supported: ${[
+          ...SUPPORTED_SCHEMAS,
+        ].join(', ')}).`
+      );
+    }
+  }
+
+  const schema = schemasFound.has('nohitch.telemetry.v1')
+    ? 'nohitch.telemetry.v1'
+    : [...schemasFound][0];
+
+  const frametimesMs = [];
+  let peakVramMiB = null;
+  let peakCommitMiB = null;
+  let shaderQueueMaxDepth = null;
+  let zeroOrNegativeFrames = 0;
+  let malformedFrames = 0;
+  let nonFrameRecords = 0;
+
+  for (const record of records) {
+    const vram = extractVramMiB(record);
+    if (vram !== null && (peakVramMiB === null || vram > peakVramMiB)) {
+      peakVramMiB = vram;
+    }
+
+    const commit = extractCommitMiB(record);
+    if (commit !== null && (peakCommitMiB === null || commit > peakCommitMiB)) {
+      peakCommitMiB = commit;
+    }
+
+    const shaderDepth = extractShaderQueueDepth(record);
+    if (
+      shaderDepth !== null &&
+      (shaderQueueMaxDepth === null || shaderDepth > shaderQueueMaxDepth)
+    ) {
+      shaderQueueMaxDepth = shaderDepth;
+    }
+
+    const ft = extractFrametime(record);
+    if (ft.status === 'valid') {
+      frametimesMs.push(ft.ms);
+    } else if (ft.status === 'non_positive') {
+      zeroOrNegativeFrames += 1;
+    } else if (ft.status === 'malformed') {
+      malformedFrames += 1;
+    } else if (isNonFrameEventType(record)) {
+      nonFrameRecords += 1;
+    } else if (vram !== null || commit !== null || shaderDepth !== null) {
+      // Telemetry side-channel sample (e.g. memory/shader sample without frametime)
+      nonFrameRecords += 1;
+    } else if (extractSchemaFromObject(record) !== null) {
+      nonFrameRecords += 1;
+    } else {
+      malformedFrames += 1;
+    }
+  }
+
+  if (frametimesMs.length === 0) {
+    throw new Error(
+      `Telemetry capture "${sourceName}" contains zero valid positive frametime samples.`
+    );
+  }
+
+  return {
+    file: path.basename(sourceName),
+    format,
+    schema,
+    legacySchema: schema === LEGACY_SCHEMA,
+    frametimesMs,
+    peakVramMiB,
+    peakCommitMiB,
+    shaderQueueMaxDepth,
+    filtering: {
+      validFrames: frametimesMs.length,
+      zeroOrNegativeFrames,
+      malformedFrames,
+      malformedLines,
+      nonFrameRecords,
+      totalFiltered: zeroOrNegativeFrames + malformedFrames + malformedLines,
+    },
+  };
+}
+
+export function loadTelemetryFile(filePath) {
+  const raw = fs.readFileSync(filePath, 'utf8');
+  return parseTelemetryContent(raw, path.basename(filePath));
+}
+
+/**
+ * CapFrameX time-weighted integral low FPS.
+ * Sort frametimes descending; find the first single frame where cumulative
+ * frametime reaches `pct`% of total capture time, then return `1000 / frame_ms`.
+ */
+export function computeCapFrameXIntegralLow(sortedDesc, totalTimeMs, pct) {
+  if (!Array.isArray(sortedDesc) || sortedDesc.length === 0 || totalTimeMs <= 0) {
+    return { frametimeMs: 0, fps: 0 };
+  }
+  const targetMs = totalTimeMs * (pct / 100);
+  let cumulativeMs = 0;
+  for (let i = 0; i < sortedDesc.length; i += 1) {
+    const ft = sortedDesc[i];
+    cumulativeMs += ft;
+    if (cumulativeMs + FLOAT_EPSILON >= targetMs) {
+      return {
+        frametimeMs: ft,
+        fps: 1000 / ft,
+      };
+    }
+  }
+  const last = sortedDesc[sortedDesc.length - 1];
+  return {
+    frametimeMs: last,
+    fps: 1000 / last,
+  };
+}
+
+/**
+ * Compute all NoHitch benchmark metrics from a parsed capture.
+ */
+export function computeMetrics(parsedCapture, options = {}) {
+  const stallThresholdMs =
+    options.stallThresholdMs ?? DEFAULT_THRESHOLDS.stallThresholdMs;
+  const frames = parsedCapture.frametimesMs;
+  const n = frames.length;
+
+  let totalTimeMs = 0;
+  let stallCount = 0;
+  for (let i = 0; i < n; i += 1) {
+    const ft = frames[i];
+    totalTimeMs += ft;
+    if (ft > stallThresholdMs) {
+      stallCount += 1;
+    }
+  }
+
+  const meanFrametimeMs = totalTimeMs / n;
+  const meanFps = 1000 / meanFrametimeMs;
+
+  const sortedAsc = Float64Array.from(frames).sort();
+  const medianFrametimeMs =
+    n % 2 === 1
+      ? sortedAsc[(n - 1) / 2]
+      : (sortedAsc[n / 2 - 1] + sortedAsc[n / 2]) / 2;
+
+  const sortedDesc = Array.from(sortedAsc).reverse();
+  const low1 = computeCapFrameXIntegralLow(sortedDesc, totalTimeMs, 1);
+  const low01 = computeCapFrameXIntegralLow(sortedDesc, totalTimeMs, 0.1);
+
+  // Consecutive frame-to-frame absolute pacing delta P95 (chronological order)
+  let p95PacingJitterMs = 0;
+  if (n >= 2) {
+    const deltas = new Float64Array(n - 1);
+    for (let i = 1; i < n; i += 1) {
+      deltas[i - 1] = Math.abs(frames[i] - frames[i - 1]);
+    }
+    deltas.sort();
+    const p95Index = Math.min(
+      deltas.length - 1,
+      Math.max(0, Math.ceil(0.95 * deltas.length) - 1)
+    );
+    p95PacingJitterMs = deltas[p95Index];
+  }
+
+  return {
+    frameCount: n,
+    totalTimeMs: round(totalTimeMs, 4),
+    meanFps: round(meanFps, 3),
+    meanFrametimeMs: round(meanFrametimeMs, 4),
+    medianFrametimeMs: round(medianFrametimeMs, 4),
+    low1Fps: round(low1.fps, 3),
+    low1FrametimeMs: round(low1.frametimeMs, 4),
+    low01Fps: round(low01.fps, 3),
+    low01FrametimeMs: round(low01.frametimeMs, 4),
+    p95PacingJitterMs: round(p95PacingJitterMs, 4),
+    maxFrametimeMs: round(sortedDesc[0], 4),
+    stallThresholdMs,
+    stallCount,
+    peakVramMiB:
+      parsedCapture.peakVramMiB === null ? null : round(parsedCapture.peakVramMiB, 2),
+    peakCommitMiB:
+      parsedCapture.peakCommitMiB === null ? null : round(parsedCapture.peakCommitMiB, 2),
+    shaderQueueMaxDepth:
+      parsedCapture.shaderQueueMaxDepth === null
+        ? null
+        : Math.round(parsedCapture.shaderQueueMaxDepth),
+    _exact: {
+      meanFps,
+      low1Fps: low1.fps,
+      low01Fps: low01.fps,
+      peakCommitMiB: parsedCapture.peakCommitMiB,
+    },
+  };
+}
+
+function stripExact(metrics) {
+  const { _exact, ...publicMetrics } = metrics;
+  return publicMetrics;
+}
+
+function computeDelta(baseVal, candVal) {
+  if (baseVal === null || candVal === null) {
+    return { delta: null, deltaPct: null };
+  }
+  const delta = candVal - baseVal;
+  const deltaPct = baseVal !== 0 ? (delta / baseVal) * 100 : null;
+  return {
+    delta: round(delta, 4),
+    deltaPct: deltaPct === null ? null : round(deltaPct, 3),
+  };
+}
+
+/**
+ * Evaluate a single telemetry capture (enforces --max-commit-mb if provided).
+ */
+export function evaluateSingleCapture(parsedCapture, thresholds = {}) {
+  const merged = { ...DEFAULT_THRESHOLDS, ...thresholds };
+  const metrics = computeMetrics(parsedCapture, {
+    stallThresholdMs: merged.stallThresholdMs,
+  });
+
+  const gates = [];
+  if (merged.maxCommitMb !== null && merged.maxCommitMb !== undefined) {
+    const commit = metrics._exact.peakCommitMiB;
+    if (commit === null) {
+      gates.push({
+        id: 'peakCommitMiB',
+        metric: 'Peak Commit MiB',
+        passed: false,
+        candidate: null,
+        limit: `<= ${merged.maxCommitMb} MiB`,
+        detail: `Peak Commit MiB telemetry missing; cannot verify budget <= ${merged.maxCommitMb} MiB.`,
+      });
+    } else {
+      const passed = commit <= merged.maxCommitMb + FLOAT_EPSILON;
+      gates.push({
+        id: 'peakCommitMiB',
+        metric: 'Peak Commit MiB',
+        passed,
+        candidate: round(commit, 2),
+        limit: `<= ${merged.maxCommitMb} MiB`,
+        detail: passed
+          ? `Peak Commit ${round(commit, 2)} MiB is within budget (<= ${merged.maxCommitMb} MiB).`
+          : `Peak Commit ${round(commit, 2)} MiB exceeded budget (${merged.maxCommitMb} MiB) by ${round(
+              commit - merged.maxCommitMb,
+              2
+            )} MiB.`,
+      });
+    }
+  }
+
+  const failures = gates.filter((g) => !g.passed);
+
+  return {
+    tool: TOOL_NAME,
+    version: TOOL_VERSION,
+    mode: 'single',
+    verdict: failures.length === 0 ? 'PASS' : 'FAIL',
+    thresholds: merged,
+    capture: {
+      file: parsedCapture.file,
+      format: parsedCapture.format,
+      schema: parsedCapture.schema,
+      legacySchema: parsedCapture.legacySchema,
+      metrics: stripExact(metrics),
+      filtering: parsedCapture.filtering,
+    },
+    gates,
+    failures,
+  };
+}
+
+/**
+ * Compare baseline vs candidate captures and evaluate all regression gates.
+ */
+export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}) {
+  const merged = { ...DEFAULT_THRESHOLDS, ...thresholds };
+  const baseMetrics = computeMetrics(baselineParsed, {
+    stallThresholdMs: merged.stallThresholdMs,
+  });
+  const candMetrics = computeMetrics(candidateParsed, {
+    stallThresholdMs: merged.stallThresholdMs,
+  });
+
+  const baseLow1 = baseMetrics._exact.low1Fps;
+  const candLow1 = candMetrics._exact.low1Fps;
+  const low1DropPct = baseLow1 > 0 ? ((baseLow1 - candLow1) / baseLow1) * 100 : 0;
+  const low1Passed = low1DropPct <= merged.maxLow1DropPct + FLOAT_EPSILON;
+
+  const baseLow01 = baseMetrics._exact.low01Fps;
+  const candLow01 = candMetrics._exact.low01Fps;
+  const low01DropPct = baseLow01 > 0 ? ((baseLow01 - candLow01) / baseLow01) * 100 : 0;
+  const low01Passed = low01DropPct <= merged.maxLow01DropPct + FLOAT_EPSILON;
+
+  const newStalls = candMetrics.stallCount - baseMetrics.stallCount;
+  const stallsPassed = newStalls <= merged.maxNewStalls;
+
+  const gates = [
+    {
+      id: 'low1Fps',
+      metric: '1% Low FPS',
+      passed: low1Passed,
+      baseline: baseMetrics.low1Fps,
+      candidate: candMetrics.low1Fps,
+      deltaPct: round(-low1DropPct, 3),
+      limit: `drop <= ${merged.maxLow1DropPct}%`,
+      detail: low1Passed
+        ? `1% Low FPS ${candMetrics.low1Fps} vs baseline ${baseMetrics.low1Fps} (${
+            low1DropPct <= 0
+              ? `+${round(-low1DropPct, 2)}%`
+              : `-${round(low1DropPct, 2)}%`
+          }, limit -${merged.maxLow1DropPct}%).`
+        : `1% Low FPS regressed by ${round(low1DropPct, 2)}% (${baseMetrics.low1Fps} -> ${
+            candMetrics.low1Fps
+          } FPS), exceeding max allowed drop of ${merged.maxLow1DropPct}%.`,
+    },
+    {
+      id: 'low01Fps',
+      metric: '0.1% Low FPS',
+      passed: low01Passed,
+      baseline: baseMetrics.low01Fps,
+      candidate: candMetrics.low01Fps,
+      deltaPct: round(-low01DropPct, 3),
+      limit: `drop <= ${merged.maxLow01DropPct}%`,
+      detail: low01Passed
+        ? `0.1% Low FPS ${candMetrics.low01Fps} vs baseline ${baseMetrics.low01Fps} (${
+            low01DropPct <= 0
+              ? `+${round(-low01DropPct, 2)}%`
+              : `-${round(low01DropPct, 2)}%`
+          }, limit -${merged.maxLow01DropPct}%).`
+        : `0.1% Low FPS regressed by ${round(low01DropPct, 2)}% (${baseMetrics.low01Fps} -> ${
+            candMetrics.low01Fps
+          } FPS), exceeding max allowed drop of ${merged.maxLow01DropPct}%.`,
+    },
+    {
+      id: 'stallCount',
+      metric: `Stall Count (>${merged.stallThresholdMs} ms)`,
+      passed: stallsPassed,
+      baseline: baseMetrics.stallCount,
+      candidate: candMetrics.stallCount,
+      delta: newStalls,
+      limit: `new stalls <= ${merged.maxNewStalls}`,
+      detail: stallsPassed
+        ? `Stall count ${candMetrics.stallCount} vs baseline ${baseMetrics.stallCount} (delta ${
+            newStalls >= 0 ? `+${newStalls}` : newStalls
+          }, limit <= +${merged.maxNewStalls}).`
+        : `Stall count (>${merged.stallThresholdMs} ms) increased by +${newStalls} (${baseMetrics.stallCount} -> ${candMetrics.stallCount}), exceeding limit of +${merged.maxNewStalls}.`,
+    },
+  ];
+
+  if (merged.maxCommitMb !== null && merged.maxCommitMb !== undefined) {
+    const candCommit = candMetrics._exact.peakCommitMiB;
+    if (candCommit === null) {
+      gates.push({
+        id: 'peakCommitMiB',
+        metric: 'Peak Commit MiB',
+        passed: false,
+        baseline: baseMetrics.peakCommitMiB,
+        candidate: null,
+        limit: `<= ${merged.maxCommitMb} MiB`,
+        detail: `Peak Commit MiB telemetry missing in candidate; cannot verify budget <= ${merged.maxCommitMb} MiB.`,
+      });
+    } else {
+      const commitPassed = candCommit <= merged.maxCommitMb + FLOAT_EPSILON;
+      gates.push({
+        id: 'peakCommitMiB',
+        metric: 'Peak Commit MiB',
+        passed: commitPassed,
+        baseline: baseMetrics.peakCommitMiB,
+        candidate: candMetrics.peakCommitMiB,
+        limit: `<= ${merged.maxCommitMb} MiB`,
+        detail: commitPassed
+          ? `Peak Commit ${candMetrics.peakCommitMiB} MiB is within budget (<= ${merged.maxCommitMb} MiB).`
+          : `Peak Commit ${candMetrics.peakCommitMiB} MiB exceeded budget (${merged.maxCommitMb} MiB) by ${round(
+              candCommit - merged.maxCommitMb,
+              2
+            )} MiB.`,
+      });
+    }
+  }
+
+  const failures = gates.filter((g) => !g.passed);
+
+  const deltas = {
+    meanFps: computeDelta(baseMetrics._exact.meanFps, candMetrics._exact.meanFps),
+    low1Fps: computeDelta(baseLow1, candLow1),
+    low01Fps: computeDelta(baseLow01, candLow01),
+    medianFrametimeMs: computeDelta(
+      baseMetrics.medianFrametimeMs,
+      candMetrics.medianFrametimeMs
+    ),
+    p95PacingJitterMs: computeDelta(
+      baseMetrics.p95PacingJitterMs,
+      candMetrics.p95PacingJitterMs
+    ),
+    stallCount: { delta: newStalls },
+    peakVramMiB: computeDelta(baseMetrics.peakVramMiB, candMetrics.peakVramMiB),
+    peakCommitMiB: computeDelta(baseMetrics.peakCommitMiB, candMetrics.peakCommitMiB),
+    shaderQueueMaxDepth: computeDelta(
+      baseMetrics.shaderQueueMaxDepth,
+      candMetrics.shaderQueueMaxDepth
+    ),
+  };
+
+  return {
+    tool: TOOL_NAME,
+    version: TOOL_VERSION,
+    mode: 'compare',
+    verdict: failures.length === 0 ? 'PASS' : 'FAIL',
+    thresholds: merged,
+    baseline: {
+      file: baselineParsed.file,
+      format: baselineParsed.format,
+      schema: baselineParsed.schema,
+      legacySchema: baselineParsed.legacySchema,
+      metrics: stripExact(baseMetrics),
+      filtering: baselineParsed.filtering,
+    },
+    candidate: {
+      file: candidateParsed.file,
+      format: candidateParsed.format,
+      schema: candidateParsed.schema,
+      legacySchema: candidateParsed.legacySchema,
+      metrics: stripExact(candMetrics),
+      filtering: candidateParsed.filtering,
+    },
+    deltas,
+    gates,
+    failures,
+  };
+}
+
+function fmtVal(value, unit = '') {
+  if (value === null || value === undefined) return 'N/A';
+  return unit ? `${value} ${unit}` : `${value}`;
+}
+
+function fmtDelta(deltaObj, unit = '') {
+  if (!deltaObj || deltaObj.delta === null || deltaObj.delta === undefined) {
+    return 'N/A';
+  }
+  const sign = deltaObj.delta > 0 ? '+' : '';
+  const suffix = unit ? ` ${unit}` : '';
+  if (deltaObj.deltaPct !== null && deltaObj.deltaPct !== undefined) {
+    const pctSign = deltaObj.deltaPct > 0 ? '+' : '';
+    return `${sign}${deltaObj.delta}${suffix} (${pctSign}${deltaObj.deltaPct}%)`;
+  }
+  return `${sign}${deltaObj.delta}${suffix}`;
+}
+
+/**
+ * Format a comparison or single-capture report as a Markdown scorecard.
+ */
+export function formatMarkdownScorecard(report) {
+  const lines = [];
+  lines.push(`# NoHitch Telemetry Benchmark Scorecard — ${report.verdict}`);
+  lines.push('');
+
+  if (report.mode === 'single') {
+    const c = report.capture;
+    const m = c.metrics;
+    lines.push(`- **Mode:** Single capture`);
+    lines.push(`- **Capture:** \`${c.file}\` (\`${c.schema}\`${c.legacySchema ? ' — legacy' : ''})`);
+    lines.push(`- **Valid Frames:** ${m.frameCount} (filtered: ${c.filtering.totalFiltered})`);
+    lines.push('');
+    lines.push('| Metric | Value |');
+    lines.push('| --- | ---: |');
+    lines.push(`| Mean FPS | ${fmtVal(m.meanFps, 'FPS')} |`);
+    lines.push(`| 1% Low FPS (CapFrameX integral) | ${fmtVal(m.low1Fps, 'FPS')} |`);
+    lines.push(`| 0.1% Low FPS (CapFrameX integral) | ${fmtVal(m.low01Fps, 'FPS')} |`);
+    lines.push(`| Median Frametime | ${fmtVal(m.medianFrametimeMs, 'ms')} |`);
+    lines.push(`| P95 Pacing Jitter | ${fmtVal(m.p95PacingJitterMs, 'ms')} |`);
+    lines.push(`| Stall Count (>${m.stallThresholdMs} ms) | ${fmtVal(m.stallCount)} |`);
+    lines.push(`| Peak VRAM | ${fmtVal(m.peakVramMiB, 'MiB')} |`);
+    lines.push(`| Peak Commit | ${fmtVal(m.peakCommitMiB, 'MiB')} |`);
+    lines.push(`| Shader Queue Max Depth | ${fmtVal(m.shaderQueueMaxDepth)} |`);
+  } else {
+    const b = report.baseline;
+    const c = report.candidate;
+    const bm = b.metrics;
+    const cm = c.metrics;
+    const d = report.deltas;
+    lines.push(`- **Mode:** Baseline vs Candidate comparison`);
+    lines.push(`- **Baseline:** \`${b.file}\` (\`${b.schema}\`${b.legacySchema ? ' — legacy' : ''}, ${bm.frameCount} frames)`);
+    lines.push(`- **Candidate:** \`${c.file}\` (\`${c.schema}\`${c.legacySchema ? ' — legacy' : ''}, ${cm.frameCount} frames)`);
+    lines.push('');
+    lines.push('| Metric | Baseline | Candidate | Delta |');
+    lines.push('| --- | ---: | ---: | ---: |');
+    lines.push(`| Mean FPS | ${fmtVal(bm.meanFps, 'FPS')} | ${fmtVal(cm.meanFps, 'FPS')} | ${fmtDelta(d.meanFps, 'FPS')} |`);
+    lines.push(`| 1% Low FPS (CapFrameX integral) | ${fmtVal(bm.low1Fps, 'FPS')} | ${fmtVal(cm.low1Fps, 'FPS')} | ${fmtDelta(d.low1Fps, 'FPS')} |`);
+    lines.push(`| 0.1% Low FPS (CapFrameX integral) | ${fmtVal(bm.low01Fps, 'FPS')} | ${fmtVal(cm.low01Fps, 'FPS')} | ${fmtDelta(d.low01Fps, 'FPS')} |`);
+    lines.push(`| Median Frametime | ${fmtVal(bm.medianFrametimeMs, 'ms')} | ${fmtVal(cm.medianFrametimeMs, 'ms')} | ${fmtDelta(d.medianFrametimeMs, 'ms')} |`);
+    lines.push(`| P95 Pacing Jitter | ${fmtVal(bm.p95PacingJitterMs, 'ms')} | ${fmtVal(cm.p95PacingJitterMs, 'ms')} | ${fmtDelta(d.p95PacingJitterMs, 'ms')} |`);
+    lines.push(`| Stall Count (>${bm.stallThresholdMs} ms) | ${fmtVal(bm.stallCount)} | ${fmtVal(cm.stallCount)} | ${fmtDelta(d.stallCount)} |`);
+    lines.push(`| Peak VRAM | ${fmtVal(bm.peakVramMiB, 'MiB')} | ${fmtVal(cm.peakVramMiB, 'MiB')} | ${fmtDelta(d.peakVramMiB, 'MiB')} |`);
+    lines.push(`| Peak Commit | ${fmtVal(bm.peakCommitMiB, 'MiB')} | ${fmtVal(cm.peakCommitMiB, 'MiB')} | ${fmtDelta(d.peakCommitMiB, 'MiB')} |`);
+    lines.push(`| Shader Queue Max Depth | ${fmtVal(bm.shaderQueueMaxDepth)} | ${fmtVal(cm.shaderQueueMaxDepth)} | ${fmtDelta(d.shaderQueueMaxDepth)} |`);
+  }
+
+  if (report.gates.length > 0) {
+    lines.push('');
+    lines.push('## Regression Gates');
+    lines.push('');
+    lines.push('| Gate | Status | Limit | Details |');
+    lines.push('| --- | :---: | --- | --- |');
+    for (const gate of report.gates) {
+      lines.push(
+        `| ${gate.metric} (\`${gate.id}\`) | ${gate.passed ? 'PASS' : 'FAIL'} | ${gate.limit} | ${gate.detail} |`
+      );
+    }
+  }
+
+  lines.push('');
+  return lines.join('\n');
+}
+
+function parseFiniteNumberArg(flag, raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    throw new Error(`Missing numeric value for ${flag}.`);
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`Invalid non-negative number for ${flag}: "${raw}".`);
+  }
+  return num;
+}
+
+export function parseCliArgs(argv) {
+  const args = {
+    capture: null,
+    baseline: null,
+    candidate: null,
+    mdOut: null,
+    help: false,
+    thresholds: { ...DEFAULT_THRESHOLDS },
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    const nextValue = () => {
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for option ${token}.`);
+      }
+      i += 1;
+      return argv[i];
+    };
+
+    switch (token) {
+      case '-h':
+      case '--help':
+        args.help = true;
+        break;
+      case '--capture':
+        args.capture = nextValue();
+        break;
+      case '--baseline':
+        args.baseline = nextValue();
+        break;
+      case '--candidate':
+        args.candidate = nextValue();
+        break;
+      case '--md-out':
+        args.mdOut = nextValue();
+        break;
+      case '--max-low1-drop-pct':
+        args.thresholds.maxLow1DropPct = parseFiniteNumberArg(token, nextValue());
+        break;
+      case '--max-low01-drop-pct':
+        args.thresholds.maxLow01DropPct = parseFiniteNumberArg(token, nextValue());
+        break;
+      case '--max-commit-mb':
+      case '--max-commit-mib':
+        args.thresholds.maxCommitMb = parseFiniteNumberArg(token, nextValue());
+        break;
+      case '--max-new-stalls':
+        args.thresholds.maxNewStalls = Math.floor(
+          parseFiniteNumberArg(token, nextValue())
+        );
+        break;
+      case '--stall-threshold-ms':
+        args.thresholds.stallThresholdMs = parseFiniteNumberArg(token, nextValue());
+        break;
+      default:
+        throw new Error(`Unknown CLI argument: "${token}". Use --help for usage.`);
+    }
+  }
+
+  return args;
+}
+
+export function getUsageText() {
+  return [
+    `Usage:`,
+    `  node bench-harness.mjs --capture <file> [--max-commit-mb <MiB>] [--md-out <file>]`,
+    `  node bench-harness.mjs --baseline <file> --candidate <file> [options]`,
+    ``,
+    `Options:`,
+    `  --capture <file>            Analyze a single telemetry JSON/JSONL file`,
+    `  --baseline <file>           Baseline telemetry JSON/JSONL file`,
+    `  --candidate <file>          Candidate telemetry JSON/JSONL file`,
+    `  --max-low1-drop-pct <num>   Max 1% low FPS drop percentage (default: 2)`,
+    `  --max-low01-drop-pct <num>  Max 0.1% low FPS drop percentage (default: 3)`,
+    `  --max-commit-mb <num>       Max allowed Peak Commit memory in MiB`,
+    `  --max-new-stalls <int>      Max new stall spikes over baseline (default: 0)`,
+    `  --stall-threshold-ms <num>  Stall threshold in ms (default: 50)`,
+    `  --md-out <file>             Write Markdown scorecard to path`,
+    `  -h, --help                  Show this help text`,
+    ``,
+    `Exit codes: 0 = PASS, 1 = Regression FAIL, 2 = CLI/Input error`,
+  ].join('\n');
+}
+
+export function runCli(argv, io = { stdout: process.stdout, stderr: process.stderr }) {
+  try {
+    const parsed = parseCliArgs(argv);
+    if (parsed.help) {
+      io.stdout.write(`${getUsageText()}\n`);
+      return 0;
+    }
+
+    const hasSingle = Boolean(parsed.capture);
+    const hasPair = Boolean(parsed.baseline || parsed.candidate);
+
+    if (hasSingle && hasPair) {
+      throw new Error('Specify either --capture OR --baseline/--candidate, not both.');
+    }
+    if (!hasSingle && (!parsed.baseline || !parsed.candidate)) {
+      throw new Error(
+        'Provide either --capture <file> or both --baseline <file> and --candidate <file>.'
+      );
+    }
+
+    let report;
+    if (hasSingle) {
+      const cap = loadTelemetryFile(parsed.capture);
+      report = evaluateSingleCapture(cap, parsed.thresholds);
+    } else {
+      const base = loadTelemetryFile(parsed.baseline);
+      const cand = loadTelemetryFile(parsed.candidate);
+      report = compareCaptures(base, cand, parsed.thresholds);
+    }
+
+    if (parsed.mdOut) {
+      const md = formatMarkdownScorecard(report);
+      const parentDir = path.dirname(path.resolve(parsed.mdOut));
+      fs.mkdirSync(parentDir, { recursive: true });
+      fs.writeFileSync(parsed.mdOut, md, 'utf8');
+    }
+
+    io.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return report.verdict === 'PASS' ? 0 : 1;
+  } catch (err) {
+    io.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+}
+
+const isMainModule =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  process.exitCode = runCli(process.argv.slice(2));
+}

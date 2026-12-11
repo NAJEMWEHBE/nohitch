@@ -11,8 +11,12 @@ mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+#[cfg(test)]
+mod replace_out;
 mod run;
 mod shader;
+#[cfg(test)]
+mod shaders;
 mod subrender;
 mod translate;
 

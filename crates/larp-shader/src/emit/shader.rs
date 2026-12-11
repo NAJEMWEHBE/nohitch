@@ -261,6 +261,48 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where the title's slots go on past the host's own regions in the view
+/// heap (0: they do not, the host's regions end the heap). A heap larger
+/// than 1,000,000 views (AMD, Intel) keeps the host's regions where
+/// NVIDIA's heap has them and the title's slots on past them: a computed
+/// index from [`view_title_limit`] up to this reads the null slot there,
+/// and one at or past it is the title's slot of that number
+/// ([`title_slot_remap`]).
+static TITLE_RESUME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`TITLE_RESUME`].
+pub fn set_view_title_resume(slot: u32) {
+    TITLE_RESUME.store(slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TITLE_RESUME`].
+pub fn view_title_resume() -> u32 {
+    TITLE_RESUME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a computed view index `index` becomes (`limit`: [`view_title_limit`],
+/// `resume`: [`view_title_resume`]): below `limit` itself; from `limit` to
+/// `resume` (the host's regions) `limit`, a null slot; at or past `resume`
+/// itself. With `resume` 0 (or not past `limit`), `min(index, limit)`. The
+/// translation computes it with unsigned min and max and wrapping
+/// arithmetic alone (`emit::lower`, `heap_slot`), step by step as here:
+///
+/// ```text
+/// window = resume - limit
+/// inside = min(max(index, limit) - limit, window)
+/// past   = min(max(index, resume - 1) - (resume - 1), 1)
+/// index - inside + past * window
+/// ```
+pub fn title_slot_remap(index: u32, limit: u32, resume: u32) -> u32 {
+    if resume <= limit {
+        return index.min(limit);
+    }
+    let window = resume - limit;
+    let inside = (index.max(limit) - limit).min(window);
+    let past = (index.max(resume - 1) - (resume - 1)).min(1);
+    index.wrapping_sub(inside).wrapping_add(past.wrapping_mul(window))
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -1203,5 +1245,47 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_slot_remap;
+
+    /// The title's null slot, and where its slots go on, on a heap of 2^21
+    /// views laid out as NVIDIA's of 1,000,000 (`larp_gpu` `descriptor::layout`).
+    const LIMIT: u32 = 606_782;
+    const RESUME: u32 = 1_000_000;
+
+    #[test]
+    fn computed_indices_skip_the_hosts_regions() {
+        for i in [0, 1, LIMIT - 1] {
+            assert_eq!(title_slot_remap(i, LIMIT, RESUME), i);
+        }
+        for i in [LIMIT, LIMIT + 1, 606_783, 999_998, 999_999] {
+            assert_eq!(title_slot_remap(i, LIMIT, RESUME), LIMIT, "index {i}");
+        }
+        for i in [RESUME, RESUME + 1, 2_097_150, 2_097_151, 16_777_088, u32::MAX] {
+            assert_eq!(title_slot_remap(i, LIMIT, RESUME), i, "index {i}");
+        }
+    }
+
+    #[test]
+    fn without_a_resume_it_is_the_plain_clamp() {
+        for i in [0, LIMIT - 1, LIMIT, LIMIT + 1, RESUME, u32::MAX] {
+            assert_eq!(title_slot_remap(i, LIMIT, 0), i.min(LIMIT));
+            assert_eq!(title_slot_remap(i, LIMIT, LIMIT), i.min(LIMIT));
+        }
+    }
+
+    #[test]
+    fn the_remap_holds_across_a_sweep() {
+        // Every 997th index and the edges: below the limit or past the
+        // resume itself, between them the limit.
+        let edges = [LIMIT - 1, LIMIT, LIMIT + 1, RESUME - 1, RESUME, RESUME + 1];
+        for i in (0..=u32::MAX).step_by(997).chain(edges) {
+            let want = if i < LIMIT || i >= RESUME { i } else { LIMIT };
+            assert_eq!(title_slot_remap(i, LIMIT, RESUME), want, "index {i}");
+        }
     }
 }

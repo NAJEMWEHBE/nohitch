@@ -1422,13 +1422,45 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
         return 0;
     };
     let standard = larp_gpu::console::current().title_memory().1;
-    let moved = kind == TITLE_TO_SYSTEM
-        && TRANSFERRED
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                t.checked_add(size).filter(|&t| t <= standard)
-            })
-            .is_ok();
+    let moved = kind == TITLE_TO_SYSTEM && {
+        let mut cur = TRANSFERRED.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(size).filter(|&t| t <= standard) else {
+                break false;
+            };
+            match TRANSFERRED.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break true,
+                Err(observed) => cur = observed,
+            }
+        }
+    };
     moved.into()
+}
+
+/// Computes the safe sparse tiled-UMA commit budget (in 64 KiB tiles) from
+/// `available_ram_bytes`, reserving OS and driver headroom matching the
+/// hardware auto-tuning thresholds:
+/// - `<= 16 GiB` RAM: reserves 6 GiB for OS/driver commit headroom (falling back
+///   to 25% of available RAM below 8 GiB so low-RAM hosts remain monotonic and
+///   never overcommit).
+/// - `> 16 GiB` RAM: reserves 4 GiB for OS/driver commit headroom, saturating
+///   at `u32::MAX` tiles.
+pub fn sparse_uma_commit_budget_tiles(available_ram_bytes: u64) -> u32 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const LOW_RAM_MAX_BYTES: u64 = 16 * GIB;
+    const LOW_RAM_RESERVE_BYTES: u64 = 6 * GIB;
+    const STANDARD_RESERVE_BYTES: u64 = 4 * GIB;
+
+    let budget_bytes = if available_ram_bytes <= LOW_RAM_MAX_BYTES {
+        available_ram_bytes
+            .saturating_sub(LOW_RAM_RESERVE_BYTES)
+            .max(available_ram_bytes / 4)
+    } else {
+        available_ram_bytes.saturating_sub(STANDARD_RESERVE_BYTES)
+    };
+
+    let tiles = budget_bytes / super::sparse_uma::TILE_SIZE_U64;
+    u32::try_from(tiles).unwrap_or(u32::MAX)
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1451,5 +1483,58 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modules::sparse_uma::{TILE_SIZE, TILE_SIZE_U64};
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn sparse_uma_tile_size_matches_xmem_page_size() {
+        assert_eq!(TILE_SIZE, PAGE);
+        assert_eq!(TILE_SIZE_U64, PAGE as u64);
+    }
+
+    #[test]
+    fn commit_budget_tiles_16gb_32gb_and_low_ram_bounds() {
+        // 16 GiB host: reserves 6 GiB -> 10 GiB = 163_840 tiles.
+        let budget_16g = sparse_uma_commit_budget_tiles(16 * GIB);
+        assert_eq!(u64::from(budget_16g) * TILE_SIZE_U64, 10 * GIB);
+        assert_eq!(budget_16g, 163_840);
+
+        // 32 GiB host: reserves 4 GiB -> 28 GiB = 458_752 tiles.
+        let budget_32g = sparse_uma_commit_budget_tiles(32 * GIB);
+        assert_eq!(u64::from(budget_32g) * TILE_SIZE_U64, 28 * GIB);
+        assert_eq!(budget_32g, 458_752);
+        assert!(budget_32g > budget_16g);
+
+        // Low-RAM bounds: 0 bytes -> 0 tiles, sub-tile -> 0 tiles, 4 GiB -> 1 GiB (25%),
+        // 8 GiB -> 2 GiB (continuous seam where available - 6 GiB == available / 4).
+        assert_eq!(sparse_uma_commit_budget_tiles(0), 0);
+        assert_eq!(sparse_uma_commit_budget_tiles(TILE_SIZE_U64 - 1), 0);
+        assert_eq!(
+            u64::from(sparse_uma_commit_budget_tiles(4 * GIB)) * TILE_SIZE_U64,
+            GIB
+        );
+        assert_eq!(
+            u64::from(sparse_uma_commit_budget_tiles(8 * GIB)) * TILE_SIZE_U64,
+            2 * GIB
+        );
+
+        // Monotonic across all RAM tiers and saturates cleanly without overflow at u64::MAX.
+        let tiers = [0, 512 * (1 << 20), 4 * GIB, 6 * GIB, 8 * GIB, 12 * GIB, 16 * GIB, 24 * GIB, 32 * GIB, u64::MAX];
+        for pair in tiers.windows(2) {
+            assert!(
+                sparse_uma_commit_budget_tiles(pair[0]) <= sparse_uma_commit_budget_tiles(pair[1]),
+                "budget regressed between {} and {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(sparse_uma_commit_budget_tiles(u64::MAX), u32::MAX);
     }
 }

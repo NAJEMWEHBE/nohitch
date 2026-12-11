@@ -18,11 +18,19 @@
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
 //! - Entries are written once, by one writer thread below normal priority
-//!   fed by a channel, to a temporary name and renamed when complete: a
-//!   file under an entry's name is always whole. The one lock shared with
-//!   creation is the map of blobs still queued, held for a lookup, an
-//!   insert or a removal and never over a disk call. What the queue holds
-//!   when the process is killed is lost and compiled again by the next run.
+//!   (normal while pipelines are made in bulk with the title waiting,
+//!   `make::bulk_building`), to a temporary name and renamed when
+//!   complete: a file under an entry's name is always whole. The one lock
+//!   shared with creation is the map of blobs still queued, held for a
+//!   lookup, an insert or a removal and never over a disk call. What the
+//!   queue holds when the process is killed is lost and compiled again by
+//!   the next run.
+//! - The writer's queue is held to a number of bytes ([`ByteGate`],
+//!   [`blob_queue_limit_bytes`]: an eighth of the PC's commit headroom, 16
+//!   to 256 MiB). A pipeline worker whose blob does not fit waits for room;
+//!   a title thread lets its blob go (it is compiled again by the next run)
+//!   rather than stall a frame. A save of the list of the title's creations
+//!   is taken before any queued blob.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -38,11 +46,10 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -412,6 +419,11 @@ struct Counts {
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
+    /// The most bytes queued and being written at once; blobs a title
+    /// thread let go for want of room; times a worker waited for room.
+    queue_bytes_peak: AtomicU64,
+    dropped: AtomicU64,
+    waited: AtomicU64,
     write: Timed,
     get_blob: Timed,
     read: Timed,
@@ -432,6 +444,9 @@ static COUNTS: Counts = Counts {
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
+    queue_bytes_peak: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
+    waited: AtomicU64::new(0),
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
@@ -555,25 +570,203 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
-/// What the writer is given.
-enum Job {
-    /// An entry: written unless one is there already, or over it
-    /// (`replace`: the one there was refused or damaged).
-    Entry { name: String, blob: Arc<[u8]>, replace: bool },
-    /// The list of the title's creations, and the counts' line after it.
-    Created,
+/// An entry for the writer: written unless one is there already, or over
+/// it (`replace`: the one there was refused or damaged).
+struct Entry {
+    name: String,
+    blob: Arc<[u8]>,
+    replace: bool,
 }
 
-/// Hands `blob` to the writer.
+/// What the writer takes next from a [`ByteGate`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Next<T> {
+    /// The list of the title's creations, and the counts' line after it:
+    /// taken before any queued entry.
+    Created,
+    /// An entry, and the bytes it holds (given back with [`ByteGate::done`]).
+    Entry(T, u64),
+}
+
+/// The writer's queue, held to a number of bytes: those queued and those
+/// being written. A producer whose item does not fit waits for room or
+/// gives the item back ([`ByteGate::push`]). An item larger than the limit
+/// goes in when nothing else is queued or being written, so no item waits
+/// forever. A save of the list of the title's creations, asked for any
+/// number of times, is taken once, before any queued item.
+pub(crate) struct ByteGate<T> {
+    state: Mutex<GateState<T>>,
+    /// The writer waits here for work, producers for room.
+    work: Condvar,
+    room: Condvar,
+}
+
+struct GateState<T> {
+    queue: VecDeque<(T, u64)>,
+    /// Bytes queued and being written.
+    bytes: u64,
+    created: bool,
+}
+
+impl<T> ByteGate<T> {
+    pub(crate) const fn new() -> ByteGate<T> {
+        ByteGate {
+            state: Mutex::new(GateState { queue: VecDeque::new(), bytes: 0, created: false }),
+            work: Condvar::new(),
+            room: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState<T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Queues `item` of `bytes` when it fits under `limit` with what is
+    /// queued and being written (or nothing is). Else, with `may_wait`, waits
+    /// for room; without, gives `item` back. `Ok(waited)` when queued.
+    pub(crate) fn push(&self, item: T, bytes: u64, limit: u64, may_wait: bool) -> Result<bool, T> {
+        let mut s = self.lock();
+        let mut waited = false;
+        while s.bytes != 0 && s.bytes.saturating_add(bytes) > limit {
+            if !may_wait {
+                return Err(item);
+            }
+            waited = true;
+            s = self.room.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+        s.bytes += bytes;
+        s.queue.push_back((item, bytes));
+        self.work.notify_one();
+        Ok(waited)
+    }
+
+    /// Asks for a save of the list of the title's creations.
+    pub(crate) fn ask_created(&self) {
+        self.lock().created = true;
+        self.work.notify_one();
+    }
+
+    /// The writer's next job, waiting for one.
+    pub(crate) fn next(&self) -> Next<T> {
+        let mut s = self.lock();
+        loop {
+            if let Some(next) = Self::take(&mut s) {
+                return next;
+            }
+            s = self.work.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// The writer's next job if there is one now.
+    #[cfg(test)]
+    pub(crate) fn try_next(&self) -> Option<Next<T>> {
+        Self::take(&mut self.lock())
+    }
+
+    fn take(s: &mut GateState<T>) -> Option<Next<T>> {
+        if std::mem::take(&mut s.created) {
+            return Some(Next::Created);
+        }
+        s.queue.pop_front().map(|(item, bytes)| Next::Entry(item, bytes))
+    }
+
+    /// An entry of `bytes` is written: its room is free again.
+    pub(crate) fn done(&self, bytes: u64) {
+        let mut s = self.lock();
+        s.bytes = s.bytes.saturating_sub(bytes);
+        self.room.notify_all();
+    }
+
+    /// Bytes queued and being written now.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.lock().bytes
+    }
+}
+
+/// The most bytes the writer's queue holds with `avail_commit_bytes` of
+/// commit headroom: an eighth of it, at most 256 MiB, at least 16 MiB.
+pub(crate) fn blob_queue_limit_bytes(avail_commit_bytes: u64) -> u64 {
+    const LEAST: u64 = 16 << 20;
+    const MOST: u64 = 256 << 20;
+    (avail_commit_bytes / 8).clamp(LEAST, MOST)
+}
+
+/// The writer's priority: normal while pipelines are made in bulk with the
+/// title waiting for them (its menu, its render phases: the writer keeps up
+/// with 15 to 24 workers), below normal in play.
+fn writer_priority(bulk: bool) -> windows::Win32::System::Threading::THREAD_PRIORITY {
+    use windows::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+    if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL }
+}
+
+/// The writer's queue.
+static GATE: ByteGate<Entry> = ByteGate::new();
+
+/// Hands `blob` to the writer. A pipeline worker waits for room in its
+/// queue; any other thread (a title thread making a pipeline it waits for)
+/// lets the blob go when there is none, counted, rather than stall.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    QUEUED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(name.to_owned(), blob.clone());
+    if !writer() {
+        return;
+    }
+    let before = mark_queued(&mut QUEUED.lock().unwrap_or_else(|e| e.into_inner()), name, &blob);
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    let bytes = blob.len() as u64;
+    let limit = blob_queue_limit_bytes(super::make::available_commit_bytes().unwrap_or(u64::MAX));
+    match GATE.push(Entry { name: name.to_owned(), blob, replace }, bytes, limit, super::make::on_worker()) {
+        Ok(waited) => {
+            if waited {
+                COUNTS.waited.fetch_add(1, Relaxed);
+            }
+            COUNTS.queue_bytes_peak.fetch_max(GATE.bytes(), Relaxed);
+        }
+        Err(Entry { blob, .. }) => {
+            unmark_refused(&mut QUEUED.lock().unwrap_or_else(|e| e.into_inner()), name, &blob, before);
+            COUNTS.queue.fetch_sub(1, Relaxed);
+            if COUNTS.dropped.fetch_add(1, Relaxed) == 0 {
+                tracing::debug!(
+                    limit_mb = limit >> 20,
+                    "pipeline blobs: the writer's queue is full, a blob made on a title thread is not kept (the next \
+                     run compiles it again)"
+                );
+            }
+        }
+    }
+}
+
+/// Lists `blob` under `name` among those queued for the writer ([`QUEUED`]),
+/// for [`read`] and [`on_disk`] to find; what was listed under `name` before
+/// (a blob of the same name a worker queued, still in the writer's queue).
+fn mark_queued(
+    queued: &mut Option<HashMap<String, Arc<[u8]>>>,
+    name: &str,
+    blob: &Arc<[u8]>,
+) -> Option<Arc<[u8]>> {
+    queued.get_or_insert_with(HashMap::new).insert(name.to_owned(), blob.clone())
+}
+
+/// Undoes [`mark_queued`] for a `blob` the writer's queue refused (a title
+/// thread's, the queue full): `name` leaves the list only if that call put
+/// it there. A blob listed before (`before`, a worker's still in the
+/// writer's queue) is listed again, so its pipeline is found queued until it
+/// is written; and a listing made since by another thread is left as it is.
+fn unmark_refused(
+    queued: &mut Option<HashMap<String, Arc<[u8]>>>,
+    name: &str,
+    blob: &Arc<[u8]>,
+    before: Option<Arc<[u8]>>,
+) {
+    let Some(queued) = queued.as_mut() else { return };
+    if !queued.get(name).is_some_and(|listed| Arc::ptr_eq(listed, blob)) {
+        return;
+    }
+    match before {
+        Some(before) => {
+            queued.insert(name.to_owned(), before);
+        }
+        None => {
+            queued.remove(name);
+        }
     }
 }
 
@@ -585,25 +778,32 @@ fn forget(name: &str) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { name, blob, replace } => {
+/// Starts the writer on first use; whether it runs.
+fn writer() -> bool {
+    static WRITER: OnceLock<bool> = OnceLock::new();
+    *WRITER.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(|| {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+            // Below the title's threads and ours that it waits for, but at
+            // normal while the title waits for pipelines made in bulk.
+            let mut bulk = None;
+            loop {
+                let now = super::make::bulk_building();
+                if bulk != Some(now) {
+                    bulk = Some(now);
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), writer_priority(now));
+                    }
+                }
+                match GATE.next() {
+                    Next::Entry(Entry { name, blob, replace }, bytes) => {
                         write(&name, &blob, replace);
                         forget(&name);
+                        drop(blob);
+                        GATE.done(bytes);
                     }
-                    Job::Created => {
+                    Next::Created => {
                         save_created();
                         say("a save of the list");
                     }
@@ -611,16 +811,13 @@ fn send(job: Job) -> bool {
             }
         });
         match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
+            Ok(_) => true,
             Err(e) => {
                 tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
+                false
             }
         }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    })
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -676,7 +873,9 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    if writer() {
+        GATE.ask_created();
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
@@ -722,6 +921,9 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
+        not_kept_queue_full = COUNTS.dropped.load(Relaxed),
+        workers_waited_for_room = COUNTS.waited.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -739,4 +941,163 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn blob_queue_limit_follows_commit_headroom() {
+        // An eighth of the headroom...
+        assert_eq!(blob_queue_limit_bytes(512 * MIB), 64 * MIB);
+        assert_eq!(blob_queue_limit_bytes(GIB), 128 * MIB);
+        // ...at most 256 MiB...
+        assert_eq!(blob_queue_limit_bytes(2 * GIB), 256 * MIB);
+        assert_eq!(blob_queue_limit_bytes(32 * GIB), 256 * MIB);
+        assert_eq!(blob_queue_limit_bytes(u64::MAX), 256 * MIB);
+        // ...at least 16 MiB.
+        assert_eq!(blob_queue_limit_bytes(100 * MIB), 16 * MIB);
+        assert_eq!(blob_queue_limit_bytes(0), 16 * MIB);
+    }
+
+    #[test]
+    fn byte_gate_queues_in_order_and_frees_room() {
+        let gate = ByteGate::<u32>::new();
+        assert_eq!(gate.push(1, 40, 100, false), Ok(false));
+        assert_eq!(gate.push(2, 60, 100, false), Ok(false));
+        assert_eq!(gate.bytes(), 100);
+        // Full: a title thread gets its item back.
+        assert_eq!(gate.push(3, 1, 100, false), Err(3));
+        assert_eq!(gate.try_next(), Some(Next::Entry(1, 40)));
+        // Taken but not written yet: still counted.
+        assert_eq!(gate.push(3, 1, 100, false), Err(3));
+        gate.done(40);
+        assert_eq!(gate.push(3, 40, 100, false), Ok(false));
+        assert_eq!(gate.try_next(), Some(Next::Entry(2, 60)));
+        assert_eq!(gate.try_next(), Some(Next::Entry(3, 40)));
+        assert_eq!(gate.try_next(), None);
+        gate.done(60);
+        gate.done(40);
+        assert_eq!(gate.bytes(), 0);
+    }
+
+    #[test]
+    fn byte_gate_holds_a_worker_until_there_is_room() {
+        let gate = ByteGate::<u32>::new();
+        assert_eq!(gate.push(1, 90, 100, true), Ok(false));
+        let queued = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let waited = gate.push(2, 20, 100, true);
+                queued.store(true, SeqCst);
+                waited
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!queued.load(SeqCst), "a worker queued past the limit");
+            // The writer takes and writes the first: room for the second.
+            assert_eq!(gate.next(), Next::Entry(1, 90));
+            gate.done(90);
+            assert_eq!(worker.join().unwrap(), Ok(true));
+        });
+        assert!(queued.load(SeqCst));
+        assert_eq!(gate.try_next(), Some(Next::Entry(2, 20)));
+    }
+
+    #[test]
+    fn byte_gate_takes_an_oversized_blob_when_empty() {
+        let gate = ByteGate::<u32>::new();
+        // Larger than the limit with nothing queued: in, or it would wait forever.
+        assert_eq!(gate.push(1, 500, 100, true), Ok(false));
+        assert_eq!(gate.bytes(), 500);
+        // Behind it, even a small one waits.
+        assert_eq!(gate.push(2, 1, 100, false), Err(2));
+        assert_eq!(gate.next(), Next::Entry(1, 500));
+        gate.done(500);
+        // A worker with an oversized blob behind another waits, then goes in alone.
+        assert_eq!(gate.push(3, 10, 100, true), Ok(false));
+        std::thread::scope(|s| {
+            let worker = s.spawn(|| gate.push(4, 1_000, 100, true));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(gate.next(), Next::Entry(3, 10));
+            gate.done(10);
+            assert!(worker.join().unwrap().is_ok());
+        });
+        assert_eq!(gate.try_next(), Some(Next::Entry(4, 1_000)));
+    }
+
+    #[test]
+    fn byte_gate_saves_the_list_before_queued_blobs() {
+        let gate = ByteGate::<u32>::new();
+        for k in 0..5 {
+            gate.push(k, 1, 100, false).unwrap();
+        }
+        gate.ask_created();
+        // Asked twice before the writer looks: one save.
+        gate.ask_created();
+        assert_eq!(gate.try_next(), Some(Next::Created));
+        assert_eq!(gate.try_next(), Some(Next::Entry(0, 1)));
+        gate.ask_created();
+        assert_eq!(gate.try_next(), Some(Next::Created));
+        for k in 1..5 {
+            assert_eq!(gate.try_next(), Some(Next::Entry(k, 1)));
+        }
+        assert_eq!(gate.try_next(), None);
+    }
+
+    #[test]
+    fn byte_gate_wakes_the_writer() {
+        let gate = ByteGate::<u32>::new();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| gate.next());
+            std::thread::sleep(Duration::from_millis(50));
+            gate.ask_created();
+            assert_eq!(writer.join().unwrap(), Next::Created);
+            let writer = s.spawn(|| gate.next());
+            std::thread::sleep(Duration::from_millis(50));
+            gate.push(7, 3, 100, false).unwrap();
+            assert_eq!(writer.join().unwrap(), Next::Entry(7, 3));
+        });
+    }
+
+    #[test]
+    fn a_refused_title_blob_leaves_a_workers_listing_of_the_same_name() {
+        let blob = |b: u8| -> Arc<[u8]> { Arc::from([b; 4].as_slice()) };
+        let mut queued = None;
+        // A worker's blob is listed, and in the writer's queue.
+        let worker = blob(1);
+        assert!(mark_queued(&mut queued, "p", &worker).is_none());
+        // A title thread makes the same pipeline; the writer's queue is full.
+        let title = blob(2);
+        let before = mark_queued(&mut queued, "p", &title);
+        assert!(before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &worker)));
+        unmark_refused(&mut queued, "p", &title, before);
+        // The worker's blob is still found until the writer has written it.
+        let listed = queued.as_ref().and_then(|q| q.get("p"));
+        assert!(listed.is_some_and(|b| Arc::ptr_eq(b, &worker)), "the worker's queued blob was unlisted");
+        // A title thread's blob that was first under its name leaves with its refusal.
+        let alone = blob(3);
+        let before = mark_queued(&mut queued, "q", &alone);
+        assert!(before.is_none());
+        unmark_refused(&mut queued, "q", &alone, before);
+        assert!(!queued.as_ref().is_some_and(|q| q.contains_key("q")));
+        // Listed since by another thread: left as it is.
+        let refused = blob(4);
+        let before = mark_queued(&mut queued, "r", &refused);
+        let newer = blob(5);
+        mark_queued(&mut queued, "r", &newer);
+        unmark_refused(&mut queued, "r", &refused, before);
+        assert!(queued.as_ref().and_then(|q| q.get("r")).is_some_and(|b| Arc::ptr_eq(b, &newer)));
+    }
+
+    #[test]
+    fn writer_runs_at_normal_only_in_bulk() {
+        use windows::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+        assert_eq!(writer_priority(true), THREAD_PRIORITY_NORMAL);
+        assert_eq!(writer_priority(false), THREAD_PRIORITY_BELOW_NORMAL);
+    }
 }

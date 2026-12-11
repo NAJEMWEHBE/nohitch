@@ -115,6 +115,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+pub mod livetelemetry;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -124,7 +125,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, on_window_input, window_input};
+pub use host::{
+    alt_enter, is_shown_window, on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    window_input,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

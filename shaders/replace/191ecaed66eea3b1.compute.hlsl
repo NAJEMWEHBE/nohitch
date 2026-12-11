@@ -99,6 +99,7 @@
 
 // ---------------------------------------------------------------------------------------------------
 // Bindings: the translation's interface (README "Bindings").
+#include "nohitch_slots.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
 
@@ -120,9 +121,9 @@ SamplerState samp_4 : register(s4, space0);               // 0x1b6, 0x00c00000, 
 #define SAMPLER_00003092_00c00000_18500000_00000000 samp_3
 #define SAMPLER_000001b6_00c00000_14000000_00000000 samp_4
 
-static const uint NULL_SLOT = 999999u;        // the heap's null slot
-static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
-static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
+static const uint NULL_SLOT = NOHITCH_NULL_SLOT;        // the heap's null slot
+static const uint TITLE_SLOTS_END = NOHITCH_TITLE_NULL_SLOT;  // the null slot that ends the title's slots
+static const uint HEAP_VIEW_SLOT = NOHITCH_HEAP_VIEW_SLOT;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
 static const uint MAX_INDEX = 134217727u;     // and on a typed element index
 

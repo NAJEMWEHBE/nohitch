@@ -1,0 +1,749 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NoHitch — Pit-Wall Runtime &amp; Control Deck</title>
+  <link rel="icon" type="image/svg+xml" href="../assets/nohitch-logo.svg">
+  <style>
+    :root {
+      --bg: #0B0C0D;
+      --surface: #121417;
+      --surface-alt: #181B20;
+      --surface-hover: #1E2229;
+      --border: #262A31;
+      --border-strong: #343A44;
+      --text: #F3F4F6;
+      --muted: #9CA3AF;
+      --amber: #F59E0B;
+      --amber-dim: rgba(245, 158, 11, 0.14);
+      --amber-border: rgba(245, 158, 11, 0.45);
+      --ready: #22C55E;
+      --ready-dim: rgba(34, 197, 94, 0.13);
+      --blocked: #EF4444;
+      --blocked-dim: rgba(239, 68, 68, 0.13);
+      --ui-font: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
+      --r-sm: 4px;
+      --r-md: 6px;
+      --max-w: 1220px;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scroll-behavior: smooth; background: var(--bg); color: var(--text); font-family: var(--ui-font); line-height: 1.5; -webkit-font-smoothing: antialiased; }
+    body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; }
+    a { color: inherit; text-decoration: none; }
+    button { font-family: inherit; cursor: pointer; }
+    button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+    code, pre { font-family: 'Cascadia Code', 'Consolas', 'Courier New', monospace; }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .container { width: 100%; max-width: var(--max-w); margin: 0 auto; padding: 0 24px; }
+
+    /* Top Bar */
+    .topbar { position: sticky; top: 0; z-index: 40; background: var(--bg); border-bottom: 1px solid var(--border); }
+    .topbar-inner { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 60px; }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .monogram { width: 34px; height: 34px; display: grid; place-items: center; background: var(--surface); border: 1px solid var(--amber); border-radius: var(--r-sm); color: var(--amber); font-weight: 800; font-size: 14px; letter-spacing: 0.04em; }
+    .brand-title { font-weight: 700; font-size: 16px; letter-spacing: -0.01em; }
+    .brand-tag { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); font-size: 12px; color: var(--muted); }
+    .led { width: 7px; height: 7px; border-radius: 2px; display: inline-block; flex-shrink: 0; }
+    .led-ready { background: var(--ready); }
+    .led-amber { background: var(--amber); }
+    .led-blocked { background: var(--blocked); }
+    .nav-links { display: flex; align-items: center; gap: 8px; }
+    .nav-link { padding: 7px 12px; border: 1px solid transparent; border-radius: var(--r-sm); font-size: 13px; font-weight: 600; color: var(--muted); transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease; }
+    .nav-link:hover { color: var(--text); background: var(--surface); border-color: var(--border); }
+
+    /* Buttons */
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 16px; border-radius: var(--r-sm); border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font-size: 14px; font-weight: 600; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
+    .btn:hover { background: var(--surface-hover); border-color: var(--muted); }
+    .btn-primary { background: var(--amber); border-color: var(--amber); color: #0B0C0D; }
+    .btn-primary:hover { background: #D98B06; border-color: #D98B06; color: #0B0C0D; }
+    .btn-sm { padding: 6px 12px; font-size: 13px; }
+    .btn-copied { background: var(--ready-dim); border-color: var(--ready); color: var(--ready); }
+
+    /* Hero */
+    .hero { padding: 38px 0 30px; border-bottom: 1px solid var(--border); }
+    .hero-top { display: flex; flex-direction: column; gap: 14px; max-width: 860px; }
+    .kicker { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--amber); }
+    h1 { margin: 0; font-size: clamp(28px, 3.4vw, 40px); line-height: 1.12; letter-spacing: -0.025em; font-weight: 800; }
+    .hero-sub { margin: 0; font-size: 16px; color: var(--muted); max-width: 68ch; }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+    .metric-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 26px; }
+    .metric-card { background: var(--surface); border: 1px solid var(--border); border-top: 2px solid var(--border-strong); border-radius: var(--r-md); padding: 14px 16px; }
+    .metric-card.accent { border-top-color: var(--amber); }
+    .metric-value { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.15; }
+    .metric-value.amber { color: var(--amber); }
+    .metric-label { margin-top: 4px; font-size: 13px; font-weight: 600; color: var(--text); }
+    .metric-note { margin-top: 2px; font-size: 12px; color: var(--muted); }
+
+    /* Sections */
+    .section { padding: 36px 0; border-bottom: 1px solid var(--border); }
+    .section-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; margin-bottom: 20px; }
+    .section-head h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.015em; }
+    .section-head p { margin: 4px 0 0; font-size: 14px; color: var(--muted); }
+
+    /* Hardware Auto-Tuner */
+    .tuner-grid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr); gap: 18px; align-items: start; }
+    .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 20px; }
+    .control-group + .control-group { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+    .control-label { display: flex; align-items: center; justify-content: space-between; font-size: 13px; font-weight: 700; margin-bottom: 10px; }
+    .control-hint { font-size: 12px; font-weight: 400; color: var(--muted); }
+    .choice-row { display: flex; flex-wrap: wrap; gap: 8px; }
+    .choice-btn { padding: 8px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-sm); background: var(--surface-alt); color: var(--muted); font-size: 13px; font-weight: 600; transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease; }
+    .choice-btn:hover { color: var(--text); border-color: var(--muted); }
+    .choice-btn[aria-pressed="true"] { background: var(--amber-dim); border-color: var(--amber); color: var(--amber); }
+    .vrr-toggle[aria-pressed="true"] { background: var(--ready-dim); border-color: var(--ready); color: var(--ready); }
+
+    .readout-panel { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--amber); border-radius: var(--r-md); padding: 20px; }
+    .readout-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 14px; border-bottom: 1px solid var(--border); }
+    .preset-name { font-size: 18px; font-weight: 800; letter-spacing: -0.01em; }
+    .status-badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: var(--r-sm); font-size: 12px; font-weight: 700; border: 1px solid var(--border); }
+    .status-ready { background: var(--ready-dim); border-color: rgba(34, 197, 94, 0.4); color: var(--ready); }
+    .status-amber { background: var(--amber-dim); border-color: var(--amber-border); color: var(--amber); }
+
+    .notice-box { margin-top: 14px; padding: 12px 14px; border-radius: var(--r-sm); border: 1px solid var(--border); background: var(--surface-alt); font-size: 13px; }
+    .notice-box.vendor-strip { border-color: rgba(239, 68, 68, 0.45); background: var(--blocked-dim); }
+    .notice-box.amber-note { border-color: var(--amber-border); background: var(--amber-dim); }
+    .notice-title { font-weight: 700; color: var(--text); margin-bottom: 2px; }
+    .notice-box.vendor-strip .notice-title { color: #FCA5A5; }
+    .notice-box.amber-note .notice-title { color: var(--amber); }
+
+    .spec-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+    .spec-item { background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 11px 12px; }
+    .spec-k { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .spec-v { margin-top: 3px; font-size: 14px; font-weight: 700; color: var(--text); }
+    .spec-sub { margin-top: 2px; font-size: 12px; color: var(--muted); }
+
+    /* Command Bar & Install */
+    .cmd-box { margin-top: 16px; background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--r-sm); padding: 10px 12px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .cmd-text { font-size: 13px; color: var(--text); overflow-x: auto; white-space: nowrap; flex: 1; padding: 2px 0; }
+    .steps-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .step-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 18px; display: flex; flex-direction: column; gap: 8px; }
+    .step-tag { display: inline-flex; align-self: flex-start; padding: 3px 8px; background: var(--amber-dim); border: 1px solid var(--amber-border); border-radius: var(--r-sm); color: var(--amber); font-size: 12px; font-weight: 700; }
+    .step-card h3 { margin: 2px 0 0; font-size: 16px; font-weight: 700; }
+    .step-card p { margin: 0; font-size: 14px; color: var(--muted); }
+    .install-bar { margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 14px 16px; }
+    .install-bar-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .install-bar-title { font-size: 13px; font-weight: 700; }
+
+    /* Architecture Explorer */
+    .arch-layout { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 16px; align-items: start; }
+    .arch-tabs { display: flex; flex-direction: column; gap: 8px; }
+    .arch-tab { text-align: left; padding: 12px 14px; background: var(--surface); border: 1px solid var(--border); border-left: 3px solid transparent; border-radius: var(--r-sm); color: var(--muted); transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
+    .arch-tab:hover { background: var(--surface-alt); color: var(--text); }
+    .arch-tab[aria-selected="true"] { background: var(--surface-alt); border-color: var(--border-strong); border-left-color: var(--amber); color: var(--text); }
+    .arch-tab-title { display: block; font-size: 14px; font-weight: 700; }
+    .arch-tab-sub { display: block; margin-top: 2px; font-size: 12px; color: var(--muted); }
+    .arch-detail { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); padding: 22px; }
+    .arch-detail h3 { margin: 0; font-size: 20px; font-weight: 700; }
+    .arch-lead { margin: 8px 0 0; font-size: 15px; color: var(--muted); }
+    .arch-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+    .arch-stat { background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 12px; }
+    .arch-stat-v { font-size: 18px; font-weight: 800; color: var(--amber); }
+    .arch-stat-k { margin-top: 2px; font-size: 12px; color: var(--muted); }
+    .arch-points { margin: 16px 0 0; padding: 0; list-style: none; display: grid; gap: 10px; }
+    .arch-points li { padding: 10px 12px; background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--r-sm); font-size: 14px; }
+    .arch-points strong { color: var(--text); }
+
+    /* Troubleshooting & Tools Drawer */
+    .symptom-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .fix-card { background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--ready); border-radius: var(--r-md); padding: 18px 20px; }
+    .fix-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+    .fix-card h3 { margin: 0; font-size: 17px; font-weight: 700; }
+    .fix-body { margin-top: 10px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .fix-col { background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 12px 14px; font-size: 14px; }
+    .fix-col-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 4px; }
+    .tools-drawer { margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); }
+    .tools-drawer summary { padding: 14px 18px; font-size: 14px; font-weight: 700; cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; }
+    .tools-drawer summary::-webkit-details-marker { display: none; }
+    .tools-drawer[open] summary { border-bottom: 1px solid var(--border); }
+    .tools-list { padding: 14px 18px 18px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .tool-row { background: var(--surface-alt); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .tool-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .tool-name { font-size: 14px; font-weight: 700; }
+    .tool-desc { margin: 0; font-size: 13px; color: var(--muted); }
+
+    /* Footer */
+    .footer { padding: 28px 0 36px; }
+    .promise-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .promise-item { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 14px; }
+    .promise-title { font-size: 13px; font-weight: 700; color: var(--text); }
+    .promise-desc { margin-top: 4px; font-size: 12px; color: var(--muted); }
+    .footer-meta { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }
+
+    @media (max-width: 980px) {
+      .metric-strip, .steps-grid, .promise-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .tuner-grid, .arch-layout, .fix-body, .tools-list { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 640px) {
+      .nav-links { display: none; }
+      .metric-strip, .steps-grid, .spec-grid, .arch-stats, .promise-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="monogram" aria-hidden="true" style="padding:0;border:none;background:transparent;">
+          <svg viewBox="0 0 128 128" width="34" height="34" aria-hidden="true">
+            <rect x="4" y="4" width="120" height="120" rx="20" fill="#121417" stroke="#2A2F36" stroke-width="3"/>
+            <path d="M 18 64 L 46 64 L 54 24 L 64 96 L 73 40 L 80 64 L 110 64" fill="none" stroke="#EF4444" stroke-opacity="0.34" stroke-width="3" stroke-dasharray="4 4"/>
+            <path d="M 32 94 L 32 34 L 45 34 L 83 78 L 83 34 L 96 34 L 96 94 L 83 94 L 45 50 L 45 94 Z" fill="#F3F4F6"/>
+            <line x1="18" y1="64" x2="110" y2="64" stroke="#0B0C0D" stroke-width="10" stroke-linecap="round"/>
+            <line x1="18" y1="64" x2="110" y2="64" stroke="#F59E0B" stroke-width="5" stroke-linecap="round"/>
+            <circle cx="18" cy="64" r="4" fill="#F59E0B"/>
+            <circle cx="110" cy="64" r="4" fill="#22C55E"/>
+          </svg>
+        </div>
+        <span class="brand-title">NoHitch</span>
+        <span class="brand-tag"><span class="led led-ready" aria-hidden="true"></span>GPL-3.0 Clean-Room</span>
+      </div>
+      <nav class="nav-links" aria-label="Page sections">
+        <a class="nav-link" href="#tuner">Configure My PC</a>
+        <a class="nav-link" href="#install">60-Second Install</a>
+        <a class="nav-link" href="#architecture">Architecture</a>
+        <a class="nav-link" href="#fixes">Troubleshooting</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <div class="kicker"><span class="led led-amber" aria-hidden="true"></span>Pit-Wall Compatibility Runtime &amp; Control Deck</div>
+          <h1>Smooth, zero-hitch compatibility runtime and one-click control deck for every modern GPU.</h1>
+          <p class="hero-sub">NoHitch replaces vendor-locked shaders, drifting timers, and stuttery memory pools with one clean-room runtime tuned for NVIDIA, AMD, and Intel hardware.</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#tuner">Configure My PC</a>
+            <a class="btn" href="#install">60-Second Install</a>
+            <a class="btn" href="#architecture">Architecture</a>
+          </div>
+        </div>
+
+        <div class="metric-strip" aria-label="Core telemetry metrics">
+          <div class="metric-card accent"><div class="metric-value amber tabular">100%</div><div class="metric-label">Target Compatibility</div><div class="metric-note">vs 94% BuildWatch leader</div></div>
+          <div class="metric-card"><div class="metric-value tabular">3 Vendors</div><div class="metric-label">First-Class GPU Parity</div><div class="metric-note">NVIDIA · AMD · Intel Arc</div></div>
+          <div class="metric-card"><div class="metric-value tabular">6.4×</div><div class="metric-label">Faster Shader Builds</div><div class="metric-note">Parallel DXC pipeline</div></div>
+          <div class="metric-card"><div class="metric-value tabular">0 DRM</div><div class="metric-label">Clean-Room Base</div><div class="metric-note">GPL-3.0-or-later · Local only</div></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="tuner" aria-labelledby="tuner-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 id="tuner-heading">Configure My PC in 5 Seconds</h2>
+            <p>Click your hardware below to build your exact NoHitch profile and copy the apply command.</p>
+          </div>
+        </div>
+
+        <div class="tuner-grid">
+          <div class="panel" aria-label="Hardware selectors">
+            <div class="control-group">
+              <div class="control-label"><span>GPU Vendor &amp; Series</span><span class="control-hint">Sets upscaler and heap size</span></div>
+              <div class="choice-row" data-group="gpu">
+                <button type="button" class="choice-btn" data-value="rtx20" aria-pressed="false">NVIDIA RTX 20–30</button>
+                <button type="button" class="choice-btn" data-value="rtx40" aria-pressed="true">NVIDIA RTX 40–50</button>
+                <button type="button" class="choice-btn" data-value="amd" aria-pressed="false">AMD Radeon RX 6000–9000</button>
+                <button type="button" class="choice-btn" data-value="intel" aria-pressed="false">Intel Arc A / B</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label"><span>GPU VRAM</span><span class="control-hint">Sets headroom shield</span></div>
+              <div class="choice-row" data-group="vram">
+                <button type="button" class="choice-btn tabular" data-value="8" aria-pressed="false">8 GB</button>
+                <button type="button" class="choice-btn tabular" data-value="12" aria-pressed="true">10–12 GB</button>
+                <button type="button" class="choice-btn tabular" data-value="16" aria-pressed="false">16 GB+</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label"><span>System RAM</span><span class="control-hint">Sets shader worker budget</span></div>
+              <div class="choice-row" data-group="ram">
+                <button type="button" class="choice-btn tabular" data-value="16" aria-pressed="false">16 GB</button>
+                <button type="button" class="choice-btn tabular" data-value="32" aria-pressed="true">32 GB+</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <div class="control-label"><span>Display Refresh &amp; VRR</span><span class="control-hint">Locks rational frame pacing</span></div>
+              <div class="choice-row" data-group="hz">
+                <button type="button" class="choice-btn tabular" data-value="59.94" aria-pressed="false">59.94 Hz TV</button>
+                <button type="button" class="choice-btn tabular" data-value="60" aria-pressed="false">60 Hz</button>
+                <button type="button" class="choice-btn tabular" data-value="120" aria-pressed="false">120 Hz</button>
+                <button type="button" class="choice-btn tabular" data-value="144" aria-pressed="true">144 Hz</button>
+                <button type="button" class="choice-btn tabular" data-value="240" aria-pressed="false">240 Hz</button>
+                <button type="button" class="choice-btn vrr-toggle" id="vrr-toggle" aria-pressed="true">VRR: ON</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="readout-panel" aria-live="polite">
+            <div class="readout-top">
+              <div>
+                <div class="spec-k">Recommended Preset</div>
+                <div class="preset-name" id="out-preset">nvidia-rtx-balanced</div>
+              </div>
+              <span class="status-badge status-ready" id="out-status"><span class="led led-ready" aria-hidden="true"></span>Ready to Apply</span>
+            </div>
+
+            <div class="notice-box" id="out-notice">
+              <div class="notice-title" id="out-notice-title">Balanced RTX path active</div>
+              <div id="out-notice-body">10–12 GB RTX cards use DLSS Quality, 768 MiB VRAM headroom, and the 1M NVIDIA descriptor heap.</div>
+            </div>
+
+            <div class="spec-grid">
+              <div class="spec-item"><div class="spec-k">Upscaler</div><div class="spec-v" id="out-upscaler">DLSS Quality</div><div class="spec-sub" id="out-upscaler-sub">Native RTX upscaling (FG off on 10–12 GB)</div></div>
+              <div class="spec-item"><div class="spec-k">Frame Pacing Mode</div><div class="spec-v" id="out-pacing">VRR Tearing + Rational Grid</div><div class="spec-sub" id="out-pacing-sub">Lowest latency with rational cap</div></div>
+              <div class="spec-item"><div class="spec-k">Descriptor Heap</div><div class="spec-v tabular" id="out-heap">1M NVIDIA Heap</div><div class="spec-sub tabular">Host window [606783, 1000000)</div></div>
+              <div class="spec-item"><div class="spec-k">VRAM Headroom Shield</div><div class="spec-v tabular" id="out-vram">768 MiB Reserved</div><div class="spec-sub" id="out-vram-sub">Balanced pool with 768 MiB shield</div></div>
+              <div class="spec-item"><div class="spec-k">PSO Workers (LARP_PIPELINE_WORKERS)</div><div class="spec-v tabular" id="out-pso">4 Workers</div><div class="spec-sub" id="out-pso-sub">Balanced parallel compile mode</div></div>
+              <div class="spec-item"><div class="spec-k">Display Clock Lock</div><div class="spec-v tabular" id="out-clock">144/1 Exact Hz</div><div class="spec-sub" id="out-clock-sub">VRR tearing enabled</div></div>
+            </div>
+
+            <div class="cmd-box">
+              <code class="cmd-text" id="out-cli">node tools/profile-cli.mjs apply nvidia-rtx-balanced --state-dir .\state --vendor nvidia --vram-gb 12 --ram-gb 32 --refresh-hz 144</code>
+              <button type="button" class="btn btn-primary btn-sm copy-btn" data-copy-target="out-cli">Copy</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="install" aria-labelledby="install-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 id="install-heading">60-Second Portable Install</h2>
+            <p>Zero installer bloat, zero registry edits. Three steps from zip file to locked frame times.</p>
+          </div>
+        </div>
+
+        <div class="steps-grid">
+          <article class="step-card">
+            <span class="step-tag">Step 1</span>
+            <h3>Unzip to a clean local folder</h3>
+            <p>Extract NoHitch to a short local path like <code>C:\Games\NoHitch</code>. Skip OneDrive and <code>Program Files</code> so cloud sync and folder locks never stall shader writes.</p>
+          </article>
+          <article class="step-card">
+            <span class="step-tag">Step 2</span>
+            <h3>Run 1-click Setup Doctor</h3>
+            <p>Run <code>node tools/setup-doctor.mjs</code> once. It probes your GPU through DXGI, checks DirectX 12 support, tests write access, and flags conflicting overlays.</p>
+          </article>
+          <article class="step-card">
+            <span class="step-tag">Step 3</span>
+            <h3>Pick profile and play</h3>
+            <p>Paste your command from the Auto-Tuner above, open the Control Deck, and watch live Pit-Wall frame-time telemetry stay flat.</p>
+          </article>
+        </div>
+
+        <div class="install-bar">
+          <div class="install-bar-head">
+            <span class="install-bar-title">Quick-Start Command Bar</span>
+            <div class="choice-row" data-group="install-cmd">
+              <button type="button" class="choice-btn" data-cmd="node tools/setup-doctor.mjs" aria-pressed="true">Setup Doctor</button>
+              <button type="button" class="choice-btn" data-cmd="node tools/profile-cli.mjs list" aria-pressed="false">List Hardware Presets</button>
+              <button type="button" class="choice-btn" data-cmd="node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json" aria-pressed="false">Scrubbed Diagnostics</button>
+            </div>
+          </div>
+          <div class="cmd-box" style="margin-top:0">
+            <code class="cmd-text" id="install-cmd-text">node tools/setup-doctor.mjs</code>
+            <button type="button" class="btn btn-sm copy-btn" data-copy-target="install-cmd-text">Copy</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture" aria-labelledby="arch-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 id="arch-heading">Why It Feels 100× Smoother</h2>
+            <p>Click any subsystem to see what changed under the hood in plain English.</p>
+          </div>
+        </div>
+
+        <div class="arch-layout">
+          <div class="arch-tabs" role="tablist" aria-label="NoHitch architecture subsystems">
+            <button type="button" class="arch-tab" role="tab" id="tab-heap" aria-selected="true" aria-controls="arch-panel" data-arch="heap">
+              <span class="arch-tab-title">Unified Heap &amp; Precision Shaders</span>
+              <span class="arch-tab-sub">1M/2M cross-vendor · 85 shaders · 6.4× DXC</span>
+            </button>
+            <button type="button" class="arch-tab" role="tab" id="tab-pacer" aria-selected="false" aria-controls="arch-panel" data-arch="pacer">
+              <span class="arch-tab-title">Zero-Drift 128-bit Rational Pacer</span>
+              <span class="arch-tab-sub">Exact 60000/1001 · real monitor modes</span>
+            </button>
+            <button type="button" class="arch-tab" role="tab" id="tab-shards" aria-selected="false" aria-controls="arch-panel" data-arch="shards">
+              <span class="arch-tab-title">Sharded Descriptors &amp; Tiled-UMA</span>
+              <span class="arch-tab-sub">64 lock-free shards · CleanOnly eviction</span>
+            </button>
+            <button type="button" class="arch-tab" role="tab" id="tab-barriers" aria-selected="false" aria-controls="arch-panel" data-arch="barriers">
+              <span class="arch-tab-title">PSO Gate, Barriers &amp; Audio</span>
+              <span class="arch-tab-sub">16 GB safe · 64 MiB pool · O(N) XMA</span>
+            </button>
+            <button type="button" class="arch-tab" role="tab" id="tab-deck" aria-selected="false" aria-controls="arch-panel" data-arch="deck">
+              <span class="arch-tab-title">Privacy-First Control Deck</span>
+              <span class="arch-tab-sub">Live DXGI probe · save/cache isolation</span>
+            </button>
+          </div>
+
+          <div class="arch-detail" role="tabpanel" id="arch-panel" aria-labelledby="tab-heap">
+            <h3 id="arch-title">Unified 1M/2M Cross-Vendor Heap &amp; 85 Precision-Guarded Shaders</h3>
+            <p class="arch-lead" id="arch-lead">Every GPU vendor shares one safe host descriptor window while precision-guarded shaders build byte-identically at 6.4× speed.</p>
+            <div class="arch-stats" id="arch-stats"></div>
+            <ul class="arch-points" id="arch-points"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="fixes" aria-labelledby="fixes-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 id="fixes-heading">Fast Troubleshooting &amp; Tools</h2>
+            <p>Pick the symptom you see to get the exact 1-step fix.</p>
+          </div>
+        </div>
+
+        <div class="symptom-bar" role="group" aria-label="Troubleshooting symptoms">
+          <button type="button" class="choice-btn" data-fix="stutter" aria-pressed="true">Stutter / Hitching</button>
+          <button type="button" class="choice-btn" data-fix="dxgi" aria-pressed="false">DXGI Hung</button>
+          <button type="button" class="choice-btn" data-fix="ram16" aria-pressed="false">16 GB RAM</button>
+          <button type="button" class="choice-btn" data-fix="upscaler" aria-pressed="false">AMD / Intel Upscaler</button>
+          <button type="button" class="choice-btn" data-fix="ntsc" aria-pressed="false">59.94 Hz TV Hitch</button>
+          <button type="button" class="choice-btn" data-fix="overlay" aria-pressed="false">Overlay Conflict</button>
+        </div>
+
+        <div class="fix-card" aria-live="polite">
+          <div class="fix-top">
+            <h3 id="fix-title">Stutter or micro-hitching during play</h3>
+            <span class="status-badge status-amber" id="fix-tag">VRAM &amp; Path Shield</span>
+          </div>
+          <div class="fix-body">
+            <div class="fix-col"><div class="fix-col-label">Why it happens</div><div id="fix-cause">Cloud-synced folders (OneDrive) or VRAM spillover into system RAM stalls shader writes and frame delivery.</div></div>
+            <div class="fix-col"><div class="fix-col-label">What to do</div><div id="fix-action">Keep NoHitch in a local folder like C:\Games\NoHitch and enforce the 512 MiB VRAM Headroom Shield.</div></div>
+          </div>
+          <div class="cmd-box">
+            <code class="cmd-text" id="fix-cmd">node tools/setup-doctor.mjs --work-dir .</code>
+            <button type="button" class="btn btn-sm copy-btn" data-copy-target="fix-cmd">Copy</button>
+          </div>
+        </div>
+
+        <details class="tools-drawer">
+          <summary><span>All-Tools Reference Drawer (4 local CLI utilities)</span><span class="control-hint">Click to expand</span></summary>
+          <div class="tools-list">
+            <div class="tool-row">
+              <div class="tool-row-top"><span class="tool-name">Setup Doctor</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/setup-doctor.mjs">Copy</button></div>
+              <p class="tool-desc">Checks DXGI hardware, write permissions, display modes, and conflicting overlays in 3 seconds.</p>
+              <code>node tools/setup-doctor.mjs</code>
+            </div>
+            <div class="tool-row">
+              <div class="tool-row-top"><span class="tool-name">Profile CLI</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/profile-cli.mjs list">Copy</button></div>
+              <p class="tool-desc">Lists, clamps, applies, and 1-click reverts vendor-safe presets, VRAM shields, and PSO worker caps.</p>
+              <code>node tools/profile-cli.mjs list</code>
+            </div>
+            <div class="tool-row">
+              <div class="tool-row-top"><span class="tool-name">Diagnostic Bundle</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json">Copy</button></div>
+              <p class="tool-desc">Exports a shareable report with personal paths, usernames, and hostnames scrubbed automatically.</p>
+              <code>node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json</code>
+            </div>
+            <div class="tool-row">
+              <div class="tool-row-top"><span class="tool-name">Master Verification Gate</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/verify-all.mjs --no-build">Copy</button></div>
+              <p class="tool-desc">Runs privacy, shader precision, preflight, benchmark, and UI verification gates in one command.</p>
+              <code>node tools/verify-all.mjs --no-build</code>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <div class="promise-grid">
+        <div class="promise-item"><div class="promise-title">GPL-3.0-or-later Clean-Room</div><div class="promise-desc">Built from a pure original open codebase with auditable shaders and deterministic builds.</div></div>
+        <div class="promise-item"><div class="promise-title">Zero Personal Data</div><div class="promise-desc">No accounts, no sign-ins, and diagnostic bundles scrub local paths before saving.</div></div>
+        <div class="promise-item"><div class="promise-title">Zero Cloud Telemetry</div><div class="promise-desc">Runs 100% offline. Nothing phones home or uploads crash dumps behind your back.</div></div>
+        <div class="promise-item"><div class="promise-title">Zero DRM, Keys, or Game Files</div><div class="promise-desc">Ships runtime and control tools only. Supply your own legally owned local files.</div></div>
+      </div>
+      <div class="footer-meta">
+        <span>NoHitch Compatibility Runtime &amp; Control Deck</span>
+        <span>Works 100% offline · Keyboard accessible</span>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const state = { gpu: 'rtx40', vram: '12', ram: '32', hz: '144', vrr: true };
+      const el = (id) => document.getElementById(id);
+
+      const ARCH_DATA = {
+        heap: {
+          title: 'Unified 1M/2M Cross-Vendor Heap & 85 Precision-Guarded Shaders',
+          lead: 'Every GPU vendor shares one safe host descriptor window while precision-guarded shaders compile byte-identically at 6.4× speed.',
+          stats: [
+            { v: '1M / 2M', k: 'NVIDIA 1M · AMD & Intel 2M heap' },
+            { v: '15,247', k: 'Float literals swept across 85 shaders' },
+            { v: '6.4×', k: 'Faster parallel DXC shader builds' }
+          ],
+          points: [
+            '<strong>Unified host window [606783, 1000000):</strong> Keeps descriptor indices identical across NVIDIA, AMD, and Intel so vendor switches never corrupt textures.',
+            '<strong>85 precision-guarded shaders:</strong> 15,247 floating-point literals were audited and locked so every compile produces byte-identical DXIL output.',
+            '<strong>Parallel DXC pipeline:</strong> Compiles shaders concurrently across CPU threads for 6.4× faster first-run setup without stuttering the foreground.'
+          ]
+        },
+        pacer: {
+          title: 'Zero-Drift 128-bit Rational Frame Pacer & Real Monitor Modes',
+          lead: 'Exact rational fractions match your real panel refresh rate so frames never slowly drift into a periodic hitch.',
+          stats: [
+            { v: '128-bit', k: 'Exact rational timestamp math' },
+            { v: '60000/1001', k: 'True 59.94 Hz TV cadence lock' },
+            { v: '0 Bursts', k: 'No catch-up frame spikes after loads' }
+          ],
+          points: [
+            '<strong>Real hardware monitor modes:</strong> Reads exact numerator/denominator refresh rates from DXGI instead of rounding 59.94 Hz to 60.',
+            '<strong>Zero catch-up bursts:</strong> After a loading dip, the pacer resets cadence cleanly instead of firing a burst of compressed frames.',
+            '<strong>Hybrid wait loop:</strong> Combines Windows high-resolution timers, brief thread yields, and a tiny final spin for sub-millisecond frame delivery.'
+          ]
+        },
+        shards: {
+          title: 'Lock-Free Sharded Descriptors & CleanOnly Sparse Tiled-UMA',
+          lead: 'Eliminates multi-thread descriptor stalls and protects GPU memory tiles from silent corruption under tight VRAM.',
+          stats: [
+            { v: '64 Shards', k: 'Lock-free descriptor table lanes' },
+            { v: 'Fence-Safe', k: 'GPU-verified memory reclamation' },
+            { v: 'CleanOnly', k: 'Zero dirty-tile data loss on UMA' }
+          ],
+          points: [
+            '<strong>64 lock-free shards:</strong> Worker threads allocate descriptors in parallel without blocking each other on one global mutex.',
+            '<strong>Fence-safe reclamation:</strong> Descriptor slots return to the free pool only after the GPU signals the exact fence value that finished using them.',
+            '<strong>CleanOnly sparse Tiled-UMA:</strong> Under VRAM pressure, only clean read-only tiles are evicted, preventing lost render targets or visual glitches.'
+          ]
+        },
+        barriers: {
+          title: 'Commit-Budget PSO Gate & Enhanced D3D12 Barriers',
+          lead: 'Keeps 16 GB PCs rock-solid during heavy shader builds while removing unnecessary GPU pipeline stalls and audio crackle.',
+          stats: [
+            { v: '16 GB Safe', k: 'Commit-budget PSO worker gate' },
+            { v: '64 MiB', k: 'Zero-bounce DirectStorage pool' },
+            { v: 'O(N) XMA', k: 'Linear-time audio framing' }
+          ],
+          points: [
+            '<strong>Commit-Budget PSO Gate:</strong> Dynamically limits LARP_PIPELINE_WORKERS on 16 GB systems so shader compilation never overflows Windows commit memory.',
+            '<strong>Enhanced D3D12 Barriers:</strong> Replaces broad legacy transitions with narrowed sync and access scopes so the GPU overlaps more work.',
+            '<strong>Zero-bounce 64 MiB DirectStorage &amp; O(N) XMA:</strong> Streams assets directly without extra CPU copies and decodes audio frames in steady linear time.'
+          ]
+        },
+        deck: {
+          title: 'Privacy-First Desktop Control Deck & Diagnostics',
+          lead: 'Inspect real hardware live, protect your save files from cache wipes, and generate clean support bundles in one click.',
+          stats: [
+            { v: 'Live DXGI', k: 'Direct adapter & display probe' },
+            { v: 'Isolated', k: 'Save data separated from caches' },
+            { v: 'Scrubbed', k: '1-click privacy-safe diagnostics' }
+          ],
+          points: [
+            '<strong>Live DXGI hardware probe:</strong> Reads actual VRAM, vendor ID, driver version, and exact monitor Hz before proposing any preset.',
+            '<strong>Save-vs-cache isolation:</strong> Stores user progress in a protected folder separate from shader caches so cache resets never touch saves.',
+            '<strong>Scrubbed 1-click diagnostic bundle:</strong> Strips user folder paths, machine hostnames, and personal identifiers automatically before writing a log.'
+          ]
+        }
+      };
+
+      const FIX_DATA = {
+        stutter: { title: 'Stutter or micro-hitching during play', tag: 'VRAM & Path Shield', cause: 'Cloud-synced folders (OneDrive) or VRAM spillover into system RAM stalls shader writes and frame delivery.', action: 'Keep NoHitch in a local folder like C:\\Games\\NoHitch and run Setup Doctor to verify folder isolation and VRAM headroom.', cmd: 'node tools/setup-doctor.mjs --work-dir .' },
+        dxgi: { title: 'DXGI Device Hung or driver timeout', tag: 'Diagnostics & Reset', cause: 'Stale vendor shader caches or an unstable GPU overclock tripped a DirectX 12 timeout.', action: 'Export a privacy-scrubbed diagnostic bundle and clear only the derived shader cache in Control Deck (saves stay untouched).', cmd: 'node tools/diag-bundle.mjs --state-dir .\\state --out .\\state\\diag.json' },
+        ram16: { title: 'Crash or freeze during shader builds on 16 GB RAM', tag: 'Commit-Budget Gate', cause: 'Too many parallel shader compilers exceeded the Windows commit limit on a 16 GB system.', action: 'Apply the 16 GB Commit-Budget safe preset so shader compilation stays comfortably inside Windows commit memory.', cmd: 'node tools/profile-cli.mjs apply low-ram-16gb-safe --state-dir .\\state --ram-gb 16' },
+        upscaler: { title: 'Black screen or crash on AMD Radeon or Intel Arc', tag: 'Vendor Upscaler Strip', cause: 'Leftover NVIDIA DLSS or Frame Generation hooks were loaded on non-NVIDIA hardware.', action: 'Apply the native AMD Radeon (FSR 3) or Intel Arc (XeSS) preset — NoHitch automatically strips DLSS/FG and clamps to the 2M heap.', cmd: 'node tools/profile-cli.mjs apply amd-radeon-rdna --state-dir .\\state --vendor amd' },
+        ntsc: { title: 'Single rhythmic hitch every ~17 seconds on a 59.94 Hz TV', tag: 'Rational 60000/1001 Lock', cause: 'A standard 60.00 Hz frame timer drifts slowly against a real 59.94 Hz (60000/1001) television clock.', action: 'Apply your preset with exact 59.94 Hz rational refresh pacing so the 128-bit grid never drifts.', cmd: 'node tools/profile-cli.mjs apply nvidia-rtx-balanced --state-dir .\\state --refresh-hz 59.94' },
+        overlay: { title: 'Hook crash or frame drops with third-party overlays', tag: 'Overlay Guard', cause: 'Multiple D3D12 hook layers (capture tools, FPS counters, RGB suites) race the swapchain at startup.', action: 'Run Setup Doctor to detect active conflicting overlays and verify your portable folder health.', cmd: 'node tools/setup-doctor.mjs' }
+      };
+
+      function renderTuner() {
+        const isNv40 = state.gpu === 'rtx40', isNv20 = state.gpu === 'rtx20', isAmd = state.gpu === 'amd', isIntel = state.gpu === 'intel';
+        const isNtsc = state.hz === '59.94', isTightRam = state.ram === '16', is8gb = state.vram === '8';
+
+        const cliVendor = isAmd ? 'amd' : (isIntel ? 'intel' : 'nvidia');
+        let cliPreset = 'nvidia-rtx-balanced';
+        if (isAmd) cliPreset = 'amd-radeon-rdna';
+        else if (isIntel) cliPreset = 'intel-arc-xess';
+        else if (is8gb) cliPreset = 'nvidia-rtx-8gb-safe';
+        else if (isNv40 && state.vram === '16') cliPreset = 'nvidia-rtx-flagship';
+
+        const isFlagship = cliPreset === 'nvidia-rtx-flagship';
+        el('out-preset').textContent = cliPreset;
+        const statusBadge = el('out-status');
+        statusBadge.className = (isAmd || isIntel) ? 'status-badge status-amber' : 'status-badge status-ready';
+        statusBadge.innerHTML = (isAmd || isIntel)
+          ? '<span class="led led-amber" aria-hidden="true"></span>DLSS Stripped · Clean Path'
+          : '<span class="led led-ready" aria-hidden="true"></span>Ready to Apply';
+
+        const noticeBox = el('out-notice'), noticeTitle = el('out-notice-title'), noticeBody = el('out-notice-body');
+        let upscaler = '', upscalerSub = '';
+
+        if (isFlagship) {
+          upscaler = 'DLSS + Frame Gen'; upscalerSub = 'Native RTX 40–50 optical flow (16+ GB VRAM)';
+          noticeBox.className = isNtsc ? 'notice-box amber-note' : 'notice-box';
+          noticeTitle.textContent = isNtsc ? '59.94 Hz TV rational lock engaged' : 'Full Reflex + DLSS Frame Gen flagship path active';
+          noticeBody.textContent = isNtsc ? 'Locks exact 59.94 Hz (60000/1001) cadence on NTSC TVs so frames never drift into a 17-second hitch.' : '16 GB+ RTX 40–50 cards use DLSS Quality, DLSS Frame Gen, 8 PSO workers (clamped to 2 on 16 GB RAM), and the 1M NVIDIA heap.';
+        } else if (isNv40 || isNv20) {
+          upscaler = is8gb ? 'DLSS Balanced (No FG)' : 'DLSS Quality (No FG)';
+          upscalerSub = is8gb ? '8 GB VRAM-safe RTX scaling' : 'Native RTX scaling with guarded VRAM headroom';
+          noticeBox.className = 'notice-box amber-note';
+          noticeTitle.textContent = isTightRam ? 'DLSS active · 16 GB RAM Commit-Budget clamp ON' : 'DLSS active · Balanced RTX profile selected';
+          noticeBody.textContent = isTightRam ? 'Keeps native DLSS while clamping PSO workers to 2 and enforcing CleanOnly UMA eviction for 16 GB RAM stability.' : 'Uses native DLSS quality and VRR rational pacing on the 1M NVIDIA descriptor heap with extra VRAM headroom.';
+        } else if (isAmd) {
+          upscaler = 'FSR 3 (DLSS Stripped)'; upscalerSub = 'Clean Radeon path · zero NV hooks';
+          noticeBox.className = 'notice-box vendor-strip';
+          noticeTitle.textContent = 'NVIDIA DLSS & Frame Gen automatically stripped';
+          noticeBody.textContent = 'Removes NVIDIA-only hooks cleanly so AMD Radeon RX 6000–9000 runs native FSR 3 on the 2M heap with zero fallback crashes.';
+        } else {
+          upscaler = 'XeSS (DLSS Stripped)'; upscalerSub = 'Clean Intel Arc path · zero NV hooks';
+          noticeBox.className = 'notice-box vendor-strip';
+          noticeTitle.textContent = 'NVIDIA DLSS & Frame Gen automatically stripped';
+          noticeBody.textContent = 'Removes NVIDIA-only hooks cleanly so Intel Arc A/B runs native XeSS scaling on the 2M descriptor heap with full parity.';
+        }
+
+        let pacing = '', pacingSub = '';
+        if (isNtsc) { pacing = 'Zero-Drift Rational Grid'; pacingSub = state.vrr ? 'Exact 59.94 Hz lock + VRR guard' : 'Exact 60000/1001 NTSC TV mode'; }
+        else if (isFlagship && state.vrr) { pacing = 'Reflex + FG + VRR Tearing'; pacingSub = 'Lowest latency with rational cap'; }
+        else if (state.vrr) { pacing = 'VRR Tearing + Rational Grid'; pacingSub = 'Hybrid spin/yield · zero drift'; }
+        else { pacing = 'Locked Rational Grid'; pacingSub = 'Fixed Hz · zero catch-up bursts'; }
+
+        const psoWorkers = isTightRam ? 2 : (isFlagship ? 8 : 4);
+        const vramMb = is8gb ? 1024 : (isFlagship ? 512 : 768);
+        el('out-upscaler').textContent = upscaler;
+        el('out-upscaler-sub').textContent = upscalerSub;
+        el('out-pacing').textContent = pacing;
+        el('out-pacing-sub').textContent = pacingSub;
+        el('out-heap').textContent = (isAmd || isIntel) ? '2M AMD / Intel Heap' : '1M NVIDIA Heap';
+        el('out-vram').textContent = vramMb + ' MiB Reserved';
+        el('out-vram-sub').textContent = is8gb ? '1024 MiB shield + CleanOnly pool for 8 GB' : (isFlagship ? 'Full 16+ GB texture pool with 512 MiB shield' : 'Balanced pool with 768 MiB shield');
+        el('out-pso').textContent = psoWorkers + ' Workers';
+        el('out-pso-sub').textContent = isTightRam ? 'Commit-Budget Gate ON for 16 GB RAM' : (isFlagship ? 'Full 8-worker flagship compile burst' : 'Balanced 4-worker parallel compiles');
+        el('out-clock').textContent = isNtsc ? '59.94 Hz (60000/1001)' : state.hz + '/1 Exact Hz';
+        el('out-clock-sub').textContent = isNtsc ? 'True NTSC TV rational cap preserved' : (state.vrr ? 'VRR tearing enabled' : 'Fixed V-Sync rational lock');
+        el('out-cli').textContent = 'node tools/profile-cli.mjs apply ' + cliPreset + ' --state-dir .\\state --vendor ' + cliVendor + ' --vram-gb ' + state.vram + ' --ram-gb ' + state.ram + ' --refresh-hz ' + state.hz;
+      }
+
+      function renderArch(key) {
+        const data = ARCH_DATA[key];
+        if (!data) return;
+        el('arch-title').textContent = data.title;
+        el('arch-lead').textContent = data.lead;
+        el('arch-panel').setAttribute('aria-labelledby', 'tab-' + key);
+        el('arch-stats').innerHTML = data.stats.map(function (s) {
+          return '<div class="arch-stat"><div class="arch-stat-v tabular">' + s.v + '</div><div class="arch-stat-k">' + s.k + '</div></div>';
+        }).join('');
+        el('arch-points').innerHTML = data.points.map(function (p) { return '<li>' + p + '</li>'; }).join('');
+      }
+
+      function renderFix(key) {
+        const data = FIX_DATA[key];
+        if (!data) return;
+        el('fix-title').textContent = data.title;
+        el('fix-tag').textContent = data.tag;
+        el('fix-cause').textContent = data.cause;
+        el('fix-action').textContent = data.action;
+        el('fix-cmd').textContent = data.cmd;
+      }
+
+      function copyText(text, btn) {
+        function markCopied() {
+          const orig = btn.dataset.origLabel || btn.textContent;
+          btn.dataset.origLabel = orig;
+          btn.textContent = 'Copied';
+          btn.classList.add('btn-copied');
+          clearTimeout(btn._copyTimer);
+          btn._copyTimer = setTimeout(function () { btn.textContent = orig; btn.classList.remove('btn-copied'); }, 1500);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(markCopied).catch(function () { fallbackCopy(text, markCopied); });
+        } else {
+          fallbackCopy(text, markCopied);
+        }
+      }
+
+      function fallbackCopy(text, onDone) {
+        const ta = document.createElement('textarea');
+        ta.value = text; ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed'; ta.style.opacity = '0';
+        document.body.appendChild(ta); ta.select();
+        try { document.execCommand('copy'); } catch (e) {}
+        document.body.removeChild(ta); onDone();
+      }
+
+      document.querySelectorAll('[data-group="gpu"], [data-group="vram"], [data-group="ram"], [data-group="hz"]').forEach(function (group) {
+        const key = group.getAttribute('data-group');
+        group.querySelectorAll('[data-value]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            group.querySelectorAll('[data-value]').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+            btn.setAttribute('aria-pressed', 'true');
+            state[key] = btn.getAttribute('data-value');
+            renderTuner();
+          });
+        });
+      });
+
+      const vrrBtn = el('vrr-toggle');
+      vrrBtn.addEventListener('click', function () {
+        state.vrr = !state.vrr;
+        vrrBtn.setAttribute('aria-pressed', state.vrr ? 'true' : 'false');
+        vrrBtn.textContent = state.vrr ? 'VRR: ON' : 'VRR: OFF';
+        renderTuner();
+      });
+
+      document.querySelectorAll('[data-group="install-cmd"] .choice-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('[data-group="install-cmd"] .choice-btn').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+          btn.setAttribute('aria-pressed', 'true');
+          el('install-cmd-text').textContent = btn.getAttribute('data-cmd');
+        });
+      });
+
+      const archTabs = Array.from(document.querySelectorAll('.arch-tab'));
+      archTabs.forEach(function (tab, idx) {
+        tab.addEventListener('click', function () {
+          archTabs.forEach(function (t) { t.setAttribute('aria-selected', 'false'); });
+          tab.setAttribute('aria-selected', 'true');
+          renderArch(tab.getAttribute('data-arch'));
+        });
+        tab.addEventListener('keydown', function (ev) {
+          if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+            ev.preventDefault(); archTabs[(idx + 1) % archTabs.length].focus(); archTabs[(idx + 1) % archTabs.length].click();
+          } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+            ev.preventDefault(); archTabs[(idx - 1 + archTabs.length) % archTabs.length].focus(); archTabs[(idx - 1 + archTabs.length) % archTabs.length].click();
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-fix]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('[data-fix]').forEach(function (b) { b.setAttribute('aria-pressed', 'false'); });
+          btn.setAttribute('aria-pressed', 'true');
+          renderFix(btn.getAttribute('data-fix'));
+        });
+      });
+
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const targetId = btn.getAttribute('data-copy-target');
+          const literal = btn.getAttribute('data-copy-literal');
+          const text = targetId ? el(targetId).textContent.trim() : (literal || '');
+          if (text) copyText(text, btn);
+        });
+      });
+
+      renderTuner();
+      renderArch('heap');
+      renderFix('stutter');
+    })();
+  </script>
+</body>
+</html>

@@ -902,6 +902,14 @@ pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
+/// Whether pipelines are being made in bulk with the title waiting for
+/// them: held at its menu ([`HOLD`]) or standing in [`wait_until_all_made`]
+/// ([`AT_PHASES`]). The blob writer runs at normal priority meanwhile
+/// (`super::blobs`), since the title has little else to do.
+pub(crate) fn bulk_building() -> bool {
+    HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed)
+}
+
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
@@ -1115,6 +1123,20 @@ impl Queue {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
     }
+
+    /// Whether [`Queue::pop`] would give a pipeline now; takes nothing a
+    /// title thread could still [`claim`]. Entries `pop` would pass over at
+    /// the fronts (claimed, or asked for since and queued again ahead) are let
+    /// go here as `pop` lets them go.
+    fn has_work(&mut self) -> bool {
+        while self.requested.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED) {
+            self.requested.pop_front();
+        }
+        while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
+            self.queued.pop_front();
+        }
+        !self.requested.is_empty() || !self.queued.is_empty()
+    }
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1143,14 +1165,51 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+/// A worker's next pipeline, with the compile slot it is made under and
+/// whether the worker waited for that slot.
+///
+/// The worker waits for work first, holding no slot ([`wait_for_work`]): a
+/// worker that held its slot while it slept on an empty queue counted as a
+/// compile, and with the slots held to fewer than the workers by a low commit
+/// headroom ([`compile_slots`]) the idle ones held every slot and the rest
+/// waited for one with nothing compiling. With work there it takes a slot,
+/// the pipeline still in the queue for a title thread to [`claim`]
+/// meanwhile, and then the pipeline ([`try_take`]); if one was claimed from
+/// under it, the slot goes back at once and the worker waits again.
+fn take_work<'g>(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    gate: &'g CompileGate,
+    slots: impl Fn() -> usize,
+) -> (CompileTicket<'g>, bool, Arc<Pending>) {
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        wait_for_work(queue, available);
+        if let Some(taken) = try_take(queue, gate, &slots) {
+            return taken;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Waits until the queue has a pipeline for a worker; pops nothing.
+fn wait_for_work(queue: &Mutex<Queue>, available: &Condvar) {
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+    while !held.has_work() {
+        held = available.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Takes a compile slot, then the next pipeline under it; `None`, with the
+/// slot given back, when there is none any more (a title thread claimed it,
+/// or another worker took it, while this one waited for its slot).
+fn try_take<'g>(
+    queue: &Mutex<Queue>,
+    gate: &'g CompileGate,
+    slots: impl Fn() -> usize,
+) -> Option<(CompileTicket<'g>, bool, Arc<Pending>)> {
+    let (ticket, waited) = gate.enter(slots);
+    let p = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    // (dropped here, the ticket frees its slot when there is no pipeline)
+    p.map(|p| (ticket, waited, p))
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -1165,11 +1224,163 @@ fn next() -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+///
+/// `LARP_PIPELINE_WORKERS=<n>` sets the count for the run, 1 to 24
+/// ([`workers_override`]).
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let workers = (logical * 3 / 4).clamp(2, 24);
-    tracing::info!(workers, "host pipeline workers: started");
+    let asked = workers_override(std::env::var("LARP_PIPELINE_WORKERS").ok().as_deref());
+    let workers = asked.unwrap_or((logical * 3 / 4).clamp(2, MOST_WORKERS));
+    let commit_gb = available_commit_bytes().map(|b| b as f64 / GIB as f64);
+    tracing::info!(
+        workers,
+        asked = asked.is_some(),
+        commit_headroom_gb = format_args!("{:.1}", commit_gb.unwrap_or(f64::NAN)),
+        "host pipeline workers: started (compiles at once held to one per GiB of commit headroom over 2 GiB)"
+    );
     workers
+}
+
+/// The most pipeline workers, and the most `LARP_PIPELINE_WORKERS` asks for.
+const MOST_WORKERS: usize = 24;
+
+/// The worker count `LARP_PIPELINE_WORKERS` asks for (`value`): a whole
+/// number, held to 1 to [`MOST_WORKERS`]; `None` when unset or not a number.
+pub(crate) fn workers_override(value: Option<&str>) -> Option<usize> {
+    value?.trim().parse::<usize>().ok().map(|n| n.clamp(1, MOST_WORKERS))
+}
+
+const GIB: u64 = 1 << 30;
+
+/// The commit headroom no pipeline compile may take: below this much the
+/// workers compile one at a time.
+const COMMIT_RESERVE: u64 = 2 * GIB;
+
+/// What the PC can still commit, in bytes (`GlobalMemoryStatusEx`'s
+/// `ullAvailPageFile`: the commit limit less the commit charge). A driver's
+/// compile commits hundreds of MB while it runs; with every worker
+/// compiling at once on a PC near its commit limit, a cold start took the
+/// charge to the limit, and the driver's allocations then fail
+/// (`E_OUTOFMEMORY`) or the system refuses to grow the pagefile.
+pub fn available_commit_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullAvailPageFile)
+}
+
+/// How many pipelines may compile at once with `avail_commit_bytes` of
+/// commit headroom: one per whole GiB above [`COMMIT_RESERVE`], at most
+/// `max_workers`, at least one (so the queue always moves).
+pub fn effective_compile_slots(max_workers: usize, avail_commit_bytes: u64) -> usize {
+    let above = avail_commit_bytes.saturating_sub(COMMIT_RESERVE) / GIB;
+    usize::try_from(above).unwrap_or(usize::MAX).min(max_workers).max(1)
+}
+
+/// Pipeline workers started ([`workers`]).
+pub(crate) fn workers_started() -> u64 {
+    WORKERS.load(Ordering::Relaxed)
+}
+
+/// The compile slots of `workers` started with `avail_commit_bytes` of
+/// commit headroom: [`effective_compile_slots`], 0 with no worker.
+pub(crate) fn compile_slots_of(workers: u64, avail_commit_bytes: u64) -> u64 {
+    if workers == 0 {
+        return 0;
+    }
+    let workers = usize::try_from(workers).unwrap_or(MOST_WORKERS);
+    effective_compile_slots(workers, avail_commit_bytes) as u64
+}
+
+/// The compile slots now: [`effective_compile_slots`] of the workers
+/// started and the commit headroom (all of them when it is not known).
+fn compile_slots() -> usize {
+    let workers = usize::try_from(WORKERS.load(Ordering::Relaxed)).unwrap_or(MOST_WORKERS).max(1);
+    let slots = available_commit_bytes().map_or(workers, |avail| effective_compile_slots(workers, avail));
+    if slots < workers && !THROTTLE_SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            slots,
+            workers,
+            commit_headroom_gb = format_args!(
+                "{:.1}",
+                available_commit_bytes().unwrap_or(0) as f64 / GIB as f64
+            ),
+            "host pipeline workers: the PC's commit headroom is low, fewer pipelines compile at once"
+        );
+    }
+    slots
+}
+
+/// Whether [`compile_slots`] has said it holds the workers back.
+static THROTTLE_SAID: AtomicBool = AtomicBool::new(false);
+/// Times a worker waited for a compile slot.
+static SLOT_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// A counting gate: at most a given number of holders at once, the number
+/// asked again at every turn (it follows the commit headroom).
+pub(crate) struct CompileGate {
+    busy: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// How often a waiter on [`CompileGate`] looks at the slots again when
+/// none is freed: the headroom may have grown.
+const GATE_RECHECK: Duration = Duration::from_millis(100);
+
+impl CompileGate {
+    pub(crate) const fn new() -> CompileGate {
+        CompileGate { busy: Mutex::new(0), freed: Condvar::new() }
+    }
+
+    /// Waits until fewer than `slots()` hold the gate (at least one may),
+    /// then holds it until the ticket is dropped. Whether it waited.
+    pub(crate) fn enter(&self, slots: impl Fn() -> usize) -> (CompileTicket<'_>, bool) {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited = false;
+        while *busy >= slots().max(1) {
+            waited = true;
+            busy = self.freed.wait_timeout(busy, GATE_RECHECK).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *busy += 1;
+        (CompileTicket(self), waited)
+    }
+
+    /// Holders now.
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> usize {
+        *self.busy.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A hold on a [`CompileGate`], let go when dropped.
+pub(crate) struct CompileTicket<'a>(&'a CompileGate);
+
+impl Drop for CompileTicket<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(|e| e.into_inner());
+        *busy -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The workers' gate: a worker takes a slot before it takes a pipeline
+/// from the queue, so a pipeline no slot is free for stays queued, where a
+/// title thread that waits for it can still [`claim`] it.
+static COMPILE_GATE: CompileGate = CompileGate::new();
+
+thread_local! {
+    /// Whether this thread is one of the pipeline workers ([`on_worker`]).
+    static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the calling thread is a pipeline worker: one that may wait for
+/// room in the blob writer's queue (`super::blobs`), where a title thread
+/// lets its blob go rather than stall.
+pub(crate) fn on_worker() -> bool {
+    ON_WORKER.get()
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -1178,10 +1389,15 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = worker_count();
+        // The count is there before the first worker runs: a worker's first
+        // compile slots ([`compile_slots`]) are of all the workers, not of the
+        // few started so far.
+        WORKERS.store(workers as u64, Ordering::Relaxed);
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(|| {
+                    ON_WORKER.set(true);
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.
                     unsafe {
@@ -1190,7 +1406,10 @@ fn workers() -> bool {
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
+                        let (_slot, waited, p) = take_work(&QUEUE, &AVAILABLE, &COMPILE_GATE, compile_slots);
+                        if waited {
+                            SLOT_WAITS.fetch_add(1, Ordering::Relaxed);
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
@@ -1202,9 +1421,9 @@ fn workers() -> bool {
                     }
                 });
             if let Err(e) = spawned {
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
             }
         }
@@ -1241,6 +1460,7 @@ fn say_drained() {
             short_wait_episodes = SHORT[0].load(Ordering::Relaxed),
             short_wait_episode_ms = SHORT[1].load(Ordering::Relaxed),
             watchdog_feeds = FEEDS.load(Ordering::Relaxed),
+            compile_slot_waits = SLOT_WAITS.load(Ordering::Relaxed),
             resident_gb = format_args!("{:.1}", crate::host::private_resident() as f64 / 1e9),
             workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             workers_making_s = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
@@ -1249,5 +1469,190 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_compile_slots_are_zero_without_workers() {
+        assert_eq!(compile_slots_of(0, u64::MAX), 0);
+        assert_eq!(compile_slots_of(12, u64::MAX), 12);
+        assert_eq!(compile_slots_of(12, 0), 1);
+        assert_eq!(compile_slots_of(12, 5 * GIB), 3);
+    }
+
+    #[test]
+    fn compile_slots_follow_commit_headroom() {
+        // At or under the 2 GiB reserve: one at a time.
+        assert_eq!(effective_compile_slots(15, 0), 1);
+        assert_eq!(effective_compile_slots(15, GIB), 1);
+        assert_eq!(effective_compile_slots(15, 2 * GIB), 1);
+        // A part of a GiB over the reserve is not a slot.
+        assert_eq!(effective_compile_slots(15, 3 * GIB - 1), 1);
+        assert_eq!(effective_compile_slots(15, 3 * GIB), 1);
+        assert_eq!(effective_compile_slots(15, 4 * GIB), 2);
+        assert_eq!(effective_compile_slots(15, 10 * GIB + GIB / 2), 8);
+        // Never more than the workers, never fewer than one.
+        assert_eq!(effective_compile_slots(15, 64 * GIB), 15);
+        assert_eq!(effective_compile_slots(24, u64::MAX), 24);
+        assert_eq!(effective_compile_slots(0, 64 * GIB), 1);
+    }
+
+    #[test]
+    fn pipeline_workers_override_is_clamped() {
+        assert_eq!(workers_override(None), None);
+        assert_eq!(workers_override(Some("")), None);
+        assert_eq!(workers_override(Some("many")), None);
+        assert_eq!(workers_override(Some("-3")), None);
+        assert_eq!(workers_override(Some("0")), Some(1));
+        assert_eq!(workers_override(Some("1")), Some(1));
+        assert_eq!(workers_override(Some(" 8 ")), Some(8));
+        assert_eq!(workers_override(Some("24")), Some(24));
+        assert_eq!(workers_override(Some("200")), Some(24));
+    }
+
+    #[test]
+    fn bulk_building_is_hold_or_phases() {
+        // The two flags are process-wide: this is the only test that sets them.
+        let (hold, phases) = (HOLD.load(Ordering::Relaxed), AT_PHASES.load(Ordering::Relaxed));
+        for (h, a, bulk) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
+            HOLD.store(h, Ordering::Relaxed);
+            AT_PHASES.store(a, Ordering::Relaxed);
+            assert_eq!(bulk_building(), bulk);
+        }
+        HOLD.store(hold, Ordering::Relaxed);
+        AT_PHASES.store(phases, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn worker_flag_is_per_thread() {
+        assert!(!on_worker());
+        std::thread::spawn(|| {
+            ON_WORKER.set(true);
+            assert!(on_worker());
+        })
+        .join()
+        .unwrap();
+        assert!(!on_worker());
+    }
+
+    #[test]
+    fn compile_gate_holds_to_its_slots() {
+        let gate = CompileGate::new();
+        let (a, waited) = gate.enter(|| 2);
+        assert!(!waited);
+        let (b, _) = gate.enter(|| 2);
+        assert_eq!(gate.busy(), 2);
+        let entered = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (_c, waited) = gate.enter(|| 2);
+                assert!(waited);
+                entered.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!entered.load(Ordering::SeqCst), "a third entered a gate of two slots");
+            drop(a);
+        });
+        assert!(entered.load(Ordering::SeqCst));
+        drop(b);
+        assert_eq!(gate.busy(), 0);
+    }
+
+    /// A pipeline with nothing to make it from: only its place in a queue is used.
+    fn queued_pipeline(queue: &Mutex<Queue>, available: &Condvar) -> Arc<Pending> {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let mut held = queue.lock().unwrap();
+        assert_eq!(held.push(&p, QUEUED), Some(true));
+        available.notify_one();
+        p
+    }
+
+    #[test]
+    fn idle_workers_hold_no_compile_slot_and_never_wait_for_one() {
+        // Four workers and one compile slot (a low commit headroom). Workers that
+        // took their slot before looking at the queue held it asleep on an empty
+        // queue: one held the only slot, three waited for it with nothing compiling.
+        const IDLE: usize = 4;
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let gate = CompileGate::new();
+        let slot_waits = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (idle_holders, mut taken) = std::thread::scope(|s| {
+            for _ in 0..IDLE {
+                let tx = tx.clone();
+                let (queue, available, gate, slot_waits) = (&queue, &available, &gate, &slot_waits);
+                s.spawn(move || {
+                    let (ticket, waited, p) = take_work(queue, available, gate, || 1);
+                    if waited {
+                        slot_waits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop(ticket);
+                    tx.send(p).unwrap();
+                });
+            }
+            drop(tx);
+            std::thread::sleep(Duration::from_millis(200));
+            let idle_holders = gate.busy();
+            // One pipeline at a time, each taken (and its slot freed) before the
+            // next is queued: no worker ever finds the one slot taken.
+            let mut taken = Vec::new();
+            for _ in 0..IDLE {
+                let p = queued_pipeline(&queue, &available);
+                let got = rx.recv().unwrap();
+                taken.push((Arc::ptr_eq(&p, &got), got.queue_state.load(Ordering::Relaxed)));
+            }
+            (idle_holders, taken)
+        });
+        assert_eq!(idle_holders, 0, "workers asleep on an empty queue held compile slots");
+        assert_eq!(slot_waits.load(Ordering::SeqCst), 0, "workers waited for a compile slot with nothing compiling");
+        taken.dedup();
+        assert_eq!(taken, [(true, MAKING)], "each worker took the pipeline just queued, as being made");
+        assert_eq!(gate.busy(), 0);
+    }
+
+    #[test]
+    fn a_worker_gives_its_slot_back_when_its_pipeline_was_claimed() {
+        let queue = Mutex::new(Queue::new());
+        let available = Condvar::new();
+        let gate = CompileGate::new();
+        let p = queued_pipeline(&queue, &available);
+        // The worker saw work, then a title thread claimed it (`claim`) before
+        // the worker had its slot.
+        wait_for_work(&queue, &available);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(try_take(&queue, &gate, || 1).is_none());
+        assert_eq!(gate.busy(), 0, "a slot kept for a pipeline the worker did not get");
+        // The claimed entry is passed over: the queue has no work for a worker.
+        assert!(!queue.lock().unwrap().has_work());
+        // A pipeline queued later is taken under a slot.
+        let q = queued_pipeline(&queue, &available);
+        let (ticket, waited, got) = take_work(&queue, &available, &gate, || 1);
+        assert!(Arc::ptr_eq(&q, &got) && !waited);
+        assert_eq!(gate.busy(), 1);
+        drop(ticket);
+        assert_eq!(gate.busy(), 0);
+    }
+
+    #[test]
+    fn compile_gate_lets_one_in_with_no_slots_and_follows_a_growing_count() {
+        let gate = CompileGate::new();
+        // Zero slots still lets one through: the queue always moves.
+        let (first, _) = gate.enter(|| 0);
+        // The count is asked again while waiting: when it grows, a waiter
+        // goes in without anyone leaving.
+        let slots = AtomicUsize::new(1);
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| gate.enter(|| slots.load(Ordering::SeqCst)).1);
+            std::thread::sleep(Duration::from_millis(50));
+            slots.store(2, Ordering::SeqCst);
+            assert!(waiter.join().unwrap());
+        });
+        drop(first);
+        assert_eq!(gate.busy(), 0);
     }
 }

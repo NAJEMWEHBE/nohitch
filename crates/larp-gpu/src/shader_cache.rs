@@ -45,7 +45,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
+/// end of the title's slots there and where they go on past the host's slots, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
@@ -71,6 +71,7 @@ fn build() -> &'static [u8; 32] {
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        hash.update(&larp_shader::emit::view_title_resume().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
@@ -128,12 +129,15 @@ fn translation(
 
 /// The cache entry's converter: the build, host wave mode, diagnostics mark,
 /// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
+/// translation out. `ran` tells a miss from a hit; `made` keeps the
+/// translation a miss made, which [`cached`] returns as it is once the entry
+/// is written, rather than read it back from disk and decode it again.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
     translate: F,
     ran: AtomicBool,
+    made: std::sync::Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
@@ -147,8 +151,12 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = larp_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+        let encoded = {
+            let _zone = larp_tracy::zone!("shader cache: encode");
+            encode(&shader)
+        };
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(encoded)
     }
 }
 
@@ -178,13 +186,22 @@ fn cached(
         id,
         translate,
         ran: AtomicBool::new(false),
+        made: std::sync::Mutex::new(None),
     };
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
+        // A miss: the translation just made and written, as it is.
+        if let Some(shader) = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+            return Ok(shader);
+        }
         let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
+            #[cfg(test)]
+            tests::DISK_READS.set(tests::DISK_READS.get() + 1);
             std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
         if let Some(shader) = read {
@@ -416,4 +433,93 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
     })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    thread_local! {
+        /// Entries [`cached`] read from disk on this thread.
+        pub(crate) static DISK_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: b"DXBC-not-really-but-bytes".to_vec(),
+            user_data: vec![UserData { index: 3, slot: 1, root: RootType::Constants, dword: 3 }],
+            samplers: vec![[1, 2, 3, 4]],
+            static_samplers: Vec::new(),
+            root_cbvs: vec![2],
+            root_srvs: Vec::new(),
+            root_uavs: vec![5],
+            root_indexed_views: Vec::new(),
+            half_views: vec![(1, 7)],
+            half_accesses: 4,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn cache() -> (Cache, PathBuf) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kerosene-shader-cache-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        (Cache::open(&dir).expect("a cache outside the repository"), dir)
+    }
+
+    #[test]
+    fn a_miss_returns_the_translation_without_reading_it_back() {
+        let (cache, dir) = cache();
+        let runs = AtomicUsize::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        let reads = DISK_READS.get();
+        let got = cached(&cache, "test.dxil", &[7; 32], false, false, &[0; 32], b"container", translate).unwrap();
+        assert_eq!(got, shader());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(DISK_READS.get(), reads, "a miss read its entry back from disk");
+        // The entry was still written: a second ask is a hit, read from disk and not
+        // translated, and gives the same shader.
+        let got = cached(&cache, "test.dxil", &[7; 32], false, false, &[0; 32], b"container", translate).unwrap();
+        assert_eq!(got, shader());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(DISK_READS.get(), reads + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_translation_is_an_error_and_writes_nothing() {
+        let (cache, dir) = cache();
+        let failed = cached(&cache, "test.dxil", &[1; 32], false, false, &[0; 32], b"c", |_: &[u8]| {
+            Err("no".to_owned())
+        });
+        assert!(failed.unwrap_err().contains("no"));
+        let written = walk_files(&dir);
+        assert_eq!(written, 0, "an entry was written for a failed translation");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_encoding_round_trips() {
+        assert_eq!(decode(&encode(&shader())), Some(shader()));
+    }
+
+    fn walk_files(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| if e.path().is_dir() { walk_files(&e.path()) } else { 1 })
+            .sum()
+    }
 }

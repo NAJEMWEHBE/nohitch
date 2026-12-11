@@ -520,7 +520,16 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let mut cur = object.open.load(Relaxed);
+    let seen = loop {
+        let Some(next) = cur.checked_sub(1) else {
+            break false;
+        };
+        match object.open.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            Ok(_) => break true,
+            Err(observed) => cur = observed,
+        }
+    };
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);

@@ -84,7 +84,7 @@ A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USE
   lie, and they are read as raw bytes (`table_cbv(e, row)` in the files here, `e` the dword unclamped, `row`
   the 16-byte row): with the top bit set, in the heap view (a raw view of the title's graphics heap in place,
   at the heap slot after the null slot that ends the title's slots, `larp_shader::emit::heap_view_slot`;
-  606,783 in a heap of 1,000,000 views) at the byte offset `e << 4`; otherwise at byte 0 of the raw view at
+  `NOHITCH_HEAP_VIEW_SLOT`, below) at the byte offset `e << 4`; otherwise at byte 0 of the raw view at
   heap slot `e`. A constant view the program picks from the heap by an index it computes is a constant buffer
   view at that slot, as before.
 - **A sampler table** keeps the title's descriptor order: the descriptor at byte `o` of the table is at
@@ -95,6 +95,21 @@ A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USE
 
 The heap has an end: index only what the console code would index (the translation clamps; a replacement
 that computes an index has no such clamp unless it writes one).
+
+### The host's slots: `nohitch_slots.hlsli`
+
+Every host view heap keeps the host's own slots in one window, the same numbers on NVIDIA's heap of
+1,000,000 views and on AMD's and Intel's of 2^21 (`crates/larp-gpu/src/descriptor/layout.rs`): the title's
+null slot 606,782, then the heap view at 606,783, the lists' single slots and the staged views, and the null
+slot 999,999 that ends them. On the larger heaps the title's slots go on from 1,000,000. A replacement takes
+these numbers by name, never as numbers: `#include "nohitch_slots.hlsli"` (the build writes it from
+`crates/larp-gpu/src/descriptor/slots.in.rs` and names its folder to dxc) gives `NOHITCH_HEAP_VIEW_SLOT`,
+`NOHITCH_NULL_SLOT`, `NOHITCH_TITLE_NULL_SLOT` and `NOHITCH_RESERVED_VIEW_SLOTS`. Clamp a list's slot to
+`NOHITCH_NULL_SLOT` (lists name no slot past it) and a computed index to `NOHITCH_TITLE_NULL_SLOT`, then
+`NOHITCH_NULL_SLOT`: such a replacement reads the same views on every host. The build notes the slots a
+replacement uses beside it (`<hash>.<stage>.slots`), and the layer refuses one whose note names a slot the
+host's heap does not keep. A test (`apps/larp/src/shaders.rs`, `no_magic_slot_literals`) fails on any of
+the three written in as a `u` number.
 
 A buffer in the view heap is viewed as the translation reads it, and must be read the same way:
 `ByteAddressBuffer` / `RWByteAddressBuffer` (raw) for every untyped access (dword loads, stores, atomics,
@@ -249,7 +264,7 @@ Some files here are the translation itself turned into HLSL (dxil-spirv, SPIRV-C
 `<hash>.compute.hlsl` and `<hash>.compute.views` for a program whose query sites the translator substitutes by
 host ray queries (an entry in `crates/larp-shader/src/emit/sites/table.rs`). Such a file reads the user data as
 the translation without the entry numbers it, so it is for a build whose table no longer has the entry. The
-heap's clamps and the heap view's slot in it are this host's (null slot 999,999). Its header comment is the
+heap's clamps and the heap view's slot in it are the host's, by name (`nohitch_slots.hlsli`). Its header comment is the
 reading of the sites, and each `TraceRayInline` is marked with its site. In some, each waterfall loop of the
 translation over the wave's textures (the console compiler's loop that serves one texture a pass, by
 `v_readfirstlane`) is one read of the lane's own texture.

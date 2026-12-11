@@ -188,16 +188,33 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
         .map(|most| most_now(generator, most))
 }
 
-/// The most frames DLSS generates to one of the title's as Streamline last
-/// said with its frame generation on (0: not said yet). [`prepare`] asks
-/// before the swap chain is made, when Streamline may not know.
+/// The most frames DLSS generates to one of the title's, the most
+/// Streamline has said with its frame generation on (0: not said yet).
+/// [`prepare`] asks before the swap chain is made, when Streamline may not
+/// know. It only rises ([`note_dlss_most`]): Streamline says 1 for a
+/// present now and then (a reset, a resize), and taken as said that cut a
+/// 4x session to 2x for the rest of the run.
 static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 
+/// Streamline said DLSS generates at most `most` frames to one of the
+/// title's: kept when it is more than any said before.
+fn note_dlss_most(most: u32) {
+    DLSS_MOST.fetch_max(most, Relaxed);
+}
+
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
-/// Streamline has said since.
+/// Streamline has said since ([`most_for`]).
 fn most_now(generator: Generator, offered: u32) -> u32 {
-    match (generator, DLSS_MOST.load(Relaxed)) {
-        (Generator::Dlss, said) if said != 0 => said.min(MOST_GENERATED),
+    most_for(generator, offered, DLSS_MOST.load(Relaxed))
+}
+
+/// The most frames `generator` generates to one of the title's: `offered`
+/// (what [`prepare`] found), and for DLSS the most Streamline has `said`
+/// since (0: nothing) when that is more. For DLSS never under `offered`
+/// and never over [`MOST_GENERATED`]; any other generator's is `offered`.
+fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
+    match generator {
+        Generator::Dlss => offered.max(said).min(MOST_GENERATED),
         _ => offered,
     }
 }
@@ -970,9 +987,14 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        // Our swap chain, whose current buffer a list on the queue writes; as
+        // the gate allows (a test while occluded, none once the window is
+        // gone or the device lost).
+        // Only real presents are counted; a skipped one or an occluded test
+        // (which backs off itself) is not.
+        if crate::host::present_now(&self.swap_chain) {
+            PRESENTED.fetch_add(1, Relaxed);
+        }
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -993,13 +1015,9 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
+    /// never signals), on an event the fence sets rather than by polling.
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        wait_fence(&self.fence, self.sent, Duration::from_secs(2));
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1634,8 +1652,8 @@ fn streamline_frame(
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
-        // What the menu offers and a count asked for is held to.
-        DLSS_MOST.store(most, Relaxed);
+        // What the menu offers and a count asked for is held to (the most said yet).
+        note_dlss_most(most);
         static STATUS: AtomicU32 = AtomicU32::new(0);
         if STATUS.swap(status, Relaxed) != status {
             tracing::warn!(
@@ -1703,6 +1721,85 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
+/// A thread's own auto-reset event for [`wait_fence`], made at its first
+/// wait and closed when the thread ends.
+struct FenceEvent(Option<windows::Win32::Foundation::HANDLE>);
+
+impl Drop for FenceEvent {
+    fn drop(&mut self) {
+        if let Some(event) = self.0 {
+            // SAFETY: our own handle, closed once.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+        }
+    }
+}
+
+thread_local! {
+    // SAFETY (of the call): a plain unnamed auto-reset event.
+    static FENCE_EVENT: FenceEvent =
+        FenceEvent(unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok());
+}
+
+/// Waits until `fence` reaches `value`, or `timeout` has passed: blocked on
+/// an event the fence sets (`SetEventOnCompletion`), never polling. Where
+/// no event could be made the thread sleeps a millisecond at a time on its
+/// high-resolution timer (`crate::frame::sleep_until`). True if reached (a
+/// removed device's fence reads as reached).
+fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> bool {
+    let until = Instant::now() + timeout;
+    loop {
+        // SAFETY: a live fence; a plain query.
+        if unsafe { fence.GetCompletedValue() } >= value {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        let left = until - now;
+        let waited = FENCE_EVENT.with(|e| {
+            let event = e.0?;
+            // SAFETY: our thread's event; the fence sets it at `value` (an
+            // earlier wait's late setting only wakes this loop once more).
+            unsafe {
+                fence.SetEventOnCompletion(value, event).ok()?;
+                let ms = left.as_millis().clamp(1, u128::from(u32::MAX - 1)) as u32;
+                windows::Win32::System::Threading::WaitForSingleObject(event, ms);
+            }
+            Some(())
+        });
+        if waited.is_none() {
+            crate::frame::sleep_until((now + Duration::from_millis(1)).min(until));
+        }
+    }
+}
+
+/// How close to a picture's time the pacer stops waiting on its condition
+/// (whose time-outs are as coarse as the system's timer) and sleeps on the
+/// high-resolution timer instead, without the lock.
+const PRECISE_TAIL: Duration = Duration::from_millis(2);
+
+/// What the pacer does next for a picture due `at`, at `now` ([`pacer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PacerStep {
+    /// Its time has come: show it.
+    Show,
+    /// Wait on the condition (a new picture may come first) for this long.
+    Wait(Duration),
+    /// Within [`PRECISE_TAIL`]: sleep to its time on the precise timer.
+    Precise,
+}
+
+fn pacer_step(at: Instant, now: Instant) -> PacerStep {
+    if at <= now {
+        PacerStep::Show
+    } else if at - now > PRECISE_TAIL {
+        PacerStep::Wait(at - now - PRECISE_TAIL)
+    } else {
+        PacerStep::Precise
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -1713,9 +1810,16 @@ fn pacer() {
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
-                let now = Instant::now();
-                if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                let step = pacer_step(at, Instant::now());
+                if let PacerStep::Wait(coarse) = step {
+                    WAITING.wait_timeout(presenting, coarse).unwrap_or_else(|e| e.into_inner()).0
+                } else if step == PacerStep::Precise {
+                    // Not held while sleeping: the title's present may come
+                    // (and catch up with this picture) meanwhile; the loop
+                    // looks again at what waits once the lock is back.
+                    drop(presenting);
+                    crate::frame::sleep_until(at);
+                    held(&PRESENTING)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown)) = p.waiting.pop_front()
@@ -1771,4 +1875,100 @@ pub(crate) fn report(frames: f64) {
         FEATURES.load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transient_one_never_downgrades_an_offered_session() {
+        // Offered 4x (3 generated), Streamline then says 1 for a present.
+        assert_eq!(most_for(Generator::Dlss, 3, 1), 3);
+        // Nothing said yet: the offer.
+        assert_eq!(most_for(Generator::Dlss, 3, 0), 3);
+        assert_eq!(most_for(Generator::Dlss, 1, 0), 1);
+    }
+
+    #[test]
+    fn streamline_saying_more_raises_the_offer_up_to_the_most() {
+        // Found before the swap chain (Streamline did not know yet: 1), said 3 since.
+        assert_eq!(most_for(Generator::Dlss, 1, 3), 3);
+        assert_eq!(most_for(Generator::Dlss, 1, 2), 2);
+        // Never past the layer's most.
+        assert_eq!(most_for(Generator::Dlss, 1, 7), MOST_GENERATED);
+        assert_eq!(most_for(Generator::Dlss, 9, 0), MOST_GENERATED);
+    }
+
+    #[test]
+    fn fsr_takes_its_offer_whatever_streamline_says() {
+        assert_eq!(most_for(Generator::Fsr, 1, 3), 1);
+        assert_eq!(most_for(Generator::Fsr, 2, 0), 2);
+    }
+
+    #[test]
+    fn the_pacer_waits_coarse_then_precise_then_shows() {
+        let now = Instant::now();
+        assert_eq!(pacer_step(now, now), PacerStep::Show);
+        assert_eq!(pacer_step(now, now + Duration::from_millis(1)), PacerStep::Show);
+        assert_eq!(pacer_step(now + Duration::from_millis(10), now), PacerStep::Wait(Duration::from_millis(8)));
+        assert_eq!(pacer_step(now + PRECISE_TAIL, now), PacerStep::Precise);
+        assert_eq!(pacer_step(now + Duration::from_micros(300), now), PacerStep::Precise);
+    }
+
+    /// A host device for the fence tests, or `None` on a PC without a D3D12
+    /// card (the tests then have nothing to check).
+    fn test_device() -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> {
+        let mut device = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe {
+            windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+                &mut device,
+            )
+        }
+        .ok()?;
+        device
+    }
+
+    #[test]
+    fn wait_fence_wakes_on_the_signal_not_a_poll() {
+        let Some(device) = test_device() else { return };
+        // SAFETY: plain fence creation.
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        // Reached already: at once.
+        let t = Instant::now();
+        assert!(wait_fence(&fence, 0, Duration::from_secs(2)));
+        assert!(t.elapsed() < Duration::from_millis(50));
+        // Signalled from another thread after 30 ms.
+        let signaller = fence.clone();
+        let t = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            // SAFETY: a CPU-side signal of a live fence.
+            unsafe { signaller.Signal(1) }.unwrap();
+        });
+        assert!(wait_fence(&fence, 1, Duration::from_secs(2)));
+        let took = t.elapsed();
+        thread.join().unwrap();
+        assert!(took >= Duration::from_millis(25), "{took:?}");
+        assert!(took < Duration::from_millis(1_000), "{took:?}");
+        // Never signalled: bounded by the time-out.
+        let t = Instant::now();
+        assert!(!wait_fence(&fence, 2, Duration::from_millis(60)));
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(60) && took < Duration::from_millis(1_000), "{took:?}");
+    }
+
+    #[test]
+    fn dlss_most_only_rises() {
+        // The one test that touches the process-wide figure.
+        note_dlss_most(3);
+        note_dlss_most(1);
+        assert_eq!(DLSS_MOST.load(Relaxed), 3);
+        assert_eq!(most_now(Generator::Dlss, 3), 3);
+        note_dlss_most(0);
+        assert_eq!(most_now(Generator::Dlss, 1), 3);
+    }
 }

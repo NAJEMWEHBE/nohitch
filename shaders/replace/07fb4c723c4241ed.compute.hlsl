@@ -70,14 +70,15 @@
 //   translation's, and whether the host fuses it is the driver's.
 // - the targets are written as the translation types them, RWTexture2D<float4>, the word as the bits of x:
 //   that the bits reach the R16_UINT texel unchanged rests on the format of the host's view.
+#include "nohitch_slots.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
-static const uint NULL_SLOT = 999999u;
-static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint NULL_SLOT = NOHITCH_NULL_SLOT;
+static const uint HEAP_VIEW_SLOT = NOHITCH_HEAP_VIEW_SLOT;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 

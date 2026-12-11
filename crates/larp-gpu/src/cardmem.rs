@@ -139,24 +139,28 @@ const RESERVE_MOST: u64 = 1 << 30;
 const HELD: Duration = Duration::from_millis(50);
 
 /// The last look at the system: the frame and the time of it, what it
-/// gave, and the bytes of the streamed textures' heaps then.
+/// gave, and the bytes of the streamed textures' heaps then; and the bytes
+/// of title memory copies placed in the card's memory since
+/// ([`may_place`]), under the same lock as the figures they add to, so a
+/// new look and a placement never interleave (a placement counted against
+/// the old figures and then lost by the new look's reset).
 struct Look {
     frame: u64,
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+/// The look of this frame, under its lock: the system is asked at the first
+/// call of a frame (and after [`HELD`] where none begins).
+fn looked() -> std::sync::MutexGuard<'static, Look> {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return l;
     }
     let asked = ASKED.load(Relaxed);
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
@@ -165,12 +169,19 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
+    l
+}
+
+/// The figures of this frame and the streamed textures' heaps' bytes at the
+/// look that gave them ([`looked`]). `None`: the system reports none.
+fn look() -> (Option<Figures>, u64) {
+    let l = looked();
     (l.figures, l.heaps)
 }
 
@@ -235,17 +246,49 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// under the placement cap ([`placement_cap`]: four fifths of the budget,
+/// less [`UPSCALER_ROOM`] on a small card with frame generation on).
+/// Copies are made as the world loads, before its textures and targets are
+/// on the card: the fifth is theirs. With no figures, it may. What was
+/// allowed since the frame's look is counted with the use: a load makes
+/// many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    // Asked before the look's lock: frame generation's state is read under
+    // locks of its own.
+    let fg_on = crate::dlssfg::generated_each() > 0;
+    let mut l = looked();
+    let Some(f) = l.figures else { return true };
+    let may = bytes <= placement_room_since(&f, l.placed, fg_on);
     if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+        l.placed += bytes;
     }
     may
+}
+
+/// What frame generation and the upscaler hold in the card's memory beside
+/// the title's on a card whose budget is under [`SMALL_CARD`]: their
+/// history and generated frames' targets at 4K (about 400 to 500 MB with
+/// DLSS-G). Kept free of title copies there, where four fifths of the
+/// budget left them no room and the device was removed at the first
+/// generated frame.
+pub(crate) const UPSCALER_ROOM: u64 = 512 << 20;
+
+/// The budget under which [`UPSCALER_ROOM`] is kept: 10 GiB.
+const SMALL_CARD: u64 = 10 << 30;
+
+/// The most of the card's memory in use, title copies included, under which
+/// a copy may be placed: four fifths of `budget`, less [`UPSCALER_ROOM`]
+/// when frame generation is on (`fg_on`) and the budget is under
+/// [`SMALL_CARD`].
+pub(crate) fn placement_cap(budget: u64, fg_on: bool) -> u64 {
+    let cap = budget / 10 * 8;
+    if fg_on && budget < SMALL_CARD { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+/// The bytes that may still be placed with `figures` and `placed` bytes
+/// placed since their look ([`placement_cap`]).
+pub(crate) fn placement_room_since(figures: &Figures, placed: u64, fg_on: bool) -> u64 {
+    placement_cap(figures.budget, fg_on).saturating_sub(figures.used.saturating_add(placed))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -274,9 +317,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -351,4 +391,55 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    fn figures(budget: u64, used: u64) -> Figures {
+        Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn an_8_gb_card_keeps_upscaler_room_with_frame_generation() {
+        let budget = 8 * GIB;
+        assert_eq!(placement_cap(budget, false), budget / 10 * 8);
+        assert_eq!(placement_cap(budget, true), budget / 10 * 8 - UPSCALER_ROOM);
+        let f = figures(budget, 5 * GIB);
+        let without = placement_room_since(&f, 0, false);
+        let with = placement_room_since(&f, 0, true);
+        assert_eq!(without - with, 512 * MIB);
+        // Placed since the look counts as in use.
+        assert_eq!(placement_room_since(&f, 100 * MIB, true), with - 100 * MIB);
+    }
+
+    #[test]
+    fn a_10_gb_card_keeps_upscaler_room_but_a_10_gib_budget_does_not() {
+        // A card of 10 GB has a system budget of about 9 GiB: under 10 GiB.
+        let card_10gb = 9_200 * MIB;
+        assert_eq!(placement_cap(card_10gb, true), card_10gb / 10 * 8 - UPSCALER_ROOM);
+        // A budget of 10 GiB or more is left as it was.
+        assert_eq!(placement_cap(10 * GIB, true), 10 * GIB / 10 * 8);
+        assert_eq!(placement_cap(10 * GIB, false), 10 * GIB / 10 * 8);
+    }
+
+    #[test]
+    fn a_16_gb_card_is_unchanged_by_frame_generation() {
+        let budget = 15 * GIB + 512 * MIB;
+        assert_eq!(placement_cap(budget, true), placement_cap(budget, false));
+        let f = figures(budget, 4 * GIB);
+        assert_eq!(placement_room_since(&f, 0, true), budget / 10 * 8 - 4 * GIB);
+    }
+
+    #[test]
+    fn placement_room_never_underflows() {
+        // In use past the cap, and a budget smaller than the room kept.
+        assert_eq!(placement_room_since(&figures(8 * GIB, 8 * GIB), 0, true), 0);
+        assert_eq!(placement_room_since(&figures(8 * GIB, 0), u64::MAX, false), 0);
+        assert_eq!(placement_cap(256 * MIB, true), 0);
+    }
 }

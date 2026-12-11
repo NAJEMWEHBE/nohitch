@@ -23,9 +23,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
@@ -349,8 +349,378 @@ const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
+/// Cap on total pooled staging buffer memory (64 MiB).
+const STAGING_POOL_CAP: usize = 64 << 20;
+/// Smallest power-of-two staging bucket (4 KiB).
+const MIN_BUCKET_SHIFT: u32 = 12;
+const MIN_BUCKET_SIZE: usize = 1 << MIN_BUCKET_SHIFT;
+/// Largest power-of-two staging bucket (64 MiB).
+const MAX_BUCKET_SHIFT: u32 = 26;
+const NUM_BUCKETS: usize = (MAX_BUCKET_SHIFT - MIN_BUCKET_SHIFT + 1) as usize;
+
+struct StagingPoolInner {
+    buckets: [Vec<Vec<u8>>; NUM_BUCKETS],
+    total_bytes: usize,
+}
+
+/// Bounded power-of-two staging buffer recycler.
+///
+/// Buffers are kept initialized at their full bucket size so subsequent reads
+/// reuse them without heap allocation or re-zeroing. Total pooled memory is
+/// strictly capped at `cap` bytes.
+struct StagingPool {
+    cap: usize,
+    inner: Mutex<StagingPoolInner>,
+}
+
+static STAGING_POOL: StagingPool = StagingPool::new(STAGING_POOL_CAP);
+
+impl StagingPool {
+    const fn new(cap: usize) -> Self {
+        StagingPool {
+            cap,
+            inner: Mutex::new(StagingPoolInner {
+                buckets: [const { Vec::new() }; NUM_BUCKETS],
+                total_bytes: 0,
+            }),
+        }
+    }
+
+    #[inline]
+    fn bucket_index(cap: usize) -> Option<usize> {
+        if !(MIN_BUCKET_SIZE..=(1 << MAX_BUCKET_SHIFT)).contains(&cap) || !cap.is_power_of_two() {
+            return None;
+        }
+        Some((cap.trailing_zeros() - MIN_BUCKET_SHIFT) as usize)
+    }
+
+    /// Acquires a staging buffer with logical length `size`.
+    fn acquire(&self, size: usize) -> StagingBuf<'_> {
+        if size == 0 {
+            return StagingBuf {
+                pool: self,
+                buf: Vec::new(),
+                len: 0,
+            };
+        }
+        if let Some(bucket_cap) = size.max(MIN_BUCKET_SIZE).checked_next_power_of_two()
+            && bucket_cap <= self.cap
+            && let Some(idx) = Self::bucket_index(bucket_cap)
+        {
+            let recycled = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let popped = inner.buckets[idx].pop();
+                if let Some(ref v) = popped {
+                    inner.total_bytes = inner.total_bytes.saturating_sub(v.capacity());
+                }
+                popped
+            };
+            let buf = recycled.unwrap_or_else(|| vec![0u8; bucket_cap]);
+            return StagingBuf {
+                pool: self,
+                buf,
+                len: size,
+            };
+        }
+        StagingBuf {
+            pool: self,
+            buf: vec![0u8; size],
+            len: size,
+        }
+    }
+
+    fn release(&self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        let bucket_len = buf.len();
+        let Some(idx) = Self::bucket_index(bucket_len) else {
+            return;
+        };
+        if cap == 0 || cap > self.cap {
+            return;
+        }
+        let mut rejected = None;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner
+                .total_bytes
+                .checked_add(cap)
+                .is_some_and(|total| total <= self.cap)
+            {
+                inner.total_bytes += cap;
+                inner.buckets[idx].push(buf);
+            } else {
+                rejected = Some(buf);
+            }
+        }
+        // Drop any buffer over cap outside the pool lock.
+        drop(rejected);
+    }
+
+    #[cfg(test)]
+    fn pooled_bytes(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).total_bytes
+    }
+}
+
+/// RAII handle to a buffer checked out from [`StagingPool`].
+struct StagingBuf<'a> {
+    pool: &'a StagingPool,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl StagingBuf<'_> {
+    fn truncate(&mut self, new_len: usize) {
+        self.len = self.len.min(new_len);
+    }
+}
+
+impl Deref for StagingBuf<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl DerefMut for StagingBuf<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+impl Drop for StagingBuf<'_> {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.release(buf);
+    }
+}
+
+/// Source bytes for a compressed request: borrowed directly from title memory
+/// or backed by a pooled staging buffer.
+enum SourceBuf {
+    Borrowed(&'static [u8]),
+    Pooled(StagingBuf<'static>),
+}
+
+impl Deref for SourceBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            SourceBuf::Borrowed(s) => s,
+            SourceBuf::Pooled(b) => b,
+        }
+    }
+}
+
+/// Augmented AVL interval tree over half-open address ranges `[start, end)`.
+///
+/// Supports O(log N) worst-case insertion, deletion (with duplicate counts),
+/// and overlap queries regardless of interval nesting.
+#[derive(Default)]
+struct IntervalIndex {
+    root: Option<Box<IntervalNode>>,
+    len: usize,
+}
+
+struct IntervalNode {
+    start: usize,
+    end: usize,
+    count: usize,
+    max_end: usize,
+    height: u8,
+    left: Option<Box<IntervalNode>>,
+    right: Option<Box<IntervalNode>>,
+}
+
+impl IntervalNode {
+    fn new(start: usize, end: usize) -> Box<Self> {
+        Box::new(IntervalNode {
+            start,
+            end,
+            count: 1,
+            max_end: end,
+            height: 1,
+            left: None,
+            right: None,
+        })
+    }
+
+    fn height_of(node: &Option<Box<Self>>) -> i32 {
+        node.as_ref().map_or(0, |n| i32::from(n.height))
+    }
+
+    fn update(&mut self) {
+        let lh = self.left.as_ref().map_or(0, |n| n.height);
+        let rh = self.right.as_ref().map_or(0, |n| n.height);
+        self.height = 1 + lh.max(rh);
+        let mut m = self.end;
+        if let Some(l) = &self.left {
+            m = m.max(l.max_end);
+        }
+        if let Some(r) = &self.right {
+            m = m.max(r.max_end);
+        }
+        self.max_end = m;
+    }
+
+    fn balance_factor(&self) -> i32 {
+        Self::height_of(&self.left) - Self::height_of(&self.right)
+    }
+
+    fn rotate_right(mut y: Box<Self>) -> Box<Self> {
+        let mut x = y.left.take().expect("rotate_right requires left child");
+        y.left = x.right.take();
+        y.update();
+        x.right = Some(y);
+        x.update();
+        x
+    }
+
+    fn rotate_left(mut x: Box<Self>) -> Box<Self> {
+        let mut y = x.right.take().expect("rotate_left requires right child");
+        x.right = y.left.take();
+        x.update();
+        y.left = Some(x);
+        y.update();
+        y
+    }
+
+    fn rebalance(mut node: Box<Self>) -> Box<Self> {
+        node.update();
+        let bf = node.balance_factor();
+        if bf > 1 {
+            if node.left.as_ref().is_some_and(|l| l.balance_factor() < 0) {
+                let left = node.left.take().unwrap();
+                node.left = Some(Self::rotate_left(left));
+            }
+            return Self::rotate_right(node);
+        }
+        if bf < -1 {
+            if node.right.as_ref().is_some_and(|r| r.balance_factor() > 0) {
+                let right = node.right.take().unwrap();
+                node.right = Some(Self::rotate_right(right));
+            }
+            return Self::rotate_left(node);
+        }
+        node
+    }
+
+    fn insert(node: Option<Box<Self>>, start: usize, end: usize) -> Box<Self> {
+        let Some(mut node) = node else {
+            return Self::new(start, end);
+        };
+        match (start, end).cmp(&(node.start, node.end)) {
+            std::cmp::Ordering::Equal => {
+                node.count += 1;
+                node
+            }
+            std::cmp::Ordering::Less => {
+                node.left = Some(Self::insert(node.left.take(), start, end));
+                Self::rebalance(node)
+            }
+            std::cmp::Ordering::Greater => {
+                node.right = Some(Self::insert(node.right.take(), start, end));
+                Self::rebalance(node)
+            }
+        }
+    }
+
+    fn take_min(mut node: Box<Self>) -> (Box<Self>, Option<Box<Self>>) {
+        if let Some(left) = node.left.take() {
+            let (min, new_left) = Self::take_min(left);
+            node.left = new_left;
+            (min, Some(Self::rebalance(node)))
+        } else {
+            let right = node.right.take();
+            (node, right)
+        }
+    }
+
+    fn remove(
+        node: Option<Box<Self>>,
+        start: usize,
+        end: usize,
+        removed: &mut bool,
+    ) -> Option<Box<Self>> {
+        let mut node = node?;
+        match (start, end).cmp(&(node.start, node.end)) {
+            std::cmp::Ordering::Less => {
+                node.left = Self::remove(node.left.take(), start, end, removed);
+                Some(Self::rebalance(node))
+            }
+            std::cmp::Ordering::Greater => {
+                node.right = Self::remove(node.right.take(), start, end, removed);
+                Some(Self::rebalance(node))
+            }
+            std::cmp::Ordering::Equal => {
+                *removed = true;
+                if node.count > 1 {
+                    node.count -= 1;
+                    return Some(node);
+                }
+                match (node.left.take(), node.right.take()) {
+                    (None, r) => r,
+                    (l, None) => l,
+                    (Some(l), Some(r)) => {
+                        let (mut succ, new_right) = Self::take_min(r);
+                        succ.left = Some(l);
+                        succ.right = new_right;
+                        Some(Self::rebalance(succ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl IntervalIndex {
+    fn insert_range(&mut self, at: usize, len: usize) {
+        let end = at.saturating_add(len.max(1));
+        self.root = Some(IntervalNode::insert(self.root.take(), at, end));
+        self.len += 1;
+    }
+
+    fn remove_range(&mut self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        let mut removed = false;
+        self.root = IntervalNode::remove(self.root.take(), at, end, &mut removed);
+        if removed {
+            self.len -= 1;
+        }
+        removed
+    }
+
+    fn overlaps(&self, at: usize, len: usize) -> bool {
+        let q_end = at.saturating_add(len.max(1));
+        let mut cur = self.root.as_deref();
+        while let Some(node) = cur {
+            if node.start < q_end && at < node.end {
+                return true;
+            }
+            if let Some(left) = node.left.as_deref()
+                && left.max_end > at
+            {
+                cur = Some(left);
+            } else {
+                cur = node.right.as_deref();
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn height(&self) -> u8 {
+        self.root.as_ref().map_or(0, |n| n.height)
+    }
+}
+
 struct Lanes {
     lanes: HashMap<u64, Lane>,
+    /// O(log N) index of all in-flight address destinations across every lane
+    /// (`unsubmitted`, `reads`, and `running`).
+    in_flight: IntervalIndex,
     next_id: u64,
     /// Submission order over all queues.
     next_seq: u64,
@@ -416,6 +786,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(Scheduler {
                 lanes: Mutex::new(Lanes {
                     lanes: HashMap::new(),
+                    in_flight: IntervalIndex::default(),
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
@@ -541,7 +912,9 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
+            if let Some(Some((at, len))) = lane.running.remove(&job.seq) {
+                self.in_flight.remove_range(at, len);
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -652,9 +1025,21 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
-    lane.unsubmitted.clear();
-    lane.reads.clear();
+    let dropped_unsubmitted = std::mem::take(&mut lane.unsubmitted);
+    let dropped_reads = std::mem::take(&mut lane.reads);
     lane.statuses.clear(); // releases their arrays
+    for cmd in dropped_unsubmitted {
+        if let Command::Read(r, _) = cmd
+            && let Some((at, len)) = r.address_destination()
+        {
+            lanes.in_flight.remove_range(at, len);
+        }
+    }
+    for (_, r, _, _) in dropped_reads {
+        if let Some((at, len)) = r.address_destination() {
+            lanes.in_flight.remove_range(at, len);
+        }
+    }
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -704,14 +1089,7 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    let end = at.saturating_add(len.max(1));
-    let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
-    let lanes = scheduler.lock();
-    lanes.lanes.values().any(|l| {
-        l.unsubmitted.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
-            || l.reads.iter().any(|r| meets(r.1.address_destination()))
-            || l.running.values().any(|&d| meets(d))
-    })
+    scheduler.lock().in_flight.overlaps(at, len)
 }
 
 // Request options.
@@ -844,10 +1222,17 @@ fn queue(this: QueueRef, command: Command) {
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
     }
+    let dest = match &command {
+        Command::Read(r, _) => r.address_destination(),
+        Command::Status(_) => None,
+    };
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
     lane.unsubmitted.push(command);
+    if let Some((at, len)) = dest {
+        lanes.in_flight.insert_range(at, len);
+    }
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -934,7 +1319,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                let mut data = STAGING_POOL.acquire(size);
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1004,13 +1389,13 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBuf, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = STAGING_POOL.acquire(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBuf::Pooled(packed));
     }
     Ok(source)
 }
@@ -1102,18 +1487,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a pooled staging buffer.
+fn read_source(request: &Request) -> Result<SourceBuf, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBuf::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = STAGING_POOL.acquire(size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBuf::Pooled(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1210,5 +1595,183 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_pool_reuses_buffers_without_realloc_or_rezero() {
+        let pool = StagingPool::new(1 << 20);
+
+        // Request 5000 bytes -> rounded up to 8192-byte power-of-two bucket.
+        let ptr1 = {
+            let mut buf = pool.acquire(5000);
+            assert_eq!(buf.len(), 5000);
+            buf.fill(0xAB);
+            buf.as_ptr() as usize
+        };
+        assert_eq!(pool.pooled_bytes(), 8192);
+
+        // Next request in the same bucket (6000 bytes) reuses the exact allocation
+        // without re-zeroing its bytes.
+        let mut buf2 = pool.acquire(6000);
+        assert_eq!(buf2.len(), 6000);
+        assert_eq!(buf2.as_ptr() as usize, ptr1);
+        assert!(buf2[..5000].iter().all(|&b| b == 0xAB));
+        assert_eq!(pool.pooled_bytes(), 0);
+
+        // Truncate narrows logical view while preserving full bucket allocation on return.
+        buf2.truncate(1234);
+        assert_eq!(buf2.len(), 1234);
+        drop(buf2);
+        assert_eq!(pool.pooled_bytes(), 8192);
+
+        // Zero-length acquire never allocates or changes pool accounting.
+        let zero = pool.acquire(0);
+        assert!(zero.is_empty());
+        drop(zero);
+        assert_eq!(pool.pooled_bytes(), 8192);
+    }
+
+    #[test]
+    fn staging_pool_enforces_cap_and_drops_oversized() {
+        // 16 KiB cap: fits at most two 8 KiB buffers.
+        let pool = StagingPool::new(16 * 1024);
+
+        let b1 = pool.acquire(5000);
+        let b2 = pool.acquire(6000);
+        let b3 = pool.acquire(7000);
+        let p1 = b1.as_ptr() as usize;
+        let p2 = b2.as_ptr() as usize;
+
+        drop(b1);
+        assert_eq!(pool.pooled_bytes(), 8192);
+        drop(b2);
+        assert_eq!(pool.pooled_bytes(), 16 * 1024);
+        // Third buffer would exceed the 16 KiB cap -> dropped instead of pooled.
+        drop(b3);
+        assert_eq!(pool.pooled_bytes(), 16 * 1024);
+
+        // Oversized buffer (> cap) is served directly and never retained.
+        let big = pool.acquire(32 * 1024);
+        assert_eq!(big.len(), 32 * 1024);
+        drop(big);
+        assert_eq!(pool.pooled_bytes(), 16 * 1024);
+
+        // Popping returns the two pooled buffers (LIFO).
+        let r1 = pool.acquire(4097);
+        let r2 = pool.acquire(8192);
+        assert_eq!(r1.as_ptr() as usize, p2);
+        assert_eq!(r2.as_ptr() as usize, p1);
+        assert_eq!(pool.pooled_bytes(), 0);
+    }
+
+    #[test]
+    fn interval_index_overlapping_adjacent_and_non_overlapping_queries() {
+        let mut idx = IntervalIndex::default();
+        assert!(!idx.overlaps(0, 100));
+
+        // Insert [100, 200) and [300, 400).
+        idx.insert_range(100, 100);
+        idx.insert_range(300, 100);
+
+        // Strictly before, strictly between, strictly after.
+        assert!(!idx.overlaps(0, 50));
+        assert!(!idx.overlaps(210, 80));
+        assert!(!idx.overlaps(500, 100));
+
+        // Adjacent (touching boundary only) must NOT overlap.
+        assert!(!idx.overlaps(0, 100));
+        assert!(!idx.overlaps(200, 100));
+        assert!(!idx.overlaps(400, 100));
+
+        // Exact, partial left, partial right, interior, and enclosing overlaps.
+        assert!(idx.overlaps(100, 100));
+        assert!(idx.overlaps(50, 51));
+        assert!(idx.overlaps(199, 50));
+        assert!(idx.overlaps(120, 10));
+        assert!(idx.overlaps(50, 500));
+
+        // Duplicate identical intervals stay active until all copies are removed.
+        idx.insert_range(100, 100);
+        assert_eq!(idx.len, 3);
+        assert!(idx.remove_range(100, 100));
+        assert!(idx.overlaps(100, 100), "second copy must still be in flight");
+        assert!(idx.remove_range(100, 100));
+        assert!(!idx.overlaps(100, 100), "all copies removed");
+        assert!(!idx.remove_range(100, 100), "removing absent range returns false");
+
+        // Zero-length range covers [at, at + 1) matching original semantics.
+        idx.insert_range(600, 0);
+        assert!(idx.overlaps(600, 0));
+        assert!(idx.overlaps(600, 1));
+        assert!(!idx.overlaps(599, 1));
+        assert!(!idx.overlaps(601, 1));
+        assert!(idx.remove_range(600, 0));
+        assert!(!idx.overlaps(600, 1));
+    }
+
+    #[test]
+    fn interval_index_nested_and_randomized_oracle() {
+        // Classic nested-interval adversarial case: one huge enclosing range plus
+        // thousands of short non-overlapping ranges inside it.
+        let mut idx = IntervalIndex::default();
+        idx.insert_range(0, 10_000_000);
+        for i in 0..4096usize {
+            let start = 100 + i * 2000;
+            idx.insert_range(start, 100);
+        }
+        // AVL height must remain logarithmic (<= 1.44 * log2(4097) + 2 <= 20).
+        assert!(idx.height() <= 20, "unexpected tree height {}", idx.height());
+        // Query in a gap between small intervals must still hit the enclosing [0, 10_000_000).
+        assert!(idx.overlaps(500_500, 50));
+        // Removing the enclosing range exposes the gaps accurately.
+        assert!(idx.remove_range(0, 10_000_000));
+        assert!(!idx.overlaps(500_500, 50));
+        assert!(idx.overlaps(100 + 250 * 2000, 10));
+
+        // Randomized differential test against a brute-force linear oracle.
+        let mut state = 0xDEAD_BEEF_CAFE_0123u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut idx = IntervalIndex::default();
+        let mut oracle: Vec<(usize, usize)> = Vec::new();
+        let oracle_overlaps = |list: &[(usize, usize)], at: usize, len: usize| {
+            let q_end = at.saturating_add(len.max(1));
+            list.iter()
+                .any(|&(a, n)| a < q_end && at < a.saturating_add(n.max(1)))
+        };
+
+        for _ in 0..2000 {
+            let op = next_u64() % 10;
+            if op < 5 || oracle.is_empty() {
+                let at = (next_u64() % 5000) as usize;
+                let len = (next_u64() % 400) as usize;
+                idx.insert_range(at, len);
+                oracle.push((at, len));
+            } else if op < 8 {
+                let pick = (next_u64() as usize) % oracle.len();
+                let (at, len) = oracle.swap_remove(pick);
+                assert!(idx.remove_range(at, len));
+            }
+            for _ in 0..4 {
+                let at = (next_u64() % 5500) as usize;
+                let len = (next_u64() % 300) as usize;
+                assert_eq!(
+                    idx.overlaps(at, len),
+                    oracle_overlaps(&oracle, at, len),
+                    "mismatch for query [{at}, +{len})"
+                );
+            }
+        }
+        assert_eq!(idx.len, oracle.len());
     }
 }

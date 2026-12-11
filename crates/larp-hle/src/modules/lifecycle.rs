@@ -162,17 +162,58 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// What the title window's procedure does with a closing message
+/// ([`close_action`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Close {
+    /// A close: the title is suspended and ended ([`end_title`]); the
+    /// message goes no further (a console title never sees one).
+    End,
+    /// The window the picture is shown in is being destroyed: the title's
+    /// procedure sees it, the thread's message loop is told to end
+    /// (`PostQuitMessage(0)`) and the title is ended, so nothing sleeps on
+    /// in a frame loop for a window that is no more.
+    QuitAndEnd,
+    /// Not a close: on to the rest of the procedure.
+    Pass,
+}
+
+/// The [`Close`] for `message` to a window that is (or is not) the one the
+/// picture is shown in: a user close (close button, Alt+F4, window or
+/// taskbar menu: `WM_SYSCOMMAND`/`SC_CLOSE`) or a direct `WM_CLOSE` (sent
+/// by another program, or by the default procedure) of the shown window
+/// ends the title; a `WM_DESTROY` of it quits too. Another window's close or
+/// destruction (a splash window, a child) is the title's own business.
+fn close_action(message: u32, wparam: usize, shown: bool) -> Close {
+    match message {
+        wm::WM_SYSCOMMAND if shown && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Close::End,
+        wm::WM_CLOSE if shown => Close::End,
+        wm::WM_DESTROY if shown => Close::QuitAndEnd,
+        _ => Close::Pass,
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
-        return 0;
+    match close_action(message, wparam, larp_gpu::is_shown_window(hwnd)) {
+        Close::End => {
+            end_title("window closed", Box::new(|| {}));
+            return 0;
+        }
+        Close::QuitAndEnd => {
+            // SAFETY: the procedure `hook` stored sees its window's end as
+            // the system would send it.
+            let result = unsafe { call_title(hwnd, message, wparam, lparam) };
+            // SAFETY: posts WM_QUIT to this (the window's) thread.
+            unsafe { wm::PostQuitMessage(0) };
+            end_title("window destroyed", Box::new(|| {}));
+            return result;
+        }
+        Close::Pass => {}
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
@@ -194,6 +235,16 @@ extern "system" fn window_proc(
         return handled;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
+    unsafe { call_title(hwnd, message, wparam, lparam) }
+}
+
+/// The title's own procedure for `message`, the one `hook` stored.
+///
+/// # Safety
+/// `hwnd` is a window `hook` hooked, on its own thread.
+unsafe fn call_title(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: as the caller promises; the stored procedure is called the way
+    // the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
@@ -202,6 +253,12 @@ extern "system" fn window_proc(
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
     }
+}
+
+/// A present found the window it shows in gone (destroyed some way no
+/// message of ours saw): the title is ended as on a close.
+fn window_gone() {
+    end_title("the window is gone", Box::new(|| {}));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -300,11 +357,14 @@ pub fn wait_for_previous() {
 fn end() {
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // The live telemetry's last samples written, its thread joined.
+    larp_gpu::livetelemetry::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
 pub(crate) fn module() -> HleModule {
+    larp_gpu::on_window_gone(window_gone);
     HleModule {
         name: "lifecycle",
         dlls: &[
@@ -317,5 +377,52 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_and_direct_closes_end_the_title() {
+        let sc_close = wm::SC_CLOSE as usize;
+        assert_eq!(close_action(wm::WM_SYSCOMMAND, sc_close, true), Close::End);
+        // The low four bits of SC_* are the system's own.
+        assert_eq!(close_action(wm::WM_SYSCOMMAND, sc_close | 0x3, true), Close::End);
+        // A WM_CLOSE sent directly (another program, the default procedure).
+        assert_eq!(close_action(wm::WM_CLOSE, 0, true), Close::End);
+    }
+
+    #[test]
+    fn closing_another_window_of_the_title_does_not_end_it() {
+        // A splash window or a child closed: the title's own business.
+        assert_eq!(close_action(wm::WM_CLOSE, 0, false), Close::Pass);
+        assert_eq!(close_action(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), Close::Pass);
+    }
+
+    #[test]
+    fn destroying_the_shown_window_quits_and_ends() {
+        assert_eq!(close_action(wm::WM_DESTROY, 0, true), Close::QuitAndEnd);
+        // Another window of the title's (a splash window, a child) is its
+        // own business.
+        assert_eq!(close_action(wm::WM_DESTROY, 0, false), Close::Pass);
+    }
+
+    #[test]
+    fn other_messages_pass() {
+        assert_eq!(close_action(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, true), Close::Pass);
+        assert_eq!(close_action(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), Close::Pass);
+        assert_eq!(close_action(wm::WM_NCDESTROY, 0, true), Close::Pass);
+        assert_eq!(close_action(wm::WM_PAINT, 0, true), Close::Pass);
+        assert_eq!(close_action(wm::WM_QUIT, 0, true), Close::Pass);
+    }
+
+    #[test]
+    fn a_large_window_is_fitted_keeping_its_shape() {
+        let area = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        assert_eq!(fit_into(&area, 3840, 2160), (1848, 1040));
+        assert_eq!(fit_into(&area, 1280, 720), (1280, 720));
+        assert_eq!(fit_into(&area, wm::CW_USEDEFAULT, 720), (wm::CW_USEDEFAULT, 720));
     }
 }
