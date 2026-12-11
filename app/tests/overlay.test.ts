@@ -3,8 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import cases from './fixtures/overlay-env-cases.json';
 import launcher from '../src-tauri/src/launcher.rs?raw';
-import overlaySource from '../src/contracts/overlay.ts?raw';
-import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
+import overlaySource from '../src/contracts/overlay.ts?raw';import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
 import {
   OVERLAY_DEFAULTS,
@@ -399,7 +398,7 @@ describe('the overlay section reads well with a screen reader', () => {
   });
 });
 
-describe('the LARP_OVERLAY* contract block (the Runtime copies it)', () => {
+describe('the LARP_OVERLAY* contract block (what the Deck sends, what the Runtime does with it)', () => {
   const start = overlaySource.indexOf('LARP_OVERLAY* ENV CONTRACT');
   const end = overlaySource.indexOf('END OF LARP_OVERLAY* ENV CONTRACT');
   const block = start >= 0 && end > start ? overlaySource.slice(start, end).replace(/\r\n/g, '\n') : '';
@@ -416,10 +415,34 @@ describe('the LARP_OVERLAY* contract block (the Runtime copies it)', () => {
     for (const rule of ['no spaces', 'lower case', 'each id at most once', 'in the order of ITEM']) expect(block).toContain(rule);
   });
 
-  it('lists the corners and sizes the launch sends, and says LARP_OVERLAY_KEYS is never sent', () => {
+  it('lists the corners and sizes the launch sends, and gives LARP_OVERLAY_KEYS in the Runtime format, never sent', () => {
     expect(block).toContain(`LARP_OVERLAY_POS   = ${OVERLAY_POSITIONS.map((p) => `"${p}"`).join(' | ')}`);
     expect(block).toContain(`LARP_OVERLAY_SCALE = ${OVERLAY_SCALES.map((s) => `"${s}"`).join(' | ')}`);
-    expect(block).toMatch(/LARP_OVERLAY_KEYS: format to be set by the Runtime\. The Deck never sends it/);
+    expect(block).toContain('LARP_OVERLAY_KEYS = <toggle>,<cycle>');
+    expect(block).toContain('default: rshift+f12,rshift+f11');
+    expect(block).toMatch(/The Deck never sends LARP_OVERLAY_KEYS and never removes it/);
+    expect(block).not.toMatch(/format to be set by the Runtime/);
+  });
+
+  it('is a description, not a copy the Runtime keeps word for word', () => {
+    expect(block).not.toMatch(/word for word/);
+  });
+
+  it('says the Deck sends a strict subset, and names the looser forms the Runtime also accepts', () => {
+    expect(block).toMatch(/strict subset/);
+    expect(block).toMatch(/lower case, comma-separated, in the Runtime item order, no spaces/);
+    for (const loose of ['any case', 'spaces', '0, false and none', '1, on and true', '150%', 'topleft', 'top_left']) {
+      expect(block, loose).toContain(loose);
+    }
+  });
+
+  it('states the forward-compatible rule for an unknown id inside custom:', () => {
+    expect(block).toMatch(/an unknown id inside custom: is skipped with one warning in the Runtime log, and the other ids are kept/i);
+    expect(block).not.toMatch(/Proposed for the Runtime/);
+  });
+
+  it('says a value of spaces only counts as unset, as the Runtime reads it', () => {
+    expect(block).toMatch(/unset, empty or spaces only/);
   });
 
   it('states the defaults, which the Deck never sends', () => {
@@ -428,11 +451,27 @@ describe('the LARP_OVERLAY* contract block (the Runtime copies it)', () => {
     expect(block).toContain(`LARP_OVERLAY_SCALE default: ${OVERLAY_DEFAULTS.scale}`);
   });
 
-  it('names the hotkeys, the F11 cycle and where Custom sits', () => {
+  it('names the hotkeys and the F11 cycle as the Runtime runs it: Custom joins when it was the start level', () => {
     expect(block).toContain('Right Shift+F12');
     expect(block).toContain('Right Shift+F11');
     expect(block).toContain('Off -> FPS -> Simple -> Detailed -> Off');
-    expect(block).toMatch(/Custom is a start level only/);
+    expect(block).toContain('Off -> FPS -> Simple -> Detailed -> Custom -> Off');
+    expect(block).toMatch(/Custom is in the cycle only when it was the start level/);
+    expect(block).not.toMatch(/start level only/);
+  });
+
+  it('says what F12 does at Off: the last level that was not Off, FPS only after an Off start with nothing picked', () => {
+    expect(block).toMatch(/At Off, Right Shift\+F12 brings back the last level that was not Off/);
+    expect(block).toMatch(/FPS only when the game started Off and no level was picked since/);
+    expect(block).not.toMatch(/At Off it shows FPS/);
+  });
+});
+
+describe('the Deck says what F11 does from Custom (the Runtime keeps Custom in the cycle)', () => {
+  it('the Custom level hint names the cycle with Custom in it', () => {
+    expect(overlayText('overlay.levelHint.custom')).toContain(
+      'Right Shift + F11 then steps Off, FPS, Simple, Detailed, Custom'
+    );
   });
 });
 

@@ -1,8 +1,9 @@
 /**
  * Performance overlay: the shared layout and its launch settings.
  *
- * The Runtime's in-game overlay mirrors this file: the item ids, their order, the labels it
- * draws, the FPS colour rule and the LARP_OVERLAY* values. Change both sides together, with
+ * This file and the Runtime's in-game overlay share the item ids, their order, the labels it
+ * draws, the FPS colour rule and the LARP_OVERLAY* values; where they differ, the Runtime's
+ * behaviour is the reference. Change both sides together, with
  * tests/fixtures/overlay-env-cases.json (read by the Deck's tests and by launcher.rs tests).
  *
  * `planOverlayEnv` mirrors `overlay_env` in src-tauri/src/launcher.rs (the one that really
@@ -13,10 +14,12 @@
 /*
  * LARP_OVERLAY* ENV CONTRACT (Control Deck -> Runtime)
  *
- * The Runtime's in-game overlay copies this block word for word. Change it only on both sides
- * together, with tests/fixtures/overlay-env-cases.json and overlay_env in launcher.rs.
+ * What the Deck sends and what the Runtime's in-game overlay does with it. The Runtime is the
+ * reference for behaviour. Change this block together with the Runtime's overlay settings,
+ * tests/fixtures/overlay-env-cases.json and overlay_env in launcher.rs.
  *
- * Grammar (ABNF style). Every literal is exact and case-sensitive:
+ * The Deck sends a strict subset of what the Runtime accepts. Grammar of the values the Deck
+ * sends (ABNF style; every literal is exact):
  *
  *   LARP_OVERLAY       = "off" | "fps" | "simple" | "detailed" | "custom:" ITEMS
  *   ITEMS              = ITEM *( "," ITEM )
@@ -24,9 +27,22 @@
  *   LARP_OVERLAY_POS   = "top-left" | "top-right" | "bottom-left" | "bottom-right"
  *   LARP_OVERLAY_SCALE = "auto" | "100" | "125" | "150" | "200"
  *
- * ITEMS: comma-separated, no spaces, lower case, each id at most once, in the order of ITEM
- * above (the Runtime's draw order, top to bottom). At least one id. Example:
- * LARP_OVERLAY=custom:fps,low1,vram
+ * ITEMS as the Deck sends them: lower case, comma-separated, in the Runtime item order, no spaces.
+ * That is: in the order of ITEM above (the Runtime's draw order, top to bottom),
+ * each id at most once, at least one id. Example: LARP_OVERLAY=custom:fps,low1,vram
+ *
+ * The Runtime also accepts looser forms (a value set by hand; the Deck never sends them):
+ * - any case, and spaces around the value and around each id;
+ * - LARP_OVERLAY aliases: 0, false and none mean off; 1, on and true mean fps;
+ * - ITEMS in any order, an id more than once, and empty entries between commas;
+ * - LARP_OVERLAY_SCALE with a percent sign after the number, such as 150%;
+ * - LARP_OVERLAY_POS with no hyphen or with an underscore, such as topleft or top_left.
+ *
+ * Rules for values the Runtime cannot use:
+ * - An unknown id inside custom: is skipped with one warning in the Runtime log, and the other ids are kept.
+ *   This keeps a list forward-compatible: an older Runtime still draws the ids it knows.
+ * - A custom: list with no known id, and any other value the Runtime cannot read, falls back to
+ *   that variable's default, with one warning in the Runtime log.
  *
  * Levels and the lines they draw (ids in ITEM order):
  *   off      nothing (the panel is hidden at start)
@@ -38,9 +54,10 @@
  *
  * LARP_OVERLAY_POS: the screen corner the panel sits in.
  * LARP_OVERLAY_SCALE: the panel size in percent of its base size; "auto" means the Runtime
- * picks the size from the output height (the Runtime owns that table).
+ * picks the size from the output height (the Runtime owns that table). The Runtime draws its
+ * font in whole pixels only, so 125 is drawn the same size as 150.
  *
- * Defaults (what an unset or empty variable means):
+ * Defaults (what an unset, empty or spaces only variable means):
  *   LARP_OVERLAY default: fps
  *   LARP_OVERLAY_POS default: top-left
  *   LARP_OVERLAY_SCALE default: auto
@@ -48,25 +65,22 @@
  * What the Deck sends:
  * - Only a value that differs from the default. A default is never sent, so the variable is
  *   then absent.
- * - Never over a value the user set (non-empty) in the Deck's own environment: that value
- *   reaches the Runtime unchanged, and the Deck shows a warning.
+ * - Never over a value the user set (not empty, not spaces only) in the Deck's own environment:
+ *   that value reaches the Runtime unchanged, and the Deck shows a warning.
  * - Never removes a LARP_OVERLAY* variable from the Runtime's environment.
  * - Only values from the grammar above; an invalid choice is dropped with a warning, not sent.
  *
- * LARP_OVERLAY_KEYS: format to be set by the Runtime. The Deck never sends it and never removes
- * it; the Runtime documents its format when it adds it.
+ * LARP_OVERLAY_KEYS = <toggle>,<cycle> (the Runtime's format), default: rshift+f12,rshift+f11
+ * Each key is [modifier+]key, such as rshift+f12.
+ * The Deck never sends LARP_OVERLAY_KEYS and never removes it.
  *
- * Proposed for the Runtime (not yet decided; the Deck does not depend on it): a value outside the
- * grammar falls back to that variable's default, with one line in the Runtime log; in ITEMS an
- * unknown id is skipped, and a list with no known id falls back to the default level.
- *
- * Hotkeys (the Runtime's own; "Right Shift" is the right Shift key only):
- * - Right Shift+F12: hide the panel, or show it again at the level it had. At Off it shows FPS
- *   (proposed).
+ * Hotkeys (the Runtime's defaults; "Right Shift" is the right Shift key only):
+ * - Right Shift+F12 at any level but Off: hide the panel (Off).
+ * - At Off, Right Shift+F12 brings back the last level that was not Off: the start level, or the
+ *   level last picked in game. That is FPS only when the game started Off and no level was picked since.
  * - Right Shift+F11: the next level in the cycle Off -> FPS -> Simple -> Detailed -> Off.
- * - Custom is a start level only and is not in the cycle (proposed; nothing in the Deck says
- *   otherwise): from Custom, Right Shift+F11 goes to Off, and Custom comes back at the next
- *   launch.
+ * - Custom is in the cycle only when it was the start level. When the game started on Custom, the
+ *   cycle for the whole session is Off -> FPS -> Simple -> Detailed -> Custom -> Off.
  * - A level picked in game lasts for that session only; the next launch starts on LARP_OVERLAY.
  *
  * END OF LARP_OVERLAY* ENV CONTRACT
