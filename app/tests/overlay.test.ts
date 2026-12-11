@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import cases from './fixtures/overlay-env-cases.json';
 import launcher from '../src-tauri/src/launcher.rs?raw';
-import { OverlayPreview, OverlaySection } from '../src/components/OverlaySection';
+import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
 import {
   OVERLAY_DEFAULTS,
@@ -15,11 +15,13 @@ import {
   overlayLevelValue,
   overlayPreviewLines,
   planOverlayEnv,
+  toggleOverlayItem,
   type OverlayChoice,
 } from '../src/contracts/overlay';
+import { OVERLAY_STRINGS, overlayText } from '../src/strings/overlay';
 import { buildRuntimeLaunchRequest } from '../src/contracts/launch';
 import { DECK_CHOICES_STORAGE_KEY, loadDeckChoices, restoreDeckChoices, saveDeckChoices } from '../src/contracts/deckChoices';
-import { STOCK_PROFILES } from '../src/contracts/telemetry';
+import { STOCK_PROFILES, type TuningProfile } from '../src/contracts/telemetry';
 import { launchRuntime } from '../src/services/tauriBridge';
 
 const TITLE = 'D:\\Titles\\title.exe';
@@ -253,5 +255,143 @@ describe('the launch carries the overlay lines', () => {
     expect(plan).toMatch(/overlay_env\(settings\.overlay\.as_ref\(\), std::env::var_os\)/);
     expect(plan).toMatch(/env\.extend\(overlay\.set\)/);
     for (const v of OVERLAY_VARS) expect(launcher).toContain(`"${v}"`);
+  });
+});
+
+describe('All settings: the preview follows frame generation', () => {
+  const panel = (profile: TuningProfile) =>
+    text(
+      renderToStaticMarkup(
+        createElement(ProfilesPanel, {
+          activeProfile: profile,
+          hardwareTier: 'nvidia-rtx',
+          overrides: {},
+          overlay: choice({ level: 'fps' }),
+          onChangeOverlay: () => {},
+          onChangeOverrides: () => {},
+          onSelectHardwareTier: () => {},
+          onChangeProfile: () => {},
+          onRevertStock: () => {},
+          onCacheReset: () => {},
+          cacheResetMessage: null,
+        })
+      )
+    );
+
+  it('with LARP_FRAME_GENERATION=2x sent, the FPS line shows the base FPS too', () => {
+    const fg: TuningProfile = { ...STOCK_PROFILES[1], upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 120 };
+    const shown = panel(fg);
+    expect(shown).toContain('LARP_FRAME_GENERATION=2x');
+    expect(shown).toContain('120 · 60 base ×2 FG');
+  });
+
+  it('without frame generation, the FPS line is one number', () => {
+    const plain: TuningProfile = { ...STOCK_PROFILES[1], upscalerMode: 'dlss_sr', presentMode: 'tearing_vrr', targetFps: 120 };
+    const shown = panel(plain);
+    expect(shown).not.toContain('LARP_FRAME_GENERATION=');
+    expect(shown).not.toContain('base ×2 FG');
+  });
+});
+
+describe('Custom: the last ticked line cannot be unticked', () => {
+  const custom = (items: OverlayChoice['items']) => choice({ level: 'custom', items });
+  const boxes = (c: OverlayChoice) =>
+    renderToStaticMarkup(createElement(OverlaySection, { choice: c, targetFps: 60, onChange: () => {} })).match(
+      /<input[^>]*type="checkbox"[^>]*>/g
+    )!;
+
+  it('the one ticked box is disabled, and says why', () => {
+    const html = renderToStaticMarkup(createElement(OverlaySection, { choice: custom(['vram']), targetFps: 60, onChange: () => {} }));
+    const all = boxes(custom(['vram']));
+    const vram = all[OVERLAY_ITEM_IDS.indexOf('vram')];
+    expect(vram).toContain('checked=""');
+    expect(vram).toContain('disabled=""');
+    // The reason is tied to the box for screen readers.
+    const describedBy = /aria-describedby="([^"]+)"/.exec(vram)?.[1];
+    expect(describedBy).toBeTruthy();
+    const reason = new RegExp(`id="${describedBy}"[^>]*>([^<]*)<`).exec(html)?.[1];
+    expect(reason).toBe(overlayText('overlay.itemsHint'));
+    // Every other box stays usable.
+    expect(all.filter((b) => b.includes('disabled=""'))).toHaveLength(1);
+  });
+
+  it('with two ticked, both can be unticked', () => {
+    expect(boxes(custom(['fps', 'vram'])).filter((b) => b.includes('disabled=""'))).toHaveLength(0);
+  });
+
+  it('unticking the last line changes nothing; ticking and unticking others keeps the Runtime order', () => {
+    const one = custom(['vram']);
+    expect(toggleOverlayItem(one, 'vram')).toBe(one);
+    expect(toggleOverlayItem(one, 'fps').items).toEqual(['fps', 'vram']);
+    expect(toggleOverlayItem(custom(['fps', 'vram']), 'fps').items).toEqual(['vram']);
+  });
+});
+
+describe('the Deck text for the overlay lives in strings/overlay.ts', () => {
+  const strings = OVERLAY_STRINGS as Record<string, string>;
+  /** Swaps a string for the length of `run`, as a translation would. */
+  const withText = (key: string, value: string, run: () => void) => {
+    const was = strings[key];
+    strings[key] = value;
+    try {
+      run();
+    } finally {
+      strings[key] = was;
+    }
+  };
+
+  it('every Custom line has its name there as overlay.item.<id>, and the contract carries no Deck text', () => {
+    for (const id of OVERLAY_ITEM_IDS) expect(typeof strings[`overlay.item.${id}`]).toBe('string');
+    expect(strings['overlay.item.shaders.onlyWhile']).toBe('shown only while shaders build');
+    for (const item of OVERLAY_ITEMS) {
+      expect(Object.keys(item).sort()).toEqual(item.id === 'shaders' ? ['id', 'label', 'onlyWhile'] : ['id', 'label']);
+      if (item.onlyWhile !== undefined) expect(item.onlyWhile).toBe(true);
+    }
+  });
+
+  it('the tick list and the preview note show the text from the strings file', () => {
+    withText('overlay.item.vram', 'VRAM (translated)', () =>
+      withText('overlay.item.shaders.onlyWhile', 'only while building (translated)', () => {
+        const html = renderToStaticMarkup(
+          createElement(OverlaySection, { choice: choice({ level: 'custom', items: ['shaders', 'vram'] }), targetFps: 60, onChange: () => {} })
+        );
+        expect(text(html)).toContain('VRAM (translated)');
+        expect(text(html)).not.toContain('Video memory used and budget');
+        expect(text(html)).toContain('only while building (translated)');
+      })
+    );
+  });
+
+  it("'Sent at launch' fills {vars} with the values, so a translation can move them", () => {
+    withText('overlay.sent', '{vars} ← sent at launch', () => {
+      const t = text(
+        renderToStaticMarkup(
+          createElement(OverlayQuickPicker, { choice: choice({ level: 'detailed' }), onChange: () => {}, onOpenAll: () => {} })
+        )
+      );
+      expect(t).toContain('LARP_OVERLAY=detailed ← sent at launch');
+    });
+  });
+});
+
+describe('the overlay section reads well with a screen reader', () => {
+  const html = (c: OverlayChoice) =>
+    renderToStaticMarkup(createElement(OverlaySection, { choice: c, targetFps: 60, onChange: () => {} }));
+
+  it('the preview screen is a labelled group', () => {
+    const screen = /<div[^>]*class="kd-ov-screen"[^>]*>/.exec(html(choice({ level: 'simple' })))![0];
+    expect(screen).toContain('role="group"');
+    expect(screen).toContain(`aria-label="${overlayText('overlay.preview')}"`);
+  });
+
+  it('"shown only while shaders build" is real text tied to the line, not a tooltip only', () => {
+    const out = html(choice({ level: 'simple' }));
+    const line = /<div[^>]*class="kd-ov-line[^"]*"[^>]*>\s*<span class="kd-ov-label">Building shaders</.exec(out)![0];
+    const describedBy = /aria-describedby="([^"]+)"/.exec(line)?.[1];
+    expect(describedBy).toBeTruthy();
+    const note = new RegExp(`id="${describedBy}"[^>]*>([^<]*)<`).exec(out)?.[1] ?? '';
+    expect(note).toContain(overlayText('overlay.item.shaders.onlyWhile'));
+    // The note is not hidden from sight.
+    expect(new RegExp(`<[^>]*id="${describedBy}"[^>]*>`).exec(out)![0]).not.toMatch(/hidden|sr-only/);
   });
 });

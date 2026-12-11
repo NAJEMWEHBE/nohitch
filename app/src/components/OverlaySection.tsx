@@ -1,12 +1,13 @@
+import { useId } from 'react';
 import {
   OVERLAY_ITEMS,
   OVERLAY_LEVELS,
   OVERLAY_POSITIONS,
   OVERLAY_SAMPLE_GRAPH,
   OVERLAY_SCALES,
-  orderItems,
   overlayPreviewLines,
   planOverlayEnv,
+  toggleOverlayItem,
   type OverlayChoice,
   type OverlayItemId,
   type OverlayLevel,
@@ -16,6 +17,8 @@ import { overlayText, type OverlayStringKey } from '../strings/overlay';
 
 const levelName = (l: OverlayLevel) => overlayText(`overlay.level.${l}` as OverlayStringKey);
 const sizeName = (s: OverlayScale) => (s === 'auto' ? overlayText('overlay.size.auto') : overlayText('overlay.size.percent', { n: s }));
+const itemName = (id: OverlayItemId) => overlayText(`overlay.item.${id}` as OverlayStringKey);
+const onlyWhileNote = (id: OverlayItemId) => overlayText(`overlay.item.${id}.onlyWhile` as OverlayStringKey);
 
 /** The frame-time graph line: sample frame times, one spike, drawn as the Runtime draws it. */
 function SampleGraph() {
@@ -41,12 +44,14 @@ export function OverlayPreview({
   targetFps: number;
   frameGen?: boolean;
 }) {
+  const noteId = useId();
   const lines = overlayPreviewLines(choice, targetFps, { frameGen });
+  const partTime = lines.filter((l) => l.onlyWhile);
   const zoom = choice.scale === 'auto' ? 1 : Number(choice.scale) / 100;
   return (
     <div className="kd-ov-preview">
       <div className="kd-label">{overlayText('overlay.preview')}</div>
-      <div className="kd-ov-screen" data-corner={choice.position} aria-label={overlayText('overlay.preview')}>
+      <div className="kd-ov-screen" data-corner={choice.position} role="group" aria-label={overlayText('overlay.preview')}>
         {lines.length === 0 ? (
           <div className="kd-ov-off">{overlayText('overlay.previewOff')}</div>
         ) : (
@@ -57,7 +62,12 @@ export function OverlayPreview({
                   <SampleGraph />
                 </div>
               ) : (
-                <div key={l.id} className={`kd-ov-line is-${l.tone}`} title={l.onlyWhile}>
+                <div
+                  key={l.id}
+                  className={`kd-ov-line is-${l.tone}`}
+                  title={l.onlyWhile ? onlyWhileNote(l.id) : undefined}
+                  aria-describedby={l.onlyWhile ? `${noteId}-${l.id}` : undefined}
+                >
                   <span className="kd-ov-label">{l.label}</span> <span className="kd-ov-value">{l.value}</span>
                 </div>
               )
@@ -65,6 +75,11 @@ export function OverlayPreview({
           </div>
         )}
       </div>
+      {partTime.map((l) => (
+        <div key={l.id} id={`${noteId}-${l.id}`} className="kd-subtitle">
+          {overlayText('overlay.onlyWhileNote', { line: l.label, note: onlyWhileNote(l.id) })}
+        </div>
+      ))}
       <div className="kd-subtitle">
         {overlayText('overlay.previewHint')} {overlayText('overlay.previewScale', { size: sizeName(choice.scale) })}{' '}
         {overlayText('overlay.fpsRule', { target: targetFps, half: Number((targetFps / 2).toFixed(1)) })}
@@ -73,14 +88,19 @@ export function OverlayPreview({
   );
 }
 
-/** "Sent at launch" for the overlay: the variables that differ from the Runtime defaults. */
+/**
+ * "Sent at launch" for the overlay: the variables that differ from the Runtime defaults. The
+ * values go where the text's {vars} sits, so a translation can move them.
+ */
 function SentLine({ choice }: { choice: OverlayChoice }) {
   const set = planOverlayEnv(choice).set;
   if (set.length === 0) return <div className="kd-subtitle">{overlayText('overlay.sentNone')}</div>;
+  const [before, after = ''] = overlayText('overlay.sent').split('{vars}');
   return (
     <div className="kd-subtitle">
-      {overlayText('overlay.sent', { vars: '' })}
+      {before}
       <span className="kd-ov-changed">{set.map(([k, v]) => `${k}=${v}`).join(' · ')}</span>
+      {after}
     </div>
   );
 }
@@ -113,11 +133,7 @@ interface OverlaySectionProps {
 
 /** The full section (All settings): level, custom lines, corner, size, hotkeys and the preview. */
 export function OverlaySection({ choice, targetFps, frameGen = false, onChange }: OverlaySectionProps) {
-  const toggle = (id: OverlayItemId) => {
-    const on = choice.items.includes(id);
-    if (on && choice.items.length <= 1) return;
-    onChange({ ...choice, items: orderItems(on ? choice.items.filter((i) => i !== id) : [...choice.items, id]) });
-  };
+  const hintId = useId();
   return (
     <div className="kd-panel">
       <div className="kd-panel-head">
@@ -144,19 +160,26 @@ export function OverlaySection({ choice, targetFps, frameGen = false, onChange }
               <legend className="kd-label">{overlayText('overlay.items')}</legend>
               {OVERLAY_ITEMS.map((item) => {
                 const on = choice.items.includes(item.id);
+                const last = on && choice.items.length <= 1;
                 return (
                   <label key={item.id} className="kd-ov-tick">
                     <input
                       type="checkbox"
                       checked={on}
-                      disabled={on && choice.items.length <= 1}
-                      onChange={() => toggle(item.id)}
+                      disabled={last}
+                      aria-describedby={last ? hintId : undefined}
+                      onChange={() => onChange(toggleOverlayItem(choice, item.id))}
                     />
-                    <span>{item.name}</span>
+                    <span>
+                      {itemName(item.id)}
+                      {item.onlyWhile ? ` (${onlyWhileNote(item.id)})` : ''}
+                    </span>
                   </label>
                 );
               })}
-              <div className="kd-subtitle">{overlayText('overlay.itemsHint')}</div>
+              <div id={hintId} className="kd-subtitle">
+                {overlayText('overlay.itemsHint')}
+              </div>
             </fieldset>
           )}
 

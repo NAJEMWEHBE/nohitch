@@ -33,27 +33,28 @@ export interface OverlayItem {
   id: OverlayItemId;
   /** The label the Runtime draws in game. */
   label: string;
-  /** The name in the Deck's tick list. */
-  name: string;
-  /** When the Runtime draws the line only part of the time. */
-  onlyWhile?: string;
+  /**
+   * The Runtime draws the line only part of the time. The Deck's own text (the tick-list name
+   * `overlay.item.<id>` and the note `overlay.item.<id>.onlyWhile`) lives in strings/overlay.ts.
+   */
+  onlyWhile?: true;
 }
 
 export const OVERLAY_ITEMS: readonly OverlayItem[] = [
-  { id: 'fps', label: 'FPS', name: 'FPS' },
-  { id: 'frametime', label: 'Frame time', name: 'Frame time' },
-  { id: 'low1', label: '1% low', name: '1% low FPS' },
-  { id: 'shaders', label: 'Building shaders', name: 'Shader building', onlyWhile: 'shown only while shaders build' },
-  { id: 'graph', label: 'Frame time graph', name: 'Frame-time graph' },
-  { id: 'cpu', label: 'CPU', name: 'CPU prepare and submit time' },
-  { id: 'gpu', label: 'GPU', name: 'GPU time' },
-  { id: 'draws', label: 'Draws', name: 'Draws per frame' },
-  { id: 'pipelines', label: 'Pipelines', name: 'Pipelines made, waiting, dropped' },
-  { id: 'stall', label: 'Last stall', name: 'Last stall and its cause' },
-  { id: 'vram', label: 'Video memory', name: 'Video memory used and budget' },
-  { id: 'upscaler', label: 'Upscaler', name: 'Upscaler and render size' },
-  { id: 'framegen', label: 'Frame generation', name: 'Frame generation' },
-  { id: 'cost', label: 'Overlay cost', name: 'Overlay cost' },
+  { id: 'fps', label: 'FPS' },
+  { id: 'frametime', label: 'Frame time' },
+  { id: 'low1', label: '1% low' },
+  { id: 'shaders', label: 'Building shaders', onlyWhile: true },
+  { id: 'graph', label: 'Frame time graph' },
+  { id: 'cpu', label: 'CPU' },
+  { id: 'gpu', label: 'GPU' },
+  { id: 'draws', label: 'Draws' },
+  { id: 'pipelines', label: 'Pipelines' },
+  { id: 'stall', label: 'Last stall' },
+  { id: 'vram', label: 'Video memory' },
+  { id: 'upscaler', label: 'Upscaler' },
+  { id: 'framegen', label: 'Frame generation' },
+  { id: 'cost', label: 'Overlay cost' },
 ];
 
 export const OVERLAY_LEVELS = ['off', 'fps', 'simple', 'detailed', 'custom'] as const;
@@ -100,6 +101,13 @@ const isItem = (v: unknown): v is OverlayItemId => OVERLAY_ITEM_IDS.includes(v a
 /** Known items, each once, in the Runtime order. */
 export function orderItems(items: readonly unknown[]): OverlayItemId[] {
   return OVERLAY_ITEM_IDS.filter((id) => items.includes(id));
+}
+
+/** Custom: ticks or unticks one line, in the Runtime order. The last ticked line stays ticked. */
+export function toggleOverlayItem(choice: OverlayChoice, id: OverlayItemId): OverlayChoice {
+  const on = choice.items.includes(id);
+  if (on && choice.items.length <= 1) return choice;
+  return { ...choice, items: orderItems(on ? choice.items.filter((i) => i !== id) : [...choice.items, id]) };
 }
 
 /** The items a choice draws, in order. */
@@ -197,7 +205,8 @@ export interface OverlayLine {
   /** Sample figure for the preview (the Runtime draws its live one). Empty for the graph. */
   value: string;
   tone: OverlayTone;
-  onlyWhile?: string;
+  /** Drawn only part of the time (the Deck's note: `overlay.item.<id>.onlyWhile`). */
+  onlyWhile?: true;
 }
 
 /** Sample frame times (ms) for the preview's graph, relative to the target frame time. */
@@ -243,7 +252,7 @@ export function overlayPreviewLines(
       label: item.label,
       value: sample[id],
       tone: id === 'fps' ? fpsTone(fps, targetFps) : 'plain',
-      ...(item.onlyWhile ? { onlyWhile: item.onlyWhile } : {}),
+      ...(item.onlyWhile ? { onlyWhile: true as const } : {}),
     };
   });
 }
