@@ -76,9 +76,109 @@ pub(crate) struct Lowered {
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
     #[cfg(test)]
-    pub dxil_funcs: Vec<String>,
+    pub dxil_calls: Vec<(String, Vec<super::bitcode::CallArg>)>,
     #[cfg(test)]
     pub sample_cmp_extracts: Vec<u32>,
+    #[cfg(test)]
+    pub cmp_mip0_shortcuts: CmpMip0Shortcuts,
+}
+
+#[cfg(test)]
+impl Lowered {
+    pub(crate) fn calls_to(&self, func: &str) -> Vec<&[super::bitcode::CallArg]> {
+        self.dxil_calls
+            .iter()
+            .filter(|(name, _)| name == func)
+            .map(|(_, args)| args.as_slice())
+            .collect()
+    }
+}
+
+/// Counts of comparison image ops lowered to mip 0 because SM 6.6 lacks
+/// `SampleCmpLevel` and level-aware `textureGatherCmp`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CmpMip0Shortcuts {
+    /// `image_sample_c_l` / `image_sample_c_l_o` lowered to `sampleCmpLevelZero`.
+    pub sample_c_l: u64,
+    /// `image_gather4_c_l` / `image_gather4_c_l_o` lowered to `textureGatherCmp` (mip 0).
+    pub gather4_c_l: u64,
+    /// Implicit-level `image_gather4_c` / `_o` / `_cl` / `_cl_o` lowered to `textureGatherCmp` (mip 0).
+    pub gather4_c_implicit: u64,
+    /// Non-pixel (compute/vertex/mesh) `image_sample_c` / `_o` / `_cl` / `_cl_o` lowered to `sampleCmpLevelZero`.
+    pub non_pixel_sample_c: u64,
+}
+
+impl CmpMip0Shortcuts {
+    pub fn total(self) -> u64 {
+        self.sample_c_l + self.gather4_c_l + self.gather4_c_implicit + self.non_pixel_sample_c
+    }
+
+    pub fn format_summary(self) -> Option<String> {
+        let total = self.total();
+        if total == 0 {
+            return None;
+        }
+        Some(format!(
+            "total={total} (image_sample_c_l*={}, image_gather4_c_l*={}, image_gather4_c_implicit*={}, non_pixel_image_sample_c*={})",
+            self.sample_c_l,
+            self.gather4_c_l,
+            self.gather4_c_implicit,
+            self.non_pixel_sample_c,
+        ))
+    }
+}
+
+struct CmpMip0ShortcutStats {
+    sample_c_l: std::sync::atomic::AtomicU64,
+    gather4_c_l: std::sync::atomic::AtomicU64,
+    gather4_c_implicit: std::sync::atomic::AtomicU64,
+    non_pixel_sample_c: std::sync::atomic::AtomicU64,
+    logged: std::sync::atomic::AtomicBool,
+}
+
+impl CmpMip0ShortcutStats {
+    const fn new() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        Self {
+            sample_c_l: AtomicU64::new(0),
+            gather4_c_l: AtomicU64::new(0),
+            gather4_c_implicit: AtomicU64::new(0),
+            non_pixel_sample_c: AtomicU64::new(0),
+            logged: AtomicBool::new(false),
+        }
+    }
+
+    fn snapshot(&self) -> CmpMip0Shortcuts {
+        use std::sync::atomic::Ordering::Relaxed;
+        CmpMip0Shortcuts {
+            sample_c_l: self.sample_c_l.load(Relaxed),
+            gather4_c_l: self.gather4_c_l.load(Relaxed),
+            gather4_c_implicit: self.gather4_c_implicit.load(Relaxed),
+            non_pixel_sample_c: self.non_pixel_sample_c.load(Relaxed),
+        }
+    }
+
+    fn take_once(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let summary = self.snapshot().format_summary()?;
+        if self.logged.swap(true, Relaxed) {
+            return None;
+        }
+        Some(summary)
+    }
+}
+
+static CMP_MIP0_SHORTCUTS: CmpMip0ShortcutStats = CmpMip0ShortcutStats::new();
+
+/// Snapshot of comparison ops lowered with the SM 6.6 mip-0 shortcut across this process.
+pub fn cmp_mip0_shortcut_counts() -> CmpMip0Shortcuts {
+    CMP_MIP0_SHORTCUTS.snapshot()
+}
+
+/// Returns a formatted summary of comparison mip-0 shortcuts once per process
+/// once at least one shortcut has fired.
+pub fn take_cmp_mip0_shortcut_summary_once() -> Option<String> {
+    CMP_MIP0_SHORTCUTS.take_once()
 }
 
 pub(crate) struct Parts<'a> {
@@ -349,6 +449,8 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Per-program counts of SM 6.6 comparison mip-0 shortcuts (mirrored into `CMP_MIP0_SHORTCUTS`).
+    cmp_mip0_shortcuts: CmpMip0Shortcuts,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2128,7 +2230,15 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
-    matches!(name, "image_sample" | "image_sample_o" | "image_sample_cl" | "image_sample_b" | "image_sample_b_cl")
+    matches!(
+        name,
+        "image_sample"
+            | "image_sample_o"
+            | "image_sample_cl"
+            | "image_sample_cl_o"
+            | "image_sample_b"
+            | "image_sample_b_cl"
+    )
 }
 
 /// Whether a `ds_swizzle_b32` of this offset reads within each quad: its 2-bit selectors, or
@@ -2747,6 +2857,7 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            cmp_mip0_shortcuts: CmpMip0Shortcuts::default(),
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -3543,13 +3654,15 @@ impl<'a> Lower<'a> {
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         #[cfg(test)]
-        let dxil_funcs = self.s.m.func_names();
+        let dxil_calls = self.s.m.all_calls();
         #[cfg(test)]
         let sample_cmp_extracts = {
             let mut ex = self.s.m.extracts_of_func("dx.op.sampleCmpLevelZero.f32");
             ex.extend(self.s.m.extracts_of_func("dx.op.sampleCmp.f32"));
             ex
         };
+        #[cfg(test)]
+        let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3569,9 +3682,11 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
             #[cfg(test)]
-            dxil_funcs,
+            dxil_calls,
             #[cfg(test)]
             sample_cmp_extracts,
+            #[cfg(test)]
+            cmp_mip0_shortcuts,
         })
     }
 
@@ -12363,30 +12478,60 @@ impl<'a> Lower<'a> {
             }
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
-            "image_sample_c_lz"
-            | "image_sample_c_lz_o"
-            | "image_sample_c_l"
-            | "image_sample_c_l_o" => (65, true),
+            "image_sample_c_lz" | "image_sample_c_lz_o" => (65, true),
+            // shortcut: SM 6.6 has no SampleCmpLevel, so explicit-level comparison samples
+            // drop the explicit LOD and read mip 0 (`sampleCmpLevelZero`).
+            "image_sample_c_l" | "image_sample_c_l_o" => {
+                self.cmp_mip0_shortcuts.sample_c_l += 1;
+                CMP_MIP0_SHORTCUTS
+                    .sample_c_l
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (65, true)
+            }
             "image_sample_d" | "image_sample_d_cl" => (63, true),
             "image_get_lod" if self.s.pixel => (81, true),
             // Implicit derivatives: pixel shaders emit hardware sampleCmp; non-pixel
-            // stages have no screen derivatives and lower to sampleCmpLevelZero.
+            // stages have no screen derivatives.
+            // shortcut: SM 6.6 has no SampleCmpLevel, so non-pixel (compute/vertex/mesh)
+            // `image_sample_c*` read mip 0 (`sampleCmpLevelZero`).
             "image_sample_c" | "image_sample_c_o" | "image_sample_c_cl" | "image_sample_c_cl_o" => {
-                (if self.s.pixel { 64 } else { 65 }, true)
+                if self.s.pixel {
+                    (64, true)
+                } else {
+                    self.cmp_mip0_shortcuts.non_pixel_sample_c += 1;
+                    CMP_MIP0_SHORTCUTS
+                        .non_pixel_sample_c
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (65, true)
+                }
             }
             "image_gather4"
             | "image_gather4_lz"
             | "image_gather4_lz_o"
             | "image_gather4_l"
             | "image_gather4_l_o" => (73, true),
+            "image_gather4_c_lz" | "image_gather4_c_lz_o" => (74, true),
+            // shortcut: SM 6.6 `textureGatherCmp` always gathers mip 0, so explicit-level
+            // comparison gathers drop the explicit LOD and read mip 0.
+            "image_gather4_c_l" | "image_gather4_c_l_o" => {
+                self.cmp_mip0_shortcuts.gather4_c_l += 1;
+                CMP_MIP0_SHORTCUTS
+                    .gather4_c_l
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (74, true)
+            }
+            // shortcut: SM 6.6 `textureGatherCmp` always gathers mip 0, so implicit-level
+            // comparison gathers read mip 0 instead of selecting a mip from derivatives.
             "image_gather4_c"
             | "image_gather4_c_o"
-            | "image_gather4_c_lz"
-            | "image_gather4_c_lz_o"
             | "image_gather4_c_cl"
-            | "image_gather4_c_cl_o"
-            | "image_gather4_c_l"
-            | "image_gather4_c_l_o" => (74, true),
+            | "image_gather4_c_cl_o" => {
+                self.cmp_mip0_shortcuts.gather4_c_implicit += 1;
+                CMP_MIP0_SHORTCUTS
+                    .gather4_c_implicit
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                (74, true)
+            }
             "image_load" | "image_load_mip" => (66, false),
             "image_get_resinfo" => (72, false),
             _ => return Err(name),
@@ -12593,7 +12738,13 @@ impl<'a> Lower<'a> {
                     }
                     if matches!(op, 64 | 65) {
                         // DXIL sampleCmp* requires immediate constant offsets in -8..=7.
-                        // Fold dynamic or out-of-range texel offsets into normalized UVs.
+                        // Fold dynamic or out-of-range texel offsets into normalized UVs
+                        // using mip-0 dimensions (`getDimensions(h, 0)`).
+                        // shortcut: exact for `image_sample_c_lz_o` (mip 0); for `image_sample_c_l_o`
+                        // and non-pixel `image_sample_c*`, `sampleCmpLevelZero` samples mip 0 anyway
+                        // (sharing the SM 6.6 mip-0 shortcut above); for pixel `image_sample_c_o` /
+                        // `image_sample_c_cl_o`, the implicit derivative mip is unknown at lowering
+                        // time, so mip-0 texel size is an approximation.
                         let i32t = self.s.t.i32;
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
                         let d = self
@@ -14574,18 +14725,70 @@ mod shadow_lowering_tests {
             mesh_stride: 0,
         };
         let lowered = lower(&parts)?;
-        if let Some(path) = crate::emit::validator::Validator::default_path()
-            && let Ok(mut v) = crate::emit::validator::Validator::load(Some(&path))
-        {
-            let mut container = lowered.dxil.clone();
-            v.validate(&mut container)
-                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
-        }
+        validate_dxil_container(&lowered.dxil);
         Ok(lowered)
+    }
+
+    static DXIL_VALIDATED_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static DXIL_SKIPPED_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn handle_missing_dxil_validator(
+        reason: &str,
+        in_ci: bool,
+        skipped_counter: &std::sync::atomic::AtomicUsize,
+    ) -> Result<usize, String> {
+        if in_ci {
+            return Err(format!(
+                "DXIL validation cannot be skipped in CI: dxil.dll unavailable ({reason})"
+            ));
+        }
+        let n = skipped_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {reason}; skipped={n})");
+        Ok(n)
+    }
+
+    fn validate_dxil_container(dxil: &[u8]) {
+        let loaded = match crate::emit::validator::Validator::default_path() {
+            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
+            None => crate::emit::validator::Validator::load(None),
+        };
+        match loaded {
+            Ok(mut v) => {
+                let mut container = dxil.to_vec();
+                v.validate(&mut container)
+                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+                DXIL_VALIDATED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(why) => {
+                let in_ci = std::env::var_os("CI").is_some();
+                if let Err(msg) = handle_missing_dxil_validator(&why, in_ci, &DXIL_SKIPPED_COUNT) {
+                    panic!("{msg}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dxil_validation_skip_is_loud_locally_and_fails_in_ci() {
+        let skipped = std::sync::atomic::AtomicUsize::new(0);
+        let ci_err = handle_missing_dxil_validator("missing", true, &skipped)
+            .expect_err("CI must fail when dxil.dll is unavailable");
+        assert!(ci_err.contains("CI"), "{ci_err}");
+        assert_eq!(skipped.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        let n1 = handle_missing_dxil_validator("missing", false, &skipped)
+            .expect("local skip must record count");
+        let n2 = handle_missing_dxil_validator("missing", false, &skipped)
+            .expect("second local skip must increment count");
+        assert_eq!((n1, n2), (1, 2));
     }
 
     #[test]
     fn lower_image_gather4_c_lz_and_offset_emits_texture_gather_cmp() {
+        use crate::emit::bitcode::CallArg;
+
         // image_gather4_c_lz (0x04f): v0=ref, v1=u, v2=v -> v[10:13]
         let lowered = build_and_lower(HwStage::Ps, |code| {
             push_v_mov_lit(code, 0, 0.5f32.to_bits());
@@ -14596,35 +14799,41 @@ mod shadow_lowering_tests {
         })
         .expect("image_gather4_c_lz must lower to hardware textureGatherCmp");
         assert_eq!(lowered.cmp_samplers, 1);
-        assert!(
-            lowered
-                .dxil_funcs
-                .iter()
-                .any(|f| f == "dx.op.textureGatherCmp.f32"),
-            "expected dx.op.textureGatherCmp.f32, got {:?}",
-            lowered.dxil_funcs
-        );
+        assert_eq!(lowered.cmp_mip0_shortcuts.total(), 0);
+        let calls = lowered.calls_to("dx.op.textureGatherCmp.f32");
+        assert_eq!(calls.len(), 1, "expected 1 textureGatherCmp call, got {calls:?}");
+        let args = calls[0];
+        assert_eq!(args[0], CallArg::Int(74));
+        assert_eq!(args[3], CallArg::Float(0.25));
+        assert_eq!(args[4], CallArg::Float(0.75));
+        assert_eq!(args[5], CallArg::Undef);
+        assert_eq!(args[6], CallArg::Undef);
+        assert_eq!(args[7], CallArg::Int(0));
+        assert_eq!(args[8], CallArg::Int(0));
+        assert_eq!(args[9], CallArg::Int(0)); // channel from dmask=0x1
+        assert_eq!(args[10], CallArg::Float(0.5)); // z-compare reference
 
-        // image_gather4_c_lz_o (0x05f): v0=offset(1, -1), v1=ref, v2=u, v3=v -> v[10:13]
+        // image_gather4_c_lz_o (0x05f): v0=offset(1, -1), v1=ref, v2=u, v3=v, dmask=0x4 (ch 2)
         let off_1_neg1 = 1u32 | ((0x3Fu32) << 8);
         let lowered_off = build_and_lower(HwStage::Ps, |code| {
             push_v_mov_lit(code, 0, off_1_neg1);
             push_v_mov_lit(code, 1, 0.5f32.to_bits());
             push_v_mov_lit(code, 2, 0.25f32.to_bits());
             push_v_mov_lit(code, 3, 0.75f32.to_bits());
-            push_mimg(code, 0x05f, 10, 0, 8, 16, 0x1, 1, false);
+            push_mimg(code, 0x05f, 10, 0, 8, 16, 0x4, 1, false);
             push_exp_mrt0(code, 10, 11, 12, 13);
         })
         .expect("image_gather4_c_lz_o must lower to hardware textureGatherCmp");
         assert_eq!(lowered_off.cmp_samplers, 1);
-        assert!(
-            lowered_off
-                .dxil_funcs
-                .iter()
-                .any(|f| f == "dx.op.textureGatherCmp.f32"),
-            "expected dx.op.textureGatherCmp.f32, got {:?}",
-            lowered_off.dxil_funcs
-        );
+        assert_eq!(lowered_off.cmp_mip0_shortcuts.total(), 0);
+        let off_calls = lowered_off.calls_to("dx.op.textureGatherCmp.f32");
+        assert_eq!(off_calls.len(), 1);
+        assert_eq!(off_calls[0][3], CallArg::Float(0.25));
+        assert_eq!(off_calls[0][4], CallArg::Float(0.75));
+        assert_eq!(off_calls[0][7], CallArg::Int(1));
+        assert_eq!(off_calls[0][8], CallArg::Int(-1));
+        assert_eq!(off_calls[0][9], CallArg::Int(2)); // dmask=0x4 -> channel 2
+        assert_eq!(off_calls[0][10], CallArg::Float(0.5));
 
         // 2D array (cascade shadow map, dim=5): v0=ref, v1=u, v2=v, v3=slice
         let lowered_arr = build_and_lower(HwStage::Ps, |code| {
@@ -14637,6 +14846,12 @@ mod shadow_lowering_tests {
         })
         .expect("2D array image_gather4_c_lz must lower and validate");
         assert_eq!(lowered_arr.cmp_samplers, 1);
+        let arr_calls = lowered_arr.calls_to("dx.op.textureGatherCmp.f32");
+        assert_eq!(arr_calls.len(), 1);
+        assert_eq!(arr_calls[0][3], CallArg::Float(0.25));
+        assert_eq!(arr_calls[0][4], CallArg::Float(0.75));
+        assert_eq!(arr_calls[0][5], CallArg::Float(1.0)); // array slice
+        assert_eq!(arr_calls[0][10], CallArg::Float(0.5));
 
         // Cube shadow map (dim=3): v0=ref, v1=s, v2=t, v3=face
         let lowered_cube = build_and_lower(HwStage::Ps, |code| {
@@ -14649,6 +14864,11 @@ mod shadow_lowering_tests {
         })
         .expect("cube image_gather4_c_lz must lower and validate");
         assert_eq!(lowered_cube.cmp_samplers, 1);
+        let cube_calls = lowered_cube.calls_to("dx.op.textureGatherCmp.f32");
+        assert_eq!(cube_calls.len(), 1);
+        assert_eq!(cube_calls[0][7], CallArg::Undef); // cube has no texel offsets
+        assert_eq!(cube_calls[0][8], CallArg::Undef);
+        assert_eq!(cube_calls[0][10], CallArg::Float(0.5));
 
         // Dynamic offset in compute shader (v0 is thread-id X, non-constant)
         let lowered_dyn = build_and_lower(HwStage::Cs, |code| {
@@ -14664,10 +14884,17 @@ mod shadow_lowering_tests {
         })
         .expect("dynamic-offset image_gather4_c_lz_o must lower and validate");
         assert_eq!(lowered_dyn.cmp_samplers, 1);
+        let dyn_calls = lowered_dyn.calls_to("dx.op.textureGatherCmp.f32");
+        assert_eq!(dyn_calls.len(), 1);
+        assert_eq!(dyn_calls[0][7], CallArg::Dynamic); // dynamic offset preserved for gather
+        assert_eq!(dyn_calls[0][8], CallArg::Dynamic);
+        assert_eq!(dyn_calls[0][10], CallArg::Float(0.5));
     }
 
     #[test]
     fn lower_image_sample_c_offset_and_clamp_variants() {
+        use crate::emit::bitcode::CallArg;
+
         let off_1_neg1 = 1u32 | ((0x3Fu32) << 8);
         // image_sample_c_lz_o (0x03f) with constant offset
         let lz_o = build_and_lower(HwStage::Ps, |code| {
@@ -14680,27 +14907,42 @@ mod shadow_lowering_tests {
         })
         .expect("image_sample_c_lz_o must lower");
         assert_eq!(lz_o.cmp_samplers, 1);
-        assert!(
-            lz_o.dxil_funcs
-                .iter()
-                .any(|f| f == "dx.op.sampleCmpLevelZero.f32")
-        );
+        assert_eq!(lz_o.cmp_mip0_shortcuts.total(), 0);
+        let lz_calls = lz_o.calls_to("dx.op.sampleCmpLevelZero.f32");
+        assert_eq!(lz_calls.len(), 1);
+        assert_eq!(lz_calls[0][0], CallArg::Int(65));
+        assert_eq!(lz_calls[0][3], CallArg::Float(0.25));
+        assert_eq!(lz_calls[0][4], CallArg::Float(0.75));
+        assert_eq!(lz_calls[0][7], CallArg::Int(1));
+        assert_eq!(lz_calls[0][8], CallArg::Int(-1));
+        assert_eq!(lz_calls[0][9], CallArg::Undef);
+        assert_eq!(lz_calls[0][10], CallArg::Float(0.5));
 
-        // image_sample_c_o (0x038) and image_sample_c_cl_o (0x039) in PS
+        // image_sample_c_cl_o (0x039) in PS: offset + ref + u + v + clamp
         let cl_o = build_and_lower(HwStage::Ps, |code| {
             push_v_mov_lit(code, 0, off_1_neg1);
             push_v_mov_lit(code, 1, 0.5f32.to_bits());
             push_v_mov_lit(code, 2, 0.25f32.to_bits());
             push_v_mov_lit(code, 3, 0.75f32.to_bits());
-            push_v_mov_lit(code, 4, 0.0f32.to_bits()); // clamp
+            push_v_mov_lit(code, 4, 1.25f32.to_bits()); // clamp
             push_mimg(code, 0x039, 10, 0, 8, 16, 0x1, 1, false);
             push_exp_mrt0(code, 10, 10, 10, 10);
         })
         .expect("image_sample_c_cl_o must lower");
         assert_eq!(cl_o.cmp_samplers, 1);
-        assert!(cl_o.dxil_funcs.iter().any(|f| f == "dx.op.sampleCmp.f32"));
+        assert_eq!(cl_o.cmp_mip0_shortcuts.total(), 0);
+        let cl_calls = cl_o.calls_to("dx.op.sampleCmp.f32");
+        assert_eq!(cl_calls.len(), 1);
+        assert_eq!(cl_calls[0][0], CallArg::Int(64));
+        assert_eq!(cl_calls[0][3], CallArg::Float(0.25));
+        assert_eq!(cl_calls[0][4], CallArg::Float(0.75));
+        assert_eq!(cl_calls[0][7], CallArg::Int(1));
+        assert_eq!(cl_calls[0][8], CallArg::Int(-1));
+        assert_eq!(cl_calls[0][10], CallArg::Float(0.5));
+        assert_eq!(cl_calls[0][11], CallArg::Float(1.25)); // clamp operand
 
         // image_sample_c_lz_o with out-of-range offset (e.g. +12) must fold via getDimensions
+        // and pass zero immediate offsets to sampleCmpLevelZero.
         let off_12 = 12u32;
         let lz_o_wide = build_and_lower(HwStage::Ps, |code| {
             push_v_mov_lit(code, 0, off_12);
@@ -14711,17 +14953,96 @@ mod shadow_lowering_tests {
             push_exp_mrt0(code, 10, 10, 10, 10);
         })
         .expect("image_sample_c_lz_o with out-of-range offset must lower cleanly");
-        assert!(lz_o_wide.dxil_funcs.iter().any(|f| f == "dx.op.getDimensions"));
-        assert!(
-            lz_o_wide
-                .dxil_funcs
-                .iter()
-                .any(|f| f == "dx.op.sampleCmpLevelZero.f32")
-        );
+        let dims_calls = lz_o_wide.calls_to("dx.op.getDimensions");
+        assert_eq!(dims_calls.len(), 1);
+        assert_eq!(dims_calls[0][0], CallArg::Int(72));
+        assert_eq!(dims_calls[0][2], CallArg::Int(0)); // mip 0
+        let wide_calls = lz_o_wide.calls_to("dx.op.sampleCmpLevelZero.f32");
+        assert_eq!(wide_calls.len(), 1);
+        assert_eq!(wide_calls[0][3], CallArg::Dynamic); // folded u = 0.25 + 12 / width
+        assert_eq!(wide_calls[0][4], CallArg::Dynamic); // folded v = 0.75 + 0 / height
+        assert_eq!(wide_calls[0][7], CallArg::Int(0)); // zeroed immediate offset X
+        assert_eq!(wide_calls[0][8], CallArg::Int(0)); // zeroed immediate offset Y
+        assert_eq!(wide_calls[0][10], CallArg::Float(0.5));
+    }
+
+    #[test]
+    fn lower_image_sample_c_o_and_l_o_check_operands() {
+        use crate::emit::bitcode::CallArg;
+
+        let off_2_neg3 = 2u32 | (((-3i32 as u32) & 0x3F) << 8);
+
+        // image_sample_c_o (0x038) in PS: offset + ref + u + v -> dx.op.sampleCmp.f32 (no clamp)
+        let c_o = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, off_2_neg3);
+            push_v_mov_lit(code, 1, 0.625f32.to_bits());
+            push_v_mov_lit(code, 2, 0.125f32.to_bits());
+            push_v_mov_lit(code, 3, 0.875f32.to_bits());
+            push_mimg(code, 0x038, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_o must lower");
+        assert_eq!(c_o.cmp_samplers, 1);
+        assert_eq!(c_o.cmp_mip0_shortcuts.total(), 0);
+        let c_o_calls = c_o.calls_to("dx.op.sampleCmp.f32");
+        assert_eq!(c_o_calls.len(), 1);
+        assert_eq!(c_o_calls[0][0], CallArg::Int(64));
+        assert_eq!(c_o_calls[0][3], CallArg::Float(0.125));
+        assert_eq!(c_o_calls[0][4], CallArg::Float(0.875));
+        assert_eq!(c_o_calls[0][7], CallArg::Int(2));
+        assert_eq!(c_o_calls[0][8], CallArg::Int(-3));
+        assert_eq!(c_o_calls[0][10], CallArg::Float(0.625));
+        assert_eq!(c_o_calls[0][11], CallArg::Undef); // no clamp operand
+
+        // image_sample_c_l_o (0x03c) in PS: offset + ref + u + v + lod -> dx.op.sampleCmpLevelZero.f32
+        let c_l_o = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, off_2_neg3);
+            push_v_mov_lit(code, 1, 0.625f32.to_bits());
+            push_v_mov_lit(code, 2, 0.125f32.to_bits());
+            push_v_mov_lit(code, 3, 0.875f32.to_bits());
+            push_v_mov_lit(code, 4, 2.0f32.to_bits()); // explicit lod (mip-0 shortcut in SM 6.6)
+            push_mimg(code, 0x03c, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_l_o must lower");
+        assert_eq!(c_l_o.cmp_samplers, 1);
+        assert_eq!(c_l_o.cmp_mip0_shortcuts.sample_c_l, 1);
+        let c_l_o_calls = c_l_o.calls_to("dx.op.sampleCmpLevelZero.f32");
+        assert_eq!(c_l_o_calls.len(), 1);
+        assert_eq!(c_l_o_calls[0][0], CallArg::Int(65));
+        assert_eq!(c_l_o_calls[0][3], CallArg::Float(0.125));
+        assert_eq!(c_l_o_calls[0][4], CallArg::Float(0.875));
+        assert_eq!(c_l_o_calls[0][7], CallArg::Int(2));
+        assert_eq!(c_l_o_calls[0][8], CallArg::Int(-3));
+        assert_eq!(c_l_o_calls[0][10], CallArg::Float(0.625));
+
+        // image_sample_c_l_o (0x03c) with out-of-range offset (+12) folds via getDimensions(h, 0)
+        let c_l_o_wide = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 12u32);
+            push_v_mov_lit(code, 1, 0.625f32.to_bits());
+            push_v_mov_lit(code, 2, 0.125f32.to_bits());
+            push_v_mov_lit(code, 3, 0.875f32.to_bits());
+            push_v_mov_lit(code, 4, 2.0f32.to_bits());
+            push_mimg(code, 0x03c, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_l_o with out-of-range offset must lower");
+        assert_eq!(c_l_o_wide.cmp_mip0_shortcuts.sample_c_l, 1);
+        let dims = c_l_o_wide.calls_to("dx.op.getDimensions");
+        assert_eq!(dims.len(), 1);
+        assert_eq!(dims[0][2], CallArg::Int(0));
+        let wide_calls = c_l_o_wide.calls_to("dx.op.sampleCmpLevelZero.f32");
+        assert_eq!(wide_calls.len(), 1);
+        assert_eq!(wide_calls[0][3], CallArg::Dynamic);
+        assert_eq!(wide_calls[0][7], CallArg::Int(0));
+        assert_eq!(wide_calls[0][8], CallArg::Int(0));
+        assert_eq!(wide_calls[0][10], CallArg::Float(0.625));
     }
 
     #[test]
     fn lower_compute_image_sample_c_and_gather4_c() {
+        use crate::emit::bitcode::CallArg;
+
         // Compute shader using image_sample_c (0x028), image_sample_c_l (0x02c), image_gather4_c (0x048)
         let lowered = build_and_lower(HwStage::Cs, |code| {
             // Load 2D UAV descriptor into s[20:27] from UAV table at s2 (high half s3 = 0).
@@ -14741,18 +15062,71 @@ mod shadow_lowering_tests {
         })
         .expect("compute comparison sample and gather4_c must lower");
         assert_eq!(lowered.cmp_samplers, 1);
-        assert!(
-            lowered
-                .dxil_funcs
-                .iter()
-                .any(|f| f == "dx.op.sampleCmpLevelZero.f32")
+        assert_eq!(
+            lowered.cmp_mip0_shortcuts,
+            CmpMip0Shortcuts {
+                sample_c_l: 1,
+                gather4_c_l: 0,
+                gather4_c_implicit: 1,
+                non_pixel_sample_c: 1,
+            }
         );
-        assert!(
-            lowered
-                .dxil_funcs
-                .iter()
-                .any(|f| f == "dx.op.textureGatherCmp.f32")
-        );
+        let cmp_calls = lowered.calls_to("dx.op.sampleCmpLevelZero.f32");
+        assert_eq!(cmp_calls.len(), 2);
+        for call in &cmp_calls {
+            assert_eq!(call[0], CallArg::Int(65));
+            assert_eq!(call[3], CallArg::Float(0.25));
+            assert_eq!(call[4], CallArg::Float(0.75));
+            assert_eq!(call[10], CallArg::Float(0.5));
+        }
+        let gather_calls = lowered.calls_to("dx.op.textureGatherCmp.f32");
+        assert_eq!(gather_calls.len(), 1);
+        assert_eq!(gather_calls[0][0], CallArg::Int(74));
+        assert_eq!(gather_calls[0][3], CallArg::Float(0.25));
+        assert_eq!(gather_calls[0][4], CallArg::Float(0.75));
+        assert_eq!(gather_calls[0][9], CallArg::Int(0));
+        assert_eq!(gather_calls[0][10], CallArg::Float(0.5));
+    }
+
+    #[test]
+    fn comparison_mip0_shortcuts_are_counted_and_logged_once() {
+        // Explicit-level gather4_c_l (0x04c) and gather4_c_l_o (0x05c) increment gather4_c_l.
+        let gather_l = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 0.5f32.to_bits());
+            push_v_mov_lit(code, 1, 0.25f32.to_bits());
+            push_v_mov_lit(code, 2, 0.75f32.to_bits());
+            push_v_mov_lit(code, 3, 1.0f32.to_bits());
+            push_mimg(code, 0x04c, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 11, 12, 13);
+        })
+        .expect("image_gather4_c_l must lower");
+        assert_eq!(gather_l.cmp_mip0_shortcuts.gather4_c_l, 1);
+        assert_eq!(gather_l.cmp_mip0_shortcuts.total(), 1);
+
+        // Once-per-run stats tracker stays silent at 0, emits once when non-zero, then silences.
+        let stats = CmpMip0ShortcutStats::new();
+        assert_eq!(stats.take_once(), None);
+        stats
+            .sample_c_l
+            .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        stats
+            .gather4_c_l
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        stats
+            .gather4_c_implicit
+            .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+        stats
+            .non_pixel_sample_c
+            .fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        let first = stats
+            .take_once()
+            .expect("must emit once when shortcuts fired");
+        assert!(first.contains("total=10"), "{first}");
+        assert!(first.contains("image_sample_c_l*=2"), "{first}");
+        assert!(first.contains("image_gather4_c_l*=1"), "{first}");
+        assert!(first.contains("image_gather4_c_implicit*=3"), "{first}");
+        assert!(first.contains("non_pixel_image_sample_c*=4"), "{first}");
+        assert_eq!(stats.take_once(), None);
     }
 
     #[test]
@@ -14782,6 +15156,81 @@ mod shadow_lowering_tests {
         })
         .expect("image_sample_c_lz with a16 and multi-channel dmask must lower");
         assert_eq!(a16_multi.sample_cmp_extracts, vec![0, 0]);
+    }
+
+    #[test]
+    fn compute_image_sample_cl_o_sets_console_lanes_and_wave32() {
+        use crate::emit::bitcode::CallArg;
+
+        let off_1_neg1 = 1u32 | ((0x3Fu32) << 8);
+        // image_sample_cl_o (0x031) in CS: v0=offset(1,-1), v1=u, v2=v, v3=clamp -> v[10:13]
+        let lowered = build_and_lower(HwStage::Cs, |code| {
+            push_s_mov_lit(code, 3, 0);
+            push_s_load_dwordx8(code, 20, 2, 0);
+            push_v_mov_lit(code, 0, off_1_neg1);
+            push_v_mov_lit(code, 1, 0.25f32.to_bits());
+            push_v_mov_lit(code, 2, 0.75f32.to_bits());
+            push_v_mov_lit(code, 3, 0.5f32.to_bits());
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_mimg(code, 0x031, 10, 0, 8, 16, 0xF, 1, false);
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false);
+        })
+        .expect("compute image_sample_cl_o must lower with console lanes");
+        assert_eq!(
+            lowered.wave_size,
+            Some(32),
+            "compute image_sample_cl_o must request console wave_size=Some(32)"
+        );
+        let grad_calls = lowered.calls_to("dx.op.sampleGrad.f32");
+        assert_eq!(grad_calls.len(), 1);
+        assert_eq!(grad_calls[0][0], CallArg::Int(63));
+        assert_eq!(grad_calls[0][3], CallArg::Float(0.25));
+        assert_eq!(grad_calls[0][4], CallArg::Float(0.75));
+        assert_eq!(grad_calls[0][7], CallArg::Int(1));
+        assert_eq!(grad_calls[0][8], CallArg::Int(-1));
+        assert_eq!(grad_calls[0][16], CallArg::Float(0.5)); // clamp
+    }
+
+    #[test]
+    fn implicit_derivatives_audit_matches_compute_quad_ops() {
+        for op in [
+            "image_sample",
+            "image_sample_o",
+            "image_sample_cl",
+            "image_sample_cl_o",
+            "image_sample_b",
+            "image_sample_b_cl",
+        ] {
+            assert!(
+                implicit_derivatives(op),
+                "{op} lowers via quad_lanes in compute and must be in implicit_derivatives()"
+            );
+        }
+        // Comparison and gather ops newly accepted in #46 do not use quad_lanes in compute.
+        for op in [
+            "image_sample_c",
+            "image_sample_c_o",
+            "image_sample_c_cl",
+            "image_sample_c_cl_o",
+            "image_sample_c_lz",
+            "image_sample_c_lz_o",
+            "image_sample_c_l",
+            "image_sample_c_l_o",
+            "image_gather4_c",
+            "image_gather4_c_o",
+            "image_gather4_c_lz",
+            "image_gather4_c_lz_o",
+            "image_gather4_c_cl",
+            "image_gather4_c_cl_o",
+            "image_gather4_c_l",
+            "image_gather4_c_l_o",
+        ] {
+            assert!(
+                !implicit_derivatives(op),
+                "{op} does not use quad_lanes in compute"
+            );
+        }
     }
 }
 
