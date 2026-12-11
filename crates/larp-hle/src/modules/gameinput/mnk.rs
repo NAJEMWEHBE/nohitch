@@ -524,6 +524,7 @@ enum SprintMode {
     Click,
     /// The left stick held in while moving.
     HoldLs,
+    /// A tapped over and over while moving (classic console sprint style).
     TapA,
     /// A held while moving.
     HoldA,

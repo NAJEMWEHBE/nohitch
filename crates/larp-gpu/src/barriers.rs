@@ -170,6 +170,8 @@ const READ_ONLY_ACCESS_MASK: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_RTAS_READ
     | ACCESS_SHADING_RATE_SOURCE;
 
+/// The sync bits the title's sync mapping gives (the title's global barrier
+/// ORs pending ones): ALL,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
 const SYNC_IMAGE: u32 = SYNC_ALL
@@ -183,6 +185,7 @@ const SYNC_IMAGE: u32 = SYNC_ALL
     | SYNC_RESOLVE
     | SYNC_EXECUTE_INDIRECT
     | SYNC_ALL_SHADING;
+/// The access bits its access mapping gives; NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_CONSTANT_BUFFER
     | ACCESS_INDEX_BUFFER

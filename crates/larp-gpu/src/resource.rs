@@ -3094,6 +3094,8 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
 
 /// The first mip a placed texture's view shows. Every view kind with
 /// levels has it in the same word (2D, 2D array, 3D, cube, cube array), and
+/// the title's mip-range SRV rewrite after a mip swap writes it into each:
+/// a 2D array view also for a texture of
 /// one slice (its flag at +69 bit 7).
 pub(crate) fn first_mip(view: &[u32]) -> u32 {
     const TEXTURE_2D: u32 = 4;

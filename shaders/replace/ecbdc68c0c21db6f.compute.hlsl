@@ -1,4 +1,5 @@
 // ecbdc68c0c21db6f, compute: the bounds-checked variant of d3c330847c597f3c, the
+// classifier of 16x16 screen tiles against the water volumes' records that feeds the underwater mask.
 // Its console code is d3c330847c597f3c's but for the far
 // pixel edges, bounded by the target (0x174-0x178), and the counters' bytes, 32 further on (0xfac). The addresses
 // below are d3c330847c597f3c's: in this program those from 0x174 on lie 0x10 further on. One thread a
