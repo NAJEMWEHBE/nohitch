@@ -15,9 +15,11 @@
 
 pub mod dxgi_probe;
 pub mod input_probe;
+pub mod input_test;
 pub mod launcher;
 
 pub use input_probe::{InputDevices, InputPadInfo};
+pub use input_test::{InputTestPress, InputTestStatus};
 
 use dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use serde::{Deserialize, Serialize};
@@ -1066,6 +1068,57 @@ async fn list_input_devices() -> InputDevices {
     input_probe::list_input_devices()
 }
 
+/// "A Runtime is running" for the live button test (ADR 0007), never from telemetry: the
+/// Deck's own launched Runtime (also one an earlier Deck started), or any process a snapshot
+/// finds under a Runtime's name. A launcher busy with a start counts as running.
+fn runtime_running_now(launcher: &launcher::Launcher) -> bool {
+    if launcher.try_running().unwrap_or(true) {
+        return true;
+    }
+    input_test::runtime_process_found(&input_test::runtime_process_names(&deck_runtime_exe()))
+}
+
+/// The Runtime exe the Deck launches (beside the Deck, or `NOHITCH_RUNTIME_EXE`).
+fn deck_runtime_exe() -> PathBuf {
+    std::env::current_exe()
+        .map(|deck| launcher::resolve_runtime_exe(&deck, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+        .unwrap_or_else(|_| PathBuf::from(launcher::RUNTIME_EXE_NAME))
+}
+
+/// The Deck's live button test, reading the `SDL3.dll` shipped beside the Runtime.
+fn deck_input_tester() -> input_test::InputTestManager {
+    let runtime = deck_runtime_exe();
+    let dir = runtime.parent().map(Path::to_path_buf).unwrap_or_default();
+    input_test::InputTestManager::new(Box::new(input_test::SystemBackend::new(dir.join("SDL3.dll"))))
+}
+
+/// Tauri command: the Controls tab's test strip is on screen and the Deck visible. Opens pads
+/// (SDL3, else XInput) only when no Runtime runs; otherwise reports the paused state.
+#[tauri::command]
+async fn start_input_test(
+    tester: tauri::State<'_, std::sync::Arc<input_test::InputTestManager>>,
+    launcher: tauri::State<'_, launcher::Launcher>,
+) -> Result<InputTestStatus, String> {
+    Ok(tester.start(|| runtime_running_now(&launcher)))
+}
+
+/// Tauri command: one read of the test strip (what is down, what went down, the hint).
+#[tauri::command]
+async fn poll_input_test(
+    tester: tauri::State<'_, std::sync::Arc<input_test::InputTestManager>>,
+    launcher: tauri::State<'_, launcher::Launcher>,
+) -> Result<InputTestStatus, String> {
+    Ok(tester.poll(|| runtime_running_now(&launcher)))
+}
+
+/// Tauri command: the strip left the screen. Closes every pad and quits SDL's gamepads.
+#[tauri::command]
+async fn stop_input_test(
+    tester: tauri::State<'_, std::sync::Arc<input_test::InputTestManager>>,
+) -> Result<InputTestStatus, String> {
+    Ok(tester.stop())
+}
+
 /// Tauri command: returns the raw `dxgi_probe::HardwareProbe` snapshot.
 #[tauri::command]
 fn get_hardware_probe() -> HardwareProbe {
@@ -1839,8 +1892,40 @@ fn deck_launcher() -> launcher::Launcher {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use std::sync::Arc;
+    use tauri::Manager;
+
+    let tester = Arc::new(deck_input_tester());
+    let before_spawn = tester.clone();
     tauri::Builder::default()
-        .manage(deck_launcher())
+        // ADR 0007: every pad closed, and SDL's gamepads quit, before the Runtime spawns.
+        .manage(deck_launcher().with_before_spawn(move || before_spawn.close_for_launch()))
+        .manage(tester)
+        .setup(|app| {
+            // The backend's own check once a second while pads are open: a Runtime started
+            // outside this Deck closes them even if the strip's UI stopped polling.
+            let handle = app.handle().clone();
+            std::thread::Builder::new()
+                .name("deck-input-test-watchdog".into())
+                .spawn(move || loop {
+                    std::thread::sleep(input_test::GUARD_PERIOD);
+                    let tester = handle.state::<Arc<input_test::InputTestManager>>();
+                    let launcher = handle.state::<launcher::Launcher>();
+                    tester.watchdog(|| runtime_running_now(&launcher));
+                })?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Hidden, minimised (which blurs), blurred or closing: no pad stays open.
+            if matches!(
+                event,
+                tauri::WindowEvent::Focused(false)
+                    | tauri::WindowEvent::CloseRequested { .. }
+                    | tauri::WindowEvent::Destroyed
+            ) {
+                window.state::<Arc<input_test::InputTestManager>>().hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             probe_host_environment,
             get_hardware_probe,
@@ -1861,6 +1946,9 @@ pub fn run() {
             write_keymap_lines,
             reset_keymap,
             list_input_devices,
+            start_input_test,
+            poll_input_test,
+            stop_input_test,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
