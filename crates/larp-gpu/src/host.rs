@@ -12790,6 +12790,7 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            start_borderless(hwnd);
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -13543,13 +13544,57 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_SYSCHAR => wparam == usize::from(b'\r'),
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
+    if hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
+        return false;
+    }
+    let at_start = borderless_message();
+    if at_start != 0 && message == at_start {
+        switch_borderless(HWND(hwnd));
+        return true;
+    }
+    if !enter || lparam & ALT == 0 {
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
         switch_borderless(HWND(hwnd));
     }
     true
+}
+
+/// Whether the picture's window starts as a borderless one over its monitor:
+/// `LARP_BORDERLESS`, on unless `off`, `0`, `false` or `windowed`. The title
+/// makes its window at its output size, which on a display of that same size
+/// leaves the title bar and edges pushing part of it off screen.
+fn borderless_at_start(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(v) = value.and_then(|v| v.to_str()) else { return true };
+    !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "windowed")
+}
+
+/// The message that asks the picture's window, on its own thread, to become
+/// borderless at start (0 if it could not be registered).
+fn borderless_message() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // SAFETY: a constant, NUL-terminated name.
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("NoHitch.BorderlessAtStart")) })
+}
+
+/// Asks `hwnd` once, as the swap chain is made for it, to become borderless
+/// over its monitor ([`borderless_at_start`]). Posted, not done here: this is
+/// not the window's thread, and moving the window sends it messages its
+/// thread must answer while it may be waiting on this one. The window's
+/// procedure ([`alt_enter`]) then switches it as Alt+Enter does.
+fn start_borderless(hwnd: HWND) {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref()) || ASKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let message = borderless_message();
+    // SAFETY: a window of this process; posting only queues the message.
+    if message == 0 || unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_err() {
+        tracing::warn!("window: could not ask it to cover its monitor; Alt+Enter still does");
+        return;
+    }
+    tracing::info!("window: covers its monitor, borderless (Alt+Enter switches back; LARP_BORDERLESS=off keeps it a window)");
 }
 
 /// How a window was before [`switch_borderless`] made it cover its monitor.
@@ -13682,6 +13727,18 @@ mod present_tests {
         DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
         DXGI_ERROR_INVALID_CALL, DXGI_STATUS_OCCLUDED,
     };
+
+    #[test]
+    fn the_picture_starts_borderless_unless_asked_windowed() {
+        use std::ffi::OsStr;
+        assert!(borderless_at_start(None));
+        assert!(borderless_at_start(Some(OsStr::new(""))));
+        assert!(borderless_at_start(Some(OsStr::new("on"))));
+        assert!(borderless_at_start(Some(OsStr::new("1"))));
+        for off in ["off", "OFF", "0", "false", "windowed", " Windowed "] {
+            assert!(!borderless_at_start(Some(OsStr::new(off))), "{off}");
+        }
+    }
 
     #[test]
     fn present_results_are_classified() {
