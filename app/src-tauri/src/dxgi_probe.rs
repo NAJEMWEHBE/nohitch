@@ -175,21 +175,30 @@ pub fn state_dir() -> PathBuf {
                 .map(|home| PathBuf::from(home.trim()).join(".local/state/nohitch"))
         });
 
+    let cwd = std::env::current_dir().ok();
     resolve_state_dir_from(
         nohitch.as_deref(),
         platform_default.as_deref(),
         &std::env::temp_dir().join("NoHitch"),
+        cwd.as_deref(),
     )
 }
 
 /// Pure, side-effect-free resolver for `state_dir()` so unit tests never mutate process env.
+/// A relative `NOHITCH_STATE_DIR` is resolved against `deck_cwd`, the Deck's working folder:
+/// the Runtime starts in its own folder, so it must be handed the resolved path.
 pub fn resolve_state_dir_from(
     nohitch_state_dir: Option<&str>,
     platform_default: Option<&Path>,
     fallback_root: &Path,
+    deck_cwd: Option<&Path>,
 ) -> PathBuf {
     if let Some(dir) = nohitch_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(dir);
+        let dir = PathBuf::from(dir);
+        return match deck_cwd {
+            Some(cwd) if dir.is_relative() && !dir.has_root() => cwd.join(dir),
+            _ => dir,
+        };
     }
     if let Some(default_path) = platform_default {
         return default_path.to_path_buf();
@@ -242,12 +251,23 @@ pub fn probe_hardware_for_dir(state_root: &Path) -> HardwareProbe {
     }
 }
 
+/// The free disk space shown (GiB, two decimals) and its status, from the measured GiB.
+/// The status uses the measured value; the shown value is rounded down, so it never reads
+/// 2.00 or 5.00 for space just under those lines.
+pub fn free_disk_reading(free_disk_gb: Option<f64>) -> (f64, DiskSpaceStatus) {
+    match free_disk_gb {
+        Some(gb) => {
+            let status = evaluate_free_disk_gb(gb);
+            // The small nudge keeps values such as 250.5 from flooring to 250.49.
+            let shown = if gb.is_finite() { (gb * 100.0 + 1e-6).floor() / 100.0 } else { 0.0 };
+            (shown, status)
+        }
+        None => (0.0, DiskSpaceStatus::Unknown),
+    }
+}
+
 fn fallback_probe(state_root: &Path, free_disk_gb: Option<f64>) -> HardwareProbe {
-    let free_gb = free_disk_gb.unwrap_or(0.0);
-    let disk_status = match free_disk_gb {
-        Some(gb) => evaluate_free_disk_gb(gb),
-        None => DiskSpaceStatus::Unknown,
-    };
+    let (free_gb, disk_status) = free_disk_reading(free_disk_gb);
 
     HardwareProbe {
         adapter_name: "Unknown GPU Adapter".to_string(),
@@ -709,8 +729,7 @@ mod win32_dxgi {
         if ok == 0 {
             return None;
         }
-        let gb = avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        Some((gb * 100.0).round() / 100.0)
+        Some(avail_bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 
     fn query_display_refresh_hz(adapter: &ComPtr) -> f64 {
@@ -978,11 +997,7 @@ mod win32_dxgi {
             d3d12_caps.unwrap_or_else(|| (0, "None".to_string(), "Unknown".to_string()));
         let display_refresh_hz = query_display_refresh_hz(adapter);
 
-        let free_disk_gb = free_disk_opt.unwrap_or(0.0);
-        let disk_space_status = match free_disk_opt {
-            Some(gb) => evaluate_free_disk_gb(gb),
-            None => DiskSpaceStatus::Unknown,
-        };
+        let (free_disk_gb, disk_space_status) = free_disk_reading(free_disk_opt);
 
         HardwareProbe {
             adapter_name,
@@ -1123,26 +1138,54 @@ mod tests {
     }
 
     #[test]
+    fn free_disk_is_classified_before_it_is_rounded_for_display() {
+        const MIB: f64 = 1.0 / 1024.0;
+        // 2 GiB minus 1 MiB is under the 2 GiB line: it blocks, and is not shown as 2.00.
+        assert_eq!(free_disk_reading(Some(2.0 - MIB)), (1.99, DiskSpaceStatus::Insufficient));
+        // 5 GiB minus 1 MiB is still Low, not promoted to Sufficient.
+        assert_eq!(free_disk_reading(Some(5.0 - MIB)), (4.99, DiskSpaceStatus::Low));
+        assert_eq!(free_disk_reading(Some(2.0)), (2.0, DiskSpaceStatus::Low));
+        assert_eq!(free_disk_reading(Some(250.5)), (250.5, DiskSpaceStatus::Sufficient));
+        assert_eq!(free_disk_reading(None), (0.0, DiskSpaceStatus::Unknown));
+    }
+
+    #[test]
+    fn a_relative_state_dir_override_is_resolved_against_the_decks_working_folder() {
+        // The Runtime starts in its own folder, so a relative path must reach it already resolved.
+        let cwd = std::env::temp_dir().join("deck-cwd");
+        let fallback = Path::new("/tmp/NoHitch");
+        assert_eq!(resolve_state_dir_from(Some("state"), None, fallback, Some(&cwd)), cwd.join("state"));
+        assert_eq!(
+            resolve_state_dir_from(Some(r".\state\deck"), None, fallback, Some(&cwd)),
+            cwd.join(r".\state\deck")
+        );
+        // An absolute override is kept as it is.
+        let absolute = std::env::temp_dir().join("NoHitchState");
+        let absolute_text = absolute.to_string_lossy().into_owned();
+        assert_eq!(resolve_state_dir_from(Some(&absolute_text), None, fallback, Some(&cwd)), absolute);
+    }
+
+    #[test]
     fn resolves_state_dir_priority_order() {
         let platform_default = Path::new("/default/NoHitch");
         let fallback = Path::new("/tmp/NoHitch");
 
         assert_eq!(
-            resolve_state_dir_from(Some("/custom/nohitch"), Some(platform_default), fallback),
+            resolve_state_dir_from(Some("/custom/nohitch"), Some(platform_default), fallback, None),
             PathBuf::from("/custom/nohitch")
         );
         // Blank NOHITCH_STATE_DIR falls through to the platform folder. The legacy
         // KEROSENE_STATE_DIR is not read: the Runtime never writes there.
         assert_eq!(
-            resolve_state_dir_from(Some("   "), Some(platform_default), fallback),
+            resolve_state_dir_from(Some("   "), Some(platform_default), fallback, None),
             PathBuf::from("/default/NoHitch")
         );
         assert_eq!(
-            resolve_state_dir_from(None, Some(platform_default), fallback),
+            resolve_state_dir_from(None, Some(platform_default), fallback, None),
             PathBuf::from("/default/NoHitch")
         );
         assert_eq!(
-            resolve_state_dir_from(None, None, fallback),
+            resolve_state_dir_from(None, None, fallback, None),
             PathBuf::from("/tmp/NoHitch")
         );
     }
