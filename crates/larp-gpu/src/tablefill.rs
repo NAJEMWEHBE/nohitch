@@ -16,10 +16,11 @@
 //! with no fill before the bind. Each is a table object made once at the
 //! title's init with its address and its layout (the same layout type), and
 //! the objects stand in one array of the title's, read here once the title
-//! has made them ([`persistent`]). Their entries are written only through
-//! the device's `CopyDescriptorsSimple` (`crate::descriptor::copy_simple`),
-//! which tells each write here ([`written`]): a table's count of writes is
-//! what a list built from it stands under.
+//! has made them ([`persistent`]). Writes into them — whether through
+//! `CopyDescriptorsSimple` (`crate::descriptor::copy_simple`) or direct view
+//! creation (`crate::descriptor::write_words`) — tell each write here
+//! ([`written`]): a table's count of writes is what a list built from it stands
+//! under.
 //!
 //! A bind call's address is so described in one of two ways or not at all
 //! ([`Described`]); the lists made from a description are `crate::draw`'s
@@ -273,7 +274,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
+    let end = dst.saturating_add(len);
     if end <= p.low || dst >= p.high {
         return;
     }
