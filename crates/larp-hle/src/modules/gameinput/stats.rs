@@ -27,6 +27,9 @@ const CAP: usize = 1 << 14;
 /// by the title (a device the title does not read must not push out
 /// another's).
 const UNREAD: usize = 128;
+/// Changes followed in all, read or not: read ones leave at their second
+/// present, and presents can stop (a minimised window) while reads go on.
+const FOLLOWED: usize = 4 * UNREAD;
 /// States kept per host slot for matching another slot's (`trails`).
 const KEPT: usize = 128;
 /// How far back another slot's state is matched (microseconds).
@@ -355,6 +358,13 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64) {
         s.followed.retain(|c| !(c.device == device && c.sequence == oldest));
         s.dropped[device] += 1;
     }
+    // Read changes still waiting for presents go first, the oldest first.
+    while s.followed.len() >= FOLLOWED {
+        let Some(i) = s.followed.iter().position(|c| c.picked.is_some()) else {
+            break;
+        };
+        s.followed.remove(i);
+    }
     s.followed.push_back(Change {
         device,
         sequence,
@@ -494,4 +504,22 @@ pub(super) fn report() {
         s.pickup_to_first.ms(),
         s.pickup_to_second.ms(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn followed_records_stay_bounded_without_presents() {
+        // The title reads every change, and no frame is presented (a
+        // minimised window): picked records wait for presents that do not come.
+        for sequence in 1..=10_000u64 {
+            changed(0, sequence, sequence);
+            pad_reading(0, sequence, sequence, sequence, true);
+        }
+        assert!(stats().followed.len() <= FOLLOWED, "{} records followed", stats().followed.len());
+        // The newest change is still followed to its presents.
+        assert!(stats().followed.iter().any(|c| c.sequence == 10_000));
+    }
 }

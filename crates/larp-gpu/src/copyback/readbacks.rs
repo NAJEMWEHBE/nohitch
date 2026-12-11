@@ -1,7 +1,7 @@
 //! Readback objects: the buffers the title creates with the readback mark
 //! (bit 2 of the GPU's kind, `(mem_flags >> 3) & 2`) and a GPU-write bind,
-//! in either heap: the members of the readback rings `gbuf_readback_create`
-//! 0x141D40F90 makes. The GPU
+//! in either heap: the members of the readback rings the title's readback
+//! ring constructor makes. The GPU
 //! writes them
 //! (shaders through UAV views, copies into the ring's write slot), the
 //! title marks the write at its recording (`gbuf_readback_mark_written`,
@@ -19,9 +19,9 @@
 //! counted by what it finds ([`locked`]).
 //!
 //! The CPU writes one kind of them: the vfx triangle collection's members
-//! (`pass_vfx_triangle_collection_create_q`, 2000 x 4 B, GPU's kind 3),
-//! into which `sub_141F79B60` copies the CPU's records while it holds the
-//! read lock, before `sub_1401DB890` unlocks it; the next GPU use of the
+//! (2000 x 4 B, GPU's kind 3),
+//! into which the title copies the CPU's records while it holds the
+//! read lock, before unlocking it; the next GPU use of the
 //! member reads them [V]. So at each lock's close title memory is compared
 //! with what the layer last left there (the last landing, or the last
 //! upload) and, where it differs, the whole member goes up to the card

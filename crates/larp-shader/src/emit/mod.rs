@@ -667,7 +667,7 @@ fn emit_forms(
             // so nothing is gained by leaving the early-outs out, and
             // without them the lanes and groups the console drops after a
             // few loads walk every loop on whatever their records hold
-            // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
+            // (the prop- and tree-culling passes: counts and offsets
             // read from the heap, in loops nested three deep).
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
@@ -706,10 +706,10 @@ fn emit_forms(
         // such branch, for a program every other form left at 64 lanes. It comes after every
         // other form because it puts group barriers inside branches and loops, and four runs
         // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`); those programs are taken by an earlier
+        // (a particle light-atlas pass and its trail form); those programs are taken by an earlier
         // form and never get here. A program left at 64 lanes is refused by a host of 32-lane
-        // waves (its pipeline fails, E_INVALIDARG on an RTX 5070), so it never runs either
-        // way. On an RTX 5070 this brings `CS_Tiling_Generate_Opaque` and `CS_Visibility` to
+        // waves (its pipeline fails with E_INVALIDARG), so it never runs either
+        // way. On a host of 32-lane waves this brings an opaque tiling pass and a visibility pass to
         // 32 lanes.
         let deep = form(ir::without_skips(p, true));
         let bases = [
@@ -986,11 +986,8 @@ fn emit_program(
             .iter()
             .enumerate()
             .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
+                let s = StaticSampler::from_words(w);
+                if l.cmp_samplers >> n & 1 != 0 { s.compared() } else { s }
             })
             .collect(),
         samplers: l.samplers,
@@ -1063,6 +1060,14 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    // Rows must fit in the part before the count sizes anything.
+    if count
+        .checked_mul(32)
+        .and_then(|rows| rows.checked_add(base))
+        .is_none_or(|end| end > part.len())
+    {
+        return Err(ShaderError::Malformed("signature rows out of bounds"));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = base + 32 * i;
@@ -1148,4 +1153,17 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn huge_signature_count_is_malformed() {
+        // A row count of u32::MAX in an eight-byte part: no rows fit.
+        let mut part = u32::MAX.to_le_bytes().to_vec();
+        part.extend_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(signature(&part), Err(ShaderError::Malformed(_))));
+    }
 }

@@ -1,7 +1,7 @@
 //! Buffers of streamed memory on the card: pieces of the layer's own
 //! buffers, named by addresses of the layer's.
 //!
-//! **What the title does.** A buffer object (`rage_gpu_buffer`) holds its
+//! **What the title does.** A title buffer object holds its
 //! CPU memory at +0x18 and the address the GPU reads at +0x38 (for bind & 4
 //! a constant-view record made from it). The title's `gbuf_create_resource`
 //! is the one writer of both for the buffers it creates and those placed in
@@ -1077,7 +1077,7 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     }
 }
 
-/// The compute graph's source object `object` (`gbuf_uav_alias_slot_create_q`,
+/// The compute graph's source object `object` (its UAV alias-slot creation,
 /// replaced by the front end) asks for `size` bytes over its buffer: its
 /// piece's address, the memory the title's new buffer is made at. None
 /// (counted) for a source with no piece; a size past the piece's end is

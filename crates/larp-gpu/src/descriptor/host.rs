@@ -371,7 +371,7 @@ impl HostHeap {
             // clamp it to 2,047 (`larp_shader::emit::Shader::heap_handle`),
             // and an index past a smaller heap read what the host had after
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
-            // the draw of PS_DecorationBlend, whose title heap has 128
+            // the draw of a decoration-blend pixel shader, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
             // title's hold a plain sampler.
             let size = count.max(SAMPLERS);
@@ -970,6 +970,27 @@ pub(crate) mod drawstat {
     }
 }
 
+/// The first of `n` consecutive free slots of `taken`, searched from `next`
+/// on, then from the start up to the last run that can cross `next`. A run
+/// cannot wrap past the end.
+fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+    let again = (next + n).saturating_sub(1).min(taken.len());
+    let starts = (next..taken.len()).chain(0..again);
+    let mut run = 0;
+    let mut last = usize::MAX;
+    for at in starts {
+        if at != last.wrapping_add(1) {
+            run = 0;
+        }
+        last = at;
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -987,23 +1008,7 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { free_run(taken, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2846,35 +2851,14 @@ fn buffer_uav(
 /// a mip its texture does not have; the host makes a view of memory that
 /// is not the texture's, and a shader that reads or writes through it
 /// stops the card (under vkd3d-proton an MMU fault and a submission that
-/// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
+/// never ends; breadcrumbs named a dispatch of a 5x5 min/max dilation with
 /// seven unordered access views of two 128x512 textures).
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
-    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
-    let dimension = words[1];
-    let ok = if unordered {
-        let mip = words[at];
-        match dimension {
-            // Texture1D, Texture2D.
-            2 | 4 => mip < mips,
-            // Their arrays.
-            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
-            // Texture3D: slices of the mip.
-            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
-            _ => true,
-        }
-    } else {
-        match dimension {
-            // Texture1D, Texture2D, Texture3D, a cube.
-            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
-            // Texture1D and Texture2D arrays.
-            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
-            _ => true,
-        }
-    };
+    let ok = view_in(mips, depth, words, at, unordered);
     if !ok {
         static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
@@ -2891,6 +2875,43 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
         }
     }
     ok
+}
+
+/// Whether the view `words` (its union at dword `at`) names only mips and
+/// slices a texture of `mips` levels and `depth` slices has.
+fn view_in(mips: u32, depth: u32, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
+    // `cubes` cubes (six faces each) from face `first`.
+    let cubes_within = |first: u32, cubes: u32, of: u32| {
+        first < of && cubes > 0 && cubes.checked_mul(6).is_some_and(|faces| faces <= of - first)
+    };
+    let dimension = words[1];
+    if unordered {
+        let mip = words[at];
+        match dimension {
+            // Texture1D, Texture2D.
+            2 | 4 => mip < mips,
+            // Their arrays.
+            3 | 5 => mip < mips && within(words[at + 1], words[at + 2], depth),
+            // Texture2DMS arrays: first slice, slices.
+            7 => within(words[at], words[at + 1], depth),
+            // Texture3D: slices of the mip.
+            8 => mip < mips && within(words[at + 1], words[at + 2], (depth >> mip.min(31)).max(1)),
+            _ => true,
+        }
+    } else {
+        match dimension {
+            // Texture1D, Texture2D, Texture3D, a cube.
+            2 | 4 | 8 | 9 => within(words[at], words[at + 1], mips),
+            // Texture1D and Texture2D arrays.
+            3 | 5 => within(words[at], words[at + 1], mips) && within(words[at + 2], words[at + 3], depth),
+            // Texture2DMS arrays: first slice, slices.
+            7 => within(words[at], words[at + 1], depth),
+            // Cube arrays: mips, then the first face and the cubes.
+            10 => within(words[at], words[at + 1], mips) && cubes_within(words[at + 2], words[at + 3], depth),
+            _ => true,
+        }
+    }
 }
 
 /// A view's description as dwords.
@@ -3598,7 +3619,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth).
+/// field, in its copy before an update).
 fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_UINT,
@@ -3710,4 +3731,59 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{free_run, view_in};
+
+    #[test]
+    fn a_free_run_across_the_cursor_is_found() {
+        // Slots 6..10 free, every other slot taken; the cursor at 8.
+        let taken: Vec<bool> = (0..16).map(|i| !(6..10).contains(&i)).collect();
+        assert_eq!(free_run(&taken, 8, 4), Some(6));
+        assert_eq!(free_run(&taken, 8, 2), Some(8), "the search still starts at the cursor");
+        assert_eq!(free_run(&taken, 8, 5), None);
+    }
+
+    #[test]
+    fn a_free_run_does_not_wrap_past_the_end() {
+        // Slots 14, 15 and 0, 1 free: four, but not one run.
+        let taken: Vec<bool> = (0..16).map(|i| !matches!(i, 0 | 1 | 14 | 15)).collect();
+        assert_eq!(free_run(&taken, 14, 4), None);
+        assert_eq!(free_run(&taken, 14, 2), Some(14));
+        assert_eq!(free_run(&taken, 15, 2), Some(0));
+    }
+
+    /// Shader resource view words (`view_words`, the union at dword 4).
+    fn srv(dimension: u32, union: [u32; 4]) -> [u32; 10] {
+        let mut w = [0u32; 10];
+        w[1] = dimension;
+        w[4..8].copy_from_slice(&union);
+        w
+    }
+
+    #[test]
+    fn cube_array_views_are_bounded_by_mips_and_faces() {
+        // TEXTURECUBEARRAY (10): most detailed mip, mips, first face, cubes.
+        assert!(view_in(1, 6, &srv(10, [0, 1, 0, 1]), 4, false), "one cube over six faces");
+        assert!(view_in(2, 12, &srv(10, [0, 2, 0, 2]), 4, false));
+        assert!(!view_in(2, 12, &srv(10, [0, 2, 6, 2]), 4, false), "faces 6..18 of 12");
+        assert!(!view_in(2, 12, &srv(10, [2, 1, 0, 1]), 4, false), "mip 2 of 2");
+        assert!(!view_in(1, 12, &srv(10, [0, 1, 0, 0]), 4, false), "no cubes");
+    }
+
+    #[test]
+    fn multisampled_array_views_are_bounded_by_slices() {
+        // TEXTURE2DMSARRAY (7): first slice, slices.
+        assert!(view_in(1, 4, &srv(7, [2, 2, 0, 0]), 4, false));
+        assert!(!view_in(1, 4, &srv(7, [3, 2, 0, 0]), 4, false), "slices 3..5 of 4");
+        // An unordered access view's union is at dword 2.
+        let mut uav = [0u32; 10];
+        uav[1] = 7;
+        uav[2..4].copy_from_slice(&[3, 2]);
+        assert!(!view_in(1, 4, &uav, 2, true), "slices 3..5 of 4");
+        uav[2] = 2;
+        assert!(view_in(1, 4, &uav, 2, true));
+    }
 }

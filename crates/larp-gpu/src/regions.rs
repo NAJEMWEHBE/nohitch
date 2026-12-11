@@ -124,8 +124,8 @@ static OUTSIDE: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// memory is counted per reservation ([`log`]).
 ///
 /// How the title reserves its alias pool: `XMemVirtualAlloc(0, size,
-/// MEM_RESERVE | 64 KiB pages, 0x23, 0x2404)` (`xmem_aliaspool_reserve_va`
-/// 0x145EB1FA0, its only call). Of the title's 23 calls of
+/// MEM_RESERVE | 64 KiB pages, 0x23, 0x2404)` (its alias-pool VA
+/// reservation, its only call). Of the title's 23 calls of
 /// `XMemVirtualAlloc` no other passes these three: the pager's pool view
 /// reserves with 0x23 and 0x2004 (GPU read-write, not write-combined), the
 /// write-combined heap and the graphics heap's region 3 commit, and the
@@ -198,7 +198,7 @@ fn meeting(map: &BTreeMap<usize, (usize, Owner)>, at: usize, end: usize) -> impl
 
 /// How the title reserves its write-combined heap: `XMemVirtualAlloc(0,
 /// size, MEM_COMMIT | MEM_RESERVE | 2 MiB pages, 0x283, 0x2404)` (memtype
-/// 2, 0x141E1D4D6, its only call; `xmem_alloc_from_wc_heap` allocates from
+/// 2, its only call; the write-combined heap allocator allocates from
 /// it). Of the title's 23 calls of `XMemVirtualAlloc` no other passes these
 /// three: the coherent heaps pass 0x183 and 0x22004, the nocache arena 64
 /// KiB pages and 0x42404, the depth targets' private allocations 0x2004,

@@ -130,7 +130,7 @@ export function auditShadersDir(dir) {
       file: f,
       hash,
       stage,
-      bytes: Buffer.byteLength(text, 'utf8'),
+      bytes: Buffer.byteLength(text.replace(/\r\n/g, '\n'), 'utf8'),
       lines,
       preciseCount,
       rayQueries,

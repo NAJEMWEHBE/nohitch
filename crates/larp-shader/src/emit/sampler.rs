@@ -71,4 +71,27 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// The same sampler as a comparison sampler: comparison replaces the
+    /// reduction (D3D12 filters have one reduction field).
+    pub fn compared(mut self) -> Self {
+        self.filter = self.filter & !0x180 | 0x80;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comparison_replaces_the_reduction() {
+        // Linear minification and magnification, minimum reduction.
+        let s = StaticSampler::from_words([1 << 29, 0, 1 << 20 | 1 << 22, 0]);
+        assert_eq!(s.filter & 0x180, 0x100);
+        assert_eq!(s.compared().filter, s.filter & !0x180 | 0x80);
+        // A filtering sampler only gains the comparison bit.
+        let plain = StaticSampler::from_words([0, 0, 1 << 20, 0]);
+        assert_eq!(plain.compared().filter, plain.filter | 0x80);
+    }
 }

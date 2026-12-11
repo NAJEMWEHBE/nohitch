@@ -425,6 +425,18 @@ try {
     Copy-Item -LiteralPath $resolvedLicense -Destination (Join-Path $stageDir 'LICENSE') -Force
     Copy-Item -LiteralPath $resolvedReadme -Destination (Join-Path $stageDir 'README.md') -Force
 
+    # The runtime links the vendored AMD D3D12 Memory Allocator (MIT): its
+    # copyright and permission notice must ship with every binary copy.
+    $stagedThirdPartyDir = Join-Path $stageDir 'third-party\D3D12MemoryAllocator'
+    [void](New-Item -ItemType Directory -Path $stagedThirdPartyDir -Force)
+    foreach ($noticeName in @('LICENSE.txt', 'NOTICES.txt')) {
+        $noticeSource = Join-Path $resolvedRepo "crates\larp-gpu\d3d12ma\$noticeName"
+        if (-not (Test-Path -LiteralPath $noticeSource -PathType Leaf)) {
+            throw "Required third-party notice not found: crates/larp-gpu/d3d12ma/$noticeName"
+        }
+        Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $stagedThirdPartyDir $noticeName) -Force
+    }
+
     # Copy compiled shader-replace/ while excluding debug/temp junk
     $stagedShadersDir = Join-Path $stageDir 'shader-replace'
     [void](New-Item -ItemType Directory -Path $stagedShadersDir -Force)
@@ -495,6 +507,9 @@ try {
     $stagedTextFiles.Add((Join-Path $stageDir 'README.md'))
     $stagedTextFiles.Add((Join-Path $stageDir 'LICENSE'))
     $stagedTextFiles.Add($internalManifestPath)
+    foreach ($nf in (Get-ChildItem -LiteralPath $stagedThirdPartyDir -File)) {
+        $stagedTextFiles.Add($nf.FullName)
+    }
     foreach ($sf in (Get-ChildItem -LiteralPath $stagedShadersDir -Recurse -File)) {
         if ($textExts -contains $sf.Extension.ToLowerInvariant()) {
             $stagedTextFiles.Add($sf.FullName)

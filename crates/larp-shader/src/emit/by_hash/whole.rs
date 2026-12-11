@@ -113,7 +113,7 @@
     // bits; the walk at 0xd70 adds each light of the OR to the sums (v14, v18) of every lane
     // in EXEC.
     (0xce2378e5e8711aad, Rule::ConsoleBranches),
-    // ptfx_CS_lightAtlas_Sprite (64 x 1 x 1). Wave-wide values: the minimum and maximum of the
+    // A particle light-atlas pass (64 x 1 x 1). Wave-wide values: the minimum and maximum of the
     // lanes' z-bin bounds (0x36a0, 0x36f8: `WaveActiveMin` / `Max` expanded, into s62 and s10)
     // give the words of the light mask to walk (0x3754-0x3764) and, per word, the bits inside
     // the bounds (0x3938-0x3964); the OR of the lanes' mask words (0x38dc) ANDed with those
