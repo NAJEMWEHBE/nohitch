@@ -5547,7 +5547,12 @@ impl State {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
-        crate::tablefill::add(crate::tablefill::N::ListBytes, (n as u64 * 4).max(1).next_multiple_of(16));
+        // Bytes taken from the chunks, as `HostList::scratch_words` takes
+        // them; a list past a chunk has a buffer of its own, not counted.
+        let taken = crate::host::scratch_len(n as u64 * 4, crate::host::LIST_ALIGN);
+        if taken <= crate::host::SCRATCH_CHUNK {
+            crate::tablefill::add(crate::tablefill::N::ListBytes, taken);
+        }
         let chunk = buffer.as_raw() as usize;
         if !self.list_views.contains_key(&(heap_key, chunk)) {
             let view = self.single(heap_key, host)?;
