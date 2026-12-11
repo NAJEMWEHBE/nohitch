@@ -393,19 +393,22 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+/// Inputs for [`format_startup_budget`].
+pub(crate) struct StartupBudget<'a> {
+    pub console_name: &'a str,
+    pub dedicated_video: usize,
+    pub shared_system: usize,
+    pub title_limit: usize,
+    pub host_figures: Option<Figures>,
+    pub card_budget_override: Option<u64>,
+    pub stream_budget_override: Option<u64>,
+    pub texture_drop: u32,
+}
+
 /// Formats the start-up video-memory budget `INFO` summary showing what the
 /// layer reports to the title alongside the host GPU budget and any overrides.
-pub(crate) fn format_startup_budget(
-    console_name: &str,
-    dedicated_video: usize,
-    shared_system: usize,
-    title_limit: usize,
-    host_figures: Option<Figures>,
-    card_budget_override: Option<u64>,
-    stream_budget_override: Option<u64>,
-    texture_drop: u32,
-) -> String {
-    let host_part = match host_figures {
+pub(crate) fn format_startup_budget(budget: &StartupBudget<'_>) -> String {
+    let host_part = match budget.host_figures {
         Some(f) => format!(
             "host DXGI budget={} MB (system={} MB, used={} MB, target={} MB)",
             f.budget >> 20,
@@ -415,15 +418,21 @@ pub(crate) fn format_startup_budget(
         ),
         None => "host DXGI budget=pending (device not yet initialized)".to_owned(),
     };
-    let card_override = card_budget_override.map_or_else(|| "none".to_owned(), |b| format!("{} MB", b >> 20));
-    let stream_override = stream_budget_override.map_or_else(|| "title default".to_owned(), |b| format!("{} MB", b >> 20));
+    let card_override = budget
+        .card_budget_override
+        .map_or_else(|| "none".to_owned(), |b| format!("{} MB", b >> 20));
+    let stream_override = budget
+        .stream_budget_override
+        .map_or_else(|| "title default".to_owned(), |b| format!("{} MB", b >> 20));
     format!(
-        "console={console_name}; DXGI reported to title: dedicated={} MB, shared={} MB; \
+        "console={}; DXGI reported to title: dedicated={} MB, shared={} MB; \
          XMem working-set title_limit={} MB; {host_part}; card_budget_override={card_override}; \
-         stream_budget_override={stream_override}; texture_drop={texture_drop}",
-        dedicated_video >> 20,
-        shared_system >> 20,
-        title_limit >> 20,
+         stream_budget_override={stream_override}; texture_drop={}",
+        budget.console_name,
+        budget.dedicated_video >> 20,
+        budget.shared_system >> 20,
+        budget.title_limit >> 20,
+        budget.texture_drop,
     )
 }
 
@@ -435,16 +444,16 @@ pub fn log_startup_budget(stream_budget: Option<u64>) {
     let (gpu_optimal, standard) = console.title_memory();
     let asked = ASKED.load(Relaxed);
     let card_override = (asked != 0).then_some(asked);
-    let summary = format_startup_budget(
-        console.name(),
-        gpu_optimal,
-        standard,
-        gpu_optimal + standard,
-        figures(),
-        card_override,
-        stream_budget,
-        texture_drop(),
-    );
+    let summary = format_startup_budget(&StartupBudget {
+        console_name: console.name(),
+        dedicated_video: gpu_optimal,
+        shared_system: standard,
+        title_limit: gpu_optimal + standard,
+        host_figures: figures(),
+        card_budget_override: card_override,
+        stream_budget_override: stream_budget,
+        texture_drop: texture_drop(),
+    });
     tracing::info!("startup video-memory budget: {summary}");
 }
 
@@ -500,16 +509,16 @@ mod tests {
 
     #[test]
     fn startup_budget_summary_reports_title_and_host_budgets() {
-        let line = format_startup_budget(
-            "Xbox Series X",
-            10 * (GIB as usize),
-            7 * (GIB as usize) / 2,
-            (10 * GIB + 7 * GIB / 2) as usize,
-            Some(figures(11_264 * MIB, 512 * MIB)),
-            None,
-            None,
-            0,
-        );
+        let line = format_startup_budget(&StartupBudget {
+            console_name: "Xbox Series X",
+            dedicated_video: 10 * (GIB as usize),
+            shared_system: 7 * (GIB as usize) / 2,
+            title_limit: (10 * GIB + 7 * GIB / 2) as usize,
+            host_figures: Some(figures(11_264 * MIB, 512 * MIB)),
+            card_budget_override: None,
+            stream_budget_override: None,
+            texture_drop: 0,
+        });
         assert!(line.contains("Xbox Series X"), "got: {line}");
         assert!(line.contains("10240 MB"), "missing dedicated video mem: {line}");
         assert!(line.contains("3584 MB"), "missing shared system mem: {line}");

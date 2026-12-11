@@ -448,6 +448,17 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+/// `VirtualFree`: forwards to the host and, on success, immediately drops any
+/// tracked `XMemVirtualAlloc` entries in the released/decommitted range so
+/// subsequent host address reuse is not miscounted as title memory.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    let ok = host::virtual_free(address, size, free_type);
+    if ok != 0 {
+        crate::modules::xmem::note_virtual_free(address as usize, size, free_type);
+    }
+    ok
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -458,6 +469,7 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
@@ -475,6 +487,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetProcAddress),
             hle_export!(FreeLibrary),
             hle_export!(DisableThreadLibraryCalls),
+            hle_export!(VirtualFree),
             hle_export!(OutputDebugStringA),
             hle_export!(OutputDebugStringW),
             hle_export!(exit),
@@ -505,6 +518,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
+    use windows_sys::Win32::System::Memory::VirtualFree;
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
     unsafe extern "C" {
@@ -564,6 +578,11 @@ mod host {
     pub(super) fn free_library(module: *mut c_void) -> i32 {
         // SAFETY: see above.
         unsafe { FreeLibrary(module) }
+    }
+
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        // SAFETY: see above.
+        unsafe { VirtualFree(address, size, free_type) }
     }
 
     pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {

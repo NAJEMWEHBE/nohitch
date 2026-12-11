@@ -10,18 +10,20 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -38,12 +40,145 @@ const MIB: usize = 1 << 20;
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 /// Bytes currently allocated through [`XMemAllocDefault`] (host-heap path).
 static HEAP_USED: AtomicUsize = AtomicUsize::new(0);
-/// Committed [`XMemVirtualAlloc`] ranges owned by the title:
-/// `base -> (size, is_gpu_optimal)`. Queried against `VirtualQueryEx` on
-/// `XMemGetWorkingSetStatistics` so ranges released or decommitted via
-/// `kernel32::VirtualFree` are pruned accurately.
-static VIRTUAL_ALLOCS: LazyLock<Mutex<BTreeMap<usize, (usize, bool)>>> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Clone, Copy)]
+struct VirtualEntry {
+    size: usize,
+    gpu_optimal: bool,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct VirtualState {
+    /// Committed [`XMemVirtualAlloc`] ranges owned by the title.
+    allocs: BTreeMap<usize, VirtualEntry>,
+    /// Reserved [`XMemVirtualAlloc`] bases (`base -> reserved_size`), so
+    /// `VirtualFree(base, 0, MEM_RELEASE)` drops committed sub-ranges too.
+    reservations: BTreeMap<usize, usize>,
+    next_gen: u64,
+}
+
+/// Committed [`XMemVirtualAlloc`] ranges owned by the title. Never held across
+/// `VirtualQueryEx`: stats queries snapshot this table briefly, walk unlocked,
+/// and cache the walk result for [`VIRTUAL_COMMIT_CACHE_TTL`].
+static VIRTUAL_STATE: LazyLock<Mutex<VirtualState>> =
+    LazyLock::new(|| Mutex::new(VirtualState::default()));
+
+/// How long [`XMemGetWorkingSetStatistics`] reuses a `VirtualQueryEx` walk
+/// before refreshing against the host address space.
+const VIRTUAL_COMMIT_CACHE_TTL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+struct VirtualCommitCache {
+    at: Instant,
+    total: usize,
+    gpu_optimal: usize,
+}
+
+static VIRTUAL_COMMIT_CACHE: Mutex<Option<VirtualCommitCache>> = Mutex::new(None);
+/// Number of `VirtualQueryEx` walks performed (for cache tests).
+static VIRTUAL_WALK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns how many bytes of `[start, start + size)` are not already covered by
+/// existing entries in `allocs`.
+fn untracked_bytes(allocs: &BTreeMap<usize, VirtualEntry>, start: usize, size: usize) -> usize {
+    let end = start.saturating_add(size);
+    let mut cur = start;
+    if let Some((&prev_base, prev)) = allocs.range(..=start).next_back() {
+        let prev_end = prev_base.saturating_add(prev.size);
+        if prev_end > cur {
+            cur = prev_end.min(end);
+        }
+    }
+    let mut untracked = 0usize;
+    for (&b, entry) in allocs.range(start..end) {
+        if b > cur {
+            untracked = untracked.saturating_add(b - cur);
+        }
+        cur = cur.max(b.saturating_add(entry.size)).min(end);
+        if cur >= end {
+            break;
+        }
+    }
+    if end > cur {
+        untracked = untracked.saturating_add(end - cur);
+    }
+    untracked
+}
+
+/// Immediately drops tracked `XMemVirtualAlloc` entries released or decommitted
+/// through `kernel32::VirtualFree` (or `XMemFreeDefault` 32-bit frees) so
+/// subsequent host address reuse is not miscounted as title memory.
+pub(crate) fn note_virtual_free(base: usize, size: usize, free_type: u32) {
+    if base == 0 {
+        return;
+    }
+    let is_release = free_type & MEM_RELEASE != 0;
+    let is_decommit = free_type & MEM_DECOMMIT != 0;
+    if !is_release && !is_decommit {
+        return;
+    }
+
+    let (removed_total, removed_gpu) = {
+        let mut state = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let range_end = if is_release {
+            let res_size = state.reservations.remove(&base).unwrap_or(0);
+            let entry_size = state.allocs.get(&base).map_or(0, |e| e.size);
+            base.saturating_add(res_size.max(entry_size))
+        } else if size == 0 {
+            let res_size = state.reservations.get(&base).copied().unwrap_or(0);
+            let entry_size = state.allocs.get(&base).map_or(0, |e| e.size);
+            base.saturating_add(res_size.max(entry_size))
+        } else {
+            base.saturating_add(size)
+        };
+
+        let keys: Vec<usize> = if range_end > base {
+            state
+                .allocs
+                .range(base..range_end)
+                .filter_map(|(&k, e)| {
+                    if is_release || size == 0 || k.saturating_add(e.size) <= range_end {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else if state.allocs.contains_key(&base) {
+            vec![base]
+        } else {
+            Vec::new()
+        };
+
+        let mut total = 0usize;
+        let mut gpu = 0usize;
+        let mut prev_end = 0usize;
+        for k in keys {
+            if let Some(entry) = state.allocs.remove(&k) {
+                let end = k.saturating_add(entry.size);
+                let start = k.max(prev_end);
+                if end > start {
+                    let delta = end - start;
+                    total = total.saturating_add(delta);
+                    if entry.gpu_optimal {
+                        gpu = gpu.saturating_add(delta);
+                    }
+                    prev_end = end;
+                }
+            }
+        }
+        (total, gpu)
+    };
+
+    if removed_total > 0 {
+        let mut cache = VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut c) = *cache {
+            c.total = c.total.saturating_sub(removed_total);
+            c.gpu_optimal = c.gpu_optimal.saturating_sub(removed_gpu);
+        }
+    }
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -170,12 +305,39 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
-        if kind & MEM_COMMIT != 0 && !on_demand && !placeholder && size > 0 {
+        if !on_demand && !placeholder && size > 0 {
             let gpu_optimal = flags & GRAPHICS != 0;
-            let mut allocs = VIRTUAL_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = allocs.entry(at as usize).or_insert((0, gpu_optimal));
-            entry.0 = entry.0.max(size);
-            entry.1 |= gpu_optimal;
+            let added = {
+                let mut state = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                if base.is_null() {
+                    state.reservations.insert(at as usize, size);
+                }
+                if kind & MEM_COMMIT != 0 {
+                    let added = untracked_bytes(&state.allocs, at as usize, size);
+                    state.next_gen = state.next_gen.wrapping_add(1);
+                    let generation = state.next_gen;
+                    let entry = state.allocs.entry(at as usize).or_insert(VirtualEntry {
+                        size: 0,
+                        gpu_optimal,
+                        generation,
+                    });
+                    entry.size = entry.size.max(size);
+                    entry.gpu_optimal |= gpu_optimal;
+                    entry.generation = generation;
+                    added
+                } else {
+                    0
+                }
+            };
+            if added > 0 {
+                let mut cache = VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(ref mut c) = *cache {
+                    c.total = c.total.saturating_add(added);
+                    if gpu_optimal {
+                        c.gpu_optimal = c.gpu_optimal.saturating_add(added);
+                    }
+                }
+            }
         }
     }
     if on_demand && !at.is_null() {
@@ -343,7 +505,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                note_virtual_free(address as usize, 0, MEM_RELEASE);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -530,6 +694,9 @@ struct Page {
 struct Physical {
     next_page: usize,
     pages: HashMap<usize, Page>,
+    /// Live title physical pages excluding the layer's enlarged uncommitted
+    /// alias pool (`Section.4 == true`).
+    counted_pages: usize,
     gpu_optimal_pages: usize,
     /// The title's reservations that take physical pages, by base: their
     /// length ([`Physical::wanted`]).
@@ -727,8 +894,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
-    if gpu_optimal {
-        physical.gpu_optimal_pages = physical.gpu_optimal_pages.saturating_add(n);
+    if !pool {
+        physical.counted_pages = physical.counted_pages.saturating_add(n);
+        if gpu_optimal {
+            physical.gpu_optimal_pages = physical.gpu_optimal_pages.saturating_add(n);
+        }
     }
     1
 }
@@ -747,9 +917,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         if let Some(removed) = physical.pages.remove(&unsafe { *pages.add(i) })
-            && removed.gpu_optimal
+            && !removed.section.4
         {
-            physical.gpu_optimal_pages = physical.gpu_optimal_pages.saturating_sub(1);
+            physical.counted_pages = physical.counted_pages.saturating_sub(1);
+            if removed.gpu_optimal {
+                physical.gpu_optimal_pages = physical.gpu_optimal_pages.saturating_sub(1);
+            }
         }
     }
     1
@@ -1402,17 +1575,38 @@ pub struct WorkingSet {
 }
 
 /// Measures live committed bytes across all tracked `XMemVirtualAlloc` ranges,
-/// pruning entries that the title released or decommitted via `kernel32::VirtualFree`.
+/// caching the `VirtualQueryEx` walk for `ttl` and never holding `VIRTUAL_STATE`
+/// across the walk so `XMemVirtualAlloc` never stalls on stats queries.
 /// Returns `(total_committed, gpu_optimal_committed)`.
-fn title_virtual_committed() -> (usize, usize) {
-    let mut allocs = VIRTUAL_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
+fn title_virtual_committed_at(now: Instant, ttl: Duration) -> (usize, usize) {
+    {
+        let cache = VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = *cache
+            && now.saturating_duration_since(c.at) < ttl
+        {
+            return (c.total, c.gpu_optimal);
+        }
+    }
+
+    // Snapshot tracked entries under the lock, then drop the lock before
+    // calling VirtualQueryEx across the address space.
+    let snapshot: Vec<(usize, usize, bool, u64)> = {
+        let state = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .allocs
+            .iter()
+            .map(|(&base, e)| (base, e.size, e.gpu_optimal, e.generation))
+            .collect()
+    };
+
     let mut total = 0usize;
     let mut gpu_optimal_total = 0usize;
     let mut stale = Vec::new();
+    // SAFETY: pseudo-handle for the current process.
     let process = unsafe { GetCurrentProcess() };
 
     let mut prev_end = 0usize;
-    for (&base, &(size, gpu_optimal)) in allocs.iter() {
+    for (base, size, gpu_optimal, generation) in snapshot {
         let end = base.saturating_add(size);
         let mut cur = base.max(prev_end);
         if cur >= end {
@@ -1422,7 +1616,7 @@ fn title_virtual_committed() -> (usize, usize) {
         while cur < end {
             // SAFETY: plain zeroed Windows struct.
             let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: querying our own process address space.
+            // SAFETY: querying our own process address space without holding VIRTUAL_STATE.
             let ok = unsafe {
                 VirtualQueryEx(
                     process,
@@ -1446,7 +1640,7 @@ fn title_virtual_committed() -> (usize, usize) {
             cur = step_end;
         }
         if live_committed == 0 && base >= prev_end {
-            stale.push(base);
+            stale.push((base, generation));
         } else {
             total = total.saturating_add(live_committed);
             if gpu_optimal {
@@ -1455,10 +1649,28 @@ fn title_virtual_committed() -> (usize, usize) {
             prev_end = prev_end.max(end);
         }
     }
-    for base in stale {
-        allocs.remove(&base);
+    VIRTUAL_WALK_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    if !stale.is_empty() {
+        let mut state = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        for (base, generation) in stale {
+            if state.allocs.get(&base).is_some_and(|e| e.generation == generation) {
+                state.allocs.remove(&base);
+            }
+        }
     }
+
+    let mut cache = VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *cache = Some(VirtualCommitCache {
+        at: now,
+        total,
+        gpu_optimal: gpu_optimal_total,
+    });
     (total, gpu_optimal_total)
+}
+
+fn title_virtual_committed() -> (usize, usize) {
+    title_virtual_committed_at(Instant::now(), VIRTUAL_COMMIT_CACHE_TTL)
 }
 
 /// Builds a console [`WorkingSet`] snapshot from title-only committed memory
@@ -1496,10 +1708,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let heap_used = HEAP_USED.load(Ordering::Relaxed);
     let (phys_pages, phys_gpu_optimal_pages) = {
         let p = physical();
-        (p.pages.len(), p.gpu_optimal_pages)
+        (p.counted_pages, p.gpu_optimal_pages)
     };
     let phys_used = phys_pages.saturating_mul(PAGE);
     let phys_gpu_optimal = phys_gpu_optimal_pages.saturating_mul(PAGE);
+    // When the write-combined heap is enlarged to 0xF000_0000 (3.75 GiB) and
+    // committed on demand, count live committed allocations rather than the
+    // layer-enlarged reservation so the title is not charged for unused headroom.
     let wcdemand_used = usize::try_from(larp_gpu::wcdemand::committed_bytes()).unwrap_or(usize::MAX);
     let pager_used = usize::try_from(larp_gpu::pager::committed_bytes()).unwrap_or(usize::MAX);
 
@@ -1644,6 +1859,7 @@ mod tests {
     use crate::modules::sparse_uma::{TILE_SIZE, TILE_SIZE_U64};
 
     const GIB: u64 = 1024 * 1024 * 1024;
+    static TEST_MEM_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn sparse_uma_tile_size_matches_xmem_page_size() {
@@ -1717,7 +1933,7 @@ mod tests {
             larp_gpu::console::Console::SeriesS,
             256 * mib,
             2 * gib,
-            1 * gib,
+            gib,
             1024,
         );
         assert_eq!(ss.title_limit, (7_776 - 256) * mib);
@@ -1729,6 +1945,7 @@ mod tests {
 
     #[test]
     fn working_set_tracks_title_virtual_heap_and_physical_allocations_and_frees() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut before = WorkingSet::default();
         assert_ne!(XMemGetWorkingSetStatistics(0, &mut before), 0);
 
@@ -1767,7 +1984,7 @@ mod tests {
         // (title_used must stay well under the console's 13.5 GiB limit and close to what we allocated).
         let delta_used = after_alloc.title_used.saturating_sub(before.title_used);
         assert!(
-            delta_used >= 11 * MIB && delta_used <= 12 * MIB,
+            (11 * MIB..=12 * MIB).contains(&delta_used),
             "expected ~11 MiB title allocation delta, got {} bytes (before={}, after={})",
             delta_used,
             before.title_used,
@@ -1775,17 +1992,14 @@ mod tests {
         );
         let delta_gpu = after_alloc.gpu_optimal_used.saturating_sub(before.gpu_optimal_used);
         assert!(
-            delta_gpu >= 9 * MIB && delta_gpu <= 10 * MIB,
+            (9 * MIB..=10 * MIB).contains(&delta_gpu),
             "expected ~9 MiB gpu_optimal delta, got {} bytes",
             delta_gpu
         );
         assert_eq!(after_alloc.physical_pages - before.physical_pages, 16);
 
-        // 2) Free all three (including VirtualFree bypassing xmem.dll) and confirm accounting drops back.
-        // SAFETY: freeing the test allocations we just made.
-        unsafe {
-            assert_ne!(VirtualFree(vmem, 0, MEM_RELEASE), 0);
-        }
+        // 2) Free all three (including VirtualFree through the kernel32 HLE hook) and confirm accounting drops back.
+        assert_ne!(crate::modules::kernel::VirtualFree(vmem, 0, MEM_RELEASE), 0);
         XMemFreeDefault(heap, 4 << ALIGNMENT_SHIFT);
         assert_ne!(XMemFreePhysicalPages(16, pages.as_ptr()), 0);
 
@@ -1798,5 +2012,147 @@ mod tests {
             before.title_used,
             after_free.title_used
         );
+    }
+
+    #[test]
+    fn alias_pool_pages_are_excluded_from_working_set_statistics() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_alias = ALIAS_POOL_PAGES.swap(32, Ordering::Relaxed);
+
+        let mut before = WorkingSet::default();
+        assert_ne!(XMemGetWorkingSetStatistics(0, &mut before), 0);
+
+        let mut pool_count = 32usize;
+        let mut pool_pages = [0usize; 32];
+        assert_ne!(XMemAllocatePhysicalPages(GRAPHICS, &mut pool_count, pool_pages.as_mut_ptr()), 0);
+        assert_eq!(pool_count, 32);
+
+        let mut reg_count = 8usize;
+        let mut reg_pages = [0usize; 8];
+        assert_ne!(XMemAllocatePhysicalPages(GRAPHICS, &mut reg_count, reg_pages.as_mut_ptr()), 0);
+        assert_eq!(reg_count, 8);
+
+        let mut during = WorkingSet::default();
+        assert_ne!(XMemGetWorkingSetStatistics(0, &mut during), 0);
+
+        // Clean up before assertions so global state stays tidy on failure.
+        assert_ne!(XMemFreePhysicalPages(32, pool_pages.as_ptr()), 0);
+        assert_ne!(XMemFreePhysicalPages(8, reg_pages.as_ptr()), 0);
+        ALIAS_POOL_PAGES.store(prev_alias, Ordering::Relaxed);
+
+        assert_eq!(
+            during.physical_pages.saturating_sub(before.physical_pages),
+            8,
+            "layer's alias pool pages must not be counted as title physical_pages"
+        );
+        let delta_used = during.title_used.saturating_sub(before.title_used);
+        assert!(
+            (8 * PAGE..=9 * PAGE).contains(&delta_used),
+            "expected only 8 regular pages (~{} B), got {} B",
+            8 * PAGE,
+            delta_used
+        );
+        let delta_gpu = during.gpu_optimal_used.saturating_sub(before.gpu_optimal_used);
+        assert!(
+            (8 * PAGE..=9 * PAGE).contains(&delta_gpu),
+            "expected only 8 regular GPU-optimal pages (~{} B), got {} B",
+            8 * PAGE,
+            delta_gpu
+        );
+    }
+
+    #[test]
+    fn kernel_virtual_free_hook_is_registered_and_drops_tracked_block_immediately() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            crate::registry::lookup("kernel32.dll", "VirtualFree").is_some(),
+            "kernel32.dll VirtualFree hook must be registered to drop freed blocks before address reuse"
+        );
+        assert!(
+            crate::registry::lookup("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree").is_some(),
+            "api-ms-win-core-memory VirtualFree hook must be registered"
+        );
+
+        let vmem = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!vmem.is_null());
+        let addr = vmem as usize;
+        assert!(
+            VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner()).allocs.contains_key(&addr),
+            "new committed XMemVirtualAlloc must be tracked"
+        );
+
+        assert_ne!(crate::modules::kernel::VirtualFree(vmem, 0, MEM_RELEASE), 0);
+        assert!(
+            !VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner()).allocs.contains_key(&addr),
+            "kernel32::VirtualFree hook must immediately drop tracked block before host address reuse"
+        );
+    }
+
+    #[test]
+    fn working_set_virtual_commit_walk_is_cached_and_refreshes_after_ttl() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Reset cache so t0 triggers a fresh walk.
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let t0 = Instant::now();
+        let (base_total, _) = title_virtual_committed_at(t0, VIRTUAL_COMMIT_CACHE_TTL);
+
+        let vmem = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!vmem.is_null());
+
+        // Refresh at t1 past TTL so the walk observes the 4 MiB allocation.
+        let t1 = t0 + VIRTUAL_COMMIT_CACHE_TTL + Duration::from_millis(1);
+        let walks_before = VIRTUAL_WALK_COUNT.load(Ordering::Relaxed);
+        let (total_t1, gpu_t1) = title_virtual_committed_at(t1, VIRTUAL_COMMIT_CACHE_TTL);
+        assert_eq!(VIRTUAL_WALK_COUNT.load(Ordering::Relaxed), walks_before + 1);
+        assert!(
+            total_t1 >= base_total + 4 * MIB,
+            "expected fresh walk to include 4 MiB allocation, got {total_t1} vs base {base_total}"
+        );
+        assert!(gpu_t1 >= 4 * MIB);
+
+        // Free via raw host VirtualFree (bypassing the kernel32 HLE hook) to test
+        // that queries inside the 100 ms TTL hit the cache without re-walking.
+        // SAFETY: freeing our own test allocation.
+        unsafe {
+            assert_ne!(VirtualFree(vmem, 0, MEM_RELEASE), 0);
+        }
+
+        let t_hit = t1 + Duration::from_millis(50);
+        let (total_hit, gpu_hit) = title_virtual_committed_at(t_hit, VIRTUAL_COMMIT_CACHE_TTL);
+        assert_eq!(
+            VIRTUAL_WALK_COUNT.load(Ordering::Relaxed),
+            walks_before + 1,
+            "call within 100 ms TTL must reuse cache without running VirtualQueryEx"
+        );
+        assert_eq!(total_hit, total_t1);
+        assert_eq!(gpu_hit, gpu_t1);
+
+        // Once TTL expires, a fresh unlocked VirtualQueryEx walk runs and prunes the freed block.
+        let t_miss = t1 + VIRTUAL_COMMIT_CACHE_TTL + Duration::from_millis(1);
+        let (total_after, _) = title_virtual_committed_at(t_miss, VIRTUAL_COMMIT_CACHE_TTL);
+        assert_eq!(
+            VIRTUAL_WALK_COUNT.load(Ordering::Relaxed),
+            walks_before + 2,
+            "call past 100 ms TTL must refresh via VirtualQueryEx"
+        );
+        assert!(
+            total_after <= base_total + 64 * 1024,
+            "expected refreshed walk to prune freed block back near {base_total}, got {total_after}"
+        );
+        // Clear synthetic future timestamp from cache before releasing TEST_MEM_LOCK.
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
