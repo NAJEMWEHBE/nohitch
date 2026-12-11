@@ -3,6 +3,11 @@
   "productName": "NoHitch Control Deck",
   "version": "1.1.0",
   "identifier": "local.nohitch.controldeck",
+  "bundle": {
+    "icon": [
+      "icons/icon.ico"
+    ]
+  },
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
