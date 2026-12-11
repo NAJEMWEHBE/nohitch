@@ -32,7 +32,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
-pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
+pub use menu::{
+    BACK, CONFIRM, CONTROLS_SHORTCUT, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+    is_open,
+};
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -125,6 +128,24 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn install_empty_menu_for_test() {
+    *state() = Some(State {
+        path: PathBuf::from("test-settings.ini"),
+        file: file::File::parse(""),
+        opts: Vec::new(),
+        menu: menu::Menu::default(),
+        manager: None,
+        live: false,
+        applied: false,
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_menu_for_test() {
+    *state() = None;
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it

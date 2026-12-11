@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub(crate) mod controls_overlay;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 pub(crate) use mnk::aim_settings;
@@ -294,6 +295,15 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The Quick Controls Overlay key, F1 (`0x70`): intercepted before the
+/// keyboard & mouse gate in every `InputMode` and stripped so the title
+/// never receives it.
+fn extract_f1_key(mut keys: Vec<KeyState>) -> (bool, Vec<KeyState>) {
+    let held = keys.iter().any(|k| k.virtual_key == controls_overlay::VK_F1);
+    keys.retain(|k| k.virtual_key != controls_overlay::VK_F1);
+    (held, keys)
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -320,10 +330,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads (joined) and keyboard. While the menu takes the
-/// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+/// The settings menu's share of a poll (`crate::settings`) plus F1 Quick
+/// Controls coordination: the actions held on the host's pads (joined) and
+/// keyboard. While F10 takes the input the title gets a pad at rest and no
+/// keys; while only the F1 Quick Controls peek card is shown, gameplay input
+/// still passes through to the title normally.
+fn menu_input(pad: PadState, keys: Vec<KeyState>, f1_held: bool) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 10] = [
@@ -348,10 +360,21 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
+    let f10_was_open = menu::is_open();
+    let f10_toggle_held = keys.iter().any(|k| k.virtual_key == 0x79);
+    let f1_shortcut = controls_overlay::handle_f1_poll(
+        f1_held,
+        f10_was_open,
+        f10_toggle_held,
+        &controls_overlay::CardContext::live(),
+    );
     let mut held = KEYS
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    if f1_shortcut {
+        held |= menu::CONTROLS_SHORTCUT;
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -579,6 +602,8 @@ pub struct Hub {
     returned: Condvar,
     /// The device touched last, for the reports (the poll thread's alone).
     report: Mutex<tracker::Report>,
+    /// 2-second bottom-right Prompt Profile switch notice timer (`Place::Notice`).
+    notice: Mutex<controls_overlay::ProfileNotice>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -617,6 +642,7 @@ impl Hub {
             }),
             returned: Condvar::new(),
             report: Mutex::new(tracker::Report::new()),
+            notice: Mutex::new(controls_overlay::ProfileNotice::new()),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -685,27 +711,41 @@ impl Hub {
             }
             (slots, keys, source.sdl_types())
         };
+        let poll_now = now();
         let pads = slots.map(|slot| slot.map(|(_, pad)| pad));
-        stats::host_pads(&pads, now());
+        stats::host_pads(&pads, poll_now);
         let mode = mnk::input_mode();
+        let prompt_profile = mnk::prompt_profile();
         // The device touched last, from the pads before the Input Mode gate
         // and the merge (`tracker`).
         let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-        report.update(
-            now(),
+        let active = report.update(
+            poll_now,
             &slots,
             &held,
             &tracker::Mice::now(),
             mode,
-            mnk::prompt_profile(),
+            prompt_profile,
             sdl_types,
             larp_gpu::livetelemetry::publish_input,
         );
         drop(report);
+        controls_overlay::set_live_input(active, sdl_types);
+        let effective = controls_overlay::effective_family(active, prompt_profile);
+        match lock(&self.notice).step(poll_now, effective, mnk::profile_indicator()) {
+            controls_overlay::NoticeAction::Show(fam) => {
+                larp_gpu::overlay::show_notice(controls_overlay::build_notice_panel(fam));
+            }
+            controls_overlay::NoticeAction::Hide => {
+                larp_gpu::overlay::hide_notice();
+            }
+            controls_overlay::NoticeAction::None => {}
+        }
         let pads = gate_pads(mode, pads);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
+        let (f1_held, keys) = extract_f1_key(perf_key(keys));
+        let (pad, keys) = held_at_menu(menu_input(merged(&pads), keys, f1_held));
         let events = self.state().poll(&self.devices, mode, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -1700,5 +1740,119 @@ mod tests {
         // Toggle F9 back so global state stays clean.
         let _ = perf_key(vec![key(0x78)]);
         let _ = perf_key(vec![]);
+    }
+
+    #[test]
+    fn f1_hotkey_stripped_in_all_modes_and_peek_passes_gameplay_input_through() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        controls_overlay::reset_quick_card_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        // Ensure F1 (0x70) is stripped by extract_f1_key and works in Auto, Controller Only, and KBM Only.
+        let (f1_held, stripped) = extract_f1_key(vec![key(controls_overlay::VK_F1), key(b'W')]);
+        assert!(f1_held);
+        assert!(stripped.iter().all(|k| k.virtual_key != controls_overlay::VK_F1));
+        assert!(stripped.iter().any(|k| k.virtual_key == b'W'));
+
+        // Open F1 peek card while F10 is closed; gameplay pad + keyboard MUST pass through!
+        let gameplay_pad = PadState { buttons: A, left_x: 0.75, ..Default::default() };
+        let (out_pad, out_keys) = menu_input(gameplay_pad, vec![key(b'W')], true);
+        assert!(
+            larp_gpu::overlay::middle_panel().is_some(),
+            "F1 must open the Quick Controls card in Place::Middle"
+        );
+        assert!(!mnk::MENU_OPEN.load(Ordering::Relaxed), "F1 peek must NOT set MENU_OPEN");
+        assert_eq!(out_pad, gameplay_pad, "F1 peek must pass pad input through");
+        assert_eq!(out_keys, vec![key(b'W')], "F1 peek must pass keyboard input through");
+
+        // Verify gameplay input continues through apply_kbm_gate in Auto, Controller Only, and Kbm Only.
+        let (p_auto, k_auto) = apply_kbm_gate(InputMode::Auto, out_pad, out_keys.clone(), None, false);
+        assert_eq!(p_auto.buttons & A, A);
+        assert_eq!(k_auto, vec![key(b'W')]);
+
+        let (p_ctrl, k_ctrl) = apply_kbm_gate(InputMode::Controller, out_pad, out_keys.clone(), None, false);
+        assert_eq!(p_ctrl, gameplay_pad);
+        assert!(k_ctrl.is_empty());
+
+        let (p_kbm, k_kbm) = apply_kbm_gate(InputMode::Kbm, PadState::default(), out_keys, None, true);
+        assert_eq!(p_kbm.left_y, 1.0);
+        assert_eq!(k_kbm, vec![key(b'W')]);
+
+        // Release F1, then press F1 again -> closes card.
+        let _ = menu_input(PadState::default(), vec![], false);
+        let _ = menu_input(PadState::default(), vec![], true);
+        assert!(larp_gpu::overlay::middle_panel().is_none());
+        let _ = menu_input(PadState::default(), vec![], false);
+        controls_overlay::reset_quick_card_for_test();
+    }
+
+    #[test]
+    fn f1_and_f10_live_overlay_precedence_and_pad_navigation() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::install_empty_menu_for_test();
+        controls_overlay::reset_quick_card_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        let panel_str = || {
+            larp_gpu::overlay::middle_panel().map(|p| {
+                assert!(larp_gpu::overlay::is_printable_ascii(&p));
+                p.rows
+                    .iter()
+                    .flat_map(|r| r.spans.iter().map(|s| s.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+
+        // 1. F1 with F10 closed opens Quick Controls card; gameplay input still flows through.
+        let gameplay_pad = PadState { buttons: X, ..Default::default() };
+        let (out_pad, out_keys) = menu_input(gameplay_pad, vec![key(b'W')], true);
+        assert_eq!(out_pad, gameplay_pad);
+        assert_eq!(out_keys, vec![key(b'W')]);
+        assert!(panel_str().unwrap().contains("Quick Controls"));
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 2. Opening F10 hides F1 card, displays F10 Settings, and swallows gameplay input.
+        let (out_pad, out_keys) = menu_input(gameplay_pad, vec![key(0x79), key(b'W')], false);
+        assert_eq!(out_pad, PadState::default());
+        assert!(out_keys.is_empty());
+        assert!(mnk::MENU_OPEN.load(Ordering::Relaxed));
+        let txt = panel_str().unwrap();
+        assert!(txt.contains("Settings") && txt.contains("[Picture]"), "{txt}");
+        assert!(!txt.contains("Quick Controls"), "{txt}");
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 3. Pressing F1 while F10 is open switches directly to F10's Controls page (never draws F1 card).
+        let _ = menu_input(PadState::default(), vec![], true);
+        let txt = panel_str().unwrap();
+        assert!(txt.contains("Settings") && txt.contains("[Controls]"), "{txt}");
+        assert!(!txt.contains("Quick Controls"), "{txt}");
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 4. Pad navigation (RB / RIGHT_SHOULDER) navigates pages while F10 is open.
+        let rb_pad = PadState { buttons: RIGHT_SHOULDER, ..Default::default() };
+        let _ = menu_input(rb_pad, vec![], false);
+        assert!(panel_str().unwrap().contains("[Picture]"));
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 5. Pressing F1 jumps to Controls, and pressing F1 again returns to Picture.
+        let _ = menu_input(PadState::default(), vec![], true);
+        assert!(panel_str().unwrap().contains("[Controls]"));
+        let _ = menu_input(PadState::default(), vec![], false);
+        let _ = menu_input(PadState::default(), vec![], true);
+        assert!(panel_str().unwrap().contains("[Picture]"));
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 6. Closing F10 does NOT restore the F1 card.
+        let _ = menu_input(PadState::default(), vec![key(0x79)], false);
+        assert!(larp_gpu::overlay::middle_panel().is_none());
+        let _ = menu_input(PadState::default(), vec![], false);
+        assert!(larp_gpu::overlay::middle_panel().is_none());
+        assert!(!mnk::MENU_OPEN.load(Ordering::Relaxed));
+
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
     }
 }
