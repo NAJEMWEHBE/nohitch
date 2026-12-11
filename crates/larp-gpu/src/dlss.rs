@@ -1357,7 +1357,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", sanitize_pre_exposure(pre_exposure));
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
@@ -1451,4 +1451,32 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+/// The pre-exposure handed to DLSS: the title's when it is a positive
+/// finite number, else 1 (none). A NaN, an infinity, zero or a negative
+/// value multiplies DLSS's history by itself and poisons every frame after
+/// it (black or white frames until a reset); the old check let all but 0
+/// through.
+pub(crate) fn sanitize_pre_exposure(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 1.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_pre_exposure;
+
+    #[test]
+    fn pre_exposure_is_positive_and_finite() {
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NEG_INFINITY), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-1.5), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.25), 0.25);
+        assert_eq!(sanitize_pre_exposure(1.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
+        assert_eq!(sanitize_pre_exposure(f32::MAX), f32::MAX);
+    }
 }

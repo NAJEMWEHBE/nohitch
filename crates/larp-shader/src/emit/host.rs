@@ -14,7 +14,19 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    /// Held over a read of the debug layer's messages ([`Host::explained`]):
+    /// the info queue is one for the device, and two threads reading and
+    /// clearing it at once would take each other's messages.
+    messages: std::sync::Mutex<()>,
 }
+
+// SAFETY: a D3D12 device is free-threaded: its creation calls
+// (`CreateRootSignature`, `Create*PipelineState`) may be made from any thread at
+// once, the runtime synchronising them. The one shared state this type reads
+// beside them, the debug layer's info queue, is read under `messages`.
+unsafe impl Send for Host {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for Host {}
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -116,7 +128,7 @@ impl Host {
                     sm.HighestShaderModel.0
                 ));
             }
-            Ok(Host { device })
+            Ok(Host { device, messages: std::sync::Mutex::new(()) })
         }
     }
 
@@ -269,6 +281,7 @@ impl Host {
         let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
             return text;
         };
+        let _reading = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: each message is read into a buffer of the size the queue
         // asks for, aligned for the message header.
         unsafe {
@@ -590,5 +603,45 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn host_is_send_and_sync() {
+        fn shared<T: Send + Sync>() {}
+        shared::<Host>();
+        shared::<Arc<Host>>();
+    }
+
+    #[test]
+    fn one_host_makes_pipelines_from_many_threads() {
+        // Needs a D3D12 device of SM 6.6 (or `LARP_WARP=1`); a PC without one
+        // has nothing to share, and says so.
+        let host = match Host::new() {
+            Ok(host) => Arc::new(host),
+            Err(why) => {
+                eprintln!("no D3D12 device here ({why}): the shared-host check is not run");
+                return;
+            }
+        };
+        let ps = stub_ps();
+        let vs = stub_vs(&ps).expect("a vertex stub for the pixel stub");
+        std::thread::scope(|s| {
+            let made: Vec<_> = (0..4)
+                .map(|_| {
+                    let (host, vs, ps) = (Arc::clone(&host), &vs, &ps);
+                    s.spawn(move || (0..3).map(|_| host.pipeline(vs, ps).map(drop)).collect::<Result<Vec<_>, _>>())
+                })
+                .collect();
+            for m in made {
+                m.join().expect("a thread making pipelines").expect("a pipeline from the shared host");
+            }
+        });
+        assert_eq!(Arc::strong_count(&host), 1);
     }
 }

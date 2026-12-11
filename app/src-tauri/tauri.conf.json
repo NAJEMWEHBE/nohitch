@@ -1,0 +1,29 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "NoHitch Control Deck",
+  "version": "0.2.0",
+  "identifier": "local.nohitch.controldeck",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "NoHitch Control Deck",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1280,
+        "minHeight": 800,
+        "resizable": true,
+        "fullscreen": false,
+        "backgroundColor": "#0B0C0D"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  }
+}

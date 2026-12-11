@@ -3,9 +3,15 @@
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
-//! folder (a distribution's layout) and `..\..\shader-replace` from it (the
-//! build tree: the executable is `target\<target>\<profile>\larp.exe`,
-//! and the build compiles the replacements into `target\shader-replace`).
+//! folder (a distribution's layout), `..\shader-replace` and
+//! `..\..\shader-replace` from it (the build tree: the executable is
+//! `<target>\<profile>\larp.exe` or `<target>\<triple>\<profile>\larp.exe`,
+//! and the build compiles the replacements into `<target>\shader-replace`,
+//! `CARGO_TARGET_DIR` when set, [`candidate_folders`]).
+//!
+//! A replacement whose source has NVIDIA's view heap slots written in (the
+//! build notes them in `<hash>.<stage>.slots`) is refused on a host whose
+//! view heap is laid out otherwise ([`check_heap_slot_compatibility`]).
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
@@ -145,6 +151,11 @@ struct File {
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// Its `.slots` file: the host's view heap slots its source has
+    /// written in, one number a line ([`detect_hardcoded_nv_slots`]); it
+    /// runs only where the host's view heap keeps them
+    /// ([`check_heap_slot_compatibility`]). None: no such file.
+    slots_note: Option<String>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
 }
@@ -199,17 +210,14 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// first that exists of [`candidate_folders`].
 fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
-    let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
+    let looked = candidate_folders(exe.parent().unwrap_or(Path::new(".")));
     looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
@@ -217,6 +225,17 @@ fn folder() -> Result<PathBuf, String> {
             looked.join(", ")
         )
     })
+}
+
+/// Where the replacements may be beside the executable in `at`, in order:
+/// `<at>\shader-replace` (a distribution's layout); `<at>\..\shader-replace`
+/// (a build tree without a target triple, `<target>\<profile>\larp.exe`,
+/// which is also where the build writes them under a `CARGO_TARGET_DIR`);
+/// `<at>\..\..\shader-replace` (a build tree with one,
+/// `<target>\<triple>\<profile>\larp.exe`).
+fn candidate_folders(at: &Path) -> Vec<PathBuf> {
+    let up = at.parent();
+    [Some(at), up, up.and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect()
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
@@ -230,6 +249,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (slot_notes, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "slots"));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -290,6 +311,18 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    // `<hash>.<stage>.slots`: the build found the host's view heap slots in
+    // the replacement's source ([`detect_hardcoded_nv_slots`]), and names
+    // them. One that cannot be read is taken as naming a slot no layout
+    // keeps: the replacement is refused at its first use.
+    for path in slot_notes {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if let Some((hash, stage, _)) = key(name, ".slots")
+            && let Some(file) = files.get_mut(&(hash, stage))
+        {
+            file.slots_note = Some(std::fs::read_to_string(&path).unwrap_or_else(|e| format!("unreadable: {e}")));
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -446,9 +479,93 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bindings,
         views: Vec::new(),
         heap: false,
+        slots_note: None,
         interface: None,
     };
     Ok(((hash, stage), file))
+}
+
+/// The slot of the heap's own view and the null slot that ends the host's
+/// slots (`crate::descriptor::layout`), the same on every host: NVIDIA's
+/// heap of 1,000,000 views and the 2^21 of AMD and Intel keep the host's
+/// slots in one window, `[606_783, 1_000_000)`. The replacements' sources
+/// have them, and the title's null slot before the window, written in
+/// through `nohitch_slots.hlsli` (`NOHITCH_HEAP_VIEW_SLOT`,
+/// `NOHITCH_NULL_SLOT`, `NOHITCH_TITLE_NULL_SLOT`), which `apps/larp/build.rs`
+/// writes from the same numbers. (The names are kept from when only
+/// NVIDIA's heap was laid out so.)
+pub const NV_HEAP_VIEW_SLOT: u32 = crate::descriptor::layout::HEAP_VIEW_SLOT;
+pub const NV_NULL_SLOT: u32 = crate::descriptor::layout::NULL_SLOT;
+
+/// The names `nohitch_slots.hlsli` gives the slots a replacement may have
+/// written in, with their numbers.
+pub const SLOT_NAMES: [(&str, u32); 3] = [
+    ("NOHITCH_HEAP_VIEW_SLOT", crate::descriptor::layout::HEAP_VIEW_SLOT),
+    ("NOHITCH_NULL_SLOT", crate::descriptor::layout::NULL_SLOT),
+    ("NOHITCH_TITLE_NULL_SLOT", crate::descriptor::layout::TITLE_NULL_SLOT),
+];
+
+/// Whether HLSL source, or a replacement's `.slots` file (the numbers the
+/// build found in its source, `apps/larp/build.rs`), has the host's view
+/// heap slots written in ([`SLOT_NAMES`]): as whole numbers (`606783`,
+/// `606783u`, `999999U`; not as part of a longer number) or by their names
+/// in `nohitch_slots.hlsli`.
+pub fn detect_hardcoded_nv_slots(hlsl_or_meta: &str) -> bool {
+    let bytes = hlsl_or_meta.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+    let whole = |text: &str, suffix_ok: bool| {
+        hlsl_or_meta.match_indices(text).any(|(at, _)| {
+            let before = at.checked_sub(1).map(|i| bytes[i]);
+            let after = bytes.get(at + text.len()).copied();
+            !before.is_some_and(word) && !after.is_some_and(|b| !(suffix_ok && (b == b'u' || b == b'U')) && word(b))
+        })
+    };
+    SLOT_NAMES.iter().any(|&(name, slot)| whole(&slot.to_string(), true) || whole(name, false))
+}
+
+/// Whether a replacement's `.slots` note (its slots written in, one number
+/// a line) names only slots that heap `layout` keeps where the
+/// replacement has them: the heap view, the null slots. A note with any
+/// other number (a replacement made for another layout) is refused with
+/// why: run, it would read a live title view.
+pub fn check_slots_note(note: &str, layout: &crate::descriptor::layout::HeapLayout) -> Result<(), String> {
+    let kept = [layout.heap_view_slot(), layout.null_slot(), layout.title_null()];
+    for line in note.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let slot: u32 = line.parse().map_err(|_| format!("its .slots note has {line:?}, not a view heap slot"))?;
+        if !kept.contains(&slot) {
+            return Err(format!(
+                "it has view heap slot {slot} written in, which this host's view heap (heap view {}, null slots {} \
+                 and {}) does not keep for it: run there it would read a live title view",
+                kept[0], kept[1], kept[2]
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a replacement may run on this host: one with the host's view
+/// heap slots written in (its `.slots` note, `slots_note`) only where the
+/// view heap (its null slot `view_heap_limit`,
+/// `larp_shader::emit::view_heap_limit`; 0: no heap probed, as offline,
+/// taken as NVIDIA's 1,000,000) is laid out by
+/// [`crate::descriptor::layout::HeapLayout`] and keeps every slot the note
+/// names ([`check_slots_note`]): NVIDIA's heap and AMD's and Intel's
+/// larger ones alike. Else the error says why, and the replacement is
+/// refused loudly rather than read live title views.
+pub fn check_heap_slot_compatibility(view_heap_limit: u32, slots_note: Option<&str>) -> Result<(), String> {
+    use crate::descriptor::layout::{HeapLayout, PORTABLE_VIEWS};
+    let Some(note) = slots_note else {
+        return Ok(());
+    };
+    let capacity = if view_heap_limit == 0 { PORTABLE_VIEWS } else { view_heap_limit.saturating_add(1) };
+    let layout = HeapLayout::for_capacity(capacity).map_err(|e| {
+        format!(
+            "it has view heap slots written in ({}), and this host's view heap is not laid out with them ({e}): run \
+             there it would read live title views",
+            note.split_whitespace().collect::<Vec<_>>().join(", ")
+        )
+    })?;
+    check_slots_note(note, &layout)
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -597,11 +714,34 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether `file`'s view heap slots fit this host
+/// ([`check_heap_slot_compatibility`]); one that does not is refused,
+/// counted, and said as an error.
+fn slots_fit(hash: &str, stage: &str, file: &File) -> bool {
+    match check_heap_slot_compatibility(larp_shader::emit::view_heap_limit(), file.slots_note.as_deref()) {
+        Ok(()) => true,
+        Err(why) => {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::error!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                null_slot = larp_shader::emit::view_heap_limit(),
+                "shader replacement refused: {why}"
+            );
+            false
+        }
+    }
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if !slots_fit(hash, stage, file) {
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -717,6 +857,9 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
         None
     };
+    if !slots_fit(hash, stage, file) {
+        return None;
+    }
     if larp_shader::spill::is_spilled(native) {
         return refuse("the program does not translate and has a spilled user-data table".to_owned());
     }
@@ -830,4 +973,114 @@ pub(crate) fn report() {
          from the layout), files refused (when the folder was read or at the program's first use), files for \
          programs that do not translate"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NVIDIA's capped heap and an uncapped AMD or Intel one, as
+    /// `descriptor/host.rs` sets their null slots (`views - 1`).
+    const NV_LIMIT: u32 = 1_000_000 - 1;
+    const UNCAPPED_LIMIT: u32 = (1 << 21) - 1;
+
+    #[test]
+    fn nv_slots_match_the_portable_heap() {
+        assert_eq!(NV_NULL_SLOT, NV_LIMIT);
+        assert_eq!(NV_HEAP_VIEW_SLOT, 606_783);
+    }
+
+    #[test]
+    fn hardcoded_nv_slots_are_found_in_hlsl() {
+        // As SPIRV-Cross writes them in the replacements' sources.
+        assert!(detect_hardcoded_nv_slots("uint _42 = min(idx, 999999u);"));
+        assert!(detect_hardcoded_nv_slots("ResourceDescriptorHeap[606783u]"));
+        assert!(detect_hardcoded_nv_slots("#define HEAP_VIEW 606783U\n"));
+        assert!(detect_hardcoded_nv_slots("x = 999999;"));
+        // A `.slots` note: the numbers alone, one a line.
+        assert!(detect_hardcoded_nv_slots("606783\n999999\n"));
+    }
+
+    #[test]
+    fn other_numbers_are_not_nv_slots() {
+        assert!(!detect_hardcoded_nv_slots(""));
+        assert!(!detect_hardcoded_nv_slots("ResourceDescriptorHeap[NonUniformResourceIndex(idx)]"));
+        // Part of a longer number or name.
+        assert!(!detect_hardcoded_nv_slots("x = 1999999u; y = 6067830u;"));
+        assert!(!detect_hardcoded_nv_slots("_999999 = 0; slot606783_ok"));
+        assert!(!detect_hardcoded_nv_slots("float f = 0.999999;"));
+        assert!(!detect_hardcoded_nv_slots("uint big = 2097151u; uint t = 1703935u;"));
+    }
+
+    /// The note the build writes for a replacement with the slots written in.
+    const NOTE: &str = "606783\n999999\n606782\n";
+
+    #[test]
+    fn slot_shaders_run_on_nvidia_and_uncapped_heaps() {
+        // Before the unified layout this was refused on AMD's and Intel's
+        // heap of 2^21 (its host slots then began at 1,703,935); both now
+        // keep the same window, so a shader with them runs on both, and
+        // offline (no heap probed).
+        assert_eq!(check_heap_slot_compatibility(NV_LIMIT, Some(NOTE)), Ok(()));
+        assert_eq!(check_heap_slot_compatibility(UNCAPPED_LIMIT, Some(NOTE)), Ok(()));
+        assert_eq!(check_heap_slot_compatibility(0, Some(NOTE)), Ok(()));
+        assert_eq!(check_heap_slot_compatibility(UNCAPPED_LIMIT, Some("606783\n999999\n")), Ok(()));
+        // Refused, loudly, on a heap too small for the window.
+        let small = check_heap_slot_compatibility(NV_LIMIT - 1, Some(NOTE)).unwrap_err();
+        assert!(small.contains("606783, 999999, 606782"), "{small}");
+        // A shader without them runs anywhere.
+        for limit in [0, NV_LIMIT - 1, NV_LIMIT, UNCAPPED_LIMIT] {
+            assert_eq!(check_heap_slot_compatibility(limit, None), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rogue_slot_notes_are_refused_on_every_heap() {
+        // A replacement made for the old uncapped layout (heap view 1,703,935,
+        // null 2,097,151), or with anything but slot numbers in its note.
+        for note in ["1703935\n2097151\n", "606783\n2097151\n", "606784\n", "heap\n", "unreadable: denied"] {
+            for limit in [0, NV_LIMIT, UNCAPPED_LIMIT] {
+                assert!(check_heap_slot_compatibility(limit, Some(note)).is_err(), "{note:?} on {limit}");
+            }
+        }
+        let why = check_heap_slot_compatibility(UNCAPPED_LIMIT, Some("1703935\n")).unwrap_err();
+        assert!(why.contains("1703935") && why.contains("live title view"), "{why}");
+        // An empty note names nothing.
+        assert_eq!(check_heap_slot_compatibility(UNCAPPED_LIMIT, Some("\n")), Ok(()));
+    }
+
+    #[test]
+    fn slot_names_are_found_in_hlsl() {
+        assert!(detect_hardcoded_nv_slots("ByteAddressBuffer b = ResourceDescriptorHeap[NOHITCH_HEAP_VIEW_SLOT];"));
+        assert!(detect_hardcoded_nv_slots("min(i, NOHITCH_NULL_SLOT)"));
+        assert!(detect_hardcoded_nv_slots("min(i, NOHITCH_TITLE_NULL_SLOT)"));
+        assert!(detect_hardcoded_nv_slots("min(i, 606782u)"));
+        assert!(!detect_hardcoded_nv_slots("#define NOHITCH_NULL_SLOT_X 1"));
+        assert!(!detect_hardcoded_nv_slots("MY_NOHITCH_NULL_SLOT"));
+    }
+
+    #[test]
+    fn slots_notes_are_named_as_their_shaders() {
+        assert_eq!(
+            key("0123456789abcdef.compute.slots", ".slots").map(|(h, s, _)| (h, s)),
+            Some(("0123456789abcdef".to_owned(), "compute"))
+        );
+        assert_eq!(key("0123456789abcdef.compute.dxil", ".slots"), None);
+    }
+
+    #[test]
+    fn replacements_are_looked_for_beside_and_above_the_executable() {
+        let at = Path::new(r"C:\t\debug");
+        assert_eq!(
+            candidate_folders(at),
+            [
+                PathBuf::from(r"C:\t\debug\shader-replace"),
+                PathBuf::from(r"C:\t\shader-replace"),
+                PathBuf::from(r"C:\shader-replace"),
+            ]
+        );
+    }
+
+    #[test]
+    }
 }

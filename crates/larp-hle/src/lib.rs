@@ -32,6 +32,7 @@ pub use larp_gpu::sharpen;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
+pub use larp_gpu::descriptor::layout as heap_layout;
 pub use larp_gpu::reflex;
 pub use larp_gpu::nvprofile;
 pub use modules::xmem::alias_pool_pages;

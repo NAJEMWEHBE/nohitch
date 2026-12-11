@@ -9305,12 +9305,33 @@ impl<'a> Lower<'a> {
                 let f = self.s.m.extract(c, r, 0);
                 self.as_int(f)
             }
-            RootType::ResourceHeap => match super::shader::view_title_limit() {
-                0 => index,
-                limit => {
+            RootType::ResourceHeap => match (super::shader::view_title_limit(), super::shader::view_title_resume()) {
+                (0, _) => index,
+                (limit, resume) if resume <= limit => {
                     // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
                     let end = self.s.m.i32(limit);
                     self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                }
+                (limit, resume) => {
+                    // The title's slots go on past the host's regions:
+                    // `shader::title_slot_remap`, step by step (`dx.op.binary`
+                    // UMax 39 and UMin 40 and wrapping arithmetic; no compare
+                    // and select, as `Shader::heap_handle` clamps).
+                    let umax = |s: &mut Self, a: V, b: V| s.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[a, b]);
+                    let umin = |s: &mut Self, a: V, b: V| s.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, b]);
+                    let limit_v = self.s.m.i32(limit);
+                    let window = self.s.m.i32(resume - limit);
+                    let before = self.s.m.i32(resume - 1);
+                    let one = self.s.m.i32(1);
+                    let from_limit = umax(self, index, limit_v);
+                    let from_limit = self.s.m.bin(c, Bin::Sub, from_limit, limit_v);
+                    let inside = umin(self, from_limit, window);
+                    let from_resume = umax(self, index, before);
+                    let from_resume = self.s.m.bin(c, Bin::Sub, from_resume, before);
+                    let past = umin(self, from_resume, one);
+                    let back = self.s.m.bin(c, Bin::Mul, past, window);
+                    let kept = self.s.m.bin(c, Bin::Sub, index, inside);
+                    self.s.m.bin(c, Bin::Add, kept, back)
                 }
             },
             _ => index,

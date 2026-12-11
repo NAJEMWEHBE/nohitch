@@ -11743,6 +11743,203 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Whether presents may tear ([`TEARING`]).
+pub(crate) fn tearing() -> bool {
+    TEARING.load(Ordering::Relaxed)
+}
+
+/// What a present's result means for the presents after it
+/// ([`classify_present`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    /// Shown (S_OK, or another success code).
+    Shown,
+    /// `DXGI_STATUS_OCCLUDED`: the window is hidden (minimised, covered,
+    /// the screen locked); nothing was shown. Presents after it only test
+    /// until one would show again ([`PresentGate::Test`]).
+    Occluded,
+    /// The window the swap chain shows in is gone (`IsWindow`): nothing can
+    /// be shown again; presents stop and the title is ended
+    /// ([`on_window_gone`]).
+    WindowGone,
+    /// The device was removed, hung, reset, or its driver failed
+    /// (`DXGI_ERROR_DEVICE_REMOVED`, `_HUNG`, `_RESET`,
+    /// `_DRIVER_INTERNAL_ERROR`): presents stop; the next wait for the card
+    /// ends the run with the removal's report.
+    DeviceLost,
+    /// Any other failure: said once, and presents go on.
+    Failed,
+}
+
+/// The outcome of a present that returned `hr` while the window was (or
+/// was not) still there. A lost device names it whatever else holds (as
+/// `larp_core::telemetry::classify_stall` orders a hang first), then a gone
+/// window, then the result itself.
+pub(crate) fn classify_present(hr: u32, window_alive: bool) -> PresentOutcome {
+    use larp_core::telemetry::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        DXGI_STATUS_OCCLUDED,
+    };
+    match hr {
+        DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR => {
+            PresentOutcome::DeviceLost
+        }
+        _ if !window_alive => PresentOutcome::WindowGone,
+        DXGI_STATUS_OCCLUDED => PresentOutcome::Occluded,
+        h if (h as i32) >= 0 => PresentOutcome::Shown,
+        _ => PresentOutcome::Failed,
+    }
+}
+
+/// How the next present is made ([`gate_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentGate {
+    /// A real present.
+    Present,
+    /// `DXGI_PRESENT_TEST`: asks whether a present would show, shows
+    /// nothing (while occluded: no frames pushed at a hidden window).
+    Test,
+    /// None at all (the window is gone or the device lost).
+    Skip,
+}
+
+/// The state presents are in: the last outcome that changes how they are
+/// made (0 shown, 1 occluded, 2 window gone, 3 device lost).
+static PRESENT_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+const STATE_SHOWN: u8 = 0;
+const STATE_OCCLUDED: u8 = 1;
+const STATE_WINDOW_GONE: u8 = 2;
+const STATE_DEVICE_LOST: u8 = 3;
+
+/// The gate for presents in state `state`.
+pub(crate) const fn gate_for(state: u8) -> PresentGate {
+    match state {
+        STATE_SHOWN => PresentGate::Present,
+        STATE_OCCLUDED => PresentGate::Test,
+        _ => PresentGate::Skip,
+    }
+}
+
+/// The state after `outcome` in state `state`: a gone window and a lost
+/// device are final; occlusion lasts until a (test) present shows again;
+/// any other failure leaves the state as it was.
+pub(crate) const fn next_state(state: u8, outcome: PresentOutcome) -> u8 {
+    if state >= STATE_WINDOW_GONE {
+        return state;
+    }
+    match outcome {
+        PresentOutcome::Shown => STATE_SHOWN,
+        PresentOutcome::Occluded => STATE_OCCLUDED,
+        PresentOutcome::WindowGone => STATE_WINDOW_GONE,
+        PresentOutcome::DeviceLost => STATE_DEVICE_LOST,
+        PresentOutcome::Failed => state,
+    }
+}
+
+/// What ends the title when its window is gone (`larp-hle`'s life cycle).
+static ON_WINDOW_GONE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what runs, once, when a present finds the window it shows in gone.
+pub fn on_window_gone(f: fn()) {
+    let _ = ON_WINDOW_GONE.set(f);
+}
+
+/// Whether `hwnd` is the window the swap chain shows the picture in.
+pub fn is_shown_window(hwnd: *mut std::ffi::c_void) -> bool {
+    !hwnd.is_null() && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+}
+
+/// Moves `state` to [`next_state`] of `outcome` with a `compare_exchange`
+/// loop: `(before, after)` for the one caller whose exchange made the
+/// change, `None` for every other (no change, or another thread made it).
+/// A final state (gone, lost) is never left, so its side effects run once.
+pub(crate) fn advance_state(state: &std::sync::atomic::AtomicU8, outcome: PresentOutcome) -> Option<(u8, u8)> {
+    let mut before = state.load(Ordering::Acquire);
+    loop {
+        let after = next_state(before, outcome);
+        if after == before {
+            return None;
+        }
+        match state.compare_exchange_weak(before, after, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some((before, after)),
+            Err(now) => before = now,
+        }
+    }
+}
+
+/// The gate in `state` once the window is known to be (or not to be) still
+/// there: a gone window moves the state to [`STATE_WINDOW_GONE`] first
+/// (`gone` runs for the one caller that made that change) and skips.
+pub(crate) fn gate_checked(state: &std::sync::atomic::AtomicU8, window_alive: bool, gone: impl FnOnce(u8)) -> PresentGate {
+    if !window_alive {
+        if let Some((before, _)) = advance_state(state, PresentOutcome::WindowGone) {
+            gone(before);
+        }
+    }
+    gate_for(state.load(Ordering::Acquire))
+}
+
+/// Whether the window the swap chain shows in is still there (true before
+/// there is one).
+fn shown_window_alive() -> bool {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    // SAFETY: a plain query; any handle value is allowed.
+    hwnd.0.is_null() || unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+/// The gate for the next present, asked before any of its GPU work: the
+/// window is checked first (`IsWindow`), and a gone one ends presents and
+/// the title, once ([`gate_checked`]).
+pub(crate) fn present_gate() -> PresentGate {
+    let alive = shown_window_alive();
+    gate_checked(&PRESENT_STATE, alive, |before| {
+        crate::livetelemetry::note_present(0, false);
+        state_changed(before, STATE_WINDOW_GONE, windows::core::HRESULT(0));
+    })
+}
+
+/// How long an occluded present's test waits before the title may go on,
+/// in state `state` after the test: a title that does not pace itself must
+/// not spin on a hidden window.
+pub(crate) const OCCLUDED_BACKOFF: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// The wait after an occluded test that left the state `state`.
+pub(crate) const fn occluded_backoff(state: u8) -> Option<std::time::Duration> {
+    if state == STATE_OCCLUDED { Some(OCCLUDED_BACKOFF) } else { None }
+}
+
+/// While occluded: `swap_chain` is asked whether a present would show
+/// (`DXGI_PRESENT_TEST`, nothing shown, no GPU work recorded for it); still
+/// occluded, the caller sleeps [`OCCLUDED_BACKOFF`] (a coarse sleep).
+pub(crate) fn probe_occluded(swap_chain: &IDXGISwapChain3) {
+    // SAFETY: the caller's swap chain; a test present touches no buffer.
+    presented(unsafe { swap_chain.Present(0, DXGI_PRESENT_TEST) });
+    if let Some(wait) = occluded_backoff(PRESENT_STATE.load(Ordering::Acquire)) {
+        std::thread::sleep(wait);
+    }
+}
+
+/// Presents `swap_chain`'s current buffer at interval 0, as the gate
+/// allows ([`present_gate`], the window checked first): a real present, a
+/// test while the window is occluded ([`probe_occluded`]), or none once the
+/// window is gone or the device lost. True if a real present was made.
+pub(crate) fn present_now(swap_chain: &IDXGISwapChain3) -> bool {
+    match present_gate() {
+        PresentGate::Skip => false,
+        PresentGate::Test => {
+            probe_occluded(swap_chain);
+            false
+        }
+        PresentGate::Present => {
+            // SAFETY: the caller's swap chain, whose current buffer a list on
+            // the queue writes.
+            presented(unsafe { swap_chain.Present(0, present_flags()) });
+            true
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -11867,12 +12064,16 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    /// The live telemetry's producer (`crate::livetelemetry`): each present
+    /// pushes a sample, lock-free; `None` with telemetry off.
+    live: Option<crate::livetelemetry::Producer>,
 }
 
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
         Meter {
+            live: crate::livetelemetry::Producer::take(),
             since: now,
             frames: 0,
             #[cfg(feature = "diagnostics")]
@@ -11922,8 +12123,13 @@ impl Meter {
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some(before) = self.presented.replace(now) {
+        let before = self.presented.replace(now);
+        if let Some(before) = before {
             self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        // The frame's sample into the telemetry ring: no lock, no allocation.
+        if let Some(live) = self.live.as_mut() {
+            live.push(now, before.map(|b| now - b));
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -12286,6 +12492,13 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        // Before any GPU work: the window checked (`IsWindow`) and the gate
+        // asked. Gone or lost: nothing at all (no copy, no submission, no
+        // frame counted). Occluded: only a test present, below.
+        let gate = present_gate();
+        if gate == PresentGate::Skip {
+            return None;
+        }
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -12338,6 +12551,13 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        if gate == PresentGate::Test {
+            // Occluded: no back buffer taken, no copy, draw or panel
+            // recorded, nothing submitted, no frame counted; a test present
+            // asks whether one would show, and backs off while not.
+            probe_occluded(&p.swap_chain);
+            return None;
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -12481,9 +12701,14 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
+                let made = present_now(&p.swap_chain);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                }
+                if !made {
+                    // The window went (or the device was lost) since the
+                    // gate above: nothing shown, no frame counted.
+                    return None;
                 }
             }
             p.meter.frame(p.hwnd);
@@ -12524,6 +12749,17 @@ impl Host {
                 )
             });
             TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            // What the display's rate and the title's would want of a
+            // synchronised present (`crate::dxgi::pick_sync_interval`); the
+            // presents stay at interval 0, paced by the frame clock.
+            let host_hz = crate::dxgi::host_refresh_hz();
+            let guest_hz = 1e6 / crate::frame::interval_us().max(1) as f64;
+            tracing::info!(
+                host_hz = format_args!("{host_hz:.3}"),
+                title_hz = format_args!("{guest_hz:.3}"),
+                sync_interval = crate::dxgi::pick_sync_interval(host_hz, guest_hz, TEARING.load(Ordering::Relaxed)),
+                "display: the sync interval the rates call for (presents at 0, paced by the frame clock)"
+            );
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -12644,12 +12880,21 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
+/// The result of a swap chain's Present: classified with whether the
+/// window it shows in is still there ([`classify_present`]), which sets how
+/// the next present is made ([`present_now`]), and noted for the live
+/// telemetry. One other than plain success is said once for each result,
+/// since a swap chain that shows nothing says why only there; a gone window
+/// or a lost device is said as such, once.
 pub(crate) fn presented(result: windows::core::HRESULT) {
     crate::overlay::perf::presented();
-    if result.0 == 0 {
+    let alive = shown_window_alive();
+    let outcome = classify_present(result.0 as u32, alive);
+    crate::livetelemetry::note_present(result.0 as u32, alive);
+    if let Some((before, after)) = advance_state(&PRESENT_STATE, outcome) {
+        state_changed(before, after, result);
+    }
+    if result.0 == 0 || outcome == PresentOutcome::Occluded {
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -12662,6 +12907,63 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+}
+
+/// What a change of [`PRESENT_STATE`] from `before` to `after` does, run
+/// only by the caller whose exchange made it ([`advance_state`]): said, and
+/// a gone window ends the title ([`window_gone`]).
+fn state_changed(_before: u8, after: u8, result: windows::core::HRESULT) {
+    // Occlusion comes and goes (and a driver may say occluded to real
+    // presents only): said once each, counted after that.
+    static OCCLUSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    match after {
+        STATE_SHOWN => {
+            if OCCLUSIONS.load(Ordering::Relaxed) == 1 {
+                tracing::info!("swap chain: the window shows again; presents resume (said once)");
+            }
+        }
+        STATE_OCCLUDED => {
+            if OCCLUSIONS.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::info!("swap chain: the window is occluded; presents only test until it shows (said once)");
+            }
+        }
+        STATE_WINDOW_GONE => {
+            tracing::warn!("swap chain: the window it shows in is gone; presents stop and the title ends");
+            window_gone();
+        }
+        _ => {
+            // SAFETY: a plain query of the device.
+            let reason = host().and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
+            tracing::error!(
+                result = format_args!("{:#010x}", result.0 as u32),
+                name = larp_core::telemetry::describe_dxgi_code(result.0 as u32).unwrap_or("?"),
+                reason = %reason.map_or_else(|| "none given".to_owned(), |e| e.to_string()),
+                "swap chain: the device is lost; presents stop"
+            );
+        }
+    }
+}
+
+/// Whether [`ON_WINDOW_GONE`] has run.
+static WINDOW_GONE_RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs [`ON_WINDOW_GONE`] once, whoever finds the window gone first (a
+/// present, or the layer's own window's `WM_DESTROY`). True for that one.
+pub(crate) fn window_gone() -> bool {
+    run_once(&WINDOW_GONE_RAN, || {
+        if let Some(gone) = ON_WINDOW_GONE.get() {
+            gone();
+        }
+    })
+}
+
+/// Runs `f` if `ran` was not yet set, setting it: true for that one call.
+pub(crate) fn run_once(ran: &std::sync::atomic::AtomicBool, f: impl FnOnce()) -> bool {
+    if ran.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    f();
+    true
 }
 
 /// What a list notes as its last use of a texture for every use that
@@ -13163,7 +13465,7 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     std::thread::Builder::new()
         .name("larp-window".into())
         .spawn(move || {
-            let made = make_window(width, height);
+            let made = make_window(width, height, true);
             let ok = made.is_ok();
             let _ = sender.send(made.map(|h| h.0 as usize));
             if ok {
@@ -13189,8 +13491,35 @@ extern "system" fn window_proc(
     if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(handled);
     }
-    // SAFETY: the default handling for our window.
-    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    // SAFETY: our own window, on its own thread.
+    unsafe {
+        match message {
+            // Closed (its button, Alt+F4, a WM_CLOSE from elsewhere): the
+            // window goes, which ends the loop below ([`pump`]); the next
+            // present finds it gone ([`presented`]).
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            // The thread's only window: its loop ends, rather than waiting on
+            // forever for messages to a window that is no more. The shown
+            // window gone ends the title too, at once (a paused title makes
+            // no present that would find it gone): presents stop first.
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                if is_shown_window(hwnd.0) {
+                    if let Some((before, _)) = advance_state(&PRESENT_STATE, PresentOutcome::WindowGone) {
+                        crate::livetelemetry::note_present(0, false);
+                        state_changed(before, STATE_WINDOW_GONE, windows::core::HRESULT(0));
+                    } else {
+                        window_gone();
+                    }
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, message, wparam, lparam),
+        }
+    }
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or
@@ -13297,7 +13626,7 @@ fn switch_borderless(hwnd: HWND) {
     }
 }
 
-fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+fn make_window(width: u32, height: u32, visible: bool) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
@@ -13322,7 +13651,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("larp"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            if visible { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_OVERLAPPEDWINDOW },
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             rect.right - rect.left,
@@ -13343,5 +13672,163 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod present_tests {
+    use super::*;
+    use larp_core::telemetry::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        DXGI_ERROR_INVALID_CALL, DXGI_STATUS_OCCLUDED,
+    };
+
+    #[test]
+    fn present_results_are_classified() {
+        assert_eq!(classify_present(0, true), PresentOutcome::Shown);
+        assert_eq!(classify_present(DXGI_STATUS_OCCLUDED, true), PresentOutcome::Occluded);
+        for hr in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR] {
+            assert_eq!(classify_present(hr, true), PresentOutcome::DeviceLost, "{hr:#x}");
+            // A lost device names it even with the window gone.
+            assert_eq!(classify_present(hr, false), PresentOutcome::DeviceLost, "{hr:#x}");
+        }
+        // A gone window, whatever the present said.
+        assert_eq!(classify_present(0, false), PresentOutcome::WindowGone);
+        assert_eq!(classify_present(DXGI_STATUS_OCCLUDED, false), PresentOutcome::WindowGone);
+        assert_eq!(classify_present(DXGI_ERROR_INVALID_CALL, false), PresentOutcome::WindowGone);
+        // Other failures, and other success codes.
+        assert_eq!(classify_present(DXGI_ERROR_INVALID_CALL, true), PresentOutcome::Failed);
+        assert_eq!(classify_present(0x8007_000E, true), PresentOutcome::Failed);
+        assert_eq!(classify_present(0x087A_0002, true), PresentOutcome::Shown);
+    }
+
+    #[test]
+    fn occlusion_tests_until_shown_and_gone_or_lost_is_final() {
+        use PresentOutcome::*;
+        assert_eq!(gate_for(STATE_SHOWN), PresentGate::Present);
+        assert_eq!(gate_for(STATE_OCCLUDED), PresentGate::Test);
+        assert_eq!(gate_for(STATE_WINDOW_GONE), PresentGate::Skip);
+        assert_eq!(gate_for(STATE_DEVICE_LOST), PresentGate::Skip);
+        // Occluded: tests until a test would show, then real presents again.
+        let s = next_state(STATE_SHOWN, Occluded);
+        assert_eq!(gate_for(s), PresentGate::Test);
+        let s = next_state(s, Occluded);
+        assert_eq!(s, STATE_OCCLUDED);
+        assert_eq!(next_state(s, Shown), STATE_SHOWN);
+        // A plain failure changes nothing.
+        assert_eq!(next_state(STATE_SHOWN, Failed), STATE_SHOWN);
+        assert_eq!(next_state(STATE_OCCLUDED, Failed), STATE_OCCLUDED);
+        // Gone and lost stay, whatever comes after (no present is made).
+        for end in [STATE_WINDOW_GONE, STATE_DEVICE_LOST] {
+            for o in [Shown, Occluded, Failed, WindowGone, DeviceLost] {
+                assert_eq!(next_state(end, o), end);
+            }
+        }
+        assert_eq!(next_state(STATE_OCCLUDED, WindowGone), STATE_WINDOW_GONE);
+        assert_eq!(next_state(STATE_SHOWN, DeviceLost), STATE_DEVICE_LOST);
+    }
+
+    #[test]
+    fn a_dead_window_skips_the_present_and_changes_state_once() {
+        use std::sync::atomic::AtomicU8;
+        let state = AtomicU8::new(STATE_SHOWN);
+        let mut gone = 0;
+        // Alive: a real present.
+        assert_eq!(gate_checked(&state, true, |_| gone += 1), PresentGate::Present);
+        // Gone (IsWindow false) before any GPU work: skipped, the change made once.
+        assert_eq!(gate_checked(&state, false, |_| gone += 1), PresentGate::Skip);
+        assert_eq!(gate_checked(&state, false, |_| gone += 1), PresentGate::Skip);
+        assert_eq!(gate_checked(&state, true, |_| gone += 1), PresentGate::Skip);
+        assert_eq!((state.load(Ordering::Relaxed), gone), (STATE_WINDOW_GONE, 1));
+        // A lost device is final too: a gone window never clobbers it.
+        let state = AtomicU8::new(STATE_DEVICE_LOST);
+        assert_eq!(gate_checked(&state, false, |_| panic!("no change from lost")), PresentGate::Skip);
+        assert_eq!(state.load(Ordering::Relaxed), STATE_DEVICE_LOST);
+        assert_eq!(advance_state(&state, PresentOutcome::Shown), None);
+    }
+
+    #[test]
+    fn final_states_change_once_under_racing_threads() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize};
+        static STATE: AtomicU8 = AtomicU8::new(STATE_OCCLUDED);
+        static WINNERS: AtomicUsize = AtomicUsize::new(0);
+        let threads: Vec<_> = (0..16)
+            .map(|k| {
+                std::thread::spawn(move || {
+                    let outcome = if k % 2 == 0 { PresentOutcome::WindowGone } else { PresentOutcome::Shown };
+                    for _ in 0..1000 {
+                        if let Some((_, after)) = advance_state(&STATE, outcome) {
+                            if after >= STATE_WINDOW_GONE {
+                                WINNERS.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(STATE.load(Ordering::Relaxed), STATE_WINDOW_GONE);
+        assert_eq!(WINNERS.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn occlusion_backs_off_and_shows_again_on_s_ok() {
+        use std::sync::atomic::AtomicU8;
+        let state = AtomicU8::new(STATE_SHOWN);
+        // A real present comes back occluded: tests only from then on.
+        assert_eq!(advance_state(&state, classify_present(larp_core::telemetry::DXGI_STATUS_OCCLUDED, true)), Some((STATE_SHOWN, STATE_OCCLUDED)));
+        assert_eq!(gate_checked(&state, true, |_| unreachable!()), PresentGate::Test);
+        // A test still occluded: the caller backs off (no spinning).
+        assert_eq!(advance_state(&state, classify_present(larp_core::telemetry::DXGI_STATUS_OCCLUDED, true)), None);
+        assert_eq!(occluded_backoff(state.load(Ordering::Relaxed)), Some(OCCLUDED_BACKOFF));
+        assert!(OCCLUDED_BACKOFF >= std::time::Duration::from_millis(20));
+        // A test returns S_OK: shown again, no back-off, real presents.
+        assert_eq!(advance_state(&state, classify_present(0, true)), Some((STATE_OCCLUDED, STATE_SHOWN)));
+        assert_eq!(occluded_backoff(state.load(Ordering::Relaxed)), None);
+        assert_eq!(gate_checked(&state, true, |_| unreachable!()), PresentGate::Present);
+    }
+
+    #[test]
+    fn the_window_gone_callback_runs_once() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let ran = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let hit = || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(run_once(&ran, hit));
+        assert!(!run_once(&ran, hit));
+        assert!(!run_once(&ran, hit));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn closing_the_layers_window_ends_its_message_loop() {
+        // A hidden window of ours on a thread of its own, as `window` makes
+        // one (hidden: a test takes no focus). A WM_CLOSE from elsewhere
+        // must destroy it and end the thread's loop, not leave it waiting.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (ended, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let hwnd = make_window(64, 64, false).expect("a window");
+            sender.send(hwnd.0 as usize).unwrap();
+            pump();
+            ended.send(hwnd.0 as usize).unwrap();
+        });
+        let hwnd = HWND(receiver.recv().unwrap() as *mut _);
+        // SAFETY: a window of ours; plain calls.
+        unsafe {
+            assert!(IsWindow(Some(hwnd)).as_bool());
+            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        let gone = ended_rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(gone.ok(), Some(hwnd.0 as usize), "the window's loop did not end");
+        // SAFETY: a plain query.
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        // Not the shown window (none is made here).
+        assert!(!is_shown_window(hwnd.0));
+        assert!(!is_shown_window(std::ptr::null_mut()));
     }
 }

@@ -121,8 +121,231 @@ pub(crate) fn release_waited() -> [u64; 5] {
 static STANDS_AT_VALUE: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
-/// How often the memory of a value wait a queue stands at is read.
-const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
+/// Lock-free mirror of [`STANDS_AT_VALUE`] (written only while holding
+/// `STANDS_AT_VALUE.0`) so [`watch_values`] can exit its spin/yield/timer
+/// waiter immediately when another thread resolves the wait.
+static STANDS_FLAG: AtomicBool = AtomicBool::new(false);
+
+/// Reusable per-thread high-resolution Windows waitable timer
+/// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with clean fallback to a standard
+/// waitable timer or `std::thread::sleep`.
+struct HighResTimer {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(test)]
+    high_res: bool,
+}
+
+impl HighResTimer {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CREATE_WAITABLE_TIMER_MANUAL_RESET, CreateWaitableTimerExW,
+            TIMER_ALL_ACCESS,
+        };
+        // SAFETY: creating an unnamed local high-resolution waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION | CREATE_WAITABLE_TIMER_MANUAL_RESET,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if !handle.is_null() {
+            return Self {
+                handle,
+                #[cfg(test)]
+                high_res: true,
+            };
+        }
+        // Fallback for older Windows builds without CREATE_WAITABLE_TIMER_HIGH_RESOLUTION.
+        // SAFETY: creating an unnamed local waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_MANUAL_RESET,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        Self {
+            handle,
+            #[cfg(test)]
+            high_res: false,
+        }
+    }
+
+    fn sleep(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if !self.handle.is_null() {
+            use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimerEx, WaitForSingleObject};
+            // Win32 relative due time is expressed in negative 100-nanosecond ticks.
+            let ticks_100ns = (duration.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            // SAFETY: `self.handle` is a valid timer handle owned by this thread;
+            // `lPeriod = 0` and `tolerabledelay = 0` are required for high-resolution timers.
+            let ok = unsafe {
+                SetWaitableTimerEx(
+                    self.handle,
+                    &due_time,
+                    0,
+                    None,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                // SAFETY: waiting on our own valid timer handle.
+                unsafe { WaitForSingleObject(self.handle, INFINITE) };
+                return;
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: closing the timer handle owned exclusively by this struct.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+fn high_res_sleep(duration: std::time::Duration) {
+    thread_local! {
+        static TIMER: HighResTimer = HighResTimer::new();
+    }
+    TIMER.with(|timer| timer.sleep(duration));
+}
+
+/// Configuration for the tiered hybrid waiter used to poll CPU-written GPU
+/// memory gates without incurring 1-2 ms Windows `Sleep(1)` stalls or burning
+/// 100% CPU on long waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HybridWaitConfig {
+    /// Phase 1: short `std::hint::spin_loop()` budget for sub-50 us gates.
+    pub(crate) spin_budget: std::time::Duration,
+    /// Phase 2: `std::thread::yield_now()` budget to yield the core to a
+    /// runnable producer before falling back to a kernel timer wait.
+    pub(crate) yield_budget: std::time::Duration,
+    /// Phase 3: high-resolution waitable timer step for long waits.
+    pub(crate) timer_step: std::time::Duration,
+}
+
+/// Default tiered wait profile for [`watch_values`].
+const VALUE_WAIT_CONFIG: HybridWaitConfig = HybridWaitConfig {
+    spin_budget: std::time::Duration::from_micros(50),
+    yield_budget: std::time::Duration::from_micros(150),
+    timer_step: std::time::Duration::from_micros(100),
+};
+
+/// Result and phase counters from [`wait_until`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaitOutcome {
+    pub(crate) ready: bool,
+    pub(crate) spins: u64,
+    pub(crate) yields: u64,
+    pub(crate) sleeps: u64,
+}
+
+/// Waits until `ready()` returns `true` (or `timeout` expires) using a tiered
+/// hybrid strategy: immediate check -> `spin_loop()` phase -> `yield_now()`
+/// phase -> reusable per-thread high-resolution waitable timer sleeps.
+pub(crate) fn wait_until(
+    config: HybridWaitConfig,
+    timeout: Option<std::time::Duration>,
+    mut ready: impl FnMut() -> bool,
+) -> WaitOutcome {
+    let mut outcome = WaitOutcome { ready: false, spins: 0, yields: 0, sleeps: 0 };
+    if ready() {
+        outcome.ready = true;
+        return outcome;
+    }
+    let start = std::time::Instant::now();
+    let expired = |elapsed: std::time::Duration| timeout.is_some_and(|limit| elapsed >= limit);
+    let spin_end = config.spin_budget;
+    let yield_end = config.spin_budget.saturating_add(config.yield_budget);
+
+    // Tier 1: short spin_loop() phase for sub-50 us gates.
+    const SPIN_BATCH: u32 = 8;
+    while !spin_end.is_zero() {
+        let elapsed = start.elapsed();
+        if expired(elapsed) {
+            outcome.ready = ready();
+            return outcome;
+        }
+        if elapsed >= spin_end {
+            break;
+        }
+        for _ in 0..SPIN_BATCH {
+            std::hint::spin_loop();
+        }
+        outcome.spins += u64::from(SPIN_BATCH);
+        if ready() {
+            outcome.ready = true;
+            return outcome;
+        }
+    }
+
+    // Tier 2: yield_now() phase so a runnable producer on this core can complete.
+    while !config.yield_budget.is_zero() {
+        let elapsed = start.elapsed();
+        if expired(elapsed) {
+            outcome.ready = ready();
+            return outcome;
+        }
+        if elapsed >= yield_end {
+            break;
+        }
+        std::thread::yield_now();
+        outcome.yields += 1;
+        if ready() {
+            outcome.ready = true;
+            return outcome;
+        }
+    }
+
+    // Tier 3: reusable per-thread high-resolution waitable timer sleeps.
+    loop {
+        let elapsed = start.elapsed();
+        if expired(elapsed) {
+            outcome.ready = ready();
+            return outcome;
+        }
+        let step = match timeout {
+            Some(limit) => config.timer_step.min(limit.saturating_sub(elapsed)),
+            None => config.timer_step,
+        };
+        if step.is_zero() {
+            outcome.ready = ready();
+            return outcome;
+        }
+        high_res_sleep(step);
+        outcome.sleeps += 1;
+        if ready() {
+            outcome.ready = true;
+            return outcome;
+        }
+    }
+}
+
+/// Non-blocking probe of whether any waiting queue currently stands at a
+/// memory-value wait whose memory already holds the target value.
+/// Runs with `try_lock` only (never takes [`RELEASING`], never blocks).
+fn any_value_wait_met() -> bool {
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
 
 /// The thread that reads the memory value a queue stands at, while one
 /// does, and has the queues looked at once it is met.
@@ -149,14 +372,18 @@ fn watch_values() {
                 stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
             }
         }
-        std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
-            })
+        // Poll outside [`RELEASING`] using the tiered hybrid waiter: fast spin
+        // for sub-50 us CPU gates, yield, then high-resolution waitable timer.
+        let mut met = false;
+        let _ = wait_until(VALUE_WAIT_CONFIG, None, || {
+            if !STANDS_FLAG.load(Ordering::Acquire) {
+                return true;
+            }
+            if any_value_wait_met() {
+                met = true;
+                return true;
+            }
+            false
         });
         if met {
             static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -180,6 +407,7 @@ fn stands_at_value(stands: bool) {
         return;
     }
     *now = stands;
+    STANDS_FLAG.store(stands, Ordering::Release);
     drop(now);
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
@@ -1110,3 +1338,220 @@ const fn queue_table(newer: bool) -> [*const (); 38] {
 
 static FUNCTIONS: Table<38> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn hybrid_wait_immediate_ready_does_zero_sleeps_or_spins() {
+        let outcome = wait_until(VALUE_WAIT_CONFIG, Some(Duration::from_millis(5)), || true);
+        assert_eq!(
+            outcome,
+            WaitOutcome { ready: true, spins: 0, yields: 0, sleeps: 0 }
+        );
+    }
+
+    #[test]
+    fn hybrid_wait_sub_50us_gate_completes_without_sleeping() {
+        let mut polls = 0u32;
+        let outcome = wait_until(VALUE_WAIT_CONFIG, Some(Duration::from_millis(50)), || {
+            polls += 1;
+            polls >= 3
+        });
+        assert!(outcome.ready);
+        assert!(outcome.spins > 0 || outcome.yields > 0 || outcome.sleeps > 0);
+
+        // Deterministic per-tier verification independent of scheduler load:
+        let mut spin_polls = 0u32;
+        let spin_only = wait_until(
+            HybridWaitConfig {
+                spin_budget: Duration::from_secs(1),
+                yield_budget: Duration::ZERO,
+                timer_step: Duration::from_millis(1),
+            },
+            Some(Duration::from_secs(1)),
+            || {
+                spin_polls += 1;
+                spin_polls >= 3
+            },
+        );
+        assert_eq!(spin_only, WaitOutcome { ready: true, spins: 16, yields: 0, sleeps: 0 });
+
+        let mut yield_polls = 0u32;
+        let yield_only = wait_until(
+            HybridWaitConfig {
+                spin_budget: Duration::ZERO,
+                yield_budget: Duration::from_secs(1),
+                timer_step: Duration::from_millis(1),
+            },
+            Some(Duration::from_secs(1)),
+            || {
+                yield_polls += 1;
+                yield_polls >= 3
+            },
+        );
+        assert_eq!(yield_only, WaitOutcome { ready: true, spins: 0, yields: 2, sleeps: 0 });
+
+        let mut timer_polls = 0u32;
+        let timer_only = wait_until(
+            HybridWaitConfig {
+                spin_budget: Duration::ZERO,
+                yield_budget: Duration::ZERO,
+                timer_step: Duration::from_micros(100),
+            },
+            Some(Duration::from_secs(1)),
+            || {
+                timer_polls += 1;
+                timer_polls >= 3
+            },
+        );
+        assert_eq!(timer_only, WaitOutcome { ready: true, spins: 0, yields: 0, sleeps: 2 });
+    }
+
+    #[test]
+    fn hybrid_wait_delayed_wake_within_1ms_completes_promptly() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let producer_flag = flag.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let producer_started = started.clone();
+
+        let producer = std::thread::spawn(move || {
+            producer_started.store(true, Ordering::Release);
+            let timer = HighResTimer::new();
+            timer.sleep(Duration::from_micros(400));
+            producer_flag.store(true, Ordering::Release);
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+        let t0 = Instant::now();
+        let outcome = wait_until(VALUE_WAIT_CONFIG, Some(Duration::from_millis(250)), || {
+            flag.load(Ordering::Acquire)
+        });
+        let elapsed = t0.elapsed();
+        producer.join().unwrap();
+
+        assert!(outcome.ready, "delayed gate should wake before timeout");
+        // Generous ceiling so loaded CI/workstations never flake while catching real hangs.
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected prompt wake for 400 us gate, got {elapsed:?} ({outcome:?})"
+        );
+    }
+
+    #[test]
+    fn hybrid_wait_respects_timeout_and_uses_timer_tier() {
+        let cfg = HybridWaitConfig {
+            spin_budget: Duration::from_micros(30),
+            yield_budget: Duration::from_micros(50),
+            timer_step: Duration::from_micros(100),
+        };
+        let t0 = Instant::now();
+        let outcome = wait_until(cfg, Some(Duration::from_millis(3)), || false);
+        let elapsed = t0.elapsed();
+
+        assert!(!outcome.ready);
+        assert!(outcome.sleeps >= 1, "long wait should enter high-res timer tier: {outcome:?}");
+        assert!(
+            elapsed >= Duration::from_millis(2),
+            "timeout returned too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "timeout overshot excessively: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn high_res_timer_creates_handle_and_sleeps_cleanly() {
+        let timer = HighResTimer::new();
+        assert!(!timer.handle.is_null(), "expected valid Win32 waitable timer handle");
+        assert!(timer.high_res, "expected CREATE_WAITABLE_TIMER_HIGH_RESOLUTION on Windows 10/11");
+        let t0 = Instant::now();
+        timer.sleep(Duration::from_micros(200));
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "timer sleep stalled: {elapsed:?}");
+    }
+
+    #[test]
+    fn queue_fence_wait_preserves_fifo_signal_order_and_cleans_up_on_release() {
+        // Serialize tests that touch process-wide WAITING/RELEASING globals.
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q1: This = std::ptr::null_mut();
+        let mut q2: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q1), S_OK);
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q2), S_OK);
+
+        let mut gate_fence: This = std::ptr::null_mut();
+        let mut out_fence_a: This = std::ptr::null_mut();
+        let mut out_fence_b: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut gate_fence),
+            S_OK
+        );
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut out_fence_a),
+            S_OK
+        );
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut out_fence_b),
+            S_OK
+        );
+
+        // q1 waits for gate_fence >= 1, then queues two ordered signals behind it:
+        // out_fence_a = 10, then Wait(gate_fence >= 2), then out_fence_b = 20.
+        assert_eq!(wait(q1, gate_fence, 1), S_OK);
+        assert_eq!(signal(q1, out_fence_a, 10), S_OK);
+        assert_eq!(wait(q1, gate_fence, 2), S_OK);
+        assert_eq!(signal(q1, out_fence_b, 20), S_OK);
+
+        // q2 waits on out_fence_a >= 10, then signals out_fence_b = 15 (cross-queue dependency).
+        assert_eq!(wait(q2, out_fence_a, 10), S_OK);
+        assert_eq!(signal(q2, out_fence_b, 15), S_OK);
+
+        // Nothing should have fired yet because gate_fence is still 0.
+        assert_eq!(crate::fence::value(out_fence_a), 0);
+        assert_eq!(crate::fence::value(out_fence_b), 0);
+
+        // Signal gate_fence = 1 -> q1 emits out_fence_a = 10 (stopping at gate_fence >= 2),
+        // which then unblocks q2 in the same release_held loop so out_fence_b reaches 15!
+        assert_eq!(crate::fence::signal(gate_fence, 1), S_OK);
+        assert_eq!(crate::fence::value(out_fence_a), 10);
+        assert_eq!(crate::fence::value(out_fence_b), 15);
+
+        // Signal gate_fence = 2 -> q1 finishes and emits out_fence_b = 20.
+        assert_eq!(crate::fence::signal(gate_fence, 2), S_OK);
+        assert_eq!(crate::fence::value(out_fence_b), 20);
+
+        // Both queues are now drained and removed from WAITING.
+        {
+            let waiting = lock(&WAITING);
+            assert!(!waiting.contains(&(q1 as usize)));
+            assert!(!waiting.contains(&(q2 as usize)));
+        }
+
+        // Releasing a queue that is still waiting must remove it from WAITING cleanly.
+        assert_eq!(wait(q1, gate_fence, 99), S_OK);
+        assert!(lock(&WAITING).contains(&(q1 as usize)));
+        assert_eq!(release(q1), 0);
+        assert!(!lock(&WAITING).contains(&(q1 as usize)));
+        assert_eq!(release(q2), 0);
+
+        // Clean up fences via their COM vtable release (slot 2).
+        for f in [gate_fence, out_fence_a, out_fence_b] {
+            // SAFETY: valid Fence COM objects created above.
+            unsafe {
+                let vtbl = *(f as *const *const *const ());
+                let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                assert_eq!(rel(f), 0);
+            }
+        }
+    }
+}

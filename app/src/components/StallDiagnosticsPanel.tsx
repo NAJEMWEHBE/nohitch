@@ -1,0 +1,149 @@
+import type { StallDiagnostic } from '../contracts/telemetry';
+
+interface StallDiagnosticsPanelProps {
+  stalls: StallDiagnostic[];
+  selectedStall: StallDiagnostic | null;
+  onSelectStall: (stall: StallDiagnostic) => void;
+  onInjectStall: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
+}
+
+const CATEGORY_LABELS: Record<StallDiagnostic['category'], string> = {
+  gpu_hang: 'GPU command stall',
+  shader_compile_saturation: 'Shader compile saturation',
+  dead_hwnd_sleep: 'Display sleep / occluded HWND',
+  commit_budget_exhaustion: 'Commit Budget exhaustion',
+  audio_hle_stall: 'Host CPU / Audio HLE stall',
+};
+
+export function StallDiagnosticsPanel({
+  stalls,
+  selectedStall,
+  onSelectStall,
+  onInjectStall,
+}: StallDiagnosticsPanelProps) {
+  const active =
+    (selectedStall
+      ? (stalls.find((s) => s.incident_id === selectedStall.incident_id) ?? selectedStall)
+      : stalls[0]) ?? null;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+      <div className="kd-panel">
+        <div className="kd-panel-head">
+          <h2 className="kd-panel-title">Inject diagnostic scenario (verifies classifier live)</h2>
+          <div className="kd-row-actions">
+            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('gpu')}>
+              GPU spike (56 ms)
+            </button>
+            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('shader')}>
+              Shader burst (14f)
+            </button>
+            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('commit')}>
+              Commit pressure (6f)
+            </button>
+            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('sleep')}>
+              Display sleep (4f)
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className="kd-bay">
+        <div className="kd-panel">
+          <div className={`kd-panel-head ${active ? 'is-alarm' : ''}`}>
+            <h2 className="kd-panel-title">
+              {active ? `${active.incident_id} · ${CATEGORY_LABELS[active.category]}` : 'No stalls recorded'}
+            </h2>
+            {active && (
+              <span className="kd-status-value is-red">
+                {active.duration_ms.toFixed(1)} ms
+                {(active.burst_frames ?? 1) > 1
+                  ? ` peak · ${active.burst_frames} frames (${(active.burst_total_ms ?? active.duration_ms).toFixed(0)} ms burst)`
+                  : ''}
+              </span>
+            )}
+          </div>
+          {active ? (
+            <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div>
+                <div className="kd-label">Root-cause summary</div>
+                <p style={{ margin: '6px 0 0' }}>{active.summary}</p>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+                <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
+                  <div className="kd-label">CPU vs GPU frame split</div>
+                  <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                    {active.cpu_ms} ms / {active.gpu_ms} ms
+                  </div>
+                </div>
+                <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
+                  <div className="kd-label">Shader queue depth</div>
+                  <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                    {active.shader_queue_depth} pending
+                  </div>
+                </div>
+                <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
+                  <div className="kd-label">Commit Budget pressure</div>
+                  <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
+                    {(active.commit_used_mb / 1024).toFixed(1)} / {(active.commit_budget_mb / 1024).toFixed(1)} GiB
+                  </div>
+                </div>
+              </div>
+
+              {active.dxgi_code && (
+                <div style={{ border: '1px solid var(--kd-flag-red)', padding: 12, backgroundColor: 'var(--kd-flag-red-wash)' }}>
+                  <div className="kd-label">DXGI status classification</div>
+                  <div style={{ fontWeight: 600, marginTop: 4 }}>
+                    {active.dxgi_code}: {active.dxgi_meaning}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ borderLeft: '3px solid var(--kd-kerosene)', paddingLeft: 12 }}>
+                <div className="kd-label">Recommended action</div>
+                <div style={{ marginTop: 4, fontWeight: 600 }}>{active.remediation}</div>
+              </div>
+            </div>
+          ) : (
+            <div className="kd-panel-body">Frame pacing clean. Zero stalls captured in this session.</div>
+          )}
+        </div>
+
+        <div className="kd-panel">
+          <div className="kd-panel-head">
+            <h2 className="kd-panel-title">Captured Stall Diagnostics ({stalls.length})</h2>
+          </div>
+          <div style={{ maxHeight: 360, overflowY: 'auto' }}>
+            <table className="kd-table">
+              <thead>
+                <tr>
+                  <th>Frame</th>
+                  <th>Duration</th>
+                  <th>Category</th>
+                </tr>
+              </thead>
+              <tbody>
+                {stalls.map((stall) => (
+                  <tr
+                    key={stall.incident_id}
+                    className={active?.incident_id === stall.incident_id ? 'is-selected' : ''}
+                    style={{ cursor: 'pointer' }}
+                    onClick={() => onSelectStall(stall)}
+                  >
+                    <td style={{ fontWeight: 600 }}>#{stall.frame_index}</td>
+                    <td style={{ color: 'var(--kd-flag-red)', fontWeight: 600 }}>
+                      {stall.duration_ms.toFixed(1)} ms
+                      {(stall.burst_frames ?? 1) > 1 ? ` (${stall.burst_frames}f)` : ''}
+                    </td>
+                    <td>{CATEGORY_LABELS[stall.category]}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -22,8 +22,14 @@ pub(crate) struct HostHeap {
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
     step: u32,
-    /// Slots mirroring the title's.
+    /// Slots mirroring the title's: the title's slots below this that are
+    /// title slots of [`HostHeap::layout`].
     count: u32,
+    /// View heaps made at the size the translator was told
+    /// (`probe_view_limit`): which slots are the title's
+    /// ([`HostHeap::has_title_slot`]). None: sampler heaps, and view heaps
+    /// made before any limit was set, whose title slots are `[0, count)`.
+    layout: Option<HeapLayout>,
     /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
     /// none in sampler heaps.
     dynamic: u32,
@@ -195,16 +201,14 @@ pub(crate) fn near_heaps(va: u64) -> String {
     text
 }
 
-/// The host's limit for shader-visible view heaps on resource binding
-/// tiers 1 and 2; tier 3 hardware may take more.
-const PORTABLE_VIEWS: u32 = 1_000_000;
-
-/// The size of every host view heap on a host that takes more than
-/// [`PORTABLE_VIEWS`] (AMD): the title's heap (a little over 1,000,000
-/// views in the retail game) plus the lists' slots ([`SINGLES`],
-/// [`STAGED`]) fits, and the last slot is the null slot every view index at
-/// or past it reads.
-const UNCAPPED_VIEWS: u32 = 1 << 21;
+// `PORTABLE_VIEWS`: the host's limit for shader-visible view heaps on
+// resource binding tiers 1 and 2; tier 3 hardware may take more.
+// `UNCAPPED_VIEWS`: the size of every host view heap on a host that takes
+// more (AMD, Intel): the title's heap (a little over 1,000,000 views in the
+// retail game) fits past the host's slots, which lie where they do on
+// NVIDIA's heap (`HeapLayout`), and the last slot is the null slot every
+// view index at or past it reads.
+use super::layout::{HeapLayout, PORTABLE_VIEWS, UNCAPPED_VIEWS};
 
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
@@ -246,16 +250,31 @@ pub(crate) fn probe_view_limit() {
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
-        larp_shader::emit::set_view_heap_limit(views - 1);
-        let end = title_end(views);
+        let layout = HeapLayout::for_capacity(views).expect("both heap sizes hold the host's slots");
+        set_translator_slots(layout);
+        let (end, resume) = (layout.title_null(), layout.title_resume());
         tracing::debug!(
-            title_slots = end,
+            title_slots = layout.title_slots(),
             "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
-             slots and {STAGED} staged views follow"
+             slots and {STAGED} staged views follow up to the null slot {}; the title's slots go on from {resume} \
+             (0: none) to the heap's null slot {}",
+            layout.null_slot(),
+            layout.heap_null()
         );
-        larp_shader::emit::set_view_title_limit(end);
     });
 }
+
+/// Tells the translator the clamps of a view heap laid out as `layout`:
+/// the heap's null slot, the title's null slot and where the title's slots
+/// go on past the host's.
+pub(super) fn set_translator_slots(layout: HeapLayout) {
+    larp_shader::emit::set_view_heap_limit(layout.heap_null());
+    larp_shader::emit::set_view_title_limit(layout.title_null());
+    larp_shader::emit::set_view_title_resume(layout.title_resume());
+}
+
+// The window the layout keeps is the single slots and the staged views.
+const _: () = assert!(SINGLES + STAGED == super::layout::RESERVED_VIEW_SLOTS);
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
 /// staged, the views of the scratch chunks that hold lists, the root
@@ -268,17 +287,33 @@ const SINGLES: u32 = 1 << 17;
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
 
-/// Where the title's slots end in a host view heap of
+/// Where the title's first run of slots ends in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
-/// an index a shader computes into the heap past the title's reads
+/// an index a shader computes into the host's slots reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
-/// the staged views follow it.
+/// the staged views follow it. On a heap of at least [`PORTABLE_VIEWS`]
+/// that is [`HeapLayout::title_null`], whatever the size; a smaller one
+/// (offline translation only: no host heap is made so) has the host's
+/// slots at its end.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    match HeapLayout::for_capacity(size) {
+        Ok(layout) => layout.title_null(),
+        Err(_) => size.saturating_sub(2 + SINGLES + STAGED),
+    }
+}
+
+/// Diagnostics: whether a view index a shader computes into the heap reads
+/// the title's null slot in place of the slot of that number
+/// (`larp_shader::emit::title_slot_remap`): at or past the title's null
+/// slot and not where the title's slots go on past the host's.
+#[cfg(feature = "diagnostics")]
+fn computed_index_clamped(index: u32) -> bool {
+    let (end, resume) = (larp_shader::emit::view_title_limit(), larp_shader::emit::view_title_resume());
+    end != 0 && index >= end && !(resume > end && index >= resume)
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
-/// none), and the writes at or past the host's title slots.
+/// none), and the writes of title slots with no host slot of their own.
 #[cfg(feature = "diagnostics")]
 pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -378,12 +413,28 @@ impl HostHeap {
             }
         } else {
             let size = null + 1;
-            // The title's slots end where the translator was told.
+            // The title's slots lie where the translator was told: below
+            // the title's null slot, and on a heap larger than NVIDIA's
+            // past the host's slots too, up to the heap's null slot.
             let end = title_end(size);
+            let limit = match HeapLayout::for_capacity(size) {
+                Ok(layout) if layout.title_resume() != 0 => layout.heap_null(),
+                _ => end,
+            };
             if count > end {
-                tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
+                match HeapLayout::for_capacity(size) {
+                    Ok(layout) if layout.title_resume() != 0 => tracing::warn!(
+                        count,
+                        end,
+                        resume = layout.title_resume(),
+                        "host view heap: title slots from {end} to {} (the host's) read a null slot{}",
+                        layout.title_resume() - 1,
+                        if count > limit { format!(", and past {}", limit - 1) } else { String::new() }
+                    ),
+                    _ => tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot"),
+                }
             }
-            let fitted = count.min(end);
+            let fitted = count.min(limit);
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
@@ -392,6 +443,7 @@ impl HostHeap {
                 }
             }
         };
+        let layout = (!sampler && null != 0).then(|| HeapLayout::for_capacity(size).ok()).flatten();
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -432,15 +484,22 @@ impl HostHeap {
         let strides = table("element strides by view heap slot");
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
-        // A view heap: [0, count) the title's, `title_null` null, the single
-        // slots, the staged views, null to the end.
+        // A view heap: the title's slots, `title_null` null, the single
+        // slots, the staged views, null; on a heap larger than NVIDIA's
+        // the title's slots again from there to `count`, null to the end
+        // (`HeapLayout`).
         let (dynamic, dynamic_base) = if sampler {
             (0, count)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
             (SINGLES, end + 1)
         };
-        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        let slots_end = if sampler { count } else { (dynamic_base + SINGLES + STAGED).max(count) };
+        if let Some(layout) = layout {
+            // The host's slots are the window the layout keeps.
+            debug_assert_eq!(dynamic_base, layout.heap_view_slot());
+            debug_assert_eq!(dynamic_base + SINGLES + STAGED, layout.null_slot());
+        }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let h = HostHeap {
@@ -449,6 +508,7 @@ impl HostHeap {
             gpu,
             step,
             count,
+            layout,
             dynamic,
             dynamic_base,
             sampler,
@@ -1045,12 +1105,6 @@ impl HostHeap {
         self.dynamic_base - 1
     }
 
-    /// The title slots this heap has host slots for; fewer than the title's
-    /// when the host caps its size.
-    pub(crate) fn count(&self) -> u32 {
-        self.count
-    }
-
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
@@ -1097,6 +1151,10 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        // (A title slot among the host's slots shows nothing of the title's.)
+        if !self.has_title_slot(index) {
+            return false;
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
@@ -1120,7 +1178,9 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        // (A slot of the host's keeps for a list, not for the title's slot.)
+        self.has_title_slot(index)
+            && self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1304,12 +1364,22 @@ impl HostHeap {
         }
     }
 
-    /// Whether slot `index` keeps nothing itself: a slot past the title's.
+    /// Whether slot `index` keeps nothing itself: a slot that is not the
+    /// title's (the host's own, [`HostHeap::has_title_slot`]).
     /// What a list's single slot shows is held by the list, and what
     /// another user kept in the slot went when the slot was given back
     /// ([`HostHeap::release`]).
     fn held_by_lists(&self, index: u32) -> bool {
-        index >= self.count
+        !self.has_title_slot(index)
+    }
+
+    /// Whether title slot `index` has a host slot of its own, the slot of
+    /// that number: below the heap's count and, in a heap laid out by
+    /// [`HeapLayout`], none of the host's slots (on every host the title's
+    /// slots from the title's null slot to the end of NVIDIA's heap are
+    /// the host's, and read the title's null slot).
+    pub(crate) fn has_title_slot(&self, index: u32) -> bool {
+        index < self.count && self.layout.is_none_or(|layout| layout.is_title(index))
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
@@ -1538,20 +1608,26 @@ impl HostHeap {
         if !for_draw {
             use std::sync::atomic::Ordering::Relaxed;
             DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
-            if index >= self.count {
+            if !self.has_title_slot(index) {
                 DEVICE_WRITES[1].fetch_add(1, Relaxed);
             }
         }
-        if index >= self.count {
-            // Diagnostic (NVIDIA heap cap): the highest title slot past the
-            // host heap seen so far.
-            static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+        // A title slot with no host slot of its own: past the heap's title
+        // slots, or one the host keeps for itself (`HeapLayout`), whose
+        // making would overwrite the heap view, a list's single slot or a
+        // staged view.
+        if !self.has_title_slot(index) {
+            // Diagnostics: the highest such slot seen so far, past the end
+            // and in the host's window apart.
+            static HIGHEST: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+            let past = index >= self.count;
+            if HIGHEST[usize::from(past)].fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
                 tracing::warn!(
                     index,
                     count = self.count,
                     for_draw,
-                    "host view heap: a title slot past its end, not made"
+                    "host view heap: a title slot {}, not made",
+                    if past { "past its end" } else { "among the host's own slots, it reads null" }
                 );
             }
             return None;
@@ -1876,8 +1952,7 @@ impl HostHeap {
     /// title's or a sampler heap.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn pick_key(&self, index: u32, handle: Option<u64>) -> (u64, usize, u64, u8) {
-        let end = larp_shader::emit::view_title_limit();
-        if self.sampler || index >= self.count || (end != 0 && index >= end) {
+        if self.sampler || !self.has_title_slot(index) || computed_index_clamped(index) {
             return (0, 0, 0, 4);
         }
         let made = self.made.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).copied().unwrap_or(0);
@@ -1908,18 +1983,20 @@ impl HostHeap {
             return "a sampler heap".to_owned();
         }
         // A computed index is clamped to the end of the host's title slots
-        // (`larp_shader::emit::view_title_limit`), a null slot.
+        // (`larp_shader::emit::view_title_limit`), a null slot, unless it
+        // lies where they go on past the host's slots.
         let end = larp_shader::emit::view_title_limit();
-        if end != 0 && index >= end {
+        if computed_index_clamped(index) {
             return format!(
-                "CLAMPED: past the host's title slots (they end at {end}; the title's heap has {}): the program reads \
-                 the null slot, zeros",
+                "CLAMPED: past the host's title slots (they end at {end}, and go on from {} (0: nowhere); the title's \
+                 heap has {}): the program reads the null slot, zeros",
+                larp_shader::emit::view_title_resume(),
                 self.count
             );
         }
-        if index >= self.count {
+        if !self.has_title_slot(index) {
             return format!(
-                "past the title's {} slots: one of the host's own (the null slot ends the title's)",
+                "not one of the title's {} slots with a host slot: one of the host's own (a null slot ends the title's)",
                 self.count
             );
         }

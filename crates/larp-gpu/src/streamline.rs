@@ -153,6 +153,15 @@ struct Resource {
     reserved: u16,
 }
 
+impl Resource {
+    /// A place for no resource, past the tags given (never read).
+    fn untagged() -> Resource {
+        // SAFETY: integers and raw pointers only (`Base` too), for which all
+        // zeros is a value: null pointers, zero sizes.
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 #[repr(C)]
 struct ResourceTag {
     base: Base,
@@ -160,6 +169,13 @@ struct ResourceTag {
     kind: u32,
     lifecycle: u32,
     extent: Extent,
+}
+
+/// The buffer kinds [`tag`] gives at a present, in order, and how many of
+/// them: depth and motion vectors always, the HUD-less picture when there is
+/// one.
+fn tagged(hudless: bool) -> ([u32; 3], u32) {
+    ([BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS], 2 + u32::from(hudless))
 }
 
 /// `sl::Constants` (version 2). Matrices are row-major, without jitter.
@@ -724,25 +740,27 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             reserved: 0,
         }
     };
-    let mut resources: Vec<(Resource, u32, Extent)> =
-        vec![(resource(&depth), BUFFER_DEPTH, depth.extent), (resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)];
-    if let Some(h) = &hudless {
-        resources.push((resource(h), BUFFER_HUDLESS, h.extent));
-    }
-    let tags: Vec<ResourceTag> = resources
-        .iter_mut()
-        .map(|(r, kind, extent)| ResourceTag {
-            base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
-            resource: r,
-            kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
-            extent: *extent,
-        })
-        .collect();
+    // On the stack, at every present: the depth, the motion vectors and the
+    // HUD-less picture when there is one ([`tagged`]: the first `n` are given).
+    let (kinds, n) = tagged(hudless.is_some());
+    let mut resources: [Resource; 3] = [
+        resource(&depth),
+        resource(&vectors),
+        hudless.as_ref().map_or_else(Resource::untagged, resource),
+    ];
+    let extents = [depth.extent, vectors.extent, hudless.as_ref().map_or_else(Extent::default, |h| h.extent)];
+    let tag_guid = Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]);
+    let tags: [ResourceTag; 3] = std::array::from_fn(|i| ResourceTag {
+        base: Base::new(tag_guid, 1),
+        resource: &raw mut resources[i],
+        kind: kinds[i],
+        lifecycle: ONLY_VALID_NOW,
+        extent: extents[i],
+    });
     let viewport = viewport();
-    // SAFETY: tags of the SDK's layout over resources alive for the call;
-    // an open list of ours.
-    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, list.as_raw()) };
+    // SAFETY: tags of the SDK's layout over resources alive for the call
+    // (the first `n`); an open list of ours.
+    let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), n, list.as_raw()) };
     said("slSetTagForFrame", result);
     result == 0
 }
@@ -817,4 +835,31 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
     let result = unsafe { (api.dlssg_get_state)(&viewport, &mut state, std::ptr::null()) };
     said("slDLSSGGetState", result);
     (result == 0).then_some((state.status, state.num_frames_actually_presented, state.num_frames_to_generate_max))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_depth_vectors_and_hudless_when_there_is_one() {
+        assert_eq!(tagged(false), ([BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS], 2));
+        assert_eq!(tagged(true), ([BUFFER_DEPTH, BUFFER_MOTION_VECTORS, BUFFER_HUDLESS], 3));
+    }
+
+    #[test]
+    fn the_unused_place_holds_no_resource() {
+        let r = Resource::untagged();
+        assert!(r.native.is_null() && r.memory.is_null() && r.view.is_null() && r.base.next.is_null());
+        assert_eq!((r.width, r.height, r.state, r.kind), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn tag_arrays_live_on_the_stack_in_the_sdks_layout() {
+        // Three tags back to back, as the SDK reads `numTags` of them.
+        assert_eq!(size_of::<[ResourceTag; 3]>(), 3 * 64);
+        assert_eq!(align_of::<[Resource; 3]>(), align_of::<Resource>());
+        assert!(!std::mem::needs_drop::<[Resource; 3]>());
+        assert!(!std::mem::needs_drop::<[ResourceTag; 3]>());
+    }
 }

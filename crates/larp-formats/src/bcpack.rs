@@ -260,10 +260,92 @@ impl Tables {
     }
 }
 
+/// Maximum `records` buffer capacity retained in [`BcScratch`] between calls
+/// (4 MiB). Larger one-off spikes are dropped on return so worker threads do
+/// not hold onto peak allocations.
+const MAX_RETAINED_RECORDS_BYTES: usize = 4 << 20;
+
+/// Reusable scratch buffers for BCPack decoding.
+///
+/// Holds the intermediate lane symbol records and the 256-block history rings
+/// across calls, eliminating per-call heap churn during texture streaming while
+/// dropping oversized record-buffer spikes cleanly.
+pub struct BcScratch {
+    records: Vec<u8>,
+    plain_history: Vec<Plain>,
+    bc6_history: Vec<(Bc6Ep, Bc6Ix)>,
+    bc7_history: Vec<(Bc7Ep, Bc7Ix)>,
+    max_retained_records: usize,
+}
+
+impl Default for BcScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BcScratch {
+    pub fn new() -> Self {
+        Self::with_max_retained_records(MAX_RETAINED_RECORDS_BYTES)
+    }
+
+    /// Creates scratch buffers that drop `records` whenever a call grows its
+    /// capacity past `max_retained_records` bytes.
+    pub fn with_max_retained_records(max_retained_records: usize) -> Self {
+        BcScratch {
+            records: Vec::new(),
+            plain_history: Vec::new(),
+            bc6_history: Vec::new(),
+            bc7_history: Vec::new(),
+            max_retained_records,
+        }
+    }
+
+    fn trim_spike(&mut self) {
+        if self.records.capacity() > self.max_retained_records {
+            self.records = Vec::new();
+        }
+    }
+}
+
+struct TrimOnDrop<'a>(&'a mut BcScratch);
+
+impl Drop for TrimOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.trim_spike();
+    }
+}
+
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
+///
+/// Reuses thread-local [`BcScratch`] buffers across calls to avoid per-call
+/// heap allocations.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<BcScratch> =
+            std::cell::RefCell::new(BcScratch::new());
+    }
+    SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            decode_with_scratch(bc, src, dst, tables, &mut scratch)
+        } else {
+            let mut scratch = BcScratch::new();
+            decode_with_scratch(bc, src, dst, tables, &mut scratch)
+        }
+    })
+}
+
+/// Unpacks `src` into `dst` using caller-provided reusable [`BcScratch`]
+/// buffers.
+pub fn decode_with_scratch(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    scratch: &mut BcScratch,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -282,19 +364,63 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let needed = blocks * stride;
+    let guard = TrimOnDrop(scratch);
+    let scratch = &mut *guard.0;
+    if scratch.records.len() < needed {
+        scratch.records.resize(needed, 0);
+    }
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
-    let records = records.chunks_exact(stride);
+    lanes(
+        tables,
+        widths,
+        per,
+        blocks,
+        |_| next.next(),
+        &mut scratch.records[..needed],
+    )?;
+    let records = scratch.records[..needed].chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
     match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+        1 => plain(
+            records,
+            out,
+            &t.bc1,
+            &BC1,
+            |s| bc1_residual(t, s),
+            bc1_pack,
+            &mut scratch.plain_history,
+        ),
+        3 => plain(
+            records,
+            out,
+            &t.bc3,
+            &BC3,
+            |s| bc3_residual(t, s),
+            bc3_pack,
+            &mut scratch.plain_history,
+        ),
+        4 => plain(
+            records,
+            out,
+            &t.bc4,
+            &BC4,
+            |s| bc4_residual(t, s),
+            bc4_pack,
+            &mut scratch.plain_history,
+        ),
+        5 => plain(
+            records,
+            out,
+            &t.bc5,
+            &BC5,
+            |s| bc5_residual(t, s),
+            bc5_pack,
+            &mut scratch.plain_history,
+        ),
+        6 => bc6(records, out, &t.bc6, &mut scratch.bc6_history),
+        _ => bc7(records, out, t, &mut scratch.bc7_history),
     }
 }
 
@@ -541,13 +667,16 @@ fn plain<'a>(
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
+    history: &mut Vec<Plain>,
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    if history.len() < HISTORY {
+        history.resize(HISTORY, Plain::default());
+    }
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+        let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
+        let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
         let mut v = residual(s);
         for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
             *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
@@ -769,8 +898,11 @@ fn bc7<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
+    history: &mut Vec<(Bc7Ep, Bc7Ix)>,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    if history.len() < HISTORY {
+        history.resize(HISTORY, (Bc7Ep::default(), Bc7Ix::default()));
+    }
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -807,7 +939,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
         let mut ep = Bc7Ep {
             ctrl,
             ..Default::default()
@@ -830,7 +962,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
         let mut ix = Bc7Ix {
             bits,
             ..Default::default()
@@ -1069,8 +1201,11 @@ fn bc6<'a>(
     records: impl Iterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
+    history: &mut Vec<(Bc6Ep, Bc6Ix)>,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    if history.len() < HISTORY {
+        history.resize(HISTORY, (Bc6Ep::default(), Bc6Ix::default()));
+    }
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1102,7 +1237,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
+        let r = &pick(i, ep_ref, history, dictionary, &zero).0;
         let mut ep = Bc6Ep::default();
         // Endpoint 0 at the base precision, the others per channel; the
         // reference is cut by the mask after the sum.
@@ -1126,7 +1261,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
+        let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
         let bits = bc6_index_bits(mode);
         let mut ix = Bc6Ix {
             mode,
@@ -1167,4 +1302,238 @@ fn bc6<'a>(
         block.copy_from_slice(&w.v.to_le_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    /// Encodes `symbols` for one lane into a single valid rANS fragment under
+    /// model `width * 16` (the full-alphabet model for that lane).
+    fn encode_lane_fragment(t: &Tables, width: u8, symbols: &[u8]) -> Vec<u8> {
+        let model = usize::from(width) * 16;
+        let mut x: u32 = LOW;
+        let mut payload = Vec::new();
+        for &sym in symbols.iter().rev() {
+            let (f, base) = if sym == 0 {
+                (t.freq[model][0] - 1, 1u32)
+            } else {
+                let b = (u32::BITS - u32::from(sym).leading_zeros()) as usize;
+                let q = u32::from(sym) - (1u32 << (b - 1));
+                let f = t.freq[model][b];
+                let base = t.start[model][b] + q * f;
+                (f, base)
+            };
+            while u64::from(x) >= (u64::from(f) << 16) {
+                payload.push((x & 0xff) as u8);
+                x >>= 8;
+            }
+            x = ((x / f) << 16) | (base + (x % f));
+        }
+        for _ in 0..4 {
+            payload.push((x & 0xff) as u8);
+            x >>= 8;
+        }
+        payload.reverse();
+
+        let mut frag = Vec::with_capacity(payload.len() + 3);
+        let len = payload.len();
+        assert!((1..=65_792).contains(&len));
+        if len <= 256 {
+            frag.push(0x10); // shrink=0, long=0, reset=1, shape=0
+            frag.push((len - 1) as u8);
+        } else {
+            frag.push(0x30); // shrink=0, long=1, reset=1, shape=0
+            let v = len - 257;
+            frag.push((v & 0xff) as u8);
+            frag.push((v >> 8) as u8);
+        }
+        frag.extend_from_slice(&payload);
+        frag
+    }
+
+    fn bc_params(bc: u8) -> (usize, &'static [u8], usize) {
+        match bc {
+            1 => (8, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            3 => (16, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            4 => (8, &[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
+            5 => (16, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            6 => (16, &[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            7 => (16, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Synthesizes a valid interleaved BCPack stream for `bc` with `blocks`
+    /// blocks using deterministic pseudo-random valid symbols.
+    fn synthesize_stream(t: &Tables, bc: u8, blocks: usize, seed: u64) -> Vec<u8> {
+        let (_, widths, per) = bc_params(bc);
+        let mut state = seed;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        // Pick valid BC7 control code indices (`t.ctrl7[idx] != 0`).
+        let valid_ctrl7: Vec<usize> = t
+            .ctrl7
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| (c != 0).then_some(i))
+            .collect();
+
+        let mut per_lane_syms: Vec<Vec<u8>> = vec![Vec::with_capacity(blocks * per); widths.len()];
+        for _ in 0..blocks {
+            let ctrl_idx = valid_ctrl7[(next_u64() as usize) % valid_ctrl7.len()];
+            let bc6_mode = (next_u64() % 14) as u8;
+            for (j, &w) in widths.iter().enumerate() {
+                let max_sym = (1u32 << (w + 1)) - 1;
+                for k in 0..per {
+                    let sym = if bc == 6 && j == 15 {
+                        if k == 0 {
+                            bc6_mode
+                        } else {
+                            (next_u64() % 32) as u8
+                        }
+                    } else if bc == 7 && j == 15 {
+                        if k == 0 {
+                            (ctrl_idx & 31) as u8
+                        } else {
+                            ((ctrl_idx >> 5) & 15) as u8
+                        }
+                    } else {
+                        (next_u64() as u32 & max_sym) as u8
+                    };
+                    per_lane_syms[j].push(sym);
+                }
+            }
+        }
+
+        let mut queues: Vec<VecDeque<u8>> = widths
+            .iter()
+            .enumerate()
+            .map(|(j, &w)| VecDeque::from(encode_lane_fragment(t, w, &per_lane_syms[j])))
+            .collect();
+
+        // Interleave lane bytes in the exact schedule order by driving `lanes()`.
+        let mut interleaved = Vec::new();
+        let mut verify_records = vec![0u8; blocks * widths.len() * per];
+        lanes(
+            t,
+            widths,
+            per,
+            blocks,
+            |j| {
+                let b = queues[j].pop_front()?;
+                interleaved.push(b);
+                Some(b)
+            },
+            &mut verify_records,
+        )
+        .expect("synthetic lane encoding must decode cleanly");
+        interleaved
+    }
+
+    /// Reference unpooled decode (fresh allocations every call, matching the
+    /// original implementation).
+    fn decode_fresh(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+        let mut fresh = BcScratch::new();
+        decode_with_scratch(bc, src, dst, tables, &mut fresh)
+    }
+
+    #[test]
+    fn bit_identical_output_across_all_bc_formats_and_history_wraparound() {
+        let tables = Tables::builtin().expect("builtin tables");
+        let mut scratch = BcScratch::new();
+
+        // 300 blocks (> HISTORY = 256) exercises both dictionary refs and
+        // ring-buffer wraparound across every supported BC format, including
+        // back-to-back decodes of distinct streams per format to verify dirty
+        // history rings never bleed across calls.
+        for (idx, bc) in [1u8, 3, 4, 5, 6, 6, 7, 7].into_iter().enumerate() {
+            let (block_bytes, _, _) = bc_params(bc);
+            let blocks = 300usize;
+            let stream = synthesize_stream(&tables, bc, blocks, 0x1000_2000 + idx as u64 * 97);
+
+            let mut expected = vec![0u8; blocks * block_bytes];
+            decode_fresh(bc, &stream, &mut expected, &tables).expect("fresh decode");
+
+            let mut reused = vec![0u8; blocks * block_bytes];
+            decode_with_scratch(bc, &stream, &mut reused, &tables, &mut scratch)
+                .expect("scratch decode");
+            assert_eq!(reused, expected, "BC{bc} mismatch with explicit BcScratch");
+
+            let mut tl = vec![0u8; blocks * block_bytes];
+            decode(bc, &stream, &mut tl, &tables).expect("thread-local decode");
+            assert_eq!(tl, expected, "BC{bc} mismatch with thread-local decode");
+        }
+    }
+
+    #[test]
+    fn scratch_reuses_buffers_and_drops_oversized_spikes() {
+        let tables = Tables::builtin().expect("builtin tables");
+
+        // Cap retained records at 8 KiB so we can verify spike dropping without
+        // allocating megabytes in the test.
+        let mut scratch = BcScratch::with_max_retained_records(8 * 1024);
+
+        let bc1_small = synthesize_stream(&tables, 1, 64, 0xAAAA_0001);
+        let bc7_small = synthesize_stream(&tables, 7, 64, 0xBBBB_0002);
+        let bc6_small = synthesize_stream(&tables, 6, 64, 0xCCCC_0003);
+
+        let mut dst_bc1 = vec![0u8; 64 * 8];
+        let mut dst_bc7 = vec![0u8; 64 * 16];
+        let mut dst_bc6 = vec![0u8; 64 * 16];
+
+        // Warm up BC7 (64 blocks * 32 B = 2048 B <= 8 KiB), BC1, and BC6H.
+        decode_with_scratch(7, &bc7_small, &mut dst_bc7, &tables, &mut scratch).unwrap();
+        decode_with_scratch(1, &bc1_small, &mut dst_bc1, &tables, &mut scratch).unwrap();
+        decode_with_scratch(6, &bc6_small, &mut dst_bc6, &tables, &mut scratch).unwrap();
+
+        let rec_ptr = scratch.records.as_ptr();
+        let rec_cap = scratch.records.capacity();
+        let plain_ptr = scratch.plain_history.as_ptr();
+        let bc6_ptr = scratch.bc6_history.as_ptr();
+        let bc7_ptr = scratch.bc7_history.as_ptr();
+        assert!((2048..=8 * 1024).contains(&rec_cap));
+
+        // Repeated calls within retained cap must reuse every buffer with zero reallocations.
+        for _ in 0..8 {
+            decode_with_scratch(1, &bc1_small, &mut dst_bc1, &tables, &mut scratch).unwrap();
+            decode_with_scratch(6, &bc6_small, &mut dst_bc6, &tables, &mut scratch).unwrap();
+            decode_with_scratch(7, &bc7_small, &mut dst_bc7, &tables, &mut scratch).unwrap();
+            assert_eq!(scratch.records.as_ptr(), rec_ptr);
+            assert_eq!(scratch.records.capacity(), rec_cap);
+            assert_eq!(scratch.plain_history.as_ptr(), plain_ptr);
+            assert_eq!(scratch.bc6_history.as_ptr(), bc6_ptr);
+            assert_eq!(scratch.bc7_history.as_ptr(), bc7_ptr);
+        }
+
+        // Oversized spike: 512 BC7 blocks -> 16 KiB records (> 8 KiB cap).
+        let bc7_spike = synthesize_stream(&tables, 7, 512, 0xDDDD_0004);
+        let mut dst_spike = vec![0u8; 512 * 16];
+        let mut expected_spike = vec![0u8; 512 * 16];
+        decode_fresh(7, &bc7_spike, &mut expected_spike, &tables).unwrap();
+        decode_with_scratch(7, &bc7_spike, &mut dst_spike, &tables, &mut scratch).unwrap();
+        assert_eq!(dst_spike, expected_spike);
+        // Oversized records buffer must be dropped cleanly on return while fixed history rings remain.
+        assert_eq!(scratch.records.capacity(), 0);
+        assert_eq!(scratch.bc7_history.as_ptr(), bc7_ptr);
+
+        // Even on an error during an oversized call, the spike must still be dropped.
+        let truncated = &bc7_spike[..16];
+        assert!(decode_with_scratch(7, truncated, &mut dst_spike, &tables, &mut scratch).is_err());
+        assert_eq!(scratch.records.capacity(), 0);
+
+        // Subsequent normal call succeeds identically and retains its smaller records buffer again.
+        let mut expected_bc7 = vec![0u8; 64 * 16];
+        decode_fresh(7, &bc7_small, &mut expected_bc7, &tables).unwrap();
+        decode_with_scratch(7, &bc7_small, &mut dst_bc7, &tables, &mut scratch).unwrap();
+        assert_eq!(dst_bc7, expected_bc7);
+        assert!(scratch.records.capacity() >= 2048 && scratch.records.capacity() <= 8 * 1024);
+    }
 }

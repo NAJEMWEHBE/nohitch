@@ -1,0 +1,54 @@
+name: Bug Report
+description: Report a crash, hitch, shader glitch, or Control Deck / CLI issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please run `node tools/diag-bundle.mjs` first — it creates a privacy-scrubbed diagnostic summary with zero personal paths or secrets.
+        **Never attach copyrighted game files, keys, or unredacted personal logs.**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Runtime (Rust / D3D12 / HLE)
+        - Shaders (SM 6.6 / DXIL / Precision)
+        - Control Deck (Desktop App)
+        - CLI Tools & Launcher (Setup Doctor / Profile CLI / Packager)
+        - Documentation / Showcase Page
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, VRAM, System RAM & Driver Version
+      placeholder: "e.g. RTX 4070 (12 GB) / RX 7800 XT (16 GB) / Arc B580 (12 GB), 32 GB RAM, Driver 566.36"
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Display Refresh
+      placeholder: "e.g. Windows 11 24H2 (26100), 144 Hz VRR / 59.94 Hz TV"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: What happened & steps to reproduce
+      description: Tell us what you ran, what you expected, and what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diag
+    attributes:
+      label: Setup Doctor / Scrubbed Diagnostic Output
+      description: Paste the output of `node tools/setup-doctor.mjs` or the scrubbed summary from `node tools/diag-bundle.mjs`.
+      render: text

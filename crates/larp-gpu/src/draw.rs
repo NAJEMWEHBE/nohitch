@@ -4734,8 +4734,9 @@ impl State {
         }
     }
 
-    /// Whether the table entry `u` names lies at or past the host heap's
-    /// count: the title's slot there has no host slot of its own.
+    /// Whether the table entry `u` names a title slot with no host slot of
+    /// its own: at or past the host heap's count, or among the host's own
+    /// slots (`crate::descriptor::layout::HeapLayout`).
     fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return false;
@@ -4747,7 +4748,7 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
             return false;
         };
-        index >= host.count()
+        !host.has_title_slot(index)
     }
 
     /// For a stage that reads no table through lists: the host slots of
@@ -7097,10 +7098,11 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        // The list's `ID3D12GraphicsCommandList7` interface, kept with it, is also its
+        // `ID3D12GraphicsCommandList1`: no `QueryInterface` (and its AddRef and Release)
+        // at every call, which came at every draw that set the bounds.
         // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+        unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }

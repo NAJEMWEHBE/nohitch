@@ -40,7 +40,7 @@
 //!
 //! An entry is translated by itself, so the layout before one entry is the
 //! layout after the entry before it without the layer keeping any
-//! ([`side`]):
+//! ([`side_with_copy_promotion`]):
 //! - SHADER_RESOURCE becomes GENERIC_READ, and an access SHADER_RESOURCE
 //!   in a read layout also has COPY_SOURCE, its sync COPY: a texture the
 //!   title's shaders read is one the layer's copies read too (frame
@@ -81,53 +81,122 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_ACCESS_COPY_DEST,
+    D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
+    D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_INDEX_BUFFER,
+    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_NO_ACCESS,
+    D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+    D3D12_BARRIER_ACCESS_RESOLVE_DEST, D3D12_BARRIER_ACCESS_RESOLVE_SOURCE,
+    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
+    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_VERTEX_BUFFER, D3D12_BARRIER_GROUP,
+    D3D12_BARRIER_GROUP_0, D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COPY_DEST,
+    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
+    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+    D3D12_BARRIER_LAYOUT_GENERIC_READ, D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
+    D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
+    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING,
+    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_SYNC_NONE,
+    D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_RESOLVE,
+    D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    ID3D12Resource,
 };
 use windows::core::Interface;
 
 use crate::host::HostList;
 
-// D3D12_BARRIER_SYNC bits.
-pub(crate) const SYNC_NONE: u32 = 0;
-pub(crate) const SYNC_ALL: u32 = 0x1;
-const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
-pub(crate) const SYNC_COPY: u32 = 0x200;
-pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
-pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
-// D3D12_BARRIER_ACCESS bits.
-pub(crate) const ACCESS_COMMON: u32 = 0;
-pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
-const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
-pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
-pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
-pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
-pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
-// D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
-// to the display.
-pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
-pub(crate) const LAYOUT_COMMON: u32 = 0;
-const LAYOUT_GENERIC_READ: u32 = 1;
-const LAYOUT_RENDER_TARGET: u32 = 2;
-pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
-const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
-const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
-pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
-pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
-const LAYOUT_RESOLVE_SOURCE: u32 = 9;
-const LAYOUT_RESOLVE_DEST: u32 = 10;
-const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
-const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+// D3D12_BARRIER_SYNC bits (derived directly from Windows SDK constants).
+pub(crate) const SYNC_NONE: u32 = D3D12_BARRIER_SYNC_NONE.0 as u32;
+pub(crate) const SYNC_ALL: u32 = D3D12_BARRIER_SYNC_ALL.0 as u32;
+const SYNC_INDEX_INPUT: u32 = D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32;
+const SYNC_VERTEX_SHADING: u32 = D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32;
+const SYNC_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32;
+const SYNC_DEPTH_STENCIL: u32 = D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32;
+const SYNC_RENDER_TARGET: u32 = D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32;
+const SYNC_COMPUTE_SHADING: u32 = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32;
+pub(crate) const SYNC_COPY: u32 = D3D12_BARRIER_SYNC_COPY.0 as u32;
+const SYNC_RESOLVE: u32 = D3D12_BARRIER_SYNC_RESOLVE.0 as u32;
+pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32;
+pub(crate) const SYNC_ALL_SHADING: u32 = D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32;
+// D3D12_BARRIER_ACCESS bits (derived directly from Windows SDK constants).
+pub(crate) const ACCESS_COMMON: u32 = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+const ACCESS_VERTEX_BUFFER: u32 = D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32;
+const ACCESS_CONSTANT_BUFFER: u32 = D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32;
+const ACCESS_INDEX_BUFFER: u32 = D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32;
+const ACCESS_RENDER_TARGET: u32 = D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32;
+pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+const ACCESS_DEPTH_STENCIL_WRITE: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32;
+const ACCESS_DEPTH_STENCIL_READ: u32 = D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32;
+pub(crate) const ACCESS_SHADER_RESOURCE: u32 = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+pub(crate) const ACCESS_COPY_DEST: u32 = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+pub(crate) const ACCESS_COPY_SOURCE: u32 = D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32;
+const ACCESS_RESOLVE_DEST: u32 = D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32;
+const ACCESS_RESOLVE_SOURCE: u32 = D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32;
+const ACCESS_RTAS_READ: u32 = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+const ACCESS_SHADING_RATE_SOURCE: u32 = D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32;
+const ACCESS_NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
+// D3D12_BARRIER_LAYOUT values (derived directly from Windows SDK constants);
+// 31 is the console's for a back buffer handed to the display.
+pub(crate) const LAYOUT_UNDEFINED: u32 = D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32;
+pub(crate) const LAYOUT_COMMON: u32 = D3D12_BARRIER_LAYOUT_COMMON.0 as u32;
+const LAYOUT_GENERIC_READ: u32 = D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32;
+const LAYOUT_RENDER_TARGET: u32 = D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+const LAYOUT_DEPTH_STENCIL_WRITE: u32 = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32;
+const LAYOUT_DEPTH_STENCIL_READ: u32 = D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32;
+const LAYOUT_SHADER_RESOURCE: u32 = D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32;
+pub(crate) const LAYOUT_COPY_SOURCE: u32 = D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32;
+pub(crate) const LAYOUT_COPY_DEST: u32 = D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32;
+const LAYOUT_RESOLVE_SOURCE: u32 = D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE.0 as u32;
+const LAYOUT_RESOLVE_DEST: u32 = D3D12_BARRIER_LAYOUT_RESOLVE_DEST.0 as u32;
+const LAYOUT_SHADING_RATE_SOURCE: u32 = D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32;
+const LAYOUT_DIRECT_GENERIC_READ: u32 = D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32;
 const LAYOUT_DISPLAYED: u32 = 31;
+
+/// Strictly read-only `D3D12_BARRIER_ACCESS` bits. Any access value containing
+/// bits outside this mask (including write accesses, `ACCESS_COMMON == 0`, or
+/// `ACCESS_NO_ACCESS`) is treated conservatively as non-read-only.
+const READ_ONLY_ACCESS_MASK: u32 = ACCESS_VERTEX_BUFFER
+    | ACCESS_CONSTANT_BUFFER
+    | ACCESS_INDEX_BUFFER
+    | ACCESS_DEPTH_STENCIL_READ
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RESOLVE_SOURCE
+    | ACCESS_RTAS_READ
+    | ACCESS_SHADING_RATE_SOURCE;
 
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
-const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
-const ACCESS_IMAGE: u32 =
-    0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x10000;
+const SYNC_IMAGE: u32 = SYNC_ALL
+    | SYNC_INDEX_INPUT
+    | SYNC_VERTEX_SHADING
+    | SYNC_PIXEL_SHADING
+    | SYNC_DEPTH_STENCIL
+    | SYNC_RENDER_TARGET
+    | SYNC_COMPUTE_SHADING
+    | SYNC_COPY
+    | SYNC_RESOLVE
+    | SYNC_EXECUTE_INDIRECT
+    | SYNC_ALL_SHADING;
+const ACCESS_IMAGE: u32 = ACCESS_VERTEX_BUFFER
+    | ACCESS_CONSTANT_BUFFER
+    | ACCESS_INDEX_BUFFER
+    | ACCESS_RENDER_TARGET
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_DEPTH_STENCIL_WRITE
+    | ACCESS_DEPTH_STENCIL_READ
+    | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT
+    | ACCESS_COPY_DEST
+    | ACCESS_COPY_SOURCE
+    | ACCESS_RESOLVE_DEST
+    | ACCESS_RESOLVE_SOURCE
+    | ACCESS_SHADING_RATE_SOURCE;
 
 /// The accesses each texture layout allows, for the layouts no other
 /// contains (the specification's "Layout Access Compatibility", a direct
@@ -136,7 +205,13 @@ const ACCESS_IMAGE: u32 =
 /// DEPTH_STENCIL_READ, RESOLVE_SOURCE, SHADING_RATE_SOURCE), RENDER_TARGET,
 /// DEPTH_STENCIL_WRITE (with DEPTH_STENCIL_READ), RESOLVE_DEST. The other
 /// access bits are a buffer's, which has no layout.
-const LAYOUTS: [u32; 5] = [0x80 | 0x400 | 0x800 | 0x10, 0x80 | 0x800 | 0x40 | 0x2000 | 0x10000, 0x8, 0x20 | 0x40, 0x1000];
+const LAYOUTS: [u32; 5] = [
+    ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE | ACCESS_UNORDERED_ACCESS,
+    ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_DEPTH_STENCIL_READ | ACCESS_RESOLVE_SOURCE | ACCESS_SHADING_RATE_SOURCE,
+    ACCESS_RENDER_TARGET,
+    ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+    ACCESS_RESOLVE_DEST,
+];
 
 /// The most groups a title call has (its batch holds 256), and records of
 /// one kind (1,024).
@@ -191,7 +266,7 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// mip count, all of them for `u32::MAX`; or first mip, mips, first slice,
 /// slices, first plane, planes) and the flags (1: discard).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
@@ -213,14 +288,47 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Normalizes a `D3D12_BARRIER_SYNC` mask so `SYNC_ALL` is never combined
+/// with redundant stage bits (which D3D12 Enhanced Barriers validation rejects).
+#[inline]
+const fn normalize_sync(sync: u32) -> u32 {
+    if sync & SYNC_ALL != 0 { SYNC_ALL } else { sync }
+}
+
+/// Whether `access` contains only strictly read-only `D3D12_BARRIER_ACCESS` bits
+/// (not `ACCESS_COMMON == 0`, not `ACCESS_NO_ACCESS`, and no write bit).
+#[inline]
+const fn is_read_only_access(access: u32) -> bool {
+    access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && (access & !READ_ONLY_ACCESS_MASK) == 0
+}
+
+/// The host layout corresponding to a title texture layout.
+#[inline]
+const fn host_layout(layout: u32, depth_unordered: bool) -> u32 {
+    match layout {
+        LAYOUT_DISPLAYED => LAYOUT_COMMON,
+        LAYOUT_UNORDERED_ACCESS if depth_unordered => LAYOUT_COMMON,
+        LAYOUT_SHADER_RESOURCE => LAYOUT_GENERIC_READ,
+        _ => layout,
+    }
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
-/// asks unordered access for.
-fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+/// asks unordered access for. `promote_copy`: whether shader-read layouts also
+/// add `SYNC_COPY | ACCESS_COPY_SOURCE` for unbracketed layer copies.
+fn side_with_copy_promotion(
+    layout: u32,
+    access: u32,
+    sync: u32,
+    depth_unordered: bool,
+    promote_copy: bool,
+) -> (u32, u32, u32) {
+    let sync = normalize_sync(sync);
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    let with_copy = |sync: u32| if sync == SYNC_ALL || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
@@ -231,8 +339,8 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             }
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
-            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+            let layout = host_layout(layout, depth_unordered);
+            if promote_copy && access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
             } else {
                 (layout, access, sync)
@@ -242,13 +350,62 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     }
 }
 
+/// Translates both sides `(before, after)` of a title texture barrier onto host
+/// D3D12 Enhanced Barrier values.
+///
+/// ## Copy-visibility invariant & sync narrowing
+/// The layer performs unbracketed `CopyResource` reads on shader-readable title
+/// textures (frame-generation depth/MV copies in `crate::dlssfg`, format-cast
+/// alias copies in `crate::texture`). Consequently:
+/// - **Write -> Read**, **Read -> Write**, `UNDEFINED`/`COMMON` transitions,
+///   **layout-changing** transitions (e.g. `DEPTH_STENCIL_READ -> SHADER_RESOURCE`),
+///   `flags != 0`, `depth_unordered` twin copies, or transitions already naming a
+///   copy stage MUST promote shader-read sides with `SYNC_COPY | ACCESS_COPY_SOURCE`
+///   to prevent RAW/WAR hazards and layout-transition races.
+/// - **Same-host-layout Read-Only -> Read-Only** transitions where **both**
+///   sides already include `ACCESS_SHADER_RESOURCE` (e.g. `SHADER_RESOURCE` ->
+///   `SHADER_RESOURCE`, `SHADER_RESOURCE` -> `GENERIC_READ`, or
+///   `DIRECT_GENERIC_READ (DSR | SR)` -> `DIRECT_GENERIC_READ (SR)`) with
+///   `flags == 0`, `!depth_unordered`, strictly read-only accesses on both
+///   sides, and neither side naming `SYNC_COPY` or `ACCESS_COPY_SOURCE` skip
+///   `SYNC_COPY | ACCESS_COPY_SOURCE` promotion: the prior barrier that
+///   entered `ACCESS_SHADER_RESOURCE` already exposed the data to copies, no
+///   layout transition or write occurs here, and the eventual barrier leaving
+///   `ACCESS_SHADER_RESOURCE` will drain any copy reads.
+/// - Transitions that **add** `ACCESS_SHADER_RESOURCE` on `after` without
+///   `before` already holding it (e.g. `DIRECT_GENERIC_READ (DSR)` ->
+///   `DIRECT_GENERIC_READ (DSR | SR)`) MUST still promote `after` with
+///   `SYNC_COPY | ACCESS_COPY_SOURCE`, because the earlier write -> DSR barrier
+///   did not promote copy access; likewise dropping `ACCESS_SHADER_RESOURCE`
+///   (`DSR | SR -> DSR`) promotes `before` so in-flight copies drain before a
+///   later `DSR -> DSW` write.
+pub(crate) fn map_texture_sides(
+    layout: [u32; 2],
+    access: [u32; 2],
+    sync: [u32; 2],
+    flags: u32,
+    depth_unordered: bool,
+) -> [(u32, u32, u32); 2] {
+    let same_host_layout = host_layout(layout[0], depth_unordered) == host_layout(layout[1], depth_unordered);
+    let both_read_only = is_read_only_access(access[0]) && is_read_only_access(access[1]);
+    let both_shader_read = (access[0] & ACCESS_SHADER_RESOURCE != 0) && (access[1] & ACCESS_SHADER_RESOURCE != 0);
+    let involves_copy = ((sync[0] | sync[1]) & SYNC_COPY != 0) || ((access[0] | access[1]) & ACCESS_COPY_SOURCE != 0);
+    let promote_copy = !(same_host_layout
+        && both_read_only
+        && both_shader_read
+        && flags == 0
+        && !depth_unordered
+        && !involves_copy);
+    [0, 1].map(|i| side_with_copy_promotion(layout[i], access[i], sync[i], depth_unordered, promote_copy))
+}
+
 /// The layout a title texture's host texture is made in for the layout the
-/// title creates it with ([`side`]'s; a texture the title creates in no
+/// title creates it with ([`host_layout`]; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
 /// barrier that names it leaves UNDEFINED, which any layout may be left
 /// as).
 pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
-    match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
+    match host_layout(layout, depth_unordered) {
         LAYOUT_UNDEFINED => LAYOUT_COMMON,
         layout => layout,
     }
@@ -340,7 +497,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
 /// (`crate::host::HostList::last_use`), by the layout that use needs: a
 /// target's, an unordered access view's, a written depth plane's. None
 /// where the layout holds the copy's read: any use that reads the texture
-/// through a shader's view ([`side`]), and unordered access to a depth
+/// through a shader's view ([`side_with_copy_promotion`]), and unordered access to a depth
 /// texture, which is its twin's. (Not told apart: a depth view that
 /// writes the stencil plane alone, which has the depth plane in a read
 /// layout; a depth view that writes no plane and is not sampled, whose
@@ -748,7 +905,7 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let [before, after] = map_texture_sides(r.layout, r.access, r.sync, r.flags, depth_unordered);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -780,7 +937,15 @@ impl Read {
         self.says.push((at, written_layout(r.layout[1])));
     }
 
-    fn keep(&mut self, g: Global) {
+    /// Deduplicates redundant global and consecutive identical texture barriers
+    /// within this batch while keeping `self.says` synchronized with
+    /// `self.textures`.
+    fn dedup(&mut self) {
+        let _ = dedup_barriers(&mut self.kept, &mut self.textures, Some(&mut self.says));
+    }
+
+    fn keep(&mut self, mut g: Global) {
+        g.sync = [normalize_sync(g.sync[0]), normalize_sync(g.sync[1])];
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
     }
@@ -1004,6 +1169,71 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+/// Deduplicates identical `Global` barriers within a single `Barrier` call
+/// while preserving first-seen order. All global barriers in one
+/// `ID3D12GraphicsCommandList7::Barrier` call apply at the exact same command
+/// list point with no intervening GPU work, so repeating the same `(sync, access)`
+/// tuple is redundant. Returns the number of dropped global barriers.
+fn dedup_globals(globals: &mut Vec<Global>) -> usize {
+    let orig = globals.len();
+    if orig <= 1 {
+        return 0;
+    }
+    let mut write = 0usize;
+    for read in 0..orig {
+        let candidate = globals[read];
+        if !globals[..write].contains(&candidate) {
+            globals[write] = candidate;
+            write += 1;
+        }
+    }
+    globals.truncate(write);
+    orig - write
+}
+
+/// Deduplicates consecutive identical `Texture` barriers within a single
+/// `Barrier` call. Non-consecutive barriers on the same resource are never
+/// reordered or merged because texture layout transitions are stateful.
+/// When `says` is provided, keeps it 1:1 with `textures` and preserves any
+/// `written_layout` mark (`|=`). Returns the number of dropped texture barriers.
+fn dedup_textures(textures: &mut Vec<Texture>, mut says: Option<&mut Vec<(usize, bool)>>) -> usize {
+    let orig = textures.len();
+    if orig <= 1 {
+        return 0;
+    }
+    let mut write = 1usize;
+    for read in 1..orig {
+        if textures[read] == textures[write - 1] {
+            if let Some(says) = says.as_deref_mut() {
+                says[write - 1].1 |= says[read].1;
+            }
+            continue;
+        }
+        textures[write] = textures[read];
+        if let Some(says) = says.as_deref_mut() {
+            says[write] = says[read];
+        }
+        write += 1;
+    }
+    textures.truncate(write);
+    if let Some(says) = says {
+        says.truncate(write);
+    }
+    orig - write
+}
+
+/// Deduplicates redundant global barriers and consecutive identical texture
+/// barriers within a single enhanced barrier batch. When `says` is provided,
+/// keeps it aligned 1:1 with `textures` and preserves any write-layout mark.
+/// Returns `(dropped_globals, dropped_textures)`.
+pub(crate) fn dedup_barriers(
+    globals: &mut Vec<Global>,
+    textures: &mut Vec<Texture>,
+    says: Option<&mut Vec<(usize, bool)>>,
+) -> (usize, usize) {
+    (dedup_globals(globals), dedup_textures(textures, says))
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1020,6 +1250,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1160,7 +1391,7 @@ fn stated(list: &HostList, read: &Read) {
 /// accesses each layout is compatible with: shader reads 0x40 | 0x80, depth
 /// read 0x20 and write 0x10, render target 0x4, unordered access 0x8, copy
 /// destination 0x400 and source 0x800, resolve destination 0x1000 and
-/// source 0x2000; as the host has the title's layout ([`side`]). A layout
+/// source 0x2000; as the host has the title's layout ([`side_with_copy_promotion`]). A layout
 /// not in the table holds none.
 #[cfg(feature = "diagnostics")]
 fn layout_holds(layout: u32) -> u32 {
@@ -1175,14 +1406,14 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
+        // (GENERIC_READ on the host, [`side_with_copy_promotion`].)
         6 => SHADER | 0x800,
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
         10 => 0x1000,
         // The back buffer handed to the display: the common layout on the
-        // host ([`side`]).
+        // host ([`side_with_copy_promotion`]).
         31 => SHADER | 0x400 | 0x800,
         // The direct queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
         // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
@@ -1597,6 +1828,525 @@ pub(crate) mod stats {
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    fn sample_texture(resource: usize, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> Texture {
+        Texture {
+            sync,
+            access,
+            layout,
+            resource: resource as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags,
+        }
+    }
+
+    #[test]
+    fn sdk_barrier_constants_match_windows_crate() {
+        // Sync bits.
+        assert_eq!(SYNC_NONE, D3D12_BARRIER_SYNC_NONE.0 as u32);
+        assert_eq!(SYNC_ALL, D3D12_BARRIER_SYNC_ALL.0 as u32);
+        assert_eq!(SYNC_INDEX_INPUT, D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
+        assert_eq!(SYNC_VERTEX_SHADING, D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32);
+        assert_eq!(SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32);
+        assert_eq!(SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_DEPTH_STENCIL.0 as u32);
+        assert_eq!(SYNC_RENDER_TARGET, D3D12_BARRIER_SYNC_RENDER_TARGET.0 as u32);
+        assert_eq!(SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32);
+        assert_eq!(SYNC_COPY, D3D12_BARRIER_SYNC_COPY.0 as u32);
+        assert_eq!(SYNC_RESOLVE, D3D12_BARRIER_SYNC_RESOLVE.0 as u32);
+        assert_eq!(SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 as u32);
+        assert_eq!(SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING.0 as u32);
+
+        // Access bits.
+        assert_eq!(ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON.0 as u32);
+        assert_eq!(ACCESS_VERTEX_BUFFER, D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32);
+        assert_eq!(ACCESS_CONSTANT_BUFFER, D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32);
+        assert_eq!(ACCESS_INDEX_BUFFER, D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32);
+        assert_eq!(ACCESS_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET.0 as u32);
+        assert_eq!(ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32);
+        assert_eq!(ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0 as u32);
+        assert_eq!(ACCESS_DEPTH_STENCIL_READ, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 as u32);
+        assert_eq!(ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32);
+        assert_eq!(ACCESS_INDIRECT_ARGUMENT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32);
+        assert_eq!(ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32);
+        assert_eq!(ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COPY_SOURCE.0 as u32);
+        assert_eq!(ACCESS_RESOLVE_DEST, D3D12_BARRIER_ACCESS_RESOLVE_DEST.0 as u32);
+        assert_eq!(ACCESS_RESOLVE_SOURCE, D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 as u32);
+        assert_eq!(ACCESS_RTAS_READ, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32);
+        assert_eq!(ACCESS_SHADING_RATE_SOURCE, D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE.0 as u32);
+        assert_eq!(ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32);
+
+        // Layout values.
+        assert_eq!(LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32);
+        assert_eq!(LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMMON.0 as u32);
+        assert_eq!(LAYOUT_GENERIC_READ, D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32);
+        assert_eq!(LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32);
+        assert_eq!(LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32);
+        assert_eq!(LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32);
+        assert_eq!(LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32);
+        assert_eq!(LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+        assert_eq!(LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+        assert_eq!(LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+        assert_eq!(LAYOUT_RESOLVE_SOURCE, D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE.0 as u32);
+        assert_eq!(LAYOUT_RESOLVE_DEST, D3D12_BARRIER_LAYOUT_RESOLVE_DEST.0 as u32);
+        assert_eq!(LAYOUT_SHADING_RATE_SOURCE, D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE.0 as u32);
+        assert_eq!(LAYOUT_DIRECT_GENERIC_READ, D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32);
+
+        // READ_ONLY_ACCESS_MASK must exclude every write bit and NO_ACCESS.
+        let write_bits = ACCESS_RENDER_TARGET
+            | ACCESS_UNORDERED_ACCESS
+            | ACCESS_DEPTH_STENCIL_WRITE
+            | (D3D12_BARRIER_ACCESS_STREAM_OUTPUT.0 as u32)
+            | ACCESS_COPY_DEST
+            | ACCESS_RESOLVE_DEST
+            | (D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0 as u32)
+            | ACCESS_NO_ACCESS;
+        assert_eq!(READ_ONLY_ACCESS_MASK & write_bits, 0);
+        assert!(!is_read_only_access(ACCESS_COMMON));
+        assert!(!is_read_only_access(ACCESS_NO_ACCESS));
+        assert!(!is_read_only_access(ACCESS_UNORDERED_ACCESS));
+        assert!(is_read_only_access(ACCESS_SHADER_RESOURCE));
+        assert!(is_read_only_access(ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ));
+    }
+
+    #[test]
+    fn read_only_shader_resource_same_layout_skips_copy_promotion() {
+        // SHADER_RESOURCE -> SHADER_RESOURCE (pixel to compute read): both map
+        // to LAYOUT_GENERIC_READ; neither side writes or involves copy.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING));
+        assert_eq!(after, (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING));
+
+        // SHADER_RESOURCE -> GENERIC_READ: also same host layout (GENERIC_READ).
+        let [before, after] = map_texture_sides(
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_VERTEX_SHADING));
+        assert_eq!(after, (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING));
+
+        // DIRECT_GENERIC_READ -> DIRECT_GENERIC_READ: read-only stays narrow.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ],
+            [ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE],
+            [SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(
+            before,
+            (
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ,
+                SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL
+            )
+        );
+        assert_eq!(after, (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING));
+    }
+
+    #[test]
+    fn write_to_read_and_read_to_write_preserve_copy_promotion() {
+        // Write -> ShaderRead: after MUST gain SYNC_COPY | ACCESS_COPY_SOURCE so
+        // unbracketed layer copies see the write.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET));
+        assert_eq!(
+            after,
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_PIXEL_SHADING | SYNC_COPY
+            )
+        );
+
+        // UAV -> ShaderRead: after gains copy visibility.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING));
+        assert_eq!(
+            after,
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_COMPUTE_SHADING | SYNC_COPY
+            )
+        );
+
+        // ShaderRead -> Write (RT): before MUST gain SYNC_COPY | ACCESS_COPY_SOURCE
+        // to drain any in-flight layer copy before the RT write (WAR hazard).
+        let [before, after] = map_texture_sides(
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE, ACCESS_RENDER_TARGET],
+            [SYNC_PIXEL_SHADING, SYNC_RENDER_TARGET],
+            0,
+            false,
+        );
+        assert_eq!(
+            before,
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_PIXEL_SHADING | SYNC_COPY
+            )
+        );
+        assert_eq!(after, (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET));
+
+        // UNDEFINED -> ShaderRead: NO_ACCESS is not read-only and layouts differ -> promotes.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+            [SYNC_NONE, SYNC_PIXEL_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+        assert_eq!(
+            after,
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_PIXEL_SHADING | SYNC_COPY
+            )
+        );
+    }
+
+    #[test]
+    fn layout_change_discard_and_explicit_copy_preserve_copy_promotion() {
+        // Layout-changing read -> read (DEPTH_STENCIL_READ -> SHADER_RESOURCE):
+        // must keep copy promotion so layer copies wait for the layout transition.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_DEPTH_STENCIL_READ, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE],
+            [SYNC_DEPTH_STENCIL, SYNC_PIXEL_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL));
+        assert_eq!(
+            after,
+            (
+                LAYOUT_GENERIC_READ,
+                ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_PIXEL_SHADING | SYNC_COPY
+            )
+        );
+
+        // Non-zero flags (e.g., DISCARD) stay conservative.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            1,
+            false,
+        );
+        assert_eq!(before.1, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        assert_eq!(before.2, SYNC_PIXEL_SHADING | SYNC_COPY);
+        assert_eq!(after.1, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        assert_eq!(after.2, SYNC_COMPUTE_SHADING | SYNC_COPY);
+
+        // Explicit copy on one side keeps copy promotion.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ],
+            [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE],
+            [SYNC_PIXEL_SHADING | SYNC_COPY, SYNC_COMPUTE_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before.2, SYNC_PIXEL_SHADING | SYNC_COPY);
+        assert_eq!(after.1, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE);
+        assert_eq!(after.2, SYNC_COMPUTE_SHADING | SYNC_COPY);
+    }
+
+    #[test]
+    fn adding_shader_resource_in_same_read_layout_promotes_copy_access() {
+        // Step 1: DSW -> DGR(DSR). Because `after` has no SHADER_RESOURCE bit,
+        // this barrier does NOT promote copy access on the depth buffer.
+        let [b1, a1] = map_texture_sides(
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_GENERIC_READ],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_READ],
+            [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL],
+            0,
+            false,
+        );
+        assert_eq!(b1, (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL));
+        assert_eq!(a1, (LAYOUT_DIRECT_GENERIC_READ, ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL));
+
+        // Step 2: DGR(DSR) -> DGR(DSR | SR). Same host layout and read-only on
+        // both sides, but `before` did NOT hold SHADER_RESOURCE: `after` MUST
+        // promote SYNC_COPY | ACCESS_COPY_SOURCE so unbracketed dlssfg copies
+        // see the depth write without a RAW hazard.
+        let [b2, a2] = map_texture_sides(
+            [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ],
+            [ACCESS_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE],
+            [SYNC_DEPTH_STENCIL, SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(b2, (LAYOUT_DIRECT_GENERIC_READ, ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL));
+        assert_eq!(
+            a2,
+            (
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING | SYNC_COPY
+            )
+        );
+
+        // Step 3: DGR(SR) -> DGR(SR) (both sides already holding SHADER_RESOURCE,
+        // same host layout, read-only) still narrows cleanly without copy bits.
+        let [b3, a3] = map_texture_sides(
+            [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ],
+            [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(b3, (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING));
+        assert_eq!(a3, (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING));
+
+        // Step 4: DGR(DSR | SR) -> DGR(DSR) (dropping SHADER_RESOURCE while staying
+        // in DGR) drains any in-flight unbracketed copy on `before` before a later
+        // DGR(DSR) -> DSW write barrier.
+        let [b4, a4] = map_texture_sides(
+            [LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ],
+            [ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_READ],
+            [SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING, SYNC_DEPTH_STENCIL],
+            0,
+            false,
+        );
+        assert_eq!(
+            b4,
+            (
+                LAYOUT_DIRECT_GENERIC_READ,
+                ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+                SYNC_DEPTH_STENCIL | SYNC_PIXEL_SHADING | SYNC_COPY
+            )
+        );
+        assert_eq!(a4, (LAYOUT_DIRECT_GENERIC_READ, ACCESS_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL));
+    }
+
+    #[test]
+    fn uav_depth_twin_displayed_and_sync_all_normalization() {
+        // Regular UAV -> UAV barrier is untouched.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING));
+        assert_eq!(after, (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING));
+
+        // Depth texture with unordered twin maps UNORDERED_ACCESS -> COMMON + SYNC_COPY.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS],
+            [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+            [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+            0,
+            true,
+        );
+        assert_eq!(before, (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL));
+        assert_eq!(after, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY));
+
+        // Console DISPLAYED layout maps to COMMON / ACCESS_COMMON / SYNC_ALL.
+        let [before, after] = map_texture_sides(
+            [LAYOUT_RENDER_TARGET, LAYOUT_DISPLAYED],
+            [ACCESS_RENDER_TARGET, ACCESS_COMMON],
+            [SYNC_RENDER_TARGET, SYNC_ALL],
+            0,
+            false,
+        );
+        assert_eq!(before, (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET));
+        assert_eq!(after, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
+
+        // SYNC_ALL combined with extra stage bits normalizes to SYNC_ALL alone.
+        assert_eq!(normalize_sync(SYNC_ALL | SYNC_COMPUTE_SHADING), SYNC_ALL);
+        assert_eq!(normalize_sync(SYNC_NONE), SYNC_NONE);
+        assert_eq!(normalize_sync(SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING), SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING);
+    }
+
+    #[test]
+    fn dedup_barriers_collapses_duplicates_and_preserves_hazards() {
+        let uav_to_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let srv_to_uav = Global {
+            sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+        };
+        let uav_to_uav = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+
+        let mut globals = vec![uav_to_srv, uav_to_srv, srv_to_uav, uav_to_uav, uav_to_srv, uav_to_uav];
+
+        let t_wr = sample_texture(
+            0x1000,
+            [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING | SYNC_COPY],
+            [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            [LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ],
+            0,
+        );
+        let t_rw = sample_texture(
+            0x1000,
+            [SYNC_PIXEL_SHADING | SYNC_COPY, SYNC_RENDER_TARGET],
+            [ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, ACCESS_RENDER_TARGET],
+            [LAYOUT_GENERIC_READ, LAYOUT_RENDER_TARGET],
+            0,
+        );
+        let t_uav = sample_texture(
+            0x2000,
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+            0,
+        );
+
+        // Consecutive duplicates (t_wr, t_wr and t_uav, t_uav) collapse,
+        // while non-consecutive t_wr after t_rw is preserved!
+        let mut textures = vec![t_wr, t_wr, t_rw, t_wr, t_uav, t_uav];
+        let mut says = vec![(0, false), (0, true), (0, true), (0, false), (1, true), (1, true)];
+
+        let (dropped_g, dropped_t) = dedup_barriers(&mut globals, &mut textures, Some(&mut says));
+        assert_eq!(dropped_g, 3);
+        assert_eq!(globals, vec![uav_to_srv, srv_to_uav, uav_to_uav]);
+
+        assert_eq!(dropped_t, 2);
+        assert_eq!(textures, vec![t_wr, t_rw, t_wr, t_uav]);
+        // First duplicate pair ORs write flag (false | true == true) so write tracking is never lost.
+        assert_eq!(says, vec![(0, true), (0, true), (0, false), (1, true)]);
+    }
+
+    #[test]
+    fn read_widen_host_access_and_dedup_pipeline() {
+        let records = [
+            // 3 identical buffer UAV -> SRV barriers (should collapse to 1).
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x100,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x200,
+                offset: 0,
+                size: u64::MAX,
+            },
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x300,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Dropped entry: SyncBefore NONE.
+            BufferRecord {
+                sync: [SYNC_NONE, SYNC_PIXEL_SHADING],
+                access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x400,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Indirect argument barrier (widened with COMPUTE_SHADING / SHADER_RESOURCE).
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+                resource: 0x500,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Incompatible global texture access pair (RT -> SRV): falls back to COMMON -> COMMON.
+            BufferRecord {
+                sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                resource: 0x600,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // Second incompatible pair with same syncs: after host_access, deduplicates with above!
+            BufferRecord {
+                sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+                resource: 0x700,
+                offset: 0,
+                size: u64::MAX,
+            },
+            // SYNC_ALL combined with another bit: normalized to SYNC_ALL alone.
+            BufferRecord {
+                sync: [SYNC_ALL | SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0x800,
+                offset: 0,
+                size: u64::MAX,
+            },
+        ];
+        let group = Group {
+            kind: GROUP_BUFFER,
+            count: records.len() as u32,
+            records: records.as_ptr().cast(),
+        };
+
+        let mut batch = Read::default();
+        read(1, std::ptr::from_ref(&group).cast(), &mut batch);
+        batch.widen();
+        batch.host_access();
+        batch.dedup();
+
+        assert!(batch.orders_indirect);
+        assert_eq!(batch.dropped, [1, 0]);
+        assert_eq!(
+            batch.kept,
+            vec![
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                },
+                Global {
+                    sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+                },
+                Global {
+                    sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                    access: [ACCESS_COMMON, ACCESS_COMMON],
+                },
+                Global {
+                    sync: [SYNC_ALL, SYNC_PIXEL_SHADING],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                },
+            ]
         );
     }
 }

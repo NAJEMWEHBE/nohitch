@@ -602,6 +602,13 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// How many pipelines may compile at once now with `avail_commit_bytes` of
+/// commit headroom ([`effective_compile_slots`] of the workers started); 0
+/// before any worker started. Atomic loads only, no lock, nothing said.
+pub(crate) fn compile_slots_now(avail_commit_bytes: u64) -> u64 {
+    make::compile_slots_of(make::workers_started(), avail_commit_bytes)
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -949,6 +956,26 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// What the PC can still commit, in bytes (`make::available_commit_bytes`);
+/// `None` when the system does not say.
+pub fn available_commit_bytes() -> Option<u64> {
+    make::available_commit_bytes()
+}
+
+/// How many pipelines may compile at once with `avail_commit_bytes` of
+/// commit headroom and `max_workers` threads (`make::effective_compile_slots`):
+/// one per GiB over a 2 GiB reserve, 1 to `max_workers`. The offline
+/// `translate --pipelines` holds its threads to it too.
+pub fn effective_compile_slots(max_workers: usize, avail_commit_bytes: u64) -> usize {
+    make::effective_compile_slots(max_workers, avail_commit_bytes)
+}
+
+/// The worker count `LARP_PIPELINE_WORKERS` asks for, given its `value`,
+/// held to 1 to 24 (`make::workers_override`).
+pub fn pipeline_workers_override(value: Option<&str>) -> Option<usize> {
+    make::workers_override(value)
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

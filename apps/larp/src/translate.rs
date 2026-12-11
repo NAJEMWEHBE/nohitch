@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use larp_shader::emit::host::{self, Host};
@@ -16,7 +16,7 @@ use larp_shader::{
 use larp_shader::{io, resource};
 
 use crate::shader::{MAX_FILE, Source, sources};
-use larp_hle::modules::d3d12x::shader_replace;
+use larp_hle::modules::d3d12x::{self, shader_replace};
 
 #[derive(Default)]
 struct Tally {
@@ -161,10 +161,25 @@ impl Tally {
     }
 }
 
-/// The optional checks after emission, one set per thread.
+/// The optional checks after emission, one set per thread; the host device
+/// is one for all of them ([`run`]).
 struct Checks {
     validator: Option<Validator>,
-    host: Option<(Host, emit::HostShader)>,
+    host: Option<(Arc<Host>, emit::HostShader)>,
+}
+
+/// The most translation threads.
+const MOST_THREADS: usize = 24;
+
+/// The translation threads: `asked` (`--jobs`) or the `logical`
+/// processors, 1 to [`MOST_THREADS`]; with pipelines made (`commit`: the
+/// PC's commit headroom, when known) no more than the layer's pipeline
+/// workers would compile at once with it
+/// (`larp_gpu::pipeline::effective_compile_slots`): each makes pipelines
+/// through the driver's compiler, which commits hundreds of MB a compile.
+fn worker_threads(asked: Option<usize>, logical: usize, commit: Option<u64>) -> usize {
+    let n = asked.unwrap_or(logical).clamp(1, MOST_THREADS);
+    commit.map_or(n, |avail| d3d12x::effective_compile_slots(n, avail))
 }
 
 pub fn run(
@@ -191,11 +206,18 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+    // One host device for every thread: D3D12 devices are free-threaded, and
+    // a device each (as before) made as many drivers' worth of state.
+    let shared_host = if pipelines { Some(Arc::new(Host::new().map_err(anyhow::Error::msg)?)) } else { None };
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let commit = if pipelines { d3d12x::available_commit_bytes() } else { None };
+    let threads = worker_threads(jobs, logical, commit);
+    if threads < jobs.unwrap_or(logical).clamp(1, MOST_THREADS) {
+        eprintln!(
+            "threads      {threads} (held down for pipelines: {:.1} GB of commit headroom)",
+            commit.unwrap_or(0) as f64 / 1e9
+        );
     }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -227,9 +249,7 @@ pub fn run(
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
+                            host: shared_host.as_ref().map(|h| (Arc::clone(h), host::stub_ps())),
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -819,4 +839,31 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn threads_are_held_to_1_to_24() {
+        assert_eq!(worker_threads(None, 32, None), 24);
+        assert_eq!(worker_threads(None, 20, None), 20);
+        assert_eq!(worker_threads(Some(0), 20, None), 1);
+        assert_eq!(worker_threads(Some(64), 20, None), 24);
+        assert_eq!(worker_threads(Some(6), 20, None), 6);
+    }
+
+    #[test]
+    fn threads_making_pipelines_follow_commit_headroom() {
+        // Plenty: the count stands.
+        assert_eq!(worker_threads(None, 20, Some(64 * GIB)), 20);
+        // 6 GiB: four slots over the 2 GiB reserve.
+        assert_eq!(worker_threads(None, 20, Some(6 * GIB)), 4);
+        assert_eq!(worker_threads(Some(2), 20, Some(6 * GIB)), 2);
+        // Nearly out: one at a time.
+        assert_eq!(worker_threads(None, 20, Some(GIB)), 1);
+    }
 }

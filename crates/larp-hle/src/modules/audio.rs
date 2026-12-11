@@ -60,30 +60,43 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// Active pins held by audio readers/writers (e.g. the XMA decoder).
+    /// While `pins > 0`, `ApuFree` sets `pending_free` and defers `dealloc`
+    /// until the last pin drops.
+    pins: u32,
+    pending_free: bool,
 }
 
 struct Heap {
     /// By host address.
     blocks: BTreeMap<usize, Block>,
-    /// Host address by device address.
+    /// Host address by device address (live, non-`pending_free` blocks only).
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
     free: BTreeMap<u32, u32>,
     /// Set by `ApuCreateHeap` or the first allocation: the heap exists.
     created: bool,
+    #[cfg(test)]
+    deallocs: usize,
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
-    blocks: BTreeMap::new(),
-    by_apu: BTreeMap::new(),
-    free: BTreeMap::new(),
-    created: false,
-});
+static HEAP: Mutex<Heap> = Mutex::new(Heap::new());
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
 
 impl Heap {
+    const fn new() -> Self {
+        Heap {
+            blocks: BTreeMap::new(),
+            by_apu: BTreeMap::new(),
+            free: BTreeMap::new(),
+            created: false,
+            #[cfg(test)]
+            deallocs: 0,
+        }
+    }
+
     /// First fit in the free ranges.
     fn take(&mut self, size: u32, align: u32) -> Option<u32> {
         if self.free.is_empty() && !self.created {
@@ -120,8 +133,12 @@ impl Heap {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
+    heap_alloc_in(&HEAP, size, align)
+}
+
+fn heap_alloc_in(heap_lock: &Mutex<Heap>, size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
-    let mut heap = lock(&HEAP);
+    let mut heap = lock(heap_lock);
     let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -129,8 +146,16 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+    heap.blocks.insert(
+        ptr as usize,
+        Block {
+            size,
+            apu,
+            layout,
+            pins: 0,
+            pending_free: false,
+        },
+    );
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -141,14 +166,36 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
-    let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
+    heap_free_in(&HEAP, ptr);
+}
+
+fn heap_free_in(heap_lock: &Mutex<Heap>, ptr: *mut u8) {
+    let mut heap = lock(heap_lock);
+    let addr = ptr as usize;
+    let Some(block) = heap.blocks.get_mut(&addr) else {
+        return;
+    };
+    if block.pending_free {
+        // Double-free while pinned: already detached and scheduled for dealloc.
+        return;
+    }
+    let apu = block.apu;
+    if block.pins > 0 {
+        block.pending_free = true;
+        heap.by_apu.remove(&apu);
+        return;
+    }
+    let Some(block) = heap.blocks.remove(&addr) else {
         return;
     };
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+    #[cfg(test)]
+    {
+        heap.deallocs += 1;
+    }
     drop(heap);
-    // SAFETY: allocated by `heap_alloc` with this layout.
+    // SAFETY: allocated by `heap_alloc_in` with this layout, and `pins == 0`.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
 }
 
@@ -178,9 +225,13 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    heap_map_in(&HEAP, ptr)
+}
+
+fn heap_map_in(heap_lock: &Mutex<Heap>, ptr: usize) -> u32 {
+    let heap = lock(heap_lock);
     match heap.blocks.range(..=ptr).next_back() {
-        Some((&start, block)) if ptr < start + block.size.max(1) => {
+        Some((&start, block)) if !block.pending_free && ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
         }
         _ => 0,
@@ -189,23 +240,127 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    heap_unmap_in(&HEAP, apu)
+}
+
+fn heap_unmap_in(heap_lock: &Mutex<Heap>, apu: u32) -> Option<*mut u8> {
+    let heap = lock(heap_lock);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
-    let block = &heap.blocks[&host];
+    let block = heap.blocks.get(&host)?;
+    if block.pending_free {
+        return None;
+    }
     (apu < start.saturating_add(block.size.max(1) as u32))
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
-/// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+/// Scoped pin on a byte range inside a live APU heap block.
+///
+/// Holds a reference count (`Block::pins`) so concurrent `ApuFree` defers
+/// `dealloc` until every pin drops. Slices borrowed from the pin cannot
+/// outlive the guard.
+struct HeapPin<'a> {
+    heap: &'a Mutex<Heap>,
+    host_base: usize,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl HeapPin<'_> {
+    /// Borrows the pinned range for reading; lifetime is tied to `&self`.
+    fn as_bytes(&self) -> &[u8] {
+        // SAFETY: `ptr..ptr + len` lies within a pinned block whose
+        // deallocation is deferred until this guard drops.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Copies the pinned range into `dst`.
+    #[cfg(test)]
+    fn read_into(&self, dst: &mut [u8]) {
+        assert_eq!(dst.len(), self.len);
+        if self.len > 0 {
+            // SAFETY: pinned block is live for `&self`; `dst` is distinct.
+            unsafe { std::ptr::copy_nonoverlapping(self.ptr, dst.as_mut_ptr(), self.len) };
+        }
+    }
+
+    /// Copies `src` into the pinned range.
+    fn write_from(&self, src: &[u8]) {
+        assert_eq!(src.len(), self.len);
+        if self.len > 0 {
+            // SAFETY: pinned block is live for `&self`; `src` is distinct.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, self.len) };
+        }
+    }
+
+    /// Writes a 32-bit notification word into a pinned range.
+    fn write_u32_volatile(&self, value: u32) {
+        assert!(self.len >= std::mem::size_of::<u32>());
+        if (self.ptr as usize).is_multiple_of(std::mem::align_of::<u32>()) {
+            // SAFETY: pinned, in-bounds, and 4-byte aligned.
+            unsafe { self.ptr.cast::<u32>().write_volatile(value) };
+        } else {
+            // SAFETY: pinned and in-bounds; unaligned address written bytewise.
+            unsafe { self.ptr.cast::<u32>().write_unaligned(value) };
+        }
+    }
+}
+
+impl Drop for HeapPin<'_> {
+    fn drop(&mut self) {
+        let dealloc = {
+            let mut heap = lock(self.heap);
+            let Some(block) = heap.blocks.get_mut(&self.host_base) else {
+                return;
+            };
+            debug_assert!(block.pins > 0);
+            block.pins = block.pins.saturating_sub(1);
+            if block.pins == 0 && block.pending_free {
+                let block = heap.blocks.remove(&self.host_base).unwrap();
+                heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+                #[cfg(test)]
+                {
+                    heap.deallocs += 1;
+                }
+                Some((self.host_base as *mut u8, block.layout))
+            } else {
+                None
+            }
+        };
+        if let Some((ptr, layout)) = dealloc {
+            // SAFETY: allocated by `heap_alloc_in` with this layout, and the
+            // last pin has now dropped.
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+    }
+}
+
+/// Pins `len` bytes of title memory at a device address, if one live heap
+/// block holds the entire range `[apu, apu + len)`.
+fn heap_pin(apu: u32, len: usize) -> Option<HeapPin<'static>> {
+    heap_pin_in(&HEAP, apu, len)
+}
+
+fn heap_pin_in(heap_lock: &Mutex<Heap>, apu: u32, len: usize) -> Option<HeapPin<'_>> {
+    let mut heap = lock(heap_lock);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = heap.blocks.get_mut(&host)?;
+    if block.pending_free {
+        return None;
+    }
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    let end = offset.checked_add(len)?;
+    if offset >= block.size || end > block.size {
+        return None;
+    }
+    block.pins = block.pins.checked_add(1)?;
+    let ptr = (host + offset) as *mut u8;
+    Some(HeapPin {
+        heap: heap_lock,
+        host_base: host,
+        ptr,
+        len,
+    })
 }
 
 pub extern "system" fn ApuAlloc(
@@ -361,6 +516,8 @@ const INPUT_INVALID: u32 = 4;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
+    framer: xma::Framer,
+    pcm_scratch: Vec<i16>,
     pcm: VecDeque<i16>,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
@@ -521,6 +678,8 @@ impl Xma {
         );
         *voice = Some(Voice {
             decoder: None,
+            framer: xma::Framer::new(),
+            pcm_scratch: Vec::new(),
             pcm: VecDeque::new(),
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
@@ -717,15 +876,19 @@ fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>) ->
     // The write block is the decoder's alone to move, and the title takes nothing past it:
     // the samples go in before the ring's lock.
     let write = context.field(0, 27, 5);
-    let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    let Some(address) = context.get(7).checked_add(write * BLOCK_BYTES as u32) else {
         return false;
     };
-    for pair in out.as_chunks_mut::<2>().0 {
+    let Some(out) = heap_pin(address, BLOCK_BYTES) else {
+        return false;
+    };
+    let mut block = [0u8; BLOCK_BYTES];
+    for pair in block.as_chunks_mut::<2>().0 {
         let sample = voice.pcm.pop_front().unwrap_or(0);
         voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
         pair.copy_from_slice(&sample.to_le_bytes());
     }
+    out.write_from(&block);
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
     let write = (write + 1) % size;
     let _ring = lock(ring);
@@ -750,9 +913,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.pcm_scratch.clear();
+                decoder.flush(&mut voice.pcm_scratch);
+                voice.pcm.extend(voice.pcm_scratch.iter().copied());
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -761,6 +924,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             return !voice.pcm.is_empty();
         }
         current = 1 - current;
+        voice.framer.reset();
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
@@ -768,15 +932,17 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(input) = heap_pin(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = input.as_bytes();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
+        voice.framer.reset();
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = voice.framer.read_frame(data, at) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
@@ -785,9 +951,12 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    voice.pcm_scratch.clear();
+    if voice.pcm_scratch.capacity() < xma::FRAME_SAMPLES * channels {
+        voice.pcm_scratch.reserve(xma::FRAME_SAMPLES * channels);
+    }
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(frame.data, frame.bits, &mut voice.pcm_scratch) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -809,16 +978,17 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let mut next_skip = None;
     if loops > 0 && ends_loop {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.pcm_scratch.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         next_skip = Some(context.field(1, 17, 3) as usize * xma::SUBFRAME_SAMPLES);
+        voice.framer.reset();
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
         }
     }
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.pcm_scratch.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.pcm_scratch[skip..]);
     if let Some(skip) = next_skip {
         voice.skip = skip;
     }
@@ -1047,10 +1217,9 @@ extern "system" fn submit(
         state.post(COMMAND_COMPLETED, &done);
     }
     if notification != 0
-        && let Some(word) = heap_unmap(notification)
+        && let Some(word) = heap_pin(notification, std::mem::size_of::<u32>())
     {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+        word.write_u32_volatile(1);
     }
     S_OK
 }
@@ -1110,5 +1279,155 @@ pub(crate) fn module() -> HleModule {
             hle_export!(ApuMapApuAddress),
             hle_export!(ApuMapVirtualAddress),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_while_pinned_defers_dealloc_until_last_pin_drops() {
+        let heap = Mutex::new(Heap::new());
+        let (ptr, apu) = heap_alloc_in(&heap, 512, 64).expect("alloc failed");
+
+        let pin1 = heap_pin_in(&heap, apu, 512).expect("pin1 failed");
+        let pin2 = heap_pin_in(&heap, apu + 64, 128).expect("pin2 failed");
+
+        let pattern: Vec<u8> = (0u8..=127).collect();
+        pin2.write_from(&pattern);
+
+        // Free while two pins are active: dealloc must be deferred.
+        heap_free_in(&heap, ptr);
+        {
+            let h = lock(&heap);
+            assert_eq!(h.deallocs, 0, "dealloc must not run while pinned");
+            let block = h.blocks.get(&(ptr as usize)).expect("block must remain tracked");
+            assert!(block.pending_free);
+            assert_eq!(block.pins, 2);
+            assert!(!h.by_apu.contains_key(&apu), "freed block must be detached from by_apu");
+        }
+        // New lookups/pins on the freed block must fail immediately.
+        assert!(heap_pin_in(&heap, apu, 64).is_none());
+        assert!(heap_unmap_in(&heap, apu).is_none());
+        assert_eq!(heap_map_in(&heap, ptr as usize), 0);
+
+        // Existing pins remain completely valid to read/write.
+        let mut readback = vec![0u8; 128];
+        pin2.read_into(&mut readback);
+        assert_eq!(readback, pattern);
+        assert_eq!(&pin1.as_bytes()[64..192], pattern.as_slice());
+
+        // Dropping the first pin still keeps dealloc deferred.
+        drop(pin1);
+        {
+            let h = lock(&heap);
+            assert_eq!(h.deallocs, 0, "dealloc must wait for the last pin");
+            assert_eq!(h.blocks[&(ptr as usize)].pins, 1);
+        }
+
+        // Dropping the last pin performs dealloc and returns the APU range.
+        drop(pin2);
+        {
+            let h = lock(&heap);
+            assert_eq!(h.deallocs, 1);
+            assert!(h.blocks.is_empty());
+            assert!(h.by_apu.is_empty());
+            assert_eq!(h.free.get(&APU_BASE), Some(&u32::MAX));
+        }
+    }
+
+    #[test]
+    fn double_free_is_safe_both_pinned_and_unpinned() {
+        let heap = Mutex::new(Heap::new());
+
+        // Unpinned double-free.
+        let (ptr1, _) = heap_alloc_in(&heap, 256, 16).expect("alloc1");
+        heap_free_in(&heap, ptr1);
+        heap_free_in(&heap, ptr1);
+        assert_eq!(lock(&heap).deallocs, 1);
+
+        // Pinned double-free, then free again after pin drops.
+        let (ptr2, apu2) = heap_alloc_in(&heap, 256, 16).expect("alloc2");
+        let pin = heap_pin_in(&heap, apu2, 256).expect("pin2");
+        heap_free_in(&heap, ptr2);
+        heap_free_in(&heap, ptr2);
+        assert_eq!(lock(&heap).deallocs, 1);
+        drop(pin);
+        assert_eq!(lock(&heap).deallocs, 2);
+        heap_free_in(&heap, ptr2);
+        assert_eq!(lock(&heap).deallocs, 2);
+
+        // Null / unknown pointer free is a safe no-op.
+        heap_free_in(&heap, std::ptr::null_mut());
+        assert_eq!(lock(&heap).deallocs, 2);
+    }
+
+    #[test]
+    fn oob_and_overflow_pin_requests_are_rejected() {
+        let heap = Mutex::new(Heap::new());
+        let (ptr_a, apu_a) = heap_alloc_in(&heap, 256, 16).expect("alloc a");
+        let (ptr_b, apu_b) = heap_alloc_in(&heap, 256, 16).expect("alloc b");
+
+        // Before APU_BASE.
+        assert!(heap_pin_in(&heap, 0, 16).is_none());
+        assert!(heap_pin_in(&heap, APU_BASE - 1, 1).is_none());
+
+        // Exact bounds succeed.
+        assert!(heap_pin_in(&heap, apu_a, 256).is_some());
+        assert!(heap_pin_in(&heap, apu_a + 255, 1).is_some());
+
+        // One byte past end of block A (which is block B's start) fails when
+        // asking for bytes belonging to A, and past end of block B (unmapped)
+        // fails even for 0-length pins.
+        assert!(heap_pin_in(&heap, apu_a, 257).is_none());
+        assert!(heap_pin_in(&heap, apu_b + 256, 0).is_none());
+        assert!(heap_pin_in(&heap, apu_b + 256, 1).is_none());
+
+        // Spanning across two adjacent blocks is rejected.
+        assert_eq!(apu_b, apu_a + 256);
+        assert!(heap_pin_in(&heap, apu_a + 128, 256).is_none());
+
+        // Arithmetic overflow in `offset + len` is rejected.
+        assert!(heap_pin_in(&heap, apu_a + 16, usize::MAX).is_none());
+        assert!(heap_pin_in(&heap, apu_a + 16, usize::MAX - 15).is_none());
+
+        heap_free_in(&heap, ptr_a);
+        heap_free_in(&heap, ptr_b);
+        assert_eq!(lock(&heap).deallocs, 2);
+    }
+
+    #[test]
+    fn concurrent_pin_and_free_never_uafs() {
+        use std::sync::{Arc, Barrier};
+
+        let heap = Arc::new(Mutex::new(Heap::new()));
+        for iter in 0..64u8 {
+            let (ptr, apu) = heap_alloc_in(&heap, 4096, 64).expect("alloc");
+            {
+                let pin = heap_pin_in(&heap, apu, 4096).expect("init pin");
+                pin.write_from(&vec![iter; 4096]);
+            }
+            let barrier = Arc::new(Barrier::new(2));
+            let h_reader = Arc::clone(&heap);
+            let b_reader = Arc::clone(&barrier);
+            let reader = std::thread::spawn(move || {
+                b_reader.wait();
+                for _ in 0..128 {
+                    if let Some(pin) = heap_pin_in(&h_reader, apu, 4096) {
+                        assert!(pin.as_bytes().iter().all(|&b| b == iter));
+                    } else {
+                        break;
+                    }
+                }
+            });
+            barrier.wait();
+            std::thread::yield_now();
+            heap_free_in(&heap, ptr);
+            reader.join().expect("reader thread panicked");
+        }
+        let h = lock(&heap);
+        assert!(h.blocks.is_empty());
+        assert_eq!(h.deallocs, 64);
     }
 }

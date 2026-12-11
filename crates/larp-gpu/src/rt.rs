@@ -693,9 +693,12 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Compacted-size asks on an update in place: no post-build query is recorded for one
+/// ([`emit_compacted_size_query`]).
+const C_POST_UPDATE: usize = 53;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 54;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -3025,7 +3028,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
     // A qword of the call's post-build buffer for each structure built with ALLOW_COMPACTION
-    // (one taken by a structure skipped below stays unused).
+    // (one taken by a structure skipped below, or by an update in place, which records no
+    // query, [`emit_compacted_size_query`], stays unused: whether a job is one is known only
+    // against the map below).
     let post = {
         let compactable = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
         (compactable > 0).then(|| post_build(compactable)).flatten()
@@ -3061,12 +3066,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
+            let updating = flags & 0x20 != 0;
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
-            let updating = flags & 0x20 != 0;
-            let compactable = flags & ALLOW_COMPACTION != 0;
+            // Whether this build writes a compacted size (a full build with ALLOW_COMPACTION,
+            // [`emit_compacted_size_query`]), and whether the structure can be compacted
+            // afterwards.
+            let query_size = emit_compacted_size_query(updating, flags & ALLOW_COMPACTION != 0);
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3086,6 +3094,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
+            // An update in place keeps the title's flags, ALLOW_COMPACTION included: D3D12
+            // requires an update's flags to match its source build's (PERFORM_UPDATE aside).
+            // Whether the structure can be compacted stays what its full build made it
+            // ([`compactable_after_build`]), read under this lock before `put` replaces it below.
+            let prev_compactable = mapped_compactable(Some(&*m), job.dest);
+            let structure_compactable = compactable_after_build(flags, updating, prev_compactable);
             let Some((resource, gpu, lease)) = placed else {
                 gone(m, job.dest);
                 continue;
@@ -3168,7 +3182,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 range
             };
             // Its compacted size's qword.
-            let slot = post.as_ref().filter(|_| compactable).map(|p| {
+            let slot = post.as_ref().filter(|_| query_size).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3176,8 +3190,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
-            // (an update keeps the full build's qword of the structure it updates, and its own
-            // is its newest update's, [`Structure::compacted_size`])
+            // (an update keeps the full build's qword of the structure it updates; it writes no
+            // size of its own, so `updated` is `None`, [`Structure::compacted_size`])
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
@@ -3197,7 +3211,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     holds,
                     range,
                     ranges,
-                    compactable,
+                    compactable: structure_compactable,
                     compacted,
                     updated,
                 },
@@ -3327,6 +3341,45 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
+/// Whether a build records a compacted-size post-build query (D3D12's
+/// `POSTBUILD_INFO_COMPACTED_SIZE`): a full build with `ALLOW_COMPACTION` (`compactable`)
+/// does; an update in place (`updating`) does not. The update keeps `ALLOW_COMPACTION` on
+/// its flags (D3D12: an update's flags match its source build's, `PERFORM_UPDATE` aside);
+/// only the query is left out. An in-place update of a compactable bottom level with a
+/// compacted-size write on the same build hung NVIDIA cards (Xid 109, the queue's wait for
+/// the card never returning); the update's own compacted size is not needed, the full
+/// build's is kept ([`Structure::compacted`]).
+fn emit_compacted_size_query(updating: bool, compactable: bool) -> bool {
+    compactable && !updating
+}
+
+/// Why a title's compacted-size ask on a build with the host's `flags` got no slot: built
+/// without `ALLOW_COMPACTION`; an update in place, which records no query
+/// ([`emit_compacted_size_query`]); else the call's post-build buffer could not be made.
+fn unanswered_post(flags: u32) -> usize {
+    if flags & ALLOW_COMPACTION == 0 {
+        C_POST_UNFLAGGED
+    } else if flags & 0x20 != 0 {
+        C_POST_UPDATE
+    } else {
+        C_POST_NO_BUFFER
+    }
+}
+
+/// Whether a structure can be compacted after a build with the host's `flags`: a full
+/// build by its own `ALLOW_COMPACTION`; an update in place as the structure it updates was
+/// (`prev_compactable`), so a compaction copy after an update is not refused as of a
+/// structure built without the flag ([`C_COMPACT_UNFLAGGED`]), and an update whose title
+/// flags carry the flag does not make a compacted structure compactable again.
+fn compactable_after_build(flags: u32, updating: bool, prev_compactable: bool) -> bool {
+    if updating { prev_compactable } else { flags & ALLOW_COMPACTION != 0 }
+}
+
+/// Whether the structure mapped at `dest` can be compacted (`false` with none mapped).
+fn mapped_compactable(m: Option<&BTreeMap<u64, Structure>>, dest: u64) -> bool {
+    m.and_then(|m| m.get(&dest)).is_some_and(|s| s.compactable)
+}
+
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
@@ -3363,15 +3416,15 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
-    for (_, k, slot) in descs {
+    for (desc, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
             continue;
         }
         let (Some(post), Some(slot)) = (post, slot) else {
-            // Built without ALLOW_COMPACTION, or the call's post-build buffer could not be
-            // made.
-            let why = if job.flags & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
+            // Built without ALLOW_COMPACTION, an update in place (no query,
+            // [`emit_compacted_size_query`]), or the call's post-build buffer could not be made.
+            let why = unanswered_post(desc.Inputs.Flags.0 as u32);
             C[why].fetch_add(job.posts.len() as u64, Ordering::Relaxed);
             continue;
         };
@@ -4759,7 +4812,8 @@ pub(crate) fn report(frames: f64) {
              ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
              before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
-             without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
+             without ALLOW_COMPACTION {:.2}, an update in place (no query) {:.2}, no post-build buffer {:.2}, \
+             destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
              that walk the console's structures, which nothing builds: {}",
             per(C_CALL_BUILDS),
@@ -4775,10 +4829,13 @@ pub(crate) fn report(frames: f64) {
             per(C_POST_ASKED),
             per(C_POST_GIVEN),
             per(C_POST_UNFLAGGED),
+            per(C_POST_UPDATE),
             per(C_POST_NO_BUFFER),
             per(C_POST_NO_COPY),
             c[C_POST_ASKED]
-                .saturating_sub(c[C_POST_GIVEN] + c[C_POST_UNFLAGGED] + c[C_POST_NO_BUFFER] + c[C_POST_NO_COPY])
+                .saturating_sub(
+                    c[C_POST_GIVEN] + c[C_POST_UNFLAGGED] + c[C_POST_UPDATE] + c[C_POST_NO_BUFFER] + c[C_POST_NO_COPY],
+                )
                 as f64
                 / frames,
             per(C_POST_OTHER_TYPE),
@@ -4937,5 +4994,93 @@ pub(crate) fn report(frames: f64) {
     );
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+
+    #[test]
+    fn flag_values_are_d3d12s() {
+        // The record path tests `flags & 0x20` for an update and `flags & 0x1` for one that
+        // takes updates: D3D12's own values.
+        assert_eq!(UPDATE, 0x20);
+        assert_eq!(ALLOW_UPDATE, 0x1);
+        assert_eq!(ALLOW_COMPACTION, 0x2);
+    }
+
+    /// The flags the host records a build of `flags` with (what [`record_jobs`] hands D3D12).
+    fn recorded(flags: u32) -> u32 {
+        host_inputs(false, flags, 0, &[], 0).Flags.0 as u32
+    }
+
+    #[test]
+    fn initial_compactable_build_queries_its_size() {
+        let flags = ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE;
+        assert_eq!(recorded(flags), flags);
+        assert!(emit_compacted_size_query(false, flags & ALLOW_COMPACTION != 0));
+        // A full build's own flag decides, whatever stood there before.
+        assert!(compactable_after_build(flags, false, false));
+        assert!(compactable_after_build(flags, false, true));
+    }
+
+    #[test]
+    fn initial_non_compactable_build_is_not_compactable() {
+        let flags = ALLOW_UPDATE | FAST_TRACE;
+        assert_eq!(recorded(flags), flags);
+        assert!(!emit_compacted_size_query(false, false));
+        assert!(!compactable_after_build(flags, false, false));
+        assert!(!compactable_after_build(flags, false, true));
+    }
+
+    #[test]
+    fn update_keeps_allow_compaction_matching_its_source() {
+        // D3D12: an update's flags match its source build's, PERFORM_UPDATE aside.
+        let source = ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE;
+        let host = recorded(source | UPDATE);
+        assert_ne!(host & ALLOW_COMPACTION, 0, "an update in place keeps ALLOW_COMPACTION");
+        assert_eq!(host & !UPDATE, source);
+    }
+
+    #[test]
+    fn update_emits_no_compacted_size_query() {
+        assert!(!emit_compacted_size_query(true, true), "an update in place records no compacted-size query");
+        assert!(!emit_compacted_size_query(true, false));
+        assert!(emit_compacted_size_query(false, true));
+        assert!(!emit_compacted_size_query(false, false));
+    }
+
+    #[test]
+    fn update_preserves_compactable_true() {
+        let host = recorded(UPDATE | ALLOW_UPDATE | ALLOW_COMPACTION | FAST_TRACE);
+        // The structure stays compactable, so a later compaction copy is made.
+        assert!(compactable_after_build(host, true, true));
+    }
+
+    #[test]
+    fn update_preserves_compactable_false() {
+        // A structure built without the flag (or a compacted one: not compacted again)
+        // stays so through an update, even one whose title flags carry ALLOW_COMPACTION.
+        assert!(!compactable_after_build(recorded(UPDATE | ALLOW_UPDATE | ALLOW_COMPACTION), true, false));
+        assert!(!compactable_after_build(recorded(UPDATE | ALLOW_UPDATE), true, false));
+    }
+
+    #[test]
+    fn unanswered_asks_are_counted_by_why() {
+        assert_eq!(unanswered_post(ALLOW_UPDATE), C_POST_UNFLAGGED);
+        assert_eq!(unanswered_post(UPDATE | ALLOW_UPDATE), C_POST_UNFLAGGED);
+        assert_eq!(unanswered_post(UPDATE | ALLOW_UPDATE | ALLOW_COMPACTION), C_POST_UPDATE);
+        assert_eq!(unanswered_post(ALLOW_UPDATE | ALLOW_COMPACTION), C_POST_NO_BUFFER);
+    }
+
+    #[test]
+    fn nothing_mapped_is_not_compactable() {
+        assert!(!mapped_compactable(None, 0x1000));
+        assert!(!mapped_compactable(Some(&BTreeMap::new()), 0x1000));
     }
 }

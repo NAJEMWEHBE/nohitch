@@ -136,6 +136,15 @@ mod on {
             let region = match index {
                 i if i < h.ends[0] => "a title slot",
                 i if i < h.ends[1] => "a single slot of a list's",
+                // (Past the host's window on a heap laid out by
+                // `crate::descriptor::layout::HeapLayout`, whose host slots
+                // begin at the heap view's; in a heap made before the
+                // layout was known they end the heap instead.)
+                i if i >= crate::descriptor::layout::PORTABLE_VIEWS
+                    && h.ends[0] == crate::descriptor::layout::HEAP_VIEW_SLOT =>
+                {
+                    "a title slot"
+                }
                 _ => "a staged view's slot",
             };
             return format!("slot {index} ({region})");

@@ -1,0 +1,840 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import rawShaderInventory from './data/shaderInventory.json';
+import {
+  STOCK_PROFILES,
+  clampProfileForHardware,
+  type HardwareVendor,
+  type ShaderInventory,
+  type StallDiagnostic,
+  type TuningProfile,
+} from './contracts/telemetry';
+import {
+  createInitialTelemetryState,
+  evaluatePreflightChecks,
+  stepTelemetrySimulator,
+  type TelemetrySimulatorState,
+} from './services/telemetryFeed';
+import {
+  clearDerivedShaderCache,
+  isTauriDesktop,
+  persistTuningProfile,
+  probeHostEnvironment,
+  readLiveStallSnapshot,
+  readLiveTelemetrySnapshot,
+  type HostProbeReport,
+} from './services/tauriBridge';
+import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
+import { PreflightPanel } from './components/PreflightPanel';
+import { ProfilesPanel } from './components/ProfilesPanel';
+import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
+import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
+import { SetupWizardPanel } from './components/SetupWizardPanel';
+import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
+
+type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
+type DeckMode = 'compact' | 'pitwall';
+
+const shaderInventory = rawShaderInventory as ShaderInventory;
+
+export function App() {
+  const isLiveDesktop = isTauriDesktop();
+  const [deckMode, setDeckMode] = useState<DeckMode>('compact');
+  const [activeTab, setActiveTab] = useState<NavTab>('deck');
+  const [hardwareTier, setHardwareTier] = useState<HardwareVendor>('nvidia-rtx');
+  const [activeProfile, setActiveProfile] = useState<TuningProfile>({ ...STOCK_PROFILES[1] });
+  const [settingsOverrides, setSettingsOverrides] = useState<Record<string, string>>({});
+  const [manualPaused, setManualPaused] = useState(false);
+  const [hiddenPaused, setHiddenPaused] = useState(false);
+  const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);
+  const [hostProbe, setHostProbe] = useState<HostProbeReport | null>(null);
+  const [preflightRunCount, setPreflightRunCount] = useState(0);
+  const [persistenceMode, setPersistenceMode] = useState(false);
+  const [simulatePreflightFault, setSimulatePreflightFault] = useState(false);
+  const [lastPreflightAt, setLastPreflightAt] = useState('Not run yet');
+  const [selectedStall, setSelectedStall] = useState<StallDiagnostic | null>(null);
+  const [selectedFrameIndex, setSelectedFrameIndex] = useState<number | null>(null);
+  const [cacheResetMessage, setCacheResetMessage] = useState<string | null>(null);
+  const [launchState, setLaunchState] = useState<'standby' | 'launching' | 'hidden-gaming'>('standby');
+
+  const simRef = useRef<TelemetrySimulatorState | null>(null);
+  const lastLiveFrameRef = useRef<number>(-1);
+  const lastLivePidRef = useRef<number>(-1);
+  const wasLiveRef = useRef<boolean>(false);
+  if (simRef.current === null) {
+    simRef.current = createInitialTelemetryState(activeProfile);
+  }
+  const [tick, setTick] = useState(0);
+  const [heroAvgMs, setHeroAvgMs] = useState<number>(() => {
+    const initial = simRef.current!.samples.slice(-15);
+    return initial.reduce((a, s) => a + s.frame.frame_time_ms, 0) / Math.max(1, initial.length);
+  });
+
+  // Auto-pause when hidden (0 Hz gameplay protection) and auto-resume when visible again.
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden && activeProfile.telemetryPauseWhenHidden) {
+        setHiddenPaused(true);
+      } else if (!document.hidden) {
+        setHiddenPaused(false);
+      }
+    };
+    const onKeys = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key === '1') {
+        e.preventDefault();
+        setDeckMode('compact');
+        setActiveTab('deck');
+      } else if (e.ctrlKey && e.key === '2') {
+        e.preventDefault();
+        setDeckMode('pitwall');
+        setActiveTab('deck');
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('keydown', onKeys);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('keydown', onKeys);
+    };
+  }, [activeProfile.telemetryPauseWhenHidden]);
+
+  // True 60 Hz scope update loop (16.67 ms cadence) + 60 Hz deduplicated Tauri IPC poll when attached.
+  useEffect(() => {
+    if (manualPaused || hiddenPaused || launchState === 'hidden-gaming') return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    let acc = 0;
+    let heroAcc = 0;
+    let ipcAcc = 0;
+    let ipcInFlight = false;
+    let cancelled = false;
+
+    const frameLoop = (now: number) => {
+      if (cancelled) return;
+      const dt = Math.min(100, now - lastTime);
+      lastTime = now;
+      acc += dt;
+      heroAcc += dt;
+      ipcAcc += dt;
+
+      if (isLiveDesktop && !ipcInFlight && ipcAcc >= 16.6667) {
+        // Carry remainder over instead of resetting to 0 so exact 60 Hz displays sustain 60 Hz polling.
+        ipcAcc = Math.min(ipcAcc - 16.6667, 16.6667);
+        ipcInFlight = true;
+        void Promise.all([readLiveTelemetrySnapshot(), readLiveStallSnapshot()])
+          .then(([liveFrame, liveStall]) => {
+            if (cancelled || !simRef.current) return;
+            if (liveFrame) {
+              const restarted =
+                wasLiveRef.current &&
+                (liveFrame.pid !== lastLivePidRef.current || liveFrame.frame_index < lastLiveFrameRef.current);
+              // Clear buffers on initial connect OR Runtime restart so stale/simulated data never mixes.
+              if (!wasLiveRef.current || restarted) {
+                wasLiveRef.current = true;
+                lastLivePidRef.current = liveFrame.pid;
+                lastLiveFrameRef.current = -1;
+                simRef.current.samples = [];
+                simRef.current.historyMs = [];
+                simRef.current.stalls = [];
+                setSelectedStall(null);
+                setLiveRuntimeConnected(true);
+              }
+              if (liveFrame.frame_index > lastLiveFrameRef.current) {
+                lastLiveFrameRef.current = liveFrame.frame_index;
+                simRef.current.historyMs.push(liveFrame.frame_time_ms);
+                if (simRef.current.historyMs.length > 1000) simRef.current.historyMs.shift();
+                simRef.current.samples = [
+                  ...simRef.current.samples,
+                  { frame: liveFrame, stallFlag: null, shaderEvent: liveFrame.shader_queue_depth > 0 },
+                ].slice(-600);
+                setTick((t) => (t + 1) % 1_000_000);
+              }
+              if (liveStall && !simRef.current.stalls.some((s) => s.incident_id === liveStall.incident_id)) {
+                simRef.current.stalls = [liveStall, ...simRef.current.stalls].slice(0, 24);
+                setTick((t) => (t + 1) % 1_000_000);
+              }
+            } else if (wasLiveRef.current) {
+              // On live disconnect, re-seed cleanly so simulated frames never mix into live captures.
+              wasLiveRef.current = false;
+              lastLiveFrameRef.current = -1;
+              lastLivePidRef.current = -1;
+              simRef.current = createInitialTelemetryState(activeProfile);
+              setLiveRuntimeConnected(false);
+              setTick((t) => (t + 1) % 1_000_000);
+            }
+          })
+          .finally(() => {
+            ipcInFlight = false;
+          });
+      }
+
+      let stepped = false;
+      while (acc >= 16.6667) {
+        acc -= 16.6667;
+        if (simRef.current && !wasLiveRef.current) {
+          stepTelemetrySimulator(simRef.current, activeProfile);
+          stepped = true;
+        }
+      }
+
+      if (heroAcc >= 250 && simRef.current) {
+        heroAcc = 0;
+        const recent = simRef.current.samples.slice(-15);
+        if (recent.length > 0) {
+          setHeroAvgMs(recent.reduce((a, s) => a + s.frame.frame_time_ms, 0) / recent.length);
+        }
+      }
+
+      if (stepped) {
+        setTick((t) => (t + 1) % 1_000_000);
+      }
+      rafId = window.requestAnimationFrame(frameLoop);
+    };
+
+    rafId = window.requestAnimationFrame(frameLoop);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [manualPaused, hiddenPaused, launchState, activeProfile, isLiveDesktop]);
+
+  const runRealHostProbe = () => {
+    void probeHostEnvironment().then((report) => {
+      setHostProbe(report);
+      setPreflightRunCount((c) => c + 1);
+      setLastPreflightAt(
+        report
+          ? `${new Date().toLocaleTimeString()} (host probe: ${report.os}/${report.arch}, ${report.logical_cores} threads)`
+          : `${new Date().toLocaleTimeString()} (preview check)`
+      );
+    });
+  };
+
+  const sim = simRef.current;
+  const latest = sim.samples[sim.samples.length - 1]?.frame;
+  void tick;
+
+  const preflight = useMemo(
+    () =>
+      evaluatePreflightChecks(
+        shaderInventory.totalShaders,
+        shaderInventory.precisionFaults,
+        activeProfile,
+        hardwareTier,
+        simulatePreflightFault,
+        hostProbe
+      ),
+    [activeProfile, hardwareTier, simulatePreflightFault, hostProbe, preflightRunCount]
+  );
+
+  const applyProfileSafely = (candidate: TuningProfile, vendor: HardwareVendor = hardwareTier) => {
+    const safe = clampProfileForHardware(candidate, vendor);
+    setActiveProfile(safe);
+    void persistTuningProfile(safe);
+  };
+
+  const handleHardwareChange = (tier: HardwareVendor) => {
+    setHardwareTier(tier);
+    if (tier !== 'nvidia-rtx') {
+      setSettingsOverrides((prev) => {
+        if (!('fg-floor' in prev)) return prev;
+        const next = { ...prev };
+        delete next['fg-floor'];
+        return next;
+      });
+    }
+    const safe = clampProfileForHardware(activeProfile, tier, true);
+    setActiveProfile(safe);
+    void persistTuningProfile(safe);
+  };
+
+  const handleInject = (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => {
+    if (!simRef.current) return;
+    if (kind === 'gpu') simRef.current.pendingStallMs = 56.4;
+    if (kind === 'shader') simRef.current.pendingBurstFrames = 14;
+    if (kind === 'commit') simRef.current.pendingCommitSpikeFrames = 6;
+    if (kind === 'sleep') simRef.current.pendingSleepFrames = 4;
+
+    let capturedStall: StallDiagnostic | null = null;
+    const steps = kind === 'shader' ? 8 : 1;
+    for (let i = 0; i < steps; i += 1) {
+      const entry = stepTelemetrySimulator(simRef.current, activeProfile);
+      if (entry.stallFlag) {
+        capturedStall = entry.stallFlag;
+        setSelectedFrameIndex(entry.frame.frame_index);
+      }
+    }
+    if (capturedStall) {
+      setSelectedStall(capturedStall);
+    }
+    setTick((t) => t + 1);
+  };
+
+  const handleLaunchClick = () => {
+    if (preflight.verdict === 'BLOCKED') {
+      setActiveTab('preflight');
+      return;
+    }
+    if (launchState === 'hidden-gaming') {
+      setLaunchState('standby');
+      return;
+    }
+    setLaunchState('launching');
+    window.setTimeout(() => setLaunchState('hidden-gaming'), 350);
+  };
+
+  const isAlarm = preflight.verdict === 'BLOCKED' || latest?.watchdog_state === 'stalled';
+  const verdictColorClass =
+    preflight.verdict === 'BLOCKED'
+      ? 'is-blocked'
+      : preflight.verdict === 'CHECK'
+        ? 'is-check'
+        : 'is-ready';
+
+  return (
+    <div className="kd-shell">
+      <header className={`kd-topbar ${isAlarm ? 'is-alarm' : ''}`}>
+        <div className="kd-brand">
+          <svg
+            viewBox="0 0 128 128"
+            width="28"
+            height="28"
+            aria-hidden="true"
+            style={{ flexShrink: 0 }}
+          >
+            <rect x="4" y="4" width="120" height="120" rx="20" fill="#121417" stroke="#2A2F36" strokeWidth="4" />
+            <path d="M 18 64 L 46 64 L 54 24 L 64 96 L 73 40 L 80 64 L 110 64" fill="none" stroke="#EF4444" strokeOpacity="0.34" strokeWidth="3" strokeDasharray="4 4" />
+            <path d="M 32 94 L 32 34 L 45 34 L 83 78 L 83 34 L 96 34 L 96 94 L 83 94 L 45 50 L 45 94 Z" fill="#F3F4F6" />
+            <line x1="18" y1="64" x2="110" y2="64" stroke="#0B0C0D" strokeWidth="10" strokeLinecap="round" />
+            <line x1="18" y1="64" x2="110" y2="64" stroke="#F59E0B" strokeWidth="5" strokeLinecap="round" />
+            <circle cx="18" cy="64" r="4" fill="#F59E0B" />
+            <circle cx="110" cy="64" r="4" fill="#22C55E" />
+          </svg>
+          <span className="kd-brand-word">NOHITCH</span>
+          <span className="kd-brand-tag">
+            {liveRuntimeConnected
+              ? 'Live Runtime Telemetry'
+              : 'Simulated Replay · Attach Tauri Runtime for live host'}
+          </span>
+        </div>
+
+        <div className="kd-topbar-status">
+          <div className="kd-detent-group" role="group" aria-label="Operating mode">
+            <button
+              type="button"
+              className={`kd-detent-btn ${activeTab === 'deck' && deckMode === 'compact' ? 'is-active' : ''}`}
+              onClick={() => {
+                setDeckMode('compact');
+                setActiveTab('deck');
+              }}
+            >
+              Compact Play
+            </button>
+            <button
+              type="button"
+              className={`kd-detent-btn ${activeTab === 'deck' && deckMode === 'pitwall' ? 'is-active' : ''}`}
+              onClick={() => {
+                setDeckMode('pitwall');
+                setActiveTab('deck');
+              }}
+            >
+              Pit-Wall Bay
+            </button>
+          </div>
+
+          <div className="kd-status-item">
+            <span
+              className={`kd-lamp ${
+                preflight.verdict === 'BLOCKED'
+                  ? 'is-fault'
+                  : preflight.verdict === 'CHECK'
+                    ? 'is-live'
+                    : ''
+              }`}
+            />
+            <span>Preflight</span>
+            <span
+              className={`kd-status-value ${
+                preflight.verdict === 'BLOCKED'
+                  ? 'is-red'
+                  : preflight.verdict === 'CHECK'
+                    ? 'is-amber'
+                    : ''
+              }`}
+            >
+              {preflight.verdict}
+            </span>
+          </div>
+
+          <div className="kd-status-item">
+            <span>Profile</span>
+            <span className="kd-status-value is-amber">{activeProfile.name}</span>
+          </div>
+
+          <button type="button" className="kd-key" onClick={handleLaunchClick}>
+            {launchState === 'hidden-gaming'
+              ? 'Resume Deck (0 Hz idle)'
+              : preflight.verdict === 'BLOCKED'
+                ? 'Inspect Block'
+                : 'Launch Runtime'}
+          </button>
+        </div>
+      </header>
+
+      <aside className="kd-rail" aria-label="Control Deck navigation">
+        <nav className="kd-rail-nav">
+          {(
+            [
+              ['deck', 'Control Deck', <IconDeck key="i" />],
+              ['setup', '60s Guided Setup', <IconSetup key="i" />],
+              ['preflight', 'Preflight Health', <IconPreflight key="i" />],
+              ['profiles', 'All Settings', <IconProfiles key="i" />],
+              ['shaders', 'Shader Inspector', <IconShaders key="i" />],
+              ['stalls', 'Stall Diagnostics', <IconStall key="i" />],
+            ] as const
+          ).map(([id, label, icon]) => (
+            <button
+              key={id}
+              type="button"
+              className={`kd-rail-btn ${activeTab === id ? 'is-active' : ''}`}
+              onClick={() => setActiveTab(id)}
+              title={label}
+            >
+              {icon}
+              <span className="kd-rail-label">{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        <div className="kd-rail-foot">
+          <div className="kd-rail-brand-sub">Schema nohitch.telemetry.v1</div>
+          <div className="kd-rail-brand-sub">Local-only · GPL-3.0-or-later</div>
+        </div>
+      </aside>
+
+      <main className="kd-main">
+        {launchState === 'hidden-gaming' && (
+          <div className="kd-panel" style={{ borderColor: 'var(--kd-kerosene)' }}>
+            <div className="kd-panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <strong style={{ color: 'var(--kd-kerosene)' }}>
+                  Gameplay isolation active — Control Deck paused at 0 Hz
+                </strong>
+                <div className="kd-subtitle">
+                  {liveRuntimeConnected
+                    ? 'DXGI Independent Flip protected. Headless Rust producer continues writing atomic snapshots.'
+                    : 'UI animation loop paused at 0 Hz (preview mode — live Rust telemetry attaches automatically under Tauri).'}
+                </div>
+              </div>
+              <button type="button" className="kd-key" onClick={() => setLaunchState('standby')}>
+                Return to live deck
+              </button>
+            </div>
+          </div>
+        )}
+
+        {deckMode === 'compact' && activeTab === 'deck' && latest && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">Compact Play Deck</h1>
+                <p className="kd-subtitle">
+                  One-click setup, cross-vendor hardware profile, dark-cockpit Preflight Health, and clean launch.
+                </p>
+              </div>
+              <button type="button" className="kd-key is-muted" onClick={() => setDeckMode('pitwall')}>
+                Open Pit-Wall Telemetry Bay
+              </button>
+            </div>
+
+            <div className="kd-hero-strip">
+              <div className="kd-hero-cell">
+                <span className="kd-label">Preflight Health</span>
+                <div className={`kd-verdict-word ${verdictColorClass}`} style={{ marginTop: 12 }}>
+                  {preflight.verdict}
+                </div>
+                <span className="kd-metric-foot">
+                  {shaderInventory.totalShaders} replacement shaders ·{' '}
+                  {shaderInventory.precisionFaults + (simulatePreflightFault ? 1 : 0)}{' '}
+                  {shaderInventory.precisionFaults + (simulatePreflightFault ? 1 : 0) === 1
+                    ? 'fault'
+                    : 'faults'}
+                  {simulatePreflightFault ? ' (test fault)' : ''}
+                </span>
+              </div>
+              <div className="kd-hero-cell">
+                <span className="kd-label">Target Frame Pacing</span>
+                <div className="kd-metric-num is-amber">{activeProfile.targetFps} FPS</div>
+                <span className="kd-metric-foot">{activeProfile.targetFrameMs} ms budget</span>
+              </div>
+              <div className="kd-hero-cell">
+                <span className="kd-label">1% Low (CapFrameX 99th)</span>
+                <div className="kd-metric-num">{latest.fps_1pct_low.toFixed(1)}</div>
+                <span className="kd-metric-foot">FPS exceeded 99% of time</span>
+              </div>
+              <div className="kd-hero-cell">
+                <span className="kd-label">Commit Budget</span>
+                <div className="kd-metric-num">
+                  {(latest.commit_used_mb / 1024).toFixed(1)} GiB
+                </div>
+                <span className="kd-metric-foot">
+                  Cap {(latest.commit_budget_mb / 1024).toFixed(1)} GiB
+                </span>
+              </div>
+            </div>
+
+            <div className="kd-panel">
+              <div className="kd-panel-head">
+                <h2 className="kd-panel-title">Quick Tuning Profile</h2>
+                <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('profiles')}>
+                  All settings
+                </button>
+              </div>
+              <div className="kd-panel-body" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 16, alignItems: 'center' }}>
+                <div className="kd-detent-group">
+                  {STOCK_PROFILES.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`kd-detent-btn ${activeProfile.id === p.id ? 'is-active' : ''}`}
+                      onClick={() => applyProfileSafely(p)}
+                    >
+                      {p.name}
+                    </button>
+                  ))}
+                </div>
+                <button type="button" className="kd-key" onClick={handleLaunchClick}>
+                  {preflight.verdict === 'BLOCKED' ? 'Fix Preflight Block' : 'Launch Runtime cleanly'}
+                </button>
+              </div>
+            </div>
+
+            <div className="kd-bay">
+              <div className="kd-panel">
+                <div className="kd-panel-head">
+                  <h2 className="kd-panel-title">Hardware profile &amp; cross-vendor coverage</h2>
+                  <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('setup')}>
+                    60s Guided Setup
+                  </button>
+                </div>
+                <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div className="kd-detent-group" role="group" aria-label="Compact hardware selector">
+                    {(
+                      [
+                        ['nvidia-rtx', 'NVIDIA RTX · DLSS/Reflex'],
+                        ['amd-rdna', 'AMD RDNA · FSR 3.1'],
+                        ['intel-arc', 'Intel Arc · XeSS'],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        className={`kd-detent-btn ${hardwareTier === id ? 'is-active' : ''}`}
+                        onClick={() => handleHardwareChange(id)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="kd-subtitle">
+                    Active upscaler: <strong>{activeProfile.upscalerMode}</strong> · Present: <strong>{activeProfile.presentMode}</strong> · Automatically pauses at 0 Hz when hidden.
+                  </div>
+                </div>
+              </div>
+
+              <div className="kd-panel">
+                <div className="kd-panel-head">
+                  <h2 className="kd-panel-title">Session pacing summary</h2>
+                  <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('stalls')}>
+                    Stalls ({sim.stalls.length})
+                  </button>
+                </div>
+                <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                    Mean {heroAvgMs.toFixed(1)} ms · 1% Low {latest.fps_1pct_low.toFixed(1)} FPS · 0.1% Low {latest.fps_01pct_low.toFixed(1)} FPS
+                  </div>
+                  <div className="kd-subtitle">
+                    {sim.stalls[0]
+                      ? `Latest incident ${sim.stalls[0].incident_id} (${sim.stalls[0].duration_ms} ms): ${sim.stalls[0].summary}`
+                      : 'Zero stalls recorded in the active session.'}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {deckMode === 'pitwall' && activeTab === 'deck' && latest && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">Pit-Wall Telemetry Deck</h1>
+                <p className="kd-subtitle">
+                  60 Hz Frame Pacing oscilloscope, CapFrameX 1% / 0.1% lows, Windows Commit Budget, and Stall Diagnostics.
+                </p>
+              </div>
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={() => setPersistenceMode((v) => !v)}
+                >
+                  {persistenceMode ? 'Persistence: On' : 'Persistence: Off'}
+                </button>
+                <button type="button" className="kd-key is-muted" onClick={() => setManualPaused((p) => !p)}>
+                  {manualPaused ? 'Resume 60 Hz stream' : 'Pause stream'}
+                </button>
+                <button type="button" className="kd-key" onClick={() => handleInject('gpu')}>
+                  Test stall flag
+                </button>
+              </div>
+            </div>
+
+            <div className="kd-hero-strip">
+              <div className="kd-hero-cell">
+                <span className="kd-label">Mean frame time (250 ms / 4 Hz pit-board readout)</span>
+                <div className="kd-hero-num-row">
+                  <span className={`kd-hero-num ${heroAvgMs > activeProfile.targetFrameMs * 1.15 ? 'is-fault' : ''}`}>
+                    {heroAvgMs.toFixed(1)}
+                  </span>
+                  <span className="kd-hero-unit">ms</span>
+                </div>
+                <span className="kd-metric-foot">
+                  Instant {latest.fps_instant.toFixed(1)} FPS · Target {activeProfile.targetFrameMs} ms
+                </span>
+              </div>
+
+              <div className="kd-hero-cell">
+                <span className="kd-label">1% Low / 0.1% Low (CapFrameX)</span>
+                <div className="kd-metric-num is-amber">{latest.fps_1pct_low.toFixed(1)}</div>
+                <span className="kd-metric-foot">
+                  0.1% Low {latest.fps_01pct_low.toFixed(1)} FPS · P95 jitter {latest.pacing_jitter_ms.toFixed(2)} ms
+                </span>
+              </div>
+
+              <div className="kd-hero-cell">
+                <span className="kd-label">VRAM Budget (D3D12MA)</span>
+                <div className="kd-metric-num">
+                  {(latest.vram_used_mb / 1024).toFixed(1)}
+                  <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
+                    {' '}/ {(latest.vram_budget_mb / 1024).toFixed(1)} GiB
+                  </span>
+                </div>
+                <div className="kd-bar-track" style={{ marginTop: 10 }}>
+                  <div
+                    className={`kd-bar-fill ${latest.vram_used_mb / latest.vram_budget_mb > 0.85 ? 'is-red' : 'is-green'}`}
+                    style={{ width: `${Math.min(100, (latest.vram_used_mb / latest.vram_budget_mb) * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="kd-hero-cell">
+                <span className="kd-label">Windows Commit Budget</span>
+                <div className={`kd-metric-num ${latest.commit_used_mb / latest.commit_budget_mb >= 0.88 ? 'is-red' : ''}`}>
+                  {(latest.commit_used_mb / 1024).toFixed(1)}
+                  <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
+                    {' '}/ {(latest.commit_budget_mb / 1024).toFixed(1)} GiB
+                  </span>
+                </div>
+                <div className="kd-bar-track" style={{ marginTop: 10 }}>
+                  <div
+                    className={`kd-bar-fill ${latest.commit_used_mb / latest.commit_budget_mb >= 0.88 ? 'is-red' : ''}`}
+                    style={{ width: `${Math.min(100, (latest.commit_used_mb / latest.commit_budget_mb) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="kd-bay">
+              <div className="kd-panel">
+                <div className="kd-panel-head">
+                  <h2 className="kd-panel-title">Telemetry Frame oscilloscope (4 channels · shared cursor)</h2>
+                  <span className="kd-label">
+                    {latest.shaders_compiled_total} shaders compiled · Queue {latest.shader_queue_depth}
+                  </span>
+                </div>
+                <TelemetryOscilloscope
+                  samples={sim.samples}
+                  targetFrameMs={activeProfile.targetFrameMs}
+                  selectedFrameIndex={selectedFrameIndex}
+                  persistenceMode={persistenceMode}
+                  onSelectFrameIndex={setSelectedFrameIndex}
+                  onSelectStall={(stall) => {
+                    setSelectedStall(stall);
+                    setSelectedFrameIndex(stall.frame_index);
+                  }}
+                />
+              </div>
+
+              <div className="kd-panel">
+                <div className={`kd-panel-head ${sim.stalls.length > 0 ? 'is-alarm' : ''}`}>
+                  <h2 className="kd-panel-title">Stall Diagnostic feed</h2>
+                  <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('stalls')}>
+                    Open full diagnostics ({sim.stalls.length})
+                  </button>
+                </div>
+                {selectedStall && (
+                  <div
+                    style={{
+                      padding: '12px 16px',
+                      borderBottom: 'var(--kd-rule)',
+                      backgroundColor: 'var(--kd-kerosene-wash)',
+                    }}
+                  >
+                    <div className="kd-label" style={{ color: 'var(--kd-kerosene)' }}>
+                      Cursor locked on {selectedStall.incident_id} ({selectedStall.duration_ms} ms)
+                    </div>
+                    <div style={{ marginTop: 4, fontSize: 14 }}>{selectedStall.summary}</div>
+                    <div className="kd-subtitle" style={{ marginTop: 4 }}>
+                      Fix: {selectedStall.remediation}
+                    </div>
+                  </div>
+                )}
+                <div>
+                  {sim.stalls.slice(0, 5).map((stall) => (
+                    <div
+                      key={stall.incident_id}
+                      className="kd-check-row"
+                      style={{ cursor: 'pointer', gridTemplateColumns: '10px 76px 1fr' }}
+                      onClick={() => {
+                        setSelectedStall(stall);
+                        setSelectedFrameIndex(stall.frame_index);
+                      }}
+                    >
+                      <span className="kd-lamp is-fault" />
+                      <strong style={{ color: 'var(--kd-flag-red)', fontVariantNumeric: 'tabular-nums' }}>
+                        {stall.duration_ms} ms
+                      </strong>
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{stall.incident_id}</div>
+                        <div className="kd-subtitle">{stall.summary}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
+
+        {activeTab === 'setup' && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">First-Run Guided Setup</h1>
+                <p className="kd-subtitle">
+                  Under-60-second hardware probe, SHA-256 runtime bootstrap, shader validation, and cache isolation.
+                </p>
+              </div>
+            </div>
+            <SetupWizardPanel
+              shaderCount={shaderInventory.totalShaders}
+              hostProbeSummary={
+                hostProbe
+                  ? `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.logical_cores} threads · cache ${hostProbe.cache_dir_writable ? 'writable' : 'read-only'}`
+                  : null
+              }
+              hardwareLabel={
+                hardwareTier === 'nvidia-rtx'
+                  ? 'NVIDIA RTX · DLSS/Reflex'
+                  : hardwareTier === 'amd-rdna'
+                    ? 'AMD Radeon RDNA · FSR 3.1'
+                    : 'Intel Arc · XeSS'
+              }
+              onRunHostProbe={runRealHostProbe}
+              onComplete={() => {
+                setDeckMode('compact');
+                setActiveTab('deck');
+              }}
+            />
+          </section>
+        )}
+
+        {activeTab === 'preflight' && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">Preflight Health</h1>
+                <p className="kd-subtitle">
+                  Launch readiness gate covering host folder safety, Precision Guards, vendor upscaler match, Commit Budget, and Independent Flip.
+                </p>
+              </div>
+            </div>
+            <PreflightPanel
+              verdict={preflight.verdict}
+              checks={preflight.checks}
+              simulateFault={simulatePreflightFault}
+              onToggleSimulateFault={() => setSimulatePreflightFault((v) => !v)}
+              onRerunPreflight={runRealHostProbe}
+              lastCheckedLabel={lastPreflightAt}
+            />
+          </section>
+        )}
+
+        {activeTab === 'profiles' && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">Tuning Profiles &amp; All Settings</h1>
+                <p className="kd-subtitle">
+                  Cross-vendor hardware settings (NVIDIA, AMD, Intel) with single-click revert to Stock Baseline.
+                </p>
+              </div>
+            </div>
+            <ProfilesPanel
+              activeProfile={activeProfile}
+              hardwareTier={hardwareTier}
+              overrides={settingsOverrides}
+              onChangeOverrides={setSettingsOverrides}
+              onSelectHardwareTier={handleHardwareChange}
+              onChangeProfile={(p) => applyProfileSafely(p)}
+              onRevertStock={() => {
+                setSettingsOverrides({});
+                applyProfileSafely(STOCK_PROFILES[0]);
+              }}
+              onCacheReset={() => {
+                void clearDerivedShaderCache().then((msg) => setCacheResetMessage(msg));
+              }}
+              cacheResetMessage={cacheResetMessage}
+            />
+          </section>
+        )}
+
+        {activeTab === 'shaders' && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">Shader &amp; Graphics Precision Inspector</h1>
+                <p className="kd-subtitle">
+                  Live audit of NoHitch&apos;s pure original replacement shaders, Precision Guards, and Ray Structure Views.
+                </p>
+              </div>
+            </div>
+            <ShaderInspectorPanel inventory={shaderInventory} />
+          </section>
+        )}
+
+        {activeTab === 'stalls' && (
+          <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+            <div className="kd-section-head">
+              <div>
+                <h1 className="kd-title">Stall Diagnostics</h1>
+                <p className="kd-subtitle">
+                  Deterministic incident classifier (nohitch.stall.v1) with accurate DXGI error decoding and remediation.
+                </p>
+              </div>
+            </div>
+            <StallDiagnosticsPanel
+              stalls={sim.stalls}
+              selectedStall={selectedStall}
+              onSelectStall={(s) => {
+                setSelectedStall(s);
+                setSelectedFrameIndex(s.frame_index);
+              }}
+              onInjectStall={handleInject}
+            />
+          </section>
+        )}
+      </main>
+    </div>
+  );
+}
