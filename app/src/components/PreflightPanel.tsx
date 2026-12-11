@@ -77,7 +77,11 @@ export function PreflightPanel({
                         : 'var(--kd-text-low)',
                 }}
               >
-                {check.status === 'pass' ? 'Clear' : check.action ?? check.status}
+                {check.status === 'pass'
+                  ? 'Clear'
+                  : check.status === 'unchecked'
+                    ? 'Not checked'
+                    : check.action ?? check.status}
               </span>
             </div>
           ))}

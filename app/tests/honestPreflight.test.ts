@@ -64,6 +64,52 @@ describe('Preflight only lets settings the Runtime reads move the verdict', () =
       expect(c.detail).not.toMatch(/XeSS/);
     }
   });
+
+  it('surfaces an unsafe install folder (e.g., OneDrive) in Preflight so verdict is CHECK, not READY', () => {
+    const baseProbe = {
+      os: 'windows',
+      arch: 'x86_64',
+      cpu_logical_cores: 16,
+      state_dir_writable: true,
+      cache_save_isolated: true,
+      cache_save_isolation_reason: null,
+    };
+
+    const unsafeOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, {
+      ...baseProbe,
+      install_dir: 'C:\\Users\\%USERNAME%\\OneDrive\\NoHitch',
+      install_dir_safe: false,
+      install_dir_warning:
+        'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.',
+    });
+    expect(unsafeOut.verdict).toBe('CHECK');
+    expect(unsafeOut.verdict).not.toBe('READY');
+    const unsafeRow = unsafeOut.checks.find((c) => c.id === 'install-folder');
+    expect(unsafeRow).toBeDefined();
+    expect(unsafeRow?.label).toBe('Install Folder Safety');
+    expect(unsafeRow?.status).toBe('check');
+    expect(unsafeRow?.detail).toContain('OneDrive');
+
+    const safeOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, {
+      ...baseProbe,
+      install_dir: 'C:\\Games\\NoHitch',
+      install_dir_safe: true,
+      install_dir_warning: null,
+    });
+    expect(safeOut.verdict).toBe('READY');
+    const safeRow = safeOut.checks.find((c) => c.id === 'install-folder');
+    expect(safeRow).toBeDefined();
+    expect(safeRow?.status).toBe('pass');
+    expect(safeRow?.detail).toContain('C:\\Games\\NoHitch');
+
+    const previewOut = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, null);
+    const previewRow = previewOut.checks.find((c) => c.id === 'install-folder');
+    expect(previewRow).toBeDefined();
+    expect(previewRow?.status).toBe('unchecked');
+    expect(previewRow?.status).not.toBe('pass');
+    expect(previewRow?.detail).toMatch(/Not checked yet/i);
+    expect(previewOut.checks.filter((c) => c.status === 'pass').length).toBeLessThan(previewOut.checks.length);
+  });
 });
 
 describe('presets only describe what is sent at launch', () => {

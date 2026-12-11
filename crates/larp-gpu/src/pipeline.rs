@@ -677,6 +677,14 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// For the frame line, since it last asked: draws and dispatches that
+/// waited for their pipeline on the title's threads, the microseconds they
+/// waited, the pipelines made there, and the draws and dispatches dropped
+/// with their pipeline not made (`make::title_stood`).
+pub(crate) fn title_stood() -> [u64; 4] {
+    make::title_stood()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

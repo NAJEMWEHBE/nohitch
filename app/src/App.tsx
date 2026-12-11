@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import rawShaderInventory from './data/shaderInventory.json';
 import {
   STOCK_PROFILES,
@@ -46,12 +46,13 @@ import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
-import { hardwareChanged } from './contracts/setupSheet';
+import { hardwareChanged, type ApplyResult } from './contracts/setupSheet';
+import { markQuickGuideSeen, shouldAutoOpenQuickGuide } from './contracts/quickGuide';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
 import { ControlsList } from './components/ControlsList';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
-import { SetupWizardPanel } from './components/SetupWizardPanel';
+import { QuickGuidePanel } from './components/QuickGuidePanel';
 import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
 import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
 
@@ -75,6 +76,14 @@ function readSavedChoices(): DeckChoices | null {
 
 export function App() {
   const isLiveDesktop = isTauriDesktop();
+  // Read before saveDeckChoices runs so only a brand-new install auto-opens the Quick Guide modal.
+  const [showWelcomeGuide, setShowWelcomeGuide] = useState<boolean>(() => {
+    try {
+      return shouldAutoOpenQuickGuide(window.localStorage);
+    } catch {
+      return false;
+    }
+  });
   const [savedChoices] = useState(readSavedChoices);
   const [deckMode, setDeckMode] = useState<DeckMode>('compact');
   const [activeTab, setActiveTab] = useState<NavTab>('deck');
@@ -321,17 +330,44 @@ export function App() {
     };
   }, [manualPaused, hiddenPaused, launchState, activeProfile, isLiveDesktop]);
 
-  const runRealHostProbe = () => {
-    void probeHostEnvironment().then((report) => {
-      setHostProbe(report);
-      setPreflightRunCount((c) => c + 1);
-      setLastPreflightAt(
-        report
-          ? `${new Date().toLocaleTimeString()} (host probe: ${report.os}/${report.arch}, ${report.cpu_logical_cores} logical cores)`
-          : `${new Date().toLocaleTimeString()} (preview check)`
-      );
-    });
+  const dismissWelcomeGuide = useCallback(() => {
+    try {
+      markQuickGuideSeen(window.localStorage);
+    } catch {
+      // Storage blocked: dismissal still applies to this session.
+    }
+    setShowWelcomeGuide(false);
+  }, []);
+
+  const applyAutoDetectResult = (result: ApplyResult, probe?: HostProbeReport | null) => {
+    setHardwareTier(result.vendor);
+    setActiveProfile(result.state.profile);
+    void persistTuningProfile(result.state.profile);
+    setSettingsOverrides(result.state.overrides);
+    setTouchedSettings(result.touched);
+    if (probe) {
+      setHardwareFingerprint(fingerprintOf(probe));
+      setHardwareChangedNotice(false);
+    }
   };
+
+  const runProbeAndRecord = async (): Promise<HostProbeReport | null> => {
+    const report = await probeHostEnvironment();
+    setHostProbe(report);
+    setPreflightRunCount((c) => c + 1);
+    setLastPreflightAt(
+      report
+        ? `${new Date().toLocaleTimeString()} (host probe: ${report.os}/${report.arch}, ${report.cpu_logical_cores} logical cores)`
+        : `${new Date().toLocaleTimeString()} (preview check)`
+    );
+    if (report) {
+      setHardwareFingerprint(fingerprintOf(report));
+      setHardwareChangedNotice(false);
+    }
+    return report;
+  };
+
+  const runRealHostProbe = (): Promise<HostProbeReport | null> => runProbeAndRecord();
 
   const sim = simRef.current;
   const latest = sim.samples[sim.samples.length - 1]?.frame;
@@ -612,7 +648,7 @@ export function App() {
           {(
             [
               ['deck', 'Control Deck', <IconDeck key="i" />],
-              ['setup', 'Guided Setup', <IconSetup key="i" />],
+              ['setup', 'Quick Guide', <IconSetup key="i" />],
               ['preflight', 'Preflight Health', <IconPreflight key="i" />],
               ['profiles', 'All Settings', <IconProfiles key="i" />],
               ['shaders', 'Shader Inspector', <IconShaders key="i" />],
@@ -892,7 +928,7 @@ export function App() {
                 <div className="kd-panel-head">
                   <h2 className="kd-panel-title">Hardware profile &amp; cross-vendor coverage</h2>
                   <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('setup')}>
-                    Guided Setup
+                    Quick Guide
                   </button>
                 </div>
                 <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -1108,31 +1144,35 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">First-Run Guided Setup</h1>
+                <h1 className="kd-title">Quick Guide</h1>
                 <p className="kd-subtitle">
-                  Runs the real host probe. Steps marked Preview are not performed yet.
+                  Five-step setup covering folder safety, live GPU Auto-Detect, clean-room title selection, Preflight lights, and deck modes.
                 </p>
               </div>
             </div>
-            <SetupWizardPanel
-              shaderCount={shaderInventory.totalShaders}
-              hostProbeSummary={
-                hostProbe
-                  ? `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.cpu_logical_cores} logical cores · state folder ${
-                      hostProbe.state_dir_writable ? 'writable' : 'not writable'
-                    } · cache and saves ${hostProbe.cache_save_isolated ? 'kept apart' : 'overlap'}`
-                  : null
-              }
-              hardwareLabel={
-                hardwareTier === 'nvidia-rtx'
-                  ? 'NVIDIA RTX · DLSS/Reflex'
-                  : hardwareTier === 'amd-rdna'
-                    ? 'AMD Radeon RDNA · FSR 3.1'
-                    : 'Intel Arc · FSR'
-              }
-              onRunHostProbe={runRealHostProbe}
-              onComplete={() => {
+            <QuickGuidePanel
+              variant="page"
+              isLiveDesktop={isLiveDesktop}
+              paused={hiddenPaused || launchState === 'hidden-gaming'}
+              hostProbe={hostProbe}
+              currentSettings={{ profile: activeProfile, overrides: settingsOverrides }}
+              touchedSettings={touchedSettings}
+              hardwareTier={hardwareTier}
+              titleExe={titleExe}
+              preflightVerdict={preflight.verdict}
+              preflightChecks={preflight.checks}
+              onRunProbe={runProbeAndRecord}
+              onApplyAutoDetect={applyAutoDetectResult}
+              onPickTitle={handlePickTitle}
+              onRunPreflight={runRealHostProbe}
+              onOpenPreflightTab={() => setActiveTab('preflight')}
+              onOpenAllSettingsTab={() => setActiveTab('profiles')}
+              onOpenCompactPlay={() => {
                 setDeckMode('compact');
+                setActiveTab('deck');
+              }}
+              onOpenPitWall={() => {
+                setDeckMode('pitwall');
                 setActiveTab('deck');
               }}
             />
@@ -1184,13 +1224,7 @@ export function App() {
                   setHardwareChangedNotice(false);
                 }
               }}
-              onApply={(result) => {
-                setHardwareTier(result.vendor);
-                setActiveProfile(result.state.profile);
-                void persistTuningProfile(result.state.profile);
-                setSettingsOverrides(result.state.overrides);
-                setTouchedSettings(result.touched);
-              }}
+              onApply={(result) => applyAutoDetectResult(result)}
             />
             <ProfilesPanel
               activeProfile={activeProfile}
@@ -1261,6 +1295,36 @@ export function App() {
           </section>
         )}
       </main>
+
+      {showWelcomeGuide && (
+        <QuickGuidePanel
+          variant="modal"
+          isLiveDesktop={isLiveDesktop}
+          paused={hiddenPaused || launchState === 'hidden-gaming'}
+          hostProbe={hostProbe}
+          currentSettings={{ profile: activeProfile, overrides: settingsOverrides }}
+          touchedSettings={touchedSettings}
+          hardwareTier={hardwareTier}
+          titleExe={titleExe}
+          preflightVerdict={preflight.verdict}
+          preflightChecks={preflight.checks}
+          onRunProbe={runProbeAndRecord}
+          onApplyAutoDetect={applyAutoDetectResult}
+          onPickTitle={handlePickTitle}
+          onRunPreflight={runRealHostProbe}
+          onOpenPreflightTab={() => setActiveTab('preflight')}
+          onOpenAllSettingsTab={() => setActiveTab('profiles')}
+          onOpenCompactPlay={() => {
+            setDeckMode('compact');
+            setActiveTab('deck');
+          }}
+          onOpenPitWall={() => {
+            setDeckMode('pitwall');
+            setActiveTab('deck');
+          }}
+          onDismiss={dismissWelcomeGuide}
+        />
+      )}
     </div>
   );
 }
