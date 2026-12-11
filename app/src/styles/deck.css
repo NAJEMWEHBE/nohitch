@@ -740,9 +740,13 @@ select {
     linear-gradient(0deg, var(--kd-asphalt-700) 0%, var(--kd-asphalt-950) 60%);
 }
 
+/*
+ * The panel on the Runtime's grid: --kd-ov-columns characters wide (its widest row), with the
+ * same margin all round (the Runtime's: two thirds of a character).
+ */
 .kd-ov-panel {
   position: absolute;
-  padding: 6px 8px;
+  padding: calc(2ch / 3);
   background-color: rgba(11, 12, 13, 0.55);
   outline: 1px solid rgba(232, 234, 236, 0.18);
   font-family: Consolas, 'Cascadia Mono', ui-monospace, monospace;
@@ -775,8 +779,15 @@ select {
   transform-origin: bottom right;
 }
 
+.kd-ov-grid {
+  width: calc(var(--kd-ov-columns) * 1ch);
+}
+
+/* A row: a label at the left, its value at the right edge, as the Runtime lays them out. */
 .kd-ov-line {
-  white-space: nowrap;
+  display: flex;
+  justify-content: space-between;
+  white-space: pre;
   color: var(--kd-text-hi);
 }
 
@@ -784,13 +795,55 @@ select {
   color: var(--kd-text-mid);
 }
 
-/* A second row under a line (the upscaler's sizes), at the right as the Runtime draws it. */
-.kd-ov-sub {
-  text-align: right;
+.kd-ov-line.is-warn .kd-ov-label {
+  color: var(--kd-kerosene);
 }
 
-.kd-ov-line.is-good .kd-ov-value {
+/* A value on a row of its own (a wrapped value, the upscaler's sizes, the base rate), at the right. */
+.kd-ov-sub {
+  justify-content: flex-end;
+}
+
+/* The head row on the character grid: the rate at twice the size, "fps" and the frame time on its baseline. */
+.kd-ov-head {
+  display: grid;
+  grid-template-columns: repeat(var(--kd-ov-columns), 1ch);
+  align-items: baseline;
+}
+
+.kd-ov-big {
+  font-size: 2em;
+  line-height: 1.15;
+}
+
+.kd-ov-span.is-label {
+  color: var(--kd-text-mid);
+}
+
+.kd-ov-span.is-good,
+.kd-ov-line.is-good .kd-ov-value,
+.kd-ov-line.is-generated .kd-ov-value {
   color: var(--kd-flag-green);
+}
+
+.kd-ov-span.is-warn {
+  color: var(--kd-kerosene);
+}
+
+.kd-ov-span.is-bad {
+  color: var(--kd-flag-red);
+}
+
+.kd-ov-span.is-dim,
+.kd-ov-line.is-dim .kd-ov-value {
+  color: var(--kd-text-low);
+}
+
+/* The level's name for a second after a change, on its band. */
+.kd-ov-title {
+  margin: 0 calc(-2ch / 3);
+  padding: 0 calc(2ch / 3);
+  background-color: rgba(26, 32, 46, 0.9);
 }
 
 .kd-ov-line.is-warn .kd-ov-value {

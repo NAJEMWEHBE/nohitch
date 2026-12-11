@@ -12484,9 +12484,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
-                return Err("a cube sample with texel coordinates or a level query");
-            }
+            let unorm = &texel_coordinates(kind, op, *unorm, ss)?;
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
@@ -14356,6 +14354,23 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// Whether a sample's coordinates are texels of level 0, which the lowering divides by its size
+/// (a D3D12 sampler has no unnormalized mode): by the instruction's `unorm` bit, or by its
+/// immediate sampler's `FORCE_UNNORMALIZED` ([`super::sampler::unnormalized`]). `kind` is the
+/// view's dimension as the lowering numbers it (5 a cube), `op` the DXIL operation (81 a level
+/// query). Refused for a cube, whose direction has no texel form, and for a cube's level query.
+fn texel_coordinates(kind: u32, op: u32, unorm: bool, sampler: &Source) -> Result<bool, Why> {
+    // Limit: a sampler chosen by control flow (`Lower::chosen_samplers`, a phi) or read from the
+    // heap is taken as normalized; its bit 15 is not read.
+    let unorm = unorm
+        || matches!(sampler, Source::Constant(w)
+            if w.len() >= 4 && super::sampler::unnormalized([w[0], w[1], w[2], w[3]]));
+    if kind == 5 && (unorm || op == 81) {
+        return Err("a cube sample with texel coordinates or a level query");
+    }
+    Ok(unorm)
+}
+
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
 fn interp_mode(kind: Barycentric) -> Option<u8> {
@@ -14767,5 +14782,60 @@ mod shadow_lowering_tests {
         })
         .expect("image_sample_c_lz with a16 and multi-channel dmask must lower");
         assert_eq!(a16_multi.sample_cmp_extracts, vec![0, 0]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lowering's number for a 2D view and a cube (`Lower::image`), and the DXIL
+    /// operations of a sample at a level and of a level query.
+    const TWO_D: u32 = 2;
+    const CUBE: u32 = 5;
+    const SAMPLE_LEVEL: u32 = 62;
+    const LEVEL_QUERY: u32 = 81;
+
+    /// Clamp to the last texel on x, y and z, bilinear, a mip range; with word 0 bit 15
+    /// (`FORCE_UNNORMALIZED`) when `texels`.
+    fn immediate(texels: bool) -> Source {
+        Source::Constant(vec![0x92 | if texels { 0x8000 } else { 0 }, 0x00c0_0000, 0x1850_0000, 0])
+    }
+
+    #[test]
+    fn an_immediate_sampler_with_bit_15_makes_texel_coordinates() {
+        assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &immediate(true)), Ok(true));
+    }
+
+    #[test]
+    fn an_immediate_sampler_without_bit_15_keeps_normalized_coordinates() {
+        assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &immediate(false)), Ok(false));
+        // A sampler of fewer than four words is not read.
+        assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &Source::Constant(vec![0x8000])), Ok(false));
+    }
+
+    #[test]
+    fn the_instructions_unorm_bit_makes_texel_coordinates_whatever_the_sampler() {
+        assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, true, &immediate(false)), Ok(true));
+        assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, true, &immediate(true)), Ok(true));
+    }
+
+    #[test]
+    fn a_cube_sample_with_a_bit_15_immediate_sampler_is_refused() {
+        assert!(texel_coordinates(CUBE, SAMPLE_LEVEL, false, &immediate(true)).is_err());
+    }
+
+    #[test]
+    fn a_cube_sample_with_texel_coordinates_or_a_level_query_is_refused_and_a_plain_one_is_not() {
+        assert!(texel_coordinates(CUBE, SAMPLE_LEVEL, true, &immediate(false)).is_err());
+        assert!(texel_coordinates(CUBE, LEVEL_QUERY, false, &immediate(false)).is_err());
+        assert_eq!(texel_coordinates(CUBE, SAMPLE_LEVEL, false, &immediate(false)), Ok(false));
+    }
+
+    #[test]
+    fn a_sampler_chosen_by_control_flow_keeps_normalized_coordinates() {
+        // A documented limit: each constant's bit 15 is not read.
+        let chosen = Source::Phi { block: 0, args: vec![immediate(true), immediate(true)] };
+        assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &chosen), Ok(false));
     }
 }
