@@ -101,13 +101,25 @@ export const RECONSTRUCTED_Q_SHAPE = /\b(?:g_mem|g_frame|gctx|gbuf|xmem|tex|desc
 export const HOOK_EXCLUDED_DIRS = [
   'apps/larp',
   'crates/larp-game',
-  'crates/larp-hle',
 ];
-// - Specific hook-coupled files inside `crates/larp-gpu` omitted from that scan:
+// - Specific hook-coupled files inside `crates/larp-gpu` and `crates/larp-hle` omitted from that scan:
 export const HOOK_EXCLUDED_GPU_FILES = new Set([
   'crates/larp-gpu/src/bufobj.rs',
   'crates/larp-gpu/src/wcheap.rs',
 ]);
+export const HOOK_EXCLUDED_HLE_FILES = new Set([
+  'crates/larp-hle/src/mouselook.rs',
+  'crates/larp-hle/src/rainrange.rs',
+]);
+// - Crates with no hooks at all, scanned whole:
+export const PLAIN_CRATES = [
+  'larp-core',
+  'larp-formats',
+  'larp-loader',
+  'larp-pe',
+  'larp-pipeline',
+  'larp-tracy',
+];
 
 function walk(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -160,6 +172,8 @@ const NON_HOOK_CLEAN = [
   ...walk(path.join(ROOT, 'crates', 'larp-gpu'), ['.rs', '.hlsl', '.h']).filter(
     (f) => !HOOK_EXCLUDED_GPU_FILES.has(rel(f))
   ),
+  ...walk(path.join(ROOT, 'crates', 'larp-hle'), ['.rs']).filter((f) => !HOOK_EXCLUDED_HLE_FILES.has(rel(f))),
+  ...PLAIN_CRATES.flatMap((c) => walk(path.join(ROOT, 'crates', c), ['.rs'])),
   ...DOCS_AND_UI,
 ];
 
@@ -178,7 +192,11 @@ test('the deny list is loaded and the scan sees code, larp-gpu, docs, site and a
   // Non-hook clean scope includes larp-gpu files outside the explicit hook exclusions.
   assert.ok(NON_HOOK_CLEAN.some((f) => rel(f) === 'crates/larp-gpu/src/barriers.rs'));
   assert.ok(NON_HOOK_CLEAN.some((f) => rel(f) === 'crates/larp-gpu/src/texevents.rs'));
-  for (const excluded of HOOK_EXCLUDED_GPU_FILES) {
+  assert.ok(NON_HOOK_CLEAN.some((f) => rel(f) === 'crates/larp-hle/src/modules/dstorage.rs'));
+  for (const c of PLAIN_CRATES) {
+    assert.ok(NON_HOOK_CLEAN.some((f) => rel(f).startsWith(`crates/${c}/`)), `crates/${c} must be scanned`);
+  }
+  for (const excluded of [...HOOK_EXCLUDED_GPU_FILES, ...HOOK_EXCLUDED_HLE_FILES]) {
     assert.ok(!NON_HOOK_CLEAN.some((f) => rel(f) === excluded), `${excluded} must stay excluded`);
   }
   for (const dir of HOOK_EXCLUDED_DIRS) {
