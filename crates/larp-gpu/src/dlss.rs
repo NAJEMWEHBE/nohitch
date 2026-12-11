@@ -157,6 +157,23 @@ pub fn ask_scale(scale: f64) {
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
 }
 
+/// The title's samplers' global mip bias (an `f32`), as an address; 0
+/// where it is not known for the build.
+static MIP_BIAS_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's samplers' global mip bias is at `address` (the build's hook
+/// table): said with what DLSS is fed (`crate::dlssevidence`).
+pub fn mip_bias_at(address: usize) {
+    MIP_BIAS_AT.store(address, Relaxed);
+}
+
+/// The title's samplers' global mip bias now, where it is known and read.
+fn title_mip_bias() -> Option<f32> {
+    let at = MIP_BIAS_AT.load(Relaxed);
+    let mut bytes = [0u8; 4];
+    (at != 0 && crate::host::read_title(at as *const u8, &mut bytes)).then(|| f32::from_le_bytes(bytes))
+}
+
 /// The title's frame reset is hooked ([`resetting`] is called from it) and
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {
@@ -684,7 +701,7 @@ pub(crate) fn overlay_figures() -> Option<(String, [u32; 2], [u32; 2])> {
     }
 }
 
-fn preset_name(preset: u32) -> String {
+pub(crate) fn preset_name(preset: u32) -> String {
     match preset {
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
@@ -1026,6 +1043,20 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     FFX_OK
 }
 
+/// The jitter phase count answered on a DLSS context: 8 times the ratio of
+/// pixel areas, rounded up. NVIDIA gives it as the least (DLSS Programming
+/// Guide 3.7.1.1, "Minimum Phase Count": Quality 18, Balanced 24,
+/// Performance 32, Ultra Performance 72), and AMD's FSR document's table
+/// rounds it up too (`ceil(8 * n^2)`); FSR's own code
+/// (`ffxFsr3UpscalerGetJitterPhaseCount`) cuts it down, which at the seen
+/// 1712 for 2560 gave 17, below NVIDIA's 17.89. The ratio is taken in
+/// doubles and a hair under a whole number is that number, so an exact
+/// ratio (2560 for 1280: 32) is not rounded past it.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    let ratio = f64::from(display) / f64::from(render.max(1));
+    (8.0 * ratio * ratio - 1e-6).ceil().max(1.0) as i32
+}
+
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
 fn halton(index: i32, base: i32) -> f32 {
     let (mut f, mut result) = (1.0f32, 0.0f32);
@@ -1072,8 +1103,8 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phase_count(render, display);
+            crate::dlssevidence::phases_answered(count);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1087,11 +1118,13 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
                 return FFX_PARAMETER;
             }
             let i = index.rem_euclid(count) + 1;
+            let (hx, hy) = (halton(i, 2) - 0.5, halton(i, 3) - 0.5);
             // SAFETY: the title's out pointers.
             unsafe {
-                x.write(halton(i, 2) - 0.5);
-                y.write(halton(i, 3) - 0.5);
+                x.write(hx);
+                y.write(hy);
             }
+            crate::dlssevidence::jitter_answered(hx, hy);
             FFX_OK
         }
         QUERY_GPU_MEMORY => {
@@ -1555,7 +1588,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let (reactive, composition) = (resource(0xD8), resource(0x108));
+    let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let mut jitter = title_jitter;
     if ctx.fsr.is_none()
         && let Some(ngx) = NGX.get()
     {
@@ -1628,8 +1663,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
+    // Evidence (`crate::dlssevidence`): the jitter of the evaluation before
+    // this one, and whether this one's motion vectors are read.
+    let jitter_before = crate::dlssevidence::jitter_before(title_jitter);
+    let capture = crate::dlssevidence::capture_now();
     crate::list::with_state(title_list, |list, state| {
         ran = true;
+        if capture {
+            // Before DLSS reads them (`input` takes them to its layout).
+            crate::dlssevidence::capture_vectors(
+                list,
+                vectors,
+                render,
+                mv_scale(scale, &ngx.feed),
+                (jitter_before, title_jitter),
+                feature_flags(ctx.flags, false, &ngx.feed) & DLSS_MV_JITTERED != 0,
+            );
+        }
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -1696,6 +1746,41 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let vectors_scale = mv_scale(scale, &ngx.feed);
+        {
+            use crate::dlssevidence::{Exposure, Fed, ThisFrame};
+            let quality = perf_quality(feature.render[0] as f32 / feature.output[0].max(1) as f32);
+            let mut source = Exposure::of(ctx.flags & FFX_AUTO_EXPOSURE != 0, exposure.is_some(), ngx.feed.auto_exposure);
+            if feature.auto_exposure && !source.auto() {
+                // A feature made with it at an earlier dispatch keeps it.
+                source = Exposure::AutoKept;
+            }
+            crate::dlssevidence::evaluated(
+                Fed {
+                    render,
+                    output: upscale,
+                    feature_render: feature.render,
+                    perf_quality: quality,
+                    preset: preset_for(quality, ngx.preset),
+                    jitter_factor: ngx.feed.jitter_sign,
+                    phases: crate::dlssevidence::phases(),
+                    mv_scale_title: scale,
+                    mv_scale_passed: vectors_scale,
+                    flags: feature_flags(ctx.flags, feature.auto_exposure, &ngx.feed),
+                    exposure: source,
+                    resets_passed: ngx.feed.title_resets,
+                    reactive: !reactive.is_null(),
+                    composition: !composition.is_null(),
+                    sharpen: crate::sharpen::strength(),
+                    mip_bias: title_mip_bias(),
+                },
+                ThisFrame {
+                    jitter_title: title_jitter,
+                    jitter_passed: jitter,
+                    pre_exposure,
+                    reset: reset_passed(reset, &ngx.feed),
+                },
+            );
+        }
         let result = {
             let _held = lock();
             map.set_resource(c"Color", color);
@@ -1952,6 +2037,25 @@ mod mapping_tests {
         }
         let modes: std::collections::BTreeSet<i32> = PRESET_HINTS.iter().map(|(_, m)| *m).collect();
         assert_eq!(modes.len(), 6, "each mode hinted once");
+    }
+
+    #[test]
+    fn the_phase_count_reaches_nvidias_minimum() {
+        // DLSS Programming Guide 3.7.1.1: "Total Phases = Base Phase Count *
+        // (Target Resolution / Render Resolution) ^ 2", base 8, as a
+        // minimum (its table: Quality 18, Balanced 24, Performance 32,
+        // Ultra Performance 72, DLAA 8). The seen run, 1712 for 2560:
+        // 8 * 1.4953^2 = 17.89, so at least 18 phases, not 17.
+        assert_eq!(jitter_phase_count(1712, 2560), 18, "the seen Quality run");
+        assert_eq!(jitter_phase_count(2560, 2560), 8, "DLAA");
+        assert_eq!(jitter_phase_count(1280, 2560), 32, "Performance");
+        assert_eq!(jitter_phase_count(1280, 3840), 72, "Ultra Performance");
+        assert_eq!(jitter_phase_count(1920, 2880), 18, "Quality, exactly 1.5");
+        // Never below the area ratio's 8 times.
+        for render in (640..=2560).step_by(16) {
+            let ratio = 2560.0 / render as f64;
+            assert!(f64::from(jitter_phase_count(render, 2560)) >= 8.0 * ratio * ratio - 1e-3, "{render}");
+        }
     }
 
     #[test]
