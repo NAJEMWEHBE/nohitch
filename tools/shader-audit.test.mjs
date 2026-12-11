@@ -9,6 +9,34 @@ import { auditShadersDir } from './shader-audit.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_SHADERS = path.resolve(__dirname, '..', 'shaders', 'replace');
 
+// A small RGB9E5 pack written for these tests (no title code): three biased channels, each
+// declared `precise`, packed with the shared-exponent shifts and a 9-bit mask.
+function rgb9e5Shader(mask) {
+  return [
+    '[numthreads(1, 1, 1)]',
+    'void main(uint3 id : SV_DispatchThreadID)',
+    '{',
+    '    float e = float(id.x) + 15.0f;',
+    '    precise float pr = e + 1.0f;',
+    '    precise float pg = e + 2.0f;',
+    '    precise float pb = e + 3.0f;',
+    `    uint packed = (asuint(pb) << 18u) | ((asuint(pg) & ${mask}) << 9u) | (asuint(pr) & ${mask});`,
+    '}',
+    '',
+  ].join('\n');
+}
+
+function auditOne(name, text) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-shader-audit-'));
+  try {
+    fs.writeFileSync(path.join(tmp, name), text);
+    return auditShadersDir(tmp);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+test('passes on the real shaders/replace inventory', () => {
   const report = auditShadersDir(REAL_SHADERS);
   assert.equal(report.ok, true);
   assert.equal(report.precisionFaults, 0);
@@ -20,28 +48,28 @@ const REAL_SHADERS = path.resolve(__dirname, '..', 'shaders', 'replace');
   );
 });
 
-  try {
-        }
-      })
-    const report = auditShadersDir(tmp);
-    assert.equal(report.ok, false);
-    assert.equal(report.precisionFaults, 1);
-    assert.ok(report.items[0].unguardedRgb9e5Lines >= 3);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+test('control: an RGB9E5 pack whose biased channels are all precise is verified', () => {
+  const report = auditOne('0000000000000001.compute.hlsl', rgb9e5Shader('511u'));
+  assert.equal(report.ok, true);
+  assert.equal(report.precisionFaults, 0);
+  assert.equal(report.items[0].hasRgb9e5, true);
+  assert.equal(report.items[0].precisionGuardStatus, 'verified');
 });
 
-  try {
-        }
-      }
-    }
-    const report = auditShadersDir(tmp);
-    assert.equal(report.ok, false);
-    assert.equal(report.precisionFaults, 1);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+test('known-bad control: fails when the 3 RGB9E5 channel lines lose precise', () => {
+  const broken = rgb9e5Shader('511u').replace(/\bprecise\s+/g, '');
+  const report = auditOne('0000000000000002.compute.hlsl', broken);
+  assert.equal(report.ok, false);
+  assert.equal(report.precisionFaults, 1);
+  assert.ok(report.items[0].unguardedRgb9e5Lines >= 3);
+});
+
+test('known-bad control: fails when one channel of a 510u-mask pack loses precise', () => {
+  const broken = rgb9e5Shader('510u').replace('precise float pg', 'float pg');
+  const report = auditOne('0000000000000003.compute.hlsl', broken);
+  assert.equal(report.ok, false);
+  assert.equal(report.precisionFaults, 1);
+  assert.equal(report.items[0].unguardedRgb9e5Lines, 1);
 });
 
 test('known-bad control: fails when an embedded RootSignature or orphan .views exists', () => {
