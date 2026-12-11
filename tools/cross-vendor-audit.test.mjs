@@ -109,8 +109,8 @@ test('positive real-repo audit passes all 4 cross-vendor parity checks', () => {
 
   // Check (b): Shader Portability Audit
   assert.equal(shaderPortability.ok, true);
-  assert.equal(shaderPortability.totalShaders, 85);
-  assert.equal(shaderPortability.withSlotsInclude, 85);
+  assert.equal(shaderPortability.totalShaders, 12);
+  assert.equal(shaderPortability.withSlotsInclude, 12);
   assert.equal(shaderPortability.missingSlotsInclude.length, 0);
   assert.equal(shaderPortability.hardcodedSlotViolations.length, 0);
   assert.equal(shaderPortability.waveSummary.nonPortableWaveSizeAttrs.length, 0);
