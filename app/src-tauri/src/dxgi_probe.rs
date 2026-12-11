@@ -78,6 +78,8 @@ pub struct HardwareProbe {
     pub disk_space_status: DiskSpaceStatus,
     pub state_dir: String,
     pub probe_mode: String,
+    /// Total physical system RAM in MiB (`GlobalMemoryStatusEx`); 0 when unknown.
+    pub total_ram_mb: u64,
 }
 
 /// Maps a PCI vendor ID to NoHitch's canonical hardware profile family.
@@ -216,6 +218,20 @@ pub fn probe_hardware() -> HardwareProbe {
     probe_hardware_for_dir(&root)
 }
 
+/// Total physical system RAM in MiB (`GlobalMemoryStatusEx` `ullTotalPhys`); 0 when the
+/// query fails or on non-Windows targets.
+pub fn query_total_ram_mb() -> u64 {
+    #[cfg(windows)]
+    {
+        win32_dxgi::query_total_ram_mb()
+    }
+
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// Probes host hardware and checks free disk space on the volume containing `state_root`.
 pub fn probe_hardware_for_dir(state_root: &Path) -> HardwareProbe {
     #[cfg(windows)]
@@ -250,6 +266,7 @@ fn fallback_probe(state_root: &Path, free_disk_gb: Option<f64>) -> HardwareProbe
         disk_space_status: disk_status,
         state_dir: state_root.to_string_lossy().into_owned(),
         probe_mode: "fallback".to_string(),
+        total_ram_mb: query_total_ram_mb(),
     }
 }
 
@@ -484,6 +501,35 @@ mod win32_dxgi {
             lp_total_number_of_bytes: *mut u64,
             lp_total_number_of_free_bytes: *mut u64,
         ) -> i32;
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    /// `MEMORYSTATUSEX` (sysinfoapi.h).
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    pub(super) fn query_total_ram_mb() -> u64 {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            ..MemoryStatusEx::default()
+        };
+        // SAFETY: `status` is a correctly sized, writable MEMORYSTATUSEX with dwLength set.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok == 0 {
+            return 0;
+        }
+        status.ull_total_phys / (1024 * 1024)
     }
 
     #[link(name = "user32")]
@@ -813,6 +859,7 @@ mod win32_dxgi {
             disk_space_status,
             state_dir: state_root.to_string_lossy().into_owned(),
             probe_mode: "real_dxgi".to_string(),
+            total_ram_mb: query_total_ram_mb(),
         }
     }
 
@@ -822,6 +869,8 @@ mod win32_dxgi {
         assert_eq!(std::mem::size_of::<D3d12FeatureDataOptions5>(), 12);
         assert_eq!(std::mem::size_of::<D3d12FeatureDataShaderModel>(), 4);
         assert_eq!(std::mem::size_of::<DevModeW>(), 220);
+        assert_eq!(std::mem::size_of::<MemoryStatusEx>(), 64);
+        assert_eq!(core::mem::offset_of!(MemoryStatusEx, ull_total_phys), 8);
 
         assert_eq!(
             core::mem::offset_of!(D3d12FeatureDataOptions, resource_binding_tier),
@@ -948,5 +997,25 @@ mod tests {
             assert_ne!(probe.vendor_id, 0);
             assert!(probe.free_disk_gb >= 0.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_nonzero_total_system_ram() {
+        let ram_mb = query_total_ram_mb();
+        assert!(ram_mb > 0, "GlobalMemoryStatusEx returned no RAM");
+        // Physical RAM in MiB: at least 512 MiB and below 64 TiB on any real Windows PC.
+        assert!((512..64 * 1024 * 1024).contains(&ram_mb));
+        let probe = probe_hardware();
+        assert!(probe.total_ram_mb > 0);
+        let fallback = fallback_probe(Path::new("."), None);
+        assert_eq!(fallback.total_ram_mb, ram_mb);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_reports_zero_total_system_ram() {
+        assert_eq!(query_total_ram_mb(), 0);
+        assert_eq!(fallback_probe(Path::new("."), None).total_ram_mb, 0);
     }
 }

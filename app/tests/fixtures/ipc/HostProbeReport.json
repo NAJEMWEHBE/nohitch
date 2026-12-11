@@ -22,6 +22,7 @@
   "free_disk_gb": 250.5,
   "disk_space_status": "sufficient",
   "probe_mode": "real_dxgi",
+  "total_ram_mb": 16384,
   "hardware": {
     "adapter_name": "Example GPU",
     "vendor_id": 4318,
@@ -35,6 +36,7 @@
     "free_disk_gb": 250.5,
     "disk_space_status": "sufficient",
     "state_dir": "D:\\NoHitchState",
-    "probe_mode": "real_dxgi"
+    "probe_mode": "real_dxgi",
+    "total_ram_mb": 16384
   }
 }
