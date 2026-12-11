@@ -12047,6 +12047,29 @@ impl Plots {
     }
 }
 
+/// The frame line's heavy work, per frame of the `frames` it covers: the
+/// textures drains read and detiled for submissions (`drain`: uploads,
+/// bytes, wall microseconds, `crate::texevents::drain_work`), and the draws
+/// and dispatches that stood for their pipeline on the title's threads
+/// (`stood`: stands, microseconds, pipelines made there,
+/// `crate::pipeline::title_stood`). The two kinds of frames that held a
+/// world's first minute in one run: a submission preparing for up to 2 s,
+/// and the title's threads standing seconds between submissions.
+fn heavy_work(frames: f64, drain: [u64; 3], stood: [u64; 3]) -> String {
+    let frames = frames.max(1.0);
+    let per = |n: u64| n as f64 / frames;
+    format!(
+        "heavy work per frame: textures detiled for submissions {:.1} ({:.1} MB, {:.1} ms), draws and dispatches \
+         waiting for their pipeline {:.1} ({:.1} ms, {:.1} made on title threads)",
+        per(drain[0]),
+        per(drain[1]) / 1e6,
+        per(drain[2]) / 1e3,
+        per(stood[0]),
+        per(stood[1]) / 1e3,
+        per(stood[2]),
+    )
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -12165,6 +12188,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let heavy = heavy_work(frames, crate::texevents::drain_work(), crate::pipeline::title_stood());
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -12416,7 +12440,7 @@ impl Meter {
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
+                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {heavy}",
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
@@ -13934,7 +13958,8 @@ mod present_tests {
     fn the_frame_line_says_the_heavy_work_per_frame() {
         let text = heavy_work(2.0, [10, 40_000_000, 1_500_000], [6, 900_000, 4]);
         assert!(text.contains("textures detiled for submissions 5.0 (20.0 MB, 750.0 ms)"), "{text}");
-        assert!(text.contains("draws and dispatches waiting for their pipeline 3.0 (450.0 ms, 2.0 made on title threads)"), "{text}");
+        let stood = "draws and dispatches waiting for their pipeline 3.0 (450.0 ms, 2.0 made on title threads)";
+        assert!(text.contains(stood), "{text}");
         // No frame counted: per frame is the count itself, never a division by 0.
         let none = heavy_work(0.0, [1, 0, 0], [0; 3]);
         assert!(none.contains("textures detiled for submissions 1.0 (0.0 MB, 0.0 ms)"), "{none}");

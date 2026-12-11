@@ -934,6 +934,7 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
         add(DEFERRED, 1);
+        drained(1, f.total);
     }
     #[cfg(feature = "diagnostics")]
     late.hosted.read_for_copy(late.address, &late.shape, _missing);
@@ -953,6 +954,67 @@ fn read_late(late: &Late, by_drain: bool) {
                 }
             }
         });
+    }
+}
+
+/// Since the frame line last took them ([`drain_work`]), in every build:
+/// uploads whose bytes a drain read and detiled (the texture thread had not
+/// reached them, or they were over the upload bound), their bytes, and the
+/// microseconds the drains spent at those reads (wall time on the
+/// submitting thread, with the kept threads helping, [`spread`]).
+static AT_DRAIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `textures` uploads of `bytes` read and detiled by a drain.
+fn drained(textures: u64, bytes: u64) {
+    AT_DRAIN[0].fetch_add(textures, Relaxed);
+    AT_DRAIN[1].fetch_add(bytes, Relaxed);
+}
+
+/// A drain's reads took `us` microseconds.
+fn drain_took(us: u64) {
+    AT_DRAIN[2].fetch_add(us, Relaxed);
+}
+
+/// The frame line's figures of the drains' reads since it last took them:
+/// uploads, bytes, microseconds ([`AT_DRAIN`]).
+pub(crate) fn drain_work() -> [u64; 3] {
+    std::array::from_fn(|i| AT_DRAIN[i].swap(0, Relaxed))
+}
+
+/// Runs `read` on each of `items`, spread over the threads kept for the
+/// refreshes (`crate::shadow::wide_run`) and this one, and returns when
+/// all are done. The reads of a drain have nothing to do with one another
+/// (each its own upload: its texture, its cut of upload memory, its state),
+/// and one after the other on the submitting thread they were the
+/// submission's preparing: at a world's start the texture thread is
+/// behind by hundreds of textures and the drain read the rest alone (one
+/// run: frames of 350 to 940 ms "preparing", a submission preparing for
+/// 2 s with no wait noted). What is read and copied is the same; only the
+/// threads that read it change. A read that panics panics here, after the
+/// others have run: an unwind through a kept thread would leave this call
+/// waiting for its job for ever.
+fn spread<T: Send + 'static>(items: Vec<T>, read: fn(&T)) {
+    type Failure = Box<dyn std::any::Any + Send>;
+    let failed: Arc<Mutex<Option<Failure>>> = Arc::new(Mutex::new(None));
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = items
+        .into_iter()
+        .map(|item| {
+            let failed = failed.clone();
+            Box::new(move || {
+                let _noted = crate::stall::doing(crate::stall::Doing::TextureDrain, 0);
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&item))) {
+                    let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
+                    if failed.is_none() {
+                        *failed = Some(e);
+                    }
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    crate::shadow::wide_run(jobs);
+    let failure = failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(e) = failure {
+        std::panic::resume_unwind(e);
     }
 }
 
@@ -3633,13 +3695,18 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    // The reads are spread over the kept threads ([`spread`]), and noted
+    // for the stall report while they last.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        if !unread.is_empty() {
+            let reading = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::TextureDrain, unread.len() as u64);
+            spread(unread, |late| read_late(late, true));
+            drain_took(reading.elapsed().as_micros() as u64);
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
