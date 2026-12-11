@@ -23,7 +23,7 @@ import {
   listBuiltinPresets as defaultListBuiltinPresets,
   validateProfile as defaultValidateProfile,
 } from './profile-cli.mjs';
-import { recommendHardwareProfile as defaultRecommendHardwareProfile } from './autoTune.mjs';
+import { PROFILE_DATA, recommendHardwareProfile as defaultRecommendHardwareProfile } from './autoTune.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(__dirname, '..');
@@ -753,12 +753,24 @@ export function auditVendorClampingMatrix(options = {}) {
 
             if (refreshHz === 59.94) {
               invariantCounts.rational5994Checks += 1;
-              if (rec.targetFps === 59 || rec.targetFps !== 60 || rec.frameGenEnabled) {
+              // 59.94 Hz counts as 60, never 59: VRR off targets 60, otherwise the VRR headroom under it.
+              const fixed = recommendFn({
+                vendor,
+                gpuName: REPRESENTATIVE_GPUS[vendor],
+                vramGb,
+                ramGb,
+                logicalCores,
+                displayHz: refreshHz,
+                dxrTier: 1.1,
+                vrr: 'no',
+              });
+              const capped = 60 - PROFILE_DATA.thresholds.vrrCapHeadroomFps;
+              if (fixed.targetFps !== 60 || rec.targetFps !== capped || fixed.frameGenEnabled || rec.frameGenEnabled) {
                 violations.push({
                   source: 'autoTune',
                   case: label,
                   rule: 'refresh-5994-never-truncated-59',
-                  detail: `59.94 Hz expected non-truncated targetFps=60 and frameGenEnabled=false but got targetFps=${rec.targetFps}, frameGen=${rec.frameGenEnabled}`,
+                  detail: `59.94 Hz expected targetFps=60 with VRR off and ${capped} otherwise, without Frame Gen, but got ${fixed.targetFps} (frameGen=${fixed.frameGenEnabled}) and ${rec.targetFps} (frameGen=${rec.frameGenEnabled})`,
                 });
               }
             }

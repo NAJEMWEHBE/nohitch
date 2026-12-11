@@ -58,20 +58,28 @@
     "minValidDisplayHz": 24,
     "dxrTierRtClass": 1.1,
     "upscalerQualityMinVramGb": 12,
+    "upscalerQualityScalePercent": { "Native AA": 100, "Quality": 67, "Balanced": 58, "Performance": 50 },
     "vramShieldMaxVramGb": 10,
     "vramShieldMiB": 512,
     "intelConservativeShieldMaxVramGb": 8,
     "intelConservativeShieldMiB": 768,
-    "frameGenMinDisplayHz": 100,
     "highRefreshMinHz": 100,
-    "highRefreshFpsCapLargeVram": 120,
-    "highRefreshFpsCapSmallVram": 90,
+    "vrrCapHeadroomFps": 3,
+    "vrrCapFormulaMinHz": 240,
+    "vrrCapFormulaConstant": 3600,
+    "frameGenMultiplier": 2,
+    "frameGenMinBaseFps": 60,
     "lowRamMaxGb": 16,
     "lowCommitReserveGb": 6,
     "standardCommitReserveGb": 4,
     "lowRamCompileWorkersMax": 4,
-    "compileWorkers": { "factor": 0.5, "min": 2, "max": 12 },
-    "subrenderWorkers": { "divisor": 2, "min": 5, "max": 8 }
+    "compileWorkers": { "coreFraction": 0.75, "coresKeptFree": 2, "min": 1, "max": 24 },
+    "subrenderWorkers": [
+      { "maxLogicalCores": 8, "workers": 5 },
+      { "maxLogicalCores": 12, "workers": 6 },
+      { "maxLogicalCores": 16, "workers": 7 },
+      { "workers": 8 }
+    ]
   },
   "defaults": { "ramGb": 16, "logicalCores": 4, "displayHz": 60, "vramGb": 0, "dxrTier": 0 },
   "presentModes": {
@@ -79,10 +87,11 @@
     "vrr-tearing-qpc": "Flip model with ALLOW_TEARING on a VRR display, frames paced by the monotonic QPC clock",
     "flip-discard-vsync": "Flip-discard swap chain locked to vsync"
   },
+  "dred": { "mode": "off", "costPercentMin": 2, "costPercentMax": 5 },
   "fallback": {
     "upscalerMode": "Native (no vendor upscaler)",
     "presentMode": "flip-discard-vsync",
-    "targetFps": 30,
+    "targetFps": 60,
     "vramShieldMiB": 512,
     "descriptorHeapMode": "standard-1M"
   }

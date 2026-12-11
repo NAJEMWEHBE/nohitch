@@ -341,6 +341,18 @@ test('known-bad control: catches Intel-with-DLSS, 16 GB RAM worker cap > 2, and 
   assert.ok(result.violations.some((v) => v.rule === 'refresh-5994-never-truncated-59'));
 });
 
+test('59.94 Hz: the display rate with VRR off and 3 under it otherwise, each checked', () => {
+  const rules = (result) => result.violations.filter((v) => v.rule === 'refresh-5994-never-truncated-59');
+  assert.equal(rules(auditVendorClampingMatrix()).length, 0);
+
+  const planted = (vrr, fps) => (hw) => {
+    const rec = recommendHardwareProfile(hw);
+    return hw.displayHz === 59.94 && hw.vrr === vrr ? { ...rec, targetFps: fps } : rec;
+  };
+  assert.ok(rules(auditVendorClampingMatrix({ recommendHardwareProfile: planted('no', 59) })).length > 0);
+  assert.ok(rules(auditVendorClampingMatrix({ recommendHardwareProfile: planted(undefined, 60) })).length > 0);
+});
+
 test('CLI end-to-end: --json, human report, failing --root, and argument errors', () => {
   const jsonRun = spawnSync(process.execPath, [CLI_PATH, '--json', '--root', REPO_ROOT], {
     encoding: 'utf8',
