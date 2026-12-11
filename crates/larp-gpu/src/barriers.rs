@@ -523,6 +523,7 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     if barriers.is_empty() {
         return;
     }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
@@ -1130,6 +1131,7 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     #[cfg(feature = "diagnostics")]
     {
         let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
@@ -1319,6 +1321,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
@@ -1332,6 +1335,26 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
     record(&list.cast()?, &[FULL], &[]);
+    Ok(())
+}
+
+/// Global barrier ordering overlapping inline buffer copies (`CopyBufferRegion`
+/// write-after-write between runs of `copy_runs`).
+pub(crate) const INLINE_COPY_BETWEEN: Global =
+    Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST] };
+
+/// Global barrier making inline buffer copies visible to all subsequent GPU work
+/// on the graphics queue (matches [`Wait::CopyAfter`]).
+pub(crate) const INLINE_COPY_AFTER: Global =
+    Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+
+/// Records enhanced global barriers `globals` into `list`, a command list of
+/// ours (nothing for an empty slice).
+pub(crate) fn global_on(list: &ID3D12GraphicsCommandList, globals: &[Global]) -> windows::core::Result<()> {
+    if globals.is_empty() {
+        return Ok(());
+    }
+    record(&list.cast()?, globals, &[]);
     Ok(())
 }
 
@@ -2352,5 +2375,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn inline_copy_enhanced_barriers_are_valid_and_order_subsequent_work() {
+        // Between overlapping copy runs: COPY -> COPY, COPY_DEST -> COPY_DEST.
+        assert_eq!(INLINE_COPY_BETWEEN.sync, [SYNC_COPY, SYNC_COPY]);
+        assert_eq!(INLINE_COPY_BETWEEN.access, [ACCESS_COPY_DEST, ACCESS_COPY_DEST]);
+        assert!(INLINE_COPY_BETWEEN.known());
+        assert!(INLINE_COPY_BETWEEN.global_takes());
+
+        // After inline copies: COPY -> ALL, COPY_DEST -> COMMON (matches Wait::CopyAfter).
+        assert_eq!(INLINE_COPY_AFTER.sync, [SYNC_COPY, SYNC_ALL]);
+        assert_eq!(INLINE_COPY_AFTER.access, [ACCESS_COPY_DEST, ACCESS_COMMON]);
+        assert!(INLINE_COPY_AFTER.known());
+        assert!(INLINE_COPY_AFTER.global_takes());
+        assert!(INLINE_COPY_AFTER.orders_indirect());
+        assert_eq!(INLINE_COPY_AFTER, Wait::CopyAfter.global());
     }
 }

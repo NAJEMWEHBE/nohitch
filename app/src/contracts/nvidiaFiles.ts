@@ -9,6 +9,8 @@
  * mirror its constants (`tests/frameGeneration.test.ts` checks they match).
  */
 
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
+
 export const STREAMLINE_VERSION = '2.14.16';
 export const STREAMLINE_ZIP_URL =
   'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip';
@@ -48,27 +50,25 @@ export function downloadSizeText(bytes: number): string {
  * @param frameGenCard the card can run DLSS Frame Generation (RTX 40 or 50); an older RTX
  *   card gains only the DLSS upscaler from the files, and the text says so.
  */
-export function describeNvidiaFiles(status: NvidiaFilesStatus | null, frameGenCard = true): string {
-  const source = `NVIDIA's own release (Streamline ${STREAMLINE_VERSION}, ${downloadSizeText(STREAMLINE_ZIP_BYTES)}, under NVIDIA's licence)`;
+export function describeNvidiaFiles(
+  status: NvidiaFilesStatus | null,
+  frameGenCard = true,
+  t: TranslateFn = defaultTranslate
+): string {
+  const size = downloadSizeText(STREAMLINE_ZIP_BYTES);
   if (frameGenCard) {
     if (status?.ready) {
-      return `NVIDIA's files are ready (Streamline ${STREAMLINE_VERSION}): DLSS Frame Generation and the DLSS upscaler can run on this card.`;
+      return t('nvidiaFiles.readyFg', { version: STREAMLINE_VERSION });
     }
-    return (
-      `DLSS Frame Generation and the DLSS upscaler need NVIDIA's files, which NoHitch may not ship: the Deck can ` +
-      `download them from ${source}. Until then, FSR upscales and FSR Frame Generation is used.`
-    );
+    return t('nvidiaFiles.missingFg', { version: STREAMLINE_VERSION, size });
   }
   if (status?.ready) {
-    return `NVIDIA's files are ready (Streamline ${STREAMLINE_VERSION}): the DLSS upscaler can run on this card. DLSS Frame Generation needs an RTX 40 or 50 card, so any frame generation here is FSR's.`;
+    return t('nvidiaFiles.readyUpscalerOnly', { version: STREAMLINE_VERSION });
   }
-  return (
-    `On this card NVIDIA's files bring the DLSS upscaler only: DLSS Frame Generation needs an RTX 40 or 50 card, so ` +
-    `any frame generation here stays FSR's. The Deck can download the files from ${source}. Until then, FSR upscales.`
-  );
+  return t('nvidiaFiles.missingUpscalerOnly', { version: STREAMLINE_VERSION, size });
 }
 
 /** The download key's label: it names what the files bring this card. */
-export function nvidiaFilesButton(frameGenCard: boolean): string {
-  return frameGenCard ? 'Get NVIDIA frame generation files' : 'Get NVIDIA DLSS upscaler files';
+export function nvidiaFilesButton(frameGenCard: boolean, t: TranslateFn = defaultTranslate): string {
+  return frameGenCard ? t('nvidiaFiles.buttonFg') : t('nvidiaFiles.buttonUpscaler');
 }

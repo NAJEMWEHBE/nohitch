@@ -17,6 +17,7 @@ import {
   type SheetRow,
 } from '../contracts/setupSheet';
 import type { HardwareVendor } from '../contracts/telemetry';
+import { useI18n } from '../i18n/context';
 import {
   NVIDIA_LICENCE_URL,
   STREAMLINE_VERSION,
@@ -43,35 +44,41 @@ function NvidiaFilesBox(props: {
   onDownload: () => void;
   onCancel: () => void;
 }) {
+  const { t } = useI18n();
   const size = downloadSizeText(STREAMLINE_ZIP_BYTES);
   return (
-    <div className="kd-subtitle" role="group" aria-label="NVIDIA's files" style={{ marginBottom: 12 }}>
-      <div>{describeNvidiaFiles(props.status, props.frameGenCard)}</div>
+    <div className="kd-subtitle" role="group" aria-label={t('nvidiaFiles.ariaLabel')} style={{ marginBottom: 12 }}>
+      <div>{describeNvidiaFiles(props.status, props.frameGenCard, t)}</div>
       {!props.status?.ready && props.phase === 'idle' && (
         <button type="button" className="kd-key" style={{ marginTop: 8 }} onClick={props.onAsk}>
-          {nvidiaFilesButton(props.frameGenCard)} ({size})
+          {nvidiaFilesButton(props.frameGenCard, t)} (<bdi dir="ltr">{size}</bdi>)
         </button>
       )}
       {props.phase === 'confirm' && (
         <div style={{ marginTop: 8 }}>
           <div>
-            Download {size} from NVIDIA's own GitHub release (Streamline {STREAMLINE_VERSION})? The files come under{' '}
+            {t('nvidiaFiles.confirmBeforeLink', { size, version: STREAMLINE_VERSION })}
             <a href={NVIDIA_LICENCE_URL} target="_blank" rel="noreferrer">
-              NVIDIA's licence
+              {t('nvidiaFiles.confirmLicenceLink')}
             </a>
-            , are checked against a pinned SHA-256, and stay on this PC.
+            {t('nvidiaFiles.confirmAfterLink')}
           </div>
-          <button type="button" className="kd-key" style={{ marginTop: 8, marginRight: 8 }} onClick={props.onDownload}>
-            Download {size}
+          <button
+            type="button"
+            className="kd-key"
+            style={{ marginTop: 8, marginInlineEnd: 8 }}
+            onClick={props.onDownload}
+          >
+            {t('nvidiaFiles.downloadButton', { size })}
           </button>
           <button type="button" className="kd-key is-muted" style={{ marginTop: 8 }} onClick={props.onCancel}>
-            Cancel
+            {t('nvidiaFiles.cancelButton')}
           </button>
         </div>
       )}
       {props.phase === 'downloading' && (
         <div role="status" style={{ marginTop: 8 }}>
-          Downloading {size} from NVIDIA…
+          {t('nvidiaFiles.downloading', { size })}
         </div>
       )}
       {props.error && (
@@ -82,18 +89,6 @@ function NvidiaFilesBox(props: {
     </div>
   );
 }
-
-const BIAS_CHOICES: ReadonlyArray<[AutoDetectBias, string]> = [
-  ['performance', 'Performance'],
-  ['balanced', 'Balanced'],
-  ['quality', 'Quality'],
-];
-
-const VRR_CHOICES: ReadonlyArray<[VrrAnswer, string]> = [
-  ['yes', 'Yes'],
-  ['no', 'No'],
-  ['unsure', 'Not sure'],
-];
 
 export interface SetupSheetViewProps {
   hardwareSummary: string;
@@ -144,29 +139,43 @@ function Detents<T extends string>({
 
 /** The setup sheet itself: current against recommended, one row per launch setting. */
 export function SetupSheetView(p: SetupSheetViewProps) {
+  const { t } = useI18n();
   const tickedCount = p.ticked.length;
+
+  const biasChoices: ReadonlyArray<[AutoDetectBias, string]> = [
+    ['performance', t('autoDetect.bias.performance')],
+    ['balanced', t('autoDetect.bias.balanced')],
+    ['quality', t('autoDetect.bias.quality')],
+  ];
+
+  const vrrChoices: ReadonlyArray<[VrrAnswer, string]> = [
+    ['yes', t('autoDetect.vrr.yes')],
+    ['no', t('autoDetect.vrr.no')],
+    ['unsure', t('autoDetect.vrr.unsure')],
+  ];
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div>
-        <span className="kd-label">Detected</span>
+        <span className="kd-label">{t('autoDetect.detectedLabel')}</span>
         <div style={{ fontWeight: 600, marginTop: 4 }}>{p.hardwareSummary}</div>
       </div>
 
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 24 }}>
-        <Detents label="Aim for" choices={BIAS_CHOICES} value={p.bias} onPick={p.onBias} />
-        <Detents label="Is G-SYNC or FreeSync on for this display?" choices={VRR_CHOICES} value={p.vrr} onPick={p.onVrr} />
+        <Detents label={t('autoDetect.aimForLabel')} choices={biasChoices} value={p.bias} onPick={p.onBias} />
+        <Detents label={t('autoDetect.vrrQuestion')} choices={vrrChoices} value={p.vrr} onPick={p.onVrr} />
       </div>
 
       <div style={{ overflowX: 'auto' }}>
         <table className="kd-table">
           <thead>
             <tr>
-              <th scope="col">Setting</th>
-              <th scope="col">Now</th>
-              <th scope="col">Recommended</th>
-              <th scope="col">Why</th>
-              <th scope="col">Basis</th>
-              <th scope="col">Use</th>
+              <th scope="col">{t('autoDetect.colSetting')}</th>
+              <th scope="col">{t('autoDetect.colNow')}</th>
+              <th scope="col">{t('autoDetect.colRecommended')}</th>
+              <th scope="col">{t('autoDetect.colWhy')}</th>
+              <th scope="col">{t('autoDetect.colBasis')}</th>
+              <th scope="col">{t('autoDetect.colUse')}</th>
             </tr>
           </thead>
           <tbody>
@@ -179,7 +188,7 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                     {row.now}
                     {row.userSet && (
                       <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--kd-kerosene)', marginTop: 2 }}>
-                        You set this
+                        {t('autoDetect.youSetThis')}
                       </div>
                     )}
                     {row.forced && (
@@ -192,7 +201,7 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                     {row.recommended}
                     {row.id === 'target-fps' && !row.same && p.vrr === 'unsure' && p.vrrMatters !== false && (
                       <div style={{ fontSize: 12, fontWeight: 400, color: 'var(--kd-text-mid)', marginTop: 2 }}>
-                        Answer the G-SYNC or FreeSync question first
+                        {t('autoDetect.answerVrrFirst')}
                       </div>
                     )}
                   </td>
@@ -209,22 +218,22 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                       }}
                       title={
                         row.certainty === 'certain'
-                          ? 'From a hard fact about this hardware'
-                          : 'A rule of thumb: try it and adjust'
+                          ? t('autoDetect.certaintyCertainTitle')
+                          : t('autoDetect.certaintyEstimateTitle')
                       }
                     >
-                      {row.certainty === 'certain' ? 'Certain' : 'Estimate'}
+                      {row.certainty === 'certain' ? t('autoDetect.certaintyCertain') : t('autoDetect.certaintyEstimate')}
                     </span>
                   </td>
                   <td>
                     {row.same ? (
-                      <span style={{ fontSize: 12, color: 'var(--kd-text-mid)' }}>Already set</span>
+                      <span style={{ fontSize: 12, color: 'var(--kd-text-mid)' }}>{t('autoDetect.alreadySet')}</span>
                     ) : (
                       <button
                         type="button"
                         role="switch"
                         aria-checked={on}
-                        aria-label={`Use the recommended ${row.label}`}
+                        aria-label={t('autoDetect.useRecommendedAria', { label: row.label })}
                         className={`kd-rocker ${on ? 'is-on' : ''}`}
                         disabled={row.forced !== null}
                         title={row.forced ?? undefined}
@@ -243,20 +252,20 @@ export function SetupSheetView(p: SetupSheetViewProps) {
 
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 12 }}>
         <button type="button" className="kd-key" disabled={tickedCount === 0} onClick={p.onApply}>
-          {`Apply ${tickedCount} ticked`}
+          {t('autoDetect.applyTicked', { count: tickedCount })}
         </button>
         <button type="button" className="kd-key is-muted" onClick={p.onKeep}>
-          Keep my settings
+          {t('autoDetect.keepMySettings')}
         </button>
         <span className="kd-subtitle" style={{ margin: 0 }}>
-          Only ticked rows change. The rest stay as you have them.
+          {t('autoDetect.onlyTickedNote')}
         </span>
       </div>
 
       {p.notWired.length > 0 && (
         <div>
-          <span className="kd-label">Not sent yet: advised, but the Runtime has no setting for these</span>
-          <ul className="kd-subtitle" style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+          <span className="kd-label">{t('autoDetect.notSentYetHeading')}</span>
+          <ul className="kd-subtitle" style={{ margin: '6px 0 0', paddingInlineStart: 18 }}>
             {p.notWired.map((line) => (
               <li key={line}>{line}</li>
             ))}
@@ -288,6 +297,7 @@ type Phase = 'idle' | 'detecting' | 'sheet';
 
 /** Auto-Detect: reads the hardware, proposes a setup, and applies only the ticked rows. */
 export function AutoDetectPanel(props: AutoDetectPanelProps) {
+  const { t } = useI18n();
   const [phase, setPhase] = useState<Phase>('idle');
   const [probe, setProbe] = useState<AutoDetectProbe | null>(null);
   const [bias, setBias] = useState<AutoDetectBias>('balanced');
@@ -302,12 +312,12 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   const nvidiaFrameGenFiles = nvidia?.ready === true;
 
   const rec = useMemo(
-    () => recommendForHost(probe, { bias, vrr, nvidiaFrameGenFiles }),
-    [probe, bias, vrr, nvidiaFrameGenFiles]
+    () => recommendForHost(probe, { bias, vrr, nvidiaFrameGenFiles, t }),
+    [probe, bias, vrr, nvidiaFrameGenFiles, t]
   );
   const rows = useMemo(
-    () => buildSetupSheet(props.current, rec, props.touched, props.vendor),
-    [props.current, rec, props.touched, props.vendor]
+    () => buildSetupSheet(props.current, rec, props.touched, props.vendor, t),
+    [props.current, rec, props.touched, props.vendor, t]
   );
 
   // Settings changed in All Settings while the sheet is open: untick what the user just set by
@@ -320,8 +330,16 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     if (phase !== 'sheet') return;
     const prevRows = seenRows.current ?? rows;
     const opts = { vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(probe, bias) };
-    setTicked((t) =>
-      reconcileTicks(rows, t, seenTouched.current, props.touched, prevRows, picks.filter((p) => t.includes(p)), opts)
+    setTicked((currentTicked) =>
+      reconcileTicks(
+        rows,
+        currentTicked,
+        seenTouched.current,
+        props.touched,
+        prevRows,
+        picks.filter((p) => currentTicked.includes(p)),
+        opts
+      )
     );
     seenTouched.current = props.touched;
     seenRows.current = rows;
@@ -344,10 +362,10 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
       setProbe(found);
       setNvidia(files);
       props.onDetected(found);
-      const next = recommendForHost(found, { bias, vrr, nvidiaFrameGenFiles: files?.ready === true });
+      const next = recommendForHost(found, { bias, vrr, nvidiaFrameGenFiles: files?.ready === true, t });
       setPicks([]);
       setTicked(
-        defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+        defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor, t), {
           vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(found, bias),
         })
       );
@@ -367,10 +385,10 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   const reaim = (nextBias: AutoDetectBias, nextVrr: VrrAnswer) => {
     setBias(nextBias);
     setVrr(nextVrr);
-    const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr, nvidiaFrameGenFiles });
+    const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr, nvidiaFrameGenFiles, t });
     setPicks([]);
     setTicked(
-      defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+      defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor, t), {
         vrrAnswered: nextVrr !== 'unsure' || !vrrChangesTarget(probe, nextBias),
       })
     );
@@ -384,15 +402,15 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     try {
       const status = await props.getNvidiaFiles();
       setNvidia(status);
-      const next = recommendForHost(probe, { bias, vrr, nvidiaFrameGenFiles: status.ready });
+      const next = recommendForHost(probe, { bias, vrr, nvidiaFrameGenFiles: status.ready, t });
       setPicks([]);
       setTicked(
-        defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+        defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor, t), {
           vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(probe, bias),
         })
       );
     } catch (err) {
-      setNvidiaError(`NVIDIA's files were not installed: ${err instanceof Error ? err.message : String(err)}`);
+      setNvidiaError(t('nvidiaFiles.installError', { error: err instanceof Error ? err.message : String(err) }));
     } finally {
       setNvidiaPhase('idle');
     }
@@ -402,15 +420,16 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     <div className="kd-panel">
       <div className="kd-panel-head">
         <div>
-          <h2 className="kd-panel-title">Auto-Detect</h2>
-          <div className="kd-subtitle">
-            Reads this PC's graphics card, memory, processor and display, then proposes a setup with a reason for
-            every value. Nothing changes until you press Apply.
-          </div>
+          <h2 className="kd-panel-title">{t('autoDetect.title')}</h2>
+          <div className="kd-subtitle">{t('autoDetect.subtitle')}</div>
         </div>
         {phase !== 'sheet' && (
           <button type="button" className="kd-key" disabled={phase === 'detecting'} onClick={() => void detect()}>
-            {phase === 'detecting' ? 'Detecting…' : resultLine ? 'Detect again' : 'Detect my hardware'}
+            {phase === 'detecting'
+              ? t('autoDetect.detecting')
+              : resultLine
+                ? t('autoDetect.detectAgain')
+                : t('autoDetect.detectMyHardware')}
           </button>
         )}
       </div>
@@ -441,8 +460,8 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
                 // A pick no longer ticked (unticked by an edit in All Settings) is no pick.
                 const livePicks = picks.filter((p) => ticked.includes(p));
                 setPicks(turningOn ? [...livePicks, id] : livePicks.filter((p) => p !== id));
-                setTicked((t) =>
-                  toggleTick(rows, t, id, livePicks, { vrrAnswered: vrr !== 'unsure' || !vrrMatters })
+                setTicked((currentTicked) =>
+                  toggleTick(rows, currentTicked, id, livePicks, { vrrAnswered: vrr !== 'unsure' || !vrrMatters })
                 );
               }}
               onBias={(b) => reaim(b, vrr)}
@@ -453,14 +472,15 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
                   rec,
                   reconcileTicks(rows, ticked, props.touched, props.touched),
                   props.touched,
-                  props.vendor
+                  props.vendor,
+                  t
                 );
                 props.onApply(result);
                 setResultLine(result.summary);
                 setPhase('idle');
               }}
               onKeep={() => {
-                setResultLine('Kept your settings. Nothing changed.');
+                setResultLine(t('autoDetect.keptSettings'));
                 setPhase('idle');
               }}
             />
