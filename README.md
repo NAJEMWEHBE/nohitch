@@ -36,7 +36,7 @@ Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.c
 
 | Download | Best For |
 | :--- | :--- |
-| **[`NoHitch-1.1.0-win64.zip`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.zip)** | **Most users** — portable bundle (Control Deck `.exe`, Runtime `.exe`, `SDL3.dll` for DualShock 4 and DualSense pads, DirectX 12 Agility SDK `D3D12\`, compiled `.dxil` shaders, checksums). It has no `tools\` folder: the Node.js tools below need a GitHub clone. |
+| **[`NoHitch-1.1.0-win64.zip`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.zip)** | **Most users** — portable bundle (Control Deck `.exe`, Runtime `.exe`, DirectX 12 Agility SDK `D3D12\`, compiled `.dxil` shaders, checksums). It has no `tools\` folder: the Node.js tools below need a GitHub clone. |
 | **[`NoHitch-Control-Deck.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/NoHitch-Control-Deck.exe)** | Control Deck on its own |
 | **[`nohitch-runtime.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/nohitch-runtime.exe)** | Runtime CLI on its own |
 | **[`NoHitch-1.1.0-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.sha256.txt)** | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
@@ -187,7 +187,7 @@ NoHitch borrows working habits from these open-source graphics and compatibility
 
 ## Third-Party Components
 
-- **[SDL](https://www.libsdl.org/)** (Simple DirectMedia Layer) 3 by Sam Lantinga and contributors, zlib licence: the release zip ships the official `SDL3.dll` (Windows x64) beside `nohitch-runtime.exe`, which loads it to read DualShock 4 and DualSense pads. Its licence is in the zip as `licenses/SDL3-LICENSE.txt`; the pinned version and SHA-256 are in `.github/workflows/release.yml`.
+- **[SDL](https://www.libsdl.org/)** (Simple DirectMedia Layer) 3 by Sam Lantinga and contributors, zlib licence. `nohitch-runtime.exe` loads `SDL3.dll` from its own folder to read DualShock 4 and DualSense pads. Release zips after 1.1.0 ship the official Windows x64 `SDL3.dll` there, with its licence as `licenses/SDL3-LICENSE.txt`; the pinned version and SHA-256 are in `.github/workflows/release.yml`.
 
 ---
 
