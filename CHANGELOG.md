@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Removed
+
+- Store add-ons can no longer be marked as owned: `LARP_OWNED` is gone and no add-on licence is ever valid offline. The game's own licence is unchanged.
+
 ## [1.1.0] - 2026-12-11
 
 ### Fixed
