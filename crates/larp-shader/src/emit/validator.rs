@@ -123,14 +123,13 @@ impl Validator {
             return Some(p.into());
         }
         let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
+        let versions: Vec<PathBuf> = std::fs::read_dir(&kits)
             .ok()?
             .filter_map(Result::ok)
             .map(|e| e.path().join(r"x64\dxil.dll"))
             .filter(|p| p.exists())
             .collect();
-        versions.sort();
-        versions.pop()
+        newest(versions)
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
@@ -187,7 +186,11 @@ impl Validator {
             let mut status = 0;
             let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
                 method(result, 3);
-            get_status(result, &mut status);
+            let hr = get_status(result, &mut status);
+            if hr < 0 {
+                release(result);
+                return Err(format!("GetStatus failed: {hr:#x}"));
+            }
             let mut text = String::new();
             if status < 0 {
                 let mut errors: Object = std::ptr::null_mut();
@@ -217,5 +220,74 @@ impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+/// The `dxil.dll` of the newest SDK: `<kits>\<version>\x64\dxil.dll`.
+/// Compared by the version's numbers: as text, 10.0.9600 would beat
+/// 10.0.22621.
+fn newest(versions: Vec<PathBuf>) -> Option<PathBuf> {
+    let number = |p: &PathBuf| -> Vec<u32> {
+        p.ancestors()
+            .nth(2)
+            .and_then(|v| v.file_name())
+            .map(|v| v.to_string_lossy().split('.').map(|n| n.parse().unwrap_or(0)).collect())
+            .unwrap_or_default()
+    };
+    versions.into_iter().max_by_key(number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_sdk_is_by_version_number() {
+        let kits = PathBuf::from(r"C:\kits\bin");
+        let dll = |v: &str| kits.join(v).join(r"x64\dxil.dll");
+        let found = newest(vec![dll("10.0.22621.0"), dll("10.0.9600.0"), dll("10.0.19041.0")]);
+        assert_eq!(found, Some(dll("10.0.22621.0")));
+    }
+
+    #[repr(C)]
+    struct Vtable {
+        qi: unsafe extern "system" fn(Object) -> u32,
+        add_ref: unsafe extern "system" fn(Object) -> u32,
+        release: unsafe extern "system" fn(Object) -> u32,
+        call: usize,
+    }
+
+    unsafe extern "system" fn no_ref(_: Object) -> u32 {
+        0
+    }
+
+    // GetStatus that fails without writing the status.
+    unsafe extern "system" fn failed_status(_: Object, _: *mut Hresult) -> Hresult {
+        0x8000_4005_u32 as i32 // E_FAIL
+    }
+
+    unsafe extern "system" fn validated(_: Object, _: *mut Blob, _: u32, out: *mut Object) -> Hresult {
+        let table = Box::leak(Box::new(Vtable {
+            qi: no_ref,
+            add_ref: no_ref,
+            release: no_ref,
+            call: failed_status as usize,
+        }));
+        // SAFETY: `validate` passes room for the result.
+        unsafe { *out = Box::into_raw(Box::new(table as *const Vtable)).cast() };
+        0
+    }
+
+    #[test]
+    fn failed_get_status_is_an_error() {
+        let table = Box::leak(Box::new(Vtable {
+            qi: no_ref,
+            add_ref: no_ref,
+            release: no_ref,
+            call: validated as usize,
+        }));
+        let object: Object = Box::into_raw(Box::new(table as *const Vtable)).cast();
+        let mut validator = Validator { object };
+        assert!(validator.validate(&mut [0u8; 4]).is_err());
     }
 }
