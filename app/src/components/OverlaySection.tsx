@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { Fragment, useId } from 'react';
 import {
   OVERLAY_ITEMS,
   OVERLAY_LEVELS,
@@ -63,14 +63,20 @@ export function OverlayPreview({
                   <SampleGraph />
                 </div>
               ) : (
-                <div
-                  key={l.id}
-                  className={`kd-ov-line is-${l.tone}`}
-                  title={l.onlyWhile ? onlyWhileNote(l.id) : undefined}
-                  aria-describedby={l.onlyWhile ? `${noteId}-${l.id}` : undefined}
-                >
-                  <span className="kd-ov-label">{l.label}</span> <span className="kd-ov-value">{l.value}</span>
-                </div>
+                <Fragment key={l.id}>
+                  <div
+                    className={`kd-ov-line is-${l.tone}`}
+                    title={l.onlyWhile ? onlyWhileNote(l.id) : undefined}
+                    aria-describedby={l.onlyWhile ? `${noteId}-${l.id}` : undefined}
+                  >
+                    <span className="kd-ov-label">{l.label}</span> <span className="kd-ov-value">{l.value}</span>
+                  </div>
+                  {l.sub && (
+                    <div className="kd-ov-line kd-ov-sub">
+                      <span className="kd-ov-value">{l.sub}</span>
+                    </div>
+                  )}
+                </Fragment>
               )
             )}
           </div>

@@ -294,6 +294,8 @@ export interface OverlayLine {
   /** Sample figure for the preview (the Runtime draws its live one). Empty for the graph. */
   value: string;
   tone: OverlayTone;
+  /** A second row under the line, as the Runtime draws the upscaler's sizes. */
+  sub?: string;
   /** Drawn only part of the time (the Deck's note: `overlay.item.<id>.onlyWhile`). */
   onlyWhile?: true;
 }
@@ -301,15 +303,17 @@ export interface OverlayLine {
 /** Sample frame times (ms) for the preview's graph, relative to the target frame time. */
 export const OVERLAY_SAMPLE_GRAPH = [1, 0.97, 1.02, 0.99, 1.04, 0.98, 1.01, 1.36, 1.05, 0.98, 1, 0.97, 1.03, 0.99, 1, 1.02];
 
-/** The FPS line's text: with frame generation on, the shown and the base FPS. */
-export function fpsLineValue(shownFps: number, frameGen: boolean): string {
-  return frameGen ? `${shownFps} · ${Math.round(shownFps / 2)} base ×2 FG` : String(shownFps);
+/** The FPS line's text: with `base`, the shown FPS and the base FPS (the Runtime's "72 base ×2 FG"). */
+export function fpsLineValue(shownFps: number, base: boolean): string {
+  return base ? `${shownFps} · ${Math.round(shownFps / 2)} base ×2 FG` : String(shownFps);
 }
 
 /**
  * The preview's lines for a choice: the Runtime's order, labels and colours, with sample
- * figures built from the target FPS (the FPS line sits at target, so it shows green).
- * `frameGen`: the launch turns frame generation on (the FPS line then shows the base FPS too).
+ * figures built from the target FPS (the FPS line sits at target, so it shows green). Each
+ * value has the format the Runtime's panel draws (`panel` in its hud.rs).
+ * `frameGen`: the launch turns frame generation on. Its own line then names it, and the FPS line
+ * shows the base FPS too unless the frame generation line is drawn (as in game).
  */
 export function overlayPreviewLines(
   choice: OverlayChoice,
@@ -318,29 +322,40 @@ export function overlayPreviewLines(
 ): OverlayLine[] {
   const fps = targetFps;
   const frameMs = 1000 / targetFps;
+  const low = Math.round(fps * 0.88);
+  const ids = overlayItemsFor(choice);
   const sample: Record<OverlayItemId, string> = {
-    fps: fpsLineValue(fps, frameGen),
+    fps: fpsLineValue(fps, frameGen && !ids.includes('framegen')),
     frametime: `${frameMs.toFixed(1)} ms`,
-    low1: String(Math.round(fps * 0.88)),
+    low1: `${low} fps · 10 s`,
     shaders: '312 left · 46/s',
     graph: '',
-    cpu: `prepare ${(frameMs * 0.25).toFixed(1)} ms · submit ${(frameMs * 0.15).toFixed(1)} ms`,
-    gpu: `${(frameMs * 0.82).toFixed(1)} ms`,
-    draws: '4,812 per frame',
-    pipelines: '1,204 made · 3 waiting · 0 dropped',
-    stall: '41 ms · shader build',
+    cpu: `prep ${(frameMs * 0.25).toFixed(1)} · wait ${(frameMs * 0.15).toFixed(1)} ms`,
+    gpu: `${(frameMs * 0.82).toFixed(1)} ms · 82%`,
+    draws: '4812 per frame',
+    pipelines: '1204 made · 0 wait · 0 drop',
+    stall: '41 ms · shader wait · 12 s ago',
     vram: '6.2 / 9.8 GB',
-    upscaler: 'DLSS Quality · 1707×960 → 2560×1440',
-    framegen: `DLSS · ${Math.round(fps / 2)} → ${fps} fps`,
-    cost: '0.08 ms',
+    upscaler: 'DLSS K · Quality',
+    framegen: frameGen ? `DLSS · ${Math.round(fps / 2)} → ${fps} fps` : 'off',
+    cost: '0.08 ms · GPU 0.05',
   };
-  return overlayItemsFor(choice).map((id) => {
+  // The Runtime's colours where the preview has them: the FPS rule for FPS and the 1% low,
+  // amber for shader building and the last stall.
+  const tone: Partial<Record<OverlayItemId, OverlayTone>> = {
+    fps: fpsTone(fps, targetFps),
+    low1: fpsTone(low, targetFps),
+    shaders: 'warn',
+    stall: 'warn',
+  };
+  return ids.map((id) => {
     const item = OVERLAY_ITEMS.find((i) => i.id === id)!;
     return {
       id,
       label: item.label,
       value: sample[id],
-      tone: id === 'fps' ? fpsTone(fps, targetFps) : 'plain',
+      tone: tone[id] ?? 'plain',
+      ...(id === 'upscaler' ? { sub: '1707x960 → 2560x1440' } : {}),
       ...(item.onlyWhile ? { onlyWhile: true as const } : {}),
     };
   });
