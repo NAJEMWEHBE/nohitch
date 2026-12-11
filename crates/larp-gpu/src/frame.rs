@@ -214,6 +214,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::PresentPacing);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let limit = Duration::from_millis(u64::from(timeout_ms));
@@ -308,7 +309,7 @@ pub(crate) extern "system" fn statistics(_: This, _token: u64, _kinds: u32, coun
 // --- The high-resolution clock and sleeper -------------------------------
 
 /// The performance counter's ticks per second (fixed at boot).
-fn qpc_frequency() -> u64 {
+pub(crate) fn qpc_frequency() -> u64 {
     static FREQUENCY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *FREQUENCY.get_or_init(|| {
         let mut f = 0i64;

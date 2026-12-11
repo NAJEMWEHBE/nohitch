@@ -7,6 +7,12 @@
  * - Barlow Semi Condensed (300, 400, 600, 700), via @fontsource/barlow-semi-condensed.
  *   Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow).
  *   SIL Open Font License, Version 1.1 (OFL-1.1).
+ * - IBM Plex Sans Arabic (arabic subset 400, 500, 600, 700), via @fontsource/ibm-plex-sans-arabic.
+ *   Copyright 2017 IBM Corp. (https://github.com/IBM/plex).
+ *   SIL Open Font License, Version 1.1 (OFL-1.1).
+ * - IBM Plex Sans (cyrillic subset 400, 600, 700), via @fontsource/ibm-plex-sans.
+ *   Copyright 2017 IBM Corp. (https://github.com/IBM/plex).
+ *   SIL Open Font License, Version 1.1 (OFL-1.1).
  *
  * Full licence texts ship in each package's LICENSE file.
  */
@@ -15,3 +21,10 @@
 @import '@fontsource/barlow-semi-condensed/400.css';
 @import '@fontsource/barlow-semi-condensed/600.css';
 @import '@fontsource/barlow-semi-condensed/700.css';
+@import '@fontsource/ibm-plex-sans-arabic/arabic-400.css';
+@import '@fontsource/ibm-plex-sans-arabic/arabic-500.css';
+@import '@fontsource/ibm-plex-sans-arabic/arabic-600.css';
+@import '@fontsource/ibm-plex-sans-arabic/arabic-700.css';
+@import '@fontsource/ibm-plex-sans/cyrillic-400.css';
+@import '@fontsource/ibm-plex-sans/cyrillic-600.css';
+@import '@fontsource/ibm-plex-sans/cyrillic-700.css';

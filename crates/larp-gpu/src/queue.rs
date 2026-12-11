@@ -585,6 +585,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     if lock(&WAITING).is_empty() {
         return;
     }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Submission);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let _one = releasing(by);
     let _in_release = InReleaseHeldGuard::enter();
@@ -894,6 +895,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Submission);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -988,6 +990,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Submission);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
@@ -1028,6 +1031,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::FenceWait);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
@@ -1211,6 +1215,7 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: presents");
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::PresentPacing);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     drain_submit_worker();
