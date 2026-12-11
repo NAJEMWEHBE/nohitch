@@ -1545,13 +1545,22 @@ mod tests {
         let (b, _) = gate.enter(|| 2);
         assert_eq!(gate.busy(), 2);
         let entered = AtomicBool::new(false);
+        // Set once the third has read the count with both slots held: it
+        // waits from then on (a fixed sleep let a late third come after
+        // `drop(a)` and go in without waiting).
+        let asked = AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let (_c, waited) = gate.enter(|| 2);
+                let (_c, waited) = gate.enter(|| {
+                    asked.store(true, Ordering::SeqCst);
+                    2
+                });
                 assert!(waited);
                 entered.store(true, Ordering::SeqCst);
             });
-            std::thread::sleep(Duration::from_millis(150));
+            while !asked.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             assert!(!entered.load(Ordering::SeqCst), "a third entered a gate of two slots");
             drop(a);
         });
@@ -1644,9 +1653,20 @@ mod tests {
         // The count is asked again while waiting: when it grows, a waiter
         // goes in without anyone leaving.
         let slots = AtomicUsize::new(1);
+        // Set once the waiter has read a count of one: it waits from then on.
+        let asked = AtomicBool::new(false);
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| gate.enter(|| slots.load(Ordering::SeqCst)).1);
-            std::thread::sleep(Duration::from_millis(50));
+            let waiter = s.spawn(|| {
+                gate.enter(|| {
+                    let n = slots.load(Ordering::SeqCst);
+                    asked.store(true, Ordering::SeqCst);
+                    n
+                })
+                .1
+            });
+            while !asked.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             slots.store(2, Ordering::SeqCst);
             assert!(waiter.join().unwrap());
         });
