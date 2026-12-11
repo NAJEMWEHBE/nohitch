@@ -51,6 +51,44 @@ select {
   .kd-rail-brand-sub {
     display: none;
   }
+  .kd-topbar {
+    padding: 6px 14px;
+    gap: 8px 10px;
+  }
+  .kd-brand {
+    gap: 6px 8px;
+  }
+  .kd-brand-tag {
+    font-size: 12px;
+  }
+  .kd-topbar-status {
+    gap: 8px 10px;
+  }
+  .kd-topbar .kd-status-item {
+    gap: 6px;
+  }
+  .kd-topbar .kd-detent-btn {
+    padding: 5px 10px;
+  }
+  .kd-topbar .kd-key {
+    padding: 5px 12px;
+  }
+  :lang(ru) .kd-topbar {
+    padding-inline: 12px;
+    gap: 8px 8px;
+  }
+  :lang(ru) .kd-brand-tag {
+    font-size: 11.5px;
+  }
+  :lang(ru) .kd-topbar-status {
+    gap: 6px 8px;
+  }
+  :lang(ru) .kd-topbar .kd-detent-btn {
+    padding: 5px 9px;
+  }
+  :lang(ru) .kd-topbar .kd-key {
+    padding: 5px 10px;
+  }
 }
 
 .kd-topbar {
@@ -458,6 +496,26 @@ select {
   font-size: var(--kd-t-label);
   color: var(--kd-text-low);
   font-variant-numeric: tabular-nums;
+}
+
+.kd-metric-unit {
+  display: inline-block;
+}
+
+:lang(ja) .kd-metric-unit,
+:lang(ko) .kd-metric-unit,
+:lang(zh-CN) .kd-metric-unit,
+:lang(ja) .kd-metric-num > span,
+:lang(ko) .kd-metric-num > span,
+:lang(zh-CN) .kd-metric-num > span {
+  white-space: nowrap;
+  word-break: keep-all;
+}
+
+:lang(ja) .kd-metric-foot,
+:lang(ko) .kd-metric-foot,
+:lang(zh-CN) .kd-metric-foot {
+  word-break: keep-all;
 }
 
 /* Primary 2-column telemetry bay */

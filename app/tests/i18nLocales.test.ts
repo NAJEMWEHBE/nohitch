@@ -48,6 +48,8 @@ const CORE_TRANSLATED_KEYS: readonly TranslationKey[] = [
   'profiles.pageTitle',
   'preflight.pageTitle',
   'stalls.pageTitle',
+  'controls.label',
+  'controls.showAllKeys',
 ];
 
 const SAMPLE_AMD_PROBE: AutoDetectProbe = {
@@ -64,7 +66,7 @@ const SAMPLE_AMD_PROBE: AutoDetectProbe = {
 describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', () => {
   it('registers 10 distinct locale dictionaries matching SUPPORTED_LOCALES', () => {
     expect(SUPPORTED_LOCALES).toHaveLength(10);
-    expect(EN_KEYS).toHaveLength(657);
+    expect(EN_KEYS).toHaveLength(695);
     for (const meta of SUPPORTED_LOCALES) {
       const dict = LOCALE_DICTIONARIES[meta.code];
       expect(dict, `missing dictionary for ${meta.code}`).toBeDefined();
@@ -74,7 +76,7 @@ describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', (
     }
   });
 
-  it('every locale has exact 657/657 keys matching en with 0 missing, 0 extra, and 0 empty', () => {
+  it('every locale has exact 695/695 keys matching en with 0 missing, 0 extra, and 0 empty', () => {
     const enKeySet = new Set<string>(EN_KEYS);
     for (const meta of SUPPORTED_LOCALES) {
       const dict = LOCALE_DICTIONARIES[meta.code];

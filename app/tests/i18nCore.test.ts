@@ -88,6 +88,7 @@ describe('i18n metadata & dictionary', () => {
       'stalls',
       'oscilloscope',
       'settings',
+      'controls',
       'backend',
       'language',
     ]) {
