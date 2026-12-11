@@ -71,4 +71,48 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// Converts this static sampler to a hardware comparison sampler, preserving
+    /// its linear/anisotropic filter bits while setting D3D12 comparison reduction.
+    pub fn with_comparison(mut self) -> Self {
+        self.filter = (self.filter & !0x180) | 0x80;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_comparison_preserves_linear_pcf_and_clears_min_max_reduction() {
+        // MIN/MAG/MIP LINEAR, LESS_EQUAL, FILTER_MODE = 0
+        let lin_mip_lin = StaticSampler::from_words([0x0000_3092, 0x00c0_0000, 0x1850_0000, 0])
+            .with_comparison();
+        assert_eq!(lin_mip_lin.filter, 0x95);
+        assert_eq!(lin_mip_lin.comparison, 4);
+
+        // MIN/MAG LINEAR, MIP POINT (mip = 1 -> bits 26..27 = 1)
+        let lin_mip_pt = StaticSampler::from_words([0x0000_3092, 0x00c0_0000, 0x1450_0000, 0])
+            .with_comparison();
+        assert_eq!(lin_mip_pt.filter, 0x94);
+
+        // ANISOTROPIC (mag=3, min=3 -> bits 20..23 = 0xF)
+        let aniso = StaticSampler::from_words([0x0000_3692, 0x00c0_0000, 0x18f0_0000, 0])
+            .with_comparison();
+        assert_eq!(aniso.filter, 0xd5);
+
+        // FILTER_MODE = 1 (MINIMUM, bits 29..30 = 1 -> 0x100) must NOT become 0x180 (MAXIMUM)
+        let min_mode = StaticSampler::from_words([0x2000_3092, 0x00c0_0000, 0x1850_0000, 0])
+            .with_comparison();
+        assert_eq!(
+            min_mode.filter, 0x95,
+            "comparison sampler must clear MINIMUM/MAXIMUM reduction bits (0x180)"
+        );
+
+        // FILTER_MODE = 2 (MAXIMUM, bits 29..30 = 2 -> 0x180) must become COMPARISON (0x80)
+        let max_mode = StaticSampler::from_words([0x4000_3092, 0x00c0_0000, 0x1850_0000, 0])
+            .with_comparison();
+        assert_eq!(max_mode.filter, 0x95);
+    }
 }
