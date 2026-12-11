@@ -154,7 +154,7 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
     group: 'Graphics & Ray Tracing',
     name: 'Pipeline pre-warm mode',
     impact:
-      'Smart Pre-warm compiles essential compute and Played Set pipelines up front and builds the rest gently in the background; Full Pre-warm compiles every pipeline before play; On-Demand skips pre-warming.',
+      'Smart Pre-warm compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front and builds the rest gently in the background; Full Pre-warm compiles every pipeline before play; On-Demand skips pre-warming.',
     safeDefault: PREWARM_MODE_DEFAULT,
     value: PREWARM_MODE_DEFAULT,
     tag: 'All',

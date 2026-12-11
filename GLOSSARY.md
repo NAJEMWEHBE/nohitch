@@ -33,11 +33,11 @@ The host GPU driver step that turns translated shaders, a **Binding Interface**,
 _Avoid_: Shader compilation (when referring to PSOs), PSO building, shader warmup
 
 **Smart Pre-warm**:
-The **Runtime** startup policy that holds the menu and world load only for essential compute pipelines and the **Played Set** while compiling the remaining tail in the background, paired with optional **Full Pre-warm** and **On-Demand** modes.
+The **Runtime** startup policy that holds the menu and world load only for the **Played Set** (graphics and compute) and drawn quad-mask variants while compiling unplayed compute and graphics pipelines in the background, paired with optional **Full Pre-warm** and **On-Demand** modes.
 _Avoid_: Lazy compile only, partial cache, fast boot hack
 
 **Played Set**:
-The recorded set of graphics and mesh pipeline keys actually drawn in prior sessions (seeded on a first run by a clean-room early-pipeline hash list) that **Smart Pre-warm** prioritizes ahead of unused permutations.
+The recorded set of graphics, mesh, and compute pipeline keys actually drawn or dispatched in prior sessions (seeded on a first run by a clean-room early-pipeline hash list) that **Smart Pre-warm** prioritizes ahead of unused permutations.
 _Avoid_: Hot list, shader whitelist, menu cache
 
 **Pipeline Pack**:
