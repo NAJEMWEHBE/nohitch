@@ -1630,6 +1630,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
     }
     crate::display::note_upscaler_drift((upscale[0], upscale[1]), ctx.fsr.is_some());
+    crate::edges::jitter(jitter, ctx.fsr.is_some());
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
