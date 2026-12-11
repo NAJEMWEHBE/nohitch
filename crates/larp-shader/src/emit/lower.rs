@@ -14305,12 +14305,15 @@ impl<'a> Lower<'a> {
 /// view's dimension as the lowering numbers it (5 a cube), `op` the DXIL operation (81 a level
 /// query). Refused for a cube, whose direction has no texel form, and for a cube's level query.
 fn texel_coordinates(kind: u32, op: u32, unorm: bool, sampler: &Source) -> Result<bool, Why> {
+    // Limit: a sampler chosen by control flow (`Lower::chosen_samplers`, a phi) or read from the
+    // heap is taken as normalized; its bit 15 is not read.
+    let unorm = unorm
+        || matches!(sampler, Source::Constant(w)
+            if w.len() >= 4 && super::sampler::unnormalized([w[0], w[1], w[2], w[3]]));
     if kind == 5 && (unorm || op == 81) {
         return Err("a cube sample with texel coordinates or a level query");
     }
-    Ok(unorm
-        || matches!(sampler, Source::Constant(w)
-            if w.len() >= 4 && super::sampler::unnormalized([w[0], w[1], w[2], w[3]])))
+    Ok(unorm)
 }
 
 /// The DXIL interpolation mode of a kind of barycentrics (none for the

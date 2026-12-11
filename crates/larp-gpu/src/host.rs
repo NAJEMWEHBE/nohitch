@@ -12906,14 +12906,21 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                // Stretched to the window unless `LARP_EDGE_SCALING=none`.
-                Scaling: crate::edges::scaling(),
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // Stretched to the window unless `LARP_EDGE_SCALING=none`, which
+            // falls back to the stretch if DXGI refuses it.
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let mut made = Err(windows::core::Error::empty());
+            for &scaling in crate::edges::scalings() {
+                made = factory.CreateSwapChainForHwnd(queue, hwnd, &DXGI_SWAP_CHAIN_DESC1 { Scaling: scaling, ..desc }, None, None);
+                match &made {
+                    Ok(_) => break,
+                    Err(e) => crate::edges::scaling_refused(scaling, e),
+                }
+            }
+            let swap_chain = made?.cast::<IDXGISwapChain3>()?;
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the

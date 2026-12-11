@@ -555,7 +555,7 @@ pub const EDGE_SWITCHES: [(&str, &str); 3] = [
     (
         "LARP_EDGE_SCALING",
         "none: the swap chain shows its buffers unscaled from the window's top left (DXGI_SCALING_NONE) \
-         instead of stretched to the window.",
+         instead of stretched to the window; stretched as before if DXGI refuses it.",
     ),
     (
         "LARP_EDGE_DPI_AWARE",

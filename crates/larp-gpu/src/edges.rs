@@ -20,7 +20,9 @@
 //!   shows as steps along lit edges, whatever upscales the picture later.
 //! - `LARP_EDGE_SCALING=none`: the swap chain shows its buffers unscaled
 //!   from the window's top left (`DXGI_SCALING_NONE`) instead of stretched
-//!   to the window (`DXGI_SCALING_STRETCH`, DXGI's default).
+//!   to the window (`DXGI_SCALING_STRETCH`, DXGI's default). If DXGI
+//!   refuses a swap chain without scaling, it is made with the stretch,
+//!   said once, and the stretch is kept for the rest of the run.
 //! - `LARP_EDGE_DPI_AWARE=on`: the process declares itself per-monitor DPI
 //!   aware at its start (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`),
 //!   before the title makes its window. A process that declares nothing
@@ -32,7 +34,9 @@
 //! - the title's jitter as the upscaler is handed it (`crate::dlss`
 //!   `dispatch`, for DLSS and FSR alike): one value for [`SAME`] dispatches
 //!   in a row, or a spread under [`NARROW`] pixels on an axis across
-//!   [`WINDOW`] dispatches, is said once. A temporal upscaler given no
+//!   [`WINDOW`] dispatches, is said; said again only after a whole
+//!   [`WINDOW`] of moving jitter (a loading screen's still jitter does not
+//!   use the warning up), at most [`JITTER_SAID`] times. A temporal upscaler given no
 //!   moving jitter has nothing to smooth an edge with: the edge keeps the
 //!   steps of the render size, stretched to the output size.
 //! - the window against the swap chain's buffers ([`present`]): when the
@@ -224,21 +228,34 @@ pub(crate) fn code_filter(filter: u32) -> u32 {
     said_linear(filter, after, "a sampler in a translated program's code", &SAID)
 }
 
-/// The scalings a swap chain is made with, tried in order: under
-/// `LARP_EDGE_SCALING=none` (`unscaled`), none.
-pub fn scalings_for(unscaled: bool, _refused: bool) -> &'static [DXGI_SCALING] {
-    if unscaled { &[DXGI_SCALING_NONE] } else { &[DXGI_SCALING_STRETCH] }
+/// The scalings a swap chain is made with, tried in order: DXGI's stretch;
+/// under `LARP_EDGE_SCALING=none` (`unscaled`), none first, then the
+/// stretch if DXGI refuses none, and the stretch alone once it has
+/// (`refused`).
+pub fn scalings_for(unscaled: bool, refused: bool) -> &'static [DXGI_SCALING] {
+    if unscaled && !refused { &[DXGI_SCALING_NONE, DXGI_SCALING_STRETCH] } else { &[DXGI_SCALING_STRETCH] }
 }
 
-/// The swap chain's scaling: DXGI's stretch, or none under
-/// `LARP_EDGE_SCALING=none`.
-pub(crate) fn scaling() -> windows::Win32::Graphics::Dxgi::DXGI_SCALING {
-    use windows::Win32::Graphics::Dxgi::{DXGI_SCALING_NONE, DXGI_SCALING_STRETCH};
-    if switches().unscaled {
+/// DXGI refused a swap chain without scaling in this run ([`scaling_refused`]).
+static NONE_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// The scalings to make the swap chain with, in order ([`scalings_for`]).
+pub(crate) fn scalings() -> &'static [DXGI_SCALING] {
+    let tried = scalings_for(switches().unscaled, NONE_REFUSED.load(Relaxed));
+    if tried[0] == DXGI_SCALING_NONE {
         tracing::info!("edges: LARP_EDGE_SCALING=none: the swap chain shows its buffers unscaled from the window's top left");
-        DXGI_SCALING_NONE
-    } else {
-        DXGI_SCALING_STRETCH
+    }
+    tried
+}
+
+/// DXGI refused the swap chain with `scaling` (`error`): one without
+/// scaling is not asked again in this run, and that is said once.
+pub(crate) fn scaling_refused(scaling: DXGI_SCALING, error: &windows::core::Error) {
+    if scaling == DXGI_SCALING_NONE && !NONE_REFUSED.swap(true, Relaxed) {
+        tracing::warn!(
+            %error,
+            "edges: LARP_EDGE_SCALING=none: DXGI refused a swap chain without scaling; made with the stretch instead (said once)"
+        );
     }
 }
 
@@ -281,8 +298,13 @@ pub enum Jitter {
     Narrow([f32; 2]),
 }
 
-/// The title's jitter across its upscaler dispatches; finds one finding,
-/// then watches no more.
+/// The most jitter findings said in a run ([`jitter`]).
+pub const JITTER_SAID: u32 = 8;
+
+/// The title's jitter across its upscaler dispatches. After a finding it
+/// finds nothing more until a whole [`WINDOW`] of dispatches has a jitter
+/// that moves (a spread of at least [`NARROW`] on both axes), then watches
+/// again.
 #[derive(Debug, Clone)]
 pub struct JitterWatch {
     last: Option<[u32; 2]>,
@@ -290,6 +312,7 @@ pub struct JitterWatch {
     seen: u32,
     /// Least and most x, least and most y in the current window.
     range: [f32; 4],
+    /// A finding was made, and the jitter has not been seen moving since.
     found: bool,
 }
 
@@ -307,14 +330,11 @@ impl JitterWatch {
     }
 
     /// Takes a dispatch's jitter (x, y in render pixels); a finding at the
-    /// dispatch that makes it, once.
+    /// dispatch that makes it, then none until the jitter was seen moving.
     pub fn see(&mut self, jitter: [f32; 2]) -> Option<Jitter> {
-        if self.found {
-            return None;
-        }
         let bits = jitter.map(f32::to_bits);
         if self.last == Some(bits) {
-            self.same += 1;
+            self.same = self.same.saturating_add(1);
         } else {
             self.last = Some(bits);
             self.same = 1;
@@ -324,6 +344,9 @@ impl JitterWatch {
         self.range = [r[0].min(x), r[1].max(x), r[2].min(y), r[3].max(y)];
         self.seen += 1;
         if self.same >= SAME {
+            if self.found {
+                return None;
+            }
             self.found = true;
             return Some(Jitter::Same(jitter));
         }
@@ -333,9 +356,14 @@ impl JitterWatch {
             self.seen = 0;
             self.range = Self::EMPTY;
             if spread[0] < NARROW || spread[1] < NARROW {
+                if self.found {
+                    return None;
+                }
                 self.found = true;
                 return Some(Jitter::Narrow(spread));
             }
+            // A whole window of moving jitter: watched again.
+            self.found = false;
         }
         None
     }
@@ -345,7 +373,11 @@ impl JitterWatch {
 /// `dispatch`, DLSS or FSR alike).
 pub(crate) fn jitter(jitter: [f32; 2], fsr: bool) {
     static WATCH: Mutex<JitterWatch> = Mutex::new(JitterWatch::new());
+    static TOLD: AtomicU32 = AtomicU32::new(0);
     let found = WATCH.lock().unwrap_or_else(|e| e.into_inner()).see(jitter);
+    if found.is_none() || TOLD.fetch_add(1, Relaxed) >= JITTER_SAID {
+        return;
+    }
     let upscaler = if fsr { "FSR" } else { "DLSS" };
     match found {
         Some(Jitter::Same(j)) => tracing::warn!(
@@ -354,7 +386,8 @@ pub(crate) fn jitter(jitter: [f32; 2], fsr: bool) {
             y = j[1],
             dispatches = SAME,
             "edges: the title's jitter stayed the same across its upscaler dispatches; a temporal upscaler without \
-             moving jitter leaves edges stepped as rendered (said once; a paused picture also does this, so look \
+             moving jitter leaves edges stepped as rendered (said again only after the jitter moved; a paused \
+             picture or a loading screen also does this, so look \
              at what the game showed then; the title's own TAA setting may turn its jitter off)"
         ),
         Some(Jitter::Narrow(s)) => tracing::warn!(
@@ -363,7 +396,7 @@ pub(crate) fn jitter(jitter: [f32; 2], fsr: bool) {
             spread_y = s[1],
             dispatches = WINDOW,
             "edges: the title's jitter spans less than a tenth of a pixel on an axis; a temporal upscaler expects \
-             nearly a whole pixel (said once)"
+             nearly a whole pixel (said again only after the jitter moved)"
         ),
         None => {}
     }

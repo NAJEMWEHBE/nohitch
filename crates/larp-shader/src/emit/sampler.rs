@@ -74,13 +74,21 @@ impl StaticSampler {
     }
 }
 
+/// Word 0's `FORCE_UNNORMALIZED` bit (15). Source: the Linux kernel's public
+/// AMD register header `drivers/gpu/drm/amd/include/asic_reg/gca/gfx_8_0_sh_mask.h`,
+/// `SQ_IMG_SAMP_WORD0__FORCE_UNNORMALIZED_MASK 0x8000` (shift 0xf); the same
+/// field is in `gc_9_0_sh_mask.h`. Not confirmed for gfx10.
+const FORCE_UNNORMALIZED: u32 = 1 << 15;
+
 /// Whether the four sampler words ask for unnormalized coordinates (word 0
-/// bit 15, `FORCE_UNNORMALIZED`): the sampling instruction's coordinates are
+/// bit 15, [`FORCE_UNNORMALIZED`]): the sampling instruction's coordinates are
 /// then in texels of the base level, as with the instruction's own `unorm`
 /// bit. A D3D12 sampler has no such mode, so the translation divides them by
 /// the size of level 0 (`crate::emit::lower`, the sample's coordinates).
+/// Limit: whether the bit also forces the base mip level is not verified;
+/// the sampler's own mip settings are kept.
 pub fn unnormalized(w: [u32; 4]) -> bool {
-    w[0] >> 15 & 1 != 0
+    w[0] & FORCE_UNNORMALIZED != 0
 }
 
 #[cfg(test)]
