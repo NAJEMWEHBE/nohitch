@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Mouse and keyboard work out of the box. Menus ignored clicks because the Runtime turns mouse and keyboard on only when `LARP_MNK_BINDINGS` names a layout file, and none shipped. The zip now carries `bindings.ini` (W A S D to move, the mouse for the camera, clicks on menus, Enter for A, Esc for Menu) next to `nohitch-runtime.exe`, and the Control Deck sends it at launch unless you name your own layout in `LARP_MNK_BINDINGS`. The Deck lists the keys under **Controls**, and the README has the same table.
 
+- The title no longer renders at 4K on a smaller display. Its settings file can hold 3840x2160 on a 2560x1440 display, so every frame paid for 4K and was then shrunk. The Control Deck now sends `LARP_RESOLUTION` as the largest of the title's five sizes that fits your main display, unless you set `LARP_RESOLUTION` yourself.
+
 - PlayStation pads (DualShock 4 and DualSense) work from the release zip: it now ships `SDL3.dll` (official SDL 3.4.22 Windows x64 build, zlib licence in `licenses/SDL3-LICENSE.txt`) beside `nohitch-runtime.exe`. Before, the Runtime found no `SDL3.dll` and read pads through XInput only, which sees neither. `tools/package-nohitch.ps1` takes `-SdlDll` (and `-SdlLicense`) and refuses to package without an x64 `SDL3.dll`; the release workflow downloads the pinned SDL zip and checks its SHA-256 first.
 
 ## [1.1.0] - 2026-12-11
