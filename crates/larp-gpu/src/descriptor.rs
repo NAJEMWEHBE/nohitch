@@ -1054,14 +1054,19 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
-    let _writing = writing(handle);
-    match carried {
-        Some([a, b, c, d, e]) => {
-            // SAFETY: the handle is a view's descriptor slot, 32 bytes.
-            unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
+    {
+        let _writing = writing(handle);
+        match carried {
+            Some([a, b, c, d, e]) => {
+                // SAFETY: the handle is a view's descriptor slot, 32 bytes.
+                unsafe { (handle as *mut [u32; 8]).write_unaligned([VIEW_TAG, i, generation, a, b, c, d, e]) };
+            }
+            // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+            None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
         }
-        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-        None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
+    }
+    if carried.is_some() && handle != 0 {
+        crate::tablefill::written(handle, 32);
     }
 }
 
