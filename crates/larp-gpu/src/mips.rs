@@ -672,8 +672,12 @@ fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
     slot.record = None;
-    slot.generation = slot.generation.wrapping_add(1).max(1);
-    m.free.push_back(index);
+    // A generation past the last would name old handles again: the slot is
+    // retired instead (it keeps the last generation and is never handed out).
+    if let Some(next) = slot.generation.checked_add(1) {
+        slot.generation = next;
+        m.free.push_back(index);
+    }
     crate::texevents::handle_released(handle);
 }
 
@@ -2674,5 +2678,27 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_whose_generation_would_wrap_is_never_handed_out_again() {
+        let mut m = Mips::default();
+        m.slots.push(Slot { generation: u16::MAX, record: None });
+        free(&mut m, handle_of(0, u16::MAX));
+        assert!(m.free.is_empty(), "slot 0 back in the free list: its next generation would name old handles again");
+    }
+
+    #[test]
+    fn a_freed_slot_is_reused_with_a_new_generation() {
+        let mut m = Mips::default();
+        m.slots.push(Slot { generation: 7, record: None });
+        free(&mut m, handle_of(0, 7));
+        assert_eq!(m.free.iter().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(m.slots[0].generation, 8);
     }
 }

@@ -130,6 +130,17 @@ unsafe impl Send for Sparse {}
 // SAFETY: as above.
 unsafe impl Sync for Sparse {}
 
+/// The first and last chunk (of `chunk` bytes) that the `len` bytes at `at` touch in a buffer
+/// `width` wide, clamped to its end (a length past it, even one near `u64::MAX`, ends there);
+/// `None` where `at` is past the end.
+fn chunk_range(at: u64, len: u64, width: u64, chunk: u64) -> Option<(u32, u32)> {
+    if at >= width {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
+}
+
 /// Chunks `first` to `last` of a [`Sparse`] in use: mapped from the next submission on, and not
 /// unmapped while the span is held.
 pub(crate) struct Span {
@@ -305,11 +316,7 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
-        if at >= self.width {
-            return None;
-        }
-        let end = (at + len.max(1)).min(self.width);
-        let (first, last) = ((at / self.chunk) as u32, ((end - 1) / self.chunk) as u32);
+        let (first, last) = chunk_range(at, len, self.width, self.chunk)?;
         let host = crate::host::host()?;
         let mut r = registry();
         let Registry { buffers, to_map, .. } = &mut *r;
@@ -581,5 +588,27 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod chunk_range_tests {
+    use super::chunk_range;
+
+    #[test]
+    fn a_length_near_the_top_of_u64_ends_at_the_buffer_end() {
+        // 4 chunks of 64 KiB; from the second chunk on, a length that would wrap.
+        let (width, chunk) = (4 << 16, 1 << 16);
+        assert_eq!(chunk_range(1 << 16, u64::MAX, width, chunk), Some((1, 3)));
+        assert_eq!(chunk_range(1 << 16, u64::MAX - (1 << 16) + 1, width, chunk), Some((1, 3)));
+    }
+
+    #[test]
+    fn ordinary_ranges_are_unchanged() {
+        let (width, chunk) = (4 << 16, 1 << 16);
+        assert_eq!(chunk_range(0, 0, width, chunk), Some((0, 0)));
+        assert_eq!(chunk_range(10, 1 << 16, width, chunk), Some((0, 1)));
+        assert_eq!(chunk_range(0, 1 << 20, width, chunk), Some((0, 3)));
+        assert_eq!(chunk_range(width, 1, width, chunk), None);
     }
 }
