@@ -26,6 +26,7 @@ impl Config {
         let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
+        check_roots(&cache_dir, &data_dir)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
     }
 
@@ -37,6 +38,37 @@ impl Config {
     /// Returns `<data>/<sub>`, creating it, after checking that it is outside the source tree.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
+    }
+}
+
+/// Refuses a data root that is the cache root or lies inside it: the cache
+/// may be deleted whole, and what titles save must survive that.
+fn check_roots(cache: &Path, data: &Path) -> Result<()> {
+    let (cache_at, data_at) = (crate::policy::resolve(cache)?, crate::policy::resolve(data)?);
+    if data_at.starts_with(&cache_at) {
+        anyhow::bail!(
+            "LARP_DATA_DIR ({}) is inside LARP_CACHE_DIR ({}); the cache may be deleted, so keep saved data outside it",
+            data.display(),
+            cache.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_root_may_not_be_the_cache_or_inside_it() {
+        let base = std::env::temp_dir().join("larp-config-roots");
+        let cache = base.join("cache");
+        assert!(check_roots(&cache, &cache).is_err());
+        assert!(check_roots(&cache, &cache.join("data")).is_err());
+        assert!(check_roots(&cache, &cache.join("x").join("..").join("data")).is_err());
+        assert!(check_roots(&cache, &base.join("data")).is_ok());
+        assert!(check_roots(&cache, &base.join("cache-data")).is_ok());
+        assert!(check_roots(&cache.join("inner"), &cache).is_ok());
     }
 }
 
