@@ -265,22 +265,22 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// The title's programs that walk structures (`image_bvh*`): larp hash,
-/// name.
+/// a plain label of ours (distinct each: the timing line groups by it).
 #[cfg(feature = "diagnostics")]
 const WALKERS: [(&str, &str); 13] = [
-    ("0873f80dd84a3c5c", "RaytraceShadows_Mixed"),
-    ("17829ac71aab4e8d", "RTDistantShadowTraceTemporalUpsample4X32_Tiled"),
-    ("32ed072b9f845048", "LaserLightShadowRaytracing"),
-    ("3592426e3e9142d8", "Primary_GatherVBuffer_WithFar"),
-    ("36f04a4ed0ad1d9b", "GatherAlphaVBuffer_WithFar"),
-    ("559d9f0184e15fe3", "TraceShadowRays_Checkerboard"),
-    ("6d7fe7745ab9c6d8", "RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
-    ("a1b20bc47e3c9597", "RTDistantShadowTrace32_Tiled"),
-    ("afeea48bbb9913ad", "RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled"),
-    ("b58eb3ca6ee46427", "IrradianceCache_GatherVBuffer_WithFar"),
-    ("e8c962358d862e3f", "RTDistantShadowTraceLeakPlug32_Tiled"),
-    ("f22a76fcb967ee59", "ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar"),
-    ("f607780aa8e502d0", "IrradianceCache_ShadowTrace_WithFar"),
+    ("0873f80dd84a3c5c", "shadow-ray pass 1"),
+    ("17829ac71aab4e8d", "shadow-ray pass 2"),
+    ("32ed072b9f845048", "shadow-ray pass 3"),
+    ("3592426e3e9142d8", "primary-ray gather 1"),
+    ("36f04a4ed0ad1d9b", "primary-ray gather 2"),
+    ("559d9f0184e15fe3", "shadow-ray pass 4"),
+    ("6d7fe7745ab9c6d8", "ray-binned visibility trace"),
+    ("a1b20bc47e3c9597", "shadow-ray pass 5"),
+    ("afeea48bbb9913ad", "shadow-ray pass 6"),
+    ("b58eb3ca6ee46427", "primary-ray gather 3"),
+    ("e8c962358d862e3f", "shadow-ray pass 7"),
+    ("f22a76fcb967ee59", "probe ray trace"),
+    ("f607780aa8e502d0", "shadow-ray pass 8"),
 ];
 
 /// In the timing run (`LARP_GPU_TIMING`): the card's time of each program that walks
@@ -315,4 +315,28 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         ms(walks.iter().map(|w| w.2).sum()),
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod tests {
+    use super::WALKERS;
+
+    /// [`timing_line`] sums by label, so each program keeps a line of its own only while the
+    /// labels are distinct; the hashes are the 16 hex digits the layer prints.
+    #[test]
+    fn walker_labels_are_distinct_and_keyed_by_hash() {
+        let mut labels: Vec<&str> = WALKERS.iter().map(|w| w.1).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), WALKERS.len());
+        let mut hashes: Vec<&str> = WALKERS.iter().map(|w| w.0).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), WALKERS.len());
+        for (hash, label) in WALKERS {
+            let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+            assert!(hash.len() == 16 && hash.bytes().all(lower_hex), "{hash}");
+            assert!(!label.is_empty() && !label.contains('_'), "{label}");
+        }
+    }
 }

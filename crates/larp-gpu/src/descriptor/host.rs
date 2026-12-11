@@ -371,7 +371,7 @@ impl HostHeap {
             // clamp it to 2,047 (`larp_shader::emit::Shader::heap_handle`),
             // and an index past a smaller heap read what the host had after
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
-            // the draw of PS_DecorationBlend, whose title heap has 128
+            // the draw of a decoration-blend pixel shader, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
             // title's hold a plain sampler.
             let size = count.max(SAMPLERS);
@@ -2846,7 +2846,7 @@ fn buffer_uav(
 /// a mip its texture does not have; the host makes a view of memory that
 /// is not the texture's, and a shader that reads or writes through it
 /// stops the card (under vkd3d-proton an MMU fault and a submission that
-/// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
+/// never ends; breadcrumbs named a dispatch of a 5x5 min/max dilation with
 /// seven unordered access views of two 128x512 textures).
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
@@ -3598,7 +3598,7 @@ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth).
+/// field, in its copy before an update).
 fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R32_UINT,

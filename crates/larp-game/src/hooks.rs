@@ -225,8 +225,8 @@ pub struct WcHeapWrites {
     ///   unlock in one render-update run (nodes 44 and 103) or one run of
     ///   graph b (nodes 228 and 235), before the frame that dispatches the
     ///   programs reading it is recorded; programs rewrite +180 of each
-    ///   record (`BuildProjDecalTrailProjectionBoxInstances`) or whole
-    ///   records below the count (`FarScatter`); no CPU code reads them.
+    ///   record (a decal-trail box-instance build) or whole
+    ///   records below the count (a far-scatter pass); no CPU code reads them.
     pub taken_rings: [Function; 4],
     /// The functions that make rings whose members are buffer objects of
     /// the CPU-written class despite a

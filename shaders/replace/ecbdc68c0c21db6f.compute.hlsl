@@ -1,6 +1,6 @@
-// ecbdc68c0c21db6f, compute: the BoundsCheck variant of CS_ClassifyTilesOptimised_v2 (d3c330847c597f3c), the
+// ecbdc68c0c21db6f, compute: the bounds-checked variant of d3c330847c597f3c, the
 // classifier of 16x16 screen tiles against the water volumes' records that feeds the underwater mask
-// (pass_water_underwater_mask_build_b_q 0x14291D3A0). Its console code is d3c330847c597f3c's but for the far
+// Its console code is d3c330847c597f3c's but for the far
 // pixel edges, bounded by the target (0x174-0x178), and the counters' bytes, 32 further on (0xfac). The addresses
 // below are d3c330847c597f3c's: in this program those from 0x174 on lie 0x10 further on. One thread a
 // tile, 32 a group (0x84: t = (g << 5) + the thread's index, g = SV_GroupID.x + ud[6]). c0 to c7: table +0x60's
@@ -63,7 +63,7 @@
 // shift's index into t253, min 2097151 alone; the header's dwords, at bytes 0 to 24 (0x3c, 0x48, 0x420, 0xa58,
 // offsets in the code), none; a record's dwords, at 44 r + 4 i with r up to the count, a dword of title memory
 // the listing does not bound: the wrap test and min 2147483584; the constant views' bytes, min 2147483584 alone, as
-// the translation has it; the counters' byte, class * 64 (+ 32 in the BoundsCheck variant) with class 0, 1 or 2
+// the translation has it; the counters' byte, class * 64 (+ 32 in the bounds-checked variant) with class 0, 1 or 2
 // (each value it is given: 0x308, 0x33c, 0x350, 0x384, 0xa2c, 0xdc8-0xdd0, 0xe88, 0xefc-0xf04, 0xf5c), none; the
 // list's element c6 * class + o, which the listing does not bound: min 134217727.
 //

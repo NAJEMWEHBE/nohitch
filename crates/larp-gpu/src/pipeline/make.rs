@@ -610,7 +610,7 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 ///   output; one it runs once has no next frame. At world entry in one cold run
 ///   753 pipelines' lasting work and 562 others
 ///   were dropped in one frame; "made after drops" showed most of them
-///   running every frame (CS_ComputeImposterTransform: 16,294 dispatches
+///   running every frame (an imposter-transform pass: 16,294 dispatches
 ///   dropped over 54 frames), and 15 of the 17 waits were lost, at
 ///   4 s a frame, until the 60 s the run had were gone.
 /// - The pipeline waited for goes to the front of the queue: it waited
@@ -637,7 +637,7 @@ fn bump(p: &Arc<Pending>) {
 ///   thread that waits for it, within the frame's wait ([`wait`]), not
 ///   behind the queued ones. In one run the workers were
 ///   at the compute programs a change had made new (1,757 queued), and the
-///   decoration bake's first draw (`PS_BakeDecorations`) waited
+///   decoration bake's first draw (a decoration-bake pixel shader) waited
 ///   its 500 ms for one of them to come free and was dropped: its pipeline
 ///   was made 0.8 s after its first bind, the driver's part in 11 ms.
 ///   Graphics pipelines took a driver at most 2.1 s in those runs
