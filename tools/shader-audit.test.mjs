@@ -39,12 +39,15 @@ function auditOne(name, text) {
 test('passes on the real shaders/replace inventory', () => {
   const report = auditShadersDir(REAL_SHADERS);
   assert.equal(report.ok, true);
+  assert.equal(report.totalShaders, 7);
   assert.equal(report.precisionFaults, 0);
   assert.equal(report.rootSigViolations, 0);
   assert.equal(report.orphanCompanions.length, 0);
+  assert.ok(report.totalPreciseQualifiers > 640);
   assert.equal(
     report.hardcodedNvNullCount,
     0,
+    'all 7 shaders use unified NOHITCH_NULL_SLOT macro (zero hardcoded 999999u)'
   );
 });
 
