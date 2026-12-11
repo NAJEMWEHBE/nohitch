@@ -441,6 +441,16 @@ select {
   transform: translateY(1px);
 }
 
+/* The clip-path above also clips an outline drawn outside the border: draw it inside. */
+.kd-key:focus-visible {
+  outline-offset: -4px;
+}
+
+.kd-key:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .kd-key.is-muted {
   border-color: var(--kd-asphalt-600);
   color: var(--kd-text-mid);

@@ -45,8 +45,9 @@ import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
-import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
-import { hardwareChanged } from './contracts/setupSheet';
+import { markTouched, type LaunchSettingId } from './contracts/settingOrigins';
+import { fingerprintToSave, hardwareChanged } from './contracts/setupSheet';
+import { attachStallToSamples, liveSampleFor, liveTransition, resetsSelection } from './services/liveCapture';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
@@ -246,19 +247,25 @@ export function App() {
         void Promise.all([readLiveTelemetrySnapshot(), readLiveStallSnapshot()])
           .then(([liveFrame, liveStall]) => {
             if (cancelled || !simRef.current) return;
+            const transition = liveTransition(
+              wasLiveRef.current,
+              { pid: lastLivePidRef.current, frame: lastLiveFrameRef.current },
+              liveFrame
+            );
+            // A new capture: an incident or frame picked in the old one no longer applies.
+            if (resetsSelection(transition)) {
+              setSelectedStall(null);
+              setSelectedFrameIndex(null);
+            }
             if (liveFrame) {
-              const restarted =
-                wasLiveRef.current &&
-                (liveFrame.pid !== lastLivePidRef.current || liveFrame.frame_index < lastLiveFrameRef.current);
               // Clear buffers on initial connect OR Runtime restart so stale/simulated data never mixes.
-              if (!wasLiveRef.current || restarted) {
+              if (transition === 'connect' || transition === 'restart') {
                 wasLiveRef.current = true;
                 lastLivePidRef.current = liveFrame.pid;
                 lastLiveFrameRef.current = -1;
                 simRef.current.samples = [];
                 simRef.current.historyMs = [];
                 simRef.current.stalls = [];
-                setSelectedStall(null);
                 setLiveRuntimeConnected(true);
               }
               if (liveFrame.frame_index > lastLiveFrameRef.current) {
@@ -267,15 +274,17 @@ export function App() {
                 if (simRef.current.historyMs.length > 1000) simRef.current.historyMs.shift();
                 simRef.current.samples = [
                   ...simRef.current.samples,
-                  { frame: liveFrame, stallFlag: null, shaderEvent: liveFrame.shader_queue_depth > 0 },
+                  liveSampleFor(liveFrame, liveStall ? [liveStall, ...simRef.current.stalls] : simRef.current.stalls),
                 ].slice(-600);
                 setTick((t) => (t + 1) % 1_000_000);
               }
               if (liveStall && !simRef.current.stalls.some((s) => s.incident_id === liveStall.incident_id)) {
                 simRef.current.stalls = [liveStall, ...simRef.current.stalls].slice(0, 24);
+                // The diagnostic can arrive after its frame: mark that frame if it is still shown.
+                simRef.current.samples = attachStallToSamples(simRef.current.samples, liveStall);
                 setTick((t) => (t + 1) % 1_000_000);
               }
-            } else if (wasLiveRef.current) {
+            } else if (transition === 'disconnect') {
               // On live disconnect, re-seed cleanly so simulated frames never mix into live captures.
               wasLiveRef.current = false;
               lastLiveFrameRef.current = -1;
@@ -370,8 +379,11 @@ export function App() {
     void persistTuningProfile(safe);
   };
 
+  // Simulated incidents never enter a live Runtime capture.
+  const injectDisabledReason = liveRuntimeConnected ? 'Not available while a live Runtime is attached' : null;
+
   const handleInject = (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => {
-    if (!simRef.current) return;
+    if (!simRef.current || wasLiveRef.current) return;
     if (kind === 'gpu') simRef.current.pendingStallMs = 56.4;
     if (kind === 'shader') simRef.current.pendingBurstFrames = 14;
     if (kind === 'commit') simRef.current.pendingCommitSpikeFrames = 6;
@@ -969,7 +981,13 @@ export function App() {
                 <button type="button" className="kd-key is-muted" onClick={() => setManualPaused((p) => !p)}>
                   {manualPaused ? 'Resume 60 Hz stream' : 'Pause stream'}
                 </button>
-                <button type="button" className="kd-key" onClick={() => handleInject('gpu')}>
+                <button
+                  type="button"
+                  className="kd-key"
+                  onClick={() => handleInject('gpu')}
+                  disabled={injectDisabledReason !== null}
+                  title={injectDisabledReason ?? undefined}
+                >
                   Test stall flag
                 </button>
               </div>
@@ -1178,7 +1196,9 @@ export function App() {
               onDetected={(probe) => {
                 setAutoDetectStart(false);
                 if (probe) {
-                  setHardwareFingerprint(fingerprintOf(probe));
+                  // A fallback probe (DXGI not read) is not this PC's hardware: keep the last real one.
+                  const fingerprint = fingerprintToSave(probe);
+                  if (fingerprint) setHardwareFingerprint(fingerprint);
                   setHardwareChangedNotice(false);
                 }
               }}
@@ -1229,7 +1249,8 @@ export function App() {
               <div>
                 <h1 className="kd-title">Shader &amp; Graphics Precision Inspector</h1>
                 <p className="kd-subtitle">
-                  Live audit of NoHitch&apos;s pure original replacement shaders, Precision Guards, and Ray Structure Views.
+                  Bundled inventory of NoHitch&apos;s pure original replacement shaders, Precision Guards, and Ray Structure
+                  Views, from the repo and shipped with this build (not a scan of this PC).
                 </p>
               </div>
             </div>
@@ -1255,6 +1276,7 @@ export function App() {
                 setSelectedFrameIndex(s.frame_index);
               }}
               onInjectStall={handleInject}
+              injectDisabledReason={injectDisabledReason}
             />
           </section>
         )}
