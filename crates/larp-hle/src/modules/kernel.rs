@@ -111,10 +111,15 @@ pub extern "system" fn LoadLibraryExA(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = load_module(&narrow(name), flags)
-    {
-        return handle;
+    if !name.is_null() {
+        if let Some(handle) = load_module(&narrow(name), flags) {
+            return handle;
+        }
+        if as_data(flags)
+            && let Some(path) = crate::modules::files::narrow(name.cast())
+        {
+            return host::load_library_ex_w(path.as_ptr(), file, flags);
+        }
     }
     host::load_library_ex_a(name, file, flags)
 }
@@ -125,27 +130,40 @@ pub extern "system" fn LoadLibraryExW(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = load_module(&wide(name), flags)
-    {
-        return handle;
+    if !name.is_null() {
+        if let Some(handle) = load_module(&wide(name), flags) {
+            return handle;
+        }
+        // A data load from a virtual drive: the host reads its host path.
+        if as_data(flags)
+            && let Some(path) = crate::modules::files::host_wide(name)
+        {
+            return host::load_library_ex_w(path.as_ptr(), file, flags);
+        }
     }
     host::load_library_ex_w(name, file, flags)
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
 /// `LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE)`, `AS_IMAGE_RESOURCE`): those run
-/// no code, so a title DLL we have not mapped can go to the host.
+/// no code, so they map no title DLL of ours (see [`as_data`]).
 fn runs_code(flags: u32) -> bool {
     flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
 }
 
-/// [`find_module`] for a `LoadLibraryEx` with `flags`: a load that runs no
-/// code is left to the host where [`find_module`] would refuse it.
+/// True for loads as data or resources (`LOAD_LIBRARY_AS_DATAFILE`
+/// (`_EXCLUSIVE`), `AS_IMAGE_RESOURCE`). Not `DONT_RESOLVE_DLL_REFERENCES`
+/// alone: that maps the image as code, and `GetProcAddress` finds its
+/// exports.
+fn as_data(flags: u32) -> bool {
+    flags & (0x2 | 0x20 | 0x40) != 0
+}
+
+/// [`find_module`] for a `LoadLibraryEx` with `flags`: a load as data is
+/// left to the host where [`find_module`] would refuse it.
 fn load_module(path: &str, flags: u32) -> Option<*mut c_void> {
-    let load = runs_code(flags);
-    match find_module(path, load) {
-        Some(handle) if handle.is_null() && !load => None,
+    match find_module(path, runs_code(flags)) {
+        Some(handle) if handle.is_null() && as_data(flags) => None,
         found => found,
     }
 }
@@ -657,6 +675,41 @@ mod tests {
         // Loads that run code, and handle lookups, are still refused.
         assert_eq!(load_module("title_res.dll", 0), Some(std::ptr::null_mut()));
         assert_eq!(find_module("title_res.dll", false), Some(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn unresolved_load_of_unknown_dll_stays_refused() {
+        // `DONT_RESOLVE_DLL_REFERENCES` alone maps the image as code: its
+        // exports would reach the title through `GetProcAddress`.
+        let unresolved = 0x1;
+        assert_eq!(load_module("title_res.dll", unresolved), Some(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn data_file_load_reads_through_a_mounted_drive() {
+        // `N:` is the title's folder; its resource DLL is only there.
+        let root = std::env::temp_dir().join(format!("larp-kernel-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dll = std::path::Path::new(&system).join(r"System32\version.dll");
+        std::fs::copy(dll, root.join("title_res.dll")).unwrap();
+        crate::modules::files::mount_at('N', &root);
+        let as_data = 0x2; // LOAD_LIBRARY_AS_DATAFILE
+        let free = |h: *mut c_void| {
+            // SAFETY: a module handle the host loader returned.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(h) };
+        };
+        let name: Vec<u16> = "N:\\title_res.dll\0".encode_utf16().collect();
+        let wide = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), as_data);
+        let narrow = LoadLibraryExA(c"N:\\title_res.dll".as_ptr().cast(), std::ptr::null_mut(), as_data);
+        for h in [wide, narrow] {
+            if !h.is_null() {
+                free(h);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!wide.is_null(), "LoadLibraryExW: the mounted file");
+        assert!(!narrow.is_null(), "LoadLibraryExA: the mounted file");
     }
 
     #[test]
