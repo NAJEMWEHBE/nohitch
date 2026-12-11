@@ -231,7 +231,7 @@ pub(crate) struct CopyUp {
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
 #[derive(Default)]
-struct Spans(std::collections::BTreeMap<u64, u64>);
+pub(crate) struct Spans(std::collections::BTreeMap<u64, u64>);
 
 impl Spans {
     /// Whether one range holds all of `[from, to)`.
@@ -244,20 +244,44 @@ impl Spans {
         self.0.range(..to).next_back().is_some_and(|(_, &end)| end > from)
     }
 
-    fn add(&mut self, mut from: u64, mut to: u64) {
+    /// `[from, to)` joined in. The ranges it meets or touches go one at a
+    /// time (no list of them is made): those are apart and do not touch, so
+    /// what one adds to `to` reaches no other.
+    pub(crate) fn add(&mut self, mut from: u64, mut to: u64) {
         if let Some((&a, &b)) = self.0.range(..=from).next_back()
             && b >= from
         {
             from = a;
             to = to.max(b);
         }
-        let inside: Vec<u64> = self.0.range(from..=to).map(|(&a, _)| a).collect();
-        for a in inside {
-            if let Some(b) = self.0.remove(&a) {
-                to = to.max(b);
-            }
+        while let Some((&a, &b)) = self.0.range(from..=to).next() {
+            self.0.remove(&a);
+            to = to.max(b);
         }
         self.0.insert(from, to);
+    }
+
+    /// The parts of `[from, to)` no range holds, in order, given to `f`.
+    pub(crate) fn gaps(&self, from: u64, to: u64, mut f: impl FnMut(u64, u64)) {
+        if from >= to {
+            return;
+        }
+        let mut at = from;
+        if let Some((_, &b)) = self.0.range(..from).next_back() {
+            at = at.max(b);
+        }
+        for (&a, &b) in self.0.range(from..to) {
+            if at >= to {
+                break;
+            }
+            if a > at {
+                f(at, a);
+            }
+            at = at.max(b);
+        }
+        if at < to {
+            f(at, to);
+        }
     }
 }
 
@@ -268,7 +292,22 @@ impl Spans {
 /// own: no two alias). A copy all of whose bytes later copies write is left
 /// out (those hold later bytes); a copy that writes a byte an earlier copy
 /// of the run writes begins the next run, which the queue runs after it.
+///
+/// Copies that are already apart, of one buffer, in the order of where
+/// they go and none empty (the fed heap's, `crate::heapfeed::send`) are
+/// one run of them all, as the full pass would find, without it.
 fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
+    if !copies.is_empty()
+        && copies.iter().all(|c| c.2 > 0)
+        && copies.windows(2).all(|w| w[0].0 == w[1].0 && w[0].1.saturating_add(w[0].2) <= w[1].1)
+    {
+        return vec![(0..copies.len()).collect()];
+    }
+    copy_runs_any(copies)
+}
+
+/// [`copy_runs`] for copies in any order: the full pass.
+fn copy_runs_any(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     let mut later: std::collections::HashMap<usize, Spans> = std::collections::HashMap::new();
     let mut kept = vec![false; copies.len()];
     for (i, &(to, at, len)) in copies.iter().enumerate().rev() {
@@ -3476,23 +3515,20 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// in the air.
 type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
 
-/// A submission's [`Closed`] ranges, from its lists' notes, each once.
-fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
-    let mut out: Vec<Closed> = Vec::new();
-    for list in runs {
-        for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let range = (*address, *address + *len);
-            match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
-                Some((_, ranges, _)) => {
-                    if !ranges.contains(&range) {
-                        ranges.push(range);
-                    }
+/// A submission's [`Closed`] ranges, from its lists' notes, each once: one
+/// list's, into `out` ([`sent_ranges`] gives it the lists in order).
+fn close(out: &mut Vec<Closed>, list: &HostList) {
+    for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let range = (*address, *address + *len);
+        match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
+            Some((_, ranges, _)) => {
+                if !ranges.contains(&range) {
+                    ranges.push(range);
                 }
-                None => out.push((copy.clone(), vec![range], from.clone())),
             }
+            None => out.push((copy.clone(), vec![range], from.clone())),
         }
     }
-    out
 }
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
@@ -3598,8 +3634,8 @@ struct Sent {
     /// for ends a group of the submission's lists, [`Host::submit`]).
     writes: Vec<(usize, crate::queue::Written, usize, u64)>,
     /// What its lists touch, for the other host queue's work sent while
-    /// it may run.
-    touch: Option<Box<Touch>>,
+    /// it may run (made when first asked for, [`Touches`]).
+    touch: Option<Box<Touches>>,
     /// The marks of its lists of the layer's own (`crate::cardzones`).
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
@@ -3622,11 +3658,31 @@ struct Flight {
     closed: Vec<Closed>,
     backs: Vec<(usize, usize)>,
     /// As [`Sent`]'s.
-    touch: Option<Box<Touch>>,
+    touch: Option<Box<Touches>>,
     /// As [`Sent`]'s, landed with its lists.
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+}
+
+impl Flight {
+    /// What its lists touch ([`Touches`]): made now from the lists it
+    /// holds if it was not at its submission.
+    fn touched(&self) -> Option<&Touch> {
+        let touches = self.touch.as_deref()?;
+        if let Some(made) = touches.made.get() {
+            return Some(made);
+        }
+        let runs: Vec<&HostList> = self.order.iter().map(|&i| self.lists[i].host()).collect();
+        Some(touches.get(&runs, self.card.as_ref()))
+    }
+}
+
+/// Whether a host queue whose fence was last signalled `latest` has work
+/// the card may run above fence value `floor` ([`Host::flights`]). A queue
+/// sent nothing (`latest` 0) has none above any floor.
+fn flies(latest: u64, floor: u64) -> bool {
+    latest > floor
 }
 
 /// What a submission's own work beside the title's commands did, for the
@@ -3747,6 +3803,37 @@ impl Touch {
             || self.steps.contains_key(&shadow)
             || self.card.contains(&shadow)
             || self.fills.contains(&shadow)
+    }
+}
+
+/// What a submission's lists touch ([`Touch`]), made the first time it is
+/// asked for: at the submission, where a flight of the other host queue
+/// may still run, or later, by a submission of the other queue while this
+/// one is in the air ([`Host::flights`]). A graphics queue submission with
+/// no compute flight in the air asks nothing of it, and while the compute
+/// queue is sent nothing no one ever does: the walk over all its lists and
+/// their locks is not made.
+///
+/// Made later it is the same: it is made from the same lists (a flight
+/// holds its host lists, which nothing records into or resets before it
+/// has landed, [`lander`]), the same compare in the card's memory (the
+/// flight's), and the same notes and fence value, kept here. A flight is
+/// asked only while the card has not finished it ([`Host::flights`]).
+struct Touches {
+    made: OnceLock<Touch>,
+    noted: PreludeNotes,
+    from: u64,
+}
+
+impl Touches {
+    fn new(noted: PreludeNotes, from: u64) -> Touches {
+        Touches { made: OnceLock::new(), noted, from }
+    }
+
+    /// The [`Touch`] of the lists `runs` with the compare `card`: the one
+    /// made before if it was.
+    fn get(&self, runs: &[&HostList], card: Option<&CardPlan>) -> &Touch {
+        self.made.get_or_init(|| Touch::of(runs, card, &self.noted, self.from))
     }
 }
 
@@ -5571,29 +5658,81 @@ fn late_line(frames: f64) {
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
-    let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
-            }
-            None => back.push((shadow.clone(), vec![range])),
-        }
-    };
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+                declare(&mut back, shadow, *address, *len);
             }
         }
         // What the list's card copies write ([`copy_late`]).
         for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
+            declare(&mut back, shadow, *address, *len);
         }
     }
     back
+}
+
+/// [`declared_writes`]' note of `len` bytes from `address` of host copy
+/// `shadow` declared written: each range once per copy, in the order first
+/// declared.
+fn declare(back: &mut Vec<Declared>, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+    let range = (address, address + len);
+    match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+        Some((_, ranges)) => {
+            if !ranges.contains(&range) {
+                ranges.push(range);
+            }
+        }
+        None => back.push((shadow.clone(), vec![range])),
+    }
+}
+
+/// What a submission sent ahead keeps of its lists for its landing
+/// ([`Sent`]): [`declared_writes`], its [`Closed`] ranges ([`close`]), the title memory its
+/// texture read-backs write, and its bottom-of-pipe writes.
+struct SentRanges {
+    back: Vec<Declared>,
+    closed: Vec<Closed>,
+    backs: Vec<(usize, usize)>,
+    writes: Vec<(usize, crate::queue::Written, usize, u64)>,
+}
+
+/// [`SentRanges`] of the lists `runs`, in one pass over them that takes
+/// each list's deferred work once: each of the four gathered list by list,
+/// in the lists' order, as four passes would. Each bottom-of-pipe write
+/// counts from the signal behind its list's group (`groups_of` per list,
+/// `marks` per group; `fence` where its group has none, the last).
+fn sent_ranges(runs: &[&HostList], groups_of: &[usize], marks: &[u64], fence: u64) -> SentRanges {
+    let mut sent = SentRanges { back: Vec::new(), closed: Vec::new(), backs: Vec::new(), writes: Vec::new() };
+    for (i, list) in runs.iter().enumerate() {
+        {
+            let deferred = list.deferred();
+            for step in &deferred.copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    declare(&mut sent.back, shadow, *address, *len);
+                }
+            }
+            sent.backs.extend(
+                deferred.backs.iter().filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0).map(|&(_, at, [row, rows, pitch])| {
+                    let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                    (at, at.saturating_add(span))
+                }),
+            );
+            // (A list past `groups_of`'s end has no group: none of its
+            // writes, as a pass over the two side by side stops there.)
+            if let Some(&group) = groups_of.get(i) {
+                let mark = marks.get(group).copied().unwrap_or(fence);
+                sent.writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
+            }
+        }
+        // What the list's card copies write ([`copy_late`]), after its
+        // shaders' as in [`declared_writes`].
+        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            declare(&mut sent.back, shadow, *address, *len);
+        }
+        close(&mut sent.closed, list);
+    }
+    sent
 }
 
 /// After `list` has run: the texels its read-backs copied into host
@@ -6136,14 +6275,16 @@ impl Host {
     /// that one submission's sends of every class take one signal. The lists
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
-    /// to keep until then.
-    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) {
+    /// to keep until then. The lists sent come back (for the counts).
+    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) -> usize {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
-            return;
+            return 0;
         }
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        let runs = copy_runs(&places);
+        let lists = runs.len();
+        for run in runs {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6163,13 +6304,19 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
+            // Summed here, one count of each class per list.
+            let mut counts = [0u64; 2 * COPY_CLASSES];
             for copy in run.iter().map(|&i| &copies[i]) {
-                COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
-                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
+                counts[2 * copy.class as usize] += 1;
+                counts[2 * copy.class as usize + 1] += copy.len;
+            }
+            for (sum, n) in COPY_COUNTS.iter().zip(counts).filter(|(_, n)| *n > 0) {
+                sum.fetch_add(n, Ordering::Relaxed);
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        lists
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -8043,13 +8190,29 @@ impl Host {
     /// touches (`None`: not known), given to `f` under the line's lock,
     /// with the value of `of`'s fence the other queue was told to wait for
     /// so far ([`Host::order`]). `None` if there are none.
+    /// Whether [`Host::flights`] of host queue `of` above `floor` may find
+    /// any: `of`'s fence signalled past `floor` and past what the card has
+    /// run of it. Asked under the submission lock, under which every signal
+    /// of a host queue is made: where this says none, `flights` asked after
+    /// it in the same section finds none either (what the card has run only
+    /// grows). A queue sent nothing has none, without asking the card.
+    fn may_fly(&self, of: usize, floor: u64) -> bool {
+        let latest = self.signalled[of].load(Ordering::Acquire);
+        if !flies(latest, floor) {
+            return false;
+        }
+        // SAFETY: a plain query.
+        let done = unsafe { self.fences[of].GetCompletedValue() };
+        flies(latest, floor.max(done))
+    }
+
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
         let floor = floor.max(done);
-        if latest <= floor {
+        if !flies(latest, floor) {
             return None;
         }
         let line = line();
@@ -8057,7 +8220,7 @@ impl Host {
             .line
             .iter()
             .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch.as_deref())),
+                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touched())),
                 _ => None,
             })
             .collect();
@@ -8813,12 +8976,18 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        // ([`Touches`]: made here unless this is a graphics queue
+        // submission of the title's lists with no compute flight in the air,
+        // which [`Host::graphics_lists`] would find none of; a flight of
+        // ours holds no lists to make it from later.)
+        let touch = late.then(|| Box::new(Touches::new(noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
-                self.graphics_lists(t, floor);
+                if own || self.may_fly(crate::queues::COMPUTE, floor) {
+                    self.graphics_lists(t.get(runs, card.as_ref()), floor);
+                }
             } else {
-                self.compute_lists(t, after[crate::queues::GRAPHICS], floor, setup);
+                self.compute_lists(t.get(runs, card.as_ref()), after[crate::queues::GRAPHICS], floor, setup);
             }
         }
         if late {
@@ -8846,31 +9015,7 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
-            let back = declared_writes(runs);
-            let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            // Each write counts from the signal behind its list's group.
-            let writes = runs
-                .iter()
-                .zip(&groups_of)
-                .flat_map(|(l, &group)| {
-                    let mark = marks.get(group).copied().unwrap_or(fence);
-                    l.deferred().writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)).collect::<Vec<_>>()
-                })
-                .collect();
+            let SentRanges { back, closed, backs, writes } = sent_ranges(runs, &groups_of, &marks, fence);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
@@ -13743,6 +13888,161 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n.max(1)
+        }
+    }
+
+    /// The ranges of a [`Spans`] as a sorted list.
+    fn ranges(s: &Spans) -> Vec<(u64, u64)> {
+        s.0.iter().map(|(&a, &b)| (a, b)).collect()
+    }
+
+    #[test]
+    fn spans_join_what_meets_or_touches() {
+        let mut s = Spans::default();
+        s.add(10, 20);
+        s.add(30, 40);
+        s.add(50, 60);
+        assert_eq!(ranges(&s), vec![(10, 20), (30, 40), (50, 60)]);
+        s.add(20, 30);
+        assert_eq!(ranges(&s), vec![(10, 40), (50, 60)], "touching both sides");
+        s.add(5, 55);
+        assert_eq!(ranges(&s), vec![(5, 60)], "over several");
+        s.add(0, 1);
+        s.add(70, 80);
+        assert_eq!(ranges(&s), vec![(0, 1), (5, 60), (70, 80)]);
+    }
+
+    #[test]
+    fn spans_give_the_gaps_of_a_range() {
+        let mut s = Spans::default();
+        let gaps = |s: &Spans, from, to| {
+            let mut g = Vec::new();
+            s.gaps(from, to, |a, b| g.push((a, b)));
+            g
+        };
+        assert_eq!(gaps(&s, 0, 10), vec![(0, 10)]);
+        assert_eq!(gaps(&s, 5, 5), vec![]);
+        s.add(10, 20);
+        s.add(30, 40);
+        assert_eq!(gaps(&s, 0, 50), vec![(0, 10), (20, 30), (40, 50)]);
+        assert_eq!(gaps(&s, 15, 35), vec![(20, 30)]);
+        assert_eq!(gaps(&s, 10, 20), vec![]);
+        assert_eq!(gaps(&s, 12, 18), vec![]);
+        assert_eq!(gaps(&s, 20, 30), vec![(20, 30)]);
+        assert_eq!(gaps(&s, 0, 10), vec![(0, 10)]);
+        assert_eq!(gaps(&s, 40, 41), vec![(40, 41)]);
+    }
+
+    #[test]
+    fn random_spans_hold_what_was_added_and_nothing_else() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for _ in 0..500 {
+            let mut s = Spans::default();
+            let mut held = [false; 200];
+            for _ in 0..rng.below(30) {
+                let a = rng.below(190);
+                let b = a + 1 + rng.below(199 - a);
+                // The gaps before the add are the bytes not held.
+                let mut gap = [false; 200];
+                s.gaps(a, b, |x, y| (x..y).for_each(|k| gap[k as usize] = true));
+                for k in a..b {
+                    assert_eq!(gap[k as usize], !held[k as usize], "byte {k} of {a}..{b}");
+                }
+                s.add(a, b);
+                (a..b).for_each(|k| held[k as usize] = true);
+            }
+            // Apart, not touching, each a run of held bytes.
+            let r = ranges(&s);
+            for w in r.windows(2) {
+                assert!(w[0].1 < w[1].0, "{r:?}");
+            }
+            for (k, h) in held.iter().enumerate() {
+                let inside = r.iter().any(|&(a, b)| (a..b).contains(&(k as u64)));
+                assert_eq!(inside, *h, "byte {k}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn copies_apart_and_in_order_are_one_run() {
+        let copies = [(1, 0, 16), (1, 16, 16), (1, 64, 8)];
+        assert_eq!(copy_runs(&copies), vec![vec![0, 1, 2]]);
+        assert_eq!(copy_runs(&copies), copy_runs_any(&copies));
+        assert!(copy_runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn copy_runs_quick_way_agrees_with_the_full_pass() {
+        let mut rng = Rng(77);
+        for _ in 0..3000 {
+            let n = rng.below(12) as usize;
+            let sorted = rng.below(2) == 0;
+            let mut at = 0;
+            let copies: Vec<(usize, u64, u64)> = (0..n)
+                .map(|_| {
+                    let to = 1 + rng.below(if sorted { 1 } else { 2 }) as usize;
+                    let len = rng.below(if sorted { 9 } else { 20 });
+                    let place = if sorted { at + rng.below(3) } else { rng.below(40) };
+                    at = place + len;
+                    (to, place, len)
+                })
+                .collect();
+            assert_eq!(copy_runs(&copies), copy_runs_any(&copies), "{copies:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+
+    #[test]
+    fn a_queue_sent_nothing_has_no_flights_above_any_floor() {
+        // The compute queue never sent a list: its fence was never
+        // signalled, so a graphics submission finds no compute flight and
+        // what its lists touch is not made.
+        for floor in [0, 1, 5, u64::MAX] {
+            assert!(!flies(0, floor), "floor {floor}");
+        }
+        // Sent to: flights above what the card ran and the title's floor.
+        assert!(flies(3, 2));
+        assert!(!flies(3, 3), "the card ran all of it, or the title's waits are past it");
+        assert!(!flies(3, 7));
+    }
+
+    #[test]
+    fn what_lists_touch_made_later_is_what_it_was_at_the_submission() {
+        let noted = || PreludeNotes { moves: vec![0x10, 0x20], read: vec![0x30] };
+        let now = Touch::of(&[], None, &noted(), 42);
+        let later = Touches::new(noted(), 42);
+        assert!(later.made.get().is_none(), "nothing made before it is asked for");
+        let made = later.get(&[], None);
+        let textures = |t: &Touch| {
+            let mut v: Vec<(usize, bool, bool)> = t.textures.iter().map(|(&k, u)| (k, u.write, u.bracket)).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(textures(made), textures(&now));
+        assert_eq!(textures(made), vec![(0x10, false, true), (0x20, false, true)]);
+        assert_eq!(made.fills, now.fills);
+        assert_eq!(made.from, now.from);
+        assert!(made.names(0x30) && !made.names(0x40));
+        // Made once: asked again, the same one.
+        assert!(std::ptr::eq(later.get(&[], None), made));
     }
 }
 
