@@ -1195,6 +1195,7 @@ fn wake_decoder() {
                     let priority = raise_priority().to_string();
                     tracing::info!("XMA decoder: thread priority {priority}");
                     let _ = telemetry::PRIORITY.set(priority);
+                    telemetry::begin();
                     let mut busy = Vec::new();
                     let mut lined = Instant::now();
                     loop {

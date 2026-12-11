@@ -309,21 +309,37 @@ fn reporter() -> std::sync::MutexGuard<'static, Reporter> {
     REPORTER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Reporter {
+    /// The decoder's thread started at `now`: the first window runs from here.
+    fn begin(&mut self, now: Instant) {
+        self.started.get_or_insert(now);
+        self.last.get_or_insert(now);
+    }
+
+    /// The window's line at `now`, when a window has passed and it has one.
+    fn tick<'a>(&mut self, now: Instant, contexts: impl Iterator<Item = (u32, &'a Counts)>) -> Option<String> {
+        self.begin(now);
+        let last = self.last.unwrap_or(now);
+        if now.saturating_duration_since(last) < Duration::from_secs(5) {
+            return None;
+        }
+        self.last = Some(now);
+        let window = Window::take(contexts);
+        fold(&mut self.totals, &window);
+        window.line(now.saturating_duration_since(last).as_secs_f64().round() as u64)
+    }
+}
+
+/// From the decoder's thread as it starts, before its first [`tick`].
+pub(super) fn begin() {
+    reporter().begin(Instant::now());
+}
+
 /// Lines a window up: every 5 s from the decoder's thread, `contexts`
 /// being every context's counts. Says the window's line when it has one.
 pub(super) fn tick<'a>(contexts: impl Iterator<Item = (u32, &'a Counts)>) {
-    let now = Instant::now();
-    let mut r = reporter();
-    let last = *r.last.get_or_insert(now);
-    r.started.get_or_insert(now);
-    if now.duration_since(last) < Duration::from_secs(5) {
-        return;
-    }
-    r.last = Some(now);
-    let window = Window::take(contexts);
-    fold(&mut r.totals, &window);
-    drop(r);
-    if let Some(line) = window.line(now.duration_since(last).as_secs_f64().round() as u64) {
+    let line = reporter().tick(Instant::now(), contexts);
+    if let Some(line) = line {
         tracing::info!("{line}");
     }
 }
@@ -431,6 +447,22 @@ mod tests {
         assert!(line.contains("XMA decode per block: max"), "{line}");
         // Taken: nothing left for the next window.
         assert_eq!(counts[2].peek(), (0, 0));
+    }
+
+    /// The first line can come at the first tick, 5 s after the decoder's
+    /// thread began, and covers those 5 s.
+    #[test]
+    fn the_first_tick_after_the_start_says_its_window() {
+        let mut r = Reporter { started: None, last: None, totals: Totals::default() };
+        let t = Instant::now();
+        r.begin(t);
+        let counts = [Counts::new()];
+        counts[0].refilled(Duration::from_millis(14), Duration::from_micros(2_667));
+        assert_eq!(r.tick(t + Duration::from_secs(4), counts.iter().map(|c| (0, c))), None, "under 5 s");
+        let line = r.tick(t + Duration::from_secs(5), counts.iter().map(|c| (0, c)));
+        let line = line.expect("the first window's line");
+        assert!(line.starts_with("audio: last 5 s: 1 late refills"), "{line}");
+        assert_eq!(counts[0].peek(), (0, 0), "taken");
     }
 
     #[test]

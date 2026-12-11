@@ -15,10 +15,11 @@
 //! save read), what every thread of ours noted it waits for (the stall
 //! report's lines), and every thread's stack. It changes nothing.
 //!
-//! A window whose draws reach [`LOW_DRAWS`] a frame ends the watch (the
-//! world draws); a window without frames starts the 30 s again (frames
-//! that stop are the stall report's). Needs the stall thread
-//! (`LARP_STALL_S` not 0).
+//! A window whose draws reach [`LOW_DRAWS`] a frame starts the 30 s again
+//! (frames still in flight when the load was asked for are full ones);
+//! five such windows in a row end the watch (the world draws). A window
+//! without frames changes nothing (frames that stop are the stall
+//! report's). Needs the stall thread (`LARP_STALL_S` not 0).
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -29,6 +30,8 @@ pub(crate) const LOW_DRAWS: u64 = 50;
 /// Loading frames for this long after a request are said.
 pub(crate) const AFTER: Duration = Duration::from_secs(30);
 const WINDOW_MS: u64 = 1000;
+/// Full windows in a row that end the watch: the world is drawn.
+const WORLD_WINDOWS: u32 = 5;
 
 /// What the watch found, said once per request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +52,8 @@ struct Armed {
     frames: u64,
     draws: u64,
     said: bool,
+    /// Full windows in a row.
+    full_windows: u32,
 }
 
 /// The watch: a request, and windows of the frame and draw counts.
@@ -79,6 +84,7 @@ impl Watch {
                     frames: 0,
                     draws: 0,
                     said: false,
+                    full_windows: 0,
                 })
             }
         }
@@ -100,13 +106,22 @@ impl Watch {
         let armed = self.armed.as_mut()?;
         let (frames, draws) = (frame.saturating_sub(frame0), drawn.saturating_sub(drawn0));
         if frames == 0 {
-            (armed.low_since_ms, armed.frames, armed.draws) = (None, 0, 0);
+            // Frames that stop are the stall report's; a short gap inside a
+            // load is still the load.
             return None;
         }
         if draws >= LOW_DRAWS * frames {
-            self.armed = None;
+            // A full window: the world, or the frames still in flight when
+            // the load was asked for. The loading run begins again, and
+            // only the world drawn for WORLD_WINDOWS in a row ends the watch.
+            (armed.low_since_ms, armed.frames, armed.draws) = (None, 0, 0);
+            armed.full_windows += 1;
+            if armed.full_windows >= WORLD_WINDOWS {
+                self.armed = None;
+            }
             return None;
         }
+        armed.full_windows = 0;
         let since = *armed.low_since_ms.get_or_insert(start.max(armed.at_ms));
         armed.frames += frames;
         armed.draws += draws;
@@ -232,9 +247,33 @@ mod tests {
         let (mut frame, mut drawn) = (0, 0);
         w.arm("a game save was read", 0);
         run(&mut w, 0, 20, 60, 9, &mut frame, &mut drawn);
-        run(&mut w, 20, 2, 60, 900, &mut frame, &mut drawn);
-        assert_eq!(w.armed_by(), None, "the world drew: the watch ends");
-        assert!(run(&mut w, 22, 60, 60, 9, &mut frame, &mut drawn).is_empty());
+        run(&mut w, 20, 5, 60, 900, &mut frame, &mut drawn);
+        assert_eq!(w.armed_by(), None, "the world drew for 5 s: the watch ends");
+        assert!(run(&mut w, 25, 60, 60, 9, &mut frame, &mut drawn).is_empty());
+    }
+
+    #[test]
+    fn full_frames_still_in_flight_after_the_request_do_not_end_the_watch() {
+        let mut w = Watch::new();
+        let (mut frame, mut drawn) = (0, 0);
+        w.arm("a game save was read", 0);
+        // The world's last frames, then the load's.
+        assert!(run(&mut w, 0, 1, 60, 400, &mut frame, &mut drawn).is_empty());
+        let said = run(&mut w, 1, 300, 60, 9, &mut frame, &mut drawn);
+        assert_eq!(said.len(), 1, "said once: {said:?}");
+        assert!((30 * S..32 * S).contains(&said[0].low_ms), "the 30 s run from the first loading frame: {:?}", said[0]);
+    }
+
+    #[test]
+    fn a_full_second_inside_a_load_starts_the_30_s_again() {
+        let mut w = Watch::new();
+        let (mut frame, mut drawn) = (0, 0);
+        w.arm("a game save was read", 0);
+        assert!(run(&mut w, 0, 20, 60, 9, &mut frame, &mut drawn).is_empty());
+        assert!(run(&mut w, 20, 1, 60, 900, &mut frame, &mut drawn).is_empty());
+        assert_eq!(w.armed_by(), Some("a game save was read"), "one full second is not the world");
+        assert!(run(&mut w, 21, 29, 60, 9, &mut frame, &mut drawn).is_empty(), "the 30 s began again");
+        assert_eq!(run(&mut w, 50, 10, 60, 9, &mut frame, &mut drawn).len(), 1);
     }
 
     #[test]
@@ -245,15 +284,17 @@ mod tests {
     }
 
     #[test]
-    fn frames_that_stop_start_the_30_s_again() {
+    fn short_gaps_without_frames_do_not_hide_a_stuck_load() {
         let mut w = Watch::new();
         let (mut frame, mut drawn) = (0, 0);
         w.arm("the title's render phases were built", 0);
-        assert!(run(&mut w, 0, 20, 60, 9, &mut frame, &mut drawn).is_empty());
-        // Five seconds with no frame: the stall report's, not this.
-        assert!(run(&mut w, 20, 5, 0, 0, &mut frame, &mut drawn).is_empty());
-        assert!(run(&mut w, 25, 25, 60, 9, &mut frame, &mut drawn).is_empty(), "the 30 s began again");
-        assert_eq!(run(&mut w, 50, 10, 60, 9, &mut frame, &mut drawn).len(), 1);
+        let mut said = Vec::new();
+        for round in 0..20 {
+            let t = round * 30;
+            said.extend(run(&mut w, t, 28, 60, 9, &mut frame, &mut drawn));
+            said.extend(run(&mut w, t + 28, 2, 0, 0, &mut frame, &mut drawn));
+        }
+        assert_eq!(said.len(), 1, "a load of 600 s with 2 s gaps is said once: {said:?}");
     }
 
     #[test]

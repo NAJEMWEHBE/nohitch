@@ -18,7 +18,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -572,7 +572,7 @@ pub extern "system" fn ReadFile(
     let failed = (done == 0 && error != ERROR_IO_PENDING).then_some(error);
     if failed.is_some() || FAILING.load(Ordering::Relaxed) {
         let mut failures = lock_failures();
-        if let Some(in_a_row) = failures.note(buffer as usize, len, failed) {
+        if let Some(in_a_row) = failures.note(Instant::now(), buffer as usize, len, failed) {
             tracing::warn!(
                 in_a_row,
                 len,
@@ -582,7 +582,7 @@ pub extern "system" fn ReadFile(
                  without end, so a load can stand here (said at each power of two from 4)"
             );
         }
-        FAILING.store(failures.same.is_some(), Ordering::Relaxed);
+        FAILING.store(failures.is_failing(), Ordering::Relaxed);
     }
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
@@ -597,46 +597,73 @@ struct Failures {
     total: u64,
     last_error: u32,
     last_at: Option<Instant>,
-    /// The read (destination, length) that failed last, until it succeeds.
-    same: Option<(usize, u32)>,
-    in_a_row: u64,
+    /// Reads failing without a success between, each until it succeeds or
+    /// has not failed for [`FORGET_AFTER`]; at most [`FOLLOWED`].
+    failing: Vec<Failing>,
 }
 
+/// One read (destination, length) failing again and again.
+struct Failing {
+    buffer: usize,
+    len: u32,
+    in_a_row: u64,
+    last: Instant,
+}
+
+/// A failed read not tried again for this long has moved on.
+const FORGET_AFTER: Duration = Duration::from_secs(10);
+/// Failing reads followed at once (a retry loop per thread).
+const FOLLOWED: usize = 8;
+
 impl Failures {
-    /// A read of `len` bytes into `buffer` ended, with `failed`'s error if
-    /// it failed. Returns how many times in a row this same read has failed
-    /// when that is 4, 8, 16 and so on (a warning's worth).
-    fn note(&mut self, buffer: usize, len: u32, failed: Option<u32>) -> Option<u64> {
+    /// A read of `len` bytes into `buffer` ended at `now`, with `failed`'s
+    /// error if it failed. Returns how many times in a row this same read
+    /// has failed when that is 4, 8, 16 and so on (a warning's worth).
+    fn note(&mut self, now: Instant, buffer: usize, len: u32, failed: Option<u32>) -> Option<u64> {
+        self.failing.retain(|f| now.saturating_duration_since(f.last) < FORGET_AFTER);
+        let at = self.failing.iter().position(|f| (f.buffer, f.len) == (buffer, len));
         let Some(error) = failed else {
-            if self.same == Some((buffer, len)) {
-                (self.same, self.in_a_row) = (None, 0);
+            if let Some(at) = at {
+                self.failing.swap_remove(at);
             }
             return None;
         };
         self.total += 1;
-        (self.last_error, self.last_at) = (error, Some(Instant::now()));
-        if self.same == Some((buffer, len)) {
-            self.in_a_row += 1;
-        } else {
-            (self.same, self.in_a_row) = (Some((buffer, len)), 1);
-        }
-        (self.in_a_row >= 4 && self.in_a_row.is_power_of_two()).then_some(self.in_a_row)
+        (self.last_error, self.last_at) = (error, Some(now));
+        let failing = match at {
+            Some(at) => &mut self.failing[at],
+            None => {
+                if self.failing.len() >= FOLLOWED {
+                    let oldest = (0..self.failing.len()).min_by_key(|&i| self.failing[i].last).unwrap_or(0);
+                    self.failing.swap_remove(oldest);
+                }
+                self.failing.push(Failing { buffer, len, in_a_row: 0, last: now });
+                self.failing.last_mut().expect("just pushed")
+            }
+        };
+        failing.in_a_row += 1;
+        failing.last = now;
+        (failing.in_a_row >= 4 && failing.in_a_row.is_power_of_two()).then_some(failing.in_a_row)
     }
 
-    fn lines(&self) -> Vec<String> {
+    fn is_failing(&self) -> bool {
+        !self.failing.is_empty()
+    }
+
+    fn lines(&self, now: Instant) -> Vec<String> {
         let Some(at) = self.last_at else {
             return vec!["file reads: no ReadFile has failed".to_owned()];
         };
         let mut line = format!(
             "file reads: {} ReadFile calls failed so far, the last {} s ago (error {})",
             self.total,
-            at.elapsed().as_secs(),
+            now.saturating_duration_since(at).as_secs(),
             self.last_error
         );
-        if let Some((buffer, len)) = self.same {
+        for f in &self.failing {
             line += &format!(
-                "; the same read ({len} bytes into {buffer:#x}) has failed {} times in a row and not succeeded since",
-                self.in_a_row
+                "; the read of {} bytes into {:#x} has failed {} times in a row and not succeeded since",
+                f.len, f.buffer, f.in_a_row
             );
         }
         vec![line]
@@ -647,8 +674,7 @@ static FAILURES: Mutex<Failures> = Mutex::new(Failures {
     total: 0,
     last_error: 0,
     last_at: None,
-    same: None,
-    in_a_row: 0,
+    failing: Vec::new(),
 });
 /// A read is failing again and again: successes look at [`FAILURES`] too.
 static FAILING: AtomicBool = AtomicBool::new(false);
@@ -660,7 +686,7 @@ fn lock_failures() -> MutexGuard<'static, Failures> {
 /// What a load that lasts too long says of file reads (threads in a read
 /// are in the stall report's lines, with their age).
 pub(crate) fn waiting_lines() -> Vec<String> {
-    lock_failures().lines()
+    lock_failures().lines(Instant::now())
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -898,26 +924,57 @@ mod tests {
     #[test]
     fn one_read_failing_again_and_again_is_counted_in_a_row() {
         let mut f = Failures::default();
-        let said: Vec<u64> = (0..20).filter_map(|_| f.note(0x7000, 4096, Some(5))).collect();
+        let t = Instant::now();
+        let said: Vec<u64> = (0..20).filter_map(|_| f.note(t, 0x7000, 4096, Some(5))).collect();
         assert_eq!(said, [4, 8, 16]);
-        let line = &f.lines()[0];
+        let line = &f.lines(t)[0];
         assert!(line.starts_with("file reads: 20 ReadFile calls failed so far, the last 0 s ago (error 5)"), "{line}");
-        assert!(line.contains("the same read (4096 bytes into 0x7000) has failed 20 times in a row"), "{line}");
+        assert!(line.contains("the read of 4096 bytes into 0x7000 has failed 20 times in a row"), "{line}");
         // Another read's success does not end the run; its own does.
-        f.note(0x9000, 64, None);
-        assert_eq!(f.same, Some((0x7000, 4096)));
-        f.note(0x7000, 4096, None);
-        assert_eq!(f.same, None);
-        assert!(!f.lines()[0].contains("in a row"));
+        f.note(t, 0x9000, 64, None);
+        assert!(f.is_failing());
+        f.note(t, 0x7000, 4096, None);
+        assert!(!f.is_failing());
+        assert!(!f.lines(t)[0].contains("in a row"));
     }
 
     #[test]
     fn failures_of_different_reads_are_not_in_a_row() {
         let mut f = Failures::default();
+        let t = Instant::now();
         for i in 0..10 {
-            assert_eq!(f.note(0x1000 * (i + 1), 512, Some(998)), None);
+            assert_eq!(f.note(t, 0x1000 * (i + 1), 512, Some(998)), None);
         }
-        assert_eq!(f.in_a_row, 1);
-        assert_eq!(Failures::default().lines(), ["file reads: no ReadFile has failed"]);
+        assert_eq!(Failures::default().lines(t), ["file reads: no ReadFile has failed"]);
+    }
+
+    /// Two threads' retry loops fail in turn: each read is followed on its own.
+    #[test]
+    fn two_reads_failing_in_turn_are_each_warned_of() {
+        let mut f = Failures::default();
+        let t = Instant::now();
+        let said: Vec<u64> = (0..16u32)
+            .filter_map(|i| f.note(t, if i % 2 == 0 { 0x7000 } else { 0x9000 }, 4096, Some(5)))
+            .collect();
+        assert_eq!(said, [4, 4, 8, 8]);
+        let line = &f.lines(t)[0];
+        assert!(line.contains("into 0x7000 has failed 8 times in a row"), "{line}");
+        assert!(line.contains("into 0x9000 has failed 8 times in a row"), "{line}");
+    }
+
+    /// One failure the title never retries is forgotten after 10 s, so
+    /// successes stop taking the lock and the report stops naming it.
+    #[test]
+    fn a_failure_never_retried_is_forgotten() {
+        let mut f = Failures::default();
+        let t = Instant::now();
+        f.note(t, 0x7000, 4096, Some(38));
+        f.note(t + Duration::from_secs(5), 0x10000, 4096, None);
+        assert!(f.is_failing(), "5 s on, still followed");
+        f.note(t + Duration::from_secs(11), 0x11000, 4096, None);
+        assert!(!f.is_failing(), "11 s on, forgotten");
+        let line = &f.lines(t + Duration::from_secs(11))[0];
+        assert!(line.starts_with("file reads: 1 ReadFile calls failed so far, the last 11 s ago (error 38)"), "{line}");
+        assert!(!line.contains("in a row"), "{line}");
     }
 }
