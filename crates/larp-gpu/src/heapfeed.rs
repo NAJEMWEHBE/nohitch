@@ -201,9 +201,9 @@ const CPU_SPARE_CAP: usize = 16 << 20;
 const CPU_SPAN_FROM: usize = 0;
 
 /// Whether a single announcement of `len` bytes should stage in [`Feed::cpu_buf`]
-/// before coalescing and packing at [`send`]. Disabled when
-/// `LARP_HEAP_COPY_QUEUE=1` (`copy_queue_forced`) so the rollback restores the
-/// exact legacy direct-staging announcement path.
+/// before coalescing and packing at [`send`]. Disabled on the legacy path
+/// (`copy_queue_forced`, the default unless `LARP_HEAP_COPY_QUEUE=0`) so it
+/// keeps the exact legacy direct-staging announcement path.
 fn should_cpu_stage(copy_queue_forced: bool, len: usize) -> bool {
     !copy_queue_forced && len <= CPU_STAGE_LIMIT
 }
