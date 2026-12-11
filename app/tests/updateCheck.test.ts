@@ -132,7 +132,7 @@ describe('parseLatestRelease', () => {
 
 describe('checkForUpdates', () => {
   it('pins the app version and release URLs', () => {
-    expect(CURRENT_APP_VERSION).toBe('1.0.0');
+    expect(CURRENT_APP_VERSION).toBe('1.0.1');
     expect(RELEASES_PAGE_URL).toBe('https://github.com/NAJEMWEHBE/nohitch/releases/latest');
     expect(RELEASES_API_URL).toBe('https://api.github.com/repos/NAJEMWEHBE/nohitch/releases/latest');
   });
@@ -160,8 +160,12 @@ describe('checkForUpdates', () => {
   });
 
   it('reports up-to-date when the latest tag equals the current version', async () => {
-    const result = await checkForUpdates(async () => jsonResponse(releaseJson('v1.0.0')));
-    expect(result).toEqual({ status: 'up-to-date', currentVersion: '1.0.0', latestVersion: '1.0.0' });
+    const result = await checkForUpdates(async () => jsonResponse(releaseJson(`v${CURRENT_APP_VERSION}`)));
+    expect(result).toEqual({
+      status: 'up-to-date',
+      currentVersion: CURRENT_APP_VERSION,
+      latestVersion: CURRENT_APP_VERSION,
+    });
   });
 
   it('reports up-to-date when the running build is newer than the latest release', async () => {

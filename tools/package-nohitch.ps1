@@ -64,6 +64,9 @@ param(
     [string]$ShaderReplaceDir = '',
 
     [Parameter(Mandatory = $false)]
+    [string]$D3D12Dir = '',
+
+    [Parameter(Mandatory = $false)]
     [string]$LicensePath = '',
 
     [Parameter(Mandatory = $false)]
@@ -361,11 +364,28 @@ $resolvedRuntime = Resolve-ExistingFile -ExplicitPath $RuntimeExe -Label 'Runtim
 )
 
 $resolvedShaders = Resolve-ExistingDirectory -ExplicitPath $ShaderReplaceDir -Label 'compiled shader-replace' -CandidatePaths @(
+    (Join-Path $resolvedRepo 'target\shader-replace'),
     (Join-Path $resolvedRepo 'shader-replace'),
     (Join-Path $resolvedRepo 'target\release\shader-replace'),
     (Join-Path $resolvedRepo 'assets\shader-replace'),
     (Join-Path $resolvedRepo 'shaders\replace')
 )
+
+$resolvedD3D12Dir = ''
+if (-not [string]::IsNullOrWhiteSpace($D3D12Dir)) {
+    if (-not (Test-Path -LiteralPath $D3D12Dir -PathType Container)) {
+        throw "Required D3D12 Agility SDK directory not found at specified path: $D3D12Dir"
+    }
+    $resolvedD3D12Dir = (Resolve-Path -LiteralPath $D3D12Dir).ProviderPath
+}
+else {
+    foreach ($d3dCand in @((Join-Path $resolvedRepo 'D3D12'), (Join-Path $resolvedRepo 'target\release\D3D12'))) {
+        if (Test-Path -LiteralPath (Join-Path $d3dCand 'D3D12Core.dll') -PathType Leaf) {
+            $resolvedD3D12Dir = (Resolve-Path -LiteralPath $d3dCand).ProviderPath
+            break
+        }
+    }
+}
 
 $resolvedLicense = Resolve-ExistingFile -ExplicitPath $LicensePath -Label 'LICENSE (GPL-3.0)' -CandidatePaths @(
     (Join-Path $resolvedRepo 'LICENSE'),
@@ -425,6 +445,22 @@ try {
     }
     if ($copiedShaderCount -eq 0) {
         throw "Compiled shader-replace directory contains zero packageable shader files: $resolvedShaders"
+    }
+
+    # Copy Microsoft DirectX 12 Agility SDK runtime DLLs (D3D12Core.dll / d3d12SDKLayers.dll) when provided
+    if (-not [string]::IsNullOrWhiteSpace($resolvedD3D12Dir)) {
+        $coreDll = Join-Path $resolvedD3D12Dir 'D3D12Core.dll'
+        if (-not (Test-Path -LiteralPath $coreDll -PathType Leaf)) {
+            throw "D3D12 Agility SDK directory is missing required D3D12Core.dll: $resolvedD3D12Dir"
+        }
+        $stagedD3D12Dir = Join-Path $stageDir 'D3D12'
+        [void](New-Item -ItemType Directory -Path $stagedD3D12Dir -Force)
+        Copy-Item -LiteralPath $coreDll -Destination (Join-Path $stagedD3D12Dir 'D3D12Core.dll') -Force
+        $layersDll = Join-Path $resolvedD3D12Dir 'd3d12SDKLayers.dll'
+        if (Test-Path -LiteralPath $layersDll -PathType Leaf) {
+            Copy-Item -LiteralPath $layersDll -Destination (Join-Path $stagedD3D12Dir 'd3d12SDKLayers.dll') -Force
+        }
+        Write-Step "Staged DirectX 12 Agility SDK into D3D12\."
     }
 
     # --- 5. Generate internal SHA256SUMS.txt (ordinal-sorted relative forward-slash paths) ---
