@@ -100,6 +100,18 @@ fn var<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
 }
 
+/// Bytes of a size setting `name` given in MiB (`value`, at least 1);
+/// `default` MiB where the bytes would not fit in 64 bits.
+fn mib(name: &str, value: u64, default: u64) -> u64 {
+    match value.max(1).checked_mul(1 << 20) {
+        Some(bytes) => bytes,
+        None => {
+            tracing::warn!("{name}: {value} MiB is too large, {default} MiB is used");
+            default << 20
+        }
+    }
+}
+
 fn config() -> Option<&'static Config> {
     static CONFIG: OnceLock<Option<Config>> = OnceLock::new();
     CONFIG.get_or_init(read_config).as_ref()
@@ -135,7 +147,7 @@ fn read_config() -> Option<Config> {
         }
         ok.then(|| [f[0], f[1], f[2], f[3]])
     });
-    let mb = |name: &str, default: u64| var(name, default).max(1) << 20;
+    let mb = |name: &str, default: u64| mib(name, var(name, default), default);
     let c = Config {
         watch,
         first: var("LARP_RECORD_FIRST", 4u32).max(1),
@@ -427,8 +439,9 @@ struct Alloc {
     dropped_now: bool,
     /// Frames (at recording) whose toggle copies were dropped.
     dropped: Vec<u64>,
-    /// Asset textures copied this session: (resource, host texture).
-    assets: HashMap<(usize, usize), (u64, String)>,
+    /// Asset textures copied this session: (resource, host texture) to the
+    /// execution and place of the copy and its frame at recording.
+    assets: HashMap<(usize, usize), (u64, String, u64)>,
 }
 
 static ALLOC: Mutex<Option<Alloc>> = Mutex::new(None);
@@ -556,6 +569,48 @@ fn drop_frame(a: &mut Alloc, record_frame: u64) {
         for e in ch.entries.iter_mut().filter(|e| e.record_frame == record_frame) {
             e.dropped = true;
         }
+    }
+    // An asset texture whose copy was dropped is copied again at its next
+    // use, not named "same as" a copy that is not saved.
+    a.assets.retain(|_, (_, _, frame)| *frame != record_frame);
+}
+
+/// Forgets the input copy of host texture `host` (it was written since):
+/// the next watched execution that reads it copies it again.
+fn forget_input(a: &mut Alloc, host: usize) {
+    a.inputs.remove(&host);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Alloc, drop_frame, forget_input, mib};
+
+    #[test]
+    fn an_asset_copied_in_a_dropped_frame_is_copied_again() {
+        let mut a = Alloc::default();
+        a.assets.insert((1, 2), (7, "ps:t0".into(), 5));
+        a.assets.insert((3, 4), (8, "ps:t1".into(), 4));
+        drop_frame(&mut a, 5);
+        assert!(!a.assets.contains_key(&(1, 2)));
+        assert!(a.assets.contains_key(&(3, 4)));
+    }
+
+    #[test]
+    fn a_cleared_input_is_copied_again() {
+        let mut a = Alloc::default();
+        a.inputs.insert(9, (7, "ps:t0".into()));
+        a.inputs.insert(10, (7, "ps:t1".into()));
+        forget_input(&mut a, 9);
+        assert!(!a.inputs.contains_key(&9));
+        assert!(a.inputs.contains_key(&10));
+    }
+
+    #[test]
+    fn a_size_too_large_for_64_bits_falls_back_to_the_default() {
+        assert_eq!(mib("X", 128, 64), 128 << 20);
+        assert_eq!(mib("X", 0, 64), 1 << 20);
+        assert_eq!(mib("X", 1 << 44, 64), 64 << 20);
+        assert_eq!(mib("X", u64::MAX, 64), 64 << 20);
     }
 }
 
@@ -728,6 +783,12 @@ pub(crate) fn clear(list: &HostList, resource: usize, what: impl FnOnce() -> Str
     if config().is_none() {
         return;
     }
+    // The clear writes the texture: a watched execution that reads it next
+    // gets a copy of its own, not the one from before the clear.
+    if let Some(tex) = crate::resource::host_copy_made(resource as This) {
+        let host = Arc::as_ptr(&tex) as usize;
+        with_alloc(|a| forget_input(a, host));
+    }
     let list_id = list.id();
     let mut exec = Exec {
         id: NEXT.fetch_add(1, Relaxed),
@@ -848,8 +909,8 @@ fn texture(
     {
         let earlier = with_alloc(|a| {
             frame_turn(a, record_frame);
-            if asset && let Some(s) = a.assets.get(&(resource, host)) {
-                return Some((s.clone(), true));
+            if asset && let Some((e, p, _)) = a.assets.get(&(resource, host)) {
+                return Some(((*e, p.clone()), true));
             }
             if role == "in" && let Some(s) = a.inputs.get(&host) {
                 return Some((s.clone(), false));
@@ -920,7 +981,7 @@ fn texture(
             a.inputs.remove(&host);
         }
         if asset {
-            a.assets.insert((resource, host), (exec, copy.place.clone()));
+            a.assets.insert((resource, host), (exec, copy.place.clone(), record_frame));
         }
         Ok(got)
     });
