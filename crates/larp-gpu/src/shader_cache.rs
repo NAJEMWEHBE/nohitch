@@ -92,6 +92,23 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// Combined build stamp for the pipeline warm index: BLAKE3 over the
+/// translator's [`build`] digest and the loaded shader replacements'
+/// [`crate::shader_replace::stamp`].
+#[allow(dead_code)]
+pub(crate) fn build_stamp() -> &'static [u8; 32] {
+    static STAMP: OnceLock<[u8; 32]> = OnceLock::new();
+    STAMP.get_or_init(|| combine_build_stamp(build(), crate::shader_replace::stamp()))
+}
+
+#[allow(dead_code)]
+fn combine_build_stamp(translator_build: &[u8; 32], replace_stamp: &[u8; 32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(translator_build);
+    h.update(replace_stamp);
+    *h.finalize().as_bytes()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -127,11 +144,10 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit; `made` keeps the
-/// translation a miss made, which [`cached`] returns as it is once the entry
-/// is written, rather than read it back from disk and decode it again.
+/// The cache entry's converter: the container in, the encoded translation out.
+/// `ran` tells a miss from a hit; `made` keeps the translation a miss made,
+/// which [`cached`] returns as it is once the entry is written, rather than
+/// read it back from disk and decode it again.
 struct Translate<F> {
     /// The converter's name: the translation or its quad mask variant.
     id: &'static str,
@@ -150,7 +166,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(input).map_err(anyhow::Error::msg)?;
         let encoded = {
             let _zone = larp_tracy::zone!("shader cache: encode");
             encode(&shader)
@@ -159,10 +175,6 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         Ok(encoded)
     }
 }
-
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -180,8 +192,9 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let wave32_byte = [u8::from(wave32)];
+    let diagnostics_byte = [u8::from(diagnostics)];
+    let key_parts: [&[u8]; 5] = [&build[..], &wave32_byte, &diagnostics_byte, &rules[..], container];
     let converter = Translate {
         id,
         translate,
@@ -190,7 +203,7 @@ fn cached(
     };
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .get_or_convert_parts(&converter, &key_parts, container)
             .map_err(|e| format!("{e:#}"))?;
         // A miss: the translation just made and written, as it is.
         if let Some(shader) = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -512,6 +525,60 @@ pub(crate) mod tests {
     #[test]
     fn the_encoding_round_trips() {
         assert_eq!(decode(&encode(&shader())), Some(shader()));
+    }
+
+    #[test]
+    fn build_stamp_combines_translator_build_and_replacement_stamp() {
+        let a = combine_build_stamp(&[1u8; 32], &[2u8; 32]);
+        let b = combine_build_stamp(&[1u8; 32], &[2u8; 32]);
+        let diff_build = combine_build_stamp(&[3u8; 32], &[2u8; 32]);
+        let diff_replace = combine_build_stamp(&[1u8; 32], &[4u8; 32]);
+        assert_eq!(a, b);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, diff_build);
+        assert_ne!(a, diff_replace);
+        assert_eq!(*build_stamp(), combine_build_stamp(build(), crate::shader_replace::stamp()));
+    }
+
+    #[test]
+    fn cached_hits_entries_written_with_legacy_concatenated_key() {
+        struct LegacyWriter(&'static str);
+        impl Converter for LegacyWriter {
+            fn id(&self) -> &'static str {
+                self.0
+            }
+            fn version(&self) -> u32 {
+                2
+            }
+            fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+                Ok(encode(&shader()))
+            }
+        }
+        let (cache, dir) = cache();
+        let build_hash = [9u8; 32];
+        let rules_hash = [5u8; 32];
+        let container = b"legacy-shader-container-bytes";
+        let legacy_input = [&build_hash[..], &[1u8], &[0u8], &rules_hash[..], container].concat();
+        cache.get_or_convert(&LegacyWriter("test.dxil"), &legacy_input).unwrap();
+
+        let runs = AtomicUsize::new(0);
+        let got = cached(
+            &cache,
+            "test.dxil",
+            &build_hash,
+            true,
+            false,
+            &rules_hash,
+            container,
+            |_| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Ok(shader())
+            },
+        )
+        .unwrap();
+        assert_eq!(got, shader());
+        assert_eq!(runs.load(Ordering::Relaxed), 0, "streaming cache key must hit legacy entry");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn walk_files(dir: &std::path::Path) -> usize {
