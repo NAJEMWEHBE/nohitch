@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const es: TranslationDictionary = {
+  'common.listSeparator': ', ',
+  'common.ltrIsolate': '{value}',
   'language.label': "Idioma",
   'language.ariaLabel': "Seleccionar idioma de la interfaz",
   'language.switcherHint': "Cambia el idioma de la interfaz del Control Deck al instante.",
@@ -365,6 +367,9 @@ export const es: TranslationDictionary = {
   'autoDetect.bias.performance': "Rendimiento",
   'autoDetect.bias.balanced': "Equilibrio",
   'autoDetect.bias.quality': "Calidad",
+  'autoDetect.biasWord.performance': 'rendimiento',
+  'autoDetect.biasWord.balanced': 'equilibrado',
+  'autoDetect.biasWord.quality': 'calidad',
   'autoDetect.vrrQuestion': "¿Está activado G-SYNC o FreeSync en esta pantalla?",
   'autoDetect.vrr.yes': "Sí",
   'autoDetect.vrr.no': "No",
@@ -423,6 +428,21 @@ export const es: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': "adaptador sin nombre",
   'autoDetect.summary.noProbeFailure': "no hubo informe de sondeo de hardware disponible",
   'autoDetect.summary.gpuUnconfirmedFailure': "no se pudo confirmar la GPU",
+  'autoDetect.summary.genericGpu': 'la GPU',
+  'autoDetect.failure.unknownVendor': 'fabricante de GPU no reconocido como NVIDIA, AMD o Intel',
+  'autoDetect.failure.integratedByName':
+    'la GPU {vendor} "{gpu}" es un chip integrado por nombre (sus {vram} son memoria compartida del sistema)',
+  'autoDetect.failure.vramNotGiven': 'GPU {vendor} sin VRAM indicada, por lo que se trata como integrada',
+  'autoDetect.failure.lowVramIntegrated':
+    'la GPU {vendor} parece integrada ({vram} de VRAM dedicada, por debajo de {minGb} GB)',
+  'autoDetect.arch.gtx': 'GeForce GTX (sin núcleos Tensor)',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX (generación no indicada)',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce (sin DXR 1.1, generación no indicada)',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX (generación no indicada)',
+  'autoDetect.arch.arcUnknown': 'Arc (serie no indicada)',
+  'autoDetect.arch.unknown': 'GPU desconocida o integrada',
+  'autoDetect.descriptorHeap.standard1M': 'estándar 1M',
+  'autoDetect.descriptorHeap.unified2M': 'unificado 2M',
   'autoDetect.reason.upscalerFallback': "Reescalador: Nativo (desactivado), porque falló la detección de GPU ({failure}), así que no se fuerza ningún reescalador de fabricante sin confirmar el hardware.",
   'autoDetect.reason.upscalerRtxUnknown': "Reescalador: DLSS Super Resolution, porque {gpu} reporta ray tracing nivel {dxrTier} o superior, lo que indica una GeForce RTX aunque la generación no aparezca en el nombre.",
   'autoDetect.reason.upscalerDlss': "Reescalador: DLSS Super Resolution, porque {gpu} es una tarjeta NVIDIA {arch} con núcleos Tensor.",
@@ -514,7 +534,7 @@ export const es: TranslationDictionary = {
   'shaders.heroFaultsFoot': "{count} fallos RGB9E5 detectados",
   'shaders.heroViewsLabel': "Ray Structure Views (.views)",
   'shaders.heroRayQueryFoot': "{count} shaders TraceRayInline integrados",
-  'shaders.heroInterfacesLabel': "Interfaces sin traducir",
+  'shaders.heroInterfacesLabel': 'Interfaces sin convertir',
   'shaders.heroInterfacesFoot': "Contratos explícitos .interface",
   'shaders.filterAria': "Filtro de shaders",
   'shaders.filterAll': "Todos ({count})",
@@ -651,6 +671,12 @@ export const es: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': "{reason} (carpeta de datos del Runtime, LARP_DATA_DIR)",
   'backend.cacheIsolationDeckStateSuffix': "{reason} (carpeta de estado del Control Deck)",
   'backend.cacheRuntimeFoldersMissing': "no se encuentran las carpetas del Runtime: define LARP_CACHE_DIR y LARP_DATA_DIR",
+  'backend.installDirOneDrive':
+    'NoHitch se está ejecutando dentro de una carpeta de OneDrive. La sincronización en la nube puede bloquear archivos de la caché de shaders e interrumpir escrituras — mueve la carpeta a una ruta local normal como C:\\Games\\NoHitch.',
+  'backend.installDirProgramFiles':
+    'NoHitch está dentro de Program Files, donde Windows restringe el acceso de escritura. Mueve la carpeta a una ruta local normal como C:\\Games\\NoHitch.',
+  'backend.installDirWindowsSystem':
+    'NoHitch está dentro de una carpeta protegida del sistema de Windows. Mueve la carpeta a una ruta local normal como C:\\Games\\NoHitch.',
   'backend.unitBytes': "{count} bytes",
   'controls.label': 'Controles',
   'controls.summaryIntro': 'Con bindings.ini junto a nohitch-runtime.exe (viene en el zip de la versión), el teclado y el ratón funcionan como un mando de Xbox: primero haz clic en la ventana del juego y luego pulsa Enter para confirmar{menuMouse}. ',

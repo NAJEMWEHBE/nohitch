@@ -4,7 +4,9 @@ import {
   prewarmProgressPercent,
   type PrewarmStatus,
 } from '../contracts/prewarm';
+import { translateBackendMessage } from '../i18n/backendMessages';
 import { useI18n } from '../i18n/context';
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
 
 export const PRECOMPILE_DESKTOP_ONLY_NOTE =
   'Pre-compiling shaders works only in the NoHitch Control Deck desktop app.';
@@ -22,12 +24,28 @@ export interface PrewarmControlProps {
   error?: string | null;
 }
 
+export interface PrewarmControlViewProps extends PrewarmControlProps {
+  t?: TranslateFn;
+  tBackend?: (rawMessage: string) => string;
+}
+
+const defaultTranslateBackend = (rawMessage: string): string => translateBackendMessage('en', rawMessage);
+
 /**
- * Starts and stops the shader pre-compile and shows its progress. It holds no state of its
- * own: the Deck owns the status and polls it while a run is active.
+ * Pure, hook-free view for shader pre-compile controls. Takes `t` / `tBackend`
+ * directly so unit tests can inspect element props without calling React hooks.
  */
-export function PrewarmControl({ variant, status, gameRunning, desktop, onStart, onStop, error }: PrewarmControlProps) {
-  const { t, tBackend } = useI18n();
+export function PrewarmControlView({
+  variant,
+  status,
+  gameRunning,
+  desktop,
+  onStart,
+  onStop,
+  error,
+  t = defaultTranslate,
+  tBackend = defaultTranslateBackend,
+}: PrewarmControlViewProps) {
   const active = status !== null && (status.state === 'running' || status.state === 'stopping');
 
   if (active) {
@@ -96,4 +114,13 @@ export function PrewarmControl({ variant, status, gameRunning, desktop, onStart,
       )}
     </div>
   );
+}
+
+/**
+ * Starts and stops the shader pre-compile and shows its progress. It holds no state of its
+ * own: the Deck owns the status and polls it while a run is active.
+ */
+export function PrewarmControl(props: PrewarmControlProps) {
+  const { t, tBackend } = useI18n();
+  return <PrewarmControlView {...props} t={t} tBackend={tBackend} />;
 }

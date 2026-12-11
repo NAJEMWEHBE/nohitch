@@ -19,6 +19,10 @@ import type { TranslationDictionary } from '../types';
  * Native-speaker review pending.
  */
 export const ar: TranslationDictionary = {
+  // ── Shared helpers ──────────────────────────────────────────────────────
+  'common.listSeparator': '، ',
+  'common.ltrIsolate': '\u2066{value}\u2069',
+
   // ── Language switcher ───────────────────────────────────────────────────
   'language.label': 'اللغة',
   'language.ariaLabel': 'اختر لغة العرض',
@@ -70,7 +74,7 @@ export const ar: TranslationDictionary = {
   'nav.updateErrGeneric': 'فشل التحقق من التحديثات. حاول لاحقًا.',
   'nav.updateErrNotObject': 'بيانات الإصدار غير صالحة.',
   'nav.updateErrDraft': 'أحدث إصدار ما زال مسودة.',
-  'nav.updateErrNoTag': 'الإصدار بلا رقم إصدار.',
+  'nav.updateErrNoTag': 'الإصدار بلا رقم نسخة.',
   'nav.updateErrBadTag': 'الوسم \u2066{tag}\u2069 ليس رقم إصدار صالحًا.',
   'nav.updateErrUntrustedUrl': 'رابط الإصدار لا يشير إلى صفحة إصدارات \u2066NoHitch\u2069.',
 
@@ -81,7 +85,8 @@ export const ar: TranslationDictionary = {
 
   // ── Deck: Compact Play ──────────────────────────────────────────────────
   'deck.compactTitle': 'لوحة اللعب المختصر',
-  'deck.compactSubtitle': 'إعداد بنقرة واحدة، ملف متوافق مع جميع بطاقات الرسوميات، فحص جاهزية هادئ، وإطلاق نظيف.',
+  'deck.compactSubtitle':
+    'إعداد بنقرة واحدة، وملف متوافق مع جميع بطاقات الرسوميات، وفحص جاهزية واضح، وإطلاق نظيف.',
   'deck.openPitwall': 'فتح منصة المراقبة',
   'deck.heroPreflightLabel': 'فحص الجاهزية',
   'deck.heroShadersFootSingular': 'مظلّلات بديلة: \u2066{total}\u2069 · أخطاء: \u2066{faults}\u2069',
@@ -91,12 +96,12 @@ export const ar: TranslationDictionary = {
   'deck.heroTargetFpsValue': '\u2066{fps} FPS\u2069',
   'deck.heroTargetBudgetFoot': 'ميزانية \u2066{ms} ms\u2069 للإطار',
   'deck.hero1PctLowLabel': 'أدنى \u20661%\u2069 (معيار \u2066CapFrameX 99th\u2069)',
-  'deck.hero1PctLowFoot': 'معدّل \u2066FPS\u2069 تجاوزه \u206699%\u2069 من الوقت',
+  'deck.hero1PctLowFoot': 'معدّل \u2066FPS\u2069 الذي يتجاوزه الأداء في \u206699%\u2069 من الوقت',
   'deck.heroCommitBudgetLabel': 'ميزانية \u2066Commit\u2069',
   'deck.quickProfileTitle': 'ملف الضبط السريع',
   'deck.quickProfileSubtitle':
     'يُرسَل إلى بيئة التشغيل عند الإطلاق: مسارات التجميع، واحتياطي \u2066Commit\u2069، ومعدّل \u2066FPS\u2069 المستهدف، ورافع الدقة، وتوليد الإطارات \u2066DLSS\u2069، ومسارات العرض الفرعي. {notWiredLabel}: تغيّر الملفات الجاهزة أيضًا {unwiredLabels}، ولا تقرؤها بيئة التشغيل.',
-  'deck.detectMyHardware': 'اكشف أجهزتي',
+  'deck.detectMyHardware': 'فحص عتاد الجهاز',
   'deck.allSettings': 'كل الإعدادات',
   'deck.fixPreflightBlock': 'عالج سبب المنع',
   'deck.launchRuntimeCleanly': 'إطلاق نظيف لبيئة التشغيل',
@@ -125,8 +130,8 @@ export const ar: TranslationDictionary = {
   'deck.pitwallTitle': 'منصة مراقبة بيانات الأداء',
   'deck.pitwallSubtitle':
     'راسم انتظام الإطارات بتردد \u206660 Hz\u2069، وأدنى \u20661%\u2069 و\u20660.1%\u2069 وفق \u2066CapFrameX\u2069، وميزانية \u2066Commit\u2069 في \u2066Windows\u2069، وتشخيص التقطّع.',
-  'deck.persistenceOn': 'الاحتفاظ: مفعّل',
-  'deck.persistenceOff': 'الاحتفاظ: متوقف',
+  'deck.persistenceOn': 'بقاء الأثر: مفعّل',
+  'deck.persistenceOff': 'بقاء الأثر: متوقف',
   'deck.resumeStream': 'استئناف البث بتردد \u206660 Hz\u2069',
   'deck.pauseStream': 'إيقاف البث مؤقتًا',
   'deck.testStallFlag': 'علامة تقطّع تجريبية',
@@ -180,14 +185,14 @@ export const ar: TranslationDictionary = {
   'launch.unwired.precisionGuardStrict': 'حارس الدقة الصارم',
   'launch.unwired.vramShieldEnabled': 'درع \u2066VRAM\u2069',
   'launch.unwired.telemetryPauseWhenHidden': 'إيقاف اللوحة عند إخفائها (اللوحة فقط)',
-  'launch.commandPlaceholder': 'nohitch-runtime.exe run "<ملف .exe للعبة>" --execute',
-  'launch.stateDirPlaceholder': 'NOHITCH_STATE_DIR=<مجلد حالة لوحة التحكم>',
+  'launch.commandPlaceholder': 'nohitch-runtime.exe run "<\u2067ملف \u2066.exe\u2069 للعبة\u2069>" --execute',
+  'launch.stateDirPlaceholder': 'NOHITCH_STATE_DIR=<\u2067مجلد حالة لوحة التحكم\u2069>',
 
   // ── Preflight Health ────────────────────────────────────────────────────
   'preflight.pageTitle': 'فحص الجاهزية',
   'preflight.pageSubtitle':
     'بوابة الاستعداد للإطلاق: سلامة مجلدات الجهاز، وحرّاس الدقة، وتوافق رافع الدقة مع البطاقة، وميزانية \u2066Commit\u2069، وتبديل الإطارات المستقل (\u2066Independent Flip\u2069).',
-  'preflight.verdictLabel': 'نتيجة فحص الجاهزية (هادئة عند سلامة كل شيء)',
+  'preflight.verdictLabel': 'نتيجة فحص الجاهزية (بلا تنبيهات عند سلامة كل شيء)',
   'preflight.verdictReady': 'جاهز',
   'preflight.verdictCheck': 'تحقّق',
   'preflight.verdictBlocked': 'ممنوع',
@@ -227,7 +232,7 @@ export const ar: TranslationDictionary = {
   'preflight.check.shaderPrecision.detailFault':
     'اكتُشف غياب المحدِّد \u2066precise\u2069 في مظلّل الإضاءة؛ مُنع الإطلاق.',
   'preflight.check.shaderPrecision.detailPass':
-    'تم التحقق من المظلّلات البديلة (\u2066{count}\u2069) من مخزون المستودع، مع \u20660\u2069 أخطاء \u2066RGB9E5\u2069.',
+    'تم التحقق من المظلّلات البديلة (\u2066{count}\u2069) من مخزون المستودع دون أي أخطاء \u2066RGB9E5\u2069 (\u20660\u2069).',
   'preflight.check.shaderPrecision.detailNotWiredSuffix':
     ' مفتاح حارس الدقة الصارم {notWiredLabel}: بيئة التشغيل لا تقرؤه.',
   'preflight.check.shaderPrecision.action': 'أعد حارس الدقة في \u2066shaders/replace\u2069',
@@ -261,7 +266,7 @@ export const ar: TranslationDictionary = {
   'preflight.check.cleanPaths.detailOverlapWithReason':
     'مجلدا ذاكرة المظلّلات المؤقتة والحفظ غير منفصلين بأمان، لذا لن تُمسح الذاكرة المؤقتة ({reason}).',
   'preflight.check.cleanPaths.detailPreview':
-    'الذاكرة المؤقتة المشتقة منفصلة عن ملفات الحفظ الدائمة وخارج شجرة المصدر.',
+    'الذاكرة المؤقتة المولَّدة منفصلة عن ملفات الحفظ الدائمة وخارج مجلد المصدر.',
   'preflight.check.cleanPaths.action': 'أبقِ مجلدَي ذاكرة المظلّلات المؤقتة والحفظ منفصلين',
 
   // ── Tuning Profiles & All Settings ──────────────────────────────────────
@@ -305,17 +310,17 @@ export const ar: TranslationDictionary = {
   'profiles.wiredSummaryBanner':
     'يُرسَل إلى بيئة التشغيل عند الإطلاق: رافع الدقة (\u2066Native\u2069 أو \u2066DLSS SR\u2069 أو \u2066FSR\u2069)، وتوليد الإطارات \u2066DLSS\u2069 أو \u2066FSR\u2069، و\u2066FPS\u2069 المستهدف، ومسارات العرض الفرعي، واحتياطي \u2066Commit\u2069، وحد مسارات التجميع. لا تدعمه بيئة التشغيل بعد: \u2066DLSS RR\u2069، و\u2066XeSS\u2069، وأوضاع العرض الأخرى، وحارس الدقة، ودرع \u2066VRAM\u2069 (تُحفظ ولا تُرسَل).',
   'profiles.upscalerModeLabel': 'وضع رفع الدقة',
-  'profiles.upscaler.native': 'Native (أصلي)',
+  'profiles.upscaler.native': 'أصلي (\u2066Native\u2069)',
   'profiles.upscaler.dlss_sr': 'DLSS SR',
-  'profiles.upscaler.dlss_rr': 'DLSS RR (لا تدعمه بيئة التشغيل بعد)',
+  'profiles.upscaler.dlss_rr': '\u2066DLSS RR\u2069 (لا تدعمه بيئة التشغيل بعد)',
   'profiles.upscaler.fsr': 'FSR',
-  'profiles.upscaler.xess': 'XeSS (لا تدعمه بيئة التشغيل بعد)',
+  'profiles.upscaler.xess': '\u2066XeSS\u2069 (لا تدعمه بيئة التشغيل بعد)',
   'profiles.presentModeLabel': 'وضع العرض لانتظام الإطارات',
-  'profiles.present.tearing_vrr': 'VRR مع السماح بالتمزّق (لا تدعمه بيئة التشغيل بعد)',
-  'profiles.present.vsync': 'VSync (لا تدعمه بيئة التشغيل بعد)',
+  'profiles.present.tearing_vrr': '\u2066VRR\u2069 مع السماح بالتمزّق (لا تدعمه بيئة التشغيل بعد)',
+  'profiles.present.vsync': '\u2066VSync\u2069 (لا تدعمه بيئة التشغيل بعد)',
   'profiles.present.frame_gen_dlss_g': 'توليد الإطارات \u2066DLSS\u2069',
   'profiles.present.frame_gen_fsr': 'توليد الإطارات \u2066FSR\u2069',
-  'profiles.present.mailbox': 'Mailbox (لا تدعمه بيئة التشغيل بعد)',
+  'profiles.present.mailbox': '\u2066Mailbox\u2069 (لا تدعمه بيئة التشغيل بعد)',
   'profiles.commitReserveLabel': 'احتياطي \u2066Commit\u2069 (\u2066{gb} GB\u2069)',
   'profiles.commitReserveAria': 'احتياطي \u2066Commit\u2069',
   'profiles.compileWorkersLabel': 'حد مسارات تجميع خطوط المعالجة (الخيوط: \u2066{count}\u2069)',
@@ -341,7 +346,7 @@ export const ar: TranslationDictionary = {
     'لا تُرسَل، وتُمسح إن ضُبطت في مكان آخر (يُترك القرار لملف إعدادات اللعبة): \u2066{vars}\u2069',
   'profiles.savedUnwiredLabel': 'محفوظ في هذا الملف — لا تدعمه بيئة التشغيل بعد (لا يُرسَل)',
   'profiles.cacheMaintenanceLabel': 'ذاكرة المظلّلات المؤقتة (اضغط مطولًا \u2066600 ms\u2069 للمسح)',
-  'profiles.cacheClearButton': 'اضغط مطولًا لمسح ذاكرة المظلّلات المؤقتة المشتقة',
+  'profiles.cacheClearButton': 'اضغط مطولًا لمسح ذاكرة المظلّلات المؤقتة المولَّدة',
 
   // ── All-Settings catalog ────────────────────────────────────────────────
   'settings.catalogTitle': 'دليل الإعدادات الكامل (\u20666\u2069 مجموعات، مصنّفة حسب البطاقة)',
@@ -353,7 +358,7 @@ export const ar: TranslationDictionary = {
   'settings.colSetting': 'الإعداد',
   'settings.colGroup': 'المجموعة',
   'settings.colHardware': 'البطاقة',
-  'settings.colImpact': 'الأثر بلغة بسيطة',
+  'settings.colImpact': 'الأثر باختصار',
   'settings.colValue': 'القيمة',
   'settings.colRevert': 'تراجع',
   'settings.resetButton': 'إعادة ضبط',
@@ -422,7 +427,7 @@ export const ar: TranslationDictionary = {
     'يعيد استخدام طوابير \u2066I/O\u2069 غير المتزامنة بذاكرة تجهيز محدودة لمنع التقطّع أثناء التنقل.',
   'settings.item.dstorage-stream.opt.balanced': 'متوازن (طابور \u20662x\u2069)',
   'settings.item.dstorage-stream.opt.lowRam': 'محافظ لذاكرة \u2066RAM\u2069 المنخفضة',
-  'settings.item.dstorage-stream.opt.highThroughput': 'إنتاجية عالية',
+  'settings.item.dstorage-stream.opt.highThroughput': 'معدل نقل عالٍ',
   'settings.item.audio-engine.name': 'مازج الصوت ومفكّك \u2066XMA\u2069',
   'settings.item.audio-engine.impact': 'يمنع نفاد المخزن المؤقت وطقطقة الصوت أثناء دفعات المظلّلات الثقيلة.',
   'settings.item.audio-engine.opt.safeMultiBuffer': 'مخازن متعددة آمنة',
@@ -438,7 +443,7 @@ export const ar: TranslationDictionary = {
     'وضع «مفعّل دائمًا» يرسل \u2066LARP_D3D12_DRED=1\u2069 لتسجّل بيئة التشغيل سياق أخطاء صفحات \u2066GPU\u2069؛ ووضع «متوقف» لا يرسل شيئًا.',
   'settings.item.dred-mode.opt.off': 'متوقف',
   'settings.item.dred-mode.opt.alwaysOn': 'مفعّل دائمًا (تشخيص)',
-  'settings.item.cache-cap.name': 'حد ذاكرة المظلّلات المؤقتة المشتقة',
+  'settings.item.cache-cap.name': 'حد ذاكرة المظلّلات المؤقتة المولَّدة',
   'settings.item.cache-cap.impact': 'يحدّ مجلد الذاكرة المؤقتة المحلي خارج المستودع؛ ولا يمسّ ملفات الحفظ الدائمة أبدًا.',
   'settings.item.cache-cap.opt.5gb': 'حد \u20665 GB\u2069',
   'settings.item.cache-cap.opt.10gb': 'حد \u206610 GB\u2069',
@@ -450,13 +455,16 @@ export const ar: TranslationDictionary = {
     'يقرأ بطاقة الرسوميات والذاكرة والمعالج والشاشة في هذا الجهاز، ثم يقترح إعدادًا مع سبب لكل قيمة. لن يتغيّر شيء حتى تضغط «تطبيق».',
   'autoDetect.detecting': 'جارٍ الكشف…',
   'autoDetect.detectAgain': 'اكشف مجددًا',
-  'autoDetect.detectMyHardware': 'اكشف أجهزتي',
+  'autoDetect.detectMyHardware': 'فحص عتاد الجهاز',
   'autoDetect.keptSettings': 'أُبقيت إعداداتك. لم يتغيّر شيء.',
   'autoDetect.detectedLabel': 'المكتشف',
   'autoDetect.aimForLabel': 'الهدف',
   'autoDetect.bias.performance': 'الأداء',
   'autoDetect.bias.balanced': 'متوازن',
   'autoDetect.bias.quality': 'الجودة',
+  'autoDetect.biasWord.performance': 'الأداء',
+  'autoDetect.biasWord.balanced': 'التوازن',
+  'autoDetect.biasWord.quality': 'الجودة',
   'autoDetect.vrrQuestion': 'هل \u2066G-SYNC\u2069 أو \u2066FreeSync\u2069 مفعّل لهذه الشاشة؟',
   'autoDetect.vrr.yes': 'نعم',
   'autoDetect.vrr.no': 'لا',
@@ -493,7 +501,7 @@ export const ar: TranslationDictionary = {
   'autoDetect.value.upscalerDlss': 'DLSS',
   'autoDetect.value.upscalerFsr': 'FSR',
   'autoDetect.value.upscalerDlssRr': 'إعادة بناء الأشعة \u2066DLSS\u2069 (لا يُرسَل)',
-  'autoDetect.value.upscalerXess': 'XeSS (لا يُرسَل)',
+  'autoDetect.value.upscalerXess': '\u2066XeSS\u2069 (لا يُرسَل)',
   'autoDetect.value.fgOn': 'مفعّل (\u2066DLSS 2x\u2069)',
   'autoDetect.value.fgOnFsr': 'مفعّل (\u2066FSR 2x\u2069)',
   'autoDetect.value.fgOff': 'متوقف',
@@ -513,26 +521,41 @@ export const ar: TranslationDictionary = {
   'autoDetect.summary.hzDetected': 'شاشة \u2066{hz} Hz\u2069',
   'autoDetect.summary.hzUnknown': 'لم يُكتشف معدل تحديث الشاشة (افتُرض \u2066{hz} Hz\u2069)',
   'autoDetect.summary.cores': 'الأنوية المنطقية: \u2066{cores}\u2069',
-  'autoDetect.summary.noProbe': 'لم تُكتشف الأجهزة (لا يوجد تقرير فحص)؛ افتُرض: {rest}',
-  'autoDetect.summary.unconfirmedGpu': '\u2066GPU\u2069 غير مؤكد (غير معروف أو مدمج): \u2066{adapter}\u2069، {vram}، {rest}',
-  'autoDetect.summary.confirmedGpu': '\u2066{adapter}\u2069 (\u2066{arch}\u2069)، {vram}، {rest}',
+  'autoDetect.summary.noProbe': 'لم يُكتشف عتاد الجهاز (لا يوجد تقرير فحص)؛ افتُرض: {rest}',
+  'autoDetect.summary.unconfirmedGpu': '\u2066GPU\u2069 غير مؤكد (غير معروف أو مدمج): {adapter}، {vram}، {rest}',
+  'autoDetect.summary.confirmedGpu': '{adapter} ({arch})، {vram}، {rest}',
   'autoDetect.summary.unnamedAdapter': 'بطاقة رسوميات بلا اسم',
-  'autoDetect.summary.noProbeFailure': 'لم يتوفر تقرير فحص للأجهزة',
+  'autoDetect.summary.genericGpu': 'بطاقة \u2066GPU\u2069',
+  'autoDetect.summary.noProbeFailure': 'لم يتوفر تقرير فحص للعتاد',
   'autoDetect.summary.gpuUnconfirmedFailure': 'تعذّر تأكيد \u2066GPU\u2069',
+  'autoDetect.failure.unknownVendor': 'لم يُتعرَّف على مصنّع \u2066GPU\u2069 ضمن \u2066NVIDIA\u2069 أو \u2066AMD\u2069 أو \u2066Intel\u2069',
+  'autoDetect.failure.integratedByName':
+    'بطاقة \u2066{vendor}\u2069 (\u2066{gpu}\u2069) شريحة مدمجة حسب الاسم (ذاكرتها البالغة \u2066{vram}\u2069 مشتركة من ذاكرة النظام)',
+  'autoDetect.failure.vramNotGiven': 'بطاقة \u2066{vendor}\u2069 دون قيمة \u2066VRAM\u2069، لذا تُعامل كبطاقة مدمجة',
+  'autoDetect.failure.lowVramIntegrated':
+    'تبدو بطاقة \u2066{vendor}\u2069 مدمجة (ذاكرة \u2066VRAM\u2069 مخصصة \u2066{vram}\u2069، أقل من \u2066{minGb} GB\u2069)',
+  'autoDetect.arch.gtx': '\u2066GeForce GTX\u2069 (بلا أنوية \u2066Tensor\u2069)',
+  'autoDetect.arch.rtxUnknown': '\u2066GeForce RTX\u2069 (الجيل غير محدد)',
+  'autoDetect.arch.nvidiaUnknown': '\u2066GeForce\u2069 (بلا \u2066DXR 1.1\u2069، الجيل غير محدد)',
+  'autoDetect.arch.rdnaUnknown': '\u2066Radeon RX\u2069 (الجيل غير محدد)',
+  'autoDetect.arch.arcUnknown': '\u2066Arc\u2069 (الفئة غير محددة)',
+  'autoDetect.arch.unknown': 'بطاقة \u2066GPU\u2069 غير معروفة أو مدمجة',
+  'autoDetect.descriptorHeap.standard1M': 'قياسي \u20661M\u2069',
+  'autoDetect.descriptorHeap.unified2M': 'موحّد \u20662M\u2069',
   'autoDetect.reason.upscalerFallback':
-    'رافع الدقة: \u2066Native\u2069 (متوقف)، لأن كشف \u2066GPU\u2069 فشل ({failure})، فلا يُستخدم رافع دقة خاص بشركة على أجهزة لا يمكننا تأكيدها.',
+    'رافع الدقة: \u2066Native\u2069 (متوقف)، لأن كشف \u2066GPU\u2069 فشل ({failure})، فلا يُستخدم رافع دقة خاص بشركة على عتاد غير مؤكَّد.',
   'autoDetect.reason.upscalerDlssWithoutFiles':
-    'رافع الدقة: \u2066FSR\u2069، لأن \u2066{gpu}\u2069 (\u2066{arch}\u2069) تدعم الدقة الفائقة \u2066DLSS\u2069 لكن ملفات \u2066NVIDIA DLSS\u2069 غير موجودة على هذا الجهاز بعد (تنزيل ملفات \u2066NVIDIA\u2069 ينقله إلى \u2066DLSS\u2069)، ويعمل \u2066FSR\u2069 على أي \u2066GPU\u2069 حديث.',
+    'رافع الدقة: \u2066FSR\u2069، لأن {gpu} ({arch}) تدعم الدقة الفائقة \u2066DLSS\u2069 لكن ملفات \u2066NVIDIA DLSS\u2069 غير موجودة على هذا الجهاز بعد (تنزيل ملفات \u2066NVIDIA\u2069 يحوّله إلى \u2066DLSS\u2069)، ويعمل \u2066FSR\u2069 على أي \u2066GPU\u2069 حديث.',
   'autoDetect.reason.upscalerRtxUnknown':
-    'رافع الدقة: الدقة الفائقة \u2066DLSS\u2069، لأن \u2066{gpu}\u2069 تُبلغ عن مستوى تتبّع أشعة \u2066{dxrTier}\u2069 أو أعلى، ما يدل على بطاقة \u2066GeForce RTX\u2069 وإن لم يظهر جيلها في الاسم.',
+    'رافع الدقة: الدقة الفائقة \u2066DLSS\u2069، لأن {gpu} تُبلغ عن مستوى تتبّع أشعة \u2066{dxrTier}\u2069 أو أعلى، ما يدل على بطاقة \u2066GeForce RTX\u2069 وإن لم يظهر جيلها في الاسم.',
   'autoDetect.reason.upscalerDlss':
-    'رافع الدقة: الدقة الفائقة \u2066DLSS\u2069، لأن \u2066{gpu}\u2069 بطاقة \u2066NVIDIA\u2069 من جيل \u2066{arch}\u2069 بأنوية \u2066Tensor\u2069.',
+    'رافع الدقة: الدقة الفائقة \u2066DLSS\u2069، لأن {gpu} بطاقة \u2066NVIDIA\u2069 من جيل {arch} بأنوية \u2066Tensor\u2069.',
   'autoDetect.reason.upscalerNvidiaNoTensor':
-    'رافع الدقة: \u2066FSR\u2069، لأن \u2066{gpu}\u2069 (\u2066{arch}\u2069) بلا أنوية \u2066Tensor\u2069 مؤكدة، لذا يبقى \u2066DLSS\u2069 متوقفًا.',
+    'رافع الدقة: \u2066FSR\u2069، لأن {gpu} ({arch}) بلا أنوية \u2066Tensor\u2069 مؤكدة، لذا يبقى \u2066DLSS\u2069 متوقفًا.',
   'autoDetect.reason.upscalerIntel':
-    'رافع الدقة: \u2066FSR\u2069، لأن اختيار أداة الضبط لـ \u2066{gpu}\u2069، أي \u2066Intel XeSS\u2069، لا تدعمه بيئة التشغيل بعد، و\u2066FSR\u2069 يعمل على أي \u2066GPU\u2069 حديث.',
+    'رافع الدقة: \u2066FSR\u2069، لأن اختيار أداة الضبط لـ {gpu}، أي \u2066Intel XeSS\u2069، لا تدعمه بيئة التشغيل بعد، و\u2066FSR\u2069 يعمل على أي \u2066GPU\u2069 حديث.',
   'autoDetect.reason.upscalerAmd':
-    'رافع الدقة: \u2066FSR\u2069، لأنه رافع الدقة الخاص بـ \u2066AMD\u2069 و\u2066{gpu}\u2069 (\u2066{arch}\u2069) بطاقة \u2066AMD\u2069.',
+    'رافع الدقة: \u2066FSR\u2069، لأنه رافع الدقة الخاص بـ \u2066AMD\u2069 و{gpu} ({arch}) بطاقة \u2066AMD\u2069.',
   'autoDetect.reason.qualityNative':
     'جودة رافع الدقة: {quality} (العرض بمقياس \u2066{scale}%\u2069)، لأنه لا يُستخدم رافع دقة.',
   'autoDetect.reason.qualityBiasShifted':
@@ -541,11 +564,11 @@ export const ar: TranslationDictionary = {
   'autoDetect.reason.qualityStepSharper': 'أوضح',
   'autoDetect.reason.qualityStepLighter': 'أخف',
   'autoDetect.reason.qualityHighVram':
-    'جودة رافع الدقة: {quality} (العرض بمقياس \u2066{scale}%\u2069)، لأن الذاكرة بلغت حد \u2066{minVram} GB\u2069 أو تجاوزته ({vram})، فالوضع الأوضح يناسب.',
+    'جودة رافع الدقة: {quality} (العرض بمقياس \u2066{scale}%\u2069)، لأن الذاكرة بلغت حد \u2066{minVram} GB\u2069 أو تجاوزته ({vram})، لذا يناسبك الوضع الأوضح.',
   'autoDetect.reason.qualityLowVram':
     'جودة رافع الدقة: {quality} (العرض بمقياس \u2066{scale}%\u2069)، لأن الذاكرة دون حد \u2066{minVram} GB\u2069 ({vram})، فالدقة الداخلية الأقل توفّر الذاكرة.',
   'autoDetect.reason.fgOn':
-    'توليد الإطارات: توليد الإطارات \u2066DLSS {multiplier}x\u2069 مفعّل، لأن \u2066{arch}\u2069 يدعمه والشاشة تتيح \u2066{targetFps} FPS\u2069 قبل التوليد (يلزم \u2066{minBase}\u2069 على الأقل).',
+    'توليد الإطارات: توليد الإطارات \u2066DLSS {multiplier}x\u2069 مفعّل، لأن معمارية {arch} تدعمه والشاشة تتيح \u2066{targetFps} FPS\u2069 قبل التوليد (يلزم \u2066{minBase}\u2069 على الأقل).',
   'autoDetect.reason.fgOnFsr':
     'توليد الإطارات: توليد الإطارات \u2066FSR {multiplier}x\u2069 مفعّل، لأن {notDlssWhy}، والشاشة تتيح \u2066{targetFps} FPS\u2069 قبل التوليد (يلزم \u2066{minBase}\u2069 على الأقل).',
   'autoDetect.reason.fgOff': 'توليد الإطارات: متوقف. السبب: {why}؛ {presentText}.',
@@ -554,20 +577,20 @@ export const ar: TranslationDictionary = {
   'autoDetect.reason.fgWhyFallback': '\u2066GPU\u2069 غير مؤكد',
   'autoDetect.reason.fgWhyNative': 'لا يُستخدم رافع دقة، وبيئة التشغيل لا تولّد الإطارات إلا معه',
   'autoDetect.reason.fgNotDlssFiles':
-    'ملفات توليد الإطارات \u2066NVIDIA DLSS\u2069 غير موجودة على هذا الجهاز بعد (زر «تنزيل ملفات توليد الإطارات من \u2066NVIDIA\u2069» ينقله إلى \u2066DLSS\u2069)',
+    'ملفات توليد الإطارات \u2066NVIDIA DLSS\u2069 غير موجودة على هذا الجهاز بعد (زر «تنزيل ملفات توليد الإطارات من \u2066NVIDIA\u2069» يحوّله إلى \u2066DLSS\u2069)',
   'autoDetect.reason.fgWhyVendor': 'توليد الإطارات \u2066DLSS\u2069 حصري لبطاقات \u2066NVIDIA\u2069 بينما يعمل \u2066FSR\u2069 على أي بطاقة',
-  'autoDetect.reason.fgWhyNoDlss': '\u2066{arch}\u2069 لا يستطيع تشغيل \u2066DLSS\u2069',
+  'autoDetect.reason.fgWhyNoDlss': 'معمارية {arch} لا تدعم \u2066DLSS\u2069',
   'autoDetect.reason.fgWhyArchUnknown':
     'جيل \u2066GPU\u2069 غير موجود في اسمه، ولا يحصل على توليد الإطارات \u2066DLSS\u2069 إلا ما تأكد أنه \u2066RTX 40\u2069 أو \u2066RTX 50\u2069',
   'autoDetect.reason.fgWhyArchOld':
-    '\u2066{arch}\u2069 ليس \u2066RTX 40\u2069 أو \u2066RTX 50\u2069 (توليد الإطارات \u2066DLSS\u2069 يتطلب \u2066Ada\u2069 أو \u2066Blackwell\u2069)',
+    '{arch} ليس \u2066RTX 40\u2069 أو \u2066RTX 50\u2069 (توليد الإطارات \u2066DLSS\u2069 يتطلب \u2066Ada\u2069 أو \u2066Blackwell\u2069)',
   'autoDetect.reason.fgNotDlssRefresh':
     'توليد الإطارات \u2066DLSS\u2069 بمضاعف \u2066{multiplier}x\u2069 يترك إطارات أقل من اللازم قبل التوليد على هذه الشاشة',
-  'autoDetect.reason.fgWhyBias': 'طلبت الجودة، فكل إطار على الشاشة إطار مرسوم بالكامل',
+  'autoDetect.reason.fgWhyBias': 'اختيار أولوية الجودة، فيُعرض كل إطار على الشاشة مرسومًا بالكامل',
   'autoDetect.reason.fgWhyRefresh':
     'شاشة \u2066{hz} Hz\u2069 تسمح بسقف \u2066{cap} FPS\u2069، ما يترك للعبة \u2066{baseFps} FPS\u2069 قبل التوليد، أي أقل من \u2066{minBase}\u2069 اللازمة',
   'autoDetect.reason.fpsFrameGen':
-    '\u2066FPS\u2069 المستهدف: \u2066{targetFps} FPS\u2069 (\u2066{targetFrameMs} ms\u2069 لكل إطار)، لأن توليد الإطارات يعرض \u2066{multiplier}\u2069 إطارًا مقابل كل إطار يُرسم: تعمل اللعبة على \u2066{targetFps}\u2069 ويعرض توليد الإطارات نحو \u2066{shownFps}\u2069 على شاشة {display}.',
+    '\u2066FPS\u2069 المستهدف: \u2066{targetFps} FPS\u2069 (\u2066{targetFrameMs} ms\u2069 لكل إطار)، لأن توليد الإطارات يعرض \u2066{multiplier}x\u2069 من الإطارات مقابل كل إطار يُرسم: تعمل اللعبة على \u2066{targetFps}\u2069 ويعرض توليد الإطارات نحو \u2066{shownFps}\u2069 على شاشة {display}.',
   'autoDetect.reason.fpsFallback':
     '\u2066FPS\u2069 المستهدف: \u2066{targetFps} FPS\u2069 (\u2066{targetFrameMs} ms\u2069 لكل إطار)، وهو المعدل الآمن ما دام \u2066GPU\u2069 غير مؤكد (\u2066{fallbackFps}\u2069، أو معدل تحديث الشاشة إن كان أقل).',
   'autoDetect.reason.fpsNoVrr':
@@ -587,11 +610,11 @@ export const ar: TranslationDictionary = {
   'autoDetect.reason.compileRamBelow': 'ذاكرة \u2066RAM\u2069 بحجم \u2066{ram}\u2069، أي \u2066{maxGb} GB\u2069 أو أقل',
   'autoDetect.reason.compileRamAssumed': 'لم تُكتشف ذاكرة \u2066RAM\u2069، فافتُرض \u2066{defaultGb} GB\u2069 (حالة الذاكرة المنخفضة)',
   'autoDetect.reason.compileCoreRule':
-    'الأقل بين \u2066{pct}%\u2069 من {coreCount} وبين عددها كاملًا ناقص \u2066{keptFree}\u2069، ضمن نطاق من \u2066{min}\u2069 إلى \u2066{max}\u2069',
+    'الأقل بين \u2066{pct}%\u2069 من {coreCount} وبين عددها كاملًا باستثناء \u2066{keptFree}\u2069 منها، ضمن نطاق من \u2066{min}\u2069 إلى \u2066{max}\u2069',
   'autoDetect.reason.coresDetected': 'الأنوية المنطقية البالغة \u2066{cores}\u2069',
   'autoDetect.reason.coresAssumed': 'الأنوية المنطقية المفترضة وعددها \u2066{cores}\u2069 (لم تُكتشف)',
   'autoDetect.reason.commitReserveLowRam':
-    'احتياطي \u2066Commit\u2069: \u2066{gb} GB\u2069، لأن {ramWhy}، مما يُبقي مساحة إضافية في الذاكرة الافتراضية لـ \u2066Windows\u2069 كي لا يستنفد التجميع المتوازي للمظلّلات ملف الصفحات.',
+    'احتياطي \u2066Commit\u2069: \u2066{gb} GB\u2069 (السبب: {ramWhy})، مما يُبقي مساحة إضافية في الذاكرة الافتراضية لـ \u2066Windows\u2069 كي لا يستنفد التجميع المتوازي للمظلّلات ملف الصفحات.',
   'autoDetect.reason.commitReserveNormal':
     'احتياطي \u2066Commit\u2069: \u2066{gb} GB\u2069، لأن ذاكرة \u2066RAM\u2069 البالغة \u2066{ram}\u2069 تتجاوز \u2066{maxGb} GB\u2069، ما يترك هامشًا واسعًا للذاكرة الافتراضية مع إبقاء \u2066Windows\u2069 سريع الاستجابة.',
   'autoDetect.reason.prewarmSmart':
@@ -609,7 +632,7 @@ export const ar: TranslationDictionary = {
   'autoDetect.notWired.lowCommitUma':
     'تجميع آمن بـ \u2066Commit\u2069 منخفض مع إخلاء \u2066UMA\u2069 المجزّأ المتناثر: مفعّل لقلة ذاكرة \u2066RAM\u2069 في النظام (غير مربوط ببيئة التشغيل بعد).',
   'autoDetect.notWired.descriptorHeap':
-    'مجمّع الواصفات (\u2066Descriptor Heap\u2069): \u2066{mode}\u2069 (غير مربوط ببيئة التشغيل بعد).',
+    'مجمّع الواصفات (\u2066Descriptor Heap\u2069): {mode} (غير مربوط ببيئة التشغيل بعد).',
   'autoDetect.notWired.reflex':
     'وضع \u2066NVIDIA Reflex\u2069 للتأخير المنخفض: تقرنه أداة الضبط بتوليد الإطارات (غير مربوط ببيئة التشغيل بعد).',
   'autoDetect.notWired.reflexVrr':
@@ -626,7 +649,7 @@ export const ar: TranslationDictionary = {
   'setup.runProbe': 'تشغيل فحص الجهاز',
   'setup.runProbeAgain': 'إعادة فحص الجهاز',
   'setup.continueToCompact': 'المتابعة إلى اللعب المختصر',
-  'setup.measuredHost': 'الجهاز المقيس: {summary}',
+  'setup.measuredHost': 'بيانات الجهاز المفحوص: {summary}',
   'setup.selectedProfilePreview': 'معاينة الملف المختار: \u2066{hardwareLabel}\u2069',
   'setup.bundledShadersCount': 'المظلّلات في المخزون المرفق: \u2066{count}\u2069',
   'setup.hostSummary':
@@ -648,7 +671,7 @@ export const ar: TranslationDictionary = {
   'setup.status.checked': 'تم الفحص',
   'setup.status.desktopOnly': 'لا نتيجة (الفحص يعمل في تطبيق سطح المكتب فقط)',
   'setup.status.notRunYet': 'لم يُشغَّل بعد',
-  'setup.recoveryTitle': 'بطاقات استعادة بلغة بسيطة',
+  'setup.recoveryTitle': 'بطاقات الاستعادة المبسّطة',
   'setup.recoverySubtitle': '{notBuiltLabel}: تعرض هذه البطاقات رسائل مخطّطة؛ ولا تعمل خلفها أي شيفرة حاليًا.',
   'setup.previewChecksumBtn': 'معاينة استعادة البصمة الرقمية ({notBuiltLabel})',
   'setup.previewCrashBtn': 'معاينة التراجع بعد العطل ({notBuiltLabel})',
@@ -657,7 +680,7 @@ export const ar: TranslationDictionary = {
   'setup.crashRollbackPreviewText':
     'بعد العطل، كانت اللوحة ستستعيد آخر ملف ضبط سليم لديك. لكنها لا تفعل ذلك حاليًا، لذا هذه البطاقة معاينة.',
   'setup.portableModeNote':
-    'الوضع المحمول عبر \u2066ZIP\u2069 (\u2066portable.flag\u2069 بجانب الملف التنفيذي) وحزم الاعتماديات دون اتصال: {notBuiltLabel}.',
+    'الوضع المحمول عبر \u2066ZIP\u2069 (\u2066portable.flag\u2069 بجانب الملف التنفيذي) وحزم المتطلبات دون اتصال: {notBuiltLabel}.',
 
   // ── Shader Inspector ────────────────────────────────────────────────────
   'shaders.pageTitle': 'فاحص دقة المظلّلات والرسوميات',
@@ -668,14 +691,14 @@ export const ar: TranslationDictionary = {
   'shaders.heroFaultsFoot': 'أخطاء \u2066RGB9E5\u2069 المكتشفة: \u2066{count}\u2069',
   'shaders.heroViewsLabel': 'عروض بنية الأشعة (\u2066.views\u2069)',
   'shaders.heroRayQueryFoot': 'مظلّلات \u2066TraceRayInline\u2069 المضمّنة: \u2066{count}\u2069',
-  'shaders.heroInterfacesLabel': 'واجهات غير مترجمة',
+  'shaders.heroInterfacesLabel': 'واجهات غير محوّلة',
   'shaders.heroInterfacesFoot': 'عقود \u2066.interface\u2069 صريحة',
   'shaders.filterAria': 'تصفية المظلّلات',
   'shaders.filterAll': 'الكل (\u2066{count}\u2069)',
   'shaders.filterRayQuery': '\u2066RayQuery\u2069 (\u2066{count}\u2069)',
   'shaders.filterRgb9e5': 'محمية \u2066RGB9E5\u2069',
   'shaders.filterPixel': 'البكسل (\u2066{count}\u2069)',
-  'shaders.searchPlaceholder': 'صفِّ حسب بصمة المظلّل...',
+  'shaders.searchPlaceholder': 'ابحث ببصمة المظلّل…',
   'shaders.searchAria': 'تصفية المظلّلات حسب البصمة',
   'shaders.colFile': 'ملف المظلّل',
   'shaders.colStage': 'المرحلة',
@@ -695,7 +718,7 @@ export const ar: TranslationDictionary = {
   // ── Stall Diagnostics ───────────────────────────────────────────────────
   'stalls.pageTitle': 'تشخيص التقطّع',
   'stalls.pageSubtitle': 'مصنّف حوادث حتمي (\u2066nohitch.stall.v1\u2069) مع فك دقيق لأخطاء \u2066DXGI\u2069 وخطوات العلاج.',
-  'stalls.injectTitle': 'حقن سيناريو تشخيصي (يتحقق من المصنّف مباشرة)',
+  'stalls.injectTitle': 'محاكاة سيناريو تشخيصي (لاختبار المصنّف مباشرة)',
   'stalls.injectGpu': 'قفزة \u2066GPU\u2069 (\u206656 ms\u2069)',
   'stalls.injectShader': 'دفعة مظلّلات (\u206614\u2069 إطارًا)',
   'stalls.injectCommit': 'ضغط \u2066Commit\u2069 (\u20666\u2069 إطارات)',
@@ -840,6 +863,12 @@ export const ar: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': '{reason} (مجلد بيانات بيئة التشغيل، \u2066LARP_DATA_DIR\u2069)',
   'backend.cacheIsolationDeckStateSuffix': '{reason} (مجلد حالة لوحة التحكم)',
   'backend.cacheRuntimeFoldersMissing': 'تعذّر العثور على مجلدات بيئة التشغيل: اضبط \u2066LARP_CACHE_DIR\u2069 و\u2066LARP_DATA_DIR\u2069',
+  'backend.installDirOneDrive':
+    'يعمل \u2066NoHitch\u2069 داخل مجلد \u2066OneDrive\u2069. قد تقفل المزامنة السحابية ملفات ذاكرة المظلّلات المؤقتة وتقطع الكتابة — انقل المجلد إلى مسار محلي بسيط مثل \u2066C:\\Games\\NoHitch\u2069.',
+  'backend.installDirProgramFiles':
+    'يقع \u2066NoHitch\u2069 داخل \u2066Program Files\u2069، حيث يقيّد \u2066Windows\u2069 صلاحيات الكتابة. انقل المجلد إلى مسار محلي بسيط مثل \u2066C:\\Games\\NoHitch\u2069.',
+  'backend.installDirWindowsSystem':
+    'يقع \u2066NoHitch\u2069 داخل مجلد نظام محمي في \u2066Windows\u2069. انقل المجلد إلى مسار محلي بسيط مثل \u2066C:\\Games\\NoHitch\u2069.',
   'backend.unitBytes': '\u2066{count}\u2069 بايت',
 
   // ── Controls ────────────────────────────────────────────────────────────
@@ -851,8 +880,8 @@ export const ar: TranslationDictionary = {
   'controls.keyJoinOr': ' أو ',
   'controls.footnote':
     'تُحرّك الفأرة الكاميرا داخل عالم اللعبة. تعمل يد تحكم \u2066Xbox\u2069 كما هي؛ أما يد تحكم \u2066PlayStation\u2069 فتحتاج إلى \u2066SDL3.dll\u2069 بجانب \u2066nohitch-runtime.exe\u2069 (موجود أيضًا في ملف \u2066zip\u2069 الخاص بالإصدار). هذه القائمة هي توزيع الأزرار في الإصدار: عدّل \u2066bindings.ini\u2069 لتغيير أي مفتاح.',
-  'controls.input.A': 'A (تأكيد)',
-  'controls.input.B': 'B (رجوع)',
+  'controls.input.A': '\u2066A\u2069 (تأكيد)',
+  'controls.input.B': '\u2066B\u2069 (رجوع)',
   'controls.input.X': 'X',
   'controls.input.Y': 'Y',
   'controls.input.LB': 'الزر الكتفي الأيسر',
@@ -989,7 +1018,7 @@ export const ar: TranslationDictionary = {
   'prewarm.summaryAllDone': 'تم تجميع كل المظلّلات المعروفة (\u2066{total}\u2069)',
   'prewarm.summaryStoppedSaved': 'توقف التجميع — تم حفظ المظلّلات المكتملة.',
   'prewarm.summaryRemainingSingular': 'بقي مظلّل واحد (\u2066{count}\u2069)',
-  'prewarm.summaryRemainingPlural': 'بقي \u2066{count}\u2069 مظلّلًا',
+  'prewarm.summaryRemainingPlural': 'المظلّلات المتبقية: \u2066{count}\u2069',
   'prewarm.summaryComputeSuffix': ' (\u2066{count}\u2069 للحوسبة)',
   'prewarm.summaryFailedSuffix': ' · فشل تجميع \u2066{count}\u2069',
 
@@ -1038,7 +1067,7 @@ export const ar: TranslationDictionary = {
   'quickGuide.step.modes.title': 'اللعب أم الضبط',
   'quickGuide.step.modes.headline': 'تنقّل بسلاسة بين اللعب وضبط الأداء',
   'quickGuide.step.modes.summary':
-    'استخدم «اللعب المختصر» (\u2066Ctrl+1\u2069) للإطلاق اليومي، أو افتح «منصة المراقبة» (\u2066Ctrl+2\u2069) لمتابعة زمن الإطارات وتشخيص التقطّع حيًا. تتوقف الحركات عند الإخفاء أو أثناء اللعب.',
+    'استخدم «اللعب المختصر» (\u2066Ctrl+1\u2069) للإطلاق اليومي، أو افتح «منصة المراقبة» (\u2066Ctrl+2\u2069) لمتابعة زمن الإطارات وتشخيص التقطّع حيًا. تتوقف الرسوم المتحركة عند الإخفاء أو أثناء اللعب.',
   'quickGuide.step.modes.bullet1': 'اللعب المختصر (\u2066Ctrl+1\u2069): إطلاق سريع وتبديل الملفات وحالة الجاهزية.',
   'quickGuide.step.modes.bullet2': 'منصة المراقبة (\u2066Ctrl+2\u2069): راسم حي وأدنى \u20661% / 0.1%\u2069 وذاكرة \u2066VRAM\u2069 وميزانية \u2066Commit\u2069.',
   'quickGuide.step.modes.bullet3': 'واجهت مشكلة في \u2066Windows\u2069؟ افتح «حلول سريعة» بالأسفل.',
@@ -1070,7 +1099,7 @@ export const ar: TranslationDictionary = {
   'quickGuide.gpu.displayUnknown': 'معدل التحديث غير معروف',
   'quickGuide.gpu.previewChecked':
     'وضع المعاينة — يعمل فحص \u2066DXGI\u2069 الحي للعتاد في تطبيق \u2066Windows\u2069 لسطح المكتب. تظهر أدناه القيم الآمنة الافتراضية.',
-  'quickGuide.gpu.clickPrompt': 'انقر «اكشف أجهزتي» لقراءة بطاقة \u2066GPU\u2069 و\u2066VRAM\u2069 و\u2066RAM\u2069 ومعدل تحديث الشاشة.',
+  'quickGuide.gpu.clickPrompt': 'انقر «فحص عتاد الجهاز» لقراءة بطاقة \u2066GPU\u2069 و\u2066VRAM\u2069 و\u2066RAM\u2069 ومعدل تحديث الشاشة.',
   'quickGuide.gpu.willUpdate': 'سيحدّث «تطبيق» هذه الإعدادات المتوازنة:',
   'quickGuide.gpu.untouchedVrr':
     'لم تُعدَّل هنا ({labels}): أكّد حالة \u2066G-SYNC / FreeSync\u2069 في «كل الإعدادات» لمراجعتها أو تطبيقها.',
@@ -1082,7 +1111,7 @@ export const ar: TranslationDictionary = {
     'الإعدادات المتبقية لم تُعدَّل هنا: {labels}. افتح «كل الإعدادات» لمراجعتها أو تطبيقها.',
   'quickGuide.gpu.detecting': 'جارٍ الكشف…',
   'quickGuide.gpu.detectAgain': 'اكشف مجددًا',
-  'quickGuide.gpu.detectButton': 'اكشف أجهزتي',
+  'quickGuide.gpu.detectButton': 'فحص عتاد الجهاز',
   'quickGuide.gpu.applyAlreadyMatch': 'الإعدادات مطابقة بالفعل',
   'quickGuide.gpu.applyReviewRemaining': 'راجع الباقي في «كل الإعدادات»',
   'quickGuide.gpu.applyButton': 'تطبيق الإعدادات الموصى بها',
@@ -1110,7 +1139,7 @@ export const ar: TranslationDictionary = {
   'quickGuide.modes.openPitwall': 'فتح منصة المراقبة',
   'quickGuide.fixes.hideButton': 'إخفاء الحلول السريعة',
   'quickGuide.fixes.showButton': 'واجهت مشكلة؟ حلول سريعة',
-  'quickGuide.fixes.heading': 'حلول \u2066WINDOWS\u2069 الشائعة',
+  'quickGuide.fixes.heading': 'حلول \u2066Windows\u2069 الشائعة',
   'quickGuide.fixes.closeButton': 'إغلاق الحلول',
   'quickGuide.fix.smartscreen.title': 'نافذة \u2066Windows SmartScreen\u2069',
   'quickGuide.fix.smartscreen.symptom': 'تمنع رسالة «قام \u2066Windows\u2069 بحماية جهازك» التشغيل الأول.',

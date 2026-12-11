@@ -59,7 +59,7 @@ export function formatProfileDescription(profile: TuningProfile, t: TranslateFn)
     t('profiles.desc.commitReserve', { gb: profile.commitReserveGb }),
     t('profiles.desc.subrenderWorkers', { count: profile.subrenderWorkers }),
   ];
-  const body = parts.join(', ');
+  const body = parts.join(t('common.listSeparator'));
   if (Object.hasOwn(STOCK_PURPOSE_KEYS, profile.id)) {
     return t('profiles.desc.withPurpose', { purpose: t(STOCK_PURPOSE_KEYS[profile.id]), body });
   }

@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const zhCN: TranslationDictionary = {
+  'common.listSeparator': '、',
+  'common.ltrIsolate': '{value}',
   'language.label': '语言',
   'language.ariaLabel': '选择显示语言',
   'language.switcherHint': '立即切换 Control Deck 的界面语言。',
@@ -365,6 +367,9 @@ export const zhCN: TranslationDictionary = {
   'autoDetect.bias.performance': '性能',
   'autoDetect.bias.balanced': '均衡',
   'autoDetect.bias.quality': '质量',
+  'autoDetect.biasWord.performance': '性能',
+  'autoDetect.biasWord.balanced': '均衡',
+  'autoDetect.biasWord.quality': '画质',
   'autoDetect.vrrQuestion': '这台显示器开启了 G-SYNC 或 FreeSync 吗？',
   'autoDetect.vrr.yes': '是',
   'autoDetect.vrr.no': '否',
@@ -423,6 +428,21 @@ export const zhCN: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': '未命名适配器',
   'autoDetect.summary.noProbeFailure': '没有硬件探测报告',
   'autoDetect.summary.gpuUnconfirmedFailure': '无法确认 GPU',
+  'autoDetect.summary.genericGpu': '该 GPU',
+  'autoDetect.failure.unknownVendor': 'GPU 厂商未被识别为 NVIDIA、AMD 或 Intel',
+  'autoDetect.failure.integratedByName':
+    '{vendor} GPU“{gpu}”按名称属于集成显卡（其 {vram} 为共享系统内存）',
+  'autoDetect.failure.vramNotGiven': '{vendor} GPU 未报告显存大小，因此按集成显卡处理',
+  'autoDetect.failure.lowVramIntegrated':
+    '{vendor} GPU 疑似集成显卡（专用显存 {vram}，低于 {minGb} GB）',
+  'autoDetect.arch.gtx': 'GeForce GTX（无 Tensor 核心）',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX（未提供代次）',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce（无 DXR 1.1，未提供代次）',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX（未提供代次）',
+  'autoDetect.arch.arcUnknown': 'Arc（未提供系列）',
+  'autoDetect.arch.unknown': '未知或集成 GPU',
+  'autoDetect.descriptorHeap.standard1M': '标准 1M',
+  'autoDetect.descriptorHeap.unified2M': '统一 2M',
   'autoDetect.reason.upscalerFallback': '超分：Native（关），因为 GPU 检测失败（{failure}），对无法确认的硬件不启用厂商超分。',
   'autoDetect.reason.upscalerRtxUnknown': '超分：DLSS Super Resolution，因为 {gpu} 报告的光线追踪层级为 {dxrTier} 或更高，虽然名称中没有代号，但说明它是 GeForce RTX 显卡。',
   'autoDetect.reason.upscalerDlss': '超分：DLSS Super Resolution，因为 {gpu} 是带张量核心的 NVIDIA {arch} 显卡。',
@@ -651,6 +671,12 @@ export const zhCN: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': '{reason}（运行时的数据文件夹 LARP_DATA_DIR）',
   'backend.cacheIsolationDeckStateSuffix': '{reason}（Control Deck 的状态文件夹）',
   'backend.cacheRuntimeFoldersMissing': '找不到运行时的文件夹：请设置 LARP_CACHE_DIR 和 LARP_DATA_DIR',
+  'backend.installDirOneDrive':
+    'NoHitch 正在 OneDrive 文件夹中运行。云同步可能会锁定着色器缓存文件并中断写入 — 请将文件夹移动到普通的本地路径，例如 C:\\Games\\NoHitch。',
+  'backend.installDirProgramFiles':
+    'NoHitch 位于 Program Files 中，Windows 会在此限制写入权限。请将文件夹移动到普通的本地路径，例如 C:\\Games\\NoHitch。',
+  'backend.installDirWindowsSystem':
+    'NoHitch 位于受保护的 Windows 系统文件夹中。请将文件夹移动到普通的本地路径，例如 C:\\Games\\NoHitch。',
   'backend.unitBytes': '{count} 字节',
   'controls.label': '操作',
   'controls.summaryIntro': '只要 nohitch-runtime.exe 旁边有 bindings.ini（发布版 zip 中已附带），键盘和鼠标就能当作 Xbox 手柄使用：先点击游戏窗口，然后按 Enter 确认{menuMouse}。',

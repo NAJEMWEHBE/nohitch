@@ -110,6 +110,40 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
     expect(html).toContain('No Runtime support yet');
   });
 
+  it('renders ProfilesPanel launch command placeholders bidi-safely in Arabic', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(ProfilesPanel, {
+          activeProfile: { ...STOCK_PROFILES[1] },
+          hardwareTier: 'nvidia-rtx',
+          overrides: {},
+          overlay: OVERLAY_DEFAULTS,
+          onChangeOverlay: () => {},
+          onChangeOverrides: () => {},
+          onSelectHardwareTier: () => {},
+          onChangeProfile: () => {},
+          onRevertStock: () => {},
+          onCacheReset: () => {},
+          cacheResetMessage: null,
+        })
+      )
+    );
+    expect(html).toContain('dir="ltr"');
+    // Launch placeholders inside <bdi dir="ltr"> must either be pure ASCII or wrap Arabic inside RLI..PDI (\u2067..\u2069).
+    const cmd = LOCALE_DICTIONARIES.ar['launch.commandPlaceholder'];
+    const stateDir = LOCALE_DICTIONARIES.ar['launch.stateDirPlaceholder'];
+    expect(html).toContain(`<bdi dir="ltr">${cmd.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}</bdi>`);
+    expect(html).toContain(`<bdi dir="ltr">${stateDir.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')}</bdi>`);
+    if (/[\u0600-\u06FF]/.test(cmd)) {
+      expect(cmd).toMatch(/<\u2067[^\u2067\u2069]*\u2066\.exe\u2069[^\u2067\u2069]*\u2069>/);
+    }
+    if (/[\u0600-\u06FF]/.test(stateDir)) {
+      expect(stateDir).toMatch(/<\u2067[^\u2067\u2069]+\u2069>/);
+    }
+  });
+
   it('keeps TelemetryOscilloscope canvas forced to LTR even under Arabic RTL', () => {
     const sim = createInitialTelemetryState(STOCK_PROFILES[1]);
     const html = renderToStaticMarkup(

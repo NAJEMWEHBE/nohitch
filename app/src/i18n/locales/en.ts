@@ -9,6 +9,10 @@
  * - English wording stays 100% compatible with existing UI and contract tests.
  */
 export const en = {
+  // ── Shared helpers ──────────────────────────────────────────────────────
+  'common.listSeparator': ', ',
+  'common.ltrIsolate': '{value}',
+
   // ── Language switcher ───────────────────────────────────────────────────
   'language.label': 'Language',
   'language.ariaLabel': 'Select display language',
@@ -440,6 +444,9 @@ export const en = {
   'autoDetect.bias.performance': 'Performance',
   'autoDetect.bias.balanced': 'Balanced',
   'autoDetect.bias.quality': 'Quality',
+  'autoDetect.biasWord.performance': 'performance',
+  'autoDetect.biasWord.balanced': 'balanced',
+  'autoDetect.biasWord.quality': 'quality',
   'autoDetect.vrrQuestion': 'Is G-SYNC or FreeSync on for this display?',
   'autoDetect.vrr.yes': 'Yes',
   'autoDetect.vrr.no': 'No',
@@ -500,8 +507,23 @@ export const en = {
   'autoDetect.summary.unconfirmedGpu': 'GPU not confirmed (unknown or integrated): {adapter}, {vram}, {rest}',
   'autoDetect.summary.confirmedGpu': '{adapter} ({arch}), {vram}, {rest}',
   'autoDetect.summary.unnamedAdapter': 'unnamed adapter',
+  'autoDetect.summary.genericGpu': 'the GPU',
   'autoDetect.summary.noProbeFailure': 'no hardware probe report was available',
   'autoDetect.summary.gpuUnconfirmedFailure': 'the GPU could not be confirmed',
+  'autoDetect.failure.unknownVendor': 'GPU vendor not recognised as NVIDIA, AMD or Intel',
+  'autoDetect.failure.integratedByName':
+    '{vendor} GPU "{gpu}" is an integrated chip by name (its {vram} is shared system memory)',
+  'autoDetect.failure.vramNotGiven': '{vendor} GPU with VRAM not given, so it is treated as integrated',
+  'autoDetect.failure.lowVramIntegrated':
+    '{vendor} GPU looks integrated ({vram} dedicated VRAM, under {minGb} GB)',
+  'autoDetect.arch.gtx': 'GeForce GTX (no tensor cores)',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX (generation not given)',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce (no DXR 1.1, generation not given)',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX (generation not given)',
+  'autoDetect.arch.arcUnknown': 'Arc (series not given)',
+  'autoDetect.arch.unknown': 'Unknown or integrated GPU',
+  'autoDetect.descriptorHeap.standard1M': 'standard-1M',
+  'autoDetect.descriptorHeap.unified2M': 'unified-2M',
   'autoDetect.reason.upscalerFallback':
     'Upscaler: Native (off), because GPU detection failed ({failure}), so no vendor upscaler is used on hardware we cannot confirm.',
   'autoDetect.reason.upscalerDlssWithoutFiles':
@@ -829,6 +851,12 @@ export const en = {
   'backend.cacheIsolationRuntimeDataSuffix': "{reason} (the Runtime's data folder, LARP_DATA_DIR)",
   'backend.cacheIsolationDeckStateSuffix': "{reason} (the Control Deck's state folder)",
   'backend.cacheRuntimeFoldersMissing': "cannot find the Runtime's folders: set LARP_CACHE_DIR and LARP_DATA_DIR",
+  'backend.installDirOneDrive':
+    'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.',
+  'backend.installDirProgramFiles':
+    'NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\\Games\\NoHitch.',
+  'backend.installDirWindowsSystem':
+    'NoHitch is inside a protected Windows system folder. Move the folder to a plain local path like C:\\Games\\NoHitch.',
   'backend.unitBytes': '{count} bytes',
   'controls.label': 'Controls',
   'controls.summaryIntro': 'With bindings.ini next to nohitch-runtime.exe (the release zip has it), keyboard and mouse play as an Xbox controller: click the game window first, then press Enter to confirm{menuMouse}. ',
