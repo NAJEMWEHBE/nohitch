@@ -8185,11 +8185,6 @@ impl Host {
         Ok((marks, last))
     }
 
-    /// The flights of host queue `of` the card may still be running whose
-    /// fence value is above `floor`, oldest first, each with what it
-    /// touches (`None`: not known), given to `f` under the line's lock,
-    /// with the value of `of`'s fence the other queue was told to wait for
-    /// so far ([`Host::order`]). `None` if there are none.
     /// Whether [`Host::flights`] of host queue `of` above `floor` may find
     /// any: `of`'s fence signalled past `floor` and past what the card has
     /// run of it. Asked under the submission lock, under which every signal
@@ -8206,6 +8201,12 @@ impl Host {
         flies(latest, floor.max(done))
     }
 
+    /// The flights of host queue `of` the card may still be running whose
+    /// fence value is above `floor`, oldest first, each with what it
+    /// touches (`None`: not known; made now if it was not at its
+    /// submission, [`Flight::touched`]), given to `f` under the line's lock,
+    /// with the value of `of`'s fence the other queue was told to wait for
+    /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
