@@ -10,6 +10,8 @@ const sharedToolsDir = fileURLToPath(new URL('../tools', import.meta.url));
 const sharedAssetsDir = fileURLToPath(new URL('../assets', import.meta.url));
 // tests/controls.test.ts checks that layout against the Runtime's own input names.
 const runtimeInputDir = fileURLToPath(new URL('../crates/larp-hle/src/modules/gameinput', import.meta.url));
+// tests/outputSizes.test.ts checks the launcher's output sizes against the Runtime's settings.
+const runtimeSettingsDir = fileURLToPath(new URL('../crates/larp-game/src', import.meta.url));
 
 export default defineConfig({
   plugins: [react()],
@@ -18,7 +20,7 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     fs: {
-      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir, sharedAssetsDir, runtimeInputDir],
+      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir, sharedAssetsDir, runtimeInputDir, runtimeSettingsDir],
     },
   },
   test: {
