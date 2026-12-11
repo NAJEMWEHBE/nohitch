@@ -1082,11 +1082,19 @@ mod tests {
     }
 
     #[test]
-    fn the_repos_shared_include_has_the_nv_slots() {
-        // The include most replacements share writes the heap's own view in: the
-        // detector must see it there.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace/trace_shadow_rays.hlsli");
-        let text = std::fs::read_to_string(&path).expect("the repository's shared replacement include");
-        assert!(detect_hardcoded_nv_slots(&text));
+    fn the_repos_replacements_have_the_nv_slots() {
+        // Every replacement in the repository names the heap's slots: the detector must
+        // see them in each.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).expect("the repository's replacement folder") {
+            let path = entry.expect("a replacement").path();
+            if path.extension().is_some_and(|e| e == "hlsl") {
+                let text = std::fs::read_to_string(&path).expect("a replacement's text");
+                assert!(detect_hardcoded_nv_slots(&text), "{}", path.display());
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "no replacement in {}", dir.display());
     }
 }
