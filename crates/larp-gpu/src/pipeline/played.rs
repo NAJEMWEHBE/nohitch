@@ -2,8 +2,9 @@
 //! of some run really used (`make::key_of`), kept beside the Pipeline
 //! Packs in `played-pipelines.txt`, one key a line.
 //!
-//! Smart Pre-warm holds the menu and the world's load only for these (and
-//! the compute pipelines); the rest compile in the background. A first run
+//! Smart Pre-warm holds the menu and the world's load only for these (both
+//! graphics and compute, plus exact quad-mask variants in `quad-pipelines.txt`);
+//! unplayed compute and graphics pipelines compile in the background tail. A first run
 //! has none yet and starts from a clean-room seed list of early pipelines
 //! ([`load_initial`]). A draw notes its key ([`note`]): a read-locked
 //! lookup, and the write lock only for a key the set lacks, so the hot path
