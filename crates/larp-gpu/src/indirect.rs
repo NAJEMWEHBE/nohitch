@@ -441,11 +441,11 @@ pub(crate) enum Bound {
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // shadow-mask denoise: by content
     "1f1fbd86759b3da2", // scalar-form decal tile reduction: 129,600 at 2160p
-    "2dc364df5d3278b8", // final gather, first form: 115,200 at 1440p
-    "34992f2b65a789a5", // temporal resolve, alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // checkerboard shadow rays: by content
-    "71883e40620a567a", // temporal resolve, opaque, with frame statistics: 129,600 at 2160p
-    "940c2635dc1312f4", // final gather, second form: 115,200 at 1440p
+    "2dc364df5d3278b8", // final gather 1: 115,200 at 1440p
+    "34992f2b65a789a5", // temporal resolve 1: 129,600 at 2160p
+    "559d9f0184e15fe3", // shadow rays: by content
+    "71883e40620a567a", // temporal resolve 2: 129,600 at 2160p
+    "940c2635dc1312f4", // final gather 2: 115,200 at 1440p
     "b96880482a17f632", // vector-form decal tile reduction
     "c4183d3cbee28e8e", // vector-form decal resolve
     "cad2edef5ecea3ba", // transmission pass: 129,600 at 2160p
@@ -455,89 +455,89 @@ const OVER: &[&str] = &[
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
-    ("0184869d6e47e5fa", Bound::Writer), // classified gather 8
-    ("037ba4fa5aecbf89", Bound::Writer), // classified gather 15
-    ("06796b9a23b4a7b1", Bound::Writer), // raymarched local-light gather 13
-    ("0a4eca09cad151c0", Bound::Writer), // classified gather 31
-    ("0d6e8ac93ccea91b", Bound::Writer), // raymarched local-light gather 6
-    ("13f18b271bfdaca6", Bound::Writer), // raymarched local-light gather 28
-    ("1ac5f63486c4698b", Bound::Writer), // raymarched local-light gather 30
-    ("20ab5ea44cad8dca", Bound::Writer), // raymarched local-light gather 3
-    ("26cf79a814c4a7c8", Bound::Writer), // classified gather 25
-    ("2854b7f2e22168ed", Bound::Screen), // near-plane tile classifier, early-out
-    ("2862e80ae0bfbd1f", Bound::Writer), // classified gather 5
-    ("2d1a812e23c2b70f", Bound::Writer), // raymarched local-light gather 11
-    ("2dc1a06791036e46", Bound::Writer), // raymarched local-light gather 8
-    ("374e035a642e7955", Bound::Screen), // near-plane tile classifier, bounds-checked, early-out
+    ("0184869d6e47e5fa", Bound::Writer), // gather 8
+    ("037ba4fa5aecbf89", Bound::Writer), // gather 15
+    ("06796b9a23b4a7b1", Bound::Writer), // light gather 13
+    ("0a4eca09cad151c0", Bound::Writer), // gather 31
+    ("0d6e8ac93ccea91b", Bound::Writer), // light gather 6
+    ("13f18b271bfdaca6", Bound::Writer), // light gather 28
+    ("1ac5f63486c4698b", Bound::Writer), // light gather 30
+    ("20ab5ea44cad8dca", Bound::Writer), // light gather 3
+    ("26cf79a814c4a7c8", Bound::Writer), // gather 25
+    ("2854b7f2e22168ed", Bound::Screen), // tile classifier 2
+    ("2862e80ae0bfbd1f", Bound::Writer), // gather 5
+    ("2d1a812e23c2b70f", Bound::Writer), // light gather 11
+    ("2dc1a06791036e46", Bound::Writer), // light gather 8
+    ("374e035a642e7955", Bound::Screen), // tile classifier 4
     ("38c735dff962d023", Bound::Writer), // sweep pass
-    ("3b471c122be79b3e", Bound::Cpu), // meshlet cull
-    ("481d8caa494c661c", Bound::Writer), // classified gather 22
-    ("4a88a9732b2f30c4", Bound::Writer), // raymarched local-light gather 10
-    ("4c97c2ac777ebc3c", Bound::Writer), // raymarched local-light gather 5
-    ("4c9cd93d98b9347f", Bound::Writer), // raymarched local-light gather 15
-    ("4fed4bf6248dbea2", Bound::Writer), // raymarched local-light gather 29
-    ("542917a7b1af4dcd", Bound::Writer), // raymarched local-light gather 21
-    ("5b919f378a79b1a1", Bound::Writer), // raymarched local-light gather 19
-    ("5d31643ffcd84085", Bound::Writer), // classified gather 27
-    ("5d6ccbb896943e8f", Bound::Screen), // near-plane tile classifier
-    ("5e197ce95da2d6ad", Bound::Writer), // raymarched local-light gather 22
-    ("63381c3250b287fa", Bound::Screen), // spatial filter, standard
-    ("6697dff15287e544", Bound::Writer), // raymarched local-light gather 16
-    ("6f47c21364591991", Bound::Screen), // near-plane tile classifier, bounds-checked
-    ("7398df71d31fc190", Bound::Writer), // raymarched local-light gather 4
-    ("756fa3f4e4b4e935", Bound::Writer), // classified gather 29
-    ("764ca63daec9c616", Bound::Cpu), // meshlet cull, paraboloid shadows
-    ("776d835da5ffa646", Bound::Writer), // classified gather 18
-    ("782e8e19cfa21ce1", Bound::Writer), // raymarched local-light gather 12
-    ("7a071f906f98311b", Bound::Writer), // raymarched local-light gather 20
-    ("7c1419b5888b6d38", Bound::Writer), // classified gather 4
-    ("7cd148448c6f5f5e", Bound::Screen), // tile clear
-    ("84eafa50504bc9ef", Bound::Writer), // classified gather 16
-    ("85f8e9aba7fde2a6", Bound::Writer), // classified gather 20
-    ("87df99711607dd60", Bound::Writer), // classified gather 19
-    ("8a7b68076089f7a8", Bound::Writer), // classified gather 17
-    ("8bbcbda6008eaa37", Bound::Writer), // classified gather 2
-    ("8d0899ce5fcf72a7", Bound::Writer), // raymarched local-light gather 9
-    ("90f66a7ce8cd6085", Bound::Writer), // classified gather 7
-    ("9146291b38ea9ce1", Bound::Cpu), // meshlet-cull argument setup
-    ("915ed81ea580a276", Bound::Writer), // classified gather 3
-    ("919bafe017d59512", Bound::Writer), // classified gather 11
-    ("95233550c259a69e", Bound::Writer), // raymarched local-light gather 31
-    ("962a7cfc5520cf4f", Bound::Writer), // raymarched local-light gather 7
-    ("982f3cccd5c04294", Bound::Writer), // raymarch reconstruction, opaque
-    ("9c15f00bc28065f6", Bound::Writer), // raymarched local-light gather 0
-    ("9c6637ef8c1f1d96", Bound::Writer), // classified gather 13
-    ("a76402b7158613cf", Bound::Writer), // classified gather 23
-    ("a9983f75e1e974a1", Bound::Writer), // raymarched local-light gather 14
-    ("aa1b3f9d32f16240", Bound::Screen), // tile fill
-    ("ab8bd5a9904baf76", Bound::Writer), // raymarched local-light gather 2
-    ("b3077d23eaff71b8", Bound::Writer), // classified gather 14
-    ("b461734931c923ed", Bound::Writer), // raymarched local-light gather 18
-    ("b4939788e50c1ed7", Bound::Writer), // classified gather 12
-    ("b90ad53ea8b086b0", Bound::Writer), // raymarched local-light gather 26
-    ("bba90b2f0ff2eada", Bound::Writer), // classified gather 9
-    ("bc6ca78d5425c179", Bound::Writer), // classified gather 1
-    ("c33149466b5352ed", Bound::Writer), // classified gather 28
-    ("c5c4a7e31b5aa399", Bound::Writer), // raymarched local-light gather 27
-    ("c7feccae4e01e454", Bound::Writer), // classified gather 0
-    ("ce30cb330ef34306", Bound::Writer), // classified gather 10
-    ("d1934235b4c1a802", Bound::Writer), // raymarched local-light gather 17
-    ("d6328cc01ebc6026", Bound::Screen), // tile fill, bounds-checked
-    ("d650520811a54b13", Bound::Screen), // tile clear, bounds-checked
-    ("d9978c76c746d809", Bound::Writer), // raymarch reconstruction, full
-    ("dafaedf3b3cf3c09", Bound::Writer), // raymarched local-light gather 1
-    ("db18772fff8e2c62", Bound::Writer), // classified gather 21
-    ("dd1a1a8167ae636e", Bound::Writer), // classified gather 24
-    ("df3aef23e6df0b24", Bound::Writer), // classified gather 6
+    ("3b471c122be79b3e", Bound::Cpu), // meshlet cull 1
+    ("481d8caa494c661c", Bound::Writer), // gather 22
+    ("4a88a9732b2f30c4", Bound::Writer), // light gather 10
+    ("4c97c2ac777ebc3c", Bound::Writer), // light gather 5
+    ("4c9cd93d98b9347f", Bound::Writer), // light gather 15
+    ("4fed4bf6248dbea2", Bound::Writer), // light gather 29
+    ("542917a7b1af4dcd", Bound::Writer), // light gather 21
+    ("5b919f378a79b1a1", Bound::Writer), // light gather 19
+    ("5d31643ffcd84085", Bound::Writer), // gather 27
+    ("5d6ccbb896943e8f", Bound::Screen), // tile classifier 1
+    ("5e197ce95da2d6ad", Bound::Writer), // light gather 22
+    ("63381c3250b287fa", Bound::Screen), // spatial filter 2
+    ("6697dff15287e544", Bound::Writer), // light gather 16
+    ("6f47c21364591991", Bound::Screen), // tile classifier 3
+    ("7398df71d31fc190", Bound::Writer), // light gather 4
+    ("756fa3f4e4b4e935", Bound::Writer), // gather 29
+    ("764ca63daec9c616", Bound::Cpu), // meshlet cull 3
+    ("776d835da5ffa646", Bound::Writer), // gather 18
+    ("782e8e19cfa21ce1", Bound::Writer), // light gather 12
+    ("7a071f906f98311b", Bound::Writer), // light gather 20
+    ("7c1419b5888b6d38", Bound::Writer), // gather 4
+    ("7cd148448c6f5f5e", Bound::Screen), // tile clear 1
+    ("84eafa50504bc9ef", Bound::Writer), // gather 16
+    ("85f8e9aba7fde2a6", Bound::Writer), // gather 20
+    ("87df99711607dd60", Bound::Writer), // gather 19
+    ("8a7b68076089f7a8", Bound::Writer), // gather 17
+    ("8bbcbda6008eaa37", Bound::Writer), // gather 2
+    ("8d0899ce5fcf72a7", Bound::Writer), // light gather 9
+    ("90f66a7ce8cd6085", Bound::Writer), // gather 7
+    ("9146291b38ea9ce1", Bound::Cpu), // meshlet-cull setup
+    ("915ed81ea580a276", Bound::Writer), // gather 3
+    ("919bafe017d59512", Bound::Writer), // gather 11
+    ("95233550c259a69e", Bound::Writer), // light gather 31
+    ("962a7cfc5520cf4f", Bound::Writer), // light gather 7
+    ("982f3cccd5c04294", Bound::Writer), // reconstruction 1
+    ("9c15f00bc28065f6", Bound::Writer), // light gather 0
+    ("9c6637ef8c1f1d96", Bound::Writer), // gather 13
+    ("a76402b7158613cf", Bound::Writer), // gather 23
+    ("a9983f75e1e974a1", Bound::Writer), // light gather 14
+    ("aa1b3f9d32f16240", Bound::Screen), // tile fill 1
+    ("ab8bd5a9904baf76", Bound::Writer), // light gather 2
+    ("b3077d23eaff71b8", Bound::Writer), // gather 14
+    ("b461734931c923ed", Bound::Writer), // light gather 18
+    ("b4939788e50c1ed7", Bound::Writer), // gather 12
+    ("b90ad53ea8b086b0", Bound::Writer), // light gather 26
+    ("bba90b2f0ff2eada", Bound::Writer), // gather 9
+    ("bc6ca78d5425c179", Bound::Writer), // gather 1
+    ("c33149466b5352ed", Bound::Writer), // gather 28
+    ("c5c4a7e31b5aa399", Bound::Writer), // light gather 27
+    ("c7feccae4e01e454", Bound::Writer), // gather 0
+    ("ce30cb330ef34306", Bound::Writer), // gather 10
+    ("d1934235b4c1a802", Bound::Writer), // light gather 17
+    ("d6328cc01ebc6026", Bound::Screen), // tile fill 2
+    ("d650520811a54b13", Bound::Screen), // tile clear 2
+    ("d9978c76c746d809", Bound::Writer), // reconstruction 2
+    ("dafaedf3b3cf3c09", Bound::Writer), // light gather 1
+    ("db18772fff8e2c62", Bound::Writer), // gather 21
+    ("dd1a1a8167ae636e", Bound::Writer), // gather 24
+    ("df3aef23e6df0b24", Bound::Writer), // gather 6
     ("e1efefa86dc88889", Bound::Writer), // timestep computation
-    ("e5008781a83e9e6d", Bound::Writer), // classified gather 26
-    ("e510f34f4e2abadb", Bound::Writer), // raymarched local-light gather 23
-    ("e71c92f2a86c8760", Bound::Writer), // raymarched local-light gather 24
-    ("e8dae012dd07a9ba", Bound::Cpu), // meshlet cull, paraboloid shadows, previous frame
-    ("ede59e0c382bd4d9", Bound::Writer), // classified gather 30
-    ("fb251bdc3c450bd3", Bound::Writer), // raymarched local-light gather 25
-    ("fc5e66f8f873d3bb", Bound::Cpu), // meshlet cull, previous frame
-    ("ff6fdf23ce0b9048", Bound::Screen), // spatial filter
+    ("e5008781a83e9e6d", Bound::Writer), // gather 26
+    ("e510f34f4e2abadb", Bound::Writer), // light gather 23
+    ("e71c92f2a86c8760", Bound::Writer), // light gather 24
+    ("e8dae012dd07a9ba", Bound::Cpu), // meshlet cull 4
+    ("ede59e0c382bd4d9", Bound::Writer), // gather 30
+    ("fb251bdc3c450bd3", Bound::Writer), // light gather 25
+    ("fc5e66f8f873d3bb", Bound::Cpu), // meshlet cull 2
+    ("ff6fdf23ce0b9048", Bound::Screen), // spatial filter 1
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
