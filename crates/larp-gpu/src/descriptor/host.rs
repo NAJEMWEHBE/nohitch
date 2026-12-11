@@ -599,11 +599,12 @@ impl HostHeap {
     }
 }
 
-/// A plain point sampler at `at`.
+/// A plain point sampler at `at` (linear under `LARP_EDGE_LINEAR`,
+/// `crate::edges`).
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SAMPLER_DESC {
-        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        Filter: crate::edges::null_filter(D3D12_FILTER_MIN_MAG_MIP_POINT),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -2938,13 +2939,20 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     // Every family has more than one format, its typeless one first.
     let typeless = family(own) == own && family(own + 1) == own;
-    if let Some(format) = format.as_deref_mut()
-        && unordered
-        && let Some(&(_, linear)) = crate::resource::SRGB
-            .iter()
-            .find(|&&(s, _)| s == format.0 as u32)
-    {
-        format.0 = linear as i32;
+    if let Some(format) = format.as_deref_mut() {
+        if unordered {
+            if let Some(&(_, linear)) = crate::resource::SRGB
+                .iter()
+                .find(|&&(s, _)| s == format.0 as u32)
+            {
+                format.0 = linear as i32;
+            }
+        } else {
+            let is_depth = (d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+            if let Some(resolved) = depth_srv_format(own, format.0 as u32, is_depth) {
+                *format = resolved;
+            }
+        }
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
     if view == 0 {
@@ -3150,7 +3158,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                         }
                     }
                 }
-                let mut desc = desc.as_ref().map(srv_desc);
+                // SAFETY: a live resource.
+                let tex_desc = unsafe { texture.GetDesc() };
+                let mut desc = desc
+                    .as_ref()
+                    .map(srv_desc)
+                    .or_else(|| default_depth_srv_desc(&tex_desc));
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
@@ -3240,18 +3253,20 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            crate::edges::title_sampler(&mut desc);
             crate::sampler::record_created(desc.Filter, false);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let mut desc = crate::sampler::console(words);
+            crate::edges::title_sampler(&mut desc);
             crate::sampler::record_created(desc.Filter, false);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
@@ -3734,5 +3749,193 @@ mod sampler_heap_tests {
             "sampler heap null-fill must stop at title count so out-of-range linear fallbacks stay intact"
         );
         assert_eq!(null_fill_count(false, 128, 2048), 2048);
+    }
+}
+
+/// Resolves a shader-resource view format on a promoted typeless depth texture
+/// to its hardware linear/comparison-filterable depth SRV format.
+///
+/// `resource::host_desc` promotes shader-readable depth textures from typed
+/// depth formats to typeless (`39`, `53`, `44`, `19`). On PC D3D12, sampling
+/// those textures with `UNKNOWN`, the typeless format itself, or a typed depth
+/// format (`D32_FLOAT`, `D16_UNORM`, `D24_UNORM_S8_UINT`, `D32_FLOAT_S8X24_UINT`)
+/// fails SRV creation; mapping to the corresponding float/unorm depth-plane SRV
+/// format keeps hardware linear / comparison PCF filtering intact while leaving
+/// explicit integer or stencil views untouched.
+fn depth_srv_format(own: u32, view: u32, is_depth_resource: bool) -> Option<DXGI_FORMAT> {
+    match (own, view) {
+        (39, 40) => Some(DXGI_FORMAT_R32_FLOAT),
+        (53, 55) => Some(DXGI_FORMAT_R16_UNORM),
+        (44, 45) => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+        (19, 20) => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+        (39, 0 | 39) if is_depth_resource => Some(DXGI_FORMAT_R32_FLOAT),
+        (53, 0 | 53) if is_depth_resource => Some(DXGI_FORMAT_R16_UNORM),
+        (44, 0 | 44) if is_depth_resource => Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+        (19, 0 | 19) if is_depth_resource => Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+        _ => None,
+    }
+}
+
+/// Synthesizes a default SRV description when a null SRV desc is requested for
+/// a depth texture that was promoted to typeless on the host.
+fn default_depth_srv_desc(tex: &D3D12_RESOURCE_DESC) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    let is_depth = (tex.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
+    let format = depth_srv_format(tex.Format.0 as u32, 0, is_depth)?;
+    let mips = if tex.MipLevels == 0 {
+        u32::MAX
+    } else {
+        u32::from(tex.MipLevels)
+    };
+    let array_size = u32::from(tex.DepthOrArraySize).max(1);
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    };
+    match tex.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D if array_size > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY;
+            desc.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_SRV {
+                MipLevels: mips,
+                ArraySize: array_size,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            desc.Anonymous.Texture1D = D3D12_TEX1D_SRV {
+                MipLevels: mips,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if tex.SampleDesc.Count > 1 && array_size > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+            desc.Anonymous.Texture2DMSArray = D3D12_TEX2DMS_ARRAY_SRV {
+                ArraySize: array_size,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if tex.SampleDesc.Count > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+            desc.Anonymous.Texture2DMS = D3D12_TEX2DMS_SRV::default();
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if array_size > 1 => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV {
+                MipLevels: mips,
+                ArraySize: array_size,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            desc.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                MipLevels: mips,
+                ..Default::default()
+            };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            desc.Anonymous.Texture3D = D3D12_TEX3D_SRV {
+                MipLevels: mips,
+                ..Default::default()
+            };
+        }
+        _ => return None,
+    }
+    Some(desc)
+}
+
+#[cfg(test)]
+mod depth_srv_tests {
+    use super::*;
+
+    fn depth_tex_desc(format: DXGI_FORMAT, array_size: u16, mips: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 2048,
+            Height: 2048,
+            DepthOrArraySize: array_size,
+            MipLevels: mips,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn promoted_typeless_depth_views_resolve_to_linear_filterable_srv_formats() {
+        // R32_TYPELESS (39): UNKNOWN / typeless / D32_FLOAT (40) -> R32_FLOAT (41)
+        assert_eq!(depth_srv_format(39, 0, true), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(39, 39, true), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(39, 40, true), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(depth_srv_format(39, 40, false), Some(DXGI_FORMAT_R32_FLOAT));
+
+        // R16_TYPELESS (53): UNKNOWN / typeless / D16_UNORM (55) -> R16_UNORM (56)
+        assert_eq!(depth_srv_format(53, 0, true), Some(DXGI_FORMAT_R16_UNORM));
+        assert_eq!(depth_srv_format(53, 53, true), Some(DXGI_FORMAT_R16_UNORM));
+        assert_eq!(depth_srv_format(53, 55, true), Some(DXGI_FORMAT_R16_UNORM));
+
+        // R24G8_TYPELESS (44): UNKNOWN / typeless / D24_UNORM_S8_UINT (45) -> R24_UNORM_X8_TYPELESS (46)
+        assert_eq!(
+            depth_srv_format(44, 0, true),
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(44, 44, true),
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(44, 45, true),
+            Some(DXGI_FORMAT_R24_UNORM_X8_TYPELESS)
+        );
+
+        // R32G8X24_TYPELESS (19): UNKNOWN / typeless / D32_FLOAT_S8X24_UINT (20) -> R32_FLOAT_X8X24_TYPELESS (21)
+        assert_eq!(
+            depth_srv_format(19, 0, true),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(19, 19, true),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+        assert_eq!(
+            depth_srv_format(19, 20, true),
+            Some(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+        );
+
+        // Explicit integer, stencil, or non-depth typeless formats stay untouched.
+        assert_eq!(depth_srv_format(39, 42, true), None); // R32_UINT
+        assert_eq!(depth_srv_format(53, 57, true), None); // R16_UINT
+        assert_eq!(depth_srv_format(44, 47, true), None); // X24_TYPELESS_G8_UINT
+        assert_eq!(depth_srv_format(19, 22, true), None); // X32_TYPELESS_G8X24_UINT
+        assert_eq!(depth_srv_format(39, 0, false), None); // non-depth R32_TYPELESS
+    }
+
+    #[test]
+    fn default_depth_srv_desc_synthesizes_2d_and_cascade_array_views() {
+        let single = depth_tex_desc(DXGI_FORMAT_R32_TYPELESS, 1, 1);
+        let srv = default_depth_srv_desc(&single).expect("2D depth shadow map must synthesize SRV");
+        assert_eq!(srv.Format, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(srv.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+        assert_eq!(srv.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        // SAFETY: ViewDimension is TEXTURE2D.
+        assert_eq!(unsafe { srv.Anonymous.Texture2D.MipLevels }, 1);
+
+        let cascades = depth_tex_desc(DXGI_FORMAT_R16_TYPELESS, 4, 1);
+        let srv_arr = default_depth_srv_desc(&cascades)
+            .expect("2DArray cascade shadow map must synthesize SRV");
+        assert_eq!(srv_arr.Format, DXGI_FORMAT_R16_UNORM);
+        assert_eq!(srv_arr.ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+        // SAFETY: ViewDimension is TEXTURE2DARRAY.
+        let arr = unsafe { srv_arr.Anonymous.Texture2DArray };
+        assert_eq!(arr.MipLevels, 1);
+        assert_eq!(arr.ArraySize, 4);
+
+        // Non-depth typeless texture must NOT auto-synthesize a depth SRV.
+        let mut color = depth_tex_desc(DXGI_FORMAT_R32_TYPELESS, 1, 1);
+        color.Flags = D3D12_RESOURCE_FLAG_NONE;
+        assert!(default_depth_srv_desc(&color).is_none());
     }
 }

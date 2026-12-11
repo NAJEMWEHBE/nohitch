@@ -2,8 +2,9 @@
 //! `SQ_IMG_SAMP_WORD0-3` layout) as a D3D12 static sampler.
 //!
 //! Word 0: address modes x, y, z (bits 0-8, 3 each), log2 of the maximum
-//! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
-//! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
+//! anisotropy (9-11), comparison function (12-14), unnormalized
+//! coordinates (15, `FORCE_UNNORMALIZED`: [`unnormalized`]), reduction
+//! (29-30: 0 filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
 //! magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
@@ -80,9 +81,47 @@ impl StaticSampler {
     }
 }
 
+/// Word 0's `FORCE_UNNORMALIZED` bit (15). Source: the Linux kernel's public
+/// AMD register header `drivers/gpu/drm/amd/include/asic_reg/gca/gfx_8_0_sh_mask.h`,
+/// `SQ_IMG_SAMP_WORD0__FORCE_UNNORMALIZED_MASK 0x8000` (shift 0xf); the same
+/// field is in `gc_9_0_sh_mask.h`. Not confirmed for gfx10.
+const FORCE_UNNORMALIZED: u32 = 1 << 15;
+
+/// Whether the four sampler words ask for unnormalized coordinates (word 0
+/// bit 15, [`FORCE_UNNORMALIZED`]): the sampling instruction's coordinates are
+/// then in texels of the base level, as with the instruction's own `unorm`
+/// bit. A D3D12 sampler has no such mode, so the translation divides them by
+/// the size of level 0 (`crate::emit::lower`, the sample's coordinates).
+/// Limit: whether the bit also forces the base mip level is not verified;
+/// the sampler's own mip settings are kept.
+pub fn unnormalized(w: [u32; 4]) -> bool {
+    w[0] & FORCE_UNNORMALIZED != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_0_bit_15_asks_for_unnormalized_coordinates() {
+        assert!(unnormalized([0x8000, 0, 0, 0]));
+        assert!(unnormalized([0x8092, 0x00c0_0000, 0x1850_0000, 0]));
+    }
+
+    #[test]
+    fn other_sampler_words_keep_normalized_coordinates() {
+        // Clamp to the last texel on x, y and z, bilinear, a mip range.
+        assert!(!unnormalized([0x92, 0x00c0_0000, 0x1850_0000, 0]));
+        // Every other bit of every word set.
+        assert!(!unnormalized([!0x8000, !0, !0, !0]));
+    }
+
+    #[test]
+    fn the_bit_changes_nothing_else_of_the_host_sampler() {
+        let plain = StaticSampler::from_words([0x92, 0x00c0_0000, 0x1850_0000, 0]);
+        let unnormalized = StaticSampler::from_words([0x8092, 0x00c0_0000, 0x1850_0000, 0]);
+        assert_eq!(plain, unnormalized);
+    }
 
     #[test]
     fn with_comparison_preserves_linear_pcf_and_clears_min_max_reduction() {
