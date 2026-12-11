@@ -127,7 +127,7 @@ export const BUILTIN_PRESETS = deepFreeze({
   "nvidia-rtx-balanced": makePreset(
     "nvidia-rtx-balanced",
     "NVIDIA RTX Balanced (10-12 GB)",
-    "Balanced frame-pacing profile for 10-12 GB RTX 3080 / 4070-class GPUs with DLSS Quality, guarded VRAM headroom, and VRR tearing.",
+    "Balanced frame-pacing profile for 10-12 GB RTX 3080/4070/4070 Ti GPUs with DLSS Quality, guarded VRAM headroom, and VRR tearing.",
     ["nvidia"],
     10,
     16,
@@ -405,7 +405,7 @@ export function clampProfileForVendor(profile, hardware = {}) {
     throw new TypeError("clampProfileForVendor requires a profile object with a settings map");
   }
 
-  const { vendor, vramGb, ramGb, refreshHz } = hardware;
+  const { vendor, vramGb, ramGb, refreshHz, vrr } = hardware;
   let normalizedVendor;
 
   if (vendor !== undefined && vendor !== null) {
@@ -524,6 +524,16 @@ export function clampProfileForVendor(profile, hardware = {}) {
     const monitorCeilingHz = normalizeRefreshHz(refreshHz);
     if (next.settings.frame_cap_hz > monitorCeilingHz) {
       applyClamp(next.settings, "frame_cap_hz", "settings.frame_cap_hz", monitorCeilingHz, `Clamped frame_cap_hz to monitor refresh ceiling (${monitorCeilingHz} Hz from ${refreshHz} Hz)`);
+    }
+  }
+
+  if (typeof vrr === "boolean") {
+    if (vrr) {
+      applyClamp(next.settings, "vrr_tearing", "settings.vrr_tearing", true, "Enabled VRR tearing per --vrr on");
+      applyClamp(next.settings, "present_mode", "settings.present_mode", "vrr-tearing", "Switched present_mode to vrr-tearing per --vrr on");
+    } else {
+      applyClamp(next.settings, "vrr_tearing", "settings.vrr_tearing", false, "Disabled VRR tearing per --vrr off");
+      applyClamp(next.settings, "present_mode", "settings.present_mode", "fifo", "Switched present_mode to fixed-Hz fifo per --vrr off");
     }
   }
 
@@ -681,7 +691,7 @@ function parseNumericFlag(value, flagName) {
 
 export function parseCliArgs(argv) {
   const positionals = [];
-  const flags = { json: false, help: false, stateDir: undefined, vendor: undefined, vramGb: undefined, ramGb: undefined, refreshHz: undefined };
+  const flags = { json: false, help: false, stateDir: undefined, vendor: undefined, vramGb: undefined, ramGb: undefined, refreshHz: undefined, vrr: undefined };
 
   const readVal = (i, token, name) => {
     if (token.startsWith(`${name}=`)) return { val: token.slice(name.length + 1), next: i };
@@ -704,6 +714,13 @@ export function parseCliArgs(argv) {
       const r = readVal(i, token, "--ram-gb"); flags.ramGb = parseNumericFlag(r.val, "--ram-gb"); i = r.next;
     } else if (token === "--refresh-hz" || token.startsWith("--refresh-hz=")) {
       const r = readVal(i, token, "--refresh-hz"); flags.refreshHz = parseNumericFlag(r.val, "--refresh-hz"); i = r.next;
+    } else if (token === "--vrr" || token.startsWith("--vrr=")) {
+      const r = readVal(i, token, "--vrr");
+      const norm = String(r.val).trim().toLowerCase();
+      if (norm === "on" || norm === "true" || norm === "1") flags.vrr = true;
+      else if (norm === "off" || norm === "false" || norm === "0") flags.vrr = false;
+      else throw new Error(`Invalid --vrr value "${r.val}": expected on or off`);
+      i = r.next;
     } else if (token.startsWith("-")) {
       throw new Error(`Unknown option: ${token}`);
     } else {
@@ -719,7 +736,7 @@ const USAGE_TEXT = [
   "Usage:",
   "  profile-cli list [--json]",
   "  profile-cli show <preset> [--json]",
-  "  profile-cli apply <preset|file.json> --state-dir <dir> [--vendor nvidia|amd|intel] [--vram-gb N] [--ram-gb N] [--refresh-hz N] [--json]",
+  "  profile-cli apply <preset|file.json> --state-dir <dir> [--vendor nvidia|amd|intel] [--vram-gb N] [--ram-gb N] [--refresh-hz N] [--vrr on|off] [--json]",
   "  profile-cli revert --state-dir <dir> [--json]",
   "  profile-cli validate <file> [--json]",
   "  profile-cli diff <fileA|presetA> <fileB|presetB> [--json]",
@@ -778,9 +795,9 @@ export function runCli(argv, io = { stdout: process.stdout, stderr: process.stde
       if (!flags.stateDir) throw new Error("apply requires --state-dir <dir>");
 
       const baseProfile = loadProfileFromPresetOrFile(args[0]);
-      const needsClamp = flags.vendor !== undefined || flags.vramGb !== undefined || flags.ramGb !== undefined || flags.refreshHz !== undefined;
+      const needsClamp = flags.vendor !== undefined || flags.vramGb !== undefined || flags.ramGb !== undefined || flags.refreshHz !== undefined || flags.vrr !== undefined;
       const clampResult = needsClamp
-        ? clampProfileForVendor(baseProfile, { vendor: flags.vendor, vramGb: flags.vramGb, ramGb: flags.ramGb, refreshHz: flags.refreshHz })
+        ? clampProfileForVendor(baseProfile, { vendor: flags.vendor, vramGb: flags.vramGb, ramGb: flags.ramGb, refreshHz: flags.refreshHz, vrr: flags.vrr })
         : { profile: baseProfile, clamped: false, changes: [] };
 
       const applyResult = applyProfileAtomic(flags.stateDir, clampResult.profile);
