@@ -117,6 +117,17 @@
         ["LARP_OVERLAY_SCALE", "125"]
       ],
       "warnings": []
+    },
+    {
+      "name": "a user value of spaces only counts as not set (the Runtime reads it as unset)",
+      "overlay": { "level": "simple", "items": [], "position": "bottom-left", "scale": "200" },
+      "userSet": { "LARP_OVERLAY": "   ", "LARP_OVERLAY_POS": " \t ", "LARP_OVERLAY_SCALE": "\t" },
+      "env": [
+        ["LARP_OVERLAY", "simple"],
+        ["LARP_OVERLAY_POS", "bottom-left"],
+        ["LARP_OVERLAY_SCALE", "200"]
+      ],
+      "warnings": []
     }
   ]
 }
