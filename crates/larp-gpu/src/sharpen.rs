@@ -469,17 +469,41 @@ pub fn status() -> String {
     if strength() <= 0.0 {
         return "Off.".to_owned();
     }
-    if let Some(why) = GIVEN_UP.get() {
-        return format!("NVIDIA Image Scaling failed: {why}.");
-    }
-    match crate::dlss::upscaler() {
-        crate::dlss::DLSS if LAST_DLSS.load(Relaxed) != 0 => {
-            let mode = if HDR.load(Relaxed) { "linear HDR" } else { "SDR" };
-            format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
-        }
-        crate::dlss::DLSS => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
+    let ran = (LAST_DLSS.load(Relaxed) != 0).then(|| HDR.load(Relaxed));
+    status_of(crate::dlss::upscaler(), GIVEN_UP.get().map(String::as_str), ran)
+}
+
+/// [`status`] of an on sharpener: `upscaler` the one selected, `given_up`
+/// the NIS failure kept (it concerns DLSS's picture only, so FSR reports
+/// its own sharpening whatever it says), `ran` whether NIS ran on DLSS's
+/// picture yet (and then whether in HDR).
+fn status_of(upscaler: u32, given_up: Option<&str>, ran: Option<bool>) -> String {
+    match upscaler {
+        crate::dlss::DLSS => match (given_up, ran) {
+            (Some(why), _) => format!("NVIDIA Image Scaling failed: {why}."),
+            (None, Some(hdr)) => {
+                let mode = if hdr { "linear HDR" } else { "SDR" };
+                format!("NVIDIA Image Scaling on DLSS's picture ({mode}).")
+            }
+            (None, None) => "NVIDIA Image Scaling on DLSS's picture.".to_owned(),
+        },
         crate::dlss::FSR => "FSR's own sharpening (RCAS).".to_owned(),
         _ => "The title's own upscaler is not sharpened.".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_of;
+    use crate::dlss::{DLSS, FSR};
+
+    #[test]
+    fn a_nis_failure_is_reported_only_with_dlss_selected() {
+        assert_eq!(status_of(FSR, Some("no pipeline"), None), "FSR's own sharpening (RCAS).");
+        assert_eq!(status_of(0, Some("no pipeline"), None), "The title's own upscaler is not sharpened.");
+        assert_eq!(status_of(DLSS, Some("no pipeline"), Some(true)), "NVIDIA Image Scaling failed: no pipeline.");
+        assert_eq!(status_of(DLSS, None, Some(false)), "NVIDIA Image Scaling on DLSS's picture (SDR).");
+        assert_eq!(status_of(DLSS, None, None), "NVIDIA Image Scaling on DLSS's picture.");
     }
 }
 
