@@ -111,6 +111,29 @@ static VIRTUAL_COMMIT_CACHE: Mutex<Option<VirtualCommitCache>> = Mutex::new(None
 /// Number of `VirtualQueryEx` walks performed (for cache tests).
 static VIRTUAL_WALK_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Queries the host OS for the `AllocationBase` and exclusive end address of
+/// the region containing `addr`. Returns `None` when `addr` is `MEM_FREE` or
+/// unqueryable.
+fn query_allocation_base_and_end(addr: usize) -> Option<(usize, usize)> {
+    // SAFETY: plain zeroed Windows struct.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: querying our own process address space into `mbi`.
+    let ok = unsafe {
+        VirtualQueryEx(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            &mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if ok == 0 || mbi.RegionSize == 0 || mbi.State == MEM_FREE {
+        return None;
+    }
+    let alloc_base = mbi.AllocationBase as usize;
+    let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+    Some((alloc_base, region_end))
+}
+
 impl VirtualState {
     fn next_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
@@ -130,11 +153,42 @@ impl VirtualState {
             .map(|(&base, _)| base)
     }
 
+    /// Returns `true` if any tracked committed range intersects `[start, end)`.
+    fn intersects_allocs(&self, start: usize, end: usize) -> bool {
+        if end <= start {
+            return false;
+        }
+        if let Some((&prev_base, prev)) = self.allocs.range(..start).next_back()
+            && prev_base.saturating_add(prev.size) > start
+        {
+            return true;
+        }
+        self.allocs.range(start..end).next().is_some()
+    }
+
+    /// Returns `true` if any tracked reservation intersects `[start, end)`.
+    fn intersects_reservations(&self, start: usize, end: usize) -> bool {
+        if end <= start {
+            return false;
+        }
+        if let Some((&prev_base, prev)) = self.reservations.range(..start).next_back()
+            && prev_base.saturating_add(prev.size) > start
+        {
+            return true;
+        }
+        self.reservations.range(start..end).next().is_some()
+    }
+
+    fn intersects_any(&self, start: usize, end: usize) -> bool {
+        self.intersects_reservations(start, end) || self.intersects_allocs(start, end)
+    }
+
     /// Removes any portion of tracked committed ranges intersecting `[start, end)`,
     /// splitting partial overlaps into disjoint left/right remainders.
-    fn remove_range(&mut self, start: usize, end: usize, generation: u64) {
+    /// Returns `true` if `allocs` changed.
+    fn remove_range(&mut self, start: usize, end: usize, generation: u64) -> bool {
         if end <= start {
-            return;
+            return false;
         }
         let mut hit = Vec::new();
         if let Some((&prev_base, prev)) = self.allocs.range(..start).next_back()
@@ -143,6 +197,9 @@ impl VirtualState {
             hit.push(prev_base);
         }
         hit.extend(self.allocs.range(start..end).map(|(&k, _)| k));
+        if hit.is_empty() {
+            return false;
+        }
         for k in hit {
             let Some(entry) = self.allocs.remove(&k) else {
                 continue;
@@ -169,6 +226,7 @@ impl VirtualState {
                 );
             }
         }
+        true
     }
 
     /// Records a brand-new `MEM_RESERVE` over `[start, end)`. Because the host
@@ -241,30 +299,57 @@ impl VirtualState {
         );
     }
 
-    fn note_free(&mut self, base: usize, size: usize, free_type: u32) {
-        if base == 0 {
-            return;
+    /// Computes the exclusive end address of tracked entries (`reservations` and
+    /// `allocs`) lying inside the OS allocation starting at `base`.
+    ///
+    /// Covers both tracked `XMemVirtualAlloc` reservations and raw
+    /// `VirtualAlloc(MEM_RESERVE)` blocks containing `XMemVirtualAlloc(..., MEM_COMMIT)`
+    /// sub-ranges at non-zero offsets, querying at most one `VirtualQueryEx` per
+    /// OS region and stopping at the first tracked entry outside `base`'s allocation.
+    fn release_span_end(&self, base: usize) -> usize {
+        let mut span_end = base;
+        if let Some(res) = self.reservations.get(&base) {
+            span_end = span_end.max(base.saturating_add(res.size));
         }
-        if free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
-            return;
+        if let Some(entry) = self.allocs.get(&base) {
+            span_end = span_end.max(base.saturating_add(entry.size));
         }
-        let is_release = free_type & MEM_RELEASE != 0;
-        let is_decommit = free_type & MEM_DECOMMIT != 0;
-        if !is_release && !is_decommit {
-            return;
+        let mut verified_os_end = base;
+        if span_end > base
+            && let Some((&k, entry)) = self.allocs.range(base..span_end).next_back()
+            && k.saturating_add(entry.size) > span_end
+            && let Some((alloc_base, region_end)) = query_allocation_base_and_end(k)
+            && alloc_base == base
+        {
+            verified_os_end = verified_os_end.max(region_end);
+            span_end = span_end.max(k.saturating_add(entry.size));
         }
-
-        let generation = self.next_generation();
-        if is_release {
-            let res_size = self.reservations.remove(&base).map_or(0, |r| r.size);
-            let entry_size = self.allocs.get(&base).map_or(0, |e| e.size);
-            let span = res_size.max(entry_size);
-            if span > 0 {
-                self.remove_range(base, base.saturating_add(span), generation);
+        for (&k, entry) in self.allocs.range(span_end..) {
+            if k < verified_os_end {
+                span_end = span_end.max(k.saturating_add(entry.size));
+                continue;
             }
+            match query_allocation_base_and_end(k) {
+                Some((alloc_base, region_end)) if alloc_base == base => {
+                    verified_os_end = verified_os_end.max(region_end);
+                    span_end = span_end.max(k.saturating_add(entry.size));
+                }
+                _ => break,
+            }
+        }
+        span_end
+    }
+
+    /// Resolves the page-aligned span `[start, end)` affected by a `VirtualFree`
+    /// call when it intersects at least one tracked reservation or committed
+    /// range, or `None` when the freed region is untracked.
+    fn tracked_free_span(&self, base: usize, size: usize, is_release: bool) -> Option<(usize, usize)> {
+        if is_release {
+            let span_end = self.release_span_end(base);
+            (span_end > base).then_some((base, span_end))
         } else if size == 0 {
             let range_start = align_down(base, OS_PAGE);
-            let range_end = if let Some((&res_base, res)) = self
+            let mut range_end = if let Some((&res_base, res)) = self
                 .reservations
                 .range(..=base)
                 .next_back()
@@ -281,31 +366,71 @@ impl VirtualState {
             } else {
                 range_start
             };
-            if range_end > range_start {
-                self.remove_range(range_start, range_end, generation);
-            }
+            range_end = range_end.max(self.release_span_end(base));
+            (range_end > range_start && self.intersects_any(range_start, range_end))
+                .then_some((range_start, range_end))
         } else {
             let range_start = align_down(base, OS_PAGE);
             let range_end = align_up(base.saturating_add(size), OS_PAGE);
-            self.remove_range(range_start, range_end, generation);
+            (range_end > range_start && self.intersects_any(range_start, range_end))
+                .then_some((range_start, range_end))
         }
-        self.publish_generation();
+    }
+
+    fn note_free(&mut self, base: usize, span_start: usize, span_end: usize, is_release: bool) {
+        let next_gen = self.generation.wrapping_add(1);
+        let mut changed = false;
+        if is_release {
+            let stale_res: Vec<usize> = self
+                .reservations
+                .range(base..span_end.max(base.saturating_add(1)))
+                .map(|(&k, _)| k)
+                .collect();
+            for k in stale_res {
+                if self.reservations.remove(&k).is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if span_end > span_start {
+            changed |= self.remove_range(span_start, span_end, next_gen);
+        }
+        if changed {
+            self.generation = next_gen;
+            self.publish_generation();
+        }
     }
 }
 
 /// Executes the host `VirtualFree` and updates `VIRTUAL_STATE` inside one
-/// critical section so another thread's `XMemVirtualAlloc` cannot reuse the
-/// freed address before our bookkeeping removes the old entry.
+/// critical section for tracked ranges so another thread's `XMemVirtualAlloc`
+/// cannot reuse the freed address before our bookkeeping removes the old entry.
+/// Placeholder ops, null/no-op calls, and frees that intersect no tracked entry
+/// bypass or drop `VIRTUAL_STATE` before invoking `host_free`.
 pub(crate) fn virtual_free_tracked(
     address: *mut c_void,
     size: usize,
     free_type: u32,
     host_free: impl FnOnce(*mut c_void, usize, u32) -> i32,
 ) -> i32 {
+    let base = address as usize;
+    let is_release = free_type & MEM_RELEASE != 0;
+    let is_decommit = free_type & MEM_DECOMMIT != 0;
+    if base == 0
+        || free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        || (!is_release && !is_decommit)
+    {
+        return host_free(address, size, free_type);
+    }
+
     let mut state = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((span_start, span_end)) = state.tracked_free_span(base, size, is_release) else {
+        drop(state);
+        return host_free(address, size, free_type);
+    };
     let ok = host_free(address, size, free_type);
     if ok != 0 {
-        state.note_free(address as usize, size, free_type);
+        state.note_free(base, span_start, span_end, is_release);
     }
     ok
 }
@@ -2577,6 +2702,8 @@ mod tests {
 
         // Partial decommit of the first 4 MiB.
         assert_ne!(crate::modules::kernel::VirtualFree(p, 4 * MIB, MEM_DECOMMIT), 0);
+        let prefix_tracked_after_decommit = is_virtual_addr_tracked(addr);
+        let suffix_tracked_after_decommit = is_virtual_addr_tracked(addr + 4 * MIB);
         let (tot2, gpu2) =
             title_virtual_committed_at(t0 + Duration::from_millis(10), VIRTUAL_COMMIT_CACHE_TTL);
         let err_after_decommit = (tot2 - base_total, gpu2 - base_gpu);
@@ -2594,6 +2721,9 @@ mod tests {
             crate::modules::kernel::VirtualFree((addr + 2 * MIB) as *mut c_void, 4 * MIB, MEM_DECOMMIT),
             0
         );
+        let left_tracked_after_hole = is_virtual_addr_tracked(addr);
+        let hole_tracked_after_hole = is_virtual_addr_tracked(addr + 2 * MIB);
+        let right_tracked_after_hole = is_virtual_addr_tracked(addr + 6 * MIB);
         let (tot4, gpu4) =
             title_virtual_committed_at(t1 + Duration::from_millis(20), VIRTUAL_COMMIT_CACHE_TTL);
         assert!(!XMemVirtualAlloc(
@@ -2609,6 +2739,19 @@ mod tests {
 
         assert_ne!(crate::modules::kernel::VirtualFree(p, 0, MEM_RELEASE), 0);
         *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        assert!(
+            !prefix_tracked_after_decommit,
+            "partial MEM_DECOMMIT of [p, p+4 MiB) must remove decommitted prefix from VIRTUAL_STATE.allocs"
+        );
+        assert!(
+            suffix_tracked_after_decommit,
+            "partial MEM_DECOMMIT of [p, p+4 MiB) must keep live suffix [p+4 MiB, p+8 MiB) tracked"
+        );
+        assert!(
+            left_tracked_after_hole && !hole_tracked_after_hole && right_tracked_after_hole,
+            "middle-hole partial MEM_DECOMMIT must split tracked entry into disjoint left/right remainders"
+        );
 
         assert_eq!(
             err_after_decommit,
@@ -2916,6 +3059,324 @@ mod tests {
             (tot_after - base_total, gpu_after - base_gpu),
             (0, 0),
             "MEM_RELEASE of fixed-address reservation must return totals to baseline"
+        );
+    }
+
+    /// NEW-1 repro: untracked `VirtualFree` must not bump `VIRTUAL_GENERATION`,
+    /// must leave a warm `VIRTUAL_COMMIT_CACHE` hitting, and must drop
+    /// `VIRTUAL_STATE` before invoking `host_free` (while tracked frees keep
+    /// `VIRTUAL_STATE` held across `host_free`).
+    #[test]
+    fn untracked_virtual_free_preserves_generation_cache_and_drops_lock() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let tracked = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!tracked.is_null());
+
+        let t0 = Instant::now();
+        let (warm_total, warm_gpu) = title_virtual_committed_at(t0, VIRTUAL_COMMIT_CACHE_TTL);
+        let gen_before = VIRTUAL_GENERATION.load(Ordering::Acquire);
+        let walks_before = VIRTUAL_WALK_COUNT.load(Ordering::Relaxed);
+
+        // Allocate an untracked host VirtualAlloc block (never passes through XMemVirtualAlloc).
+        // SAFETY: allocating our own test memory.
+        let untracked = unsafe { VirtualAlloc(std::ptr::null(), 2 * MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!untracked.is_null());
+
+        // Partial decommit and full release of the untracked block through kernel::VirtualFree.
+        assert_ne!(crate::modules::kernel::VirtualFree(untracked, MIB, MEM_DECOMMIT), 0);
+        let gen_after_decommit = VIRTUAL_GENERATION.load(Ordering::Acquire);
+        let (hit1_total, hit1_gpu) =
+            title_virtual_committed_at(t0 + Duration::from_millis(10), VIRTUAL_COMMIT_CACHE_TTL);
+        let walks_after_decommit = VIRTUAL_WALK_COUNT.load(Ordering::Relaxed);
+
+        assert_ne!(crate::modules::kernel::VirtualFree(untracked, 0, MEM_RELEASE), 0);
+        let gen_after_release = VIRTUAL_GENERATION.load(Ordering::Acquire);
+        let (hit2_total, hit2_gpu) =
+            title_virtual_committed_at(t0 + Duration::from_millis(20), VIRTUAL_COMMIT_CACHE_TTL);
+        let walks_after_release = VIRTUAL_WALK_COUNT.load(Ordering::Relaxed);
+
+        // Verify lock discipline directly via `virtual_free_tracked`:
+        // untracked free drops VIRTUAL_STATE before `host_free`; tracked free keeps it held.
+        // SAFETY: allocating our own test memory.
+        let untracked2 =
+            unsafe { VirtualAlloc(std::ptr::null(), ALLOC_GRANULARITY, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!untracked2.is_null());
+        let mut untracked_host_free_unlocked = false;
+        let ok_untracked = virtual_free_tracked(untracked2, 0, MEM_RELEASE, |a, s, f| {
+            untracked_host_free_unlocked = VIRTUAL_STATE.try_lock().is_ok();
+            // SAFETY: freeing our own test allocation.
+            unsafe { VirtualFree(a, s, f) }
+        });
+
+        let mut tracked_host_free_locked = false;
+        let ok_tracked = virtual_free_tracked(tracked, 0, MEM_RELEASE, |a, s, f| {
+            tracked_host_free_locked = matches!(VIRTUAL_STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            // SAFETY: freeing our own test allocation.
+            unsafe { VirtualFree(a, s, f) }
+        });
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        assert_ne!(ok_untracked, 0);
+        assert_ne!(ok_tracked, 0);
+        assert_eq!(
+            gen_after_decommit, gen_before,
+            "untracked MEM_DECOMMIT must not bump VIRTUAL_GENERATION"
+        );
+        assert_eq!(
+            walks_after_decommit, walks_before,
+            "warm VIRTUAL_COMMIT_CACHE must still hit after untracked MEM_DECOMMIT"
+        );
+        assert_eq!((hit1_total, hit1_gpu), (warm_total, warm_gpu));
+        assert_eq!(
+            gen_after_release, gen_before,
+            "untracked MEM_RELEASE must not bump VIRTUAL_GENERATION"
+        );
+        assert_eq!(
+            walks_after_release, walks_before,
+            "warm VIRTUAL_COMMIT_CACHE must still hit after untracked MEM_RELEASE"
+        );
+        assert_eq!((hit2_total, hit2_gpu), (warm_total, warm_gpu));
+        assert!(
+            untracked_host_free_unlocked,
+            "untracked VirtualFree must drop VIRTUAL_STATE before calling host_free"
+        );
+        assert!(
+            tracked_host_free_locked,
+            "tracked VirtualFree must keep VIRTUAL_STATE held across host_free"
+        );
+    }
+
+    /// NEW-1 repro: placeholder split/coalesce, null address, and non-release/non-decommit
+    /// `VirtualFree` calls must bypass `VIRTUAL_STATE` completely.
+    #[test]
+    fn placeholder_and_noop_virtual_free_take_no_virtual_state_lock() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: reserving a host placeholder for split/coalesce testing.
+        let base = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                2 * ALLOC_GRANULARITY,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!base.is_null());
+        let base_addr = base as usize;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state_guard = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let worker = std::thread::spawn(move || {
+            let split_ok = crate::modules::kernel::VirtualFree(
+                base_addr as *mut c_void,
+                ALLOC_GRANULARITY,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            );
+            let _ = tx.send(("split", split_ok));
+            let coalesce_ok = crate::modules::kernel::VirtualFree(
+                base_addr as *mut c_void,
+                2 * ALLOC_GRANULARITY,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            );
+            let _ = tx.send(("coalesce", coalesce_ok));
+            let null_ok = crate::modules::kernel::VirtualFree(std::ptr::null_mut(), 0, MEM_RELEASE);
+            let _ = tx.send(("null", null_ok));
+            let zero_type_ok = crate::modules::kernel::VirtualFree(base_addr as *mut c_void, 0, 0);
+            let _ = tx.send(("zero_type", zero_type_ok));
+        });
+
+        let timeout = Duration::from_secs(1);
+        let r1 = rx.recv_timeout(timeout);
+        let r2 = if r1.is_ok() { rx.recv_timeout(timeout) } else { Err(std::sync::mpsc::RecvTimeoutError::Timeout) };
+        let r3 = if r2.is_ok() { rx.recv_timeout(timeout) } else { Err(std::sync::mpsc::RecvTimeoutError::Timeout) };
+        let r4 = if r3.is_ok() { rx.recv_timeout(timeout) } else { Err(std::sync::mpsc::RecvTimeoutError::Timeout) };
+
+        drop(state_guard);
+        worker.join().unwrap();
+
+        // SAFETY: releasing our test placeholder reservation.
+        unsafe {
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+
+        assert_eq!(
+            r1,
+            Ok(("split", 1)),
+            "MEM_PRESERVE_PLACEHOLDER VirtualFree must complete without acquiring VIRTUAL_STATE"
+        );
+        assert_eq!(
+            r2,
+            Ok(("coalesce", 1)),
+            "MEM_COALESCE_PLACEHOLDERS VirtualFree must complete without acquiring VIRTUAL_STATE"
+        );
+        assert_eq!(
+            r3,
+            Ok(("null", 0)),
+            "null-address VirtualFree must complete without acquiring VIRTUAL_STATE"
+        );
+        assert_eq!(
+            r4,
+            Ok(("zero_type", 0)),
+            "non-release/non-decommit VirtualFree must complete without acquiring VIRTUAL_STATE"
+        );
+    }
+
+    /// NEW-1(c) repro: `MEM_DECOMMIT` over a reserved-only (uncommitted) tracked
+    /// reservation changes neither `reservations` nor `allocs`, so `note_free`
+    /// must not bump `VIRTUAL_GENERATION` or bust a warm `VIRTUAL_COMMIT_CACHE`.
+    #[test]
+    fn noop_decommit_inside_tracked_reservation_does_not_bump_generation() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        let reserved = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!reserved.is_null());
+
+        let t0 = Instant::now();
+        let _ = title_virtual_committed_at(t0, VIRTUAL_COMMIT_CACHE_TTL);
+        let gen_before = VIRTUAL_GENERATION.load(Ordering::Acquire);
+        let walks_before = VIRTUAL_WALK_COUNT.load(Ordering::Relaxed);
+
+        assert_ne!(crate::modules::kernel::VirtualFree(reserved, MIB, MEM_DECOMMIT), 0);
+        let gen_after = VIRTUAL_GENERATION.load(Ordering::Acquire);
+        let _ = title_virtual_committed_at(t0 + Duration::from_millis(10), VIRTUAL_COMMIT_CACHE_TTL);
+        let walks_after = VIRTUAL_WALK_COUNT.load(Ordering::Relaxed);
+
+        assert_ne!(crate::modules::kernel::VirtualFree(reserved, 0, MEM_RELEASE), 0);
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        assert_eq!(
+            gen_after, gen_before,
+            "no-op MEM_DECOMMIT inside a reserved-only region must not bump VIRTUAL_GENERATION"
+        );
+        assert_eq!(
+            walks_after, walks_before,
+            "warm VIRTUAL_COMMIT_CACHE must still hit after no-op MEM_DECOMMIT"
+        );
+    }
+
+    /// NEW-2 repro: raw `VirtualAlloc(MEM_RESERVE)` followed by
+    /// `XMemVirtualAlloc(..., MEM_COMMIT)` on non-zero-offset sub-ranges and
+    /// `kernel::VirtualFree(base, 0, MEM_RELEASE)` (or full `MEM_DECOMMIT`) must
+    /// immediately drop every committed sub-range inside the released OS allocation
+    /// without disturbing unrelated tracked blocks.
+    #[test]
+    fn raw_virtual_alloc_reserve_with_xmem_subrange_commits_is_cleaned_on_release() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let (base_total, base_gpu) = title_virtual_committed();
+
+        // Keep an unrelated tracked allocation alive to prove we only drop entries in `raw`'s OS allocation.
+        let unrelated = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!unrelated.is_null());
+        let unrelated_addr = unrelated as usize;
+
+        // 1) Raw VirtualAlloc(MEM_RESERVE) (untracked in `reservations`) + two non-zero-offset XMemVirtualAlloc commits.
+        // SAFETY: reserving test address space in our own process.
+        let raw = unsafe { VirtualAlloc(std::ptr::null(), 8 * MIB, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!raw.is_null());
+        let raw_addr = raw as usize;
+
+        let sub1 = XMemVirtualAlloc(
+            (raw_addr + 2 * MIB) as *mut c_void,
+            2 * MIB,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        let sub2 = XMemVirtualAlloc(
+            (raw_addr + 5 * MIB) as *mut c_void,
+            2 * MIB,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!sub1.is_null());
+        assert!(!sub2.is_null());
+
+        let t0 = Instant::now();
+        let (tot_during, gpu_during) = title_virtual_committed_at(t0, VIRTUAL_COMMIT_CACHE_TTL);
+
+        // Full MEM_DECOMMIT (size == 0) at `raw` must clear both sub-ranges.
+        assert_ne!(crate::modules::kernel::VirtualFree(raw, 0, MEM_DECOMMIT), 0);
+        let sub1_after_decommit = is_virtual_addr_tracked(raw_addr + 2 * MIB);
+        let sub2_after_decommit = is_virtual_addr_tracked(raw_addr + 5 * MIB);
+        let (tot_after_decommit, gpu_after_decommit) =
+            title_virtual_committed_at(t0 + Duration::from_millis(10), VIRTUAL_COMMIT_CACHE_TTL);
+
+        // Re-commit both sub-ranges and release the entire raw OS allocation via MEM_RELEASE.
+        assert!(!XMemVirtualAlloc(
+            (raw_addr + 2 * MIB) as *mut c_void,
+            2 * MIB,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        )
+        .is_null());
+        assert!(!XMemVirtualAlloc(
+            (raw_addr + 5 * MIB) as *mut c_void,
+            2 * MIB,
+            MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        )
+        .is_null());
+        let _ = title_virtual_committed_at(t0 + Duration::from_millis(20), VIRTUAL_COMMIT_CACHE_TTL);
+
+        assert_ne!(crate::modules::kernel::VirtualFree(raw, 0, MEM_RELEASE), 0);
+        let sub1_after_release = is_virtual_addr_tracked(raw_addr + 2 * MIB);
+        let sub2_after_release = is_virtual_addr_tracked(raw_addr + 5 * MIB);
+        let unrelated_after_release = is_virtual_addr_tracked(unrelated_addr);
+        let (tot_after_release, gpu_after_release) =
+            title_virtual_committed_at(t0 + Duration::from_millis(30), VIRTUAL_COMMIT_CACHE_TTL);
+
+        // Clean up the unrelated block before assertions.
+        assert_ne!(crate::modules::kernel::VirtualFree(unrelated, 0, MEM_RELEASE), 0);
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        assert_eq!((tot_during - base_total, gpu_during - base_gpu), (6 * MIB, 6 * MIB));
+        assert!(
+            !sub1_after_decommit && !sub2_after_decommit,
+            "full MEM_DECOMMIT on raw VirtualAlloc reservation must drop non-zero-offset XMemVirtualAlloc sub-ranges"
+        );
+        assert_eq!(
+            (tot_after_decommit - base_total, gpu_after_decommit - base_gpu),
+            (2 * MIB, 2 * MIB)
+        );
+        assert!(
+            !sub1_after_release && !sub2_after_release,
+            "MEM_RELEASE on raw VirtualAlloc reservation must drop all non-zero-offset XMemVirtualAlloc sub-ranges"
+        );
+        assert!(
+            unrelated_after_release,
+            "MEM_RELEASE on raw VirtualAlloc reservation must not disturb unrelated tracked blocks"
+        );
+        assert_eq!(
+            (tot_after_release - base_total, gpu_after_release - base_gpu),
+            (2 * MIB, 2 * MIB),
+            "MEM_RELEASE on raw VirtualAlloc reservation must immediately drop committed sub-ranges from totals"
         );
     }
 }

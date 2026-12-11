@@ -1643,10 +1643,11 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -1655,6 +1656,16 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The host GPU if already initialized; never creates a D3D12 device.
+pub(crate) fn host_if_ready() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
+/// Whether [`host`] has already run device initialization (whether it succeeded or failed).
+pub(crate) fn host_initialized() -> bool {
+    HOST.get().is_some()
 }
 
 fn create() -> windows::core::Result<Host> {

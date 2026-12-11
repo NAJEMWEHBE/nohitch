@@ -103,7 +103,7 @@ pub fn ask(budget: Option<u64>) {
 }
 
 /// The card's memory as the layer goes by it, in bytes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Figures {
     /// The budget: the system's, or the launch's where that is lower.
     pub(crate) budget: u64,
@@ -393,13 +393,42 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+/// Host DXGI video-memory budget state observed at start-up without creating a
+/// D3D12 device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupHostBudget {
+    /// The host device already exists and DXGI reported local video-memory figures.
+    Ready(Figures),
+    /// The host device has not been created yet (e.g. upscaler disabled at start-up).
+    NotCreated,
+    /// The host device was already initialized (or failed creation), and DXGI reported no figures.
+    Unavailable,
+}
+
+/// Reads the host GPU's local DXGI budget only if the host D3D12 device has
+/// already been initialized; never creates a D3D12 device or mutates `LOOK`.
+fn startup_host_budget() -> StartupHostBudget {
+    if !crate::host::host_initialized() {
+        return StartupHostBudget::NotCreated;
+    }
+    let asked = ASKED.load(Relaxed);
+    match crate::host::host_if_ready().and_then(|h| h.video_memory()) {
+        Some([system, used, ..]) => StartupHostBudget::Ready(Figures {
+            budget: if asked == 0 { system } else { system.min(asked) },
+            system,
+            used,
+        }),
+        None => StartupHostBudget::Unavailable,
+    }
+}
+
 /// Inputs for [`format_startup_budget`].
 pub(crate) struct StartupBudget<'a> {
     pub console_name: &'a str,
     pub dedicated_video: usize,
     pub shared_system: usize,
     pub title_limit: usize,
-    pub host_figures: Option<Figures>,
+    pub host_budget: StartupHostBudget,
     pub card_budget_override: Option<u64>,
     pub stream_budget_override: Option<u64>,
     pub texture_drop: u32,
@@ -408,15 +437,20 @@ pub(crate) struct StartupBudget<'a> {
 /// Formats the start-up video-memory budget `INFO` summary showing what the
 /// layer reports to the title alongside the host GPU budget and any overrides.
 pub(crate) fn format_startup_budget(budget: &StartupBudget<'_>) -> String {
-    let host_part = match budget.host_figures {
-        Some(f) => format!(
+    let host_part = match budget.host_budget {
+        StartupHostBudget::Ready(f) => format!(
             "host DXGI budget={} MB (system={} MB, used={} MB, target={} MB)",
             f.budget >> 20,
             f.system >> 20,
             f.used >> 20,
             f.target() >> 20
         ),
-        None => "host DXGI budget=pending (device not yet initialized)".to_owned(),
+        StartupHostBudget::NotCreated => {
+            "host DXGI budget=not queried (host device not yet created)".to_owned()
+        }
+        StartupHostBudget::Unavailable => {
+            "host DXGI budget=unavailable (DXGI reported no figures)".to_owned()
+        }
     };
     let card_override = budget
         .card_budget_override
@@ -438,7 +472,9 @@ pub(crate) fn format_startup_budget(budget: &StartupBudget<'_>) -> String {
 
 /// Logs the start-up reported video-memory and title-memory budgets once at
 /// `INFO` so a test run's log confirms what the title is told versus the
-/// host GPU's real budget.
+/// host GPU's real budget. Reads the host DXGI budget only if the host D3D12
+/// device already exists (never triggers early D3D12 device creation when the
+/// upscaler is disabled).
 pub fn log_startup_budget(stream_budget: Option<u64>) {
     let console = crate::console::current();
     let (gpu_optimal, standard) = console.title_memory();
@@ -449,7 +485,7 @@ pub fn log_startup_budget(stream_budget: Option<u64>) {
         dedicated_video: gpu_optimal,
         shared_system: standard,
         title_limit: gpu_optimal + standard,
-        host_figures: figures(),
+        host_budget: startup_host_budget(),
         card_budget_override: card_override,
         stream_budget_override: stream_budget,
         texture_drop: texture_drop(),
@@ -514,7 +550,7 @@ mod tests {
             dedicated_video: 10 * (GIB as usize),
             shared_system: 7 * (GIB as usize) / 2,
             title_limit: (10 * GIB + 7 * GIB / 2) as usize,
-            host_figures: Some(figures(11_264 * MIB, 512 * MIB)),
+            host_budget: StartupHostBudget::Ready(figures(11_264 * MIB, 512 * MIB)),
             card_budget_override: None,
             stream_budget_override: None,
             texture_drop: 0,
@@ -525,5 +561,62 @@ mod tests {
         assert!(line.contains("13824 MB"), "missing title working-set limit: {line}");
         assert!(line.contains("11264 MB"), "missing host DXGI budget: {line}");
         assert!(line.contains("texture_drop=0"), "missing texture_drop: {line}");
+    }
+
+    #[test]
+    fn startup_budget_summary_when_no_host_figures_never_claims_pending() {
+        let not_created = format_startup_budget(&StartupBudget {
+            console_name: "Xbox Series X",
+            dedicated_video: 10 * (GIB as usize),
+            shared_system: 7 * (GIB as usize) / 2,
+            title_limit: (10 * GIB + 7 * GIB / 2) as usize,
+            host_budget: StartupHostBudget::NotCreated,
+            card_budget_override: None,
+            stream_budget_override: None,
+            texture_drop: 0,
+        });
+        assert!(
+            !not_created.contains("pending"),
+            "NotCreated state must not print misleading 'pending' text: {not_created}"
+        );
+        assert!(
+            not_created.contains("host DXGI budget=not queried (host device not yet created)"),
+            "unexpected NotCreated text: {not_created}"
+        );
+
+        let unavailable = format_startup_budget(&StartupBudget {
+            console_name: "Xbox Series X",
+            dedicated_video: 10 * (GIB as usize),
+            shared_system: 7 * (GIB as usize) / 2,
+            title_limit: (10 * GIB + 7 * GIB / 2) as usize,
+            host_budget: StartupHostBudget::Unavailable,
+            card_budget_override: None,
+            stream_budget_override: None,
+            texture_drop: 0,
+        });
+        assert!(
+            !unavailable.contains("pending") && !unavailable.contains("not yet"),
+            "Unavailable state must not claim device is not yet initialized: {unavailable}"
+        );
+        assert!(
+            unavailable.contains("host DXGI budget=unavailable (DXGI reported no figures)"),
+            "unexpected Unavailable text: {unavailable}"
+        );
+    }
+
+    #[test]
+    fn startup_host_budget_does_not_initialize_host_device() {
+        assert!(
+            !crate::host::host_initialized(),
+            "unit test suite must not have created a host D3D12 device"
+        );
+        assert!(crate::host::host_if_ready().is_none());
+        assert_eq!(startup_host_budget(), StartupHostBudget::NotCreated);
+        log_startup_budget(None);
+        assert!(
+            !crate::host::host_initialized(),
+            "log_startup_budget must not initialize the host D3D12 device early"
+        );
+        assert!(crate::host::host_if_ready().is_none());
     }
 }
