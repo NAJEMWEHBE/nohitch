@@ -410,6 +410,14 @@ fn read_back_of(
     }
 }
 
+/// The bytes of a mapped read-back buffer of `buffer_len` bytes that rows
+/// `pitch` apart, `height` of them, are read from.
+fn mapped_rows(pitch: usize, height: usize, buffer_len: usize) -> usize {
+    // The last row ends where its pixels do, not a whole pitch later: the
+    // buffer is as long as that (`GetCopyableFootprints`' total).
+    pitch.saturating_mul(height).min(buffer_len)
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
@@ -432,7 +440,7 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        let len = mapped_rows(f.RowPitch as usize, f.Height as usize, buffer.GetDesc().Width as usize);
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -1176,7 +1184,10 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let rows = std::slice::from_raw_parts(
+            data.cast::<u8>(),
+            mapped_rows(pitch, f.Height as usize, buffer.GetDesc().Width as usize),
+        );
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -1605,4 +1616,19 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mapped_rows;
+
+    #[test]
+    fn mapped_rows_stay_inside_the_read_back_buffer() {
+        // A 3x3 RGBA8 texture: rows 256 bytes apart, and the buffer
+        // GetCopyableFootprints sizes for it ends 12 bytes into the last row.
+        assert_eq!(mapped_rows(256, 3, 2 * 256 + 12), 2 * 256 + 12);
+        // A buffer at least as long as every row: every row.
+        assert_eq!(mapped_rows(256, 3, 4096), 3 * 256);
+        assert_eq!(mapped_rows(usize::MAX, 3, 100), 100);
+    }
 }
