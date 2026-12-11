@@ -160,6 +160,23 @@ fn hw_key() -> String {
     })
 }
 
+/// This process only reads the pack (the offline status): the cache cap is not
+/// applied, so no pack of other hardware is deleted by looking.
+pub(crate) fn read_only() {
+    PRUNE_ASKED.store(true, Relaxed);
+}
+
+/// Writes what the offline pre-compile has finished: waits up to `wait` for
+/// the writer's queue to be on disk, then flushes the pack, the warm index and
+/// the Played Set.
+pub(crate) fn flush_offline(wait: Duration) {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < wait {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    flush_metadata();
+}
+
 /// The host device's adapter and user-mode driver version as a folder key
 /// (`pack::hw_key_from`).
 fn adapter_key() -> Option<String> {
@@ -685,6 +702,13 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    // A compute pipeline made from its blob, which is on disk: warm for the status.
+                    if is_compute
+                        && let Some(pending_key) = PENDING_KEY.get()
+                        && on_disk_in(pack(), legacy(), name)
+                    {
+                        note_warm_pair(pending_key, key_of(name), crate::shader_cache::build_stamp());
+                    }
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -751,11 +775,10 @@ pub(crate) fn pipeline(
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
         Ok(blob) if !blob.is_empty() => {
-            let warm_target = if !is_compute {
-                PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()))
-            } else {
-                None
-            };
+            // Compute pipelines too: the title still makes each at every start
+            // (`make::can_pre_skip_warm`), but the offline pre-compile and its
+            // status count the ones whose blob is on disk by the warm index.
+            let warm_target = PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()));
             queue(name, blob, replace, warm_target);
         }
         Ok(_) => {
