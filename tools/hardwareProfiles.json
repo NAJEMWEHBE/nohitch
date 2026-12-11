@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "description": "NoHitch all-hardware auto-tuning matrix. Clean-room public facts only (PCI vendor IDs, product family names). Thresholds are NoHitch policy, not vendor guidance.",
+  "vendors": {
+    "nvidia": {
+      "pciVendorId": "0x10DE",
+      "label": "NVIDIA",
+      "aliases": ["nvidia", "geforce", "quadro"],
+      "archRules": [
+        { "pattern": "Blackwell", "arch": "blackwell", "label": "Blackwell (RTX PRO workstation)", "dlss": true, "frameGen": true },
+        { "pattern": "Ada Generation", "arch": "ada", "label": "Ada Lovelace (RTX Ada workstation)", "dlss": true, "frameGen": true },
+        { "pattern": "RTX\\s*A\\d{3,4}", "arch": "ampere", "label": "Ampere (RTX A-series workstation)", "dlss": true, "frameGen": false },
+        { "pattern": "Quadro\\s*RTX", "arch": "turing", "label": "Turing (Quadro RTX)", "dlss": true, "frameGen": false },
+        { "pattern": "RTX\\s*50[5-9]0", "arch": "blackwell", "label": "Blackwell (RTX 50)", "dlss": true, "frameGen": true },
+        { "pattern": "RTX\\s*40[5-9]0", "arch": "ada", "label": "Ada Lovelace (RTX 40)", "dlss": true, "frameGen": true },
+        { "pattern": "RTX\\s*30[5-9]0", "arch": "ampere", "label": "Ampere (RTX 30)", "dlss": true, "frameGen": false },
+        { "pattern": "RTX\\s*20[6-8]0", "arch": "turing", "label": "Turing (RTX 20)", "dlss": true, "frameGen": false },
+        { "pattern": "GTX", "arch": "gtx", "label": "GeForce GTX (no tensor cores)", "dlss": false, "frameGen": false }
+      ],
+      "unknownArch": {
+        "rtClass": { "arch": "rtx-unknown", "label": "GeForce RTX (generation not given)", "dlss": true, "frameGen": false },
+        "noRt": { "arch": "nvidia-unknown", "label": "GeForce (no DXR 1.1, generation not given)", "dlss": false, "frameGen": false }
+      },
+      "upscaler": "DLSS SR",
+      "fallbackUpscaler": "FSR 3.1",
+      "descriptorHeapMode": "standard-1M"
+    },
+    "amd": {
+      "pciVendorId": "0x1002",
+      "label": "AMD",
+      "aliases": ["amd", "ati", "radeon", "advanced micro devices"],
+      "archRules": [
+        { "pattern": "RX\\s*9\\d{3}", "arch": "rdna4", "label": "RDNA 4 (RX 9000)" },
+        { "pattern": "RX\\s*7\\d{3}", "arch": "rdna3", "label": "RDNA 3 (RX 7000)" },
+        { "pattern": "RX\\s*6\\d{3}", "arch": "rdna2", "label": "RDNA 2 (RX 6000)" }
+      ],
+      "unknownArch": { "arch": "rdna", "label": "Radeon RX (generation not given)" },
+      "upscaler": "FSR 3.1",
+      "descriptorHeapMode": "unified-2M"
+    },
+    "intel": {
+      "pciVendorId": "0x8086",
+      "label": "Intel",
+      "aliases": ["intel"],
+      "archRules": [
+        { "pattern": "Arc(\\(TM\\))?\\s*B\\d{3}", "arch": "battlemage", "label": "Battlemage (Arc B-series)" },
+        { "pattern": "Arc(\\(TM\\))?\\s*A\\d{3}", "arch": "alchemist", "label": "Alchemist (Arc A-series)" }
+      ],
+      "unknownArch": { "arch": "arc", "label": "Arc (series not given)" },
+      "upscaler": "XeSS",
+      "descriptorHeapMode": "standard-1M"
+    }
+  },
+  "thresholds": {
+    "discreteMinVramGb": 4,
+    "integratedNamePattern": "UHD|Iris|\\bHD Graphics|Radeon(\\(TM\\))?\\s*\\d{3,4}[MS]\\b|Radeon(\\(TM\\))?\\s*Graphics|Vega\\s*\\d+\\s*Graphics|Arc(\\(TM\\))?\\s*Graphics|Arc(\\(TM\\))?\\s*1\\d{2}[VTHU]\\b|Basic Render",
+    "vramSnapToleranceGb": 0.25,
+    "minValidDisplayHz": 24,
+    "displayHzSnapToleranceHz": 0.1,
+    "dxrTierRtClass": 1.1,
+    "upscalerQualityMinVramGb": 12,
+    "upscalerQualityScalePercent": { "Native AA": 100, "Quality": 67, "Balanced": 58, "Performance": 50 },
+    "vramShieldMaxVramGb": 10,
+    "vramShieldMiB": 512,
+    "intelConservativeShieldMaxVramGb": 8,
+    "intelConservativeShieldMiB": 768,
+    "highRefreshMinHz": 100,
+    "vrrCapHeadroomFps": 3,
+    "vrrCapFormulaMinHz": 240,
+    "vrrCapFormulaConstant": 3600,
+    "frameGenMultiplier": 2,
+    "frameGenMinBaseFps": 60,
+    "lowRamMaxGb": 16,
+    "lowCommitReserveGb": 6,
+    "standardCommitReserveGb": 4,
+    "lowRamCompileWorkersMax": 4,
+    "compileWorkers": { "coreFraction": 0.75, "coresKeptFree": 2, "min": 1, "max": 24 },
+    "subrenderWorkers": [
+      { "maxLogicalCores": 8, "workers": 5 },
+      { "maxLogicalCores": 12, "workers": 6 },
+      { "maxLogicalCores": 16, "workers": 7 },
+      { "workers": 8 }
+    ]
+  },
+  "defaults": { "ramGb": 16, "logicalCores": 4, "displayHz": 60, "vramGb": 0, "dxrTier": 0 },
+  "presentModes": {
+    "reflex-framegen-vrr": "Flip model with NVIDIA Reflex, Frame Generation and VRR (G-SYNC compatible)",
+    "vrr-tearing-qpc": "Flip model with ALLOW_TEARING on a VRR display, frames paced by the monotonic QPC clock",
+    "flip-discard-vsync": "Flip-discard swap chain locked to vsync"
+  },
+  "dred": { "mode": "off", "costPercentMin": 2, "costPercentMax": 5 },
+  "fallback": {
+    "upscalerMode": "Native (no vendor upscaler)",
+    "presentMode": "flip-discard-vsync",
+    "targetFps": 60,
+    "vramShieldMiB": 512,
+    "descriptorHeapMode": "standard-1M"
+  }
+}
