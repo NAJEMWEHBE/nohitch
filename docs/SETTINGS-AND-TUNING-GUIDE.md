@@ -57,7 +57,7 @@ skips warm-cached pipelines via the in-memory Pipeline Pack index before taking 
 
 | Knob | Meaning | When to change |
 |---|---|---|
-| `LARP_PREWARM_MODE` | Startup pre-warm policy: `smart` (default: compute + Played Set at menu/world load, gentle background tail), `full` (all pipelines up front), or `on_demand` (zero menu hold) | Pick `full` if you prefer waiting once for zero first-time in-game hitches; pick `on_demand` for instant menu boot |
+| `LARP_PREWARM_MODE` | Startup pre-warm policy: `smart` (default: Played Set graphics/compute + drawn quad-mask variants at menu/world load, unplayed compute first in background tail), `full` (all pipelines up front), or `on_demand` (zero menu hold) | Pick `full` if you prefer waiting once for zero first-time in-game hitches; pick `on_demand` for instant menu boot |
 | `LARP_COMMIT_RESERVE_GB` | Windows commit headroom kept free during parallel compiles (1 to 32 GiB; default 2 GiB, Auto-Detect uses 6 GiB on ≤16 GB RAM and 4 GiB above) | Raise to `6` or `8` on tight 16 GB PCs if other apps run alongside the title |
 | `LARP_PIPELINE_WORKERS` | Caps total background PSO compile workers (1 to 24) | Lower if you want less CPU use during initial compilation |
 
