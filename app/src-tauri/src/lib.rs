@@ -281,19 +281,43 @@ fn probe_host_environment(
     cache_dir: Option<String>,
     save_dir: Option<String>,
 ) -> HostProbeReport {
-    let state_root = resolve_state_dir();
-    // Report on the folders the Runtime really uses when the UI names none.
-    let runtime = resolve_runtime_dirs().ok();
-    let cache_override = non_empty_path(cache_dir)
-        .or_else(|| runtime.as_ref().map(|r| r.shader_cache_dir.clone()));
-    let save_override =
-        non_empty_path(save_dir).or_else(|| runtime.as_ref().map(|r| r.data_dir.clone()));
+    probe_host_environment_for(
+        &resolve_state_dir(),
+        resolve_runtime_dirs().ok().as_ref(),
+        non_empty_path(cache_dir),
+        non_empty_path(save_dir),
+    )
+}
 
-    probe_host_environment_in(
-        &state_root,
+/// The host probe as the `probe_host_environment` command runs it: on the Runtime's own
+/// folders (`runtime`) when the UI names none.
+pub fn probe_host_environment_for(
+    state_root: &Path,
+    runtime: Option<&RuntimeDirs>,
+    cache_dir: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
+) -> HostProbeReport {
+    let cache_override = cache_dir.or_else(|| runtime.map(|r| r.shader_cache_dir.clone()));
+    let save_override = save_dir.or_else(|| runtime.map(|r| r.data_dir.clone()));
+
+    let mut report = probe_host_environment_in(
+        state_root,
         cache_override.as_deref(),
         save_override.as_deref(),
-    )
+    );
+    // Preflight runs the cache clear's own checks, so it predicts whether a clear is accepted.
+    if let Some(runtime) = runtime {
+        if let Err(reason) = runtime_cache_clear_target(
+            runtime,
+            state_root,
+            cache_override.as_deref(),
+            save_override.as_deref(),
+        ) {
+            report.cache_save_isolated = false;
+            report.cache_save_isolation_reason = Some(reason);
+        }
+    }
+    report
 }
 
 /// Tauri command: returns the raw `dxgi_probe::HardwareProbe` snapshot.
@@ -441,21 +465,26 @@ pub fn clear_derived_shader_cache_in(
     validate_cache_save_isolation(cache_dir, save_dir)?;
     ensure_not_dangerous_root(cache_dir)?;
 
-    if let Ok(meta) = fs::symlink_metadata(cache_dir) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to clear shader cache: cache_dir is a symlink/junction".into());
+    match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to clear shader cache: cache_dir is a symlink/junction".into());
+            }
+            if !meta.is_dir() {
+                return Err("refusing to clear shader cache: cache_dir is not a directory".into());
+            }
         }
-        if !meta.is_dir() {
-            return Err("refusing to clear shader cache: cache_dir is not a directory".into());
+        // No cache folder yet: nothing to clear.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ClearCacheResult {
+                cache_dir: cache_dir.to_string_lossy().into_owned(),
+                save_dir: save_dir.to_string_lossy().into_owned(),
+                removed_files: 0,
+                skipped_files: 0,
+                reclaimed_bytes: 0,
+            });
         }
-    } else {
-        return Ok(ClearCacheResult {
-            cache_dir: cache_dir.to_string_lossy().into_owned(),
-            save_dir: save_dir.to_string_lossy().into_owned(),
-            removed_files: 0,
-            skipped_files: 0,
-            reclaimed_bytes: 0,
-        });
+        Err(e) => return Err(format!("cannot inspect the shader cache folder: {e}")),
     }
 
     let mut removed_files = 0u64;
@@ -468,7 +497,15 @@ pub fn clear_derived_shader_cache_in(
         &mut removed_files,
         &mut skipped_files,
         &mut reclaimed_bytes,
-    )?;
+    )
+    .map_err(|e| {
+        if removed_files == 0 {
+            e
+        } else {
+            let files = if removed_files == 1 { "file" } else { "files" };
+            format!("{e} (stopped after it removed {removed_files} {files} ({reclaimed_bytes} bytes))")
+        }
+    })?;
 
     Ok(ClearCacheResult {
         cache_dir: cache_dir.to_string_lossy().into_owned(),
@@ -489,13 +526,28 @@ pub fn clear_runtime_shader_cache_in(
     cache_override: Option<&Path>,
     save_override: Option<&Path>,
 ) -> Result<ClearCacheResult, String> {
+    let (cache_dir, save_dir) =
+        runtime_cache_clear_target(runtime, state_root, cache_override, save_override)?;
+    clear_derived_shader_cache_in(cache_dir, save_dir)
+}
+
+/// The cache and save folders a clear would use, after every check the clear makes
+/// (Preflight runs the same checks): the cache must not overlap the Runtime's data folder,
+/// the Deck's state folder or the save folder.
+pub fn runtime_cache_clear_target<'a>(
+    runtime: &'a RuntimeDirs,
+    state_root: &Path,
+    cache_override: Option<&'a Path>,
+    save_override: Option<&'a Path>,
+) -> Result<(&'a Path, &'a Path), String> {
     let cache_dir = cache_override.unwrap_or(runtime.shader_cache_dir.as_path());
     let save_dir = save_override.unwrap_or(runtime.data_dir.as_path());
     validate_cache_save_isolation(cache_dir, &runtime.data_dir)
         .map_err(|e| format!("{e} (the Runtime's data folder, {RUNTIME_DATA_DIR_VAR})"))?;
     validate_cache_save_isolation(cache_dir, state_root)
         .map_err(|e| format!("{e} (the Control Deck's state folder)"))?;
-    clear_derived_shader_cache_in(cache_dir, save_dir)
+    validate_cache_save_isolation(cache_dir, save_dir)?;
+    Ok((cache_dir, save_dir))
 }
 
 /// Tauri command: clears ONLY the Runtime's derived shader cache, refusing overlapping/nested
@@ -1288,6 +1340,62 @@ mod tests {
         .is_err());
 
         assert!(entry.exists(), "a refused clear must not delete anything");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_isolation_predicts_whether_the_cache_clear_is_accepted() {
+        let root = unique_test_dir("preflight-matches-clear");
+        let runtime =
+            resolve_runtime_dirs_with(env_of(vec![("LOCALAPPDATA", root.clone().into_os_string())]))
+                .unwrap();
+
+        // Deck state folder set to the user folder itself: the shader cache sits inside it.
+        let report = probe_host_environment_for(&root, Some(&runtime), None, None);
+        let clear = clear_runtime_shader_cache_in(&runtime, &root, None, None);
+        assert!(clear.is_err(), "the clear refuses a cache inside the Deck's state folder");
+        assert!(!report.cache_save_isolated, "Preflight must not call that cache isolated");
+        assert!(report.cache_save_isolation_reason.is_some());
+
+        // The default layout: both say yes.
+        let state = root.join("NoHitch");
+        let report = probe_host_environment_for(&state, Some(&runtime), None, None);
+        assert!(report.cache_save_isolated, "{:?}", report.cache_save_isolation_reason);
+        assert!(clear_runtime_shader_cache_in(&runtime, &state, None, None).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_that_cannot_be_inspected_is_an_error_not_an_empty_clear() {
+        let root = unique_test_dir("uninspectable");
+        let save = root.join("saves");
+        // A name the file system rejects: its metadata read fails with an error other than NotFound.
+        let cache = root.join("shader\0cache");
+        let res = clear_derived_shader_cache_in(&cache, &save);
+        assert!(res.is_err(), "reported {res:?} as a successful clear");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A removal that fails after another file was removed reports what was removed.
+    #[cfg(windows)]
+    #[test]
+    fn a_clear_that_stops_part_way_reports_what_it_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = unique_test_dir("partial-clear");
+        let cache = root.join("shader-cache");
+        let save = root.join("saves");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("a.pso"), b"12345").unwrap();
+        fs::write(cache.join("b.pso"), b"67").unwrap();
+        // Held open with no sharing, so it cannot be deleted.
+        let held = OpenOptions::new().read(true).share_mode(0).open(cache.join("b.pso")).unwrap();
+
+        let err = clear_derived_shader_cache_in(&cache, &save).expect_err("b.pso cannot be removed");
+        drop(held);
+        assert!(!cache.join("a.pso").exists());
+        assert!(err.contains("removed 1 file (5 bytes)"), "{err}");
+
         let _ = fs::remove_dir_all(&root);
     }
 
