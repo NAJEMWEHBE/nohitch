@@ -22,9 +22,10 @@ const custom: DeckChoices = {
     targetFps: 75,
     targetFrameMs: 13.33,
     compileWorkersCap: 10,
+    commitReserveGb: 12,
     subrenderWorkers: 7,
   },
-  overrides: { 'upscaler-quality': 'Balanced', 'dred-mode': 'Always On (Diag)' },
+  overrides: { 'upscaler-quality': 'Balanced', 'shader-prewarm': 'Full Pre-warm', 'dred-mode': 'Always On (Diag)' },
   touched: ['target-fps'],
   hardwareFingerprint: 'example-gpu|4318|24|16|144|32',
   overlay: { level: 'detailed', items: ['fps', 'gpu'], position: 'bottom-right', scale: '125' },
@@ -61,22 +62,36 @@ describe('the user\'s own settings survive a restart', () => {
   it('pulls a hand-edited value back into the range the Runtime takes', () => {
     const out = restoreDeckChoices({
       ...custom,
-      profile: { ...custom.profile, targetFps: 5000, compileWorkersCap: 0, subrenderWorkers: 3 },
+      profile: { ...custom.profile, targetFps: 5000, compileWorkersCap: 0, commitReserveGb: 99, subrenderWorkers: 3 },
     })!;
     expect(out.profile.targetFps).toBe(1000);
     expect(out.profile.targetFrameMs).toBe(1);
     expect(out.profile.compileWorkersCap).toBe(1);
+    expect(out.profile.commitReserveGb).toBe(32);
     expect(out.profile.subrenderWorkers).toBe(5);
+    const lowCommit = restoreDeckChoices({
+      ...custom,
+      profile: { ...custom.profile, commitReserveGb: 0 },
+    })!;
+    expect(lowCommit.profile.commitReserveGb).toBe(1);
   });
 
-  it('a saved value the launch cannot send (an unknown upscaler quality or DRED mode) is dropped', () => {
+  it('a saved value the launch cannot send (an unknown upscaler quality, pre-warm mode or DRED mode) is dropped', () => {
     const out = restoreDeckChoices({
       ...custom,
-      overrides: { 'upscaler-quality': 'Ultra Performance', 'dred-mode': 'Sometimes', 'hdr-mode': 'On' },
+      overrides: {
+        'upscaler-quality': 'Ultra Performance',
+        'shader-prewarm': 'Pre-warm + Strict',
+        'dred-mode': 'Sometimes',
+        'hdr-mode': 'On',
+      },
     })!;
     expect(out.overrides).toEqual({ 'hdr-mode': 'On' });
-    const kept = restoreDeckChoices({ ...custom, overrides: { 'upscaler-quality': 'Native AA', 'dred-mode': 'Off' } })!;
-    expect(kept.overrides).toEqual({ 'upscaler-quality': 'Native AA', 'dred-mode': 'Off' });
+    const kept = restoreDeckChoices({
+      ...custom,
+      overrides: { 'upscaler-quality': 'Native AA', 'shader-prewarm': 'On-Demand', 'dred-mode': 'Off' },
+    })!;
+    expect(kept.overrides).toEqual({ 'upscaler-quality': 'Native AA', 'shader-prewarm': 'On-Demand', 'dred-mode': 'Off' });
   });
 
   it('a broken field falls back to the stock value of that profile, the rest is kept', () => {
@@ -162,5 +177,12 @@ describe('All Settings has an editor for every setting sent at launch', () => {
     expect(input).toMatch(/min="1"/);
     expect(input).toMatch(/max="24"/);
     expect(input).toMatch(/value="10"/);
+  });
+
+  it('commit reserve: the full 1 to 32 GB the Runtime takes', () => {
+    const input = html.match(/<input[^>]*aria-label="Commit reserve"[^>]*>/)?.[0] ?? '';
+    expect(input).toMatch(/min="1"/);
+    expect(input).toMatch(/max="32"/);
+    expect(input).toMatch(/value="12"/);
   });
 });

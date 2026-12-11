@@ -39,11 +39,13 @@ const MAX_FRAME_RATE: f64 = 1000.0;
 const BUILT_SUBRENDER_WORKERS: f64 = 5.0;
 /// The most recording threads the Runtime gives any build (fewer where a build has fewer added).
 const MAX_SUBRENDER_WORKERS: f64 = 8.0;
+/// The Runtime's commit reserve in GiB, 1 to 32 (`LARP_COMMIT_RESERVE_GB`).
+const MAX_COMMIT_RESERVE_GB: f64 = 32.0;
 
 /// Every Runtime variable the Deck decides. Each launch either sets it or removes it
 /// from the child's environment, so a value left in the Deck's own environment never
 /// reaches the Runtime by accident (DRED is on for any value at all, even `0`).
-pub const DECK_RUNTIME_VARS: [&str; 8] = [
+pub const DECK_RUNTIME_VARS: [&str; 10] = [
     "LARP_PIPELINE_WORKERS",
     "LARP_FRAME_RATE",
     "LARP_UPSCALER",
@@ -52,6 +54,8 @@ pub const DECK_RUNTIME_VARS: [&str; 8] = [
     "LARP_FRAME_GENERATOR",
     "LARP_SUBRENDER_WORKERS",
     "LARP_D3D12_DRED",
+    "LARP_PREWARM_MODE",
+    "LARP_COMMIT_RESERVE_GB",
 ];
 
 /// Settings sent with a launch, as the Deck has them (camelCase over IPC). Each is
@@ -88,6 +92,12 @@ pub struct LaunchSettings {
     /// through [`overlay_env`].
     #[serde(default)]
     pub overlay: Option<OverlayChoice>,
+    /// Pipeline pre-warm mode: `smart`, `full` or `on_demand` (`LARP_PREWARM_MODE`).
+    #[serde(default)]
+    pub prewarm_mode: Option<String>,
+    /// Commit reserve in GiB: `LARP_COMMIT_RESERVE_GB`, held to 1 to 32.
+    #[serde(default)]
+    pub commit_reserve_gb: Option<f64>,
 }
 
 /// The in-game performance overlay as the Deck has it (camelCase over IPC). Mirrors
@@ -344,6 +354,33 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
     // Presence-only in the Runtime: any value, even `0`, turns DRED on.
     if s.dred_always_on {
         put(&mut set, "LARP_D3D12_DRED", "1".to_string());
+    }
+
+    match s.prewarm_mode.as_deref() {
+        None => {}
+        Some(mode @ ("smart" | "full" | "on_demand")) => {
+            put(&mut set, "LARP_PREWARM_MODE", mode.to_string());
+        }
+        Some(other) => warnings.push(format!(
+            "Pre-warm mode {other} is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent."
+        )),
+    }
+
+    if let Some(n) = s.commit_reserve_gb {
+        match whole(n) {
+            Some(n) => {
+                let held = n.clamp(1.0, MAX_COMMIT_RESERVE_GB);
+                if !(1.0..=MAX_COMMIT_RESERVE_GB).contains(&n) {
+                    warnings.push(format!(
+                        "Commit reserve {n} GiB: the Runtime takes 1 to {MAX_COMMIT_RESERVE_GB} GiB, held to {held}."
+                    ));
+                }
+                put(&mut set, "LARP_COMMIT_RESERVE_GB", format!("{held}"));
+            }
+            None => warnings.push(format!(
+                "Commit reserve {n} is not a whole number; LARP_COMMIT_RESERVE_GB not sent."
+            )),
+        }
     }
 
     let unset = DECK_RUNTIME_VARS
@@ -1260,6 +1297,16 @@ mod tests {
 
         let dred = env(LaunchSettings { dred_always_on: true, ..base() });
         assert!(has(&dred, "LARP_D3D12_DRED", "1"));
+
+        for mode in ["smart", "full", "on_demand"] {
+            let set = env(LaunchSettings { prewarm_mode: Some(mode.into()), ..base() });
+            assert!(has(&set, "LARP_PREWARM_MODE", mode), "{mode}");
+        }
+
+        for gb in [1.0, 6.0, 32.0] {
+            let set = env(LaunchSettings { commit_reserve_gb: Some(gb), ..base() });
+            assert!(has(&set, "LARP_COMMIT_RESERVE_GB", &format!("{gb}")), "{gb}");
+        }
     }
 
     #[test]
@@ -1313,12 +1360,16 @@ mod tests {
             "upscalerQuality": "balanced",
             "presentMode": "vsync",
             "subrenderWorkers": 6,
-            "dredAlwaysOn": true
+            "dredAlwaysOn": true,
+            "prewarmMode": "smart",
+            "commitReserveGb": 6
         }))
         .unwrap();
         assert_eq!(s.pipeline_workers, Some(8.0));
         assert_eq!(s.upscaler_quality.as_deref(), Some("balanced"));
         assert!(s.dred_always_on);
+        assert_eq!(s.prewarm_mode.as_deref(), Some("smart"));
+        assert_eq!(s.commit_reserve_gb, Some(6.0));
         let bare: LaunchSettings = serde_json::from_value(serde_json::json!({ "telemetry": false })).unwrap();
         assert_eq!(bare, LaunchSettings::default());
         // The overlay choice in the shape contracts/overlay.ts sends.

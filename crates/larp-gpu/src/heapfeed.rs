@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
@@ -451,7 +452,27 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
+/// The first piece of `[at, to)` outside the ranges in `skip` (sorted and
+/// apart), or `None` if none is left: [`outside`]'s pieces one at a time,
+/// each from where the last ended, with no list made.
+fn next_outside(mut at: usize, to: usize, skip: &[(usize, usize)]) -> Option<(usize, usize)> {
+    // The first range that ends past `at`; while it holds `at`, past it.
+    let mut i = skip.partition_point(|&(_, b)| b <= at);
+    while let Some(&(a, b)) = skip.get(i)
+        && a <= at
+    {
+        at = at.max(b);
+        i += 1;
+    }
+    if at >= to {
+        return None;
+    }
+    let end = skip.get(i).map_or(to, |&(a, _)| a.min(to));
+    Some((at, end))
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = from;
@@ -497,9 +518,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // The lock's time is taken only for the card's times (a clock read on
+    // every announcement otherwise).
+    let timed = crate::cardzones::times();
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = timed.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -511,9 +535,13 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
+            // The pieces outside the card's own ranges one at a time, each
+            // found again from where the last ended (`cards_own` does not
+            // change under the lock).
+            let mut next = from;
+            while let Some((a, b)) = next_outside(next, to, &feed.cards_own) {
+                next = b;
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -542,7 +570,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1499,7 +1529,8 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds (timed \
+         with LARP_CARD_TIMES only); reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -1575,12 +1606,81 @@ fn lie(queued: &[Queued]) {
     }
 }
 
+/// One copy of a send as [`coalesce`] takes and gives it: the upload
+/// buffer it reads (any number that tells the buffers apart: their
+/// interface pointers), the offset there, the offset in the card buffer it
+/// writes, and the bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    from: usize,
+    offset: u64,
+    at: u64,
+    len: u64,
+}
+
+/// The copies of one send, `copies`, in the order they were queued, as
+/// copies that leave the card buffer holding the same bytes: each byte from
+/// the last copy queued that writes it, and no byte written by two, so
+/// that they may run in any order, in one list. Sorted by where they go in
+/// the card buffer, and joined where two touch there and read touching
+/// bytes of the same upload buffer. With each, the place in `copies` of a
+/// copy it reads from (for its upload buffer).
+///
+/// A later copy of the same bytes holds later bytes ([`Feed`]): the copy
+/// queue wrote the earlier one first and the later one over it, in lists
+/// run in order ([`crate::host::Host::copy_send`]); here the earlier one is
+/// cut to the bytes no later copy writes. Nothing between the copies reads
+/// the card buffer: the send's submission goes behind all of them
+/// (`Host::behind_copies`).
+fn coalesce(copies: &[Span]) -> Vec<(usize, Span)> {
+    let mut cut: Vec<(usize, Span)> = Vec::with_capacity(copies.len());
+    // The bytes of the card buffer later copies write.
+    let mut later = crate::host::Spans::default();
+    for (i, c) in copies.iter().enumerate().rev() {
+        if c.len == 0 {
+            continue;
+        }
+        let (from, to) = (c.at, c.at + c.len);
+        later.gaps(from, to, |a, b| {
+            cut.push((i, Span { from: c.from, offset: c.offset + (a - c.at), at: a, len: b - a }));
+        });
+        later.add(from, to);
+    }
+    cut.sort_unstable_by_key(|(_, s)| s.at);
+    let mut joined: Vec<(usize, Span)> = Vec::with_capacity(cut.len());
+    for (i, s) in cut {
+        match joined.last_mut() {
+            Some((_, last)) if last.from == s.from && last.at + last.len == s.at && last.offset + last.len == s.offset => {
+                last.len += s.len;
+            }
+            _ => joined.push((i, s)),
+        }
+    }
+    joined
+}
+
+/// The fed heap's sends since the last line, with the card's times: the
+/// copies queued, the copies sent after [`coalesce`], the copy queue's lists
+/// they took, and the bytes queued that a later copy of the same send
+/// wrote over (not sent).
+static SENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Behind [`line`], where sends were counted ([`lie`]).
 fn lie_line(frames: f64) {
     let c = LIE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let s = SENT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if c[0] == 0.0 {
         return;
     }
+    tracing::info!(
+        "the fed graphics heap's sends (LARP_CARD_TIMES), per frame: {:.1} copies queued, {:.1} sent once joined and \
+         cut to the bytes no later copy of their send writes, in {:.1} lists of the copy queue; {:.1} KB queued and \
+         written over in the same send, not sent",
+        s[0],
+        s[1],
+        s[2],
+        s[3] / 1e3,
+    );
     tracing::info!(
         "the fed graphics heap's copies by where they lie (LARP_CARD_TIMES), per frame: {:.1} sends of {:.1} copies; sorted by where they go in their send, each against the furthest byte those before it reach: {:.1} begin          before it, {:.1} at it ({:.1} of them with their upload pieces touching too), {:.1} within {LIE_NEAR} bytes          behind it ({:.0} bytes between), {:.1} within {LIE_CLOSE} ({:.1} KB between), {:.1} further; the first of          each send and those further make {:.1} blocks",
         c[0],
@@ -1603,8 +1703,9 @@ pub(crate) fn queued() -> bool {
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), in the order queued, the staging
-/// pieces taken by `number`. The submission's queue goes behind them where
+/// to the copy queue (`Host::copy_send`), joined and cut so that the card
+/// buffer ends as the copies in the order queued leave it ([`coalesce`]),
+/// the staging pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
@@ -1620,26 +1721,297 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if queued.is_empty() {
         return;
     }
-    if crate::cardzones::times() {
+    let timed = crate::cardzones::times();
+    if timed {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
+    // The copies as the card buffer is to hold them after the send: each
+    // byte from the last copy queued that writes it, none written twice
+    // ([`coalesce`]); one list on the copy queue, where overlaps split the
+    // copies as queued into several, each its own `ExecuteCommandLists`.
+    let spans: Vec<Span> = queued
         .iter()
-        .map(|q| CopyUp {
+        .map(|q| Span { from: q.buffer.as_raw() as usize, offset: q.offset, at: q.at, len: q.len })
+        .collect();
+    let sent = coalesce(&spans);
+    let copies: Vec<CopyUp> = sent
+        .iter()
+        .map(|&(i, s)| CopyUp {
             class: CopyClass::Heap,
             to: buffer.clone(),
-            from: q.buffer.clone(),
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
+            from: queued[i].buffer.clone(),
+            offset: s.offset,
+            at: s.at,
+            len: s.len,
         })
         .collect();
-    host.copy_send(number, &copies);
+    let lists = host.copy_send(number, &copies);
+    if timed {
+        let bytes = |s: &[Span]| s.iter().map(|s| s.len).sum::<u64>();
+        let out: u64 = sent.iter().map(|(_, s)| s.len).sum();
+        for (sum, n) in SENT.iter().zip([spans.len() as u64, copies.len() as u64, lists as u64, bytes(&spans).saturating_sub(out)]) {
+            sum.fetch_add(n, Ordering::Relaxed);
+        }
+    }
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small generator for the random cases (no crate of its own).
+    struct Rng(u64);
+    impl Rng {
+        fn step(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.step() % n.max(1)
+        }
+    }
+
+    fn span(from: usize, offset: u64, at: u64, len: u64) -> Span {
+        Span { from, offset, at, len }
+    }
+
+    /// The card buffer's bytes `[0, size)` after `copies` in order: for each
+    /// byte the (upload buffer, offset) it came from, `None` if none wrote it.
+    fn in_order(copies: &[Span], size: u64) -> Vec<Option<(usize, u64)>> {
+        let mut card = vec![None; size as usize];
+        for c in copies {
+            for k in 0..c.len {
+                card[(c.at + k) as usize] = Some((c.from, c.offset + k));
+            }
+        }
+        card
+    }
+
+    /// The same of the coalesced copies, which may run in any order: each
+    /// byte written once at most.
+    fn once_each(out: &[(usize, Span)], size: u64) -> Vec<Option<(usize, u64)>> {
+        let mut card = vec![None; size as usize];
+        for (_, c) in out {
+            for k in 0..c.len {
+                let byte = &mut card[(c.at + k) as usize];
+                assert!(byte.is_none(), "byte {} written twice by the coalesced copies", c.at + k);
+                *byte = Some((c.from, c.offset + k));
+            }
+        }
+        card
+    }
+
+    /// What every coalesced send must be: sorted, apart, none empty, each
+    /// reading the upload buffer of the queued copy it names, and no two
+    /// that could have been one left apart.
+    fn well_formed(copies: &[Span], out: &[(usize, Span)]) {
+        for (i, s) in out {
+            assert!(s.len > 0, "an empty copy sent");
+            assert_eq!(copies[*i].from, s.from, "a copy names a queued copy of another upload buffer");
+        }
+        for w in out.windows(2) {
+            let (a, b) = (w[0].1, w[1].1);
+            assert!(a.at + a.len <= b.at, "copies not sorted and apart: {a:?} {b:?}");
+            assert!(
+                !(a.from == b.from && a.at + a.len == b.at && a.offset + a.len == b.offset),
+                "touching copies left apart: {a:?} {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesce_of_nothing_is_nothing() {
+        assert!(coalesce(&[]).is_empty());
+        assert!(coalesce(&[span(1, 0, 10, 0)]).is_empty(), "an empty copy writes nothing");
+    }
+
+    #[test]
+    fn a_later_copy_wins_where_it_overlaps() {
+        // [0, 100) then [40, 60) over it, from another place.
+        let copies = [span(1, 0, 0, 100), span(1, 1000, 40, 20)];
+        let out = coalesce(&copies);
+        assert_eq!(
+            out,
+            vec![(0, span(1, 0, 0, 40)), (1, span(1, 1000, 40, 20)), (0, span(1, 60, 60, 40))],
+            "the earlier copy is cut around the later one"
+        );
+        assert_eq!(in_order(&copies, 100), once_each(&out, 100));
+    }
+
+    #[test]
+    fn an_earlier_copy_wholly_written_over_is_left_out() {
+        let copies = [span(1, 0, 10, 10), span(2, 0, 0, 40)];
+        assert_eq!(coalesce(&copies), vec![(1, span(2, 0, 0, 40))]);
+    }
+
+    #[test]
+    fn the_same_bytes_queued_twice_go_once_with_the_later_bytes() {
+        let copies = [span(1, 0, 0, 64), span(1, 64, 0, 64)];
+        assert_eq!(coalesce(&copies), vec![(1, span(1, 64, 0, 64))]);
+    }
+
+    #[test]
+    fn an_earlier_copy_is_not_written_over_a_later_one_it_follows_in_memory() {
+        // The later copy lies before the earlier one in upload memory: they
+        // touch in both places only in the earlier one's favour, and the
+        // later one's bytes win where they overlap.
+        let copies = [span(1, 64, 8, 16), span(1, 48, 0, 16)];
+        let out = coalesce(&copies);
+        assert_eq!(out, vec![(1, span(1, 48, 0, 16)), (0, span(1, 72, 16, 8))]);
+        assert_eq!(in_order(&copies, 32), once_each(&out, 32));
+    }
+
+    #[test]
+    fn copies_touching_in_both_places_are_joined() {
+        // Three pieces cut one after another from one arena, for three
+        // touching ranges of the heap: one copy.
+        let copies = [span(7, 256, 0, 16), span(7, 272, 16, 32), span(7, 304, 48, 16)];
+        assert_eq!(coalesce(&copies), vec![(0, span(7, 256, 0, 64))]);
+        // Queued in another order, the same bytes: one copy too.
+        let copies = [span(7, 304, 48, 16), span(7, 256, 0, 16), span(7, 272, 16, 32)];
+        assert_eq!(coalesce(&copies), vec![(1, span(7, 256, 0, 64))]);
+    }
+
+    #[test]
+    fn copies_touching_in_one_place_only_stay_apart() {
+        // Touching in the card buffer, not in upload memory (a piece's
+        // rounding to 16 bytes between them).
+        let copies = [span(7, 0, 0, 8), span(7, 16, 8, 8)];
+        assert_eq!(coalesce(&copies).len(), 2);
+        // Touching in the card buffer, from two upload buffers.
+        let copies = [span(7, 0, 0, 8), span(8, 8, 8, 8)];
+        assert_eq!(coalesce(&copies).len(), 2);
+        // Touching in upload memory, a gap in the card buffer: the gap's
+        // bytes are the card's and are not written.
+        let copies = [span(7, 0, 0, 8), span(7, 8, 9, 8)];
+        let out = coalesce(&copies);
+        assert_eq!(out.len(), 2);
+        assert_eq!(once_each(&out, 17)[8], None);
+    }
+
+    #[test]
+    fn a_cut_copy_joins_its_neighbour_where_the_bytes_line_up() {
+        // [0, 32) then [16, 48) from the bytes right after the first's
+        // first half: the first cut to [0, 16), which touches the second in
+        // both places.
+        let copies = [span(3, 100, 0, 32), span(3, 116, 16, 32)];
+        assert_eq!(coalesce(&copies), vec![(0, span(3, 100, 0, 48))]);
+    }
+
+    #[test]
+    fn random_sends_leave_the_card_buffer_as_the_copies_in_order_do() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for round in 0..3000 {
+            let size = 1 + rng.below(300);
+            let n = rng.below(40) as usize;
+            let buffers = 1 + rng.below(3);
+            // Pieces cut one after another from each buffer, as an arena
+            // does, now and then rounded up to 16 bytes as it does.
+            let mut cursor = vec![0u64; buffers as usize + 1];
+            let copies: Vec<Span> = (0..n)
+                .map(|_| {
+                    let at = rng.below(size);
+                    let len = rng.below(size - at + 1);
+                    let from = 1 + rng.below(buffers) as usize;
+                    let offset = cursor[from];
+                    cursor[from] += if rng.below(2) == 0 { len } else { len.next_multiple_of(16) };
+                    span(from, offset, at, len)
+                })
+                .collect();
+            let out = coalesce(&copies);
+            well_formed(&copies, &out);
+            assert_eq!(in_order(&copies, size), once_each(&out, size), "round {round}: {copies:?} gave {out:?}");
+        }
+    }
+
+    #[test]
+    fn a_stream_of_touching_announcements_is_one_copy() {
+        // Ranges announced one after another, each its own piece right
+        // after the last: one copy, whatever their number.
+        let mut copies = Vec::new();
+        let mut at = 0;
+        for i in 0..5000u64 {
+            let len = 16 * (1 + i % 7);
+            copies.push(span(1, at, at, len));
+            at += len;
+        }
+        assert_eq!(coalesce(&copies), vec![(0, span(1, 0, 0, at))]);
+    }
+
+    #[test]
+    fn huge_sends_are_cut_exactly() {
+        // A whole heap's fill (the first send) with small later writes in
+        // it, and a later write over its end.
+        const HEAP: u64 = 1 << 40;
+        let mut copies = vec![span(1, 0, 0, HEAP)];
+        for k in 1..=1000u64 {
+            copies.push(span(2, 64 * k, k * (1 << 30), 64));
+        }
+        copies.push(span(3, 0, HEAP - 32, 64));
+        let out = coalesce(&copies);
+        well_formed(&copies, &out);
+        // The fill's pieces around the writes, each write, and the last.
+        assert_eq!(out.len(), 1 + 2 * 1000 + 1);
+        let total: u64 = out.iter().map(|(_, s)| s.len).sum();
+        assert_eq!(total, HEAP + 32, "every byte written once, the last write's tail past the fill included");
+        // Each byte from the last copy that writes it, at the edges.
+        let byte = |address: u64| {
+            out.iter()
+                .find(|(_, s)| (s.at..s.at + s.len).contains(&address))
+                .map(|(_, s)| (s.from, s.offset + (address - s.at)))
+        };
+        for k in [1u64, 500, 1000] {
+            let at = k * (1 << 30);
+            assert_eq!(byte(at - 1), Some((1, at - 1)));
+            assert_eq!(byte(at), Some((2, 64 * k)));
+            assert_eq!(byte(at + 63), Some((2, 64 * k + 63)));
+            assert_eq!(byte(at + 64), Some((1, at + 64)));
+        }
+        assert_eq!(byte(HEAP - 33), Some((1, HEAP - 33)));
+        assert_eq!(byte(HEAP - 32), Some((3, 0)));
+        assert_eq!(byte(HEAP + 31), Some((3, 63)));
+        assert_eq!(byte(HEAP + 32), None);
+    }
+
+    #[test]
+    fn the_pieces_outside_the_cards_own_are_found_one_at_a_time() {
+        let all = |from: usize, to: usize, skip: &[(usize, usize)]| {
+            let mut got = Vec::new();
+            let mut at = from;
+            while let Some((a, b)) = next_outside(at, to, skip) {
+                assert!(a < b && a >= at && b <= to);
+                got.push((a, b));
+                at = b;
+            }
+            got
+        };
+        assert_eq!(all(0, 100, &[]), vec![(0, 100)]);
+        assert_eq!(all(0, 100, &[(0, 100)]), vec![]);
+        assert_eq!(all(10, 90, &[(0, 20), (30, 40), (80, 200)]), vec![(20, 30), (40, 80)]);
+        assert_eq!(all(10, 20, &[(20, 30)]), vec![(10, 20)]);
+        assert_eq!(all(10, 20, &[(0, 10)]), vec![(10, 20)]);
+        let mut rng = Rng(12345);
+        for _ in 0..3000 {
+            // Sorted ranges, apart, as `cards_own` keeps them.
+            let mut skip = Vec::new();
+            let mut at = rng.below(20) as usize;
+            for _ in 0..rng.below(8) {
+                let len = 1 + rng.below(20) as usize;
+                skip.push((at, at + len));
+                at += len + 1 + rng.below(20) as usize;
+            }
+            let from = rng.below(200) as usize;
+            let to = from + rng.below(200) as usize;
+            assert_eq!(all(from, to, &skip), outside(from, to, &skip), "{from}..{to} without {skip:?}");
         }
     }
 }

@@ -213,10 +213,11 @@ fn sample(frame: u64, at: Duration, frame_time: Option<Duration>) -> TelemetrySa
         warnings.insert(WarningFlags::SAMPLES_DROPPED);
     }
     let generated = crate::dlssfg::generated_each();
+    let frame_time_us = frame_time.map_or(0, |t| t.as_micros().min(u128::from(u32::MAX)) as u32);
     TelemetrySample {
         frame,
         timestamp_us: at.as_micros().min(u128::from(u64::MAX)) as u64,
-        frame_time_us: frame_time.map_or(0, |t| t.as_micros().min(u128::from(u32::MAX)) as u32),
+        frame_time_us,
         pso_queue: crate::pipeline::making().min(u64::from(u32::MAX)) as u32,
         warnings,
         upscaler: match crate::dlss::upscaler() {

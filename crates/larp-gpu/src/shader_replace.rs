@@ -45,9 +45,9 @@
 //! interface is made from the console's layout and that file
 //! ([`without_translation`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
@@ -160,8 +160,16 @@ struct File {
     interface: Option<Interface>,
 }
 
+struct Loaded {
+    files: HashMap<(String, &'static str), File>,
+    stamp: [u8; 32],
+    interfaces: HashSet<String>,
+}
+
 /// The usable files of the folder, or why the folder was not read.
-static FOLDER: OnceLock<Result<HashMap<(String, &'static str), File>, String>> = OnceLock::new();
+static FOLDER: OnceLock<Result<Loaded, String>> = OnceLock::new();
+
+static ZERO_STAMP: [u8; 32] = [0u8; 32];
 
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
@@ -172,7 +180,7 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
-static HEAP: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static HEAP: LazyLock<RwLock<HashSet<String>>> = LazyLock::new(|| RwLock::new(HashSet::new()));
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -194,19 +202,118 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    files()?.get(&(hash.to_owned(), stage))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            folder().and_then(|dir| read(&dir)).map(|files| {
+                let stamp = compute_stamp(&files);
+                let interfaces = interface_hashes_from(&files);
+                Loaded { files, stamp, interfaces }
+            })
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
-/// The usable files, read by [`open`] at the start.
-fn files() -> &'static HashMap<(String, &'static str), File> {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+/// The usable files, read by [`open`] at the start (or `None` if `open` has
+/// not been called, e.g. in unit tests).
+fn files() -> Option<&'static HashMap<(String, &'static str), File>> {
+    FOLDER.get().and_then(|f| f.as_ref().ok()).map(|l| &l.files)
+}
+
+/// BLAKE3 digest of all loaded shader replacement hashes, `.dxil` bytes,
+/// `.views`, `.slots`, and `.interface` files (or zero hash when no
+/// replacements are loaded).
+#[allow(dead_code)]
+pub(crate) fn stamp() -> &'static [u8; 32] {
+    FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .map(|loaded| &loaded.stamp)
+        .unwrap_or(&ZERO_STAMP)
+}
+
+/// Whether program `hash` has a loaded `.interface` replacement file.
+pub fn has_interface(hash: &str) -> bool {
+    FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .is_some_and(|loaded| loaded.interfaces.contains(hash))
+}
+
+fn compute_stamp(files: &HashMap<(String, &'static str), File>) -> [u8; 32] {
+    if files.is_empty() {
+        return [0u8; 32];
+    }
+    let mut entries: Vec<(&(String, &'static str), &File)> = files.iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    let mut h = blake3::Hasher::new();
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for ((hash, stage), file) in entries {
+        h.update(&(hash.len() as u64).to_le_bytes());
+        h.update(hash.as_bytes());
+        h.update(&(stage.len() as u64).to_le_bytes());
+        h.update(stage.as_bytes());
+        h.update(&(file.bytes.len() as u64).to_le_bytes());
+        h.update(&file.bytes);
+        h.update(&(file.views.len() as u64).to_le_bytes());
+        for v in &file.views {
+            h.update(&[v.k, v.slot, u8::from(v.positions)]);
+            h.update(&v.dword.to_le_bytes());
+        }
+        h.update(&[u8::from(file.heap)]);
+        match &file.slots_note {
+            None => {
+                h.update(&[0]);
+            }
+            Some(note) => {
+                h.update(&[1]);
+                h.update(&(note.len() as u64).to_le_bytes());
+                h.update(note.as_bytes());
+            }
+        }
+        match &file.interface {
+            None => {
+                h.update(&[0]);
+            }
+            Some(iface) => {
+                h.update(&[1]);
+                match iface.group_base {
+                    None => {
+                        h.update(&[0]);
+                    }
+                    Some(gb) => {
+                        h.update(&[1]);
+                        h.update(&gb.to_le_bytes());
+                    }
+                }
+                h.update(&[u8::from(iface.strides)]);
+                h.update(&(iface.samplers.len() as u64).to_le_bytes());
+                for &(words, compare) in &iface.samplers {
+                    for w in words {
+                        h.update(&w.to_le_bytes());
+                    }
+                    h.update(&[u8::from(compare)]);
+                }
+            }
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+fn interface_hashes_from(files: &HashMap<(String, &'static str), File>) -> HashSet<String> {
+    files
+        .iter()
+        .filter(|(_, f)| f.interface.is_some())
+        .map(|((hash, _), _)| hash.clone())
+        .collect()
 }
 
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
@@ -792,10 +899,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
     if file.heap {
-        let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
-        if !heap.iter().any(|h| h == hash) {
-            heap.push(hash.to_owned());
-        }
+        record_heap_structure(hash);
     }
     tracing::info!(
         hash,
@@ -947,10 +1051,18 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
     Some(host)
 }
 
+fn record_heap_structure(hash: &str) {
+    if !HEAP.read().unwrap_or_else(|e| e.into_inner()).contains(hash) {
+        HEAP.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash.to_owned());
+    }
+}
+
 /// Whether the replacement in use for program `hash` picks structures from
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
-    HEAP.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|h| h == hash)
+    HEAP.read().unwrap_or_else(|e| e.into_inner()).contains(hash)
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1088,5 +1200,119 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace/trace_shadow_rays.hlsli");
         let text = std::fs::read_to_string(&path).expect("the repository's shared replacement include");
         assert!(detect_hardcoded_nv_slots(&text));
+    }
+
+    fn dummy_file(bytes: &[u8]) -> File {
+        File {
+            path: PathBuf::from("dummy.dxil"),
+            bytes: bytes.to_vec(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            slots_note: None,
+            interface: None,
+        }
+    }
+
+    #[test]
+    fn stamp_is_zero_when_empty_and_sensitive_to_every_replacement_input() {
+        assert_eq!(compute_stamp(&HashMap::new()), [0u8; 32]);
+        if FOLDER.get().is_none() {
+            assert_eq!(stamp(), &[0u8; 32]);
+        }
+
+        let mut map_a = HashMap::new();
+        map_a.insert(("0000000000000001".to_owned(), "compute"), dummy_file(b"dxil-1"));
+        map_a.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+
+        let mut map_b = HashMap::new();
+        map_b.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+        map_b.insert(("0000000000000001".to_owned(), "compute"), dummy_file(b"dxil-1"));
+
+        let base = compute_stamp(&map_a);
+        assert_ne!(base, [0u8; 32]);
+        assert_eq!(base, compute_stamp(&map_b), "stamp must be insertion-order independent");
+
+        // Mutating hash changes stamp.
+        let mut diff_hash = HashMap::new();
+        diff_hash.insert(("0000000000000003".to_owned(), "compute"), dummy_file(b"dxil-1"));
+        diff_hash.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+        assert_ne!(base, compute_stamp(&diff_hash), "hash change");
+
+        // Mutating stage changes stamp.
+        let mut diff_stage = HashMap::new();
+        diff_stage.insert(("0000000000000001".to_owned(), "vertex"), dummy_file(b"dxil-1"));
+        diff_stage.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+        assert_ne!(base, compute_stamp(&diff_stage), "stage change");
+
+        // Mutating .dxil bytes changes stamp.
+        let mut diff_dxil = HashMap::new();
+        diff_dxil.insert(("0000000000000001".to_owned(), "compute"), dummy_file(b"dxil-1-modified"));
+        diff_dxil.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+        assert_ne!(base, compute_stamp(&diff_dxil), "dxil bytes change");
+
+        // Adding .views entry changes stamp.
+        let mut with_views = HashMap::new();
+        let mut f = dummy_file(b"dxil-1");
+        f.views.push(View { k: 0, slot: 2, dword: 16, positions: false });
+        with_views.insert(("0000000000000001".to_owned(), "compute"), f);
+        with_views.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+        let views_stamp = compute_stamp(&with_views);
+        assert_ne!(base, views_stamp, "views added");
+
+        // Flipping positions/heap changes stamp.
+        with_views.get_mut(&("0000000000000001".to_owned(), "compute")).unwrap().views[0].positions = true;
+        let pos_stamp = compute_stamp(&with_views);
+        assert_ne!(views_stamp, pos_stamp, "views positions change");
+
+        with_views.get_mut(&("0000000000000001".to_owned(), "compute")).unwrap().heap = true;
+        assert_ne!(pos_stamp, compute_stamp(&with_views), "heap flag change");
+
+        // Adding .interface changes stamp, and mutating interface fields changes stamp.
+        let mut with_iface = HashMap::new();
+        let mut f = dummy_file(b"dxil-1");
+        f.interface = Some(Interface {
+            group_base: Some(4),
+            strides: true,
+            samplers: vec![([1, 2, 3, 4], false)],
+        });
+        with_iface.insert(("0000000000000001".to_owned(), "compute"), f);
+        with_iface.insert(("0000000000000002".to_owned(), "pixel"), dummy_file(b"dxil-2"));
+        let iface_stamp = compute_stamp(&with_iface);
+        assert_ne!(base, iface_stamp, "interface added");
+
+        with_iface
+            .get_mut(&("0000000000000001".to_owned(), "compute"))
+            .unwrap()
+            .interface
+            .as_mut()
+            .unwrap()
+            .samplers[0]
+            .1 = true;
+        assert_ne!(iface_stamp, compute_stamp(&with_iface), "interface sampler compare change");
+    }
+
+    #[test]
+    fn interface_hashes_extracts_only_entries_with_interface_files() {
+        let mut files = HashMap::new();
+        let mut with_iface = dummy_file(b"a");
+        with_iface.interface = Some(Interface::default());
+        files.insert(("002e93a6cc2aa355".to_owned(), "compute"), with_iface);
+        files.insert(("1111111111111111".to_owned(), "pixel"), dummy_file(b"b"));
+
+        let set = interface_hashes_from(&files);
+        assert!(set.contains("002e93a6cc2aa355"));
+        assert!(!set.contains("1111111111111111"));
+        assert!(!has_interface("ffffffffffffffff"));
+    }
+
+    #[test]
+    fn heap_structures_uses_concurrent_hash_set() {
+        let h = "fedcba9876543210";
+        assert!(!heap_structures(h));
+        record_heap_structure(h);
+        record_heap_structure(h);
+        assert!(heap_structures(h));
     }
 }

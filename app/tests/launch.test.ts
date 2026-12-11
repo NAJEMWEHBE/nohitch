@@ -34,6 +34,8 @@ describe('real Runtime launch contract', () => {
         presentMode: profile.presentMode,
         subrenderWorkers: profile.subrenderWorkers,
         dredAlwaysOn: false,
+        prewarmMode: 'smart',
+        commitReserveGb: profile.commitReserveGb,
       },
     });
     expect(buildRuntimeLaunchRequest(profile, 'D:\\Titles\\title.exe', false).settings.telemetry).toBe(false);
@@ -45,8 +47,9 @@ describe('real Runtime launch contract', () => {
 
   it('marks every profile field the Runtime ignores as not wired', () => {
     expect(RUNTIME_WIRED_PROFILE_FIELDS).toContain('compileWorkersCap');
+    expect(RUNTIME_WIRED_PROFILE_FIELDS).toContain('commitReserveGb');
     const unwired = listUnwiredProfileFields().map((f) => f.field);
-    expect(unwired).toContain('commitReserveGb');
+    expect(unwired).not.toContain('commitReserveGb');
     expect(unwired).toContain('precisionGuardStrict');
     expect(unwired).toContain('vramShieldEnabled');
     expect(unwired).not.toContain('compileWorkersCap');
