@@ -111,13 +111,28 @@ fn legacy_view_fits(first: u64, count: u32, element: u64) -> bool {
         .is_some_and(|end| end <= 1 << 32)
 }
 
+/// For a view by element of `element`-byte elements that ends past the
+/// buffer's first 4 GiB: the null view of its kind (same format, stride and
+/// flags, one element from the start) that takes its slot, so the slot
+/// never keeps an earlier buffer's view. None for a view that fits.
+fn refused_legacy_null(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    if element == 0 || legacy_view_fits(view.FirstElement, view.NumElements, element) {
+        return None;
+    }
+    let mut null = *desc;
+    null.Anonymous.Buffer = D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1, ..view };
+    Some(null)
+}
+
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset, and one by element ending past the buffer's
-/// first 4 GiB (which the runtime answers by removing the device), leave
-/// the slot as it was, said once.
+/// refuses by byte offset leaves the slot as it was; one by element ending
+/// past the buffer's first 4 GiB (which the runtime answers by removing the
+/// device) is made a null view that reads zeros. Each is said once.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -126,9 +141,9 @@ pub(crate) fn srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
-        // SAFETY: the caller's view is a buffer's.
-        let view = unsafe { desc.Anonymous.Buffer };
-        if element > 0 && !legacy_view_fits(view.FirstElement, view.NumElements, element) {
+        if let Some(null) = refused_legacy_null(desc, element) {
+            // SAFETY: the caller's view is a buffer's.
+            let view = unsafe { desc.Anonymous.Buffer };
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -136,9 +151,12 @@ pub(crate) fn srv(
                     elements = view.NumElements,
                     element,
                     "buffer view by element: ends past the buffer's first 4 GiB, which the host refuses by removing \
-                     the device; its slot is left as it was (said once)"
+                     the device; its slot reads zeros instead (said once)"
                 );
             });
+            // SAFETY: a slot of a heap of ours; a null resource is allowed with a desc.
+            unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at) };
+            crate::shows::wrote(at, None, "null");
             return;
         }
         // SAFETY: a live buffer and a slot of a heap of ours.
@@ -180,7 +198,36 @@ pub(crate) fn srv(
 
 #[cfg(test)]
 mod tests {
-    use super::legacy_view_fits;
+    use super::{legacy_view_fits, refused_legacy_null};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+
+    #[test]
+    fn a_refused_legacy_view_is_replaced_by_a_null_view_that_fits() {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 1,
+                    NumElements: 1 << 30,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let null = refused_legacy_null(&desc, 4).expect("a view ending past 4 GiB is refused");
+        // SAFETY: a buffer view's description.
+        let buffer = unsafe { null.Anonymous.Buffer };
+        assert!(legacy_view_fits(buffer.FirstElement, buffer.NumElements, 4));
+        assert_eq!((null.Format, null.ViewDimension), (desc.Format, desc.ViewDimension));
+        assert_eq!(buffer.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
+
+        let mut fits = desc;
+        fits.Anonymous.Buffer.FirstElement = 0;
+        assert!(refused_legacy_null(&fits, 4).is_none(), "a view ending at 4 GiB is made as asked");
+    }
 
     #[test]
     fn a_legacy_view_must_end_within_the_first_4_gib() {

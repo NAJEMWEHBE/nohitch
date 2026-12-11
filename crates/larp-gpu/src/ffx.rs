@@ -329,7 +329,7 @@ fn loader_path(folder: &str) -> Result<std::path::PathBuf, String> {
     if folder.trim().is_empty() {
         return Err("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)".to_owned());
     }
-    let path = std::path::Path::new(folder.trim_end_matches(['\\', '/'])).join("amd_fidelityfx_loader_dx12.dll");
+    let path = std::path::Path::new(folder).join("amd_fidelityfx_loader_dx12.dll");
     std::path::absolute(&path).map_err(|e| format!("LARP_FSR_PATH {folder:?}: no absolute path ({e})"))
 }
 
@@ -382,6 +382,14 @@ mod tests {
         let path = loader_path("fsr").unwrap();
         assert!(path.is_absolute(), "{}", path.display());
         assert!(path.ends_with(r"fsr\amd_fidelityfx_loader_dx12.dll"), "{}", path.display());
+    }
+
+    #[test]
+    fn a_drive_root_keeps_its_separator() {
+        assert_eq!(
+            loader_path("C:\\").unwrap(),
+            std::path::PathBuf::from(r"C:\amd_fidelityfx_loader_dx12.dll")
+        );
     }
 
     #[test]
