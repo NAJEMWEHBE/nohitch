@@ -100,10 +100,10 @@ fn the_keys_are_right_shift_f12_and_f11_unless_named() {
     assert!(parse_keys("rshift+f25,rshift+f11").is_err());
 }
 
-/// Whether the Control Deck's contract files must be there. True once the
-/// Deck's side (PR #18) is in the base: then a missing file fails the
-/// parity tests instead of skipping them.
-const DECK_FILES_REQUIRED: bool = false;
+/// Whether the Control Deck's contract files must be there. The Deck's side
+/// is in the base, so a missing file fails the parity tests instead of
+/// skipping them.
+const DECK_FILES_REQUIRED: bool = true;
 
 /// The Control Deck's contract `file` (from the repository's root): its
 /// text, or, while [`DECK_FILES_REQUIRED`] is false, None where it is not

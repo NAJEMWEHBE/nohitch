@@ -19,6 +19,8 @@ import {
   parseTargetFps,
   planRuntimeEnv,
 } from '../contracts/launch';
+import { overlayLaunchLines, overlayPreviewOptions, type OverlayChoice } from '../contracts/overlay';
+import { OverlaySection } from './OverlaySection';
 
 /** The Runtime variable each wired catalog row reaches (see contracts/launch.ts). */
 const CATALOG_RUNTIME_VAR: Record<string, string> = {
@@ -64,6 +66,8 @@ interface ProfilesPanelProps {
   hardwareTier: HardwareVendor;
   overrides: Record<string, string>;
   onChangeOverrides: (next: Record<string, string>) => void;
+  overlay: OverlayChoice;
+  onChangeOverlay: (next: OverlayChoice) => void;
   onSelectHardwareTier: (tier: HardwareVendor) => void;
   onChangeProfile: (profile: TuningProfile) => void;
   onRevertStock: () => void;
@@ -217,6 +221,8 @@ export function ProfilesPanel({
   hardwareTier,
   overrides,
   onChangeOverrides,
+  overlay,
+  onChangeOverlay,
   onSelectHardwareTier,
   onChangeProfile,
   onRevertStock,
@@ -235,6 +241,7 @@ export function ProfilesPanel({
     'nohitch-runtime.exe run "<your title .exe>" --execute',
     'NOHITCH_STATE_DIR=<Control Deck state folder>',
     ...envPlan.set.map(([k, v]) => `${k}=${v}`),
+    ...overlayLaunchLines(overlay),
     ...LAUNCHER_EXTRAS,
   ];
   const unwiredFields = listUnwiredProfileFields();
@@ -632,6 +639,13 @@ export function ProfilesPanel({
           </div>
         </div>
       </div>
+
+      <OverlaySection
+        choice={overlay}
+        targetFps={activeProfile.targetFps}
+        preview={overlayPreviewOptions(envPlan.set)}
+        onChange={onChangeOverlay}
+      />
 
       <div className="kd-panel">
         <div className="kd-panel-head" style={{ flexWrap: 'wrap' }}>
