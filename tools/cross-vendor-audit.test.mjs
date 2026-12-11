@@ -405,3 +405,130 @@ test('privacy hygiene: cross-vendor audit source and test files contain zero per
     assert.deepEqual(scanTextForLeaks(text, `tools/${rel}`), [], `privacy leak in tools/${rel}`);
   }
 });
+
+// The generator's table as apps/larp/src/replace_out.rs writes it, with one row overridable.
+function replaceOutRs({ heapViewConst = 'HEAP_VIEW_SLOT' } = {}) {
+  return [
+    'include!("../../../crates/larp-gpu/src/descriptor/slots.in.rs");',
+    'pub const SLOTS: [(&str, u32); 3] = [',
+    `    ("NOHITCH_HEAP_VIEW_SLOT", ${heapViewConst}),`,
+    '    ("NOHITCH_NULL_SLOT", NULL_SLOT),',
+    '    ("NOHITCH_TITLE_NULL_SLOT", TITLE_NULL_SLOT),',
+    '];',
+    'pub fn slots_header() -> String {',
+    '    text.push_str(&format!("#define NOHITCH_RESERVED_VIEW_SLOTS {RESERVED_VIEW_SLOTS}u\\n#endif\\n"));',
+    '}',
+  ].join('\n');
+}
+
+test('slot parity: a generator row that names the wrong Rust constant fails, and no header means numeric parity is not checked', () => {
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp, { slotsHeader: null });
+    const genPath = path.join(tmp, 'apps', 'larp', 'src', 'replace_out.rs');
+    fs.mkdirSync(path.dirname(genPath), { recursive: true });
+
+    fs.writeFileSync(genPath, replaceOutRs());
+    const good = auditDescriptorSlotParity(tmp);
+    assert.equal(good.ok, true, good.errors.join(' | '));
+    assert.equal(good.headersChecked, 0);
+    assert.match(good.numericParity, /^NOT_CHECKED/);
+
+    fs.writeFileSync(genPath, replaceOutRs({ heapViewConst: 'TITLE_NULL_SLOT' }));
+    const bad = auditDescriptorSlotParity(tmp);
+    assert.equal(bad.ok, false);
+    assert.equal(bad.replaceOutVerified, false);
+    assert.ok(
+      bad.errors.some((e) => /NOHITCH_HEAP_VIEW_SLOT.*TITLE_NULL_SLOT.*HEAP_VIEW_SLOT/.test(e)),
+      bad.errors.join(' | '),
+    );
+
+    // With a header present the values are compared, and the report says so.
+    writeSyntheticRepo(tmp);
+    fs.writeFileSync(genPath, replaceOutRs());
+    const checked = auditDescriptorSlotParity(tmp);
+    assert.equal(checked.ok, true, checked.errors.join(' | '));
+    assert.equal(checked.numericParity, 'CHECKED');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('slot parity: the whole macro value must be one integer literal (999999u + 1u is not 999999)', () => {
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp, {
+      slotsHeader: [
+        '#define NOHITCH_HEAP_VIEW_SLOT 606783u',
+        '#define NOHITCH_NULL_SLOT 999999u + 1u',
+        '#define NOHITCH_TITLE_NULL_SLOT 606782U',
+        '#define NOHITCH_RESERVED_VIEW_SLOTS 393216',
+      ].join('\n'),
+    });
+    const result = auditDescriptorSlotParity(tmp);
+    assert.equal(result.ok, false);
+    assert.ok(result.errors.some((e) => /NOHITCH_NULL_SLOT/.test(e)), result.errors.join(' | '));
+    assert.ok(!result.errors.some((e) => /NOHITCH_(HEAP_VIEW|TITLE_NULL|RESERVED_VIEW)_SLOT/.test(e)), result.errors.join(' | '));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('wave safety: a WaveGetLaneCount() query does not hide a hardcoded % 32u elsewhere in the shader', () => {
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp, {
+      shaders: {
+        'mixedwave0000001.compute.hlsl': [
+          '#include "nohitch_slots.hlsli"',
+          '[numthreads(64, 1, 1)]',
+          'void main() {',
+          '  uint n = WaveGetLaneCount();',
+          '  uint ok = WaveGetLaneIndex() % n;',
+          '  uint bad = WaveGetLaneIndex() % 32u;',
+          '}',
+        ].join('\n'),
+      },
+    });
+    const result = auditShaderPortability(tmp);
+    assert.equal(result.ok, false);
+    assert.equal(result.waveSummary.unsafeWave32Violations.length, 1);
+    assert.equal(result.waveSummary.unsafeWave32Violations[0].line, 6);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('clamping matrix: an empty input list never reports PASS from zero checks', () => {
+  for (const key of ['presets', 'vendors', 'vramGb', 'ramGb', 'refreshHz', 'autoTuneCoreTiers']) {
+    const result = auditVendorClampingMatrix({ [key]: [] });
+    assert.equal(result.ok, false, key);
+    assert.ok(result.errors.some((e) => e.includes(key)), `${key}: ${result.errors.join(' | ')}`);
+  }
+  const full = auditVendorClampingMatrix();
+  assert.equal(full.ok, true);
+  assert.ok(full.counts.profileCliPermutations > 0 && full.counts.autoTunePermutations > 0);
+});
+
+test('--root at another checkout: the matrix is not checked and parity is reported as static only', () => {
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp);
+    const report = runCrossVendorAudit({ root: tmp });
+    assert.equal(report.checks.clampingMatrix.checked, false);
+    assert.match(report.checks.clampingMatrix.reason, /--root/);
+    assert.equal(report.summary.automatedParity, 'STATIC_ONLY');
+    assert.equal(report.summary.totalMatrixPermutations, 0);
+
+    const run = spawnSync(process.execPath, [CLI_PATH, '--root', tmp], { encoding: 'utf8', windowsHide: true });
+    assert.match(run.stdout, /Automated Cross-Vendor Parity\s*:\s*STATIC_ONLY/);
+    assert.match(run.stdout, /\[NOT CHECKED\] Vendor Upscaler Clamping Matrix/);
+
+    // The script's own checkout, under another spelling, still runs the matrix.
+    const self = runCrossVendorAudit({ root: path.join(REPO_ROOT, 'tools', '..') });
+    assert.equal(self.checks.clampingMatrix.checked, true);
+    assert.equal(self.summary.automatedParity, 'PASS');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
