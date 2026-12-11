@@ -44,6 +44,7 @@ const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
+import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
@@ -59,13 +60,35 @@ const unwiredProfileLabels = listUnwiredProfileFields()
   .map((f) => f.label)
   .join(', ');
 
+/** The user's saved Deck choices, read once when the Deck opens. */
+function readSavedChoices(): DeckChoices | null {
+  try {
+    return loadDeckChoices(window.localStorage);
+  } catch {
+    return null;
+  }
+}
+
 export function App() {
   const isLiveDesktop = isTauriDesktop();
+  const [savedChoices] = useState(readSavedChoices);
   const [deckMode, setDeckMode] = useState<DeckMode>('compact');
   const [activeTab, setActiveTab] = useState<NavTab>('deck');
-  const [hardwareTier, setHardwareTier] = useState<HardwareVendor>('nvidia-rtx');
-  const [activeProfile, setActiveProfile] = useState<TuningProfile>({ ...STOCK_PROFILES[1] });
-  const [settingsOverrides, setSettingsOverrides] = useState<Record<string, string>>({});
+  const [hardwareTier, setHardwareTier] = useState<HardwareVendor>(savedChoices?.hardwareTier ?? 'nvidia-rtx');
+  const [activeProfile, setActiveProfile] = useState<TuningProfile>(() =>
+    savedChoices
+      ? clampProfileForHardware(savedChoices.profile, savedChoices.hardwareTier)
+      : { ...STOCK_PROFILES[1] }
+  );
+  const [settingsOverrides, setSettingsOverrides] = useState<Record<string, string>>(savedChoices?.overrides ?? {});
+  // Every change to the user's own settings is kept for the next start.
+  useEffect(() => {
+    try {
+      saveDeckChoices({ version: 1, hardwareTier, profile: activeProfile, overrides: settingsOverrides }, window.localStorage);
+    } catch {
+      // No storage (browser preview without it): the choices still apply to this session.
+    }
+  }, [hardwareTier, activeProfile, settingsOverrides]);
   const [manualPaused, setManualPaused] = useState(false);
   const [hiddenPaused, setHiddenPaused] = useState(false);
   const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);

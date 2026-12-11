@@ -399,12 +399,47 @@ export function ProfilesPanel({
                 </span>
                 <input
                   type="range"
-                  min={2}
-                  max={16}
+                  aria-label="Compile workers"
+                  min={1}
+                  max={24}
                   step={1}
                   value={activeProfile.compileWorkersCap}
                   onChange={(e) =>
                     onChangeProfile({ ...activeProfile, compileWorkersCap: Number(e.target.value) })
+                  }
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span className="kd-label">Target FPS ({activeProfile.targetFps} FPS)</span>
+                <input
+                  type="number"
+                  aria-label="Target FPS"
+                  min={1}
+                  max={1000}
+                  step={1}
+                  value={activeProfile.targetFps}
+                  onChange={(e) => {
+                    const fps = Math.round(Number(e.target.value));
+                    if (!Number.isFinite(fps) || fps < 1 || fps > 1000) return;
+                    onChangeProfile({ ...activeProfile, targetFps: fps, targetFrameMs: Number((1000 / fps).toFixed(2)) });
+                  }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <span className="kd-label">
+                  Sub-render workers ({activeProfile.subrenderWorkers} threads)
+                </span>
+                <input
+                  type="range"
+                  aria-label="Sub-render workers"
+                  min={5}
+                  max={8}
+                  step={1}
+                  value={activeProfile.subrenderWorkers}
+                  onChange={(e) =>
+                    onChangeProfile({ ...activeProfile, subrenderWorkers: Number(e.target.value) })
                   }
                 />
               </label>
