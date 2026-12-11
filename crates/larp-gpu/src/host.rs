@@ -12962,17 +12962,14 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
-        // The first plane is copied where it has the picture's size, and
-        // drawn stretched where it has not.
-        let whole = own == (width, height);
+        let fallback = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
                     first = ?own,
                     over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
-                    picture = ?(width, height),
+                    picture = ?fallback,
                     frame,
                     "present: the title presents more than one plane; the later ones are blended over the first"
                 );
@@ -12980,7 +12977,7 @@ impl Host {
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(own.0, own.1, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -12989,6 +12986,16 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        let (width, height) = crate::display::pick_buffer_size(
+            crate::display::decided(),
+            window_client_size(p.hwnd),
+            BORDERLESS_PENDING.load(Ordering::Acquire),
+            Some((p.width, p.height)),
+            fallback,
+        );
+        // The first plane is copied where it has the swap chain's size, and
+        // drawn stretched where it has not.
+        let whole = own == (width, height);
         if gate == PresentGate::Test {
             // Occluded: no back buffer taken, no copy, draw or panel
             // recorded, nothing submitted, no frame counted; a test present
@@ -13177,10 +13184,33 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
+        let decided = crate::display::decided();
+        let init_win = decided.map(|d| d.window).unwrap_or((width, height));
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
-            None => window(width, height)?,
+            None => window(init_win.0, init_win.1)?,
         };
+        let borderless = borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref());
+        let mon = window_monitor_size(hwnd);
+        let client = window_client_size(hwnd);
+        let will_borderless = borderless
+            && mon.is_some_and(|m| same_shape(decided.map(|d| d.buffers).unwrap_or((width, height)), (m.0 as i32, m.1 as i32)));
+        let (width, height) = if let Some(d) = decided
+            && d.override_used
+            && d.buffers.0 > 0
+            && d.buffers.1 > 0
+        {
+            d.buffers
+        } else if will_borderless {
+            mon.unwrap_or_else(|| decided.map(|d| d.buffers).unwrap_or((width, height)))
+        } else {
+            client
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| decided.map(|d| d.buffers).filter(|&(w, h)| w > 0 && h > 0))
+                .unwrap_or((width, height))
+        };
+        let target_window = if will_borderless { mon.unwrap_or((width, height)) } else { client.unwrap_or((width, height)) };
+        let exact_match = (width, height) == target_window;
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -13226,9 +13256,11 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let swap_chain = crate::display::make_swap_chain(exact_match, |scaling| {
+                factory.CreateSwapChainForHwnd(queue, hwnd, &DXGI_SWAP_CHAIN_DESC1 { Scaling: scaling, ..desc }, None, None)
+            })?
+            .cast::<IDXGISwapChain3>()?;
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -13292,6 +13324,33 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True between [`start_borderless`] posting its message and
+/// [`switch_borderless`] resizing the window on the window's thread.
+static BORDERLESS_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Physical client size of `hwnd` via `GetClientRect` (in a per-monitor v2
+/// DPI-aware process this is physical pixels).
+fn window_client_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rect = RECT::default();
+    // SAFETY: plain client-rect query on our process's window.
+    let ok = unsafe { GetClientRect(hwnd, &mut rect) }.is_ok();
+    (ok && rect.right > rect.left && rect.bottom > rect.top)
+        .then(|| ((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32))
+}
+
+/// Physical pixel size of the monitor `hwnd` sits on via `GetMonitorInfoW`.
+fn window_monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: reads only; neither call sends the window a message.
+    let known = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool();
+    let m = monitor.rcMonitor;
+    (known && m.right > m.left && m.bottom > m.top)
+        .then(|| ((m.right - m.left) as u32, (m.bottom - m.top) as u32))
+}
 
 /// The DPI of the monitor the picture's window is on, and the height of the
 /// window's client area in that monitor's pixels: for the size of what the
@@ -14047,8 +14106,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
 /// makes its window at its output size, which on a display of that same size
 /// leaves the title bar and edges pushing part of it off screen.
 fn borderless_at_start(value: Option<&std::ffi::OsStr>) -> bool {
-    let Some(v) = value.and_then(|v| v.to_str()) else { return true };
-    !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "windowed")
+    crate::display::parse_borderless(value.and_then(|v| v.to_str()))
 }
 
 /// Whether a picture of `picture`'s size fills a monitor of `screen`'s size
@@ -14096,8 +14154,10 @@ fn start_borderless(hwnd: HWND, picture: (u32, u32)) {
         return;
     }
     let message = borderless_message();
+    BORDERLESS_PENDING.store(true, Ordering::Release);
     // SAFETY: a window of this process; posting only queues the message.
     if message == 0 || unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_err() {
+        BORDERLESS_PENDING.store(false, Ordering::Release);
         tracing::warn!("window: could not ask it to cover its monitor; Alt+Enter still does");
         return;
     }
@@ -14126,6 +14186,7 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            BORDERLESS_PENDING.store(false, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
@@ -14147,6 +14208,7 @@ fn switch_borderless(hwnd: HWND) {
         if GetWindowPlacement(hwnd, &mut placement).is_err()
             || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
         {
+            BORDERLESS_PENDING.store(false, Ordering::Release);
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
         }
@@ -14168,6 +14230,7 @@ fn switch_borderless(hwnd: HWND) {
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
+        BORDERLESS_PENDING.store(false, Ordering::Release);
         tracing::debug!(
             left = m.left,
             top = m.top,

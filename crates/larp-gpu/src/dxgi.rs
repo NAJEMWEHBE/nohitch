@@ -301,20 +301,50 @@ pub(crate) const FALLBACK_MODES: [Mode; 2] = [Mode::new(3840, 2160, 60, 1), Mode
 /// display's size (a console reports the television it is plugged into: a
 /// Series X on a 1080p set lists a 1080p mode). [`FALLBACK_MODES`] when
 /// nothing is left.
+#[cfg(test)]
 pub(crate) fn console_modes(raw: &[Mode]) -> Vec<Mode> {
+    console_modes_for(raw, None)
+}
+
+/// As [`console_modes`], capped and led by `target` when set: modes larger
+/// than `target` (e.g. driver super-resolution modes above the monitor's
+/// native size, or above an explicit `LARP_RESOLUTION` override) are excluded,
+/// and if `raw` does not list `target` directly, a progressive mode of
+/// `target`'s size is placed first at the host's fastest refresh rate so the
+/// title sees `target` as the display's native size.
+pub(crate) fn console_modes_for(raw: &[Mode], target: Option<(u32, u32)>) -> Vec<Mode> {
+    let target = target.filter(|&(w, h)| w > 0 && h > 0);
     let mut modes: Vec<Mode> = Vec::new();
+    let mut fastest_refresh: Option<[u32; 2]> = None;
+    let mut fastest_hz = 0.0f64;
     for m in raw {
         let m = &Mode { refresh: snapped(m.refresh), ..*m };
         let usable = matches!(m.scanlines, SCANLINE_UNSPECIFIED | SCANLINE_PROGRESSIVE)
             && m.width >= LEAST_SIZE.0
             && m.height >= LEAST_SIZE.1
             && m.hz() > 0.0;
-        if !usable
-            || modes.iter().any(|k| (k.width, k.height, k.reduced()) == (m.width, m.height, m.reduced()))
+        if !usable {
+            continue;
+        }
+        if m.hz() > fastest_hz {
+            fastest_hz = m.hz();
+            fastest_refresh = Some(m.refresh);
+        }
+        if let Some((tw, th)) = target
+            && (m.width > tw || m.height > th)
         {
             continue;
         }
+        if modes.iter().any(|k| (k.width, k.height, k.reduced()) == (m.width, m.height, m.reduced())) {
+            continue;
+        }
         modes.push(Mode { format: 0, scanlines: SCANLINE_PROGRESSIVE, scaling: 0, flags: 0, ..*m });
+    }
+    if let Some((tw, th)) = target
+        && !modes.iter().any(|m| (m.width, m.height) == (tw, th))
+    {
+        let [num, den] = fastest_refresh.unwrap_or([60, 1]);
+        modes.push(Mode::new(tw, th, num, den));
     }
     modes.sort_by(|a, b| {
         (u64::from(b.width) * u64::from(b.height), b.width)
@@ -388,7 +418,8 @@ pub(crate) fn reported_modes() -> &'static [Mode] {
     static MODES: std::sync::OnceLock<Vec<Mode>> = std::sync::OnceLock::new();
     MODES.get_or_init(|| {
         let raw = host_modes();
-        let modes = console_modes(&raw);
+        let target = crate::display::decided().map(|d| d.title_output);
+        let modes = console_modes_for(&raw, target);
         let rates: Vec<String> = modes.iter().map(|m| format!("{}x{}@{:.3}", m.width, m.height, m.hz())).collect();
         tracing::info!(
             host_modes = raw.len(),
@@ -631,5 +662,22 @@ mod tests {
         assert_eq!(pick_sync_interval(f64::NAN, 60.0, false), 1);
         assert_eq!(pick_sync_interval(144.0, 0.0, false), 1);
         assert_eq!(pick_sync_interval(f64::INFINITY, 60.0, false), 1);
+    }
+
+    #[test]
+    fn target_size_caps_larger_dsr_modes_and_leads_the_list() {
+        let list = [
+            raw(3840, 2160, 60, 1, 1, 0),
+            raw(2560, 1440, 165, 1, 1, 0),
+            raw(2560, 1440, 60, 1, 1, 0),
+            raw(1920, 1080, 165, 1, 1, 0),
+        ];
+        let modes = console_modes_for(&list, Some((2560, 1440)));
+        assert_eq!((modes[0].width, modes[0].height, modes[0].refresh), (2560, 1440, [165, 1]));
+        assert!(modes.iter().all(|m| m.width <= 2560 && m.height <= 1440));
+
+        // When the target size is not listed by the host output, it is synthesized at the host's fastest rate.
+        let synthetic = console_modes_for(&[raw(3840, 2160, 144, 1, 1, 0)], Some((2560, 1440)));
+        assert_eq!((synthetic[0].width, synthetic[0].height, synthetic[0].refresh), (2560, 1440, [144, 1]));
     }
 }

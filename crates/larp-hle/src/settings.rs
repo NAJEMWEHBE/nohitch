@@ -178,6 +178,35 @@ fn capped(was: f64, cap: Option<f64>) -> Option<f64> {
     (w > cw || h > ch).then_some(cap)
 }
 
+/// The title output size choice for `target` (the decided native display size
+/// from `larp_gpu::display`), held to `cap` (`LARP_RESOLUTION_MAX`) when set
+/// and smaller: exact match when `target` is one of `def`'s choices, else the
+/// largest choice that fits within `target` (`w <= tw && h <= th`).
+fn native_output_for(def: &Setting, target: (u32, u32), cap: Option<f64>) -> Option<f64> {
+    let (tw, th) = target;
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let chosen = def
+        .choices
+        .iter()
+        .find(|c| size_of(c.value) == (tw, th))
+        .or_else(|| {
+            def.choices
+                .iter()
+                .filter(|c| {
+                    let (w, h) = size_of(c.value);
+                    w <= tw && h <= th
+                })
+                .max_by_key(|c| {
+                    let (w, h) = size_of(c.value);
+                    u64::from(w) * u64::from(h)
+                })
+        })
+        .map(|c| c.value)?;
+    Some(capped(chosen, cap).unwrap_or(chosen))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -401,7 +430,12 @@ pub fn load(path: PathBuf) {
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
             Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+            None => match larp_gpu::display::decided()
+                .and_then(|d| native_output_for(o.def, d.title_output, output_cap()))
+            {
+                Some(v) => format!("{} (native display size)", o.number(v)),
+                None => "the title's own, its saved setting".to_owned(),
+            },
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -416,13 +450,19 @@ pub fn load(path: PathBuf) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for (`LARP_RESOLUTION`, else the decided
+/// native display size); `None` where the title keeps its own saved one. Known
+/// from [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    if let Some((_, v)) = o.env {
+        return Some(size_of(v));
+    }
+    larp_gpu::display::decided()
+        .and_then(|d| native_output_for(o.def, d.title_output, output_cap()))
+        .map(size_of)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's
@@ -628,18 +668,31 @@ pub unsafe fn applying(block: *mut u8) {
         match o.written() {
             None => {
                 o.title = Some(was);
-                if matches!(o.def.target, Target::OutputSize { .. })
-                    && let Some(v) = capped(was, output_cap())
-                {
-                    // SAFETY: as below.
-                    unsafe { put(block, o.def.target, v) };
-                    if first {
-                        ours.push(format!(
-                            "{} {} (the title's {}, larger than LARP_RESOLUTION_MAX)",
-                            o.def.key,
-                            o.number(v),
-                            o.number(was)
-                        ));
+                if matches!(o.def.target, Target::OutputSize { .. }) {
+                    if let Some(v) = larp_gpu::display::decided()
+                        .and_then(|d| native_output_for(o.def, d.title_output, output_cap()))
+                    {
+                        // SAFETY: as below.
+                        unsafe { put(block, o.def.target, v) };
+                        if first {
+                            ours.push(format!(
+                                "{} {} (native display size; the title's {})",
+                                o.def.key,
+                                o.number(v),
+                                o.number(was)
+                            ));
+                        }
+                    } else if let Some(v) = capped(was, output_cap()) {
+                        // SAFETY: as below.
+                        unsafe { put(block, o.def.target, v) };
+                        if first {
+                            ours.push(format!(
+                                "{} {} (the title's {}, larger than LARP_RESOLUTION_MAX)",
+                                o.def.key,
+                                o.number(v),
+                                o.number(was)
+                            ));
+                        }
                     }
                 }
             }
@@ -702,14 +755,13 @@ pub fn on_output(f: impl Fn(u32, u32) + Send + Sync + 'static) {
 }
 
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
-/// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
-/// of back buffers at that size, draws its interface into it and hands both
-/// planes over (`larp_gpu` planes stretches each over the window). With an
-/// output other than 4K it is on at 4K, as the back-buffer budget sized for
-/// that output expects (`apps/larp` hooks' `backbuffer_budget`); at 4K it is
-/// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
-/// first apply: the title makes its back buffers once.
+/// `uiResolution` +0x63C, +0x640). Keeping `uiOverlay` off for every output
+/// size makes the title render its UI and post-processing onto its single
+/// back buffer at the real output size (`*run`), instead of allocating a
+/// separate 4K UI plane that inflates GPU work and swap-chain buffers.
+/// Matches `apps/larp` hooks' `backbuffer_budget`, which sizes the block for
+/// two back buffers of `*run`. The size is the run's, from its first apply:
+/// the title makes its back buffers once.
 ///
 /// # Safety
 /// `block` must be the title's settings block, writable.
@@ -739,11 +791,10 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
-            _ => {
-                write(block, 0x638, Kind::Bool, 1.0);
-                write(block, 0x63C, Kind::U32, 3840.0);
-                write(block, 0x640, Kind::U32, 2160.0);
+            (w, h) => {
+                write(block, 0x638, Kind::Bool, 0.0);
+                write(block, 0x63C, Kind::U32, f64::from(w));
+                write(block, 0x640, Kind::U32, f64::from(h));
             }
         }
     }
@@ -885,5 +936,18 @@ mod tests {
         assert_eq!(output_cap_of(output_def(), " 1920X1080 "), Some(size(1920, 1080)));
         assert_eq!(output_cap_of(output_def(), "3440x1440"), None);
         assert_eq!(output_cap_of(output_def(), ""), None);
+    }
+
+    #[test]
+    fn native_output_matches_standard_monitors_and_fits_nonstandard_ones() {
+        let def = output_def();
+        assert_eq!(native_output_for(def, (2560, 1440), None), Some(size(2560, 1440)));
+        assert_eq!(native_output_for(def, (3840, 2160), None), Some(size(3840, 2160)));
+        assert_eq!(native_output_for(def, (1920, 1080), None), Some(size(1920, 1080)));
+        // Ultrawide / 16:10 picks the largest title-supported choice that fits.
+        assert_eq!(native_output_for(def, (3440, 1440), None), Some(size(2560, 1440)));
+        assert_eq!(native_output_for(def, (2560, 1600), None), Some(size(2560, 1440)));
+        // An explicit cap still clamps downward if smaller.
+        assert_eq!(native_output_for(def, (3840, 2160), Some(size(2560, 1440))), Some(size(2560, 1440)));
     }
 }
