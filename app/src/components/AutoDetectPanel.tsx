@@ -232,10 +232,11 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     setPhase('sheet');
   };
 
+  // A Detect key elsewhere (Compact Play, the hardware-change banner) sets autoStart; the
+  // panel detects when it shows with it set, or when it is set while the panel is open.
   useEffect(() => {
     if (props.autoStart) void detect();
-    // Only when the panel first shows: a later detect is the user's click.
-  }, []);
+  }, [props.autoStart]);
 
   // A new aim or display answer is a new recommendation: its ticks start fresh.
   const reaim = (nextBias: AutoDetectBias, nextVrr: VrrAnswer) => {
