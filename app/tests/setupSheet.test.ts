@@ -50,7 +50,7 @@ const current = (over: Partial<SettingsState['profile']> = {}, overrides: Record
 });
 
 describe('the setup sheet: one row per launch setting, now against recommended', () => {
-  it('lists the seven launch settings in order, each with a reason and a Certain or Estimate tag', () => {
+  it('lists the nine launch settings in order, each with a reason and a Certain or Estimate tag', () => {
     for (const [name, p] of Object.entries(PROBES)) {
       const rows = buildSetupSheet(current(), recommendForHost(p), []);
       expect(rows.map((r) => r.id), name).toEqual(LAUNCH_SETTING_IDS);
@@ -123,15 +123,25 @@ describe('Apply changes only the ticked rows', () => {
 
   it('says how many were applied and which LARP_ values the next launch sends', () => {
     const out = applyTicked(before, rec, ['target-fps', 'compile-workers'], [], 'nvidia-rtx');
-    expect(out.summary).toBe('Applied 2 of 7. Sent at the next launch: LARP_FRAME_RATE=141, LARP_PIPELINE_WORKERS=9.');
+    expect(out.summary).toBe('Applied 2 of 9. Sent at the next launch: LARP_FRAME_RATE=141, LARP_PIPELINE_WORKERS=9.');
     expect(applyTicked(before, rec, [], [], 'nvidia-rtx').summary).toBe('Nothing applied. Your settings are unchanged.');
+  });
+
+  it('applies commit reserve and pre-warm mode when ticked and names their LARP_ vars', () => {
+    const start = current({ commitReserveGb: 8 }, { 'shader-prewarm': 'Full Pre-warm' });
+    const out = applyTicked(start, rec, ['commit-reserve', 'prewarm-mode'], [], 'nvidia-rtx');
+    expect(out.state.profile.commitReserveGb).toBe(4);
+    expect(out.state.overrides['shader-prewarm']).toBe('Smart Pre-warm');
+    expect(out.summary).toBe(
+      'Applied 2 of 9. Sent at the next launch: LARP_COMMIT_RESERVE_GB=4, LARP_PREWARM_MODE=smart.'
+    );
   });
 
   it('a value turned off shows as not sent', () => {
     const on = current({}, { 'dred-mode': 'Always On (Diag)' });
     const out = applyTicked(on, rec, ['dred'], [], 'nvidia-rtx');
     expect(out.state.overrides['dred-mode']).toBe('Off');
-    expect(out.summary).toBe('Applied 1 of 7. Not sent at the next launch: LARP_D3D12_DRED.');
+    expect(out.summary).toBe('Applied 1 of 9. Not sent at the next launch: LARP_D3D12_DRED.');
   });
 
   it('takes the detected GPU vendor, and keeps the current one when detection failed', () => {
@@ -188,7 +198,7 @@ describe('a hand-set value is never pulled in, and a value the detected GPU cann
     expect(out.state.profile.upscalerMode).toBe('fsr');
     expect(out.applied).toContain('upscaler');
     expect(out.touched).not.toContain('upscaler');
-    expect(out.summary).toMatch(new RegExp(`Applied ${out.applied.length} of 7`));
+    expect(out.summary).toMatch(new RegExp(`Applied ${out.applied.length} of 9`));
   });
 
   it('the same vendor, or a vendor detection could not confirm, forces nothing', () => {

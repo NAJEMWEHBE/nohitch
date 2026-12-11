@@ -296,9 +296,8 @@ export function evaluatePreflightChecks(
     {
       id: 'commit-headroom',
       label: 'Windows Commit Budget',
-      // The Runtime does not read the commit reserve yet, so it cannot move the verdict.
       status: 'pass',
-      detail: `Commit reserve ${profile.commitReserveGb} GiB is ${NOT_WIRED_LABEL}: the Runtime does not read it. Compile workers ${profile.compileWorkersCap}, sent as LARP_PIPELINE_WORKERS.`,
+      detail: `Commit reserve ${profile.commitReserveGb} GiB, sent as LARP_COMMIT_RESERVE_GB. Compile workers ${profile.compileWorkersCap}, sent as LARP_PIPELINE_WORKERS.`,
       action: undefined,
     },
     {

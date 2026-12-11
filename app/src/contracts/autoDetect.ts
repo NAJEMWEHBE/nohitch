@@ -44,11 +44,15 @@ export type AutoDetectVendor = HardwareVendor | 'unknown';
 
 export const UPSCALER_QUALITY_OPTIONS = ['Native AA', 'Quality', 'Balanced', 'Performance'] as const;
 export type UpscalerQuality = (typeof UPSCALER_QUALITY_OPTIONS)[number];
+export const PREWARM_MODE_OPTIONS = ['Smart Pre-warm', 'Full Pre-warm', 'On-Demand'] as const;
+export type PrewarmModeOption = (typeof PREWARM_MODE_OPTIONS)[number];
 
 export type AutoDetectBias = 'performance' | 'balanced' | 'quality';
 export type VrrAnswer = 'yes' | 'no' | 'unsure';
 export type AutoDetectSettingId =
   | 'compile-workers'
+  | 'commit-reserve'
+  | 'prewarm-mode'
   | 'target-fps'
   | 'upscaler'
   | 'upscaler-quality'
@@ -70,6 +74,8 @@ export const AUTO_DETECT_REASON_LABELS = [
   'Frame generation',
   'Target FPS',
   'Compile workers',
+  'Commit reserve',
+  'Pipeline pre-warm',
   'Sub-render workers',
   'DRED',
 ] as const;
@@ -81,6 +87,8 @@ const REASON_ORDER: readonly AutoDetectSettingId[] = [
   'frame-generation',
   'target-fps',
   'compile-workers',
+  'commit-reserve',
+  'prewarm-mode',
   'subrender-workers',
   'dred',
 ];
@@ -89,7 +97,7 @@ export interface AutoDetectResult {
   vendor: AutoDetectVendor;
   hardwareSummary: string;
   profile: TuningProfile;
-  overrides: { 'upscaler-quality': UpscalerQuality; 'dred-mode': 'Off' };
+  overrides: { 'upscaler-quality': UpscalerQuality; 'shader-prewarm': PrewarmModeOption; 'dred-mode': 'Off' };
   settings: Record<AutoDetectSettingId, { reason: string; certainty: Certainty }>;
   /** The settings' reasons, in AUTO_DETECT_REASON_LABELS order. */
   reasons: string[];
@@ -99,6 +107,7 @@ export interface AutoDetectResult {
 /** Settings ranges the Runtime accepts. */
 export const RUNTIME_RANGES = {
   compileWorkers: { min: 1, max: 24 },
+  commitReserveGb: { min: 1, max: 32 },
   targetFps: { min: 1, max: 1000 },
   subrenderWorkers: { min: 5, max: 8 },
 } as const;
@@ -204,6 +213,7 @@ export function recommendForHost(
   const targetFps = clampInt(t.targetFps, RUNTIME_RANGES.targetFps.min, RUNTIME_RANGES.targetFps.max);
   const targetFrameMs = Math.round((1000 / targetFps) * 100) / 100;
   const compileWorkersCap = clampInt(t.compileWorkersCap, RUNTIME_RANGES.compileWorkers.min, RUNTIME_RANGES.compileWorkers.max);
+  const commitReserveGb = clampInt(t.commitReserveGb, RUNTIME_RANGES.commitReserveGb.min, RUNTIME_RANGES.commitReserveGb.max);
   const subrenderWorkers = clampInt(t.subrenderWorkers, RUNTIME_RANGES.subrenderWorkers.min, RUNTIME_RANGES.subrenderWorkers.max);
 
   // ---- Summary ----
@@ -320,6 +330,19 @@ export function recommendForHost(
     compileReason = `Compile workers: ${compileWorkersCap}, ${coreRule}, with ${fmtRam(ram ?? DEFAULTS.ramGb)} RAM leaving room for parallel compiles.`;
   }
 
+  let commitReserveReason: string;
+  if (t.lowCommitSafeCompile) {
+    const ramWhy = ram !== undefined
+      ? `${fmtRam(ram)} RAM is ${T.lowRamMaxGb} GB or less`
+      : `RAM was not detected, so ${DEFAULTS.ramGb} GB (the low-RAM case) is assumed`;
+    commitReserveReason = `Commit reserve: ${commitReserveGb} GB, because ${ramWhy}, keeping extra Windows virtual memory free so parallel shader compiles never exhaust the page file.`;
+  } else {
+    commitReserveReason = `Commit reserve: ${commitReserveGb} GB, because ${fmtRam(ram ?? DEFAULTS.ramGb)} RAM is above ${T.lowRamMaxGb} GB, leaving ample virtual memory headroom while keeping Windows responsive.`;
+  }
+
+  const prewarmReason =
+    'Pipeline pre-warm: Smart Pre-warm, because it pre-compiles essential compute and Played Set pipelines up front for fast startup and builds unused permutations gently in the background.';
+
   const subrenderReason = `Sub-render workers: ${subrenderWorkers}, the setting for processors with ${t.subrenderCoresText} logical cores (${cores !== undefined ? `this one has ${coresUsed}` : `${coresUsed} assumed`}).`;
 
   const dredReason = `DRED: off, because its GPU crash breadcrumbs cost a few percent of performance (about ${DRED.costPercentMin} to ${DRED.costPercentMax}%) and are only for diagnosing GPU crashes.`;
@@ -330,13 +353,14 @@ export function recommendForHost(
     'frame-generation': { reason: frameGenReason, certainty: t.certainty.frameGeneration },
     'target-fps': { reason: fpsReason, certainty: t.certainty.targetFps },
     'compile-workers': { reason: compileReason, certainty: t.certainty.compileWorkers },
+    'commit-reserve': { reason: commitReserveReason, certainty: t.certainty.commitReserve },
+    'prewarm-mode': { reason: prewarmReason, certainty: t.certainty.prewarmMode },
     'subrender-workers': { reason: subrenderReason, certainty: t.certainty.subrenderWorkers },
     dred: { reason: dredReason, certainty: t.certainty.dred },
   };
 
   // ---- Tuner advice the Runtime cannot use yet ----
   const notWired: string[] = [
-    `Commit reserve: ${t.commitReserveGb} GiB kept back for the system (the Runtime has no setting for it yet).`,
     t.vramShieldEnabled
       ? `VRAM Budget Shield: on, ${t.vramShieldMiB} MiB of video memory kept free (not wired to the Runtime yet).`
       : 'VRAM Budget Shield: off, enough video memory (not wired to the Runtime yet).',
@@ -360,7 +384,7 @@ export function recommendForHost(
     targetFrameMs,
     upscalerMode,
     presentMode,
-    commitReserveGb: t.commitReserveGb,
+    commitReserveGb,
     compileWorkersCap,
     subrenderWorkers,
     precisionGuardStrict: true,
@@ -372,7 +396,7 @@ export function recommendForHost(
     vendor,
     hardwareSummary,
     profile,
-    overrides: { 'upscaler-quality': quality, 'dred-mode': 'Off' },
+    overrides: { 'upscaler-quality': quality, 'shader-prewarm': 'Smart Pre-warm', 'dred-mode': 'Off' },
     settings,
     reasons: REASON_ORDER.map((id) => settings[id].reason),
     notWired,
