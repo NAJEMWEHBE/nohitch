@@ -136,6 +136,18 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     Ok(())
 }
 
+/// Cheap pre-filter: an `MZ` header, regardless of extension (console
+/// packages do not always use .exe/.dll). A file under two bytes is no
+/// match; one that cannot be opened or read is an error.
+fn looks_like_pe(path: &Path) -> std::io::Result<bool> {
+    let mut magic = [0u8; 2];
+    match std::fs::File::open(path)?.read_exact(&mut magic) {
+        Ok(()) => Ok(&magic == b"MZ"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,17 +178,5 @@ mod tests {
     fn a_root_that_cannot_be_read_fails_the_census() {
         let missing = std::env::temp_dir().join(format!("larp-census-missing-{}", std::process::id()));
         assert!(run(vec![missing], false, false).is_err());
-    }
-}
-
-/// Cheap pre-filter: an `MZ` header, regardless of extension (console
-/// packages do not always use .exe/.dll). A file under two bytes is no
-/// match; one that cannot be opened or read is an error.
-fn looks_like_pe(path: &Path) -> std::io::Result<bool> {
-    let mut magic = [0u8; 2];
-    match std::fs::File::open(path)?.read_exact(&mut magic) {
-        Ok(()) => Ok(&magic == b"MZ"),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(e),
     }
 }

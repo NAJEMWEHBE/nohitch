@@ -221,6 +221,16 @@ fn show_config() -> Result<()> {
     Ok(())
 }
 
+/// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
+pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !paths.is_empty() {
+        return Ok(paths);
+    }
+    let game = larp_core::Config::load()?.game_dir;
+    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
+    Ok(game.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,14 +245,4 @@ mod tests {
             assert!(Cli::try_parse_from(["larp", "run", "t.exe", flag, &past]).is_err(), "{flag} {past}");
         }
     }
-}
-
-/// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
-pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
-    if !paths.is_empty() {
-        return Ok(paths);
-    }
-    let game = larp_core::Config::load()?.game_dir;
-    anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
-    Ok(game.into_iter().collect())
 }

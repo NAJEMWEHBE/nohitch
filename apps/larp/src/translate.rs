@@ -645,19 +645,14 @@ fn check(
                 .find(|l| l.contains("error"))
                 .unwrap_or(text.lines().next().unwrap_or(""))
                 .to_owned();
-            if let Ok(dir) = std::env::var("LARP_EMIT_DUMP") {
-                if let Some(n) = dump_slot(&format!("validator: {first}")) {
-                    let name = format!(
-                        "{dir}/{}_{n}",
-                        first
-                            .chars()
-                            .filter(char::is_ascii_alphanumeric)
-                            .take(40)
-                            .collect::<String>()
-                    );
-                    let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
-                    let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
-                }
+            // Slots by the file name's stem, which two reasons may share.
+            let stem: String = first.chars().filter(char::is_ascii_alphanumeric).take(40).collect();
+            if let Ok(dir) = std::env::var("LARP_EMIT_DUMP")
+                && let Some(n) = dump_slot(&stem)
+            {
+                let name = format!("{dir}/{stem}_{n}");
+                let _ = std::fs::write(format!("{name}.dxil"), &shader.dxil);
+                let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
             }
             t.fail(format!("validator: {first}"), label);
         }
@@ -838,14 +833,14 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
     }
 }
 
-/// The slot, 0 to 2, of the next shader whose validation failed for
-/// `reason` to be dumped (`LARP_EMIT_DUMP`), the whole batch over, every
-/// worker's; `None` once three are taken. Each slot is one shader's pair
-/// of files, so no worker writes over another's.
-fn dump_slot(reason: &str) -> Option<usize> {
+/// The slot, 0 to 2, of the next shader whose validation failed to be
+/// dumped (`LARP_EMIT_DUMP`) under the file name `stem`, the whole batch
+/// over, every worker's; `None` once three are taken. Each slot is one
+/// shader's pair of files, so no worker writes over another's.
+fn dump_slot(stem: &str) -> Option<usize> {
     static TAKEN: std::sync::LazyLock<Mutex<BTreeMap<String, usize>>> = std::sync::LazyLock::new(Default::default);
     let mut taken = lock(&TAKEN);
-    let n = taken.entry(reason.to_owned()).or_default();
+    let n = taken.entry(stem.to_owned()).or_default();
     (*n < 3).then(|| {
         *n += 1;
         *n - 1
