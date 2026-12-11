@@ -39,11 +39,13 @@ const MAX_FRAME_RATE: f64 = 1000.0;
 const BUILT_SUBRENDER_WORKERS: f64 = 5.0;
 /// The most recording threads the Runtime gives any build (fewer where a build has fewer added).
 const MAX_SUBRENDER_WORKERS: f64 = 8.0;
+/// The Runtime's commit reserve in GiB, 1 to 32 (`LARP_COMMIT_RESERVE_GB`).
+const MAX_COMMIT_RESERVE_GB: f64 = 32.0;
 
 /// Every Runtime variable the Deck decides. Each launch either sets it or removes it
 /// from the child's environment, so a value left in the Deck's own environment never
 /// reaches the Runtime by accident (DRED is on for any value at all, even `0`).
-pub const DECK_RUNTIME_VARS: [&str; 8] = [
+pub const DECK_RUNTIME_VARS: [&str; 10] = [
     "LARP_PIPELINE_WORKERS",
     "LARP_FRAME_RATE",
     "LARP_UPSCALER",
@@ -52,6 +54,8 @@ pub const DECK_RUNTIME_VARS: [&str; 8] = [
     "LARP_FRAME_GENERATOR",
     "LARP_SUBRENDER_WORKERS",
     "LARP_D3D12_DRED",
+    "LARP_PREWARM_MODE",
+    "LARP_COMMIT_RESERVE_GB",
 ];
 
 /// Settings sent with a launch, as the Deck has them (camelCase over IPC). Each is
@@ -75,7 +79,8 @@ pub struct LaunchSettings {
     /// (`LARP_UPSCALER_SCALE`), sent only with DLSS or FSR.
     #[serde(default)]
     pub upscaler_quality: Option<String>,
-    /// Deck present mode; only `frame_gen_dlss_g` has a Runtime knob.
+    /// Deck present mode; only `frame_gen_dlss_g` and `frame_gen_fsr` have a Runtime knob
+    /// (`LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR` dlss or fsr).
     #[serde(default)]
     pub present_mode: Option<String>,
     /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 or 6 to 8.
@@ -84,6 +89,143 @@ pub struct LaunchSettings {
     /// Catalog DRED "Always On": `LARP_D3D12_DRED=1`; otherwise the variable is removed.
     #[serde(default)]
     pub dred_always_on: bool,
+    /// The in-game performance overlay: `LARP_OVERLAY*`, sent by [`build_launch_plan`]
+    /// through [`overlay_env`].
+    #[serde(default)]
+    pub overlay: Option<OverlayChoice>,
+    /// Pipeline pre-warm mode: `smart`, `full` or `on_demand` (`LARP_PREWARM_MODE`).
+    #[serde(default)]
+    pub prewarm_mode: Option<String>,
+    /// Commit reserve in GiB: `LARP_COMMIT_RESERVE_GB`, held to 1 to 32.
+    #[serde(default)]
+    pub commit_reserve_gb: Option<f64>,
+}
+
+/// The in-game performance overlay as the Deck has it (camelCase over IPC). Mirrors
+/// `OverlayChoice` in the UI's contracts/overlay.ts. A missing field means the
+/// Runtime's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayChoice {
+    /// `off`, `fps`, `simple`, `detailed` or `custom`.
+    #[serde(default)]
+    pub level: Option<String>,
+    /// The custom level's items (ids from [`OVERLAY_ITEM_IDS`]).
+    #[serde(default)]
+    pub items: Vec<String>,
+    /// One of [`OVERLAY_POSITIONS`].
+    #[serde(default)]
+    pub position: Option<String>,
+    /// One of [`OVERLAY_SCALES`] (`auto`: the Runtime picks by the height the game is shown at).
+    #[serde(default)]
+    pub scale: Option<String>,
+}
+
+/// Every item the overlay draws, in the Runtime's order (stable ids, shared with
+/// contracts/overlay.ts and the Runtime's overlay).
+pub const OVERLAY_ITEM_IDS: [&str; 14] = [
+    "fps",
+    "frametime",
+    "low1",
+    "shaders",
+    "graph",
+    "cpu",
+    "gpu",
+    "draws",
+    "pipelines",
+    "stall",
+    "vram",
+    "upscaler",
+    "framegen",
+    "cost",
+];
+const OVERLAY_LEVELS: [&str; 5] = ["off", "fps", "simple", "detailed", "custom"];
+pub const OVERLAY_POSITIONS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
+pub const OVERLAY_SCALES: [&str; 5] = ["auto", "100", "125", "150", "200"];
+/// The Runtime's own defaults, which the Deck never sends.
+const OVERLAY_DEFAULT_LEVEL: &str = "fps";
+const OVERLAY_DEFAULT_POSITION: &str = "top-left";
+const OVERLAY_DEFAULT_SCALE: &str = "auto";
+
+/// The overlay variables a launch sets, and a plain-English line for every value left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverlayEnv {
+    pub set: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+/// The `LARP_OVERLAY*` variables for the overlay choice. Only values that differ from
+/// the Runtime's defaults are sent, and none over a value the user set himself
+/// (`user_value` reads the Deck's environment; an empty or spaces-only value counts as not set), as
+/// with `LARP_RESOLUTION_MAX`. `LARP_OVERLAY_KEYS` is never sent. Mirrored by
+/// `planOverlayEnv` in contracts/overlay.ts; both are checked against
+/// tests/fixtures/overlay-env-cases.json.
+pub fn overlay_env(
+    choice: Option<&OverlayChoice>,
+    user_value: impl Fn(&'static str) -> Option<OsString>,
+) -> OverlayEnv {
+    let mut out = OverlayEnv::default();
+    let Some(c) = choice else {
+        return out;
+    };
+    let mut want: Vec<(&'static str, String)> = Vec::new();
+
+    let level = c.level.as_deref().unwrap_or(OVERLAY_DEFAULT_LEVEL);
+    if !OVERLAY_LEVELS.contains(&level) {
+        out.warnings.push(format!(
+            "Overlay level {level} is not one the Runtime takes (off, fps, simple, detailed or custom); LARP_OVERLAY not sent."
+        ));
+    } else if level == "custom" {
+        for item in &c.items {
+            if !OVERLAY_ITEM_IDS.contains(&item.as_str()) {
+                out.warnings
+                    .push(format!("Overlay item {item} is not one the Runtime draws; left out of LARP_OVERLAY."));
+            }
+        }
+        let items: Vec<&str> = OVERLAY_ITEM_IDS
+            .iter()
+            .copied()
+            .filter(|id| c.items.iter().any(|i| i.as_str() == *id))
+            .collect();
+        if items.is_empty() {
+            out.warnings
+                .push("A custom overlay needs at least one item; LARP_OVERLAY not sent.".to_string());
+        } else {
+            want.push(("LARP_OVERLAY", format!("custom:{}", items.join(","))));
+        }
+    } else if level != OVERLAY_DEFAULT_LEVEL {
+        want.push(("LARP_OVERLAY", level.to_string()));
+    }
+
+    let position = c.position.as_deref().unwrap_or(OVERLAY_DEFAULT_POSITION);
+    if !OVERLAY_POSITIONS.contains(&position) {
+        out.warnings.push(format!(
+            "Overlay corner {position} is not one the Runtime takes; LARP_OVERLAY_POS not sent."
+        ));
+    } else if position != OVERLAY_DEFAULT_POSITION {
+        want.push(("LARP_OVERLAY_POS", position.to_string()));
+    }
+
+    let scale = c.scale.as_deref().unwrap_or(OVERLAY_DEFAULT_SCALE);
+    if !OVERLAY_SCALES.contains(&scale) {
+        out.warnings.push(format!(
+            "Overlay size {scale} is not one the Runtime takes (auto, 100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent."
+        ));
+    } else if scale != OVERLAY_DEFAULT_SCALE {
+        want.push(("LARP_OVERLAY_SCALE", scale.to_string()));
+    }
+
+    for (k, v) in want {
+        // As the Runtime reads it: empty, spaces only or not UTF-8 counts as not set.
+        if user_value(k).is_some_and(|own| own.to_str().is_some_and(|s| !s.trim().is_empty())) {
+            out.warnings.push(format!(
+                "{k} is already set on this PC, so the Runtime uses that value; the Deck's choice ({v}) is not sent."
+            ));
+        } else {
+            out.set.push((k.to_string(), v));
+        }
+    }
+    out
 }
 
 /// What the settings give the Runtime: variables to set (in order), Deck-owned
@@ -185,18 +327,26 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
         }
     }
 
-    match s.present_mode.as_deref() {
-        Some("frame_gen_dlss_g") if upscaling => {
+    // The present modes that turn frame generation on, and the generator each sends.
+    // (the generator sent, its name).
+    let generator = match s.present_mode.as_deref() {
+        Some("frame_gen_dlss_g") => Some(("dlss", "DLSS")),
+        Some("frame_gen_fsr") => Some(("fsr", "FSR")),
+        _ => None,
+    };
+    match (s.present_mode.as_deref(), generator) {
+        (_, Some((value, _))) if upscaling => {
             put(&mut set, "LARP_FRAME_GENERATION", "2x".to_string());
-            put(&mut set, "LARP_FRAME_GENERATOR", "dlss".to_string());
+            put(&mut set, "LARP_FRAME_GENERATOR", value.to_string());
         }
-        Some("frame_gen_dlss_g") => warnings.push(
-            "DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent."
-                .to_string(),
-        ),
+        (_, Some((_, name))) => warnings.push(format!(
+            "{name} Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent."
+        )),
         // No Runtime knob for these.
-        None | Some("vsync" | "tearing_vrr" | "mailbox" | "immediate" | "unknown") => {}
-        Some(other) => warnings.push(format!("Present mode {other} is not one the Deck knows; nothing sent for it.")),
+        (None | Some("vsync" | "tearing_vrr" | "mailbox" | "immediate" | "unknown"), None) => {}
+        (Some(other), None) => {
+            warnings.push(format!("Present mode {other} is not one the Deck knows; nothing sent for it."))
+        }
     }
 
     if let Some(n) = s.subrender_workers {
@@ -214,6 +364,33 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
     // Presence-only in the Runtime: any value, even `0`, turns DRED on.
     if s.dred_always_on {
         put(&mut set, "LARP_D3D12_DRED", "1".to_string());
+    }
+
+    match s.prewarm_mode.as_deref() {
+        None => {}
+        Some(mode @ ("smart" | "full" | "on_demand")) => {
+            put(&mut set, "LARP_PREWARM_MODE", mode.to_string());
+        }
+        Some(other) => warnings.push(format!(
+            "Pre-warm mode {other} is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent."
+        )),
+    }
+
+    if let Some(n) = s.commit_reserve_gb {
+        match whole(n) {
+            Some(n) => {
+                let held = n.clamp(1.0, MAX_COMMIT_RESERVE_GB);
+                if !(1.0..=MAX_COMMIT_RESERVE_GB).contains(&n) {
+                    warnings.push(format!(
+                        "Commit reserve {n} GiB: the Runtime takes 1 to {MAX_COMMIT_RESERVE_GB} GiB, held to {held}."
+                    ));
+                }
+                put(&mut set, "LARP_COMMIT_RESERVE_GB", format!("{held}"));
+            }
+            None => warnings.push(format!(
+                "Commit reserve {n} is not a whole number; LARP_COMMIT_RESERVE_GB not sent."
+            )),
+        }
     }
 
     let unset = DECK_RUNTIME_VARS
@@ -325,6 +502,148 @@ pub fn mnk_bindings(runtime_dir: &Path, user_value: Option<OsString>) -> Option<
     file.is_file().then_some(file)
 }
 
+/// The folder beside the Runtime that holds AMD's FidelityFX runtime (shipped in the zip;
+/// docs/adr/0006-frame-generation-runtimes.md).
+pub const FIDELITYFX_DIR_NAME: &str = "fidelityfx";
+/// AMD's loader, which the Runtime loads from `LARP_FSR_PATH` (larp-gpu's ffx.rs).
+pub const FIDELITYFX_LOADER: &str = "amd_fidelityfx_loader_dx12.dll";
+/// The Runtime's own default folder for NVIDIA's files, beside it (larp-gpu's streamline.rs).
+pub const STREAMLINE_BESIDE_RUNTIME: &str = "streamline";
+/// Streamline's interposer, the file streamline.rs loads first.
+const STREAMLINE_INTERPOSER: &str = "sl.interposer.dll";
+
+/// The folder to send as `LARP_FSR_PATH`: `fidelityfx` beside the Runtime when AMD's loader
+/// is in it, unless the user names a folder himself (it reaches the Runtime through the
+/// inherited environment). Without it FSR upscaling and FSR frame generation are off.
+pub fn fsr_path(runtime_dir: &Path, user_value: Option<OsString>) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let dir = runtime_dir.join(FIDELITYFX_DIR_NAME);
+    dir.join(FIDELITYFX_LOADER).is_file().then_some(dir)
+}
+
+/// Where the Runtime finds NVIDIA's frame generation files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvidiaFolder {
+    pub path: PathBuf,
+    /// The Deck sends it as `LARP_STREAMLINE_DIR` (the Runtime would not look there itself).
+    pub send: bool,
+}
+
+/// NVIDIA's frame generation files for this launch: the user's own `LARP_STREAMLINE_DIR`
+/// when it holds Streamline's interposer, else the folder the Deck fetched them into (sent),
+/// else `streamline` beside the Runtime (which the Runtime finds itself). None: DLSS frame
+/// generation cannot run.
+pub fn nvidia_folder(state_dir: &Path, runtime_dir: &Path, user_value: Option<OsString>) -> Option<NvidiaFolder> {
+    if let Some(v) = user_value.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(v);
+        return path.join(STREAMLINE_INTERPOSER).is_file().then_some(NvidiaFolder { path, send: false });
+    }
+    let fetched = crate::nvidia_files::folder_in(state_dir);
+    if crate::nvidia_files::status_of(&fetched).ready {
+        return Some(NvidiaFolder { path: fetched, send: true });
+    }
+    let beside = runtime_dir.join(STREAMLINE_BESIDE_RUNTIME);
+    beside.join(STREAMLINE_INTERPOSER).is_file().then_some(NvidiaFolder { path: beside, send: false })
+}
+
+/// The folder to send as `LARP_DLSS_PATH`: NVIDIA's files folder when it holds the DLSS
+/// upscaling model, unless the user names a folder himself.
+pub fn dlss_path(nvidia: Option<&NvidiaFolder>, user_value: Option<OsString>) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let folder = nvidia?;
+    folder.path.join(crate::nvidia_files::DLSS_MODEL).is_file().then(|| folder.path.clone())
+}
+
+/// The warning when DLSS frame generation is asked for, NVIDIA's files are not there and
+/// FSR's frame generation can run instead.
+pub const NO_NVIDIA_FILES_WARNING: &str = "DLSS Frame Generation needs NVIDIA's frame generation files (Auto-Detect: \
+     Get NVIDIA frame generation files); LARP_FRAME_GENERATOR=fsr sent instead, so FSR generates the frames.";
+/// The warning when DLSS upscaling is asked for, NVIDIA's DLSS model is not there and FSR
+/// can upscale instead.
+pub const NO_DLSS_MODEL_WARNING: &str = "DLSS upscaling needs NVIDIA's DLSS model, nvngx_dlss.dll (Auto-Detect \
+     downloads NVIDIA's files); LARP_UPSCALER=fsr sent instead, so FSR upscales.";
+
+/// The vendors' files this launch has (ADR 0006).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VendorFiles {
+    /// Streamline's interposer: DLSS frame generation can run.
+    pub streamline: bool,
+    /// NVIDIA's DLSS upscaling model (`nvngx_dlss.dll`): DLSS upscaling can run.
+    pub dlss_model: bool,
+    /// AMD's FidelityFX loader: FSR upscaling and FSR frame generation can run.
+    pub fidelityfx: bool,
+}
+
+/// Whether the folder the user named holds `file`.
+fn user_folder_holds(user_value: Option<&OsString>, file: &str) -> bool {
+    user_value.is_some_and(|v| !v.is_empty() && Path::new(v).join(file).is_file())
+}
+
+/// Where the vendors' files are missing, asks for FSR instead of DLSS (the Runtime would
+/// otherwise keep the title's own upscaler, and frame generation needs the layer's upscaler
+/// on), and says what will really run. Returns the warnings.
+pub fn fall_back_to_fsr(env: &mut [(String, String)], files: VendorFiles) -> Vec<String> {
+    const FIDELITYFX: &str = "AMD's FidelityFX runtime (fidelityfx\\ beside the Runtime)";
+    const DLSS_MODEL_TEXT: &str = "NVIDIA's DLSS model, nvngx_dlss.dll (Auto-Detect downloads NVIDIA's files)";
+    let mut warnings = Vec::new();
+    let generating = env.iter().any(|(k, _)| k == "LARP_FRAME_GENERATOR");
+    // Said when no upscaler of the layer runs while a generator is asked for.
+    let no_frames = if generating { ", and frame generation cannot run without it, so no frames are generated" } else { "" };
+
+    // Whether an upscaler of the layer will really run.
+    let upscaling = match env.iter_mut().find(|(k, _)| k == "LARP_UPSCALER") {
+        Some((_, v)) if v == "dlss" && !files.dlss_model => {
+            *v = "fsr".to_string();
+            if files.fidelityfx {
+                warnings.push(NO_DLSS_MODEL_WARNING.to_string());
+            } else {
+                warnings.push(format!(
+                    "DLSS upscaling needs {DLSS_MODEL_TEXT}; LARP_UPSCALER=fsr sent instead, but {FIDELITYFX} \
+                     is not there either, so the title's own upscaler stays{no_frames}."
+                ));
+            }
+            files.fidelityfx
+        }
+        Some((_, v)) if v == "dlss" => true,
+        Some((_, v)) if v == "fsr" && !files.fidelityfx => {
+            warnings.push(format!(
+                "FSR upscaling needs {FIDELITYFX}, which is not there, so the title's own upscaler stays{no_frames}."
+            ));
+            false
+        }
+        Some((_, v)) => v == "fsr",
+        None => false,
+    };
+
+    if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "LARP_FRAME_GENERATOR") {
+        if v == "dlss" && !files.streamline {
+            *v = "fsr".to_string();
+            if files.fidelityfx && upscaling {
+                warnings.push(NO_NVIDIA_FILES_WARNING.to_string());
+            } else {
+                let why = if files.fidelityfx {
+                    "no upscaler of the layer runs".to_string()
+                } else {
+                    format!("{FIDELITYFX} is not there")
+                };
+                warnings.push(format!(
+                    "DLSS Frame Generation needs NVIDIA's frame generation files (Auto-Detect: Get NVIDIA frame \
+                     generation files); LARP_FRAME_GENERATOR=fsr sent instead, but {why}, so no frames are generated."
+                ));
+            }
+        } else if v == "fsr" && upscaling && !files.fidelityfx {
+            warnings.push(format!(
+                "FSR Frame Generation needs {FIDELITYFX}, which is not there, so no frames are generated."
+            ));
+        }
+    }
+    warnings
+}
+
 /// Checks the inputs and builds the plan. Nothing is started here.
 pub fn build_launch_plan(
     runtime_exe: &Path,
@@ -352,7 +671,7 @@ pub fn build_launch_plan(
         ));
     }
 
-    let SettingsEnv { set, unset, warnings } = settings_env(settings);
+    let SettingsEnv { set, unset, mut warnings } = settings_env(settings);
     let mut env = vec![("NOHITCH_STATE_DIR".to_string(), state_dir.to_string_lossy().into_owned())];
     env.extend(set);
 
@@ -366,6 +685,35 @@ pub fn build_launch_plan(
     if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
         env.push(("LARP_RESOLUTION_MAX".to_string(), size));
     }
+    // The vendors' runtimes for upscaling and frame generation (ADR 0006).
+    let user_fsr = std::env::var_os("LARP_FSR_PATH");
+    let fsr_sent = fsr_path(&cwd, user_fsr.clone());
+    if let Some(dir) = &fsr_sent {
+        env.push(("LARP_FSR_PATH".to_string(), dir.to_string_lossy().into_owned()));
+    }
+    let nvidia = nvidia_folder(state_dir, &cwd, std::env::var_os("LARP_STREAMLINE_DIR"));
+    if let Some(folder) = nvidia.as_ref().filter(|f| f.send) {
+        env.push(("LARP_STREAMLINE_DIR".to_string(), folder.path.to_string_lossy().into_owned()));
+    }
+    let user_dlss = std::env::var_os("LARP_DLSS_PATH");
+    let dlss_sent = dlss_path(nvidia.as_ref(), user_dlss.clone());
+    if let Some(dir) = &dlss_sent {
+        env.push(("LARP_DLSS_PATH".to_string(), dir.to_string_lossy().into_owned()));
+    }
+    // Without NVIDIA's files DLSS would run nothing: FSR's instead, and the warnings say
+    // what really runs. NGX looks for the DLSS model in the Runtime's own folder first.
+    let files = VendorFiles {
+        streamline: nvidia.is_some(),
+        dlss_model: dlss_sent.is_some()
+            || user_folder_holds(user_dlss.as_ref(), crate::nvidia_files::DLSS_MODEL)
+            || cwd.join(crate::nvidia_files::DLSS_MODEL).is_file(),
+        fidelityfx: fsr_sent.is_some() || user_folder_holds(user_fsr.as_ref(), FIDELITYFX_LOADER),
+    };
+    warnings.extend(fall_back_to_fsr(&mut env, files));
+    // The overlay: only what differs from the Runtime's defaults, never over the user's own value.
+    let overlay = overlay_env(settings.overlay.as_ref(), std::env::var_os);
+    env.extend(overlay.set);
+    warnings.extend(overlay.warnings);
 
     Ok(LaunchPlan {
         program: runtime_exe.to_path_buf(),
@@ -433,15 +781,16 @@ fn strip_ansi(s: &str) -> String {
 /// means the job still has live processes and Stop ends the whole job. Closing the Deck
 /// (the job handle) leaves a running Runtime alone, as a launcher should.
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-        QueryInformationJobObject, TerminateJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     pub struct Job(HANDLE);
@@ -459,6 +808,27 @@ mod job {
                 return Err(io::Error::last_os_error());
             }
             Ok(Job(handle))
+        }
+
+        /// Ends every process in the job when the last handle to it closes (this `Job` being
+        /// dropped, or the Deck exiting). Only the offline shader pre-compile asks for this: a
+        /// Runtime that plays a title must outlive the Deck.
+        pub fn kill_on_close(&self) -> io::Result<()> {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is a readable structure of the class and size passed.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         /// Puts `child` in the job; processes it starts afterwards join the job too.
@@ -510,7 +880,7 @@ mod job {
 
 /// Without Job Objects only the child itself is tracked.
 #[cfg(not(windows))]
-mod job {
+pub(crate) mod job {
     use std::process::Child;
 
     pub struct Job;
@@ -518,6 +888,9 @@ mod job {
     impl Job {
         pub fn new() -> std::io::Result<Job> {
             Ok(Job)
+        }
+        pub fn kill_on_close(&self) -> std::io::Result<()> {
+            Ok(())
         }
         pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
             Ok(())
@@ -708,7 +1081,9 @@ impl Launcher {
     }
 
     /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
-    fn adopt_running(&self, slot: &mut Option<Tracked>) {
+    /// PIDs returned by `excluded_pids` (read after the process scan) are skipped so helper
+    /// runs of the same binary (such as offline shader prewarm) are never adopted as a game.
+    fn adopt_running(&self, slot: &mut Option<Tracked>, excluded_pids: impl Fn() -> Vec<u32>) {
         let Some((exe, log_path)) = &self.runtime else {
             return;
         };
@@ -717,7 +1092,9 @@ impl Launcher {
                 return;
             }
         }
-        let found = scan::find(exe);
+        let mut found = scan::find(exe);
+        let ignored = excluded_pids();
+        found.retain(|p| !ignored.contains(&p.pid) && p.alive());
         let Some(first) = found.first() else {
             return;
         };
@@ -742,8 +1119,17 @@ impl Launcher {
 
     /// Starts the plan. Refuses while any process of a previous launch is still running.
     pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
+        self.start_excluding(plan, Vec::new)
+    }
+
+    /// Like [`Self::start`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn start_excluding(
+        &self,
+        plan: &LaunchPlan,
+        excluded_pids: impl Fn() -> Vec<u32>,
+    ) -> Result<RuntimeProcessStatus, String> {
         let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 return Err(format!("The Runtime is already running (process {}).", t.pid));
@@ -794,9 +1180,14 @@ impl Launcher {
 
     /// The child's current state, reaping it if it has exited.
     pub fn status(&self) -> RuntimeProcessStatus {
+        self.status_excluding(Vec::new)
+    }
+
+    /// Like [`Self::status`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn status_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> RuntimeProcessStatus {
         match self.inner.lock() {
             Ok(mut guard) => {
-                self.adopt_running(&mut guard);
+                self.adopt_running(&mut guard, excluded_pids);
                 status_of(guard.as_mut())
             }
             Err(_) => status_of(None),
@@ -805,10 +1196,15 @@ impl Launcher {
 
     /// Ends the child and every process it started, then reports the state.
     pub fn stop(&self) -> RuntimeProcessStatus {
+        self.stop_excluding(Vec::new)
+    }
+
+    /// Like [`Self::stop`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn stop_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> RuntimeProcessStatus {
         let Ok(mut guard) = self.inner.lock() else {
             return status_of(None);
         };
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 t.job.terminate(STOP_EXIT_CODE);
@@ -1028,6 +1424,200 @@ mod tests {
         assert_eq!(sent, Some(dir.join(BINDINGS_FILE_NAME)));
     }
 
+    /// `name` beside `dir`, made with its folders.
+    fn touch(dir: &Path, name: &str) {
+        let p = dir.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"x").unwrap();
+    }
+
+    #[test]
+    fn amds_runtime_beside_the_runtime_is_sent_as_larp_fsr_path() {
+        let dir = temp_dir("fsr");
+        assert_eq!(fsr_path(&dir, None), None);
+        touch(&dir, &format!("{FIDELITYFX_DIR_NAME}\\{FIDELITYFX_LOADER}"));
+        assert_eq!(fsr_path(&dir, None), Some(dir.join(FIDELITYFX_DIR_NAME)));
+        assert_eq!(fsr_path(&dir, Some(OsString::new())), Some(dir.join(FIDELITYFX_DIR_NAME)));
+        // A folder the user named himself wins.
+        assert_eq!(fsr_path(&dir, Some(OsString::from(r"D:\amd"))), None);
+    }
+
+    #[test]
+    fn nvidia_files_are_found_where_the_deck_put_them_or_beside_the_runtime() {
+        let state = temp_dir("nv-state");
+        let runtime = temp_dir("nv-runtime");
+        assert_eq!(nvidia_folder(&state, &runtime, None), None);
+        // Beside the Runtime: the Runtime looks there itself, so nothing is sent.
+        touch(&runtime, &format!("{STREAMLINE_BESIDE_RUNTIME}\\sl.interposer.dll"));
+        assert_eq!(
+            nvidia_folder(&state, &runtime, None),
+            Some(NvidiaFolder { path: runtime.join(STREAMLINE_BESIDE_RUNTIME), send: false })
+        );
+        // Fetched by the Deck (every file there): sent, and it comes first.
+        let fetched = crate::nvidia_files::folder_in(&state);
+        for f in crate::nvidia_files::FILES {
+            touch(&fetched, f);
+        }
+        let found = nvidia_folder(&state, &runtime, None).unwrap();
+        assert_eq!(found, NvidiaFolder { path: fetched.clone(), send: true });
+        assert_eq!(dlss_path(Some(&found), None), Some(fetched.clone()));
+        assert_eq!(dlss_path(Some(&found), Some(OsString::from(r"D:\dlss"))), None);
+        assert_eq!(dlss_path(None, None), None);
+        // The user's own folder wins when it holds the interposer.
+        let mine = temp_dir("nv-mine");
+        assert_eq!(nvidia_folder(&state, &runtime, Some(mine.as_os_str().to_os_string())), None);
+        touch(&mine, "sl.interposer.dll");
+        assert_eq!(
+            nvidia_folder(&state, &runtime, Some(mine.as_os_str().to_os_string())),
+            Some(NvidiaFolder { path: mine.to_path_buf(), send: false })
+        );
+    }
+
+    #[test]
+    fn the_plan_sends_the_vendors_runtimes_and_falls_back_to_fsr_without_nvidias_files() {
+        for var in ["LARP_STREAMLINE_DIR", "LARP_FSR_PATH", "LARP_DLSS_PATH"] {
+            if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+                return; // The user's own folders: the Deck sends nothing over them (tests above).
+            }
+        }
+        let dir = temp_dir("plan fg");
+        let state = temp_dir("plan fg state");
+        let runtime = dir.join(RUNTIME_EXE_NAME);
+        fs::copy(system32("where.exe"), &runtime).unwrap();
+        let title = system32("hostname.exe");
+        let dlss = LaunchSettings {
+            telemetry: true,
+            upscaler_mode: Some("dlss_sr".into()),
+            present_mode: Some("frame_gen_dlss_g".into()),
+            ..Default::default()
+        };
+        let value = |plan: &LaunchPlan, key: &str| plan.env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+
+        // Nothing beside the Runtime and nothing fetched: no folders sent, FSR asked for instead,
+        // and the warnings say plainly that FSR cannot run either.
+        let bare = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        assert_eq!(value(&bare, "LARP_FSR_PATH"), None);
+        assert_eq!(value(&bare, "LARP_STREAMLINE_DIR"), None);
+        assert_eq!(value(&bare, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&bare, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(bare.warnings.len(), 2, "{:?}", bare.warnings);
+        assert!(bare.warnings[0].contains("the title's own upscaler stays"), "{:?}", bare.warnings);
+        assert!(bare.warnings[1].contains("no frames are generated"), "{:?}", bare.warnings);
+        assert!(bare.warnings.iter().all(|w| !w.contains("FSR generates the frames")), "{:?}", bare.warnings);
+
+        // AMD's runtime in the zip, NVIDIA's files missing: FSR upscales and FSR generates.
+        // (Sending DLSS here would leave the title's own upscaler, and frame generation needs
+        // the layer's upscaler on.)
+        touch(&dir, &format!("{FIDELITYFX_DIR_NAME}\\{FIDELITYFX_LOADER}"));
+        let zip = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        assert_eq!(value(&zip, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&zip, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(value(&zip, "LARP_DLSS_PATH"), None);
+        assert_eq!(zip.warnings, vec![NO_DLSS_MODEL_WARNING.to_string(), NO_NVIDIA_FILES_WARNING.to_string()]);
+
+        // RTX 20 or 30 with FSR frame generation and no NVIDIA files: only the upscaler changes.
+        let fsr_gen = LaunchSettings { present_mode: Some("frame_gen_fsr".into()), ..dlss.clone() };
+        let older = build_launch_plan(&runtime, &title, &fsr_gen, &state).unwrap();
+        assert_eq!(value(&older, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&older, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(older.warnings, vec![NO_DLSS_MODEL_WARNING.to_string()]);
+
+        // NVIDIA's DLSS model beside the Runtime (the Runtime's own folder, searched first):
+        // DLSS upscales, and only the generator falls back.
+        touch(&dir, crate::nvidia_files::DLSS_MODEL);
+        let beside = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        assert_eq!(value(&beside, "LARP_UPSCALER").as_deref(), Some("dlss"));
+        assert_eq!(value(&beside, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert_eq!(beside.warnings, vec![NO_NVIDIA_FILES_WARNING.to_string()]);
+        fs::remove_file(dir.join(crate::nvidia_files::DLSS_MODEL)).unwrap();
+
+        // NVIDIA's files fetched: both folders sent, DLSS upscales and generates.
+        let fetched = crate::nvidia_files::folder_in(&state);
+        for f in crate::nvidia_files::FILES {
+            touch(&fetched, f);
+        }
+        let ready = build_launch_plan(&runtime, &title, &dlss, &state).unwrap();
+        let fsr_dir = dir.join(FIDELITYFX_DIR_NAME).to_string_lossy().into_owned();
+        assert_eq!(value(&ready, "LARP_FSR_PATH"), Some(fsr_dir));
+        let fetched_dir = fetched.to_string_lossy().into_owned();
+        assert_eq!(value(&ready, "LARP_STREAMLINE_DIR"), Some(fetched_dir.clone()));
+        assert_eq!(value(&ready, "LARP_DLSS_PATH"), Some(fetched_dir));
+        assert_eq!(value(&ready, "LARP_UPSCALER").as_deref(), Some("dlss"));
+        assert_eq!(value(&ready, "LARP_FRAME_GENERATOR").as_deref(), Some("dlss"));
+        assert!(ready.warnings.is_empty(), "{:?}", ready.warnings);
+
+        // FSR upscaling and FSR frame generation never need NVIDIA's files.
+        let fsr = LaunchSettings {
+            upscaler_mode: Some("fsr".into()),
+            present_mode: Some("frame_gen_fsr".into()),
+            ..dlss.clone()
+        };
+        let state2 = temp_dir("plan fg state2");
+        let plan = build_launch_plan(&runtime, &title, &fsr, &state2).unwrap();
+        assert_eq!(value(&plan, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(value(&plan, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+        assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    }
+
+    /// The launch's env with these Runtime variables.
+    fn env_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn the_fsr_fallback_tells_the_truth_about_what_runs() {
+        let get = |env: &[(String, String)], key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        let none = VendorFiles::default();
+        let amd = VendorFiles { fidelityfx: true, ..none };
+        let all = VendorFiles { streamline: true, dlss_model: true, fidelityfx: true };
+
+        // Everything there: nothing changes, nothing to say.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        assert!(fall_back_to_fsr(&mut env, all).is_empty());
+        assert_eq!(get(&env, "LARP_UPSCALER").as_deref(), Some("dlss"));
+        assert_eq!(get(&env, "LARP_FRAME_GENERATOR").as_deref(), Some("dlss"));
+
+        // AMD's runtime only: FSR for both, and the warnings say FSR runs.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        let said = fall_back_to_fsr(&mut env, amd);
+        assert_eq!(said, vec![NO_DLSS_MODEL_WARNING.to_string(), NO_NVIDIA_FILES_WARNING.to_string()]);
+        assert_eq!(get(&env, "LARP_UPSCALER").as_deref(), Some("fsr"));
+        assert_eq!(get(&env, "LARP_FRAME_GENERATOR").as_deref(), Some("fsr"));
+
+        // Nothing there: FSR is asked for, but no warning claims it runs.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        let said = fall_back_to_fsr(&mut env, none);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said.iter().all(|w| w.contains("FidelityFX") && w.contains("not there")), "{said:?}");
+        assert!(said.iter().all(|w| !w.contains("so FSR")), "{said:?}");
+        assert!(said[1].contains("no frames are generated"), "{said:?}");
+
+        // NVIDIA's frame generation files without the DLSS model and without AMD's runtime:
+        // no layer upscaler runs, so DLSS frame generation cannot either.
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "dlss")]);
+        let said = fall_back_to_fsr(&mut env, VendorFiles { streamline: true, ..none });
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("frame generation cannot run"), "{said:?}");
+        assert_eq!(get(&env, "LARP_FRAME_GENERATOR").as_deref(), Some("dlss"));
+
+        // FSR asked for and AMD's runtime missing: said, nothing changed.
+        let mut env = env_of(&[("LARP_UPSCALER", "fsr"), ("LARP_FRAME_GENERATOR", "fsr")]);
+        let said = fall_back_to_fsr(&mut env, none);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("FSR upscaling needs AMD's FidelityFX runtime"), "{said:?}");
+        assert!(said[0].contains("no frames are generated"), "{said:?}");
+        let mut env = env_of(&[("LARP_UPSCALER", "dlss"), ("LARP_FRAME_GENERATOR", "fsr")]);
+        let said = fall_back_to_fsr(&mut env, VendorFiles { dlss_model: true, ..none });
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("FSR Frame Generation needs AMD's FidelityFX runtime"), "{said:?}");
+
+        // No upscaler or generator sent: nothing to say.
+        let mut env = env_of(&[("LARP_UPSCALER", "off")]);
+        assert!(fall_back_to_fsr(&mut env, none).is_empty());
+        let mut env: Vec<(String, String)> = Vec::new();
+        assert!(fall_back_to_fsr(&mut env, none).is_empty());
+    }
+
     #[test]
     fn output_size_is_the_largest_title_size_that_fits_the_display() {
         assert_eq!(output_size_for(Some((2560, 1440)), None).as_deref(), Some("2560x1440"));
@@ -1126,6 +1716,16 @@ mod tests {
 
         let dred = env(LaunchSettings { dred_always_on: true, ..base() });
         assert!(has(&dred, "LARP_D3D12_DRED", "1"));
+
+        for mode in ["smart", "full", "on_demand"] {
+            let set = env(LaunchSettings { prewarm_mode: Some(mode.into()), ..base() });
+            assert!(has(&set, "LARP_PREWARM_MODE", mode), "{mode}");
+        }
+
+        for gb in [1.0, 6.0, 32.0] {
+            let set = env(LaunchSettings { commit_reserve_gb: Some(gb), ..base() });
+            assert!(has(&set, "LARP_COMMIT_RESERVE_GB", &format!("{gb}")), "{gb}");
+        }
     }
 
     #[test]
@@ -1179,14 +1779,99 @@ mod tests {
             "upscalerQuality": "balanced",
             "presentMode": "vsync",
             "subrenderWorkers": 6,
-            "dredAlwaysOn": true
+            "dredAlwaysOn": true,
+            "prewarmMode": "smart",
+            "commitReserveGb": 6
         }))
         .unwrap();
         assert_eq!(s.pipeline_workers, Some(8.0));
         assert_eq!(s.upscaler_quality.as_deref(), Some("balanced"));
         assert!(s.dred_always_on);
+        assert_eq!(s.prewarm_mode.as_deref(), Some("smart"));
+        assert_eq!(s.commit_reserve_gb, Some(6.0));
         let bare: LaunchSettings = serde_json::from_value(serde_json::json!({ "telemetry": false })).unwrap();
         assert_eq!(bare, LaunchSettings::default());
+        // The overlay choice in the shape contracts/overlay.ts sends.
+        let o: LaunchSettings = serde_json::from_value(serde_json::json!({
+            "telemetry": true,
+            "overlay": { "level": "custom", "items": ["fps", "vram"], "position": "bottom-left", "scale": "150" }
+        }))
+        .unwrap();
+        let overlay = o.overlay.unwrap();
+        assert_eq!(overlay.level.as_deref(), Some("custom"));
+        assert_eq!(overlay.items, vec!["fps".to_string(), "vram".to_string()]);
+        assert_eq!(overlay.position.as_deref(), Some("bottom-left"));
+        assert_eq!(overlay.scale.as_deref(), Some("150"));
+    }
+
+    #[test]
+    fn overlay_matches_the_cases_shared_with_the_ui() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/overlay-env-cases.json")).unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let choice: Option<OverlayChoice> = serde_json::from_value(c["overlay"].clone()).unwrap();
+            let user = c["userSet"].as_object().unwrap().clone();
+            let out = overlay_env(choice.as_ref(), |k| user.get(k).and_then(|v| v.as_str()).map(OsString::from));
+            let want_env: Vec<(String, String)> = serde_json::from_value(c["env"].clone()).unwrap();
+            assert_eq!(out.set, want_env, "{name}");
+            let want_warnings: Vec<String> = serde_json::from_value(c["warnings"].clone()).unwrap();
+            assert_eq!(out.warnings.len(), want_warnings.len(), "{name}: {:?}", out.warnings);
+            for w in &want_warnings {
+                let hits = out.warnings.iter().filter(|x| x.contains(w.as_str())).count();
+                assert_eq!(hits, 1, "{name}: {w} in {:?}", out.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn the_plan_carries_the_overlay_lines() {
+        let own = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+        if own("LARP_OVERLAY") || own("LARP_OVERLAY_POS") || own("LARP_OVERLAY_SCALE") {
+            return; // The user's own values win: the Deck sends nothing over them (the cases above).
+        }
+        let state = temp_dir("plan overlay");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+        let overlay_vars = |plan: &LaunchPlan| -> Vec<(String, String)> {
+            plan.env.iter().filter(|(k, _)| k.starts_with("LARP_OVERLAY")).cloned().collect()
+        };
+        let detailed = LaunchSettings {
+            telemetry: true,
+            overlay: Some(OverlayChoice {
+                level: Some("detailed".into()),
+                items: vec![],
+                position: Some("top-right".into()),
+                scale: Some("auto".into()),
+            }),
+            ..Default::default()
+        };
+        let plan = build_launch_plan(&runtime, &title, &detailed, &state).unwrap();
+        assert_eq!(
+            overlay_vars(&plan),
+            vec![
+                ("LARP_OVERLAY".to_string(), "detailed".to_string()),
+                ("LARP_OVERLAY_POS".to_string(), "top-right".to_string())
+            ]
+        );
+        // Overlay variables are the Runtime's to default: never removed from the child's environment.
+        assert!(plan.env_remove.iter().all(|k| !k.starts_with("LARP_OVERLAY")));
+        // The Runtime's defaults, or no choice at all, send nothing.
+        let defaults = LaunchSettings {
+            telemetry: true,
+            overlay: Some(OverlayChoice {
+                level: Some("fps".into()),
+                items: vec!["fps".into()],
+                position: Some("top-left".into()),
+                scale: Some("auto".into()),
+            }),
+            ..Default::default()
+        };
+        assert!(overlay_vars(&build_launch_plan(&runtime, &title, &defaults, &state).unwrap()).is_empty());
+        let none = LaunchSettings { telemetry: true, ..Default::default() };
+        assert!(overlay_vars(&build_launch_plan(&runtime, &title, &none, &state).unwrap()).is_empty());
     }
 
     #[test]
@@ -1524,6 +2209,37 @@ mod tests {
 
         assert!(!status.running, "a program in another folder was taken for the Runtime");
         assert!(stranger_alive, "Stop ended a program that is not the Runtime");
+    }
+
+    /// A helper process running the exact same Runtime binary (such as `nohitch-runtime prewarm`)
+    /// whose PID is excluded must never be adopted as the running game or killed by Stop.
+    #[cfg(windows)]
+    #[test]
+    fn excluded_pids_are_never_adopted_or_stopped() {
+        let state = temp_dir("excluded");
+        let name = format!("nohitch-prewarm-excl-{}.exe", std::process::id());
+        let exe = stand_in_runtime(&state, &name);
+        let mut helper = Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = helper.id();
+
+        let deck = Launcher::with_runtime(exe, state.join(LAUNCH_LOG_NAME));
+        let excluded_status = deck.status_excluding(|| vec![pid]);
+        deck.stop_excluding(|| vec![pid]);
+        let alive_after_excluded = helper.try_wait().unwrap().is_none();
+
+        let adopted_status = deck.status();
+        deck.stop();
+        let _ = helper.kill();
+        let _ = helper.wait();
+
+        assert!(!excluded_status.running, "an excluded prewarm PID was adopted as the running game");
+        assert!(alive_after_excluded, "stop_excluding killed an excluded prewarm PID");
+        assert!(adopted_status.running, "an unexcluded Runtime process should still be adopted");
+        assert_eq!(adopted_status.pid, Some(pid));
     }
 
     #[test]

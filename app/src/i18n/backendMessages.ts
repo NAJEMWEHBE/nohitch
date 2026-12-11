@@ -14,6 +14,8 @@ const EXACT_BACKEND_MESSAGES: Readonly<Record<string, TranslationKey>> = {
     'backend.warnXessUnsupported',
   'DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.':
     'backend.warnFrameGenNeedsUpscaler',
+  'FSR Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.':
+    'backend.warnFrameGenNeedsUpscalerFsr',
   'launcher state poisoned': 'backend.launcherStatePoisoned',
   'Preview mode — no local files were modified (the desktop app clears only the Runtime shader cache).':
     'backend.cacheClearPreview',
@@ -84,6 +86,19 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
         next: m[3],
         max: m[4],
       }),
+  },
+  {
+    regex: /^Pre-warm mode (.+) is not one the Runtime takes \(smart, full or on_demand\); LARP_PREWARM_MODE not sent\.$/,
+    format: (locale, m) => translate(locale, 'backend.warnPrewarmModeInvalid', { mode: m[1] }),
+  },
+  {
+    regex: /^Commit reserve (.+) GiB: the Runtime takes 1 to (\d+) GiB, held to (\d+)\.$/,
+    format: (locale, m) =>
+      translate(locale, 'backend.warnCommitReserveHeld', { value: m[1], max: m[2], held: m[3] }),
+  },
+  {
+    regex: /^Commit reserve (.+) is not a whole number; LARP_COMMIT_RESERVE_GB not sent\.$/,
+    format: (locale, m) => translate(locale, 'backend.warnCommitReserveNotWhole', { value: m[1] }),
   },
   {
     regex: /^Cannot find the Control Deck exe: (.+)$/,

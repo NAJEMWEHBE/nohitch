@@ -127,8 +127,9 @@ const runTuner = (c: Case): HardwareProfileRecommendation =>
   });
 
 // Independent statement of the wiring rules from the Runtime contract.
-function expectedUpscaler(t: HardwareProfileRecommendation): string {
-  if (/^DLSS SR/.test(t.upscalerMode)) return 'dlss_sr';
+/** DLSS needs NVIDIA's DLSS model, one of NVIDIA's files: without them, FSR upscales. */
+function expectedUpscaler(t: HardwareProfileRecommendation, files = false): string {
+  if (/^DLSS SR/.test(t.upscalerMode)) return files ? 'dlss_sr' : 'fsr';
   if (/^FSR/.test(t.upscalerMode)) return 'fsr';
   if (/^XeSS/.test(t.upscalerMode)) return 'fsr'; // no Runtime XeSS path: xess -> fsr
   if (/^Native/.test(t.upscalerMode)) return 'native';
@@ -141,9 +142,30 @@ function expectedQuality(t: HardwareProfileRecommendation): string {
   if (/\bPerformance\b/.test(t.upscalerMode)) return 'Performance';
   throw new Error(`unmapped tuner tier ${t.upscalerMode}`);
 }
-function expectedPresent(t: HardwareProfileRecommendation): string {
-  if (t.frameGenEnabled) return 'frame_gen_dlss_g';
+/** FSR generates one frame to each of the title's (2x). */
+const FSR_MULTIPLIER = 2;
+/**
+ * The owner's rule: DLSS frame generation on RTX 40 and 50 cards once NVIDIA's files are there,
+ * FSR's for everyone else; off on the safe profile, with the quality bias, or when the frame rate
+ * before generation would be under the minimum.
+ */
+function expectedGenerator(t: HardwareProfileRecommendation, files = false): 'dlss' | 'fsr' | null {
+  if (t.profileId.startsWith('fallback-') || t.bias === 'quality') return null;
+  if (t.frameGenEnabled && files) return 'dlss';
+  return Math.floor(t.outputFpsCap / FSR_MULTIPLIER) >= profileData.thresholds.frameGenMinBaseFps ? 'fsr' : null;
+}
+function expectedPresent(t: HardwareProfileRecommendation, files = false): string {
+  const g = expectedGenerator(t, files);
+  if (g === 'dlss') return 'frame_gen_dlss_g';
+  if (g === 'fsr') return 'frame_gen_fsr';
   return t.presentMode === 'vrr-tearing-qpc' ? 'tearing_vrr' : 'vsync';
+}
+/** The title's own rate: before generation when frames are generated, else the cap. */
+function expectedTargetFps(t: HardwareProfileRecommendation, files = false): number {
+  const g = expectedGenerator(t, files);
+  if (g === 'dlss') return t.targetFps;
+  if (g === 'fsr') return Math.floor(t.outputFpsCap / FSR_MULTIPLIER);
+  return t.outputFpsCap;
 }
 
 describe('Auto-Detect engine (recommendForHost)', () => {
@@ -165,7 +187,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       expect(app.profile.commitReserveGb, tag).toBe(t.commitReserveGb);
       expect(app.profile.vramShieldEnabled, tag).toBe(t.vramShieldEnabled);
       // One rule for both: the Deck has no frame-rate override of its own, the safe fallback included.
-      expect(app.profile.targetFps, tag).toBe(t.targetFps);
+      expect(app.profile.targetFps, tag).toBe(expectedTargetFps(t));
       expect(app.vendor, tag).toBe(fallback ? 'unknown' : c.gpu.vendorProfile);
     }
   });
@@ -183,7 +205,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       expect(profile.targetFps).toBeLessThanOrEqual(1000);
       expect(profile.targetFrameMs).toBe(Math.round((1000 / profile.targetFps) * 100) / 100);
       expect(['native', 'dlss_sr', 'fsr']).toContain(profile.upscalerMode);
-      expect(['frame_gen_dlss_g', 'tearing_vrr', 'vsync']).toContain(profile.presentMode);
+      expect(['frame_gen_dlss_g', 'frame_gen_fsr', 'tearing_vrr', 'vsync']).toContain(profile.presentMode);
       expect(UPSCALER_QUALITY_OPTIONS).toContain(overrides['upscaler-quality']);
       expect(Number.isInteger(profile.subrenderWorkers)).toBe(true);
       expect(profile.subrenderWorkers).toBeGreaterThanOrEqual(5);
@@ -191,20 +213,33 @@ describe('Auto-Detect engine (recommendForHost)', () => {
     }
   });
 
-  it('(3) never xess or dlss_rr; frame gen only on NVIDIA with dlss_sr or fsr upscaling', () => {
+  it('(3) never xess or dlss_rr; frame gen only with dlss_sr or fsr upscaling, DLSS frame gen only on NVIDIA', () => {
     let frameGenSeen = 0;
+    let dlssSeen = 0;
     for (const c of MATRIX) {
       const r = runCase(c);
+      const withFiles = recommendForHost(probe({ gpu: c.gpu, vramGb: c.vramGb, hz: c.hz, cores: c.cores }), {
+        ramGb: c.ramGb,
+        nvidiaFrameGenFiles: true,
+      });
       expect(['xess', 'dlss_rr']).not.toContain(r.profile.upscalerMode);
-      if (r.profile.presentMode === 'frame_gen_dlss_g') {
-        frameGenSeen++;
-        expect(r.vendor).toBe('nvidia-rtx');
-        expect(['dlss_sr', 'fsr']).toContain(r.profile.upscalerMode);
+      // Without NVIDIA's files there is no DLSS frame generation at all.
+      expect(r.profile.presentMode).not.toBe('frame_gen_dlss_g');
+      for (const x of [r, withFiles]) {
+        if (x.profile.presentMode === 'frame_gen_dlss_g' || x.profile.presentMode === 'frame_gen_fsr') {
+          frameGenSeen++;
+          expect(['dlss_sr', 'fsr']).toContain(x.profile.upscalerMode);
+        }
+        if (x.profile.presentMode === 'frame_gen_dlss_g') {
+          dlssSeen++;
+          expect(x.vendor).toBe('nvidia-rtx');
+        }
       }
       if (r.vendor !== 'nvidia-rtx') expect(r.profile.upscalerMode).not.toBe('dlss_sr');
       if (r.profile.upscalerMode === 'native') expect(r.overrides['upscaler-quality']).toBe('Native AA');
     }
-    expect(frameGenSeen).toBeGreaterThan(0); // RTX 40/50 at 144/240 Hz
+    expect(frameGenSeen).toBeGreaterThan(0);
+    expect(dlssSeen).toBeGreaterThan(0); // RTX 40/50 at 144/240 Hz with NVIDIA's files
     const arc = recommendForHost(probe({ gpu: GPUS.arcB, vramGb: 12, hz: 144 }), 32);
     expect(arc.profile.upscalerMode).toBe('fsr');
     expect(arc.notWired.join(' ')).toMatch(/XeSS/);
@@ -227,7 +262,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       expect(r.vendor, tag).toBe('unknown');
       expect(r.profile.upscalerMode, tag).toBe('native');
       expect(r.overrides['upscaler-quality'], tag).toBe('Native AA');
-      expect(r.profile.presentMode, tag).not.toBe('frame_gen_dlss_g');
+      expect(['frame_gen_dlss_g', 'frame_gen_fsr'], tag).not.toContain(r.profile.presentMode);
       expect(r.profile.targetFps, tag).toBe(fps);
       expect(r.profile.compileWorkersCap, tag).toBeLessThanOrEqual(4);
       expect(r.profile.subrenderWorkers, tag).toBeGreaterThanOrEqual(5);
@@ -244,6 +279,8 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       'Frame generation',
       'Target FPS',
       'Compile workers',
+      'Commit reserve',
+      'Pipeline pre-warm',
       'Sub-render workers',
       'DRED',
     ]);
@@ -256,15 +293,17 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       });
       expect(r.reasons[3]).toContain(`${r.profile.targetFps} FPS`);
       expect(r.reasons[4]).toContain(`${r.profile.compileWorkersCap}`);
-      expect(r.reasons[5]).toContain(`${r.profile.subrenderWorkers}`);
-      expect(r.reasons[6]).toMatch(/^DRED: off/);
+      expect(r.reasons[5]).toContain(`${r.profile.commitReserveGb} GB`);
+      expect(r.reasons[6]).toMatch(/^Pipeline pre-warm: Smart Pre-warm/);
+      expect(r.reasons[7]).toContain(`${r.profile.subrenderWorkers}`);
+      expect(r.reasons[8]).toMatch(/^DRED: off/);
     }
   });
 
-  it('lists tuner advice the Runtime cannot use yet', () => {
+  it('lists tuner advice the Runtime cannot use yet (commit reserve is now wired)', () => {
     const r = recommendForHost(probe({ gpu: GPUS.rdna2, vramGb: 8, hz: 60 }), 16);
     const text = r.notWired.join(' ');
-    expect(text).toMatch(/commit reserve/i);
+    expect(text).not.toMatch(/commit reserve/i);
     expect(text).toMatch(/VRAM Budget Shield/);
     expect(text).toMatch(/descriptor heap/i);
     for (const line of r.notWired) expect(line).not.toMatch(/DRED.*\bon\b/i);
@@ -274,25 +313,40 @@ describe('Auto-Detect engine (recommendForHost)', () => {
     const p32 = probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16, totalRamMb: 32 * 1024 - 300 });
     const withRam = recommendForHost(p32);
     expect(withRam.profile.compileWorkersCap).toBe(12); // not the low-RAM cap of 4
+    expect(withRam.profile.commitReserveGb).toBe(4);
+    expect(withRam.settings['commit-reserve'].certainty).toBe('certain');
     expect(withRam.hardwareSummary).toMatch(/32 GB RAM/);
+
+    const p16 = probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16, totalRamMb: 16 * 1024 });
+    const ram16 = recommendForHost(p16);
+    expect(ram16.profile.commitReserveGb).toBe(6);
+    expect(ram16.settings['commit-reserve'].certainty).toBe('certain');
 
     const noRam = recommendForHost(probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16 }));
     expect(noRam.profile.compileWorkersCap).toBe(4); // assumed 16 GB: low-RAM cap
+    expect(noRam.profile.commitReserveGb).toBe(6);
+    expect(noRam.settings['commit-reserve'].certainty).toBe('estimate');
     expect(noRam.hardwareSummary).toMatch(/RAM not detected/);
     expect(noRam.reasons[4]).toMatch(/RAM was not detected/);
+    expect(noRam.settings['commit-reserve'].reason).toMatch(/RAM was not detected/);
 
     const override = recommendForHost(p32, 8);
     expect(override.profile.compileWorkersCap).toBe(4);
+    expect(override.profile.commitReserveGb).toBe(6);
+    expect(override.settings['commit-reserve'].certainty).toBe('certain');
   });
 
   it('parses the probe dxr_tier string for NVIDIA cards whose generation is not in the name', () => {
     const gpu = { adapter: 'NVIDIA Graphics Device', vendorId: 0x10de, vendorProfile: 'nvidia-rtx' };
-    expect(recommendForHost(probe({ gpu, vramGb: 12, dxr: '1.1' }), 32).profile.upscalerMode).toBe('dlss_sr');
+    expect(recommendForHost(probe({ gpu, vramGb: 12, dxr: '1.1' }), { ramGb: 32, nvidiaFrameGenFiles: true }).profile.upscalerMode).toBe('dlss_sr');
     expect(recommendForHost(probe({ gpu, vramGb: 12, dxr: 'None' }), 32).profile.upscalerMode).toBe('fsr');
   });
 
   it('summarises the detected hardware in one line', () => {
-    const r = recommendForHost(probe({ gpu: GPUS.rtx40, vramGb: 12, hz: 144, cores: 16 }), 32);
+    const r = recommendForHost(probe({ gpu: GPUS.rtx40, vramGb: 12, hz: 144, cores: 16 }), {
+      ramGb: 32,
+      nvidiaFrameGenFiles: true,
+    });
     expect(r.vendor).toBe('nvidia-rtx');
     expect(r.hardwareSummary).toContain('NVIDIA GeForce RTX 4070 SUPER');
     expect(r.hardwareSummary).toMatch(/12 GB VRAM/);
@@ -316,6 +370,9 @@ describe('Auto-Detect engine (recommendForHost)', () => {
 const EXAMPLE_4070: Gpu = { adapter: 'Example RTX 4070', vendorId: 0x10de, vendorProfile: 'nvidia-rtx' };
 const example = (hz: number, options?: number | AutoDetectOptions, gpu = EXAMPLE_4070) =>
   recommendForHost(probe({ gpu, vramGb: 12, hz, cores: 16 }), options);
+/** The same with NVIDIA's frame generation files in place. */
+const exampleFiles = (hz: number, options: AutoDetectOptions = {}, gpu = EXAMPLE_4070) =>
+  example(hz, { ...options, nvidiaFrameGenFiles: true }, gpu);
 
 const BIASES: AutoDetectBias[] = ['performance', 'balanced', 'quality'];
 const VRRS: VrrAnswer[] = ['yes', 'no', 'unsure'];
@@ -325,6 +382,8 @@ const SETTING_IDS: AutoDetectSettingId[] = [
   'frame-generation',
   'target-fps',
   'compile-workers',
+  'commit-reserve',
+  'prewarm-mode',
   'subrender-workers',
   'dred',
 ];
@@ -344,8 +403,13 @@ for (const [key, gpu] of Object.entries(GPUS))
           for (const bias of BIASES)
             for (const vrr of VRRS) CHOICES.push({ c: { key, gpu, vramGb, ramGb, hz, cores }, bias, vrr });
 
-const runChoice = ({ c, bias, vrr }: Choice) =>
-  recommendForHost(probe({ gpu: c.gpu, vramGb: c.vramGb, hz: c.hz, cores: c.cores }), { ramGb: c.ramGb, bias, vrr });
+const runChoice = ({ c, bias, vrr }: Choice, files = true) =>
+  recommendForHost(probe({ gpu: c.gpu, vramGb: c.vramGb, hz: c.hz, cores: c.cores }), {
+    ramGb: c.ramGb,
+    bias,
+    vrr,
+    nvidiaFrameGenFiles: files,
+  });
 
 describe('Auto-Detect choices (bias and VRR)', () => {
   it('parity: Deck and core agree on every wired value for probes x bias x VRR', () => {
@@ -358,19 +422,30 @@ describe('Auto-Detect choices (bias and VRR)', () => {
         logicalCores: c.cores, displayHz: c.hz, dxrTier: 1.1, bias, vrr,
       });
       const tag = JSON.stringify({ ...c, gpu: c.gpu.adapter, bias, vrr });
-      expect(app.profile.presentMode === 'frame_gen_dlss_g', tag).toBe(t.frameGenEnabled);
-      expect(app.profile.presentMode, tag).toBe(expectedPresent(t));
-      expect(app.profile.targetFps, tag).toBe(t.targetFps);
+      const generator = expectedGenerator(t, true);
+      expect(app.profile.presentMode === 'frame_gen_dlss_g', tag).toBe(generator === 'dlss');
+      expect(app.profile.presentMode, tag).toBe(expectedPresent(t, true));
+      expect(app.profile.targetFps, tag).toBe(expectedTargetFps(t, true));
+      // Without NVIDIA's files the same PC gets FSR's frame generation wherever it would get DLSS's.
+      const bare = runChoice(choice, false);
+      expect(bare.profile.presentMode, tag).toBe(expectedPresent(t, false));
+      expect(bare.profile.targetFps, tag).toBe(expectedTargetFps(t, false));
+      expect(bare.profile.upscalerMode, tag).toBe(expectedUpscaler(t, false));
       expect(app.profile.compileWorkersCap, tag).toBe(t.compileWorkersCap);
       expect(app.profile.subrenderWorkers, tag).toBe(t.subrenderWorkers);
-      expect(app.profile.upscalerMode, tag).toBe(expectedUpscaler(t));
+      expect(app.profile.upscalerMode, tag).toBe(expectedUpscaler(t, true));
       expect(app.overrides['upscaler-quality'], tag).toBe(expectedQuality(t));
+      expect(app.overrides['shader-prewarm'], tag).toBe('Smart Pre-warm');
+      expect(app.profile.commitReserveGb, tag).toBe(t.commitReserveGb);
       expect(Object.fromEntries(SETTING_IDS.map((id) => [id, app.settings[id].certainty])), tag).toEqual({
         upscaler: t.certainty.upscaler,
         'upscaler-quality': t.certainty.upscalerQuality,
-        'frame-generation': t.certainty.frameGeneration,
-        'target-fps': t.certainty.targetFps,
+        // Only the safe profile settles frame generation; otherwise the display and the aim decide.
+        'frame-generation': t.profileId.startsWith('fallback-') ? 'certain' : 'estimate',
+        'target-fps': generator ? 'estimate' : t.certainty.targetFps,
         'compile-workers': t.certainty.compileWorkers,
+        'commit-reserve': t.certainty.commitReserve,
+        'prewarm-mode': t.certainty.prewarmMode,
         'subrender-workers': t.certainty.subrenderWorkers,
         dred: t.certainty.dred,
       });
@@ -378,10 +453,8 @@ describe('Auto-Detect choices (bias and VRR)', () => {
       expect(app.profile.targetFps, tag).toBeGreaterThanOrEqual(1);
       expect(app.profile.targetFps, tag).toBeLessThanOrEqual(1000);
       expect(['native', 'dlss_sr', 'fsr'], tag).toContain(app.profile.upscalerMode);
-      if (app.profile.presentMode === 'frame_gen_dlss_g') {
-        expect(app.vendor, tag).toBe('nvidia-rtx');
-        expect(app.profile.upscalerMode, tag).not.toBe('native');
-      }
+      if (app.profile.presentMode === 'frame_gen_dlss_g') expect(app.vendor, tag).toBe('nvidia-rtx');
+      if (generator) expect(app.profile.upscalerMode, tag).not.toBe('native');
     }
   });
 
@@ -397,16 +470,18 @@ describe('Auto-Detect choices (bias and VRR)', () => {
         expect(line, tag).not.toMatch(/[.!?]\s+[A-Z]/); // one sentence
         expect(line, tag).not.toMatch(/\bcertain|\bestimate/i); // the UI shows the tag
       });
-      const fg = r.profile.presentMode === 'frame_gen_dlss_g';
+      const fg = ({ frame_gen_dlss_g: 'DLSS', frame_gen_fsr: 'FSR' } as Record<string, string>)[r.profile.presentMode];
       const upscaler = { dlss_sr: 'DLSS Super Resolution', fsr: 'FSR', native: 'Native' }[
         r.profile.upscalerMode as 'dlss_sr' | 'fsr' | 'native'
       ];
       const starts: Record<AutoDetectSettingId, string> = {
         upscaler: `Upscaler: ${upscaler}`,
         'upscaler-quality': `Upscaler quality: ${r.overrides['upscaler-quality']} (`,
-        'frame-generation': fg ? 'Frame generation: DLSS Frame Generation 2x on' : 'Frame generation: off',
+        'frame-generation': fg ? `Frame generation: ${fg} Frame Generation 2x on` : 'Frame generation: off',
         'target-fps': `Target FPS: ${r.profile.targetFps} FPS (`,
         'compile-workers': `Compile workers: ${r.profile.compileWorkersCap},`,
+        'commit-reserve': `Commit reserve: ${r.profile.commitReserveGb} GB,`,
+        'prewarm-mode': 'Pipeline pre-warm: Smart Pre-warm,',
         'subrender-workers': `Sub-render workers: ${r.profile.subrenderWorkers},`,
         dred: 'DRED: off',
       };
@@ -416,8 +491,8 @@ describe('Auto-Detect choices (bias and VRR)', () => {
 
   it('120 Hz with VRR yes or unsure: no Frame Generation, target 117', () => {
     for (const vrr of ['yes', 'unsure'] as const) {
-      const r = example(120, { ramGb: 32, vrr });
-      expect(r.profile.presentMode).not.toBe('frame_gen_dlss_g');
+      const r = exampleFiles(120, { ramGb: 32, vrr });
+      expect(['frame_gen_dlss_g', 'frame_gen_fsr']).not.toContain(r.profile.presentMode);
       expect(r.profile.targetFps).toBe(117);
       expect(r.settings['frame-generation'].reason).toMatch(/58 FPS before generation, under the 60/);
       expect(r.settings['frame-generation'].certainty).toBe('estimate');
@@ -425,7 +500,7 @@ describe('Auto-Detect choices (bias and VRR)', () => {
   });
 
   it('120 Hz with VRR off: Frame Generation on, the game targets 60', () => {
-    const r = example(120, { ramGb: 32, vrr: 'no' });
+    const r = exampleFiles(120, { ramGb: 32, vrr: 'no' });
     expect(r.profile.presentMode).toBe('frame_gen_dlss_g');
     expect(r.profile.targetFps).toBe(60);
     expect(r.settings['target-fps'].reason).toContain('the game runs at 60 and Frame Generation shows about 120 on the 120 Hz display');
@@ -435,7 +510,7 @@ describe('Auto-Detect choices (bias and VRR)', () => {
   });
 
   it('144 Hz with VRR unsure: Frame Generation on, the game targets 70', () => {
-    const r = example(144, 32);
+    const r = exampleFiles(144, { ramGb: 32 });
     expect(r.profile.presentMode).toBe('frame_gen_dlss_g');
     expect(r.profile.targetFps).toBe(70);
     expect(r.profile.targetFrameMs).toBe(14.29);
@@ -443,10 +518,10 @@ describe('Auto-Detect choices (bias and VRR)', () => {
   });
 
   it('bias moves the upscaler quality and quality turns Frame Generation off', () => {
-    const sharp = example(144, { ramGb: 32, bias: 'quality' });
+    const sharp = exampleFiles(144, { ramGb: 32, bias: 'quality' });
     expect(sharp.overrides['upscaler-quality']).toBe('Native AA');
     expect(sharp.profile.upscalerMode).toBe('dlss_sr'); // still on: anti-aliasing at full resolution
-    expect(sharp.profile.presentMode).not.toBe('frame_gen_dlss_g');
+    expect(['frame_gen_dlss_g', 'frame_gen_fsr']).not.toContain(sharp.profile.presentMode);
     expect(sharp.profile.targetFps).toBe(141);
     expect(sharp.settings['upscaler-quality'].reason).toMatch(/you asked for quality/);
     expect(sharp.settings['frame-generation'].reason).toMatch(/you asked for quality/);
@@ -522,7 +597,9 @@ describe('Auto-Detect choices (bias and VRR)', () => {
       probe({ gpu: amdGpu, vramGb: 20, hz: 240.0, cores: 16, dxr: '1.1', totalRamMb: 32 * 1024 }),
       { vrr: 'yes' },
     );
-    expect(exact.profile.targetFps).toBe(225);
+    // A 225 FPS cap; FSR Frame Generation is on, so the game itself runs at half of it.
+    expect(exact.profile.presentMode).toBe('frame_gen_fsr');
+    expect(exact.profile.targetFps).toBe(112);
     expect(exact.profile.targetFps).toBe(whole.profile.targetFps);
   });
 
@@ -555,7 +632,10 @@ describe('Auto-Detect choices (bias and VRR)', () => {
     vi.doMock('../../tools/hardwareProfiles.json', () => ({ default: data }));
     try {
       const mocked = await import('../src/contracts/autoDetect');
-      const r = mocked.recommendForHost(probe({ gpu: EXAMPLE_4070, vramGb: 12, hz: 144, cores: 16 }), 32);
+      const r = mocked.recommendForHost(probe({ gpu: EXAMPLE_4070, vramGb: 12, hz: 144, cores: 16 }), {
+        ramGb: 32,
+        nvidiaFrameGenFiles: true,
+      });
       expect(r.settings['upscaler-quality'].reason).toMatch(/61% scale.*under 14 GB/);
       expect(r.settings['frame-generation'].reason).toMatch(/3x on.*45 FPS.*at least 40/);
       expect(r.settings['target-fps'].reason).toContain('the game runs at 45 and Frame Generation shows about 135');
@@ -566,5 +646,72 @@ describe('Auto-Detect choices (bias and VRR)', () => {
       vi.doUnmock('../../tools/hardwareProfiles.json');
       vi.resetModules();
     }
+  });
+});
+
+// ---------- Which frame generator: DLSS on RTX 40/50 with NVIDIA's files, FSR for everyone else ----------
+
+describe('Auto-Detect picks the frame generator', () => {
+  it('RTX 40 with NVIDIA frame generation files: DLSS Frame Generation', () => {
+    const r = exampleFiles(144, { ramGb: 32 });
+    expect(r.profile.presentMode).toBe('frame_gen_dlss_g');
+    expect(r.settings['frame-generation'].reason).toMatch(/^Frame generation: DLSS Frame Generation 2x on/);
+  });
+
+  it('RTX 40 without the files: FSR upscaler and FSR Frame Generation, and the reason names the download', () => {
+    const r = example(144, 32);
+    expect(r.profile.presentMode).toBe('frame_gen_fsr');
+    // Without NVIDIA's files the Runtime has no DLSS model, so DLSS would leave the title's
+    // own upscaler and frame generation would refuse to run: FSR upscales instead.
+    expect(r.profile.upscalerMode).toBe('fsr');
+    expect(r.settings.upscaler.reason).toMatch(/^Upscaler: FSR, because .*NVIDIA's DLSS files are not on this PC/);
+    expect(r.profile.targetFps).toBe(70);
+    expect(r.settings['frame-generation'].reason).toMatch(/^Frame generation: FSR Frame Generation 2x on, because/);
+    expect(r.settings['frame-generation'].reason).toMatch(/Get NVIDIA frame generation files/);
+    // Reflex is paired with DLSS's frame generation only.
+    expect(r.notWired.join(' ')).not.toMatch(/Reflex/);
+  });
+
+  it('RTX 20 and 30 without NVIDIA files: FSR upscales; with them: DLSS Super Resolution', () => {
+    for (const gpu of [GPUS.rtx20, GPUS.rtx30, GPUS.rtx40]) {
+      const p = probe({ gpu, vramGb: 12, hz: 144, cores: 16 });
+      const without = recommendForHost(p, { ramGb: 32 });
+      expect(without.profile.upscalerMode, gpu.adapter).toBe('fsr');
+      expect(without.settings.upscaler.reason, gpu.adapter).toMatch(/NVIDIA's DLSS files are not on this PC/);
+      const withFiles = recommendForHost(p, { ramGb: 32, nvidiaFrameGenFiles: true });
+      expect(withFiles.profile.upscalerMode, gpu.adapter).toBe('dlss_sr');
+    }
+  });
+
+  it('says which NVIDIA cards can run DLSS Frame Generation', () => {
+    const at = (gpu: Gpu) => recommendForHost(probe({ gpu, vramGb: 12, hz: 144, cores: 16 }), 32).dlssFrameGenCard;
+    expect(at(GPUS.rtx40)).toBe(true);
+    expect(at(GPUS.rtx30)).toBe(false);
+    expect(at(GPUS.rtx20)).toBe(false);
+    expect(at(GPUS.rdna3)).toBe(false);
+    expect(recommendForHost(null, 32).dlssFrameGenCard).toBe(false);
+  });
+
+  it('AMD, Intel and RTX 30 cards get FSR Frame Generation when the display leaves room', () => {
+    for (const gpu of [GPUS.rdna3, GPUS.arcB, GPUS.rtx30]) {
+      const r = recommendForHost(probe({ gpu, vramGb: 12, hz: 144, cores: 16 }), { ramGb: 32, nvidiaFrameGenFiles: true });
+      expect(r.profile.presentMode, gpu.adapter).toBe('frame_gen_fsr');
+      expect(['fsr', 'dlss_sr'], gpu.adapter).toContain(r.profile.upscalerMode);
+      expect(r.profile.targetFps, gpu.adapter).toBe(70);
+      expect(r.settings['frame-generation'].reason, gpu.adapter).toMatch(/FSR Frame Generation 2x on/);
+      expect(r.settings['target-fps'].reason, gpu.adapter).toContain('the game runs at 70 and Frame Generation shows about 140');
+    }
+  });
+
+  it('frame generation stays off at 60 Hz, with the quality aim, and on the safe profile', () => {
+    const amd60 = recommendForHost(probe({ gpu: GPUS.rdna3, vramGb: 16, hz: 60, cores: 16 }), 32);
+    expect(['frame_gen_dlss_g', 'frame_gen_fsr']).not.toContain(amd60.profile.presentMode);
+    expect(amd60.settings['frame-generation'].reason).toMatch(/^Frame generation: off, because .*under the 60/);
+    const amdQuality = recommendForHost(probe({ gpu: GPUS.rdna3, vramGb: 16, hz: 144, cores: 16 }), { ramGb: 32, bias: 'quality' });
+    expect(['frame_gen_dlss_g', 'frame_gen_fsr']).not.toContain(amdQuality.profile.presentMode);
+    expect(amdQuality.settings['frame-generation'].reason).toMatch(/you asked for quality/);
+    const safe = recommendForHost(null, { nvidiaFrameGenFiles: true });
+    expect(['frame_gen_dlss_g', 'frame_gen_fsr']).not.toContain(safe.profile.presentMode);
+    expect(safe.profile.upscalerMode).toBe('native');
   });
 });

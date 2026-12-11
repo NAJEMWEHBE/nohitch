@@ -33,7 +33,7 @@ export const en = {
   // ── Navigation rail & update check ──────────────────────────────────────
   'nav.ariaLabel': 'Control Deck navigation',
   'nav.deck': 'Control Deck',
-  'nav.setup': 'Guided Setup',
+  'nav.setup': 'Quick Guide',
   'nav.preflight': 'Preflight Health',
   'nav.profiles': 'All Settings',
   'nav.shaders': 'Shader Inspector',
@@ -84,13 +84,13 @@ export const en = {
   'deck.heroCommitBudgetLabel': 'Commit Budget',
   'deck.quickProfileTitle': 'Quick Tuning Profile',
   'deck.quickProfileSubtitle':
-    'Sent to the Runtime at launch: compile workers, target FPS, upscaler, DLSS frame generation and sub-render workers. {notWiredLabel}: presets also change {unwiredLabels}, which the Runtime does not read.',
+    'Sent to the Runtime at launch: compile workers, commit reserve, target FPS, upscaler, DLSS frame generation and sub-render workers. {notWiredLabel}: presets also change {unwiredLabels}, which the Runtime does not read.',
   'deck.detectMyHardware': 'Detect my hardware',
   'deck.allSettings': 'All settings',
   'deck.fixPreflightBlock': 'Fix Preflight Block',
   'deck.launchRuntimeCleanly': 'Launch Runtime cleanly',
   'deck.hwProfileTitle': 'Hardware profile & cross-vendor coverage',
-  'deck.guidedSetup': 'Guided Setup',
+  'deck.guidedSetup': 'Quick Guide',
   'deck.hwVendorNote':
     'The vendor buttons pick the upscaler and present mode sent at launch (DLSS or FSR, and DLSS frame generation). XeSS and DLSS Ray Reconstruction are {notWiredLabel}.',
   'deck.hwSelectorAria': 'Compact hardware selector',
@@ -190,6 +190,17 @@ export const en = {
   'preflight.statusPass': 'pass',
   'preflight.statusCheck': 'check',
   'preflight.statusBlocked': 'blocked',
+  'preflight.statusNotChecked': 'Not checked',
+  'preflight.check.installFolder.label': 'Install Folder Safety',
+  'preflight.check.installFolder.detailUnsafeDefault':
+    'NoHitch is inside a cloud-synced or protected folder. Move it to a plain local path like C:\\Games\\NoHitch.',
+  'preflight.check.installFolder.detailSafePath':
+    'Install folder verified: {path} (outside OneDrive and Program Files).',
+  'preflight.check.installFolder.detailSafeGeneric':
+    'Local install folder verified outside OneDrive and Program Files.',
+  'preflight.check.installFolder.detailUnchecked':
+    'Not checked yet — run the desktop host probe to verify the install folder.',
+  'preflight.check.installFolder.action': 'Move NoHitch to C:\\Games\\NoHitch',
   'preflight.check.hostProbe.label': 'Host OS & Runtime Probe',
   'preflight.check.hostProbe.detailWritable':
     '{os}/{arch} · {cores} logical cores · state folder is writable · GPU D3D12 check runs when Runtime attaches.',
@@ -220,7 +231,7 @@ export const en = {
   'preflight.check.vendorUpscaler.actionUnsentOther': 'Pick FSR to send an upscaler',
   'preflight.check.commitHeadroom.label': 'Windows Commit Budget',
   'preflight.check.commitHeadroom.detail':
-    'Commit reserve {reserveGb} GiB is {notWiredLabel}: the Runtime does not read it. Compile workers {compileWorkers}, sent as LARP_PIPELINE_WORKERS.',
+    'Commit reserve {reserveGb} GiB, sent as LARP_COMMIT_RESERVE_GB. Compile workers {compileWorkers}, sent as LARP_PIPELINE_WORKERS.',
   'preflight.check.flipIsolation.label': 'DXGI Independent Flip',
   'preflight.check.flipIsolation.detailPaused':
     'Graphs pause while the Deck is hidden; it still checks the Runtime once a second.',
@@ -259,8 +270,10 @@ export const en = {
   'profiles.desc.upscaler.dlss_rr': 'DLSS Ray Reconstruction (Not wired yet: no Runtime support, nothing sent)',
   'profiles.desc.upscaler.unknown': 'unknown upscaler (nothing sent)',
   'profiles.desc.frameGen': 'DLSS Frame Generation',
+  'profiles.desc.frameGenFsr': 'FSR Frame Generation',
   'profiles.desc.targetFps': '{fps} FPS target',
   'profiles.desc.compileWorkers': '{count} compile workers',
+  'profiles.desc.commitReserve': '{gb} GB commit reserve',
   'profiles.desc.subrenderWorkers': '{count} sub-render workers',
   'profiles.desc.withPurpose': '{purpose}: {body}.',
   'profiles.hwTargetTitle': 'Hardware target & Tuning Profile',
@@ -275,7 +288,7 @@ export const en = {
   'profiles.coreDialsTitle': 'Core Runtime & Pacing dials',
   'profiles.reversibleLabel': 'Every change is reversible',
   'profiles.wiredSummaryBanner':
-    'Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS Frame Gen, target FPS, sub-render workers and the compile-worker cap. No Runtime support yet: DLSS RR, XeSS, the other present modes, commit reserve, Precision Guard and VRAM shield (saved, not sent).',
+    'Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS or FSR Frame Gen, target FPS, sub-render workers, commit reserve and the compile-worker cap. No Runtime support yet: DLSS RR, XeSS, the other present modes, Precision Guard and VRAM shield (saved, not sent).',
   'profiles.upscalerModeLabel': 'Upscaler Mode',
   'profiles.upscaler.native': 'Native',
   'profiles.upscaler.dlss_sr': 'DLSS SR',
@@ -286,8 +299,10 @@ export const en = {
   'profiles.present.tearing_vrr': 'VRR Tearing (no Runtime support yet)',
   'profiles.present.vsync': 'VSync (no Runtime support yet)',
   'profiles.present.frame_gen_dlss_g': 'DLSS Frame Gen',
+  'profiles.present.frame_gen_fsr': 'FSR Frame Gen',
   'profiles.present.mailbox': 'Mailbox (no Runtime support yet)',
-  'profiles.commitReserveLabel': 'Windows Commit Budget reserve ({gb} GiB)',
+  'profiles.commitReserveLabel': 'Commit reserve ({gb} GB)',
+  'profiles.commitReserveAria': 'Commit reserve',
   'profiles.compileWorkersLabel': 'Pipeline compile workers cap ({count} threads)',
   'profiles.compileWorkersAria': 'Compile workers',
   'profiles.targetFpsLabel': 'Target FPS ({fps} FPS)',
@@ -310,13 +325,13 @@ export const en = {
   'profiles.unsetVarsNote':
     "Not sent, and cleared if set elsewhere (the title's settings file decides): {vars}",
   'profiles.savedUnwiredLabel': 'Saved in this profile — no Runtime support yet (not sent)',
-  'profiles.cacheMaintenanceLabel': 'Cache maintenance (hold 600 ms to confirm)',
+  'profiles.cacheMaintenanceLabel': 'Shader cache (hold 600 ms to clear)',
   'profiles.cacheClearButton': 'Hold to clear derived shader cache',
 
   // ── All-Settings Catalog ────────────────────────────────────────────────
   'settings.catalogTitle': 'Complete All-Settings Catalog (6 groups, hardware-tagged)',
   'settings.catalogSubtitle':
-    'Upscaler quality and DRED are sent to the Runtime at launch. Every other row is saved but has no Runtime support yet.',
+    'Upscaler quality, pipeline pre-warm mode and DRED are sent to the Runtime at launch. Every other row is saved but has no Runtime support yet.',
   'settings.filterGroupAria': 'Filter settings group',
   'settings.searchPlaceholder': 'Search all settings...',
   'settings.searchAria': 'Search all settings',
@@ -329,6 +344,7 @@ export const en = {
   'settings.resetButton': 'Reset',
   'settings.noRuntimeSupportYet': 'No Runtime support yet',
   'settings.wired.upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
+  'settings.wired.shader-prewarm': 'Sent at launch: LARP_PREWARM_MODE',
   'settings.wired.dred-mode': 'Sent at launch: LARP_D3D12_DRED (Always On (Diag) only)',
   'settings.group.all': 'All',
   'settings.group.display': 'Display & Ultrawide/HDR',
@@ -378,11 +394,12 @@ export const en = {
   'settings.item.rt-quality.opt.off': 'Off',
   'settings.item.rt-quality.opt.medium': 'Medium (Compacted)',
   'settings.item.rt-quality.opt.high': 'High (Compacted)',
-  'settings.item.shader-prewarm.name': 'Shader pre-warm & Precision Guard',
-  'settings.item.shader-prewarm.impact': 'Compiles validated DXIL pipelines ahead of play and guards RGB9E5 math.',
-  'settings.item.shader-prewarm.opt.prewarmStrict': 'Pre-warm + Strict',
-  'settings.item.shader-prewarm.opt.backgroundAsync': 'Background Async',
-  'settings.item.shader-prewarm.opt.diagnostic': 'Diagnostic (-Gis)',
+  'settings.item.shader-prewarm.name': 'Pipeline pre-warm mode',
+  'settings.item.shader-prewarm.impact':
+    'Smart Pre-warm compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front and builds the rest gently in the background; Full Pre-warm compiles every pipeline before play; On-Demand skips pre-warming.',
+  'settings.item.shader-prewarm.opt.smart': 'Smart Pre-warm',
+  'settings.item.shader-prewarm.opt.full': 'Full Pre-warm',
+  'settings.item.shader-prewarm.opt.onDemand': 'On-Demand',
   'settings.item.dstorage-stream.name': 'DirectStorage & mip streaming',
   'settings.item.dstorage-stream.impact':
     'Reuses async I/O queues with bounded staging memory to stop traversal stutter.',
@@ -450,6 +467,8 @@ export const en = {
   'autoDetect.setting.frameGeneration': 'Frame generation',
   'autoDetect.setting.targetFps': 'Target FPS',
   'autoDetect.setting.compileWorkers': 'Compile workers',
+  'autoDetect.setting.commitReserve': 'Commit reserve',
+  'autoDetect.setting.prewarmMode': 'Pipeline pre-warm',
   'autoDetect.setting.subrenderWorkers': 'Sub-render workers',
   'autoDetect.setting.dred': 'GPU crash breadcrumbs (DRED)',
   'autoDetect.setting.dredShort': 'DRED',
@@ -459,8 +478,10 @@ export const en = {
   'autoDetect.value.upscalerDlssRr': 'DLSS Ray Reconstruction (not sent)',
   'autoDetect.value.upscalerXess': 'XeSS (not sent)',
   'autoDetect.value.fgOn': 'On (DLSS 2x)',
+  'autoDetect.value.fgOnFsr': 'On (FSR 2x)',
   'autoDetect.value.fgOff': 'Off',
   'autoDetect.value.fps': '{fps} FPS',
+  'autoDetect.value.gb': '{gb} GB',
   'autoDetect.value.on': 'On',
   'autoDetect.value.off': 'Off',
   'autoDetect.forcedReason': 'This {vendor} card cannot run {feature}, so Apply changes it either way.',
@@ -483,6 +504,8 @@ export const en = {
   'autoDetect.summary.gpuUnconfirmedFailure': 'the GPU could not be confirmed',
   'autoDetect.reason.upscalerFallback':
     'Upscaler: Native (off), because GPU detection failed ({failure}), so no vendor upscaler is used on hardware we cannot confirm.',
+  'autoDetect.reason.upscalerDlssWithoutFiles':
+    "Upscaler: FSR, because {gpu} ({arch}) can run DLSS Super Resolution but NVIDIA's DLSS files are not on this PC yet (getting NVIDIA's files switches it to DLSS), and FSR runs on any modern GPU.",
   'autoDetect.reason.upscalerRtxUnknown':
     'Upscaler: DLSS Super Resolution, because {gpu} reports ray tracing tier {dxrTier} or higher, which points to a GeForce RTX card although its generation is not in the name.',
   'autoDetect.reason.upscalerDlss':
@@ -506,15 +529,22 @@ export const en = {
     'Upscaler quality: {quality} (renders at {scale}% scale), because {vram} is under {minVram} GB, so a lower internal resolution saves memory.',
   'autoDetect.reason.fgOn':
     'Frame generation: DLSS Frame Generation {multiplier}x on, because {arch} supports it and the display leaves room for {targetFps} FPS before generation (at least {minBase} is needed).',
+  'autoDetect.reason.fgOnFsr':
+    'Frame generation: FSR Frame Generation {multiplier}x on, because {notDlssWhy}, and the display leaves room for {targetFps} FPS before generation (at least {minBase} is needed).',
   'autoDetect.reason.fgOff': 'Frame generation: off, because {why}; {presentText}.',
   'autoDetect.reason.fgPresentVrr': 'frames are presented with VRR and tearing allowed',
   'autoDetect.reason.fgPresentVsync': 'frames are locked to vsync',
   'autoDetect.reason.fgWhyFallback': 'the GPU is not confirmed',
-  'autoDetect.reason.fgWhyVendor': 'DLSS Frame Generation is NVIDIA-only',
+  'autoDetect.reason.fgWhyNative': 'no upscaler is used and the Runtime generates frames only with one',
+  'autoDetect.reason.fgNotDlssFiles':
+    "NVIDIA's DLSS frame generation files are not on this PC yet (Get NVIDIA frame generation files switches it to DLSS)",
+  'autoDetect.reason.fgWhyVendor': "DLSS Frame Generation is NVIDIA-only while FSR's runs on any card",
   'autoDetect.reason.fgWhyNoDlss': '{arch} cannot run DLSS',
   'autoDetect.reason.fgWhyArchUnknown':
-    'the GPU generation is not in its name and only confirmed RTX 40 or RTX 50 cards get it',
-  'autoDetect.reason.fgWhyArchOld': '{arch} is not RTX 40 or RTX 50 (Frame Generation needs Ada or Blackwell)',
+    'the GPU generation is not in its name and only confirmed RTX 40 or RTX 50 cards get DLSS Frame Generation',
+  'autoDetect.reason.fgWhyArchOld': '{arch} is not RTX 40 or RTX 50 (DLSS Frame Generation needs Ada or Blackwell)',
+  'autoDetect.reason.fgNotDlssRefresh':
+    'DLSS Frame Generation at {multiplier}x leaves too few frames before generation on this display',
   'autoDetect.reason.fgWhyBias': 'you asked for quality, so every frame on screen is a fully rendered one',
   'autoDetect.reason.fgWhyRefresh':
     'the {hz} Hz display allows a {cap} FPS cap, which would leave the game {baseFps} FPS before generation, under the {minBase} it needs',
@@ -542,14 +572,18 @@ export const en = {
     'the smaller of {pct}% of the {coreCount} and all but {keptFree} of them, kept between {min} and {max}',
   'autoDetect.reason.coresDetected': '{cores} logical cores',
   'autoDetect.reason.coresAssumed': '{cores} logical cores assumed (not detected)',
+  'autoDetect.reason.commitReserveLowRam':
+    'Commit reserve: {gb} GB, because {ramWhy}, keeping extra Windows virtual memory free so parallel shader compiles never exhaust the page file.',
+  'autoDetect.reason.commitReserveNormal':
+    'Commit reserve: {gb} GB, because {ram} RAM is above {maxGb} GB, leaving ample virtual memory headroom while keeping Windows responsive.',
+  'autoDetect.reason.prewarmSmart':
+    'Pipeline pre-warm: Smart Pre-warm, because it pre-compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front for fast startup and builds unused permutations gently in the background.',
   'autoDetect.reason.subrender':
     'Sub-render workers: {workers}, the setting for processors with {coresRange} logical cores ({coresNote}).',
   'autoDetect.reason.subrenderDetected': 'this one has {cores}',
   'autoDetect.reason.subrenderAssumed': '{cores} assumed',
   'autoDetect.reason.dred':
     'DRED: off, because its GPU crash breadcrumbs cost a few percent of performance (about {minPct} to {maxPct}%) and are only for diagnosing GPU crashes.',
-  'autoDetect.notWired.commitReserve':
-    'Commit reserve: {gb} GiB kept back for the system (the Runtime has no setting for it yet).',
   'autoDetect.notWired.vramShieldOn':
     'VRAM Budget Shield: on, {mib} MiB of video memory kept free (not wired to the Runtime yet).',
   'autoDetect.notWired.vramShieldOff':
@@ -756,6 +790,14 @@ export const en = {
     'Upscaler quality {quality} has no Runtime scale; LARP_UPSCALER_SCALE not sent.',
   'backend.warnFrameGenNeedsUpscaler':
     'DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.',
+  'backend.warnFrameGenNeedsUpscalerFsr':
+    'FSR Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.',
+  'backend.warnPrewarmModeInvalid':
+    'Pre-warm mode {mode} is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent.',
+  'backend.warnCommitReserveHeld':
+    'Commit reserve {value} GiB: the Runtime takes 1 to {max} GiB, held to {held}.',
+  'backend.warnCommitReserveNotWhole':
+    'Commit reserve {value} is not a whole number; LARP_COMMIT_RESERVE_GB not sent.',
   'backend.warnUnknownPresentMode': 'Present mode {mode} is not one the Deck knows; nothing sent for it.',
   'backend.warnSubrenderWorkersInvalid':
     "Sub-render workers {value}: the Runtime takes {built} (the title's own) or {next} to {max}; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the title's build allows.",
@@ -826,4 +868,258 @@ export const en = {
   'controls.key.MOUSE5': 'Mouse side button 2',
   'controls.key.WHEELUP': 'Wheel up',
   'controls.key.WHEELDOWN': 'Wheel down',
+
+  // ── NVIDIA Streamline / DLSS files ──────────────────────────────────────
+  'nvidiaFiles.ariaLabel': "NVIDIA's files",
+  'nvidiaFiles.buttonFg': 'Get NVIDIA frame generation files',
+  'nvidiaFiles.buttonUpscaler': 'Get NVIDIA DLSS upscaler files',
+  'nvidiaFiles.readyFg':
+    "NVIDIA's files are ready (Streamline {version}): DLSS Frame Generation and the DLSS upscaler can run on this card.",
+  'nvidiaFiles.missingFg':
+    "DLSS Frame Generation and the DLSS upscaler need NVIDIA's files, which NoHitch may not ship: the Deck can download them from NVIDIA's own release (Streamline {version}, {size}, under NVIDIA's licence). Until then, FSR upscales and FSR Frame Generation is used.",
+  'nvidiaFiles.readyUpscalerOnly':
+    "NVIDIA's files are ready (Streamline {version}): the DLSS upscaler can run on this card. DLSS Frame Generation needs an RTX 40 or 50 card, so any frame generation here is FSR's.",
+  'nvidiaFiles.missingUpscalerOnly':
+    "On this card NVIDIA's files bring the DLSS upscaler only: DLSS Frame Generation needs an RTX 40 or 50 card, so any frame generation here stays FSR's. The Deck can download the files from NVIDIA's own release (Streamline {version}, {size}, under NVIDIA's licence). Until then, FSR upscales.",
+  'nvidiaFiles.confirmBeforeLink':
+    "Download {size} from NVIDIA's own GitHub release (Streamline {version})? The files come under ",
+  'nvidiaFiles.confirmLicenceLink': "NVIDIA's licence",
+  'nvidiaFiles.confirmAfterLink': ', are checked against a pinned SHA-256, and stay on this PC.',
+  'nvidiaFiles.downloadButton': 'Download {size}',
+  'nvidiaFiles.cancelButton': 'Cancel',
+  'nvidiaFiles.downloading': 'Downloading {size} from NVIDIA…',
+  'nvidiaFiles.installError': "NVIDIA's files were not installed: {error}",
+
+  // ── Performance Overlay ─────────────────────────────────────────────────
+  'overlay.title': 'Performance overlay',
+  'overlay.subtitle':
+    'Drawn in game by the Runtime, into the frame itself, so it also appears in screenshots and recordings. A launch sends only what differs from the Runtime defaults (FPS, top left, automatic size), and never over a value you set yourself.',
+  'overlay.level': 'Level at start',
+  'overlay.levelStart': 'The game starts on this level. Right Shift + F11 changes it in game, for that session only.',
+  'overlay.level.off': 'Off',
+  'overlay.level.fps': 'FPS',
+  'overlay.level.simple': 'Simple',
+  'overlay.level.detailed': 'Detailed',
+  'overlay.level.custom': 'Custom',
+  'overlay.levelHint.off': 'Hidden when the game starts.',
+  'overlay.levelHint.fps':
+    'One number, coloured against your target FPS. With frame generation on, it shows the shown and the base FPS.',
+  'overlay.levelHint.simple': 'FPS, frame time, 1% low, and shader building while it runs.',
+  'overlay.levelHint.detailed':
+    'Simple plus the frame-time graph, CPU and GPU time, draws, pipelines, the last stall, video memory, upscaler, frame generation and the overlay cost.',
+  'overlay.levelHint.custom':
+    'Only the lines you tick below. In game, Right Shift + F11 then steps Off, FPS, Simple, Detailed, Custom.',
+  'overlay.items': 'Custom lines',
+  'overlay.itemsHint': 'At least one line stays ticked.',
+  'overlay.item.fps': 'FPS',
+  'overlay.item.frametime': 'Frame time',
+  'overlay.item.low1': '1% low FPS',
+  'overlay.item.shaders': 'Shader building',
+  'overlay.item.shaders.onlyWhile': 'shown only while shaders build',
+  'overlay.item.graph': 'Frame-time graph',
+  'overlay.item.cpu': 'CPU prepare and submit time',
+  'overlay.item.gpu': 'GPU time',
+  'overlay.item.draws': 'Draws per frame',
+  'overlay.item.pipelines': 'Pipelines made, waiting, dropped',
+  'overlay.item.stall': 'Last stall and its cause',
+  'overlay.item.vram': 'Video memory used and budget',
+  'overlay.item.upscaler': 'Upscaler and render size',
+  'overlay.item.framegen': 'Frame generation',
+  'overlay.item.cost': 'Overlay cost',
+  'overlay.onlyWhileNote': '{line}: {note}.',
+  'overlay.position': 'Corner',
+  'overlay.position.top-left': 'Top left',
+  'overlay.position.top-right': 'Top right',
+  'overlay.position.bottom-left': 'Bottom left',
+  'overlay.position.bottom-right': 'Bottom right',
+  'overlay.size': 'Size',
+  'overlay.size.auto': 'Auto',
+  'overlay.size.percent': '{n}%',
+  'overlay.sizeHint':
+    'Auto picks a size from the height the game is shown at on your screen, so a 4K game in a 1440p window gets the 1440p size. 125% is drawn as 150%: the Runtime draws its text in whole pixels only.',
+  'overlay.keys': "Hotkeys (the Runtime's own)",
+  'overlay.keysText': 'Right Shift + F12: show or hide · Right Shift + F11: next level',
+  'overlay.keysClash': "Steam's screenshot key is F12 by default, so Steam may save a screenshot as well.",
+  'overlay.preview': 'Preview · sample figures',
+  'overlay.previewHint': 'Not live data. The Runtime draws the same lines, labels and colours in game.',
+  'overlay.previewScale': 'Size {size}. Auto is shown at 100%.',
+  'overlay.previewOff': 'Overlay off: nothing drawn in game.',
+  'overlay.fpsRule': 'FPS colour: green at {target} or more, amber below, red under {half}.',
+  'overlay.sent': 'Sent at launch: {vars}',
+  'overlay.sentNone': 'Sent at launch: nothing (the Runtime defaults).',
+  'overlay.openAll': 'Corner, size and preview',
+
+  // ── Shader Pre-compile Control ──────────────────────────────────────────
+  'prewarm.ariaLabel': 'Shader pre-compile',
+  'prewarm.progressAria': 'Shader pre-compile progress',
+  'prewarm.headingRunning': 'Pre-compiling shaders',
+  'prewarm.stopping': 'Stopping…',
+  'prewarm.stopShort': 'Stop',
+  'prewarm.stopFull': 'Stop (keeps finished shaders)',
+  'prewarm.allCompiledButton': 'All known shaders compiled',
+  'prewarm.startButton': 'Pre-compile remaining shaders',
+  'prewarm.startButtonWithLeft': 'Pre-compile remaining shaders ({count} left)',
+  'prewarm.desktopOnlyNote': 'Pre-compiling shaders works only in the NoHitch Control Deck desktop app.',
+  'prewarm.reasonGameRunning': 'Close the running game before pre-compiling shaders.',
+  'prewarm.reasonAlreadyRunning': 'A pre-compile is already running.',
+  'prewarm.reasonAllDone': 'All known shaders are already compiled.',
+  'prewarm.summaryStopping': 'Stopping — finishing the shaders already in progress…',
+  'prewarm.summaryStarting': 'Starting the shader pre-compile…',
+  'prewarm.summaryCompiling': 'Compiling {stage} shaders: {done} / {run}{rate}',
+  'prewarm.stage.compute': 'compute',
+  'prewarm.stage.graphics': 'graphics',
+  'prewarm.summaryErrorWithMessage': 'Pre-compile failed: {message}',
+  'prewarm.summaryError': 'Pre-compile failed.',
+  'prewarm.summaryNoneKnown': 'No known shaders to compile yet.',
+  'prewarm.summaryAllDone': 'All {total} known shaders compiled',
+  'prewarm.summaryStoppedSaved': 'Stopped — completed shaders are saved.',
+  'prewarm.summaryRemainingSingular': '{count} shader remaining',
+  'prewarm.summaryRemainingPlural': '{count} shaders remaining',
+  'prewarm.summaryComputeSuffix': ' ({count} compute)',
+  'prewarm.summaryFailedSuffix': ' · {count} failed to compile',
+
+  // ── Quick Guide ─────────────────────────────────────────────────────────
+  'quickGuide.pageTitle': 'Quick Guide',
+  'quickGuide.pageSubtitle':
+    'Five-step setup covering folder safety, live GPU Auto-Detect, clean-room title selection, Preflight lights, and deck modes.',
+  'quickGuide.eyebrow': 'NOHITCH QUICK GUIDE',
+  'quickGuide.stepOf': 'Step {step} of {total}',
+  'quickGuide.closeAria': 'Close Quick Guide',
+  'quickGuide.stepsAria': 'Quick Guide steps',
+  'quickGuide.upscaler.dlss_sr': 'DLSS Super Resolution',
+  'quickGuide.upscaler.dlss_rr': 'DLSS Ray Reconstruction',
+  'quickGuide.upscaler.fsr': 'AMD FSR',
+  'quickGuide.upscaler.native': 'Native',
+  'quickGuide.upscaler.xess': 'XeSS',
+  'quickGuide.upscaler.unknown': 'Unknown',
+  'quickGuide.step.folder.title': 'Safe folder',
+  'quickGuide.step.folder.headline': 'Keep NoHitch in a plain local folder',
+  'quickGuide.step.folder.summary':
+    'Extract NoHitch to a short local path like C:\\Games\\NoHitch. Stay outside OneDrive and Program Files so cloud sync and Windows permissions never block cache writes.',
+  'quickGuide.step.folder.bullet1': 'Recommended folder: C:\\Games\\NoHitch on a local drive.',
+  'quickGuide.step.folder.bullet2': 'Avoid OneDrive folders — cloud sync can lock shader cache files during play.',
+  'quickGuide.step.folder.bullet3': 'Avoid Program Files — Windows write restrictions can block logs and updates.',
+  'quickGuide.step.gpu.title': 'Detect your GPU',
+  'quickGuide.step.gpu.headline': 'Match launch settings to your hardware',
+  'quickGuide.step.gpu.summary':
+    'Run live hardware detection to inspect your graphics card, VRAM, system RAM, and monitor refresh rate, then apply balanced settings in one click.',
+  'quickGuide.step.gpu.bullet1': 'Reads GPU vendor, VRAM, CPU cores, RAM, and display refresh rate via DXGI.',
+  'quickGuide.step.gpu.bullet2': 'One-click apply runs the balanced Auto-Detect setup sheet for your PC.',
+  'quickGuide.step.gpu.bullet3': 'Open All Settings anytime to review or override individual launch values.',
+  'quickGuide.step.title.title': 'Pick your game .exe',
+  'quickGuide.step.title.headline': 'Point NoHitch at your own legal title',
+  'quickGuide.step.title.summary':
+    'NoHitch is strictly clean-room: no account login, and no game files or keys are included. Select your own legal title executable such as C:\\Games\\MyTitle\\title.exe.',
+  'quickGuide.step.title.bullet1': 'Local-only workflow — zero sign-ins and zero bundled game assets.',
+  'quickGuide.step.title.bullet2': 'Your selected path is stored locally on this PC for quick relaunches.',
+  'quickGuide.step.title.bullet3': 'Switch executables anytime from the top Runtime launcher bar.',
+  'quickGuide.step.preflight.title': 'Preflight lights',
+  'quickGuide.step.preflight.headline': 'Read launch readiness in one glance',
+  'quickGuide.step.preflight.summary':
+    'Preflight verifies folder safety, shader precision guards, GPU vendor match, and cache isolation before the Runtime starts.',
+  'quickGuide.step.preflight.bullet1': 'Green READY: every check is clear and launch is ready.',
+  'quickGuide.step.preflight.bullet2': 'Amber CHECK: launch works, with an advisory worth reviewing.',
+  'quickGuide.step.preflight.bullet3': 'Red BLOCKED: launch pauses until the highlighted issue is resolved.',
+  'quickGuide.step.modes.title': 'Play vs Tune',
+  'quickGuide.step.modes.headline': 'Switch cleanly between gaming and pit-wall tuning',
+  'quickGuide.step.modes.summary':
+    'Use Compact Play (Ctrl+1) for everyday launches, or open Pit-Wall Bay (Ctrl+2) for live frametime telemetry and stall diagnostics. Animations pause while hidden or gaming.',
+  'quickGuide.step.modes.bullet1': 'Compact Play (Ctrl+1): streamlined launcher, quick profile switches, and preflight status.',
+  'quickGuide.step.modes.bullet2': 'Pit-Wall Bay (Ctrl+2): live oscilloscope, 1% / 0.1% lows, VRAM, and commit budget.',
+  'quickGuide.step.modes.bullet3': 'Hit a snag on Windows? Expand Stuck? Quick fixes below.',
+  'quickGuide.folder.badgeSafe': 'SAFE FOLDER',
+  'quickGuide.folder.badgeWarning': 'ACTION NEEDED',
+  'quickGuide.folder.badgePreview': 'DESKTOP CHECK',
+  'quickGuide.folder.previewHeadline': 'Live folder check runs in the desktop app',
+  'quickGuide.folder.previewDetail':
+    'Click Check my folder in the Windows desktop app to verify that NoHitch sits outside OneDrive, Program Files, and Windows system folders.',
+  'quickGuide.folder.previewChecked': 'Preview mode — live folder inspection runs inside the Windows desktop app.',
+  'quickGuide.folder.safeHeadline': 'Safe local folder confirmed',
+  'quickGuide.folder.safeDetailPath': 'Running from {path}, outside OneDrive and Program Files.',
+  'quickGuide.folder.safeDetailGeneric': 'Install folder is outside OneDrive and Program Files.',
+  'quickGuide.folder.warningHeadline': 'Move NoHitch to a plain local folder',
+  'quickGuide.folder.warningDetailDefault':
+    'Move NoHitch out of cloud-synced or protected system folders into C:\\Games\\NoHitch.',
+  'quickGuide.folder.checking': 'Checking folder…',
+  'quickGuide.folder.checkButton': 'Check my folder',
+  'quickGuide.gpu.labelGpu': 'GPU',
+  'quickGuide.gpu.labelVram': 'VRAM',
+  'quickGuide.gpu.labelRam': 'System RAM',
+  'quickGuide.gpu.labelDisplay': 'Display',
+  'quickGuide.gpu.notReported': 'GPU not reported',
+  'quickGuide.gpu.vramValue': '{gb} GB VRAM',
+  'quickGuide.gpu.vramUnknown': 'VRAM unknown',
+  'quickGuide.gpu.ramValue': '{gb} GB RAM',
+  'quickGuide.gpu.ramUnknown': 'RAM unknown',
+  'quickGuide.gpu.displayValue': '{hz} Hz display',
+  'quickGuide.gpu.displayUnknown': 'Refresh unknown',
+  'quickGuide.gpu.previewChecked':
+    'Preview mode — live DXGI hardware probing runs in the Windows desktop app. Safe fallback values are shown below.',
+  'quickGuide.gpu.clickPrompt': 'Click Detect my hardware to read your GPU, VRAM, RAM, and display refresh rate.',
+  'quickGuide.gpu.willUpdate': 'Apply will update these balanced settings:',
+  'quickGuide.gpu.untouchedVrr':
+    'Untouched here ({labels}): confirm G-SYNC / FreeSync in All Settings to review or apply them.',
+  'quickGuide.gpu.untouchedGeneric': 'Untouched here ({labels}): review in All Settings.',
+  'quickGuide.gpu.allMatch': 'All balanced settings already match your hardware.',
+  'quickGuide.gpu.remainingVrr':
+    'Remaining settings untouched here: {labels}. Open All Settings to confirm G-SYNC / FreeSync and review or apply them.',
+  'quickGuide.gpu.remainingGeneric':
+    'Remaining settings untouched here: {labels}. Open All Settings to review or apply them.',
+  'quickGuide.gpu.detecting': 'Detecting…',
+  'quickGuide.gpu.detectAgain': 'Detect again',
+  'quickGuide.gpu.detectButton': 'Detect my hardware',
+  'quickGuide.gpu.applyAlreadyMatch': 'Settings already match',
+  'quickGuide.gpu.applyReviewRemaining': 'Review remaining in All Settings',
+  'quickGuide.gpu.applyButton': 'Apply recommended settings',
+  'quickGuide.gpu.openAllSettings': 'Open All Settings',
+  'quickGuide.title.badgeSet': 'TITLE SET',
+  'quickGuide.title.badgeEmpty': 'CLEAN-ROOM',
+  'quickGuide.title.headSet': 'Ready to launch your selected title',
+  'quickGuide.title.headEmpty': 'No title .exe selected yet',
+  'quickGuide.title.examplePath': 'Example: C:\\Games\\MyTitle\\title.exe',
+  'quickGuide.title.savedFeedback': 'Saved title path: {path}',
+  'quickGuide.title.previewFeedback': 'Preview mode — picking a title .exe runs in the NoHitch desktop app.',
+  'quickGuide.title.changeButton': 'Change title .exe…',
+  'quickGuide.title.pickButton': 'Pick title .exe…',
+  'quickGuide.preflight.clearCount': '{count} clear',
+  'quickGuide.preflight.checkCount': '{count} check',
+  'quickGuide.preflight.blockedCount': '{count} blocked',
+  'quickGuide.preflight.checkedFeedback':
+    'Preflight checked — verdict {verdict} ({pass} clear, {check} check, {blocked} blocked).',
+  'quickGuide.preflight.previewFeedback':
+    'Preview mode — desktop host checks run only in the NoHitch Control Deck desktop app.',
+  'quickGuide.preflight.checkingButton': 'Checking Preflight…',
+  'quickGuide.preflight.runButton': 'Run Preflight check',
+  'quickGuide.preflight.inspectButton': 'Inspect Preflight Health',
+  'quickGuide.modes.openCompact': 'Open Compact Play',
+  'quickGuide.modes.openPitwall': 'Open Pit-Wall Bay',
+  'quickGuide.fixes.hideButton': 'Hide Quick fixes',
+  'quickGuide.fixes.showButton': 'Stuck? Quick fixes',
+  'quickGuide.fixes.heading': 'COMMON WINDOWS FIXES',
+  'quickGuide.fixes.closeButton': 'Close fixes',
+  'quickGuide.fix.smartscreen.title': 'Windows SmartScreen pop-up',
+  'quickGuide.fix.smartscreen.symptom': '"Windows protected your PC" blocks the first launch.',
+  'quickGuide.fix.smartscreen.fix':
+    'Click More info, confirm the build came from the official NoHitch release, then choose Run anyway.',
+  'quickGuide.fix.folder-access.title': 'OneDrive or Program Files access denied',
+  'quickGuide.fix.folder-access.symptom': 'Settings fail to save or shader cache writes report permission errors.',
+  'quickGuide.fix.folder-access.fix':
+    'Close NoHitch and move the full folder out of OneDrive or Program Files into C:\\Games\\NoHitch.',
+  'quickGuide.fix.vcruntime.title': 'Missing VCRUNTIME140.dll',
+  'quickGuide.fix.vcruntime.symptom': 'Windows reports VCRUNTIME140.dll or MSVCP140.dll was not found.',
+  'quickGuide.fix.vcruntime.fix':
+    'Install the official Microsoft Visual C++ 2015-2022 Redistributable (x64) and relaunch NoHitch.',
+  'quickGuide.fix.blocked-zip.title': 'Blocked ZIP files after download',
+  'quickGuide.fix.blocked-zip.symptom': 'Extracted executables or DLLs fail to start or silently close.',
+  'quickGuide.fix.blocked-zip.fix':
+    'Right-click the downloaded .zip file, open Properties, tick Unblock, click Apply, and extract again into C:\\Games\\NoHitch.',
+  'quickGuide.fix.overlay-conflicts.title': 'Extra overlay conflicts',
+  'quickGuide.fix.overlay-conflicts.symptom': 'Unexpected frame spikes, black screen, or hook clashes at startup.',
+  'quickGuide.fix.overlay-conflicts.fix':
+    'Temporarily turn off third-party FPS counters, capture overlays, or tuning hooks while testing NoHitch.',
+  'quickGuide.nav.back': 'Back',
+  'quickGuide.nav.skip': 'Skip',
+  'quickGuide.nav.skipToCompact': 'Skip to Compact Play',
+  'quickGuide.nav.next': 'Next',
+  'quickGuide.nav.startCompact': 'Start in Compact Play',
 } as const;

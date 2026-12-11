@@ -45,11 +45,15 @@ export type AutoDetectVendor = HardwareVendor | 'unknown';
 
 export const UPSCALER_QUALITY_OPTIONS = ['Native AA', 'Quality', 'Balanced', 'Performance'] as const;
 export type UpscalerQuality = (typeof UPSCALER_QUALITY_OPTIONS)[number];
+export const PREWARM_MODE_OPTIONS = ['Smart Pre-warm', 'Full Pre-warm', 'On-Demand'] as const;
+export type PrewarmModeOption = (typeof PREWARM_MODE_OPTIONS)[number];
 
 export type AutoDetectBias = 'performance' | 'balanced' | 'quality';
 export type VrrAnswer = 'yes' | 'no' | 'unsure';
 export type AutoDetectSettingId =
   | 'compile-workers'
+  | 'commit-reserve'
+  | 'prewarm-mode'
   | 'target-fps'
   | 'upscaler'
   | 'upscaler-quality'
@@ -62,8 +66,17 @@ export interface AutoDetectOptions {
   ramGb?: number;
   bias?: AutoDetectBias;
   vrr?: VrrAnswer;
+  /**
+   * NVIDIA's frame generation files are in place (the backend's `nvidia_frame_gen_status`).
+   * Without them an RTX card gets the FSR upscaler instead of DLSS (the DLSS model is one of
+   * the files), and an RTX 40 or 50 card FSR's frame generation instead of DLSS's.
+   */
+  nvidiaFrameGenFiles?: boolean;
   t?: TranslateFn;
 }
+
+/** FSR generates one picture to each of the title's frames (2x). */
+const FSR_MULTIPLIER = 2;
 
 /** One reason line per setting, always in this order, each starting "<label>: ". */
 export const AUTO_DETECT_REASON_LABELS = [
@@ -72,6 +85,8 @@ export const AUTO_DETECT_REASON_LABELS = [
   'Frame generation',
   'Target FPS',
   'Compile workers',
+  'Commit reserve',
+  'Pipeline pre-warm',
   'Sub-render workers',
   'DRED',
 ] as const;
@@ -83,15 +98,22 @@ const REASON_ORDER: readonly AutoDetectSettingId[] = [
   'frame-generation',
   'target-fps',
   'compile-workers',
+  'commit-reserve',
+  'prewarm-mode',
   'subrender-workers',
   'dred',
 ];
 
 export interface AutoDetectResult {
   vendor: AutoDetectVendor;
+  /**
+   * The card can run DLSS Frame Generation (an NVIDIA RTX 40 or 50). NVIDIA's files bring
+   * it DLSS frame generation and the DLSS upscaler; an older RTX card gains the upscaler only.
+   */
+  dlssFrameGenCard: boolean;
   hardwareSummary: string;
   profile: TuningProfile;
-  overrides: { 'upscaler-quality': UpscalerQuality; 'dred-mode': 'Off' };
+  overrides: { 'upscaler-quality': UpscalerQuality; 'shader-prewarm': PrewarmModeOption; 'dred-mode': 'Off' };
   settings: Record<AutoDetectSettingId, { reason: string; certainty: Certainty }>;
   /** The settings' reasons, in AUTO_DETECT_REASON_LABELS order. */
   reasons: string[];
@@ -101,6 +123,7 @@ export interface AutoDetectResult {
 /** Settings ranges the Runtime accepts. */
 export const RUNTIME_RANGES = {
   compileWorkers: { min: 1, max: 24 },
+  commitReserveGb: { min: 1, max: 32 },
   targetFps: { min: 1, max: 1000 },
   subrenderWorkers: { min: 5, max: 8 },
 } as const;
@@ -198,15 +221,38 @@ export function recommendForHost(
 
   // ---- Wired settings ----
   const vendor: AutoDetectVendor = fallback ? 'unknown' : (VENDOR_KEY[t.vendor] ?? 'unknown');
-  const upscalerMode = fallback ? 'native' : mapUpscaler(t);
+  const nvidiaFiles = opts.nvidiaFrameGenFiles === true;
+  const tunedUpscaler = fallback ? 'native' : mapUpscaler(t);
+  // DLSS needs NVIDIA's DLSS model, which comes with NVIDIA's files. Without it the Runtime
+  // keeps the title's own upscaler, and frame generation needs the layer's upscaler on: FSR.
+  const dlssWithoutFiles = tunedUpscaler === 'dlss_sr' && !nvidiaFiles;
+  const upscalerMode: TuningProfile['upscalerMode'] = dlssWithoutFiles ? 'fsr' : tunedUpscaler;
   const quality: UpscalerQuality = upscalerMode === 'native' ? 'Native AA' : t.upscalerQuality;
-  const frameGen = t.frameGenEnabled && vendor === 'nvidia-rtx' && upscalerMode !== 'native';
-  const presentMode: TuningProfile['presentMode'] = frameGen
+  // Frame generation: DLSS's on an RTX 40 or 50 card once NVIDIA's files are here, FSR's
+  // everywhere else; both need an upscaler on, no quality aim, and a frame rate before
+  // generation of at least the minimum. The tuner's own verdict is for DLSS's.
+  const dlssCard = t.frameGenEnabled && vendor === 'nvidia-rtx';
+  // The card itself can run DLSS Frame Generation (an RTX 40 or 50), whatever the display.
+  const dlssFrameGenCard = !fallback && vendor === 'nvidia-rtx'
+    && !['vendor', 'no-dlss', 'arch'].includes(t.frameGenBlock ?? '');
+  const fsrBase = Math.floor(t.outputFpsCap / FSR_MULTIPLIER);
+  let generator: 'dlss' | 'fsr' | null = null;
+  if (!fallback && upscalerMode !== 'native' && t.bias !== 'quality') {
+    if (dlssCard && nvidiaFiles) generator = 'dlss';
+    else if (fsrBase >= T.frameGenMinBaseFps) generator = 'fsr';
+  }
+  const frameGen = generator !== null;
+  const presentMode: TuningProfile['presentMode'] = generator === 'dlss'
     ? 'frame_gen_dlss_g'
-    : !fallback && t.presentMode === 'vrr-tearing-qpc' ? 'tearing_vrr' : 'vsync';
-  const targetFps = clampInt(t.targetFps, RUNTIME_RANGES.targetFps.min, RUNTIME_RANGES.targetFps.max);
+    : generator === 'fsr'
+      ? 'frame_gen_fsr'
+      : !fallback && t.presentMode === 'vrr-tearing-qpc' ? 'tearing_vrr' : 'vsync';
+  // The title's own rate: before generation when frames are generated, else the cap.
+  const tunedFps = generator === 'dlss' ? t.targetFps : generator === 'fsr' ? fsrBase : t.outputFpsCap;
+  const targetFps = clampInt(tunedFps, RUNTIME_RANGES.targetFps.min, RUNTIME_RANGES.targetFps.max);
   const targetFrameMs = Math.round((1000 / targetFps) * 100) / 100;
   const compileWorkersCap = clampInt(t.compileWorkersCap, RUNTIME_RANGES.compileWorkers.min, RUNTIME_RANGES.compileWorkers.max);
+  const commitReserveGb = clampInt(t.commitReserveGb, RUNTIME_RANGES.commitReserveGb.min, RUNTIME_RANGES.commitReserveGb.max);
   const subrenderWorkers = clampInt(t.subrenderWorkers, RUNTIME_RANGES.subrenderWorkers.min, RUNTIME_RANGES.subrenderWorkers.max);
 
   // ---- Summary ----
@@ -240,6 +286,8 @@ export function recommendForHost(
   let upscalerReason: string;
   if (fallback) {
     upscalerReason = tr('autoDetect.reason.upscalerFallback', { failure });
+  } else if (dlssWithoutFiles) {
+    upscalerReason = tr('autoDetect.reason.upscalerDlssWithoutFiles', { gpu: gpuName, arch: t.archLabel });
   } else if (upscalerMode === 'dlss_sr' && t.arch === 'rtx-unknown') {
     upscalerReason = tr('autoDetect.reason.upscalerRtxUnknown', { gpu: gpuName, dxrTier: T.dxrTierRtClass });
   } else if (upscalerMode === 'dlss_sr') {
@@ -276,45 +324,56 @@ export function recommendForHost(
     qualityReason = tr('autoDetect.reason.qualityLowVram', { quality, scale: scalePct, vram: vramText, minVram });
   }
 
-  const multiplier = T.frameGenMultiplier;
+  const multiplier = generator === 'dlss' ? T.frameGenMultiplier : FSR_MULTIPLIER;
   const minBase = T.frameGenMinBaseFps;
   const presentText = presentMode === 'tearing_vrr'
     ? tr('autoDetect.reason.fgPresentVrr')
     : tr('autoDetect.reason.fgPresentVsync');
+  // Why frame generation is off.
   let frameGenWhy: string;
-  switch (t.frameGenBlock) {
-    case null:
-      frameGenWhy = '';
-      break;
-    case 'fallback':
-      frameGenWhy = tr('autoDetect.reason.fgWhyFallback');
-      break;
-    case 'vendor':
-      frameGenWhy = tr('autoDetect.reason.fgWhyVendor');
-      break;
-    case 'no-dlss':
-      frameGenWhy = tr('autoDetect.reason.fgWhyNoDlss', { arch: t.archLabel });
-      break;
-    case 'arch':
-      frameGenWhy = t.arch === 'rtx-unknown'
-        ? tr('autoDetect.reason.fgWhyArchUnknown')
-        : tr('autoDetect.reason.fgWhyArchOld', { arch: t.archLabel });
-      break;
-    case 'bias':
-      frameGenWhy = tr('autoDetect.reason.fgWhyBias');
-      break;
-    case 'refresh':
-      frameGenWhy = tr('autoDetect.reason.fgWhyRefresh', {
-        hz,
-        cap: t.outputFpsCap,
-        baseFps: Math.floor(t.outputFpsCap / multiplier),
-        minBase,
-      });
-      break;
+  if (fallback) {
+    frameGenWhy = tr('autoDetect.reason.fgWhyFallback');
+  } else if (upscalerMode === 'native') {
+    frameGenWhy = tr('autoDetect.reason.fgWhyNative');
+  } else if (t.bias === 'quality') {
+    frameGenWhy = tr('autoDetect.reason.fgWhyBias');
+  } else {
+    frameGenWhy = tr('autoDetect.reason.fgWhyRefresh', {
+      hz,
+      cap: t.outputFpsCap,
+      baseFps: fsrBase,
+      minBase,
+    });
   }
-  const frameGenReason = frameGen
-    ? tr('autoDetect.reason.fgOn', { multiplier, arch: t.archLabel, targetFps, minBase })
-    : tr('autoDetect.reason.fgOff', { why: frameGenWhy, presentText });
+  // Why FSR's frame generation rather than DLSS's.
+  let notDlssWhy: string;
+  if (dlssCard) {
+    notDlssWhy = tr('autoDetect.reason.fgNotDlssFiles');
+  } else {
+    switch (t.frameGenBlock) {
+      case 'vendor':
+        notDlssWhy = tr('autoDetect.reason.fgWhyVendor');
+        break;
+      case 'no-dlss':
+        notDlssWhy = tr('autoDetect.reason.fgWhyNoDlss', { arch: t.archLabel });
+        break;
+      case 'arch':
+        notDlssWhy = t.arch === 'rtx-unknown'
+          ? tr('autoDetect.reason.fgWhyArchUnknown')
+          : tr('autoDetect.reason.fgWhyArchOld', { arch: t.archLabel });
+        break;
+      default:
+        notDlssWhy = tr('autoDetect.reason.fgNotDlssRefresh', { multiplier: T.frameGenMultiplier });
+    }
+  }
+  let frameGenReason: string;
+  if (generator === 'dlss') {
+    frameGenReason = tr('autoDetect.reason.fgOn', { multiplier, arch: t.archLabel, targetFps, minBase });
+  } else if (generator === 'fsr') {
+    frameGenReason = tr('autoDetect.reason.fgOnFsr', { multiplier, notDlssWhy, targetFps, minBase });
+  } else {
+    frameGenReason = tr('autoDetect.reason.fgOff', { why: frameGenWhy, presentText });
+  }
 
   const display = rawHz !== undefined && Math.round(rawHz) === hz
     ? tr('autoDetect.reason.displayExact', { hz })
@@ -388,6 +447,22 @@ export function recommendForHost(
     });
   }
 
+  let commitReserveReason: string;
+  if (t.lowCommitSafeCompile) {
+    const ramWhy = ram !== undefined
+      ? tr('autoDetect.reason.compileRamBelow', { ram: fmtRam(ram), maxGb: T.lowRamMaxGb })
+      : tr('autoDetect.reason.compileRamAssumed', { defaultGb: DEFAULTS.ramGb });
+    commitReserveReason = tr('autoDetect.reason.commitReserveLowRam', { gb: commitReserveGb, ramWhy });
+  } else {
+    commitReserveReason = tr('autoDetect.reason.commitReserveNormal', {
+      gb: commitReserveGb,
+      ram: fmtRam(ram ?? DEFAULTS.ramGb),
+      maxGb: T.lowRamMaxGb,
+    });
+  }
+
+  const prewarmReason = tr('autoDetect.reason.prewarmSmart');
+
   const isEnglish = tr('language.label') === 'Language';
   const coresRange = isEnglish
     ? t.subrenderCoresText
@@ -414,16 +489,18 @@ export function recommendForHost(
   const settings: AutoDetectResult['settings'] = {
     upscaler: { reason: upscalerReason, certainty: t.certainty.upscaler },
     'upscaler-quality': { reason: qualityReason, certainty: t.certainty.upscalerQuality },
-    'frame-generation': { reason: frameGenReason, certainty: t.certainty.frameGeneration },
-    'target-fps': { reason: fpsReason, certainty: t.certainty.targetFps },
+    // Only the safe profile settles frame generation; otherwise the display and the aim decide.
+    'frame-generation': { reason: frameGenReason, certainty: fallback ? 'certain' : 'estimate' },
+    'target-fps': { reason: fpsReason, certainty: frameGen ? 'estimate' : t.certainty.targetFps },
     'compile-workers': { reason: compileReason, certainty: t.certainty.compileWorkers },
+    'commit-reserve': { reason: commitReserveReason, certainty: t.certainty.commitReserve },
+    'prewarm-mode': { reason: prewarmReason, certainty: t.certainty.prewarmMode },
     'subrender-workers': { reason: subrenderReason, certainty: t.certainty.subrenderWorkers },
     dred: { reason: dredReason, certainty: t.certainty.dred },
   };
 
   // ---- Tuner advice the Runtime cannot use yet ----
   const notWired: string[] = [
-    tr('autoDetect.notWired.commitReserve', { gb: t.commitReserveGb }),
     t.vramShieldEnabled
       ? tr('autoDetect.notWired.vramShieldOn', { mib: t.vramShieldMiB })
       : tr('autoDetect.notWired.vramShieldOff'),
@@ -432,7 +509,7 @@ export function recommendForHost(
     notWired.push(tr('autoDetect.notWired.lowCommitUma'));
   }
   notWired.push(tr('autoDetect.notWired.descriptorHeap', { mode: t.descriptorHeapMode }));
-  if (frameGen) {
+  if (generator === 'dlss') {
     notWired.push(
       t.vrr === 'no' ? tr('autoDetect.notWired.reflex') : tr('autoDetect.notWired.reflexVrr')
     );
@@ -449,7 +526,7 @@ export function recommendForHost(
     targetFrameMs,
     upscalerMode,
     presentMode,
-    commitReserveGb: t.commitReserveGb,
+    commitReserveGb,
     compileWorkersCap,
     subrenderWorkers,
     precisionGuardStrict: true,
@@ -459,9 +536,10 @@ export function recommendForHost(
 
   return {
     vendor,
+    dlssFrameGenCard,
     hardwareSummary,
     profile,
-    overrides: { 'upscaler-quality': quality, 'dred-mode': 'Off' },
+    overrides: { 'upscaler-quality': quality, 'shader-prewarm': 'Smart Pre-warm', 'dred-mode': 'Off' },
     settings,
     reasons: REASON_ORDER.map((id) => settings[id].reason),
     notWired,

@@ -1,8 +1,8 @@
 # NoHitch: All-Settings & Hardware Troubleshooting Field Guide
 
-> **Status (next release):** when you press Launch, the Control Deck sends up to seven settings to the Runtime: compile workers, target FPS, upscaler (off, DLSS or FSR), upscaler quality and DLSS frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Everything else it shows is marked **Not wired yet** and is not sent. Your settings are saved and come back when the Deck reopens.
+> **Status (v1.2.0):** when you press Launch, the Control Deck sends up to nine settings to the Runtime: compile workers, commit reserve, pipeline pre-warm mode (`smart`, `full`, or `on_demand`), target FPS, upscaler (off, DLSS or FSR), upscaler quality and DLSS frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Everything else it shows is marked **Not wired yet** and is not sent. Your settings are saved and come back when the Deck reopens.
 
-**Auto-Detect** (**Detect my hardware**, on Compact Play and at the top of All Settings) reads your graphics card, video memory, system memory, processor and display, then proposes a value for each of the seven settings with its reason, tagged **Certain** or **Estimate**. Nothing changes until you press Apply, and only the ticked rows change. Values you set by hand start unticked, and Target FPS waits for your G-SYNC or FreeSync answer when the answer changes it. A value the detected card cannot run (DLSS on AMD or Intel) is shown ticked and locked, with its reason, because Apply must change it. Frame generation ticks together with the upscaler and the FPS target (with frame generation on, the target is the game's own rate, half the cap). Without Auto-Detect the Deck starts on the **60 FPS Locked** preset with the NVIDIA vendor selected, and you pick the vendor yourself.
+**Auto-Detect** (**Detect my hardware**, on Compact Play and at the top of All Settings) reads your graphics card, video memory, system memory, processor and display, then proposes a value for each of the nine settings with its reason, tagged **Certain** or **Estimate**. Nothing changes until you press Apply, and only the ticked rows change. Values you set by hand start unticked, and Target FPS waits for your G-SYNC or FreeSync answer when the answer changes it. A value the detected card cannot run (DLSS on AMD or Intel) is shown ticked and locked, with its reason, because Apply must change it. Frame generation ticks together with the upscaler and the FPS target (with frame generation on, the target is the game's own rate, half the cap). Without Auto-Detect the Deck starts on the **60 FPS Locked** preset with the NVIDIA vendor selected, and you pick the vendor yourself.
 Change a knob only when a symptom in section 6 points to it.
 
 NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
@@ -48,18 +48,21 @@ four fifths of the budget DXGI reports. With frame generation on and a budget un
 10 GiB, it keeps a further 512 MiB free for the upscaler and frame generation. There is
 no other reserve, and no setting for it.
 
-### Commit budget (PSO compile throttle)
+### Commit budget & Pipeline Compilation pre-warm
 
-Shader pipeline (PSO) compiles run on worker threads, and each active compile consumes
-Windows commit memory. The Runtime holds concurrent compiles to **1 per GiB of free
-Windows commit above a 2 GiB reserve** (at least one). It reads free commit, not
-installed RAM. The aim is to keep low-RAM PCs from running out of commit.
+Pipeline Compilation runs on worker threads, and each active driver compile consumes
+Windows commit memory. The Runtime holds concurrent compiles to **1 per 512 MiB of free
+Windows commit above the configured commit reserve** (`LARP_COMMIT_RESERVE_GB`, default 2 GiB,
+at least one slot). It reads free commit (cached at 100 ms intervals), not installed RAM, and
+skips warm-cached pipelines via the in-memory Pipeline Pack index before taking a compile slot.
 
 | Knob | Meaning | When to change |
 |---|---|---|
-| `LARP_PIPELINE_WORKERS` | Caps total background PSO compile workers (1 to 24) | Set to `2` if you see pagefile pressure during the first compile pass |
+| `LARP_PREWARM_MODE` | Startup pre-warm policy: `smart` (default: Played Set graphics/compute + drawn quad-mask variants at menu/world load, unplayed compute first in background tail), `full` (all pipelines up front), or `on_demand` (zero menu hold) | Pick `full` if you prefer waiting once for zero first-time in-game hitches; pick `on_demand` for instant menu boot |
+| `LARP_COMMIT_RESERVE_GB` | Windows commit headroom kept free during parallel compiles (1 to 32 GiB; default 2 GiB, Auto-Detect uses 6 GiB on ≤16 GB RAM and 4 GiB above) | Raise to `6` or `8` on tight 16 GB PCs if other apps run alongside the title |
+| `LARP_PIPELINE_WORKERS` | Caps total background PSO compile workers (1 to 24) | Lower if you want less CPU use during initial compilation |
 
-Fewer workers may make the first compile pass slower.
+Fewer workers or a higher commit reserve may make cold compilation slower.
 
 ### CleanOnly sparse tiled-UMA page manager (prototype)
 

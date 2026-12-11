@@ -11,6 +11,7 @@ mod hooks;
 mod inspect;
 mod mips;
 mod pieces;
+mod prewarm;
 #[cfg(test)]
 mod replace_out;
 mod run;
@@ -127,6 +128,23 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Make the host pipelines of the title's earlier runs with no title
+    /// running (Smart Pre-warm's set: the listed pipelines and the quad
+    /// mask variants drawn), so the next start finds them on disk. Prints
+    /// one JSON object a line to stdout: `status`, `progress`, `done`, or
+    /// `error`. Ending it keeps all that was finished.
+    Prewarm {
+        /// Only count: compiles and writes nothing, prints one `status` line.
+        #[arg(long)]
+        status_only: bool,
+        /// Pipeline workers, 1 to 24 (`LARP_PIPELINE_WORKERS`).
+        #[arg(long)]
+        workers: Option<usize>,
+        /// Commit headroom to keep free while compiling, in GiB, 1 to 32
+        /// (`LARP_COMMIT_RESERVE_GB`).
+        #[arg(long)]
+        commit_reserve_gb: Option<u64>,
+    },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
@@ -194,6 +212,11 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args),
+        Command::Prewarm {
+            status_only,
+            workers,
+            commit_reserve_gb,
+        } => prewarm::run(status_only, workers, commit_reserve_gb),
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }

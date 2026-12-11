@@ -11,6 +11,8 @@
 
 use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
+use nohitch_control_deck_lib::nvidia_files::NvidiaFilesStatus;
+use nohitch_control_deck_lib::prewarm::{PrewarmStage, PrewarmState, PrewarmStatus};
 use nohitch_control_deck_lib::{
     ClearCacheResult, HostProbeReport, SaveProfileResult, StallEnvelope, TelemetryEnvelope,
     HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
@@ -59,6 +61,9 @@ fn host_probe_report() -> HostProbeReport {
         cache_save_isolation_reason: Some(
             "refusing operation: cache_dir and save_dir point to the same directory".into(),
         ),
+        install_dir: r"C:\Games\NoHitch".into(),
+        install_dir_safe: true,
+        install_dir_warning: None,
         adapter_name: hardware.adapter_name.clone(),
         vendor_id: hardware.vendor_id,
         vendor_tier: hardware.vendor_profile.clone(),
@@ -137,6 +142,33 @@ fn save_profile_result() -> SaveProfileResult {
     }
 }
 
+fn nvidia_files_status() -> NvidiaFilesStatus {
+    NvidiaFilesStatus {
+        ready: false,
+        folder: format!(r"{STATE_DIR}\streamline"),
+        missing: vec!["sl.interposer.dll".into()],
+    }
+}
+
+/// What the UI sees of an idle pre-compile (the state its tab opens in). `message` is `None`
+/// here: an idle count has nothing to say.
+fn prewarm_status() -> PrewarmStatus {
+    PrewarmStatus {
+        state: PrewarmState::Idle,
+        total: 83_530,
+        warm: 81_200,
+        remaining: 2_330,
+        compute_remaining: 140,
+        done: 0,
+        rate_per_sec: 0.0,
+        stage: PrewarmStage::Idle,
+        compiled: 0,
+        failed: 0,
+        elapsed_ms: 0,
+        message: None,
+    }
+}
+
 fn pretty<T: Serialize>(value: &T) -> String {
     let mut text = serde_json::to_string_pretty(value).expect("sample serializes");
     text.push('\n');
@@ -153,6 +185,8 @@ fn samples() -> Vec<(&'static str, String)> {
         ("LaunchOutcome", pretty(&launch_outcome())),
         ("ClearCacheResult", pretty(&clear_cache_result())),
         ("SaveProfileResult", pretty(&save_profile_result())),
+        ("NvidiaFilesStatus", pretty(&nvidia_files_status())),
+        ("PrewarmStatus", pretty(&prewarm_status())),
     ]
 }
 
@@ -194,6 +228,37 @@ fn ipc_fixtures_match_backend_serialization() {
 }
 
 #[test]
+fn prewarm_status_fixture_round_trips_and_has_the_documented_shape() {
+    let text = fs::read_to_string(fixture_dir().join("PrewarmStatus.json"))
+        .expect("PrewarmStatus.json (UPDATE_IPC_FIXTURES=1 cargo test --test ipc_fixtures writes it)");
+    let on_disk: PrewarmStatus = serde_json::from_str(&text).expect("the fixture is a PrewarmStatus");
+    assert_eq!(on_disk, prewarm_status());
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let keys: std::collections::BTreeSet<&str> =
+        value.as_object().expect("an object").keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "compiled", "compute_remaining", "done", "elapsed_ms", "failed", "message", "rate_per_sec",
+            "remaining", "stage", "state", "total", "warm",
+        ]
+        .into()
+    );
+    assert_eq!(value["state"], "idle");
+    assert_eq!(value["stage"], "idle");
+    assert!(value["message"].is_null());
+    // A running state keeps the same fields, with the lower-case names the UI switches on.
+    let mut running = on_disk.clone();
+    running.state = PrewarmState::Running;
+    running.stage = PrewarmStage::Compute;
+    running.rate_per_sec = 12.5;
+    running.message = Some("Stopped — completed shaders are saved.".into());
+    let json = serde_json::to_value(&running).unwrap();
+    assert_eq!((json["state"].as_str(), json["stage"].as_str()), (Some("running"), Some("compute")));
+    assert_eq!(serde_json::from_value::<PrewarmStatus>(json).unwrap(), running);
+}
+
+#[test]
 fn no_stale_ipc_fixtures() {
     let names: Vec<String> = samples()
         .into_iter()
@@ -211,4 +276,27 @@ fn no_stale_ipc_fixtures() {
         stale.is_empty(),
         "fixtures with no backend sample (delete them or add a sample): {stale:?}"
     );
+}
+
+#[test]
+fn host_probe_fixture_install_dir_state_is_consistent_and_unsafe_round_trips() {
+    let sample = host_probe_report();
+    assert!(sample.install_dir_safe);
+    assert!(
+        sample.install_dir_warning.is_none(),
+        "safe install_dir fixture must pair with null warning"
+    );
+
+    let mut unsafe_sample = sample;
+    unsafe_sample.install_dir = r"C:\Program Files\NoHitch".into();
+    unsafe_sample.install_dir_safe = false;
+    unsafe_sample.install_dir_warning = Some(
+        r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
+            .into(),
+    );
+    let json = serde_json::to_string(&unsafe_sample).expect("unsafe report serializes");
+    let round_tripped: HostProbeReport =
+        serde_json::from_str(&json).expect("unsafe report deserializes");
+    assert!(!round_tripped.install_dir_safe);
+    assert_eq!(round_tripped.install_dir_warning, unsafe_sample.install_dir_warning);
 }

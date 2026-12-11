@@ -53,8 +53,10 @@ export function formatProfileDescription(profile: TuningProfile, t: TranslateFn)
   const parts = [
     upscalerText,
     ...(profile.presentMode === 'frame_gen_dlss_g' && upscaling ? [t('profiles.desc.frameGen')] : []),
+    ...(profile.presentMode === 'frame_gen_fsr' && upscaling ? [t('profiles.desc.frameGenFsr')] : []),
     t('profiles.desc.targetFps', { fps: profile.targetFps }),
     t('profiles.desc.compileWorkers', { count: profile.compileWorkersCap }),
+    t('profiles.desc.commitReserve', { gb: profile.commitReserveGb }),
     t('profiles.desc.subrenderWorkers', { count: profile.subrenderWorkers }),
   ];
   const body = parts.join(', ');

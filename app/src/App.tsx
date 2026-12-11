@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import rawShaderInventory from './data/shaderInventory.json';
 import {
   STOCK_PROFILES,
@@ -25,11 +25,18 @@ import {
   launchRuntime,
   getRuntimeStatus,
   stopRuntime,
+  getNvidiaFrameGenStatus,
+  getNvidiaFrameGenFiles,
+  getPrewarmStatus,
+  startPrewarm,
+  stopPrewarm,
   type HostProbeReport,
 } from './services/tauriBridge';
+import { shouldShowCompactPrewarm, type PrewarmStatus } from './contracts/prewarm';
+import { PrewarmControl } from './components/PrewarmControl';
 import {
   barWidthPercent,
-  buildRuntimeLaunchRequest,
+  deckLaunchRequest,
   listUnwiredProfileFields,
   validateTitleExePath,
   type RuntimeProcessStatus,
@@ -40,14 +47,25 @@ import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
-import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
+import {
+  choicesToSave,
+  loadDeckChoices,
+  openingOverlay,
+  revertedChoices,
+  saveDeckChoices,
+  type DeckChoices,
+  type DeckOwnChoices,
+} from './contracts/deckChoices';
+import type { OverlayChoice } from './contracts/overlay';
+import { OverlayQuickPicker } from './components/OverlaySection';
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
-import { hardwareChanged } from './contracts/setupSheet';
+import { hardwareChanged, type ApplyResult } from './contracts/setupSheet';
+import { markQuickGuideSeen, shouldAutoOpenQuickGuide } from './contracts/quickGuide';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
 import { ControlsList } from './components/ControlsList';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
-import { SetupWizardPanel } from './components/SetupWizardPanel';
+import { QuickGuidePanel } from './components/QuickGuidePanel';
 import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
 import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
 import { useI18n } from './i18n/context';
@@ -84,6 +102,14 @@ type PreflightTimestampState =
 export function App() {
   const { locale, dir, t, tBackend } = useI18n();
   const isLiveDesktop = isTauriDesktop();
+  // Read before saveDeckChoices runs so only a brand-new install auto-opens the Quick Guide modal.
+  const [showWelcomeGuide, setShowWelcomeGuide] = useState<boolean>(() => {
+    try {
+      return shouldAutoOpenQuickGuide(window.localStorage);
+    } catch {
+      return false;
+    }
+  });
   const [savedChoices] = useState(readSavedChoices);
   const [deckMode, setDeckMode] = useState<DeckMode>('compact');
   const [activeTab, setActiveTab] = useState<NavTab>('deck');
@@ -100,32 +126,32 @@ export function App() {
   const [hardwareFingerprint, setHardwareFingerprint] = useState<string | null>(
     savedChoices?.hardwareFingerprint ?? null
   );
-
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.title = t('topbar.appTitle');
     }
   }, [t]);
 
+  // The in-game performance overlay (sent as LARP_OVERLAY* only where it differs from the Runtime defaults).
+  const [overlayChoice, setOverlayChoice] = useState<OverlayChoice>(() => openingOverlay(savedChoices));
+  // The user's own choices in one place: what is saved and what a launch sends (tests/appWiring.test.ts).
+  const ownChoices: DeckOwnChoices = {
+    hardwareTier,
+    profile: activeProfile,
+    overrides: settingsOverrides,
+    touched: touchedSettings,
+    hardwareFingerprint,
+    overlay: overlayChoice,
+  };
   // Every change to the user's own settings is kept for the next start.
   useEffect(() => {
     try {
-      saveDeckChoices(
-        {
-          version: 1,
-          hardwareTier,
-          profile: activeProfile,
-          overrides: settingsOverrides,
-          touched: touchedSettings,
-          hardwareFingerprint,
-        },
-        window.localStorage
-      );
+      saveDeckChoices(choicesToSave(ownChoices), window.localStorage);
     } catch {
       // No storage (browser preview without it): the choices still apply to this session.
     }
-  }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint]);
-
+    // ownChoices is rebuilt every render; its six parts are the real dependencies.
+  }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint, overlayChoice]);
   // Auto-Detect: the Compact Play Detect key opens All Settings and starts a detect there.
   const [autoDetectStart, setAutoDetectStart] = useState(false);
   // This PC's hardware differs from the last Auto-Detect: a banner offers a review, applies nothing.
@@ -339,13 +365,40 @@ export function App() {
     };
   }, [manualPaused, hiddenPaused, launchState, activeProfile, isLiveDesktop]);
 
-  const runRealHostProbe = () => {
-    void probeHostEnvironment().then((report) => {
-      setHostProbe(report);
-      setPreflightRunCount((c) => c + 1);
-      setLastPreflightState({ kind: 'probed', time: new Date().toLocaleTimeString(), report });
-    });
+  const dismissWelcomeGuide = useCallback(() => {
+    try {
+      markQuickGuideSeen(window.localStorage);
+    } catch {
+      // Storage blocked: dismissal still applies to this session.
+    }
+    setShowWelcomeGuide(false);
+  }, []);
+
+  const applyAutoDetectResult = (result: ApplyResult, probe?: HostProbeReport | null) => {
+    setHardwareTier(result.vendor);
+    setActiveProfile(result.state.profile);
+    void persistTuningProfile(result.state.profile);
+    setSettingsOverrides(result.state.overrides);
+    setTouchedSettings(result.touched);
+    if (probe) {
+      setHardwareFingerprint(fingerprintOf(probe));
+      setHardwareChangedNotice(false);
+    }
   };
+
+  const runProbeAndRecord = async (): Promise<HostProbeReport | null> => {
+    const report = await probeHostEnvironment();
+    setHostProbe(report);
+    setPreflightRunCount((c) => c + 1);
+    setLastPreflightState({ kind: 'probed', time: new Date().toLocaleTimeString('en-US'), report });
+    if (report) {
+      setHardwareFingerprint(fingerprintOf(report));
+      setHardwareChangedNotice(false);
+    }
+    return report;
+  };
+
+  const runRealHostProbe = (): Promise<HostProbeReport | null> => runProbeAndRecord();
 
   const lastPreflightAt =
     lastPreflightState.kind === 'none'
@@ -382,8 +435,8 @@ export function App() {
     () =>
       listUnwiredProfileFields()
         .map((f) => formatUnwiredProfileFieldLabel(f.field, f.label, t))
-        .join(', '),
-    [t]
+        .join(locale === 'ar' ? '، ' : ', '),
+    [locale, t]
   );
 
   const applyProfileSafely = (candidate: TuningProfile, vendor: HardwareVendor = hardwareTier) => {
@@ -458,6 +511,58 @@ export function App() {
 
   const runtimeRunning = runtimeStatus?.running === true;
 
+  // Shader pre-compile: read on startup and when the game stops, polled while a run is active.
+  const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
+  const [prewarmError, setPrewarmError] = useState<string | null>(null);
+  const prewarmReadInFlight = useRef(false);
+  // Bumped by Start and Stop: a read that began before one of them is older than its answer and is dropped.
+  const prewarmEpoch = useRef(0);
+  const refreshPrewarm = useCallback(() => {
+    if (prewarmReadInFlight.current) return;
+    prewarmReadInFlight.current = true;
+    const epoch = prewarmEpoch.current;
+    void getPrewarmStatus()
+      .then((st) => {
+        if (st && epoch === prewarmEpoch.current) setPrewarmStatus(st);
+      })
+      .finally(() => {
+        prewarmReadInFlight.current = false;
+      });
+  }, []);
+  useEffect(() => {
+    refreshPrewarm();
+  }, [refreshPrewarm]);
+  const wasRuntimeRunningRef = useRef(false);
+  useEffect(() => {
+    if (wasRuntimeRunningRef.current && !runtimeRunning) refreshPrewarm();
+    wasRuntimeRunningRef.current = runtimeRunning;
+  }, [runtimeRunning, refreshPrewarm]);
+  const prewarmActive = prewarmStatus?.state === 'running' || prewarmStatus?.state === 'stopping';
+  useEffect(() => {
+    if (!prewarmActive) return;
+    const id = window.setInterval(refreshPrewarm, 500);
+    return () => window.clearInterval(id);
+  }, [prewarmActive, refreshPrewarm]);
+
+  const handleStartPrewarm = async () => {
+    setPrewarmError(null);
+    prewarmEpoch.current += 1;
+    try {
+      const st = await startPrewarm(activeProfile.compileWorkersCap, activeProfile.commitReserveGb);
+      prewarmEpoch.current += 1;
+      setPrewarmStatus(st);
+    } catch (err) {
+      setPrewarmError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const handleStopPrewarm = async () => {
+    prewarmEpoch.current += 1;
+    const st = await stopPrewarm();
+    prewarmEpoch.current += 1;
+    if (st) setPrewarmStatus(st);
+    else refreshPrewarm();
+  };
+
   const rememberTitleExe = (path: string) => {
     setTitleExe(path);
     try {
@@ -513,7 +618,7 @@ export function App() {
     setLaunchState('launching');
     setLaunchWarnings([]);
     try {
-      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true, settingsOverrides));
+      const st = await launchRuntime(deckLaunchRequest(ownChoices, target));
       setLaunchWarnings(st.warnings);
       setRuntimeStatus(st);
       setLaunchState(st.running ? 'hidden-gaming' : 'standby');
@@ -961,6 +1066,26 @@ export function App() {
               </div>
             </div>
 
+            <OverlayQuickPicker
+              choice={overlayChoice}
+              onChange={setOverlayChoice}
+              onOpenAll={() => setActiveTab('profiles')}
+            />
+
+            {shouldShowCompactPrewarm(prewarmStatus) && (
+              <div className="kd-prewarm-strip">
+                <PrewarmControl
+                  variant="compact"
+                  status={prewarmStatus}
+                  gameRunning={runtimeRunning}
+                  desktop={isLiveDesktop}
+                  onStart={() => void handleStartPrewarm()}
+                  onStop={() => void handleStopPrewarm()}
+                  error={prewarmError}
+                />
+              </div>
+            )}
+
             <div className="kd-bay">
               <div className="kd-panel">
                 <div className="kd-panel-head">
@@ -1217,33 +1342,34 @@ export function App() {
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
               <div>
-                <h1 className="kd-title">{t('setup.pageTitle')}</h1>
-                <p className="kd-subtitle">{t('setup.pageSubtitle')}</p>
+                <h1 className="kd-title">{t('quickGuide.pageTitle')}</h1>
+                <p className="kd-subtitle">{t('quickGuide.pageSubtitle')}</p>
               </div>
             </div>
-            <SetupWizardPanel
-              shaderCount={shaderInventory.totalShaders}
-              hostProbeSummary={
-                hostProbe
-                  ? t('setup.hostSummary', {
-                      os: hostProbe.os,
-                      arch: hostProbe.arch,
-                      cores: hostProbe.cpu_logical_cores,
-                      writable: hostProbe.state_dir_writable ? t('setup.stateWritable') : t('setup.stateNotWritable'),
-                      isolation: hostProbe.cache_save_isolated ? t('setup.cacheKeptApart') : t('setup.cacheOverlap'),
-                    })
-                  : null
-              }
-              hardwareLabel={
-                hardwareTier === 'nvidia-rtx'
-                  ? t('deck.vendorNvidiaShort')
-                  : hardwareTier === 'amd-rdna'
-                    ? t('deck.vendorAmdFull')
-                    : t('deck.vendorIntelShort')
-              }
-              onRunHostProbe={runRealHostProbe}
-              onComplete={() => {
+            <QuickGuidePanel
+              nvidiaStatus={getNvidiaFrameGenStatus}
+              variant="page"
+              isLiveDesktop={isLiveDesktop}
+              paused={hiddenPaused || launchState === 'hidden-gaming'}
+              hostProbe={hostProbe}
+              currentSettings={{ profile: activeProfile, overrides: settingsOverrides }}
+              touchedSettings={touchedSettings}
+              hardwareTier={hardwareTier}
+              titleExe={titleExe}
+              preflightVerdict={preflight.verdict}
+              preflightChecks={preflight.checks}
+              onRunProbe={runProbeAndRecord}
+              onApplyAutoDetect={applyAutoDetectResult}
+              onPickTitle={handlePickTitle}
+              onRunPreflight={runRealHostProbe}
+              onOpenPreflightTab={() => setActiveTab('preflight')}
+              onOpenAllSettingsTab={() => setActiveTab('profiles')}
+              onOpenCompactPlay={() => {
                 setDeckMode('compact');
+                setActiveTab('deck');
+              }}
+              onOpenPitWall={() => {
+                setDeckMode('pitwall');
                 setActiveTab('deck');
               }}
             />
@@ -1284,6 +1410,8 @@ export function App() {
               vendor={hardwareTier}
               autoStart={autoDetectStart}
               detectProbe={probeHostEnvironment}
+              nvidiaStatus={getNvidiaFrameGenStatus}
+              getNvidiaFiles={isTauriDesktop() ? getNvidiaFrameGenFiles : undefined}
               onDetected={(probe) => {
                 setAutoDetectStart(false);
                 if (probe) {
@@ -1291,18 +1419,20 @@ export function App() {
                   setHardwareChangedNotice(false);
                 }
               }}
-              onApply={(result) => {
-                setHardwareTier(result.vendor);
-                setActiveProfile(result.state.profile);
-                void persistTuningProfile(result.state.profile);
-                setSettingsOverrides(result.state.overrides);
-                setTouchedSettings(result.touched);
-              }}
+              onApply={(result) => applyAutoDetectResult(result)}
             />
             <ProfilesPanel
+              prewarmStatus={prewarmStatus}
+              gameRunning={runtimeRunning}
+              onStartPrewarm={() => void handleStartPrewarm()}
+              onStopPrewarm={() => void handleStopPrewarm()}
+              onRefreshPrewarm={refreshPrewarm}
+              prewarmError={prewarmError}
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
+              overlay={overlayChoice}
+              onChangeOverlay={setOverlayChoice}
               onChangeOverrides={(next) => {
                 setTouchedSettings((prev) =>
                   markTouched(prev, { profile: activeProfile, overrides: settingsOverrides }, { profile: activeProfile, overrides: next })
@@ -1320,12 +1450,17 @@ export function App() {
                 applyProfileSafely(safe);
               }}
               onRevertStock={() => {
-                setSettingsOverrides({});
-                setTouchedSettings([]);
-                applyProfileSafely(STOCK_PROFILES[0]);
+                const reverted = revertedChoices();
+                setSettingsOverrides(reverted.overrides);
+                setTouchedSettings(reverted.touched);
+                setOverlayChoice(reverted.overlay);
+                applyProfileSafely(reverted.profile);
               }}
               onCacheReset={() => {
-                void clearDerivedShaderCache().then((msg) => setCacheResetMessage(msg));
+                void clearDerivedShaderCache().then((msg) => {
+                  setCacheResetMessage(msg);
+                  refreshPrewarm();
+                });
               }}
               cacheResetMessage={cacheResetMessage}
             />
@@ -1364,6 +1499,37 @@ export function App() {
           </section>
         )}
       </main>
+
+      {showWelcomeGuide && (
+        <QuickGuidePanel
+          nvidiaStatus={getNvidiaFrameGenStatus}
+          variant="modal"
+          isLiveDesktop={isLiveDesktop}
+          paused={hiddenPaused || launchState === 'hidden-gaming'}
+          hostProbe={hostProbe}
+          currentSettings={{ profile: activeProfile, overrides: settingsOverrides }}
+          touchedSettings={touchedSettings}
+          hardwareTier={hardwareTier}
+          titleExe={titleExe}
+          preflightVerdict={preflight.verdict}
+          preflightChecks={preflight.checks}
+          onRunProbe={runProbeAndRecord}
+          onApplyAutoDetect={applyAutoDetectResult}
+          onPickTitle={handlePickTitle}
+          onRunPreflight={runRealHostProbe}
+          onOpenPreflightTab={() => setActiveTab('preflight')}
+          onOpenAllSettingsTab={() => setActiveTab('profiles')}
+          onOpenCompactPlay={() => {
+            setDeckMode('compact');
+            setActiveTab('deck');
+          }}
+          onOpenPitWall={() => {
+            setDeckMode('pitwall');
+            setActiveTab('deck');
+          }}
+          onDismiss={dismissWelcomeGuide}
+        />
+      )}
     </div>
   );
 }

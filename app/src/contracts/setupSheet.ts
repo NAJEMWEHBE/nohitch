@@ -21,6 +21,8 @@ export const SETTING_LABELS: Record<LaunchSettingId, string> = {
   'frame-generation': 'Frame generation',
   'target-fps': 'Target FPS',
   'compile-workers': 'Compile workers',
+  'commit-reserve': 'Commit reserve',
+  'prewarm-mode': 'Pipeline pre-warm',
   'subrender-workers': 'Sub-render workers',
   dred: 'GPU crash breadcrumbs (DRED)',
 };
@@ -32,6 +34,8 @@ const SETTING_VARS: Record<LaunchSettingId, readonly string[]> = {
   'frame-generation': ['LARP_FRAME_GENERATION', 'LARP_FRAME_GENERATOR'],
   'target-fps': ['LARP_FRAME_RATE'],
   'compile-workers': ['LARP_PIPELINE_WORKERS'],
+  'commit-reserve': ['LARP_COMMIT_RESERVE_GB'],
+  'prewarm-mode': ['LARP_PREWARM_MODE'],
   'subrender-workers': ['LARP_SUBRENDER_WORKERS'],
   dred: ['LARP_D3D12_DRED'],
 };
@@ -85,8 +89,23 @@ const SETTING_LABEL_KEYS: Record<LaunchSettingId, TranslationKey> = {
   'frame-generation': 'autoDetect.setting.frameGeneration',
   'target-fps': 'autoDetect.setting.targetFps',
   'compile-workers': 'autoDetect.setting.compileWorkers',
+  'commit-reserve': 'autoDetect.setting.commitReserve',
+  'prewarm-mode': 'autoDetect.setting.prewarmMode',
   'subrender-workers': 'autoDetect.setting.subrenderWorkers',
   dred: 'autoDetect.setting.dred',
+};
+
+const UPSCALER_QUALITY_WORD_KEYS: Record<string, TranslationKey> = {
+  'Native AA': 'settings.item.upscaler-quality.opt.nativeAa',
+  Quality: 'settings.item.upscaler-quality.opt.quality',
+  Balanced: 'settings.item.upscaler-quality.opt.balanced',
+  Performance: 'settings.item.upscaler-quality.opt.performance',
+};
+
+const PREWARM_MODE_WORD_KEYS: Record<string, TranslationKey> = {
+  'Smart Pre-warm': 'settings.item.shader-prewarm.opt.smart',
+  'Full Pre-warm': 'settings.item.shader-prewarm.opt.full',
+  'On-Demand': 'settings.item.shader-prewarm.opt.onDemand',
 };
 
 const UPSCALER_WORD_KEYS: Record<string, TranslationKey> = {
@@ -101,10 +120,17 @@ function words(id: LaunchSettingId, value: string, t: TranslateFn = defaultTrans
   switch (id) {
     case 'upscaler':
       return Object.hasOwn(UPSCALER_WORD_KEYS, value) ? t(UPSCALER_WORD_KEYS[value]) : value;
+    case 'upscaler-quality':
+      return Object.hasOwn(UPSCALER_QUALITY_WORD_KEYS, value) ? t(UPSCALER_QUALITY_WORD_KEYS[value]) : value;
     case 'frame-generation':
-      return value === 'on' ? t('autoDetect.value.fgOn') : t('autoDetect.value.fgOff');
+      if (value === 'dlss') return t('autoDetect.value.fgOn');
+      return value === 'fsr' ? t('autoDetect.value.fgOnFsr') : t('autoDetect.value.fgOff');
     case 'target-fps':
       return t('autoDetect.value.fps', { fps: value });
+    case 'commit-reserve':
+      return t('autoDetect.value.gb', { gb: value });
+    case 'prewarm-mode':
+      return Object.hasOwn(PREWARM_MODE_WORD_KEYS, value) ? t(PREWARM_MODE_WORD_KEYS[value]) : value;
     case 'dred':
       return value === DRED_MODE_ALWAYS_ON ? t('autoDetect.value.on') : t('autoDetect.value.off');
     default:
@@ -238,7 +264,7 @@ function brokenLink(rows: readonly SheetRow[], set: ReadonlySet<LaunchSettingId>
     if (!row) return '';
     return set.has(id) ? row.recValue : row.nowValue;
   };
-  if (value('frame-generation') === 'on' && !UPSCALING.has(value('upscaler'))) {
+  if (['dlss', 'fsr'].includes(value('frame-generation')) && !UPSCALING.has(value('upscaler'))) {
     if (set.has('frame-generation')) return { ticked: 'frame-generation', partner: 'upscaler' };
     if (set.has('upscaler')) return { ticked: 'upscaler', partner: 'frame-generation' };
   }
@@ -348,7 +374,7 @@ export interface ApplyResult {
   applied: LaunchSettingId[];
   /** The hand-set list without the applied rows. */
   touched: LaunchSettingId[];
-  /** "Applied N of 7. Sent at the next launch: ..." */
+  /** "Applied N of 9. Sent at the next launch: ..." */
   summary: string;
 }
 
@@ -383,6 +409,12 @@ export function applyTicked(
         break;
       case 'compile-workers':
         profile.compileWorkersCap = rec.profile.compileWorkersCap;
+        break;
+      case 'commit-reserve':
+        profile.commitReserveGb = rec.profile.commitReserveGb;
+        break;
+      case 'prewarm-mode':
+        overrides['shader-prewarm'] = rec.overrides['shader-prewarm'];
         break;
       case 'subrender-workers':
         profile.subrenderWorkers = rec.profile.subrenderWorkers;

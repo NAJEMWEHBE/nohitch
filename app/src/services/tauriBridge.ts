@@ -7,6 +7,8 @@ import {
   type TelemetryEnvelope,
 } from '../contracts/runtimeFeed';
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
+import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
+import { parsePrewarmStatus, type PrewarmStatus } from '../contracts/prewarm';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -36,6 +38,12 @@ export interface HostProbeReport {
   cache_save_isolated: boolean;
   /** Why they are not isolated, when they are not. */
   cache_save_isolation_reason: string | null;
+  /** Parent folder of the Control Deck executable (empty if unavailable). */
+  install_dir: string;
+  /** True when the install folder is outside OneDrive, Program Files, and Windows system folders. */
+  install_dir_safe: boolean;
+  /** Plain-English warning when `install_dir_safe` is false. */
+  install_dir_warning: string | null;
   /** The graphics card and display Auto-Detect reads (DXGI). */
   adapter_name: string;
   vendor_id: number;
@@ -159,6 +167,68 @@ export async function clearDerivedShaderCache(dirs: ClearCacheDirs = {}): Promis
     return describeClearCacheResult(result);
   } catch (err) {
     return `Cache clear refused: ${String(err)}`;
+  }
+}
+
+/** Whether NVIDIA's frame generation files are in place; null outside the desktop app or on failure. */
+export async function getNvidiaFrameGenStatus(): Promise<NvidiaFilesStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<NvidiaFilesStatus>('nvidia_frame_gen_status');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Downloads NVIDIA's frame generation files from NVIDIA's own release, checks the pinned
+ * SHA-256 and places them where the Runtime looks. Call only on the user's click, after
+ * showing the size. Throws the backend's plain-English reason on failure.
+ */
+export async function getNvidiaFrameGenFiles(): Promise<NvidiaFilesStatus> {
+  if (!isTauriDesktop()) throw new Error('Downloading works only in the NoHitch Control Deck desktop app.');
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<NvidiaFilesStatus>('get_nvidia_frame_gen_files');
+  } catch (err) {
+    throw new Error(String(err));
+  }
+}
+
+/** The shader pre-compile's state; null outside the desktop app, on a refusal or an unreadable answer. */
+export async function getPrewarmStatus(): Promise<PrewarmStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return parsePrewarmStatus(await window.__TAURI_INTERNALS__!.invoke<PrewarmStatus>('get_prewarm_status'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Starts compiling the shaders that are not compiled yet, using the user's compile worker cap
+ * and commit reserve. Call only on the user's click. Throws the backend's plain-English reason
+ * when it refuses (for example, the game is running).
+ */
+export async function startPrewarm(compileWorkersCap: number, commitReserveGb: number): Promise<PrewarmStatus> {
+  if (!isTauriDesktop()) throw new Error('Pre-compiling shaders works only in the NoHitch Control Deck desktop app.');
+  let raw: PrewarmStatus;
+  try {
+    raw = await window.__TAURI_INTERNALS__!.invoke<PrewarmStatus>('start_prewarm', { compileWorkersCap, commitReserveGb });
+  } catch (err) {
+    throw new Error(String(err));
+  }
+  const status = parsePrewarmStatus(raw);
+  if (!status) throw new Error('The backend sent an unreadable pre-compile status.');
+  return status;
+}
+
+/** Asks the pre-compile to stop. Finished shaders stay saved. Null outside the desktop app or on failure. */
+export async function stopPrewarm(): Promise<PrewarmStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return parsePrewarmStatus(await window.__TAURI_INTERNALS__!.invoke<PrewarmStatus>('stop_prewarm'));
+  } catch {
+    return null;
   }
 }
 

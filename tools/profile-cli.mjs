@@ -48,6 +48,7 @@ export const DECK_PRESENT_MODES = Object.freeze([
   "vsync",
   "tearing_vrr",
   "frame_gen_dlss_g",
+  "frame_gen_fsr",
   "mailbox",
   "immediate",
   "unknown",
@@ -56,12 +57,13 @@ export const DECK_PRESENT_MODES = Object.freeze([
 /**
  * Numeric ranges: the Deck's own editors (app/src/components/ProfilesPanel.tsx), which are
  * the ranges the Runtime takes (planRuntimeEnv in app/src/contracts/launch.ts): compile
- * workers 1..24, Target FPS 1..1000 (so 1 to 1000 ms a frame), sub-render workers 5..8.
+ * workers 1..24, commit reserve 1..32 GB, Target FPS 1..1000 (so 1 to 1000 ms a frame),
+ * sub-render workers 5..8.
  */
 export const DECK_RANGES = Object.freeze({
   targetFps: Object.freeze({ min: 1, max: 1000, integer: false }),
   targetFrameMs: Object.freeze({ min: 1, max: 1000, integer: false }),
-  commitReserveGb: Object.freeze({ min: 2, max: 8, integer: true }),
+  commitReserveGb: Object.freeze({ min: 1, max: 32, integer: true }),
   compileWorkersCap: Object.freeze({ min: 1, max: 24, integer: true }),
   subrenderWorkers: Object.freeze({ min: 5, max: 8, integer: true }),
 });
@@ -99,6 +101,7 @@ export const VALID_FRAME_GENS = Object.freeze(["none", "dlss-fg", "fsr3-fg", "xe
 export const VALID_PRESENT_MODES = Object.freeze(["vrr-tearing", "fifo-relaxed", "fifo", "mailbox"]);
 export const VALID_UMA_POLICIES = Object.freeze(["aggressive", "balanced", "clean-only"]);
 export const VALID_LOW_LATENCY_MODES = Object.freeze(["off", "on", "boost"]);
+export const VALID_PREWARM_MODES = Object.freeze(["smart", "full", "on_demand"]);
 
 const ALLOWED_TOP_KEYS = new Set([
   "schema",
@@ -125,10 +128,15 @@ const ALLOWED_SETTING_KEYS = new Set([
   "vram_headroom_mb",
   "uma_eviction_policy",
   "shader_prewarm",
+  "prewarm_mode",
+  "commit_reserve_gb",
   "async_compute",
   "low_latency_mode",
   "stream_budget_mb",
 ]);
+
+/** Settings added in v1.2.0: present in all built-in presets, optional when reading older files. */
+const OPTIONAL_SETTING_KEYS = new Set(["prewarm_mode", "commit_reserve_gb"]);
 
 const WINDOWS_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -164,6 +172,8 @@ const DEFAULT_SETTINGS = {
   vram_headroom_mb: 768,
   uma_eviction_policy: "balanced",
   shader_prewarm: true,
+  prewarm_mode: "smart",
+  commit_reserve_gb: 4,
   async_compute: true,
   low_latency_mode: "on",
   stream_budget_mb: 4096,
@@ -266,6 +276,7 @@ export const BUILTIN_PRESETS = deepFreeze({
       frame_gen: "none",
       frame_cap_hz: 120,
       pso_workers: 2,
+      commit_reserve_gb: 6,
       pso_cache_budget_mb: 256,
       vram_headroom_mb: 512,
       uma_eviction_policy: "clean-only",
@@ -415,7 +426,7 @@ export function validateProfile(profile) {
     if (!ALLOWED_SETTING_KEYS.has(key)) errors.push(`unknown setting "${key}"`);
   }
   for (const req of ALLOWED_SETTING_KEYS) {
-    if (!(req in s)) errors.push(`missing required setting "settings.${req}"`);
+    if (!OPTIONAL_SETTING_KEYS.has(req) && !(req in s)) errors.push(`missing required setting "settings.${req}"`);
   }
 
   checkEnum(errors, s, "upscaler", VALID_UPSCALERS);
@@ -424,6 +435,7 @@ export function validateProfile(profile) {
   checkEnum(errors, s, "present_mode", VALID_PRESENT_MODES);
   checkEnum(errors, s, "uma_eviction_policy", VALID_UMA_POLICIES);
   checkEnum(errors, s, "low_latency_mode", VALID_LOW_LATENCY_MODES);
+  if ("prewarm_mode" in s) checkEnum(errors, s, "prewarm_mode", VALID_PREWARM_MODES);
 
   for (const boolKey of ["vrr_tearing", "shader_prewarm", "async_compute"]) {
     if (typeof s[boolKey] !== "boolean") errors.push(`settings.${boolKey} must be a boolean`);
@@ -438,6 +450,7 @@ export function validateProfile(profile) {
   checkIntRange(errors, s, "max_frame_latency", 1, 4, "settings");
   checkIntRange(errors, s, "catch_up_frames", 0, 3, "settings");
   checkIntRange(errors, s, "pso_workers", 1, 32, "settings");
+  if ("commit_reserve_gb" in s) checkIntRange(errors, s, "commit_reserve_gb", 1, 32, "settings");
   checkIntRange(errors, s, "pso_cache_budget_mb", 64, 4096, "settings");
   checkIntRange(errors, s, "vram_headroom_mb", 256, 8192, "settings");
   checkIntRange(errors, s, "stream_budget_mb", 256, 16384, "settings");
@@ -595,6 +608,9 @@ export function clampProfileForVendor(profile, hardware = {}) {
       if (next.settings.vram_headroom_mb < 512) {
         applyClamp(next.settings, "vram_headroom_mb", "settings.vram_headroom_mb", 512, `16 GB RAM commit-budget guard (${ramGb} GB detected): enforced >= 512 MiB VRAM headroom`);
       }
+      if (typeof next.settings.commit_reserve_gb !== "number" || next.settings.commit_reserve_gb < 6) {
+        applyClamp(next.settings, "commit_reserve_gb", "settings.commit_reserve_gb", 6, `16 GB RAM commit-budget guard (${ramGb} GB detected): raised commit_reserve_gb to 6 GiB`);
+      }
     } else if (ramGb <= 24 && next.settings.pso_workers > 4) {
       applyClamp(next.settings, "pso_workers", "settings.pso_workers", 4, `<= 24 GB RAM guard (${ramGb} GB detected): clamped pso_workers to 4`);
     }
@@ -702,9 +718,18 @@ export function legacyToDeckProfile(legacy) {
   }
   const s = legacy.settings;
   const droppedFields = [];
-  const defaultedFields = ["commitReserveGb", "subrenderWorkers", "precisionGuardStrict", "vramShieldEnabled", "telemetryPauseWhenHidden"];
+  const defaultedFields = ["subrenderWorkers", "precisionGuardStrict", "vramShieldEnabled", "telemetryPauseWhenHidden"];
 
   const mapped = new Set(["id", "name", "description", "settings.upscaler", "settings.present_mode", "settings.frame_cap_hz", "settings.pso_workers"]);
+
+  const reserveRange = DECK_RANGES.commitReserveGb;
+  let commitReserveGb = DECK_LEGACY_DEFAULTS.commitReserveGb;
+  if ("commit_reserve_gb" in s && typeof s.commit_reserve_gb === "number" && Number.isInteger(s.commit_reserve_gb)) {
+    commitReserveGb = Math.max(reserveRange.min, Math.min(reserveRange.max, s.commit_reserve_gb));
+    mapped.add("settings.commit_reserve_gb");
+  } else {
+    defaultedFields.unshift("commitReserveGb");
+  }
 
   let targetFps = s.frame_cap_hz;
   if (!(targetFps > 0)) {
@@ -728,7 +753,7 @@ export function legacyToDeckProfile(legacy) {
     targetFrameMs: round2(1000 / targetFps),
     upscalerMode: LEGACY_UPSCALER_TO_DECK[s.upscaler],
     presentMode,
-    commitReserveGb: DECK_LEGACY_DEFAULTS.commitReserveGb,
+    commitReserveGb,
     compileWorkersCap: Math.max(range.min, Math.min(range.max, s.pso_workers)),
     subrenderWorkers: DECK_LEGACY_DEFAULTS.subrenderWorkers,
     precisionGuardStrict: DECK_LEGACY_DEFAULTS.precisionGuardStrict,

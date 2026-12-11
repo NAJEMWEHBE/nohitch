@@ -11,6 +11,7 @@ import {
   DRED_MODE_ALWAYS_ON,
   DRED_MODE_DEFAULT,
   LAUNCHER_EXTRAS,
+  PREWARM_MODE_DEFAULT,
   RUNTIME_WIRED_CATALOG_IDS,
   UPSCALER_QUALITY_DEFAULT,
   launchSettingsFor,
@@ -27,10 +28,16 @@ import {
 } from '../i18n/formatters';
 import type { TranslationKey } from '../i18n/types';
 import { LanguageSwitcher } from './LanguageSwitcher';
+import { overlayLaunchLines, overlayPreviewOptions, type OverlayChoice } from '../contracts/overlay';
+import { OverlaySection } from './OverlaySection';
+import type { PrewarmStatus } from '../contracts/prewarm';
+import { isTauriDesktop } from '../services/tauriBridge';
+import { PrewarmControl } from './PrewarmControl';
 
 /** The Runtime variable key each wired catalog row reaches (see contracts/launch.ts). */
 const CATALOG_RUNTIME_VAR_KEYS: Readonly<Record<string, TranslationKey>> = {
   'upscaler-quality': 'settings.wired.upscaler-quality',
+  'shader-prewarm': 'settings.wired.shader-prewarm',
   'dred-mode': 'settings.wired.dred-mode',
 };
 
@@ -72,11 +79,23 @@ interface ProfilesPanelProps {
   hardwareTier: HardwareVendor;
   overrides: Record<string, string>;
   onChangeOverrides: (next: Record<string, string>) => void;
+  overlay: OverlayChoice;
+  onChangeOverlay: (next: OverlayChoice) => void;
   onSelectHardwareTier: (tier: HardwareVendor) => void;
   onChangeProfile: (profile: TuningProfile) => void;
   onRevertStock: () => void;
   onCacheReset: () => void;
   cacheResetMessage: string | null;
+  /** Shader pre-compile: all optional, so the panel still renders without a backend. */
+  prewarmStatus?: PrewarmStatus | null;
+  /** The game is running, so a pre-compile may not start. */
+  gameRunning?: boolean;
+  onStartPrewarm?: () => void;
+  onStopPrewarm?: () => void;
+  /** Re-reads the pre-compile status when All settings opens. */
+  onRefreshPrewarm?: () => void;
+  /** Why the last pre-compile start was refused. */
+  prewarmError?: string | null;
 }
 
 type CatalogTag = 'All' | 'NVIDIA' | 'AMD' | 'Intel' | 'DXR' | 'VRR' | 'HDR' | 'Ultrawide' | 'Frame-Gen';
@@ -213,17 +232,18 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
   {
     id: 'shader-prewarm',
     group: 'Graphics & Ray Tracing',
-    name: 'Shader pre-warm & Precision Guard',
+    name: 'Pipeline pre-warm mode',
     nameKey: 'settings.item.shader-prewarm.name',
-    impact: 'Compiles validated DXIL pipelines ahead of play and guards RGB9E5 math.',
+    impact:
+      'Smart Pre-warm compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front and builds the rest gently in the background; Full Pre-warm compiles every pipeline before play; On-Demand skips pre-warming.',
     impactKey: 'settings.item.shader-prewarm.impact',
-    safeDefault: 'Pre-warm + Strict',
-    value: 'Pre-warm + Strict',
+    safeDefault: PREWARM_MODE_DEFAULT,
+    value: PREWARM_MODE_DEFAULT,
     tag: 'All',
     options: [
-      { value: 'Pre-warm + Strict', labelKey: 'settings.item.shader-prewarm.opt.prewarmStrict' },
-      { value: 'Background Async', labelKey: 'settings.item.shader-prewarm.opt.backgroundAsync' },
-      { value: 'Diagnostic (-Gis)', labelKey: 'settings.item.shader-prewarm.opt.diagnostic' },
+      { value: 'Smart Pre-warm', labelKey: 'settings.item.shader-prewarm.opt.smart' },
+      { value: 'Full Pre-warm', labelKey: 'settings.item.shader-prewarm.opt.full' },
+      { value: 'On-Demand', labelKey: 'settings.item.shader-prewarm.opt.onDemand' },
     ],
   },
   {
@@ -312,11 +332,19 @@ export function ProfilesPanel({
   hardwareTier,
   overrides,
   onChangeOverrides,
+  overlay,
+  onChangeOverlay,
   onSelectHardwareTier,
   onChangeProfile,
   onRevertStock,
   onCacheReset,
   cacheResetMessage,
+  prewarmStatus = null,
+  gameRunning = false,
+  onStartPrewarm,
+  onStopPrewarm,
+  onRefreshPrewarm,
+  prewarmError = null,
 }: ProfilesPanelProps) {
   const { t, tBackend } = useI18n();
   const [holdProgress, setHoldProgress] = useState(0);
@@ -331,10 +359,17 @@ export function ProfilesPanel({
     t('launch.commandPlaceholder'),
     t('launch.stateDirPlaceholder'),
     ...envPlan.set.map(([k, v]) => `${k}=${v}`),
+    ...overlayLaunchLines(overlay),
     ...LAUNCHER_EXTRAS,
   ];
   const unwiredFields = listUnwiredProfileFields();
   const groups = ['All', ...Array.from(new Set(DEFAULT_SETTINGS_CATALOG.map((s) => s.group)))];
+
+  // Opening All settings re-reads the pre-compile status, so the count is current.
+  useEffect(() => {
+    // Once per open: a new callback identity must not re-fire it.
+    onRefreshPrewarm?.();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -396,11 +431,14 @@ export function ProfilesPanel({
     { id: 'xess', label: t('profiles.upscaler.xess'), supported: true },
   ];
 
-  // Only DLSS Frame Gen reaches the Runtime; the other modes have no Runtime knob.
+  // Only the two frame generators reach the Runtime; the other modes have no Runtime knob.
+  // DLSS Frame Gen needs an RTX 40 or 50 card and NVIDIA's files (Auto-Detect fetches them);
+  // FSR Frame Gen runs on any card.
   const presentModes: { id: PresentMode; label: string; supported: boolean }[] = [
     { id: 'tearing_vrr', label: t('profiles.present.tearing_vrr'), supported: true },
     { id: 'vsync', label: t('profiles.present.vsync'), supported: true },
     { id: 'frame_gen_dlss_g', label: t('profiles.present.frame_gen_dlss_g'), supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'frame_gen_fsr', label: t('profiles.present.frame_gen_fsr'), supported: true },
     { id: 'mailbox', label: t('profiles.present.mailbox'), supported: true },
   ];
 
@@ -525,8 +563,9 @@ export function ProfilesPanel({
                 </span>
                 <input
                   type="range"
-                  min={2}
-                  max={8}
+                  aria-label={t('profiles.commitReserveAria')}
+                  min={1}
+                  max={32}
                   step={1}
                   value={activeProfile.commitReserveGb}
                   onChange={(e) =>
@@ -698,7 +737,7 @@ export function ProfilesPanel({
             <div style={{ border: 'var(--kd-rule)', padding: 12 }}>
               {unwiredFields.map((f) => (
                 <div key={f.field} style={{ fontSize: 13, color: 'var(--kd-text-mid)', padding: '2px 0' }}>
-                  {formatUnwiredProfileFieldLabel(f.field, f.label, t)}:{' '}
+                  <bdi>{formatUnwiredProfileFieldLabel(f.field, f.label, t)}</bdi>:{' '}
                   <bdi dir="ltr">{String(activeProfile[f.field])}</bdi>
                 </div>
               ))}
@@ -708,38 +747,58 @@ export function ProfilesPanel({
               <div className="kd-label" style={{ marginBottom: 8 }}>
                 {t('profiles.cacheMaintenanceLabel')}
               </div>
-              <button
-                type="button"
-                className="kd-key is-danger"
-                onPointerDown={startHold}
-                onPointerUp={stopHold}
-                onPointerLeave={stopHold}
-                onPointerCancel={stopHold}
-                onKeyDown={(e) => {
-                  if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
-                    e.preventDefault();
-                    startHold();
-                  }
-                }}
-                onKeyUp={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    stopHold();
-                  }
-                }}
-                onBlur={stopHold}
-              >
-                <span className="kd-key-fill" style={{ height: `${holdProgress}%` }} />
-                <span>{t('profiles.cacheClearButton')}</span>
-              </button>
-              {cacheResetMessage && (
-                <div className="kd-subtitle" style={{ color: 'var(--kd-kerosene)', marginTop: 8 }}>
-                  {tBackend(cacheResetMessage)}
+              <div className="kd-cache-actions">
+                <div>
+                  <button
+                    type="button"
+                    className="kd-key is-danger"
+                    onPointerDown={startHold}
+                    onPointerUp={stopHold}
+                    onPointerLeave={stopHold}
+                    onPointerCancel={stopHold}
+                    onKeyDown={(e) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
+                        e.preventDefault();
+                        startHold();
+                      }
+                    }}
+                    onKeyUp={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        stopHold();
+                      }
+                    }}
+                    onBlur={stopHold}
+                  >
+                    <span className="kd-key-fill" style={{ height: `${holdProgress}%` }} />
+                    <span>{t('profiles.cacheClearButton')}</span>
+                  </button>
+                  {cacheResetMessage && (
+                    <div className="kd-subtitle" style={{ color: 'var(--kd-kerosene)', marginTop: 8 }}>
+                      {tBackend(cacheResetMessage)}
+                    </div>
+                  )}
                 </div>
-              )}
+                <PrewarmControl
+                  variant="settings"
+                  status={prewarmStatus}
+                  gameRunning={gameRunning}
+                  desktop={isTauriDesktop()}
+                  onStart={() => onStartPrewarm?.()}
+                  onStop={() => onStopPrewarm?.()}
+                  error={prewarmError}
+                />
+              </div>
             </div>
           </div>
         </div>
       </div>
+
+      <OverlaySection
+        choice={overlay}
+        targetFps={activeProfile.targetFps}
+        preview={overlayPreviewOptions(envPlan.set)}
+        onChange={onChangeOverlay}
+      />
 
       <div className="kd-panel">
         <div className="kd-panel-head" style={{ flexWrap: 'wrap' }}>

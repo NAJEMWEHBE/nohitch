@@ -70,7 +70,17 @@ describe('the setup sheet', () => {
 
   it('gives every row its now value, recommended value, reason and a Certain or Estimate tag', () => {
     const html = view();
-    for (const label of ['Upscaler', 'Upscaler quality', 'Frame generation', 'Target FPS', 'Compile workers', 'Sub-render workers', 'GPU crash breadcrumbs (DRED)']) {
+    for (const label of [
+      'Upscaler',
+      'Upscaler quality',
+      'Frame generation',
+      'Target FPS',
+      'Compile workers',
+      'Commit reserve',
+      'Pipeline pre-warm',
+      'Sub-render workers',
+      'GPU crash breadcrumbs (DRED)',
+    ]) {
       const row = rowHtml(html, label);
       expect(row, label).toMatch(/>(Certain|Estimate)</);
       expect(row.length, label).toBeGreaterThan(200);
@@ -131,6 +141,8 @@ describe('the setup sheet', () => {
   it('lists the advice the Runtime cannot take yet, apart from the sheet', () => {
     const html = view();
     expect(html).toContain('Not sent yet');
-    expect(html).toContain('Commit reserve');
+    const notSentSection = html.slice(html.indexOf('Not sent yet'));
+    expect(notSentSection).toContain('VRAM Budget Shield');
+    expect(notSentSection).not.toContain('Commit reserve');
   });
 });
