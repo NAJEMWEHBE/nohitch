@@ -1,0 +1,175 @@
+<p align="center">
+  <img src="assets/nohitch-banner.svg" alt="NoHitch — Windows D3D12 Runtime and Pit-Wall Control Deck" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/NAJEMWEHBE/nohitch/actions/workflows/ci.yml"><img src="https://github.com/NAJEMWEHBE/nohitch/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest"><img src="https://img.shields.io/badge/Download-v1.1.0%20(.exe%20%2F%20ZIP)-F59E0B?style=flat-square&labelColor=121417" alt="Download v1.1.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-22C55E?style=flat-square&labelColor=121417" alt="License: GPL-3.0-or-later" /></a>
+  <img src="https://img.shields.io/badge/Engine-Rust%202024%20%2B%20D3D12%20SM%206.6-60A5FA?style=flat-square&labelColor=121417" alt="Rust + D3D12 SM 6.6" />
+  <img src="https://img.shields.io/badge/GPUs-NVIDIA%20%C2%B7%20AMD%20%26%20Intel%20untested-A78BFA?style=flat-square&labelColor=121417" alt="NVIDIA; AMD and Intel untested on hardware" />
+  <img src="https://img.shields.io/badge/Privacy-No%20telemetry%20upload-14B8A6?style=flat-square&labelColor=121417" alt="No analytics or telemetry upload" />
+</p>
+
+<p align="center">
+  <strong><a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest">Download v1.1.0 (.exe)</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://najemwehbe.github.io/nohitch/">Project Page</a></strong> &nbsp;·&nbsp;
+  <strong><a href="COMPATIBILITY.md">Compatibility</a></strong> &nbsp;·&nbsp;
+  <strong><a href="#what-is-measured">What Is Measured</a></strong> &nbsp;·&nbsp;
+  <strong><a href="#quick-start">Quick Start</a></strong> &nbsp;·&nbsp;
+  <strong><a href="CONTRIBUTING.md">Contributing</a></strong>
+</p>
+
+---
+
+## What is NoHitch?
+
+**NoHitch** is an independent, clean-room open-source Windows compatibility **Runtime** (Rust + D3D12 / DXIL SM 6.6 / DXR) and a desktop **Control Deck** (Tauri v2 + React). It aims to reduce shader stutter, frame-pacing drift and memory spikes. It has not been tested with a game yet.
+
+> **Clean-Room & Legal Notice:** Forked cleanly from the original upstream `cnf src_3 (67a25de)` base (descended from [VIctory](https://github.com/Marvisak/VIctory), GPL-3.0-or-later) and completely independent of downstream forks. **This repository contains no game files, encryption keys, DRM handling, decryption code, or copyrighted assets.** You must provide your own legal title copy.
+
+---
+
+## Download Ready-to-Run Windows x64 Binaries
+
+Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.com/NAJEMWEHBE/nohitch/releases/latest)** and check it against its SHA-256 list:
+
+| Download | Best For |
+| :--- | :--- |
+| **[`NoHitch-1.1.0-win64.zip`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.zip)** | **Most users** — portable bundle (Control Deck `.exe`, Runtime `.exe`, DirectX 12 Agility SDK `D3D12\`, compiled `.dxil` shaders, checksums). It has no `tools\` folder: the Node.js tools below need a GitHub clone. |
+| **[`NoHitch-Control-Deck.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/NoHitch-Control-Deck.exe)** | Control Deck on its own |
+| **[`nohitch-runtime.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/nohitch-runtime.exe)** | Runtime CLI on its own |
+| **[`NoHitch-1.1.0-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.sha256.txt)** | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
+
+---
+
+## What the Code Does
+
+| Area | What NoHitch Does | Status |
+| :--- | :--- | :--- |
+| **Cross-Vendor Descriptor Heap** | `1M` (NVIDIA) and `2M` (AMD / Intel) heap layouts sharing one host window. The 85 replacement shaders take their descriptor slot numbers from named macros in `nohitch_slots.hlsli` (generated at build time) instead of hardcoded numbers. | AMD and Intel layouts pass static checks; untested on that hardware. |
+| **Frame Pacing** | Frame interval on a fixed microsecond grid; display modes read from DXGI with their rational refresh (`60000/1001` stays 59.94 Hz); dead-window check and occluded-window backoff. | Aims to avoid repeated frames and to stop a minimized window from spinning the GPU. Not tested on a TV. |
+| **PSO Compile Gate** | Concurrent pipeline compiles are limited to one per GiB of free Windows commit above a 2 GiB reserve. `LARP_PIPELINE_WORKERS` caps the worker count. | Aims to keep low-RAM PCs from running out of commit during shader compiles. The Runtime does not detect installed RAM. |
+| **VRAM Placement Cap** | Title copies are placed only while card memory in use stays under four fifths of the budget. With frame generation on and a budget under 10 GiB, a further 512 MiB is kept free. | No reserve on larger cards or with frame generation off. |
+| **Runtime Building Blocks** | Built and unit-tested but **not used by the Runtime yet**: lock-free `SlotTable`, 64-shard `ShardedViews`, and the `CleanOnly` 64 KiB sparse UMA page manager (with its 6 GiB commit-reserve helper). Also in the code: `StagingPool` + AVL index (DirectStorage) and `HeapPin` audio guards. | The prototypes have no callers outside their tests. |
+| **Pit-Wall Control Deck** | Tauri v2 desktop app. It starts the Runtime on a title `.exe` you pick, shows the Runtime's telemetry and stall files while it runs (demo graphs when no Runtime is attached), pauses its graphs while hidden or while the Runtime runs, and clears its own shader cache folder (`%LOCALAPPDATA%\NoHitch\shader-cache`), refusing paths that overlap the save folder. **Auto-Detect** reads the PC's GPU, video and system memory, CPU and display and proposes a setup, one reasoned row per setting; Apply changes only the ticked rows, plus any value the detected card cannot run (shown locked, with its reason). Your settings are saved between sessions. | Up to seven settings are sent at launch (compile workers, target FPS, upscaler; upscaler quality and DLSS frame generation only with DLSS or FSR on; sub-render workers; DRED only when Always On); the rest are marked **Not wired yet**. Auto-Detect's picks are rules of thumb tagged Certain or Estimate, not measured in a game. The cache button does not clear the Runtime's own cache (`%LOCALAPPDATA%\larp\cache\shaders`). |
+| **CLI Tools (GitHub clone only)** | `Setup Doctor` (VC++ runtime, DirectX 12, pagefile and commit, overlays, HAGS, cache/save folders), `Profile CLI`, `Shader Precision Guard`, `Diagnostic Bundle` (scrubbed), and the hardware picker on the project page. | `profile-cli apply` writes `profiles/active.json` in the state folder. The Runtime never reads that file. |
+
+---
+
+## What Is Measured
+
+No performance numbers are published here. Earlier versions of this README listed timings and sizes taken on v1.0.0; they were not re-measured and no log of them is kept in the repo, so they were removed.
+
+What CI runs on every push (see `.github/workflows/ci.yml`):
+
+- `node tools/privacy-check.mjs`, `node tools/shader-audit.mjs`, the cross-vendor and compatibility-tracker audits, every Node test suite, and `node tools/verify-all.mjs`.
+- `cargo check` and `cargo test` for the Runtime workspace.
+- `cargo clippy -- -D warnings` and `cargo test` for the Control Deck backend. Only the Control Deck runs clippy with `-D warnings`.
+
+> **Not measured yet:** no game has been run through NoHitch in this repository, so there are no in-game frame times or FPS. AMD Radeon and Intel Arc layouts pass static checks only and are untested on hardware. Hardware reports are welcome via the [Hardware Report form](.github/ISSUE_TEMPLATE/hardware_report.yml).
+
+---
+
+## Hardware Support Matrix
+
+| GPU / System Tier | Descriptor Heap | Runtime Upscaler & Frame Gen | `profile-cli` Preset | Tested |
+| :--- | :--- | :--- | :--- | :--- |
+| **NVIDIA RTX 40 / 50** | 1M | DLSS or FSR; DLSS or FSR frame generation | `nvidia-rtx-flagship` / `nvidia-rtx-balanced` | Not with a game |
+| **NVIDIA RTX 20 / 30** | 1M | DLSS or FSR; FSR frame generation (DLSS frame generation needs RTX 40 / 50) | `nvidia-rtx-balanced` / `nvidia-rtx-8gb-safe` | Not with a game |
+| **AMD Radeon RX 6000–9000** | 2M | FSR; FSR frame generation | `amd-radeon-rdna` | Static checks only; untested on hardware |
+| **Intel Arc A / B Series** | 2M | FSR or the title's own upscaler (no XeSS); FSR frame generation | `intel-arc-xess` (the name is historical: the Runtime has no XeSS) | Static checks only; untested on Arc |
+| **Low-RAM PCs** | Vendor-matched | Compile gate: one compile per free GiB of commit above 2 GiB | `low-ram-16gb-safe` | Unit tests only |
+
+The Runtime's upscaler setting offers `off`, `dlss` or `fsr` (`crates/larp-game/src/settings.rs`). The `profile-cli` presets write `profiles/active.json`, which the Runtime does not read.
+
+---
+
+## Quick Start
+
+### Option A — Hardware Picker (in the browser)
+Open the **[project page](https://najemwehbe.github.io/nohitch/)** (or local [`site/index.html`](site/index.html)) and pick your GPU, VRAM, RAM and refresh rate. It builds a `profile-cli apply` command for a GitHub clone. That command writes `profiles/active.json`, which the Runtime does not read yet.
+
+See **[COMPATIBILITY.md](COMPATIBILITY.md)** for subsystem status and how to submit a hardware report.
+
+### Option B — Fresh Clone, Checks and Build (PowerShell)
+
+Requirements: **Windows 10/11 x64**, **Node.js 20+**, and (to build the Runtime and the Control Deck `.exe`) **Rust**, **MSVC C++17**, and **Windows SDK `dxc`**.
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/NAJEMWEHBE/nohitch.git
+cd nohitch
+
+# 2. Check your PC (VC++ runtime, DirectX 12, pagefile, overlays, HAGS, folders)
+node tools/setup-doctor.mjs
+
+# 3. Install Control Deck packages, build its front end, and run the verification gate
+cd app
+npm ci
+npm run build
+cd ..
+node tools/verify-all.mjs
+
+# 4. Build the Runtime (larp.exe) and the Control Deck, as .github/workflows/release.yml does
+cargo build --release --locked -p larp
+cargo build --release --locked --manifest-path app/src-tauri/Cargo.toml --features tauri/custom-protocol
+
+# 5. The Control Deck looks for nohitch-runtime.exe beside its own .exe
+Copy-Item target\release\larp.exe app\src-tauri\target\release\nohitch-runtime.exe
+```
+
+Without `--features tauri/custom-protocol` the Control Deck builds in dev mode and loads a localhost URL instead of the bundled `app/dist`. To point the Control Deck at a Runtime elsewhere, set `NOHITCH_RUNTIME_EXE`.
+
+For full walkthroughs, see the **[Easy Install & Play Guide](docs/EASY-INSTALL-AND-PLAY-GUIDE.md)** and **[Settings & Tuning Guide](docs/SETTINGS-AND-TUNING-GUIDE.md)**.
+
+---
+
+## Repository Layout
+
+| Path | Purpose |
+| :--- | :--- |
+| `crates/*` & `apps/larp` | Core Rust D3D12 / DXIL / DXR / HLE compatibility runtime (`larp.exe`) |
+| `shaders/replace/` | HLSL SM 6.6 replacement shaders; `nohitch_slots.hlsli` is generated at build time by `apps/larp/build.rs` |
+| `app/` | Pit-Wall desktop Control Deck (React 19 + TypeScript + Tauri v2 backend) |
+| `site/index.html` | Project page with the hardware picker |
+| `tools/` & `scripts/` | `setup-doctor`, `profile-cli`, `diag-bundle`, `shader-audit`, `cross-vendor-audit`, `compat-tracker`, `privacy-check`, `package-nohitch.ps1`, `Verify-NoHitchRelease.ps1` |
+| `assets/` | Pit-Wall vector identity (`nohitch-logo.svg`, `nohitch-banner.svg`) |
+| `docs/` & `COMPATIBILITY.md` | Install & tuning guides, code-signing guide, compatibility registry (`docs/compatibility.json`), ADRs (`docs/adr/`), `GLOSSARY.md`, `CHANGELOG.md` |
+
+---
+
+## Habits Borrowed From Other Projects & Review Guide
+
+NoHitch borrows working habits from these open-source graphics and compatibility projects:
+
+| Reference Project | Habit | How NoHitch Applies It |
+| :--- | :--- | :--- |
+| **[RPCS3](https://github.com/RPCS3/rpcs3)** | Clear hardware demands, clean-room legal boundary, and navigation from the README top. | Clean-room notice, quick nav bar, and hardware tiers. |
+| **[shadPS4](https://github.com/shadps4-emu/shadPS4)** | Onboarding and structured issue intake. | Quick start, the project-page hardware picker, and the [Hardware Report](.github/ISSUE_TEMPLATE/hardware_report.yml) form. |
+| **[DXVK](https://github.com/doitsujin/dxvk)** | Driver/GPU bug templates, environment-variable logging, and focused subsystem commits. | GPU/driver fields in the [Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml), `Setup Doctor`, and scoped commits. |
+| **[Xenia Canary](https://github.com/xenia-canary/xenia-canary)** | Status badges, experimental caveats, and reproducible build instructions. | Build steps copied from the release workflow and a *"What Is Measured"* section. |
+| **[Dolphin](https://github.com/dolphin-emu/dolphin)** | Long-term documentation (ADRs, guides) and regression testing. | `docs/adr/`, `GLOSSARY.md`, `tools/bench-harness.mjs`, and automated tests in CI. |
+
+### 5-Point Checklist to Review This Repo
+
+1. **Privacy & Clean-Room Hygiene:** Run `node tools/privacy-check.mjs` (it should report no personal paths, secrets or keys in tracked files) and check that `LICENSE` is the unmodified GNU GPL-3.0.
+2. **Shader & Cross-Vendor Static Checks:** Run `node tools/shader-audit.mjs` and `node tools/cross-vendor-audit.mjs`. These are static checks of the shader sources and presets, not hardware runs.
+3. **Verification Gate:** Run `npm ci` inside `app/`, then `node tools/verify-all.mjs` (privacy, shader audit, CLI tools, Control Deck tests, and production build).
+4. **Rust Tests:** Run `cargo test --workspace` and `cargo test --manifest-path app/src-tauri/Cargo.toml`. CI runs clippy with `-D warnings` on the Control Deck only.
+5. **Measured Claims Only:** Check that every number in `README.md` has a recorded measurement in the repo, and that tested and untested hardware are kept apart.
+
+---
+
+## Upstream Credits (GPL-3.0-or-later)
+
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors — original base of the compatibility runtime (GPL-3.0-or-later).
+- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (GPL-2.0-only) — used upstream as a behavioral reference; fixes were written anew in VIctory's code.
+- **[Darner](https://git.gtahub.st/TrustNo1/Darner)** by TrustNo1 and contributors (GPL-3.0) — upstream source of mouse/keyboard bindings and 1:1 look hooks (`v2026.12.04.01`).
+
+---
+
+## Contributing & License
+
+- Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for build checks and commit guidelines, and **[SECURITY.md](SECURITY.md)** for what goes over the network and what the tools scrub.
+- Licensed under **GNU GPL-3.0-or-later** — see [LICENSE](LICENSE).
