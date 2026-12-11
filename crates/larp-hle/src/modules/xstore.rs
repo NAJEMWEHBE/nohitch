@@ -1,8 +1,6 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons but
-//! those named in `LARP_OWNED` (durables the user bought on their console
-//! account, whose licences are then valid); what
-//! needs the store service (catalog, consumables, purchase and update
+//! local and active (a full, owned game); the user owns no add-ons, so no
+//! durable's licence is valid; what needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -143,28 +141,9 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The store ids of add-ons the user owns on their console account
-/// (`LARP_OWNED`: ids separated by commas, as the store names them, such as
-/// `9PN4LLBR8RCH`, the Ultimate Edition Upgrade). Not set: none, as before.
-/// Only durables named here get a valid licence; nothing is granted by
-/// pattern or to every id asked.
-fn owned_ids() -> &'static [String] {
-    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    OWNED.get_or_init(|| {
-        let ids: Vec<String> = std::env::var("LARP_OWNED")
-            .unwrap_or_default()
-            .split(',')
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        tracing::info!(owned = ?ids, "store: add-ons the user owns (LARP_OWNED)");
-        ids
-    })
-}
-
-/// A durable's licence is valid if the user owns it ([`owned_ids`]). Every
-/// id asked is said once, with the answer, so the ids a title asks for can
-/// be read from the log.
+/// The user owns no add-ons, so a durable's licence is never valid. Every
+/// id asked is said once, so the ids a title asks for can be read from the
+/// log.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
@@ -172,15 +151,14 @@ extern "system" fn license_for_durables_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let id = text(store_id).unwrap_or_default();
-    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
         said.push(id.to_string());
-        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+        tracing::info!(store_id = %id, "store: durable licence asked (not owned)");
     }
     drop(said);
-    license_for(owned, block)
+    license_for(false, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -438,3 +416,54 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    fn block() -> AsyncBlock {
+        AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        }
+    }
+
+    /// Whether the licence a finished licence call hands out is valid, asked as the title asks.
+    fn licence(begin: impl FnOnce(*mut AsyncBlock) -> HRESULT) -> bool {
+        let mut b = block();
+        assert_eq!(begin(&mut b), S_OK);
+        let mut out: Handle = std::ptr::null();
+        assert_eq!(license_result(std::ptr::null(), &mut b, &mut out), S_OK);
+        is_license_valid(std::ptr::null(), out)
+    }
+
+    /// No environment variable marks a store add-on as owned: a durable's licence is never
+    /// valid offline, whatever `LARP_OWNED` holds.
+    #[test]
+    fn no_add_on_is_owned_through_the_environment() {
+        let id = "TESTADDON0001";
+        // SAFETY: no other test of this binary reads or writes this variable.
+        unsafe { std::env::set_var("LARP_OWNED", id) };
+        let store_id = CString::new(id).unwrap();
+        let valid = licence(|b| {
+            license_for_durables_async(std::ptr::null(), std::ptr::null(), store_id.as_ptr(), b)
+        });
+        assert!(!valid, "a durable named in LARP_OWNED got a valid licence");
+    }
+
+    /// The game's own package keeps its valid licence; any other package has none.
+    #[test]
+    fn only_the_game_package_is_licensed() {
+        let ours = CString::new(xpackage::identifier()).unwrap();
+        let other = CString::new("FFFFFFFF").unwrap();
+        assert!(licence(|b| {
+            license_for_package_async(std::ptr::null(), std::ptr::null(), ours.as_ptr(), b)
+        }));
+        assert!(!licence(|b| {
+            license_for_package_async(std::ptr::null(), std::ptr::null(), other.as_ptr(), b)
+        }));
+    }
+}
