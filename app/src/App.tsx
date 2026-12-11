@@ -30,6 +30,7 @@ import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
 import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
+import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
 
 type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
 type DeckMode = 'compact' | 'pitwall';
@@ -55,6 +56,16 @@ export function App() {
   const [selectedFrameIndex, setSelectedFrameIndex] = useState<number | null>(null);
   const [cacheResetMessage, setCacheResetMessage] = useState<string | null>(null);
   const [launchState, setLaunchState] = useState<'standby' | 'launching' | 'hidden-gaming'>('standby');
+  // Manual update check: idle until the user clicks "Check Updates". No call on startup.
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | { status: 'idle' | 'checking' }>({ status: 'idle' });
+  // The rail collapses to icons at <=1360px (deck.css); the update status then floats beside the rail.
+  const [railCollapsed, setRailCollapsed] = useState(() => window.matchMedia('(max-width: 1360px)').matches);
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 1360px)');
+    const onChange = () => setRailCollapsed(query.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
 
   const simRef = useRef<TelemetrySimulatorState | null>(null);
   const lastLiveFrameRef = useRef<number>(-1);
@@ -269,6 +280,31 @@ export function App() {
     setTick((t) => t + 1);
   };
 
+  const handleCheckUpdates = async () => {
+    if (updateCheck.status === 'checking') return;
+    setUpdateCheck({ status: 'checking' });
+    setUpdateCheck(await checkForUpdates());
+  };
+
+  const updateStatusText =
+    updateCheck.status === 'checking'
+      ? 'Checking…'
+      : updateCheck.status === 'up-to-date'
+        ? `Up to date (v${CURRENT_APP_VERSION})`
+        : updateCheck.status === 'update-available'
+          ? `Update v${updateCheck.latestVersion} available`
+          : updateCheck.status === 'error'
+            ? 'Offline / check failed'
+            : null;
+  const updateTone =
+    updateCheck.status === 'up-to-date'
+      ? 'var(--kd-flag-green)'
+      : updateCheck.status === 'update-available'
+        ? 'var(--kd-kerosene)'
+        : updateCheck.status === 'error'
+          ? 'var(--kd-flag-red)'
+          : 'var(--kd-text-mid)';
+
   const handleLaunchClick = () => {
     if (preflight.verdict === 'BLOCKED') {
       setActiveTab('preflight');
@@ -408,6 +444,80 @@ export function App() {
         <div className="kd-rail-foot">
           <div className="kd-rail-brand-sub">Schema nohitch.telemetry.v1</div>
           <div className="kd-rail-brand-sub">Local-only · GPL-3.0-or-later</div>
+          <div style={{ position: 'relative', marginTop: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <button
+              type="button"
+              onClick={handleCheckUpdates}
+              disabled={updateCheck.status === 'checking'}
+              title={updateStatusText ? `Check Updates · ${updateStatusText}` : 'Check Updates (contacts GitHub only when clicked)'}
+              aria-label={updateStatusText ? `Check Updates. ${updateStatusText}` : 'Check Updates'}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                width: '100%',
+                minWidth: 0,
+                height: 28,
+                padding: '0 5px',
+                background: 'transparent',
+                border: 'var(--kd-rule)',
+                borderLeft: `2px solid ${updateTone}`,
+                color: 'var(--kd-text-mid)',
+                fontSize: 'var(--kd-t-label)',
+                fontWeight: 600,
+                letterSpacing: '0.02em',
+                cursor: updateCheck.status === 'checking' ? 'progress' : 'pointer',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+              }}
+            >
+              <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" style={{ flex: '0 0 12px', color: updateTone }}>
+                <path d="M10 2.5V5H7.5M2 9.5V7h2.5" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="square" />
+                <path d="M9.6 5A3.8 3.8 0 0 0 2.7 4M2.4 7a3.8 3.8 0 0 0 6.9 1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+              </svg>
+              <span className="kd-rail-label">Check Updates</span>
+            </button>
+            {updateStatusText && (
+              <div
+                aria-live="polite"
+                style={
+                  railCollapsed
+                    ? {
+                        // Collapsed 64px rail: float the status just right of the rail, no reflow.
+                        position: 'absolute',
+                        left: 'calc(100% + 28px)',
+                        bottom: 0,
+                        zIndex: 20,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 12,
+                        padding: '5px 10px',
+                        whiteSpace: 'nowrap',
+                        background: 'var(--kd-asphalt-950)',
+                        border: 'var(--kd-rule)',
+                        borderLeft: `2px solid ${updateTone}`,
+                        color: updateTone,
+                        fontSize: 'var(--kd-t-label)',
+                        lineHeight: 1.3,
+                      }
+                    : { display: 'flex', flexDirection: 'column', gap: 6, color: updateTone, lineHeight: 1.3 }
+                }
+              >
+                <span>{updateStatusText}</span>
+                {updateCheck.status === 'update-available' && (
+                  <a
+                    href={updateCheck.releaseUrl || RELEASES_PAGE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={`Open the v${updateCheck.latestVersion} release on GitHub`}
+                    style={{ color: 'var(--kd-kerosene)', fontWeight: 600, textDecoration: 'none', whiteSpace: 'nowrap' }}
+                  >
+                    ↗ Open Releases
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </aside>
 

@@ -1,0 +1,306 @@
+# NoHitch release: builds the Runtime and Control Deck on a clean Windows
+# runner, signs them when a certificate is configured, packages them with
+# tools/package-nohitch.ps1 (binary hygiene gate), writes one SHA-256
+# manifest, checks it with Windows PowerShell 5.1, and publishes the files.
+#
+#   git tag v0.2.0 && git push origin v0.2.0   -> published release
+#   Actions > Release > Run workflow           -> draft release (default)
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the leading v, for example 0.2.0"
+        required: true
+        type: string
+      draft:
+        description: "Create the GitHub Release as a draft"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  NODE_VERSION: "22"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build-and-release:
+    name: Build, package and publish
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The dispatch input reaches the script only through env, never inline,
+      # and must match the packager's own -Version pattern.
+      - name: Resolve version
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'push') { $raw = $env:GITHUB_REF_NAME } else { $raw = $env:INPUT_VERSION }
+          $version = ([string]$raw).Trim() -replace '^v', ''
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([\-+][0-9A-Za-z\.-]+)?$') {
+            throw "Version '$version' is not MAJOR.MINOR.PATCH[-pre]."
+          }
+          $deckToml = Get-Content -LiteralPath app/src-tauri/Cargo.toml -Raw
+          if ($deckToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            if ($Matches[1] -ne $version) {
+              Write-Host "::warning::Release $version differs from app/src-tauri/Cargo.toml version $($Matches[1])."
+            }
+          }
+          $prerelease = if ($version.Contains('-')) { 'true' } else { 'false' }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Releasing NoHitch $version (tag v$version, prerelease $prerelease)"
+
+      - name: Read the pinned Rust channel
+        id: toolchain
+        run: |
+          $match = Select-String -LiteralPath rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $match) { throw 'rust-toolchain.toml has no channel line.' }
+          $channel = $match.Matches[0].Groups[1].Value
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust ${{ steps.toolchain.outputs.channel }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Locate dxc.exe from the Windows SDK
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $dxc) { throw "dxc.exe not found under $kits\<version>\x64. Install the Windows SDK or set DXC." }
+          Write-Host "Using $dxc"
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install Control Deck dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Build Control Deck front end (app/dist)
+        working-directory: app
+        run: npm run build
+
+      # Same remap order as tools/package-nohitch.ps1 documents. rustc applies
+      # the last matching prefix, so the more specific CARGO_HOME (inside the
+      # user profile) wins over USERPROFILE. PDBALTPATH keeps only the PDB's
+      # file name in the PE debug directory. RUSTFLAGS splits on spaces, so a
+      # path with a space is refused here instead of breaking the build.
+      - name: Set path-free release RUSTFLAGS
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $repo = $env:GITHUB_WORKSPACE
+          foreach ($p in @($env:USERPROFILE, $cargoHome, $repo)) {
+            if ($p -match '\s') { throw "Path '$p' contains whitespace; RUSTFLAGS cannot carry it." }
+          }
+          $flags = @(
+            "--remap-path-prefix=$($env:USERPROFILE)=/user",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$repo=/src",
+            '-C', 'strip=symbols',
+            '-C', 'link-arg=/PDBALTPATH:%_PDB%'
+          ) -join ' '
+          Write-Host "RUSTFLAGS=$flags"
+          "RUSTFLAGS=$flags" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Release builds skip the CI cache on purpose: every shipped binary
+      # comes from a clean compile with the flags above.
+      - name: Build Runtime (larp.exe and compiled shader replacements)
+        run: cargo build --release --locked -p larp
+
+      # Without tauri/custom-protocol, Tauri 2 builds in dev mode and the
+      # window would load devUrl (localhost) instead of the bundled app/dist.
+      - name: Build Control Deck (nohitch-control-deck.exe)
+        run: cargo build --release --locked --manifest-path app/src-tauri/Cargo.toml --features tauri/custom-protocol
+
+      - name: Check build outputs
+        run: |
+          $need = @('target/release/larp.exe', 'app/src-tauri/target/release/nohitch-control-deck.exe')
+          foreach ($f in $need) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Missing build output: $f" }
+            Write-Host ("{0}  {1:N0} bytes" -f $f, (Get-Item -LiteralPath $f).Length)
+          }
+          $dxil = @(Get-ChildItem -LiteralPath target/shader-replace -Filter *.dxil -File -ErrorAction SilentlyContinue)
+          if ($dxil.Count -eq 0) { throw 'target/shader-replace has no compiled .dxil shaders.' }
+          Write-Host "Compiled shader replacements: $($dxil.Count)"
+
+      # Optional Authenticode signing. Runs only when the repository secret
+      # WINDOWS_SIGN_PFX_BASE64 exists; otherwise it prints one line and the
+      # release continues unsigned. Signing happens before packaging so the
+      # zip, the loose exes and every hash cover the same signed bytes.
+      # See docs/RELEASE-SIGNING.md.
+      - name: Authenticode signing (optional)
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          SIGN_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_BASE64)) {
+            Write-Host 'WINDOWS_SIGN_PFX_BASE64 is not configured: skipping Authenticode signing (release stays unsigned).'
+            exit 0
+          }
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $signtool = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found under $kits." }
+          $timestamp = if ([string]::IsNullOrWhiteSpace($env:SIGN_TIMESTAMP_URL)) { 'http://timestamp.digicert.com' } else { $env:SIGN_TIMESTAMP_URL }
+          $pfx = Join-Path $env:RUNNER_TEMP 'nohitch-signing.pfx'
+          try {
+            [System.IO.File]::WriteAllBytes($pfx, [System.Convert]::FromBase64String($env:SIGN_PFX_BASE64))
+            foreach ($exe in @('target/release/larp.exe', 'app/src-tauri/target/release/nohitch-control-deck.exe')) {
+              $signArgs = @('sign', '/fd', 'SHA256', '/f', $pfx, '/tr', $timestamp, '/td', 'SHA256', '/d', 'NoHitch')
+              if (-not [string]::IsNullOrEmpty($env:SIGN_PFX_PASSWORD)) { $signArgs += @('/p', $env:SIGN_PFX_PASSWORD) }
+              & $signtool @signArgs $exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $exe (exit $LASTEXITCODE)." }
+              $sig = Get-AuthenticodeSignature -LiteralPath $exe
+              Write-Host "$exe -> $($sig.Status) ($($sig.SignerCertificate.Subject))"
+            }
+          }
+          finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+
+      - name: Package with binary hygiene gate
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          & ./tools/package-nohitch.ps1 `
+            -Version $env:RELEASE_VERSION `
+            -RepoRoot $env:GITHUB_WORKSPACE `
+            -OutputDir (Join-Path $env:GITHUB_WORKSPACE 'release-out') `
+            -ControlDeckExe app/src-tauri/target/release/nohitch-control-deck.exe `
+            -RuntimeExe target/release/larp.exe `
+            -ShaderReplaceDir target/shader-replace `
+            -LicensePath LICENSE `
+            -ReadmePath README.md
+
+      # One manifest for every uploaded file, in the packager's own format:
+      # "<lowercase sha256>  <name>", LF line ends, UTF-8 without BOM.
+      - name: Assemble release files and combined SHA-256 manifest
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $v = $env:RELEASE_VERSION
+          $out = Join-Path $env:GITHUB_WORKSPACE 'release-out'
+          $up = Join-Path $env:GITHUB_WORKSPACE 'release-upload'
+          New-Item -ItemType Directory -Path $up -Force | Out-Null
+          $zipName = "NoHitch-$v-win64.zip"
+          $manifestName = "NoHitch-$v-win64.sha256.txt"
+          Copy-Item -LiteralPath (Join-Path $out $zipName) -Destination $up
+          Copy-Item -LiteralPath app/src-tauri/target/release/nohitch-control-deck.exe -Destination (Join-Path $up 'NoHitch-Control-Deck.exe')
+          Copy-Item -LiteralPath target/release/larp.exe -Destination (Join-Path $up 'nohitch-runtime.exe')
+          Copy-Item -LiteralPath scripts/Verify-NoHitchRelease.ps1 -Destination $up
+          $lines = New-Object System.Collections.Generic.List[string]
+          foreach ($name in @($zipName, 'NoHitch-Control-Deck.exe', 'nohitch-runtime.exe', 'Verify-NoHitchRelease.ps1')) {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $up $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines.Add("$hash  $name")
+          }
+          # The packager's manifest must agree with the zip we upload.
+          $packagerLine = (Get-Content -LiteralPath (Join-Path $out $manifestName) | Select-Object -First 1).Trim()
+          if ($packagerLine -ne $lines[0]) { throw "Packager manifest '$packagerLine' does not match '$($lines[0])'." }
+          [System.IO.File]::WriteAllText((Join-Path $up $manifestName), (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          Get-Content -LiteralPath (Join-Path $up $manifestName)
+
+      # The check a user runs, in the shell every Windows PC has (5.1).
+      - name: Self-check with Windows PowerShell 5.1
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/Verify-NoHitchRelease.ps1 -Directory release-upload
+
+      - name: Write release notes
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          $v = $env:RELEASE_VERSION
+          $manifest = Get-Content -LiteralPath "release-upload/NoHitch-$v-win64.sha256.txt"
+          $status = (Get-AuthenticodeSignature -LiteralPath release-upload/nohitch-runtime.exe).Status
+          $signed = if ("$status" -eq 'Valid') { 'signed (Valid)' } else { "not code-signed ($status); the SHA-256 check below still applies" }
+          $body = @(
+            "## NoHitch $v (Windows x64)",
+            '',
+            '| File | What it is |',
+            '| --- | --- |',
+            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck, Runtime, compiled shader replacements, LICENSE, README, SHA256SUMS.txt |",
+            '| `NoHitch-Control-Deck.exe` | Control Deck on its own |',
+            '| `nohitch-runtime.exe` | Runtime on its own |',
+            "| ``NoHitch-$v-win64.sha256.txt`` | SHA-256 of every file above |",
+            '| `Verify-NoHitchRelease.ps1` | Checks your downloads against that list |',
+            '',
+            "Executables: **$signed**.",
+            '',
+            '### Verify your download',
+            '',
+            'Put the files in one folder, open PowerShell there and run:',
+            '',
+            '```powershell',
+            'Unblock-File .\Verify-NoHitchRelease.ps1',
+            'powershell -NoProfile -ExecutionPolicy Bypass -File .\Verify-NoHitchRelease.ps1',
+            '```',
+            '',
+            "Every line must say PASS. Details: [docs/RELEASE-SIGNING.md](https://github.com/$($env:REPO)/blob/main/docs/RELEASE-SIGNING.md).",
+            '',
+            '### SHA-256',
+            '',
+            '```text'
+          ) + $manifest + @('```', '')
+          [System.IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'release-notes.md'), ($body -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+      - name: Keep the files as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoHitch-${{ steps.ver.outputs.version }}-win64
+          path: release-upload/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: NoHitch ${{ steps.ver.outputs.version }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: true
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          prerelease: ${{ steps.ver.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            release-upload/NoHitch-${{ steps.ver.outputs.version }}-win64.zip
+            release-upload/NoHitch-Control-Deck.exe
+            release-upload/nohitch-runtime.exe
+            release-upload/NoHitch-${{ steps.ver.outputs.version }}-win64.sha256.txt
+            release-upload/Verify-NoHitchRelease.ps1
