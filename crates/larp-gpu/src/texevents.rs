@@ -698,6 +698,9 @@ struct Entry {
     /// the frame of its last event.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     hash: Option<blake3::Hash>,
+    /// The queue order ([`Late::order`]) of the upload whose read gave
+    /// `hash` ([`keep_hash`]).
+    hashed: u64,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
     /// With the check: the title's return chain of its last event.
@@ -812,6 +815,11 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    /// Its place in the queue's order: numbered when made, which is under
+    /// the registry's lock right before it is queued. A drain's reads end
+    /// in any order ([`spread`]); the later upload's hash is the entry's
+    /// ([`keep_hash`]).
+    order: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
     /// read the texture thread is in).
@@ -837,7 +845,16 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+        static ORDER: AtomicU64 = AtomicU64::new(1);
+        let order = ORDER.fetch_add(1, Relaxed);
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            order,
+            state: Mutex::new(Bytes::Waiting),
+            settled: std::sync::Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -934,6 +951,7 @@ fn read_late(late: &Late, by_drain: bool) {
     add(if by_drain { BYTES_AT_DRAIN } else { BYTES_AT_EVENT }, f.total);
     if by_drain {
         add(DEFERRED, 1);
+        drained(1, f.total);
     }
     #[cfg(feature = "diagnostics")]
     late.hosted.read_for_copy(late.address, &late.shape, _missing);
@@ -943,8 +961,8 @@ fn read_late(late: &Late, by_drain: bool) {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
             {
-                if hash.is_some() {
-                    e.hash = hash;
+                if let Some(hash) = hash {
+                    keep_hash(&mut e.hash, &mut e.hashed, hash, late.order);
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -953,6 +971,81 @@ fn read_late(late: &Late, by_drain: bool) {
                 }
             }
         });
+    }
+}
+
+/// `read`, the hash of the bytes read for the upload `order`th in the
+/// queue ([`Late::order`]), becomes an entry's `hash` unless the read of a
+/// later upload of the entry's texture gave it one already (`hashed`, that
+/// upload's order): the later upload's bytes are the entry's, whichever
+/// read ends last. A drain's reads run side by side ([`spread`]), so two
+/// uploads of one texture at one address (other levels) may end in either
+/// order.
+fn keep_hash(hash: &mut Option<blake3::Hash>, hashed: &mut u64, read: blake3::Hash, order: u64) {
+    if order >= *hashed {
+        *hash = Some(read);
+        *hashed = order;
+    }
+}
+
+/// Since the frame line last took them ([`drain_work`]), in every build:
+/// uploads whose bytes a drain read and detiled (the texture thread had not
+/// reached them, or they were over the upload bound), their bytes, and the
+/// microseconds the drains spent at those reads (wall time on the
+/// submitting thread, with the kept threads helping, [`spread`]).
+static AT_DRAIN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// `textures` uploads of `bytes` read and detiled by a drain.
+fn drained(textures: u64, bytes: u64) {
+    AT_DRAIN[0].fetch_add(textures, Relaxed);
+    AT_DRAIN[1].fetch_add(bytes, Relaxed);
+}
+
+/// A drain's reads took `us` microseconds.
+fn drain_took(us: u64) {
+    AT_DRAIN[2].fetch_add(us, Relaxed);
+}
+
+/// The frame line's figures of the drains' reads since it last took them:
+/// uploads, bytes, microseconds ([`AT_DRAIN`]).
+pub(crate) fn drain_work() -> [u64; 3] {
+    std::array::from_fn(|i| AT_DRAIN[i].swap(0, Relaxed))
+}
+
+/// Runs `read` on each of `items`, spread over the threads kept for the
+/// refreshes (`crate::shadow::wide_run`) and this one, and returns when
+/// all are done. The reads of a drain have nothing to do with one another
+/// (each its own upload: its texture, its cut of upload memory, its state),
+/// and one after the other on the submitting thread they were the
+/// submission's preparing: at a world's start the texture thread is
+/// behind by hundreds of textures and the drain read the rest alone (one
+/// run: frames of 350 to 940 ms "preparing", a submission preparing for
+/// 2 s with no wait noted). What is read and copied is the same; only the
+/// threads that read it change. A read that panics panics here, after the
+/// others have run: an unwind through a kept thread would leave this call
+/// waiting for its job for ever.
+fn spread<T: Send + 'static>(items: Vec<T>, read: fn(&T)) {
+    type Failure = Box<dyn std::any::Any + Send>;
+    let failed: Arc<Mutex<Option<Failure>>> = Arc::new(Mutex::new(None));
+    let jobs: Vec<Box<dyn FnOnce() + Send>> = items
+        .into_iter()
+        .map(|item| {
+            let failed = failed.clone();
+            Box::new(move || {
+                let _noted = crate::stall::doing(crate::stall::Doing::TextureDrain, 0);
+                if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&item))) {
+                    let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
+                    if failed.is_none() {
+                        *failed = Some(e);
+                    }
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+        .collect();
+    crate::shadow::wide_run(jobs);
+    let failure = failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(e) = failure {
+        std::panic::resume_unwind(e);
     }
 }
 
@@ -1386,6 +1479,7 @@ pub(crate) fn placed(view: &View) {
                     shape: shape.clone(),
                     hosted: hosted.clone(),
                     hash,
+                    hashed: 0,
                     frame,
                     #[cfg(feature = "diagnostics")]
                     chain,
@@ -2530,6 +2624,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             shape,
             hosted,
             hash: None,
+            hashed: 0,
             frame,
             #[cfg(feature = "diagnostics")]
             chain: Default::default(),
@@ -3617,6 +3712,12 @@ pub(crate) struct Drained {
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
 pub(crate) fn take() -> Option<Drained> {
+    take_reading(|late| read_late(late, true))
+}
+
+/// [`take`], with `read` the drain's read of each upload the texture
+/// thread has not reached (the tests read none from title memory).
+fn take_reading(read: fn(&Arc<Late>)) -> Option<Drained> {
     let _zone = larp_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -3633,13 +3734,18 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    // The reads are spread over the kept threads ([`spread`]), and noted
+    // for the stall report while they last.
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
+        if !unread.is_empty() {
+            let reading = std::time::Instant::now();
+            let _noted = crate::stall::doing(crate::stall::Doing::TextureDrain, unread.len() as u64);
+            spread(unread, read);
+            drain_took(reading.elapsed().as_micros() as u64);
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -4906,5 +5012,200 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    /// Every upload a drain finds waiting is read once, and the drain goes
+    /// on only when all are read: the submission's copies need every one.
+    #[test]
+    fn a_drain_reads_every_waiting_upload_once_before_it_goes_on() {
+        let reads: Vec<Arc<AtomicUsize>> = (0..64).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        spread(reads.clone(), |n| {
+            std::thread::sleep(Duration::from_millis(1));
+            n.fetch_add(1, SeqCst);
+        });
+        assert!(reads.iter().all(|n| n.load(SeqCst) == 1), "a read was missed or made twice");
+    }
+
+    /// The reads a drain makes run side by side, not one after the other
+    /// on the submitting thread: two reads that each wait for the other to
+    /// be under way both see it. One after the other, the first gives up
+    /// after its five seconds and the test fails.
+    #[test]
+    fn a_drain_reads_uploads_side_by_side() {
+        let under_way = Arc::new(AtomicUsize::new(0));
+        let met = Arc::new(AtomicUsize::new(0));
+        let reads = vec![(under_way.clone(), met.clone()); 2];
+        spread(reads, |(under_way, met)| {
+            under_way.fetch_add(1, SeqCst);
+            let until = Instant::now() + Duration::from_secs(5);
+            while under_way.load(SeqCst) < 2 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            if under_way.load(SeqCst) >= 2 {
+                met.fetch_add(1, SeqCst);
+            }
+        });
+        assert_eq!(met.load(SeqCst), 2, "the drain's reads ran one after the other");
+    }
+
+    /// A read that panics panics on the drain, after the other reads, and
+    /// leaves the kept threads at work for the next drain (a job that
+    /// unwound through a kept thread would leave its caller waiting for
+    /// it for ever).
+    #[test]
+    fn a_read_that_panics_panics_on_the_drain_and_the_next_drain_runs() {
+        let done = Arc::new(AtomicUsize::new(0));
+        let reads: Vec<(u32, Arc<AtomicUsize>)> = (0..8).map(|i| (i, done.clone())).collect();
+        let failed = std::panic::catch_unwind(|| {
+            spread(reads, |(i, done)| {
+                if *i == 3 {
+                    panic!("a read failed (expected by the test)");
+                }
+                done.fetch_add(1, SeqCst);
+            })
+        });
+        assert!(failed.is_err(), "the read's panic was lost");
+        assert_eq!(done.load(SeqCst), 7, "the other reads did not all run");
+        let again: Vec<Arc<AtomicUsize>> = (0..8).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        spread(again.clone(), |n| {
+            n.fetch_add(1, SeqCst);
+        });
+        assert!(again.iter().all(|n| n.load(SeqCst) == 1));
+    }
+
+    /// The frame line's figures of the drains' reads are taken: each call
+    /// says what was counted since the one before.
+    #[test]
+    fn the_drains_work_is_taken_by_the_frame_line() {
+        let _figures = DRAIN_FIGURES.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_work();
+        drained(3, 3 << 20);
+        drain_took(1500);
+        assert_eq!(drain_work(), [3, 3 << 20, 1500]);
+        assert_eq!(drain_work(), [0; 3]);
+    }
+
+    /// Held by the tests that count drain figures ([`AT_DRAIN`]) or drain
+    /// the queue ([`QUEUE`]): one at a time.
+    static DRAIN_FIGURES: Mutex<()> = Mutex::new(());
+
+    /// A texture of one 4 by 4 level, described and never made: enough
+    /// for an upload to wait in the queue.
+    fn queued_texture(uploads: u32) -> (Arc<Hosted>, Arc<Shape>) {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let desc = Desc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        };
+        let layout = Layout::new(&desc).expect("a 4 by 4 linear texture has a layout");
+        let shape = Shape {
+            base: 0,
+            held: 0,
+            levels: 1,
+            size: 0,
+            runs: Vec::new(),
+            len: 0,
+            desc: [0; 14],
+            footprints: OnceLock::new(),
+            layout,
+        };
+        let hosted = Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: NEW,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: std::sync::atomic::AtomicU32::new(uploads),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: SHADER_READ,
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        };
+        (Arc::new(hosted), Arc::new(shape))
+    }
+
+    /// A drain ([`take`]) reads the uploads the texture thread has not
+    /// reached side by side, and takes them all once read. Each read here
+    /// waits for another to be under way: one after the other on the
+    /// submitting thread (the drain's old loop), the first gives up after
+    /// its five seconds and the test fails.
+    #[test]
+    fn a_drain_takes_its_waiting_uploads_read_side_by_side() {
+        const UPLOADS: usize = 4;
+        static UNDER_WAY: AtomicUsize = AtomicUsize::new(0);
+        static MET: AtomicUsize = AtomicUsize::new(0);
+        static READ: AtomicUsize = AtomicUsize::new(0);
+        fn read(late: &Arc<Late>) {
+            UNDER_WAY.fetch_add(1, SeqCst);
+            let until = Instant::now() + Duration::from_secs(5);
+            while UNDER_WAY.load(SeqCst) < 2 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            if UNDER_WAY.load(SeqCst) >= 2 {
+                MET.fetch_add(1, SeqCst);
+            }
+            READ.fetch_add(1, SeqCst);
+            *late.state() = Bytes::Read(None, 0);
+            late.settled.notify_all();
+        }
+        let _queue = DRAIN_FIGURES.lock().unwrap_or_else(|e| e.into_inner());
+        let (hosted, shape) = queued_texture(UPLOADS as u32);
+        with_queue(|q| {
+            for i in 0..UPLOADS as u64 {
+                let late = Late::new(hosted.clone(), shape.clone(), 0x10_0000 + (i << 16));
+                q.uploads.push(Pending { late, frame: 0 });
+            }
+        });
+        let drained = take_reading(read).expect("the queued uploads were taken");
+        assert_eq!(READ.load(SeqCst), UPLOADS, "an upload was not read once");
+        assert_eq!(drained.uploads.len(), UPLOADS, "an upload was not taken");
+        assert_eq!(MET.load(SeqCst), UPLOADS, "the drain read its uploads one after the other");
+        assert_eq!(hosted.queued.load(SeqCst), 0);
+        let _ = drain_work();
+    }
+
+    /// Two uploads of one texture at one address, read side by side: the
+    /// entry's hash is the later upload's, whichever read ends last.
+    #[test]
+    fn the_later_uploads_hash_is_kept_whichever_read_ends_last() {
+        let (earlier, later) = (blake3::hash(b"levels 0 on"), blake3::hash(b"levels 2 on"));
+        for later_ends_last in [false, true] {
+            let (mut hash, mut hashed) = (None, 0);
+            if later_ends_last {
+                keep_hash(&mut hash, &mut hashed, earlier, 7);
+                keep_hash(&mut hash, &mut hashed, later, 8);
+            } else {
+                keep_hash(&mut hash, &mut hashed, later, 8);
+                keep_hash(&mut hash, &mut hashed, earlier, 7);
+            }
+            assert_eq!(hash, Some(later), "the earlier upload's hash was kept");
+            assert_eq!(hashed, 8);
+        }
+    }
+
+    /// Uploads are numbered in the order they are made, which is the
+    /// queue's.
+    #[test]
+    fn uploads_are_numbered_in_queue_order() {
+        let (hosted, shape) = queued_texture(0);
+        let first = Late::new(hosted.clone(), shape.clone(), 0x1000);
+        let second = Late::new(hosted, shape, 0x1000);
+        assert!(second.order > first.order);
     }
 }
