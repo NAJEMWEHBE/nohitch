@@ -1,6 +1,11 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
 import type { RuntimeLaunchRequest, RuntimeProcessStatus } from '../contracts/launch';
-import { unwrapStallEnvelope, unwrapTelemetryEnvelope } from '../contracts/runtimeFeed';
+import {
+  unwrapStallEnvelope,
+  unwrapTelemetryEnvelope,
+  type StallEnvelope,
+  type TelemetryEnvelope,
+} from '../contracts/runtimeFeed';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -12,15 +17,51 @@ declare global {
   }
 }
 
+/**
+ * What `probe_host_environment` returns (Rust `HostProbeReport` in `src-tauri/src/lib.rs`).
+ * Only the fields the UI reads; `tests/ipcContract.test.ts` checks each one against the backend.
+ * Live Runtime telemetry freshness is not part of the probe: it comes from `read_live_telemetry`.
+ */
 export interface HostProbeReport {
   os: string;
   arch: string;
-  logical_cores: number;
+  cpu_logical_cores: number;
   state_dir: string;
-  cache_dir: string;
+  /** The backend wrote and removed a probe file in the state folder. */
   state_dir_writable: boolean;
-  cache_dir_writable: boolean;
-  live_telemetry_fresh: boolean;
+  cache_dir: string;
+  save_dir: string;
+  /** Shader cache and save folders are different and neither sits inside the other. */
+  cache_save_isolated: boolean;
+  /** Why they are not isolated, when they are not. */
+  cache_save_isolation_reason: string | null;
+}
+
+/** What `clear_derived_shader_cache` returns (Rust `ClearCacheResult`). */
+export interface ClearCacheResult {
+  cache_dir: string;
+  save_dir: string;
+  removed_files: number;
+  skipped_files: number;
+  reclaimed_bytes: number;
+}
+
+/** What `save_tuning_profile` returns (Rust `SaveProfileResult`). */
+export interface SaveProfileResult {
+  profile_name: string;
+  path: string;
+  bytes_written: number;
+  atomic: boolean;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** One plain sentence for the cache-clear result. */
+export function describeCacheClear(result: ClearCacheResult): string {
+  if (result.removed_files === 0) return 'No shader cache files to clear. Saves were not touched.';
+  const mb = (result.reclaimed_bytes / (1024 * 1024)).toFixed(1);
+  const kept = result.skipped_files > 0 ? `; ${plural(result.skipped_files, 'other file')} left as they were` : '';
+  return `Cleared ${plural(result.removed_files, 'shader cache file')} (${mb} MB). Saves were not touched${kept}.`;
 }
 
 export function isTauriDesktop(): boolean {
@@ -39,7 +80,7 @@ export async function probeHostEnvironment(): Promise<HostProbeReport | null> {
 export async function readLiveTelemetrySnapshot(): Promise<TelemetryFrame | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const env = await window.__TAURI_INTERNALS__!.invoke<unknown>('read_live_telemetry');
+    const env = await window.__TAURI_INTERNALS__!.invoke<TelemetryEnvelope>('read_live_telemetry');
     return unwrapTelemetryEnvelope(env);
   } catch {
     return null;
@@ -49,7 +90,7 @@ export async function readLiveTelemetrySnapshot(): Promise<TelemetryFrame | null
 export async function readLiveStallSnapshot(): Promise<StallDiagnostic | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const env = await window.__TAURI_INTERNALS__!.invoke<unknown>('read_stall_report');
+    const env = await window.__TAURI_INTERNALS__!.invoke<StallEnvelope>('read_stall_report');
     return unwrapStallEnvelope(env);
   } catch {
     return null;
@@ -103,19 +144,22 @@ export async function clearDerivedShaderCache(): Promise<string> {
     return 'Preview mode — no local files were modified (under Tauri desktop, clears derived shader cache only).';
   }
   try {
-    return await window.__TAURI_INTERNALS__!.invoke<string>('clear_derived_shader_cache');
+    const result = await window.__TAURI_INTERNALS__!.invoke<ClearCacheResult>('clear_derived_shader_cache');
+    return describeCacheClear(result);
   } catch (err) {
     return `Cache clear failed: ${String(err)}`;
   }
 }
 
+/** Saves the profile to `<state folder>/profiles/<id>.json`; returns that path, or null on failure. */
 export async function persistTuningProfile(profile: TuningProfile): Promise<string | null> {
   if (!isTauriDesktop()) return null;
   try {
-    return await window.__TAURI_INTERNALS__!.invoke<string>('save_tuning_profile', {
-      profileId: profile.id,
-      payloadJson: JSON.stringify(profile, null, 2),
+    const result = await window.__TAURI_INTERNALS__!.invoke<SaveProfileResult>('save_tuning_profile', {
+      profileName: profile.id,
+      profile,
     });
+    return result.path;
   } catch {
     return null;
   }

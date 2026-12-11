@@ -147,6 +147,22 @@ export function adaptRuntimeStall(raw: unknown): StallDiagnostic | null {
   };
 }
 
+/** What `read_live_telemetry` returns (Rust `TelemetryEnvelope`); the fields the UI reads. */
+export interface TelemetryEnvelope {
+  connected: boolean;
+  fresh: boolean;
+  /** The Runtime's `telemetry.v1.json`, when it could be read. */
+  payload: unknown;
+}
+
+/** What `read_stall_report` returns (Rust `StallEnvelope`); the fields the UI reads. */
+export interface StallEnvelope {
+  present: boolean;
+  fresh: boolean;
+  /** The Runtime's `stall.v1.json`, when it could be read. */
+  payload: unknown;
+}
+
 /** Backend `read_live_telemetry` envelope -> frame, only when connected and fresh. */
 export function unwrapTelemetryEnvelope(env: unknown): TelemetryFrame | null {
   if (!env || typeof env !== 'object') return null;

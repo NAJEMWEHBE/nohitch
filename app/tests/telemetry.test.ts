@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import shaderInventory from '../src/data/shaderInventory.json';
+import hostProbeFixture from './fixtures/ipc/HostProbeReport.json';
+import type { HostProbeReport } from '../src/services/tauriBridge';
 import {
   STOCK_PROFILES,
   buildRuntimeLaunchArgs,
@@ -216,5 +218,39 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     const smoke = shaderInventory.items.find((i) => i.hash === '2561af9577c47289');
     expect(smoke).toBeDefined();
     expect(smoke?.preciseCount).toBeGreaterThan(1700);
+  });
+});
+
+describe('Preflight with the real backend host probe', () => {
+  // The exact JSON shape probe_host_environment returns (written by src-tauri/tests/ipc_fixtures.rs).
+  const probe: HostProbeReport = {
+    ...hostProbeFixture,
+    state_dir_writable: true,
+    cache_save_isolated: true,
+    cache_save_isolation_reason: null,
+  };
+  const byId = (p: HostProbeReport, id: string) =>
+    evaluatePreflightChecks(85, 0, STOCK_PROFILES[0], 'nvidia-rtx', false, p).checks.find((c) => c.id === id)!;
+
+  it('passes the host and folder checks when the state folder is writable and cache and saves are apart', () => {
+    expect(byId(probe, 'd3d12-agility').status).toBe('pass');
+    expect(byId(probe, 'clean-paths').status).toBe('pass');
+    expect(byId(probe, 'd3d12-agility').detail).toContain(`${hostProbeFixture.cpu_logical_cores} logical cores`);
+    expect(byId(probe, 'd3d12-agility').detail).not.toContain('undefined');
+  });
+
+  it('blocks on a read-only state folder and says which folder', () => {
+    const check = byId({ ...probe, state_dir_writable: false }, 'd3d12-agility');
+    expect(check.status).toBe('blocked');
+    expect(check.detail).toContain('state folder');
+    expect(check.action).toBeDefined();
+  });
+
+  it('blocks cache and save isolation when the backend reports them overlapping, with its reason', () => {
+    const reason = 'refusing operation: cache_dir and save_dir point to the same directory';
+    const check = byId({ ...probe, cache_save_isolated: false, cache_save_isolation_reason: reason }, 'clean-paths');
+    expect(check.status).toBe('blocked');
+    expect(check.detail).toContain(reason);
+    expect(check.action).toBeDefined();
   });
 });

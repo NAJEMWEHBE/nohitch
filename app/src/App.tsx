@@ -238,7 +238,7 @@ export function App() {
       setPreflightRunCount((c) => c + 1);
       setLastPreflightAt(
         report
-          ? `${new Date().toLocaleTimeString()} (host probe: ${report.os}/${report.arch}, ${report.logical_cores} threads)`
+          ? `${new Date().toLocaleTimeString()} (host probe: ${report.os}/${report.arch}, ${report.cpu_logical_cores} logical cores)`
           : `${new Date().toLocaleTimeString()} (preview check)`
       );
     });
@@ -995,7 +995,9 @@ export function App() {
               shaderCount={shaderInventory.totalShaders}
               hostProbeSummary={
                 hostProbe
-                  ? `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.logical_cores} threads · cache ${hostProbe.cache_dir_writable ? 'writable' : 'read-only'}`
+                  ? `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.cpu_logical_cores} logical cores · state folder ${
+                      hostProbe.state_dir_writable ? 'writable' : 'not writable'
+                    } · cache and saves ${hostProbe.cache_save_isolated ? 'kept apart' : 'overlap'}`
                   : null
               }
               hardwareLabel={
