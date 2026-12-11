@@ -205,7 +205,7 @@
         <a class="nav-link" href="#architecture">Architecture</a>
         <a class="nav-link" href="#fixes">Troubleshooting</a>
         <a class="nav-link" href="https://github.com/NAJEMWEHBE/nohitch/blob/main/COMPATIBILITY.md" target="_blank" rel="noopener">Compatibility</a>
-        <a class="btn btn-primary btn-sm" href="https://github.com/NAJEMWEHBE/nohitch/releases/latest" target="_blank" rel="noopener">Download v1.0.0</a>
+        <a class="btn btn-primary btn-sm" href="https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.0/NoHitch-1.0.0-win64.zip" target="_blank" rel="noopener">Download v1.0.0</a>
       </nav>
     </div>
   </header>
@@ -334,19 +334,19 @@
           </article>
           <article class="step-card">
             <span class="step-tag">Step 2</span>
-            <h3>Run 1-click Setup Doctor</h3>
-            <p>Run <code>node tools/setup-doctor.mjs</code> once. It probes your GPU through DXGI, checks DirectX 12 support, tests write access, and flags conflicting overlays.</p>
+            <h3>Open NoHitch Control Deck</h3>
+            <p>Double-click <code>NoHitch-Control-Deck.exe</code> inside the extracted folder. It runs a native DXGI GPU probe, checks DirectX 12 support, and guides your setup with no terminal needed.</p>
           </article>
           <article class="step-card">
             <span class="step-tag">Step 3</span>
             <h3>Pick profile and play</h3>
-            <p>Paste your command from the Auto-Tuner above, open the Control Deck, and watch live Pit-Wall frame-time telemetry stay flat.</p>
+            <p>Choose your hardware preset in the Control Deck (or apply the CLI command below from a GitHub repo clone) and watch live Pit-Wall frametimes stay flat.</p>
           </article>
         </div>
 
         <div class="install-bar">
           <div class="install-bar-head">
-            <span class="install-bar-title">Quick-Start Command Bar</span>
+            <span class="install-bar-title">CLI Quick-Start (from a GitHub repo clone)</span>
             <div class="choice-row" data-group="install-cmd">
               <button type="button" class="choice-btn" data-cmd="node tools/setup-doctor.mjs" aria-pressed="true">Setup Doctor</button>
               <button type="button" class="choice-btn" data-cmd="node tools/profile-cli.mjs list" aria-pressed="false">List Hardware Presets</button>
