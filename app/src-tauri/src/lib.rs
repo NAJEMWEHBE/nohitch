@@ -280,9 +280,25 @@ pub fn read_input_mode_in(
     }
 }
 
+/// Ensures `<state_root>/bindings.ini` exists before patching: copies or merges from
+/// `shipped_bindings` when present on disk, or seeds from the embedded
+/// [`larp_keymap::SHIPPED_DEFAULT_KEYMAP`] when no shipped file sits beside the Runtime.
+fn ensure_user_keymap_seeded(
+    user_path: &Path,
+    shipped_bindings: Option<&Path>,
+) -> Result<(), String> {
+    match larp_keymap::seed_or_merge_user_keymap(user_path, shipped_bindings)? {
+        larp_keymap::SeedOutcome::NoSource if !user_path.exists() => {
+            larp_keymap::reset_file_locked(user_path, None)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Writes `mode` (`auto` | `controller` | `kbm`) to `<state_root>/bindings.ini` under the
-/// cross-process lock, seeding from `shipped_bindings` first when present. Refuses when
-/// `user_override` is set.
+/// cross-process lock, seeding from `shipped_bindings` (or the embedded shipped defaults)
+/// first when needed. Refuses when `user_override` is set.
 pub fn write_input_mode_in(
     state_root: &Path,
     shipped_bindings: Option<&Path>,
@@ -300,7 +316,7 @@ pub fn write_input_mode_in(
         format!("Unknown Input Mode '{mode}'. Expected auto, controller, or kbm.")
     })?;
     let user_path = larp_keymap::default_keymap_path(state_root);
-    let _ = larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings);
+    ensure_user_keymap_seeded(&user_path, shipped_bindings)?;
     larp_keymap::patch_file_locked(
         &user_path,
         &[larp_keymap::Patch::Setting {
@@ -541,7 +557,7 @@ pub fn write_prompt_profile_in(
         format!("Unknown Prompt Profile '{profile}'. Expected auto, playstation, xbox, or pc.")
     })?;
     let user_path = larp_keymap::default_keymap_path(state_root);
-    let _ = larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings);
+    ensure_user_keymap_seeded(&user_path, shipped_bindings)?;
     larp_keymap::patch_file_locked(
         &user_path,
         &[larp_keymap::Patch::Setting {
@@ -900,12 +916,7 @@ pub fn write_keymap_lines_in(
     }
 
     let user_path = larp_keymap::default_keymap_path(state_root);
-    match larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings)? {
-        larp_keymap::SeedOutcome::NoSource if !user_path.exists() => {
-            larp_keymap::reset_file_locked(&user_path, None)?;
-        }
-        _ => {}
-    }
+    ensure_user_keymap_seeded(&user_path, shipped_bindings)?;
 
     larp_keymap::patch_file_locked_with(&user_path, |existing| {
         Ok(expand_patches_with_optional_swap(
@@ -2626,6 +2637,86 @@ mod tests {
         );
         assert!(reset_keymap_in(&state, Some(&shipped), ov).is_err());
         assert_eq!(fs::read_to_string(&custom).unwrap(), "A = Enter\nInvertY = off\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_input_mode_and_prompt_profile_seed_shipped_defaults_when_no_shipped_file_exists() {
+        let root = unique_test_dir("seed-fallback");
+        let shipped_default = larp_keymap::parse_keymap(larp_keymap::SHIPPED_DEFAULT_KEYMAP)
+            .expect("embedded shipped keymap must parse");
+        let expected_bound_count = larp_keymap::CANONICAL_ACTIONS
+            .iter()
+            .filter(|spec| !larp_keymap::slots_for_action(&shipped_default, spec.output).is_empty())
+            .count();
+        assert!(expected_bound_count > 0);
+
+        let missing_shipped = root.join("missing").join("bindings.ini");
+
+        for (tag, shipped_arg) in [
+            ("none", None),
+            ("missing", Some(missing_shipped.as_path())),
+        ] {
+            // 1. write_input_mode_in on a fresh state dir must seed full shipped bindings before patching InputMode.
+            let state_im = root.join(format!("state-im-{tag}"));
+            let updated = write_input_mode_in(&state_im, shipped_arg, None, "controller")
+                .expect("write_input_mode_in must succeed without shipped file on disk");
+            assert_eq!(updated.mode, "controller");
+            assert_eq!(updated.error, None);
+
+            let on_disk_im = fs::read_to_string(state_im.join("bindings.ini")).unwrap();
+            let parsed_im =
+                larp_keymap::parse_keymap(&on_disk_im).expect("seeded input-mode keymap must parse");
+            assert_eq!(parsed_im.input_mode, larp_keymap::InputMode::Controller);
+            let bound_im = larp_keymap::CANONICAL_ACTIONS
+                .iter()
+                .filter(|spec| !larp_keymap::slots_for_action(&parsed_im, spec.output).is_empty())
+                .count();
+            assert!(
+                bound_im > 0,
+                "{tag}: write_input_mode_in produced 0-binding keymap:\n{on_disk_im}"
+            );
+            assert_eq!(bound_im, expected_bound_count, "{tag}: bound count mismatch");
+            assert_eq!(parsed_im.buttons, shipped_default.buttons);
+            assert_eq!(parsed_im.axes, shipped_default.axes);
+            assert_eq!(parsed_im.sprint, shipped_default.sprint);
+
+            // 2. write_prompt_profile_in on a fresh state dir must seed full shipped bindings before patching PromptProfile.
+            let state_pp = root.join(format!("state-pp-{tag}"));
+            let state_out = write_prompt_profile_in(&state_pp, shipped_arg, None, "playstation")
+                .expect("write_prompt_profile_in must succeed without shipped file on disk");
+            assert_eq!(state_out.prompt_profile, "playstation");
+            assert_eq!(state_out.error, None);
+
+            let on_disk_pp = fs::read_to_string(state_pp.join("bindings.ini")).unwrap();
+            let parsed_pp = larp_keymap::parse_keymap(&on_disk_pp)
+                .expect("seeded prompt-profile keymap must parse");
+            assert_eq!(
+                parsed_pp.prompt_profile,
+                larp_keymap::PromptProfile::PlayStation
+            );
+            let bound_pp = larp_keymap::CANONICAL_ACTIONS
+                .iter()
+                .filter(|spec| !larp_keymap::slots_for_action(&parsed_pp, spec.output).is_empty())
+                .count();
+            assert!(
+                bound_pp > 0,
+                "{tag}: write_prompt_profile_in produced 0-binding keymap:\n{on_disk_pp}"
+            );
+            assert_eq!(bound_pp, expected_bound_count, "{tag}: bound count mismatch");
+            assert_eq!(parsed_pp.buttons, shipped_default.buttons);
+            assert_eq!(parsed_pp.axes, shipped_default.axes);
+            assert_eq!(parsed_pp.sprint, shipped_default.sprint);
+            assert_eq!(
+                state_out
+                    .bindings
+                    .iter()
+                    .find(|b| b.output == "MoveUp")
+                    .and_then(|b| b.primary.as_deref()),
+                Some("W")
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

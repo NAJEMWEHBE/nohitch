@@ -2,6 +2,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ALL_EMITTABLE_KEY_TOKENS,
+  AIM_SENSITIVITY_MAX_PERCENT,
+  AIM_SENSITIVITY_MIN_PERCENT,
   DEFAULT_AIM_SENSITIVITY,
   DEFAULT_WHEEL_SENSITIVITY,
   SPRINT_MODE_OPTIONS,
@@ -121,6 +123,34 @@ describe('keymapEditor: pure bind, auto-swap, linked pairs, reserved keys, clear
     expect(step2.swapped).toBeUndefined();
     expect(step2.nextBindings.find((b) => b.output === 'Sprint')?.primary).toBe('G');
     expect(step2.nextBindings.find((b) => b.output === 'LS')?.primary).toBe('G');
+  });
+
+  it('clears the displaced action instead of creating an unlinked collision when rebinding Sprint to a key held by X', () => {
+    const base = parseShippedDefaultBindings(SHIPPED_LAYOUT);
+    // Shipped defaults: Sprint = Shift, LS = Shift, X = R.
+    // Rebinding Sprint to R must NOT assign Shift to X while LS still holds Shift.
+    const res = bindActionSlot(base, 'Sprint', 'primary', 'R');
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+
+    expect(res.nextBindings.find((b) => b.output === 'Sprint')?.primary).toBe('R');
+    expect(res.nextBindings.find((b) => b.output === 'LS')?.primary).toBe('Shift');
+    expect(res.nextBindings.find((b) => b.output === 'X')).toMatchObject({
+      primary: null,
+      secondary: null,
+    });
+    expect(res.swapped).toEqual({
+      targetAction: 'Sprint',
+      targetSlot: 'primary',
+      otherAction: 'X',
+      otherSlot: 'primary',
+      boundKey: 'R',
+      replacedWith: null,
+    });
+    expect(res.patches).toEqual([
+      { kind: 'action_slots', action: 'Sprint', primary: 'R', secondary: null },
+      { kind: 'action_slots', action: 'X', primary: null, secondary: null },
+    ]);
   });
 
   it('does NOT treat MenuMouse as a world binding clash (WheelUp/Mouse4 bind freely)', () => {
@@ -379,7 +409,7 @@ describe('keymapEditor: sensitivity, Sprint Mode, and Tauri IPC bridge', () => {
     expect(buildSettingPatch('AimSensitivity', 0.003)).toEqual({
       kind: 'setting',
       key: 'AimSensitivity',
-      value: '0.0030',
+      value: '0.003',
     });
     expect(buildSettingPatch('Sensitivity', 0.06)).toEqual({
       kind: 'setting',
@@ -406,6 +436,20 @@ describe('keymapEditor: sensitivity, Sprint Mode, and Tauri IPC bridge', () => {
       key: 'ProfileIndicator',
       value: 'off',
     });
+  });
+
+  it('writes a distinct AimSensitivity value for every 5% slider step from 20% to 400%', () => {
+    const values: string[] = [];
+    for (let pct = AIM_SENSITIVITY_MIN_PERCENT; pct <= AIM_SENSITIVITY_MAX_PERCENT; pct += 5) {
+      const patch = buildSettingPatch('AimSensitivity', percentToAimSensitivity(pct));
+      expect(patch.kind).toBe('setting');
+      if (patch.kind !== 'setting') continue;
+      expect(Number.parseFloat(patch.value)).toBeGreaterThan(0);
+      expect(patch.value).not.toMatch(/0$/);
+      values.push(patch.value);
+    }
+    const unique = new Set(values);
+    expect(unique.size).toBe(values.length);
   });
 
   it('maps Sprint Mode strictly to the 4 real engine modes and never emits toggle', () => {
