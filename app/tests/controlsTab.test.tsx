@@ -232,7 +232,7 @@ describe('ControlsTab: Arabic RTL localization, logical CSS, and Quick Guide car
     expect(html).toContain(CONTROLS_STRINGS.ar['controls.optionalLook.label']);
     expect(html).toContain(`aria-label="${CONTROLS_STRINGS.ar['controls.ps.cross']}"`);
     // Visible PlayStation label text in Arabic must be localized (never English "Cross"/"Circle"/"L Stick Up").
-    expect(html).toContain('<span class="kd-controls-ps-name">علامة X</span>');
+    expect(html).toContain('<span class="kd-controls-ps-name">علامة \u2066X\u2069</span>');
     expect(html).toContain('<span class="kd-controls-ps-name">الدائرة</span>');
     expect(html).not.toContain('<span class="kd-controls-ps-name">Cross</span>');
     expect(html).not.toContain('<span class="kd-controls-ps-name">Circle</span>');

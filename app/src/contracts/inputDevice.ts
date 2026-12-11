@@ -12,6 +12,8 @@
  * All text sits in this file so the i18n work can move it into dictionaries in one place.
  */
 
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
+
 export type InputFamily = 'playstation' | 'xbox' | 'pc';
 export type InputModeSetting = 'auto' | 'controller' | 'kbm';
 export type PromptProfileSetting = 'auto' | InputFamily;
@@ -92,8 +94,12 @@ export function unwrapRuntimeInput(env: unknown): RuntimeInput | null {
 }
 
 export interface DeviceBadgeView {
+  /** Localized prefix label (`Input device`). */
+  label?: string;
   /** `PS5 / PlayStation · Auto`, `Xbox · Auto`, `PC Keyboard & Mouse · Locked`. */
   text: string;
+  /** Localized button aria-label (`Input device: … Open the Controls tab`). */
+  openControlsAria?: string;
   family: InputFamily | null;
   source: 'runtime' | 'probe' | 'none';
   /** Where the device comes from, for the line under the badge. */
@@ -103,12 +109,6 @@ export interface DeviceBadgeView {
   /** How the device plays, or null. */
   hint: string | null;
 }
-
-const FAMILY_LABEL: Record<InputFamily, string> = {
-  playstation: 'PlayStation',
-  xbox: 'Xbox',
-  pc: 'PC Keyboard & Mouse',
-};
 
 export const DEVICE_BADGE_TEXT = {
   lookingFor: 'Looking for devices…',
@@ -134,10 +134,17 @@ function playStationModel(name: string): string | null {
   return null;
 }
 
-function label(family: InputFamily, pads: InputPad[]): string {
-  if (family !== 'playstation') return FAMILY_LABEL[family];
+function familyLabel(family: InputFamily, t: TranslateFn): string {
+  if (family === 'playstation') return t('controls.profile.playstation');
+  if (family === 'xbox') return t('controls.profile.xbox');
+  return t('controls.profile.pc');
+}
+
+function label(family: InputFamily, pads: InputPad[], t: TranslateFn): string {
+  const base = familyLabel(family, t);
+  if (family !== 'playstation') return base;
   const model = pads.filter((p) => p.family === 'playstation').map((p) => playStationModel(p.name)).find(Boolean);
-  return model ? `${model} / ${FAMILY_LABEL.playstation}` : FAMILY_LABEL.playstation;
+  return model ? t('deviceBadge.psModelFormat', { model, family: base }) : base;
 }
 
 /**
@@ -154,44 +161,63 @@ export function resolveDetectedInputFamily(from: {
 }
 
 /** The badge from what is known: the Runtime's report first, else the local probe. */
-export function describeDeviceBadge(from: {
-  runtime?: RuntimeInput | null;
-  probe?: InputDevices | null;
-}): DeviceBadgeView {
+export function describeDeviceBadge(
+  from: {
+    runtime?: RuntimeInput | null;
+    probe?: InputDevices | null;
+  },
+  t: TranslateFn = defaultTranslate
+): DeviceBadgeView {
   const { runtime, probe } = from;
+  const badgeLabel = t('deviceBadge.label');
   if (runtime) {
     const locked = runtime.promptProfile !== 'auto';
     const family: InputFamily = locked ? (runtime.promptProfile as InputFamily) : runtime.activeFamily;
     const notice =
       runtime.sdlTypes === 'missing'
-        ? DEVICE_BADGE_TEXT.sdlMissing
+        ? t('deviceBadge.sdlMissing')
         : runtime.sdlTypes === 'old'
-          ? DEVICE_BADGE_TEXT.sdlOld
+          ? t('deviceBadge.sdlOld')
           : null;
+    const text = t('deviceBadge.statusFormat', {
+      device: label(family, runtime.pads, t),
+      mode: locked ? t('deviceBadge.locked') : t('deviceBadge.auto'),
+    });
     return {
-      text: `${label(family, runtime.pads)} · ${locked ? DEVICE_BADGE_TEXT.locked : DEVICE_BADGE_TEXT.auto}`,
+      label: badgeLabel,
+      text,
+      openControlsAria: t('deviceBadge.openControlsAria', { device: text }),
       family,
       source: 'runtime',
-      detail: DEVICE_BADGE_TEXT.fromRuntime,
+      detail: t('deviceBadge.fromRuntime'),
       notice,
-      hint: family === 'pc' ? DEVICE_BADGE_TEXT.kbmHint : null,
+      hint: family === 'pc' ? t('deviceBadge.kbmHint') : null,
     };
   }
   if (probe) {
     const family = oneOf(FAMILIES, probe.likely_family, 'pc');
     const nothing = probe.pads.length === 0 && !probe.keyboard && !probe.mouse;
+    const text = t('deviceBadge.statusFormat', {
+      device: familyLabel(family, t),
+      mode: t('deviceBadge.auto'),
+    });
     return {
       // The probe names a family only: no model without the Runtime's pad names.
-      text: `${FAMILY_LABEL[family]} · ${DEVICE_BADGE_TEXT.auto}`,
+      label: badgeLabel,
+      text,
+      openControlsAria: t('deviceBadge.openControlsAria', { device: text }),
       family,
       source: 'probe',
-      detail: DEVICE_BADGE_TEXT.fromProbe,
-      notice: probe.remote_desktop && (nothing || probe.pads.length === 0) ? DEVICE_BADGE_TEXT.remoteDesktop : null,
-      hint: family === 'pc' ? DEVICE_BADGE_TEXT.kbmHint : null,
+      detail: t('deviceBadge.fromProbe'),
+      notice: probe.remote_desktop && (nothing || probe.pads.length === 0) ? t('deviceBadge.remoteDesktop') : null,
+      hint: family === 'pc' ? t('deviceBadge.kbmHint') : null,
     };
   }
+  const text = t('deviceBadge.lookingFor');
   return {
-    text: DEVICE_BADGE_TEXT.lookingFor,
+    label: badgeLabel,
+    text,
+    openControlsAria: t('deviceBadge.openControlsAria', { device: text }),
     family: null,
     source: 'none',
     detail: '',

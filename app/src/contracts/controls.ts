@@ -1,6 +1,8 @@
 // The mouse and keyboard layout the release ships next to the Runtime (assets/bindings.ini),
 // plus the canonical action table and key-token contract shared with `crates/larp-keymap`.
 import shipped from '../../../assets/bindings.ini?raw';
+import { translate } from '../i18n/index';
+import type { TranslationKey } from '../i18n/types';
 import { tControls, type ControlsLocale, type ControlsStringKey } from './controlsStrings';
 
 export const SHIPPED_LAYOUT: string = shipped;
@@ -412,13 +414,6 @@ export function formatKeyToken(vk: number): string | null {
 }
 
 const DISPLAY_NAMES_EN: Record<string, string> = {
-  MOUSE1: 'Left click',
-  MOUSE2: 'Right click',
-  MOUSE3: 'Middle click',
-  MOUSE4: 'Mouse 4',
-  MOUSE5: 'Mouse 5',
-  WHEELUP: 'Wheel up',
-  WHEELDOWN: 'Wheel down',
   CAPSLOCK: 'Caps Lock',
   PAGEUP: 'Page Up',
   PAGEDOWN: 'Page Down',
@@ -434,19 +429,19 @@ const DISPLAY_NAMES_EN: Record<string, string> = {
   NUMPAD9: 'Numpad 9',
 };
 
-const DISPLAY_NAMES_AR: Record<string, string> = {
-  MOUSE1: 'زر الفأرة الأيسر',
-  MOUSE2: 'زر الفأرة الأيمن',
-  MOUSE3: 'زر الفأرة الأوسط',
-  MOUSE4: 'زر الفأرة الجانبي 1',
-  MOUSE5: 'زر الفأرة الجانبي 2',
-  WHEELUP: 'عجلة الفأرة لأعلى',
-  WHEELDOWN: 'عجلة الفأرة لأسفل',
-  SPACE: 'مسافة',
-  UP: 'سهم لأعلى',
-  DOWN: 'سهم لأسفل',
-  LEFT: 'سهم لليسار',
-  RIGHT: 'سهم لليمين',
+const LOCALIZED_KEY_TOKENS: Readonly<Record<string, TranslationKey>> = {
+  MOUSE1: 'controls.key.MOUSE1',
+  MOUSE2: 'controls.key.MOUSE2',
+  MOUSE3: 'controls.key.MOUSE3',
+  MOUSE4: 'controls.key.mouse4Short',
+  MOUSE5: 'controls.key.mouse5Short',
+  WHEELUP: 'controls.key.WHEELUP',
+  WHEELDOWN: 'controls.key.WHEELDOWN',
+  SPACE: 'controls.key.SPACE',
+  UP: 'controls.key.UP',
+  DOWN: 'controls.key.DOWN',
+  LEFT: 'controls.key.LEFT',
+  RIGHT: 'controls.key.RIGHT',
 };
 
 const OEM_VK_DISPLAY: Record<number, string> = {
@@ -493,15 +488,21 @@ export function formatKeyDisplay(token: string, locale: ControlsLocale = 'en'): 
     const canonical = formatKeyToken(vk);
     if (canonical && !canonical.startsWith('0x')) {
       const upper = canonical.toUpperCase();
-      if (locale === 'ar' && DISPLAY_NAMES_AR[upper]) return DISPLAY_NAMES_AR[upper];
+      if (Object.hasOwn(LOCALIZED_KEY_TOKENS, upper)) {
+        return translate(locale, LOCALIZED_KEY_TOKENS[upper]);
+      }
       return DISPLAY_NAMES_EN[upper] ?? canonical;
     }
     if (OEM_VK_DISPLAY[vk]) return OEM_VK_DISPLAY[vk];
-    return `Key 0x${vk.toString(16).toUpperCase().padStart(2, '0')}`;
+    return translate(locale, 'controls.key.hexFallback', {
+      hex: vk.toString(16).toUpperCase().padStart(2, '0'),
+    });
   }
 
   const upper = trimmed.toUpperCase();
-  if (locale === 'ar' && DISPLAY_NAMES_AR[upper]) return DISPLAY_NAMES_AR[upper];
+  if (Object.hasOwn(LOCALIZED_KEY_TOKENS, upper)) {
+    return translate(locale, LOCALIZED_KEY_TOKENS[upper]);
+  }
   return DISPLAY_NAMES_EN[upper] ?? trimmed;
 }
 

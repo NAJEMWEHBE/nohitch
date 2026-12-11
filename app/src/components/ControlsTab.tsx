@@ -62,6 +62,8 @@ import {
   type SwapNotice,
 } from '../contracts/keymapEditor';
 import { PlayStationGlyph } from './PlayStationGlyph';
+import { useI18n } from '../i18n/context';
+import { translate } from '../i18n/index';
 
 export interface ActiveCaptureTarget {
   action: string;
@@ -151,7 +153,7 @@ export function ControlsTab({
   onPatchKeymap,
   onResetKeymap,
   diagnosticsBuild = false,
-  locale = 'en',
+  locale: localeProp,
   initialShowOptionalLook = false,
   initialCapture = null,
   initialFeedback = null,
@@ -160,6 +162,8 @@ export function ControlsTab({
   initialInputTestView,
   renderPcBindingSlots,
 }: ControlsTabProps) {
+  const i18n = useI18n();
+  const locale: ControlsLocale = localeProp ?? i18n.locale;
   const [showOptionalLook, setShowOptionalLook] = useState(initialShowOptionalLook);
   const [capturing, setCapturing] = useState<ActiveCaptureTarget | null>(initialCapture);
   const [feedback, setFeedback] = useState<KeymapEditorFeedback | null>(initialFeedback);
@@ -424,7 +428,7 @@ export function ControlsTab({
     if (slots.extra_count > 0) {
       parts.push(tControls(locale, 'controls.slot.extraCount', { count: slots.extra_count }));
     }
-    return parts.join(', ');
+    return parts.join(translate(locale, 'common.listSeparator'));
   };
 
   const renderRefusalText = (refusal: RefusalInfo): string => {
