@@ -2969,11 +2969,53 @@ pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32;
     let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
+    // A volume's depth halves with each level too; an array's slices stay.
+    if d.dimension == TEXTURE_3D {
+        d.depth_or_array_size = (d.depth_or_array_size >> first.min(15)).max(1);
+    }
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
     let mut out = [0u32; 14];
     // SAFETY: as above, into 56 bytes.
     unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
+    // The struct's two padding words (after `dimension` and after `flags`)
+    // were written as uninitialized bytes: give them the input's words, so
+    // every word returned is initialized.
+    out[1] = desc[1];
+    out[13] = desc[13];
     out
+}
+
+#[cfg(test)]
+mod placed_desc_from_tests {
+    use super::placed_desc_from;
+
+    /// Description words: dimension, then width, height, depth or slices
+    /// and levels at their places in the 56-byte layout.
+    fn words(dimension: u32, width: u32, height: u32, depth: u16, mips: u16) -> [u32; 14] {
+        let mut w = [0u32; 14];
+        w[0] = dimension;
+        w[4] = width;
+        w[6] = height;
+        w[7] = u32::from(depth) | u32::from(mips) << 16;
+        w[8] = 28;
+        w[9] = 1;
+        w
+    }
+
+    #[test]
+    fn a_volume_from_its_second_level_has_half_the_depth() {
+        let out = placed_desc_from(&words(4, 8, 8, 8, 4), 1, 4);
+        assert_eq!(out, words(4, 4, 4, 4, 3));
+        // The depth stops at 1.
+        let out = placed_desc_from(&words(4, 8, 8, 2, 4), 3, 4);
+        assert_eq!(out, words(4, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn an_array_from_its_second_level_keeps_its_slices() {
+        let out = placed_desc_from(&words(3, 8, 8, 6, 4), 1, 4);
+        assert_eq!(out, words(3, 4, 4, 6, 3));
+    }
 }
 
 /// The console layout of plane 0 of a texture with the resource
