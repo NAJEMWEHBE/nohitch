@@ -585,6 +585,7 @@ pub(crate) fn record_textures_for(list: &ID3D12GraphicsCommandList, barriers: &[
     if barriers.is_empty() {
         return;
     }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => {
             if compute {
@@ -1413,6 +1414,7 @@ impl PendingBarriers {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     let g = wait.global();
     let g = if list.is_compute() {
         let Some(clean) = sanitize_global_for_compute(g) else { return };
@@ -1701,6 +1703,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     let g = if list.is_compute() {
         let Some(clean) = sanitize_global_for_compute(FULL) else { return };
         clean
