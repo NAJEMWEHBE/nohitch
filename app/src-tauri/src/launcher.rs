@@ -412,8 +412,14 @@ mod job {
 
         /// Puts `child` in the job; processes it starts afterwards join the job too.
         pub fn assign(&self, child: &Child) -> io::Result<()> {
+            self.assign_handle(child.as_raw_handle() as HANDLE)
+        }
+
+        /// Puts an already running process in the job (Windows 8+ nests jobs, so a
+        /// process still in an earlier Deck's job can join this one too).
+        pub fn assign_handle(&self, process: HANDLE) -> io::Result<()> {
             // SAFETY: both handles are open for the duration of the call.
-            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+            let ok = unsafe { AssignProcessToJobObject(self.0, process) };
             if ok == 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -465,10 +471,139 @@ mod job {
         pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
             Ok(())
         }
+        pub fn assign_handle(&self, _process: super::scan::RawProcess) -> std::io::Result<()> {
+            Ok(())
+        }
         pub fn active_processes(&self) -> Option<u32> {
             None
         }
         pub fn terminate(&self, _exit_code: u32) {}
+    }
+}
+
+/// Finds a Runtime that an earlier Deck started.
+///
+/// Closing the Deck leaves the Runtime running, and a new Deck process starts with nothing
+/// tracked. The Runtime's successor after a relaunch is the same image (`current_exe` in
+/// larp-hle's `lifecycle.rs`), so "a live process whose full image path is the Runtime exe"
+/// finds every process of an earlier launch, and nothing else.
+#[cfg(windows)]
+mod scan {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// An open handle to a found Runtime process.
+    pub struct Found {
+        pub pid: u32,
+        pub handle: HANDLE,
+    }
+
+    // SAFETY: a process handle is a kernel object handle, usable from any thread.
+    unsafe impl Send for Found {}
+
+    impl Found {
+        pub fn alive(&self) -> bool {
+            let mut code = 0u32;
+            // SAFETY: the handle is open and has query rights.
+            let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+
+        pub fn terminate(&self, exit_code: u32) {
+            // SAFETY: the handle is open and has terminate rights.
+            unsafe { TerminateProcess(self.handle, exit_code) };
+        }
+    }
+
+    impl Drop for Found {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed once.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    /// A path as Windows reports a process image: no `\\?\` prefix, lower case.
+    fn comparable(path: &str) -> String {
+        path.strip_prefix(r"\\?\").unwrap_or(path).replace('/', "\\").to_lowercase()
+    }
+
+    fn image_path(handle: HANDLE) -> Option<String> {
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; the call writes at most that many.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// Every live process running `exe`, opened with the rights to track and end it.
+    pub fn find(exe: &Path) -> Vec<Found> {
+        let Ok(full) = std::fs::canonicalize(exe) else {
+            return Vec::new();
+        };
+        let want = comparable(&full.to_string_lossy());
+        let Some(want_name) = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // SAFETY: plain Toolhelp calls on a snapshot handle we own and close.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e);
+            while ok != 0 {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                // The file name first (cheap); the full path only for those.
+                if String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase() == want_name {
+                    let handle = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE,
+                        0,
+                        e.th32ProcessID,
+                    );
+                    if !handle.is_null() {
+                        let found = Found { pid: e.th32ProcessID, handle };
+                        if image_path(handle).is_some_and(|p| comparable(&p) == want) && found.alive() {
+                            out.push(found);
+                        }
+                    }
+                }
+                ok = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+}
+
+#[cfg(not(windows))]
+mod scan {
+    use std::path::Path;
+
+    pub type RawProcess = ();
+
+    pub struct Found {
+        pub pid: u32,
+        pub handle: RawProcess,
+    }
+
+    impl Found {
+        pub fn alive(&self) -> bool {
+            false
+        }
+        pub fn terminate(&self, _exit_code: u32) {}
+    }
+
+    pub fn find(_exe: &Path) -> Vec<Found> {
+        Vec::new()
     }
 }
 
@@ -478,9 +613,13 @@ const STOP_EXIT_CODE: u32 = 1;
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
 struct Tracked {
-    child: Child,
+    /// The child this Deck started; `None` for a Runtime found from an earlier Deck.
+    child: Option<Child>,
     /// The child and everything it starts (Stop ends them all; dropping it does not).
     job: job::Job,
+    /// Processes of a Runtime an earlier Deck started, held open so Stop can end them
+    /// even if the job could not take them.
+    adopted: Vec<scan::Found>,
     pid: u32,
     /// The original child's exit code, kept for display.
     exit_code: Option<i32>,
@@ -493,17 +632,54 @@ struct Tracked {
 #[derive(Default)]
 pub struct Launcher {
     inner: Mutex<Option<Tracked>>,
+    /// The Runtime exe and its launch log, to find a Runtime an earlier Deck started.
+    runtime: Option<(PathBuf, PathBuf)>,
 }
 
 impl Launcher {
-    /// A launcher that also finds a Runtime started by an earlier Deck (see `adopt_running`).
-    pub fn with_runtime(_runtime_exe: PathBuf, _log_path: PathBuf) -> Launcher {
-        Launcher::default()
+    /// A launcher that also finds a Runtime started by an earlier Deck: before any
+    /// status, start or stop, a live process running `runtime_exe` is taken over.
+    pub fn with_runtime(runtime_exe: PathBuf, log_path: PathBuf) -> Launcher {
+        Launcher { inner: Mutex::new(None), runtime: Some((runtime_exe, log_path)) }
+    }
+
+    /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
+    fn adopt_running(&self, slot: &mut Option<Tracked>) {
+        let Some((exe, log_path)) = &self.runtime else {
+            return;
+        };
+        if let Some(t) = slot.as_mut() {
+            if is_running(t) {
+                return;
+            }
+        }
+        let found = scan::find(exe);
+        let Some(first) = found.first() else {
+            return;
+        };
+        let pid = first.pid;
+        let Ok(job) = job::Job::new() else {
+            return;
+        };
+        for p in &found {
+            // A process that cannot join is still ended through its own handle.
+            let _ = job.assign_handle(p.handle);
+        }
+        *slot = Some(Tracked {
+            child: None,
+            job,
+            adopted: found,
+            pid,
+            exit_code: None,
+            exited: true,
+            log_path: log_path.clone(),
+        });
     }
 
     /// Starts the plan. Refuses while any process of a previous launch is still running.
     pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
         let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
+        self.adopt_running(&mut guard);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 return Err(format!("The Runtime is already running (process {}).", t.pid));
@@ -541,8 +717,9 @@ impl Launcher {
         }
         let pid = child.id();
         *guard = Some(Tracked {
-            child,
+            child: Some(child),
             job,
+            adopted: Vec::new(),
             pid,
             exit_code: None,
             exited: false,
@@ -554,7 +731,10 @@ impl Launcher {
     /// The child's current state, reaping it if it has exited.
     pub fn status(&self) -> RuntimeProcessStatus {
         match self.inner.lock() {
-            Ok(mut guard) => status_of(guard.as_mut()),
+            Ok(mut guard) => {
+                self.adopt_running(&mut guard);
+                status_of(guard.as_mut())
+            }
             Err(_) => status_of(None),
         }
     }
@@ -564,19 +744,27 @@ impl Launcher {
         let Ok(mut guard) = self.inner.lock() else {
             return status_of(None);
         };
+        self.adopt_running(&mut guard);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 t.job.terminate(STOP_EXIT_CODE);
+                for p in &t.adopted {
+                    p.terminate(STOP_EXIT_CODE);
+                }
                 if !t.exited {
-                    let _ = t.child.kill();
-                    if let Ok(st) = t.child.wait() {
-                        t.exited = true;
-                        t.exit_code = st.code();
+                    if let Some(child) = t.child.as_mut() {
+                        let _ = child.kill();
+                        if let Ok(st) = child.wait() {
+                            t.exited = true;
+                            t.exit_code = st.code();
+                        }
                     }
                 }
-                // Job termination is asynchronous: wait until the tree is really gone.
+                // Termination is asynchronous: wait until the tree is really gone.
                 let deadline = Instant::now() + STOP_WAIT;
-                while t.job.active_processes().unwrap_or(0) > 0 && Instant::now() < deadline {
+                while (t.job.active_processes().unwrap_or(0) > 0 || t.adopted.iter().any(|p| p.alive()))
+                    && Instant::now() < deadline
+                {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
@@ -588,7 +776,7 @@ impl Launcher {
 /// True while the child or any process it started is alive.
 fn is_running(t: &mut Tracked) -> bool {
     refresh(t);
-    !t.exited || t.job.active_processes().unwrap_or(0) > 0
+    !t.exited || t.job.active_processes().unwrap_or(0) > 0 || t.adopted.iter().any(|p| p.alive())
 }
 
 /// Records the original child's exit once it has happened.
@@ -596,7 +784,11 @@ fn refresh(t: &mut Tracked) {
     if t.exited {
         return;
     }
-    if let Ok(Some(st)) = t.child.try_wait() {
+    let Some(child) = t.child.as_mut() else {
+        t.exited = true;
+        return;
+    };
+    if let Ok(Some(st)) = child.try_wait() {
         t.exited = true;
         t.exit_code = st.code();
     }
