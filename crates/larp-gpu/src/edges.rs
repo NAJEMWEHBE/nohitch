@@ -236,6 +236,30 @@ pub fn scalings_for(unscaled: bool, refused: bool) -> &'static [DXGI_SCALING] {
     if unscaled && !refused { &[DXGI_SCALING_NONE, DXGI_SCALING_STRETCH] } else { &[DXGI_SCALING_STRETCH] }
 }
 
+/// What the scaling switch has to say once a swap chain was asked for
+/// ([`fallback`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fallback {
+    /// Nothing: the switch is off or already gave way to the stretch.
+    Quiet,
+    /// Made without scaling, as the switch asks.
+    Unscaled,
+    /// DXGI refused it without scaling and made it with the stretch.
+    StretchInstead,
+    /// DXGI refused it without scaling and with the stretch.
+    BothRefused,
+}
+
+/// Stub: tests first.
+pub fn fallback(_tried: &[DXGI_SCALING], _made: bool, _refusals: usize) -> Fallback {
+    Fallback::Quiet
+}
+
+/// Stub: tests first.
+pub fn made_with<T, E>(_tried: &[DXGI_SCALING], _make: impl FnMut(DXGI_SCALING) -> Result<T, E>) -> (Option<T>, Vec<E>) {
+    (None, Vec::new())
+}
+
 /// DXGI refused a swap chain without scaling in this run ([`scaling_refused`]).
 static NONE_REFUSED: AtomicBool = AtomicBool::new(false);
 
@@ -619,6 +643,40 @@ mod tests {
     }
 
     #[test]
+    fn a_single_jump_between_two_still_jitters_does_not_watch_again() {
+        // Still at one value, one change, then still at another: the window holding the
+        // jump spreads 0.25 on both axes, but the jitter moved once, not across the window.
+        let mut watch = JitterWatch::new();
+        let found: Vec<(u32, Jitter)> = (0..500u32)
+            .filter_map(|n| watch.see(if n < 100 { [0.0, 0.0] } else { [0.25, -0.25] }).map(|j| (n, j)))
+            .collect();
+        assert_eq!(found, vec![(SAME - 1, Jitter::Same([0.0, 0.0]))]);
+    }
+
+    #[test]
+    fn a_jitter_handed_twice_per_frame_still_counts_as_moving() {
+        // A title that dispatches its upscaler twice a frame with that frame's jitter:
+        // the jitter changes at every other dispatch, and that is moving.
+        let mut watch = JitterWatch::new();
+        let mut found = Vec::new();
+        for n in 0..40 + 3 * WINDOW + 40 {
+            let jitter = if n < 40 {
+                [0.0, 0.0]
+            } else if n < 40 + 3 * WINDOW {
+                let i = (n - 40) / 2 % 17 + 1;
+                [halton(i, 2) - 0.5, halton(i, 3) - 0.5]
+            } else {
+                [0.25, -0.25]
+            };
+            if let Some(j) = watch.see(jitter) {
+                found.push((n, j));
+            }
+        }
+        let at = 40 + 3 * WINDOW;
+        assert_eq!(found, vec![(SAME - 1, Jitter::Same([0.0, 0.0])), (at + SAME - 1, Jitter::Same([0.25, -0.25]))]);
+    }
+
+    #[test]
     fn a_jitter_that_never_moves_is_said_once_however_long_it_stays() {
         let mut watch = JitterWatch::new();
         let found = (0..20 * WINDOW).filter_map(|_| watch.see([0.0, 0.0])).count();
@@ -632,6 +690,42 @@ mod tests {
         // Once none was refused, the stretch at once.
         assert_eq!(scalings_for(true, true), [DXGI_SCALING_STRETCH]);
         assert_eq!(scalings_for(false, true), [DXGI_SCALING_STRETCH]);
+    }
+
+    #[test]
+    fn scalings_are_tried_in_order_until_one_is_made() {
+        let both = scalings_for(true, false);
+        let mut asked = Vec::new();
+        let (made, refused) = made_with(both, |s| {
+            asked.push(s);
+            if s == DXGI_SCALING_NONE { Err("none refused") } else { Ok("stretched") }
+        });
+        assert_eq!(asked, [DXGI_SCALING_NONE, DXGI_SCALING_STRETCH]);
+        assert_eq!((made, refused), (Some("stretched"), vec!["none refused"]));
+
+        let mut asked = Vec::new();
+        let (made, refused) = made_with(both, |s| {
+            asked.push(s);
+            Ok::<_, &str>("unscaled")
+        });
+        assert_eq!(asked, [DXGI_SCALING_NONE]);
+        assert_eq!((made, refused), (Some("unscaled"), vec![]));
+
+        let (made, refused) = made_with(both, |s| Err::<(), _>(s));
+        assert_eq!((made, refused), (None, vec![DXGI_SCALING_NONE, DXGI_SCALING_STRETCH]));
+    }
+
+    #[test]
+    fn the_stretch_is_said_and_kept_only_once_it_was_made() {
+        let both = scalings_for(true, false);
+        let stretch = scalings_for(false, false);
+        assert_eq!(fallback(both, true, 0), Fallback::Unscaled);
+        assert_eq!(fallback(both, true, 1), Fallback::StretchInstead);
+        // The stretch refused too: not a refusal of none alone, and no swap chain was made.
+        assert_eq!(fallback(both, false, 2), Fallback::BothRefused);
+        // Without the switch, nothing of this module's to say either way.
+        assert_eq!(fallback(stretch, true, 0), Fallback::Quiet);
+        assert_eq!(fallback(stretch, false, 1), Fallback::Quiet);
     }
 
     #[test]
