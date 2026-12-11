@@ -22,6 +22,7 @@ test('no file names the project Kerosene outside the legacy notes', () => {
   const hits = [];
   for (const rel of files) {
     if (!/\.(md|mjs|ts|tsx|rs|html|json|yml|ps1|css|toml)$/.test(rel)) continue;
+    if (rel === 'tools/brand-name.test.mjs') continue; // this file names the old name to find it
     const text = fs.readFileSync(path.join(root, rel), 'utf8');
     text.split(/\r?\n/).forEach((line, i) => {
       if (/kerosene/i.test(line) && !ALLOWED.some((re) => re.test(line))) hits.push(`${rel}:${i + 1}: ${line.trim().slice(0, 100)}`);
