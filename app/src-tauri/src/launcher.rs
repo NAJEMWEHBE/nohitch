@@ -13,6 +13,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// File name of the Runtime binary, expected beside the Control Deck exe.
 pub const RUNTIME_EXE_NAME: &str = "nohitch-runtime.exe";
@@ -164,27 +165,153 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// The Runtime's process tree as one unit.
+///
+/// The Runtime relaunches itself when a title calls `XLaunchNewGame`: the tracked child
+/// starts a successor process and exits. On Windows the child is put in a Job Object right
+/// after spawn, so every process it starts later is born inside the same job; "running"
+/// means the job still has live processes and Stop ends the whole job. Closing the job
+/// (Deck exit) ends the tree too.
+#[cfg(windows)]
+mod job {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub struct Job(HANDLE);
+
+    // SAFETY: the handle is a kernel object handle, usable from any thread, owned only by this Job.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        /// A new unnamed job whose processes all end when its last handle closes.
+        pub fn new() -> io::Result<Job> {
+            // SAFETY: null attributes and name are allowed; the handle is owned by the Job.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = Job(handle);
+            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: `info` is a valid structure of the class and size passed.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        /// Puts `child` in the job; processes it starts afterwards join the job too.
+        pub fn assign(&self, child: &Child) -> io::Result<()> {
+            // SAFETY: both handles are open for the duration of the call.
+            let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle() as HANDLE) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// Processes in the job that have not exited, or `None` if the query fails.
+        pub fn active_processes(&self) -> Option<u32> {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: `info` is a writable structure of the class and size passed.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(info.ActiveProcesses)
+        }
+
+        /// Ends every process in the job with `exit_code`.
+        pub fn terminate(&self, exit_code: u32) {
+            // SAFETY: the job handle is open.
+            unsafe { TerminateJobObject(self.0, exit_code) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this Job and closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Without Job Objects only the child itself is tracked.
+#[cfg(not(windows))]
+mod job {
+    use std::process::Child;
+
+    pub struct Job;
+
+    impl Job {
+        pub fn new() -> std::io::Result<Job> {
+            Ok(Job)
+        }
+        pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
+            Ok(())
+        }
+        pub fn active_processes(&self) -> Option<u32> {
+            None
+        }
+        pub fn terminate(&self, _exit_code: u32) {}
+    }
+}
+
+/// Exit code given to every process Stop ends (the same code `Child::kill` uses).
+const STOP_EXIT_CODE: u32 = 1;
+/// How long Stop waits for the job's processes to be gone.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
 struct Tracked {
     child: Child,
+    /// The child and everything it starts; dropping it ends them all.
+    job: job::Job,
     pid: u32,
+    /// The original child's exit code, kept for display.
     exit_code: Option<i32>,
+    /// The original child has exited (a successor it started may still run).
     exited: bool,
     log_path: PathBuf,
 }
 
-/// Holds at most one Runtime child.
+/// Holds at most one Runtime process tree.
 #[derive(Default)]
 pub struct Launcher {
     inner: Mutex<Option<Tracked>>,
 }
 
 impl Launcher {
-    /// Starts the plan. Refuses while a previous child is still running.
+    /// Starts the plan. Refuses while any process of a previous launch is still running.
     pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
         let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
         if let Some(t) = guard.as_mut() {
-            refresh(t);
-            if !t.exited {
+            if is_running(t) {
                 return Err(format!("The Runtime is already running (process {}).", t.pid));
             }
         }
@@ -211,10 +338,19 @@ impl Launcher {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let child = cmd.spawn().map_err(|e| format!("Could not start the Runtime: {e}"))?;
+        let job = job::Job::new().map_err(|e| format!("Could not set up Runtime tracking: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("Could not start the Runtime: {e}"))?;
+        // Assign at once, before the Runtime gets far enough to relaunch itself: its
+        // successor is then born inside the job.
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Could not track the Runtime process: {e}"));
+        }
         let pid = child.id();
         *guard = Some(Tracked {
             child,
+            job,
             pid,
             exit_code: None,
             exited: false,
@@ -231,18 +367,25 @@ impl Launcher {
         }
     }
 
-    /// Ends the child if it is running, then reports its state.
+    /// Ends the child and every process it started, then reports the state.
     pub fn stop(&self) -> RuntimeProcessStatus {
         let Ok(mut guard) = self.inner.lock() else {
             return status_of(None);
         };
         if let Some(t) = guard.as_mut() {
-            refresh(t);
-            if !t.exited {
-                let _ = t.child.kill();
-                if let Ok(st) = t.child.wait() {
-                    t.exited = true;
-                    t.exit_code = st.code();
+            if is_running(t) {
+                t.job.terminate(STOP_EXIT_CODE);
+                if !t.exited {
+                    let _ = t.child.kill();
+                    if let Ok(st) = t.child.wait() {
+                        t.exited = true;
+                        t.exit_code = st.code();
+                    }
+                }
+                // Job termination is asynchronous: wait until the tree is really gone.
+                let deadline = Instant::now() + STOP_WAIT;
+                while t.job.active_processes().unwrap_or(0) > 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }
@@ -250,6 +393,13 @@ impl Launcher {
     }
 }
 
+/// True while the child or any process it started is alive.
+fn is_running(t: &mut Tracked) -> bool {
+    refresh(t);
+    !t.exited || t.job.active_processes().unwrap_or(0) > 0
+}
+
+/// Records the original child's exit once it has happened.
 fn refresh(t: &mut Tracked) {
     if t.exited {
         return;
@@ -270,9 +420,9 @@ fn status_of(t: Option<&mut Tracked>) -> RuntimeProcessStatus {
             log_path: String::new(),
         },
         Some(t) => {
-            refresh(t);
+            let running = is_running(t);
             RuntimeProcessStatus {
-                running: !t.exited,
+                running,
                 pid: Some(t.pid),
                 exit_code: t.exit_code,
                 log_tail: read_log_tail(&t.log_path),
@@ -425,6 +575,135 @@ mod tests {
         let again = l.start(&plan).unwrap();
         assert!(again.running);
         l.stop();
+    }
+
+    /// Every process on the machine, read with a Toolhelp snapshot (independent of the
+    /// launcher's own tracking).
+    #[cfg(windows)]
+    mod procs {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+
+        pub struct Proc {
+            pub pid: u32,
+            pub parent: u32,
+            pub exe: String,
+        }
+
+        pub fn snapshot() -> Vec<Proc> {
+            let mut out = Vec::new();
+            // SAFETY: plain Toolhelp calls on a snapshot handle we own and close.
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snap == INVALID_HANDLE_VALUE {
+                    return out;
+                }
+                let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+                let mut ok = Process32FirstW(snap, &mut e);
+                while ok != 0 {
+                    let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                    out.push(Proc {
+                        pid: e.th32ProcessID,
+                        parent: e.th32ParentProcessID,
+                        exe: String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase(),
+                    });
+                    ok = Process32NextW(snap, &mut e);
+                }
+                CloseHandle(snap);
+            }
+            out
+        }
+
+        pub fn alive(pid: u32, exe: &str) -> bool {
+            snapshot().iter().any(|p| p.pid == pid && p.exe == exe)
+        }
+
+        /// Kills every `exe` whose parent is one of `parents` when dropped, so a failing
+        /// test never leaves a stray process behind.
+        pub struct Reaper {
+            pub parents: Vec<u32>,
+            pub exe: &'static str,
+        }
+
+        impl Drop for Reaper {
+            fn drop(&mut self) {
+                for p in snapshot() {
+                    if p.exe == self.exe && self.parents.contains(&p.parent) {
+                        let _ = std::process::Command::new(super::system32("taskkill.exe"))
+                            .args(["/F", "/PID", &p.pid.to_string()])
+                            .output();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Polls `f` until it returns `Some` or `secs` pass.
+    #[cfg(windows)]
+    fn poll<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(v) = f() {
+                return Some(v);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_that_relaunches_itself_stays_tracked_and_stop_ends_the_whole_tree() {
+        let state = temp_dir("relaunch");
+        // Stand-in for a Runtime that relaunches itself (XLaunchNewGame): the tracked
+        // child starts a successor process and exits at once.
+        let plan = LaunchPlan {
+            program: system32("cmd.exe"),
+            args: ["/c", "start", "", "/b", "ping", "-n", "30", "127.0.0.1"].map(OsString::from).to_vec(),
+            env: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l = Launcher::default();
+        let first = l.start(&plan).unwrap();
+        let child = first.pid.unwrap();
+        let mut reaper = procs::Reaper { parents: vec![child], exe: "ping.exe" };
+
+        let successor = poll(10, || {
+            procs::snapshot().into_iter().find(|p| p.parent == child && p.exe == "ping.exe").map(|p| p.pid)
+        })
+        .expect("the stand-in never started its successor");
+        assert!(poll(10, || (!procs::alive(child, "cmd.exe")).then_some(())).is_some(), "tracked child never exited");
+        assert!(procs::alive(successor, "ping.exe"));
+
+        // (a) While the successor lives, the Runtime is still running.
+        let s = l.status();
+        assert!(s.running, "status lost the relaunched Runtime: {s:?}");
+        assert_eq!(s.pid, first.pid);
+
+        // (b) A second start is refused while the successor lives.
+        match l.start(&plan) {
+            Ok(second) => {
+                reaper.parents.extend(second.pid);
+                l.stop();
+                panic!("a second Runtime was started while the first one's successor was alive");
+            }
+            Err(err) => assert!(err.contains("already running"), "{err}"),
+        }
+
+        // (c) Stop ends the whole tree, successor included.
+        let stopped = l.stop();
+        assert!(!stopped.running, "{stopped:?}");
+        assert_eq!(stopped.pid, first.pid);
+        assert!(
+            poll(5, || (!procs::alive(successor, "ping.exe")).then_some(())).is_some(),
+            "the successor survived Stop"
+        );
+        assert!(!l.status().running);
     }
 
     #[test]
