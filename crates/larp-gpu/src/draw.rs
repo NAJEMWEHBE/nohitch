@@ -227,12 +227,226 @@ fn quad_report(frames: f64) {
     );
 }
 
+/// Global hit/miss counts for the per-pipeline bind cache (`State::bind`).
+static BIND_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static BIND_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Parses `LARP_BIND_CACHE`: enabled by default, disabled on `"0"`.
+fn parse_bind_cache_env(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0"))
+}
+
+/// Whether the per-pipeline bind cache fast path is enabled (`LARP_BIND_CACHE=0`
+/// disables it for A/B comparison).
+fn bind_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_bind_cache_env(std::env::var("LARP_BIND_CACHE").ok().as_deref());
+        if !on {
+            tracing::info!("draw bind cache: disabled via LARP_BIND_CACHE=0");
+        }
+        on
+    })
+}
+
+/// Snapshot of state and invalidation counters checked by [`BindCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BindKey {
+    pso: usize,
+    root: usize,
+    list_id: u64,
+    heaps: [usize; 2],
+    moved: u64,
+    buffers: u64,
+    textures: u64,
+    objects: u64,
+    seq: u64,
+    persistent_writes: u64,
+}
+
+/// Per-bind-point (graphics or compute) dirty-mask bind cache for `State::bind`.
+///
+/// Consecutive draws/dispatches on the same host list with the same pipeline,
+/// root signature, heaps, unchanged invalidation counters, and no dirty bits
+/// overlapping the pipeline's consumed root slots skip the full per-stage
+/// validation and binding walk.
+#[derive(Clone, Copy, Debug, Default)]
+struct BindCache {
+    valid: bool,
+    pso: usize,
+    root: usize,
+    list_id: u64,
+    heaps: [usize; 2],
+    moved: u64,
+    buffers: u64,
+    textures: u64,
+    objects: u64,
+    seq: u64,
+    persistent_writes: u64,
+    consumed_roots: u64,
+    dirty_roots: u64,
+}
+
+impl BindCache {
+    fn invalidate(&mut self) {
+        self.valid = false;
+        self.dirty_roots = 0;
+    }
+
+    fn mark_root_dirty(&mut self, slot: u32) {
+        if slot >= 64 {
+            self.valid = false;
+            self.dirty_roots = u64::MAX;
+        } else {
+            self.dirty_roots |= 1u64 << slot;
+        }
+    }
+
+    fn matches(&self, key: BindKey) -> bool {
+        self.valid
+            && (self.dirty_roots & self.consumed_roots) == 0
+            && self.pso == key.pso
+            && self.root == key.root
+            && self.list_id == key.list_id
+            && self.heaps == key.heaps
+            && self.moved == key.moved
+            && self.buffers == key.buffers
+            && self.textures == key.textures
+            && self.objects == key.objects
+            && self.seq == key.seq
+            && self.persistent_writes == key.persistent_writes
+    }
+
+    fn store(&mut self, key: BindKey, consumed_roots: u64) {
+        self.valid = true;
+        self.pso = key.pso;
+        self.root = key.root;
+        self.list_id = key.list_id;
+        self.heaps = key.heaps;
+        self.moved = key.moved;
+        self.buffers = key.buffers;
+        self.textures = key.textures;
+        self.objects = key.objects;
+        self.seq = key.seq;
+        self.persistent_writes = key.persistent_writes;
+        self.consumed_roots = consumed_roots;
+        self.dirty_roots = 0;
+    }
+}
+
+/// Computes the bitmask of root parameter slots consumed across every stage of
+/// `p`, or `None` if `p` must not use the bind cache fast path (stages that
+/// store to buffers or images, walk title memory or ray-tracing structures,
+/// read mutable non-root host words, or consume any root slot `>= 64`).
+fn consumed_root_mask(p: &HostPipeline) -> Option<u64> {
+    use larp_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_VIEW_BIAS, sites,
+    };
+    let add_slot = |mask: &mut u64, slot: u8| -> Option<()> {
+        if slot >= 64 {
+            return None;
+        }
+        *mask |= 1u64 << slot;
+        Some(())
+    };
+    let mut mask = 0u64;
+    for stage in &p.stages {
+        let t = stage.translated();
+        let plan = &stage.plan;
+        if plan.memory
+            || plan.structures
+            || stage.heap_structures
+            || stage.walks_listed
+            || t.stores
+            || t.stores_images
+        {
+            return None;
+        }
+        if plan.lists {
+            for table_plan in &plan.tables {
+                add_slot(&mut mask, table_plan.slot)?;
+                for index in &table_plan.indexed {
+                    add_slot(&mut mask, index.constant_slot)?;
+                }
+            }
+        } else {
+            for u in &plan.table_used {
+                add_slot(&mut mask, u.slot)?;
+            }
+        }
+        if stage.user_data.is_some() {
+            for u in &t.host.user_data {
+                match u.root {
+                    RootType::Other(USER_VIEW_BIAS) => add_slot(&mut mask, u.slot)?,
+                    RootType::Other(USER_GROUP_BASE) => {}
+                    RootType::Other(_) => return None,
+                    _ => add_slot(&mut mask, u.slot)?,
+                }
+            }
+        }
+        for &(slot, _) in &stage.root_cbvs {
+            add_slot(&mut mask, slot)?;
+        }
+        for &(slot, _) in &stage.root_srvs {
+            if slot == SLOT_TABLES || slot == SLOT_STRIDES || slot == SLOT_SHIFTS {
+                continue;
+            }
+            if slot == SLOT_MEMORY || sites::is_rtas_slot(slot) {
+                return None;
+            }
+            add_slot(&mut mask, slot)?;
+        }
+        for &(slot, _) in &stage.root_uavs {
+            if crate::rt::is_positions_slot(slot) || slot == sites::SLOT_RT_COUNTS || slot == SLOT_FAULTS {
+                return None;
+            }
+            add_slot(&mut mask, slot)?;
+        }
+    }
+    Some(mask)
+}
+
+/// Computes `(hits_per_frame, misses_per_frame, hit_rate_pct)` since the last
+/// report in `seen`.
+fn bind_cache_delta(seen: &std::sync::Mutex<[u64; 2]>, frames: f64) -> (f64, f64, f64) {
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    let now_hits = BIND_CACHE_HITS.load(Ordering::Relaxed);
+    let now_misses = BIND_CACHE_MISSES.load(Ordering::Relaxed);
+    let dh = now_hits.wrapping_sub(seen[0]) as f64;
+    let dm = now_misses.wrapping_sub(seen[1]) as f64;
+    *seen = [now_hits, now_misses];
+    let total = dh + dm;
+    let rate = if total > 0.0 { dh * 100.0 / total } else { 0.0 };
+    (dh / frames, dm / frames, rate)
+}
+
+/// Bind cache hit/miss line behind `LARP_CARD_TIMES`.
+pub(crate) fn bind_cache_report(frames: f64) {
+    static SEEN: std::sync::Mutex<[u64; 2]> = std::sync::Mutex::new([0; 2]);
+    let (hits, misses, rate) = bind_cache_delta(&SEEN, frames);
+    if hits + misses > 0.0 {
+        tracing::info!(
+            "draw bind cache (LARP_CARD_TIMES), per frame over {frames:.0} frames: {hits:.0} hits, {misses:.0} misses \
+             ({rate:.1}% hit rate)"
+        );
+    }
+}
+
 /// The indirect lines (diagnostics): root views inside list blocks, per
 /// frame.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn window_report(frames: f64) {
     split_report(frames);
     quad_report(frames);
+    {
+        static SEEN: std::sync::Mutex<[u64; 2]> = std::sync::Mutex::new([0; 2]);
+        let (hits, misses, rate) = bind_cache_delta(&SEEN, frames);
+        if hits + misses > 0.0 {
+            tracing::debug!(
+                "  draw bind cache, per frame: {hits:.0} hits, {misses:.0} misses ({rate:.1}% hit rate)"
+            );
+        }
+    }
     let views = UPLOAD_VIEWS[0].swap(0, Ordering::Relaxed);
     let bytes = UPLOAD_VIEWS[1].swap(0, Ordering::Relaxed);
     if views > 0 {
@@ -436,6 +650,9 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Per-bind-point (`[graphics, compute]`) dirty-mask bind cache for
+    /// [`State::bind`].
+    bind_cache: [BindCache; 2],
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -763,6 +980,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.invalidate_bind_cache();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2027,6 +2245,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            bind_cache,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2086,12 +2305,18 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.clear();
+        bind_cache.iter_mut().for_each(BindCache::invalidate);
+    }
+
+    fn invalidate_bind_cache(&mut self) {
+        self.bind_cache.iter_mut().for_each(BindCache::invalidate);
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
+            self.invalidate_bind_cache();
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
         }
     }
@@ -2164,6 +2389,7 @@ impl State {
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.quad_mask = Some(mask);
         self.quad_classed = None;
+        self.bind_cache[0].invalidate();
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -2269,6 +2495,7 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        self.invalidate_bind_cache();
         self.heaps = [0; 2];
         for &h in heaps {
             if !h.is_null() {
@@ -2310,10 +2537,12 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
+        self.bind_cache[usize::from(compute)].mark_root_dirty(slot);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
+        self.bind_cache[usize::from(compute)].mark_root_dirty(slot);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -2329,6 +2558,7 @@ impl State {
             }
             c[offset as usize..end].copy_from_slice(values);
         }
+        self.bind_cache[usize::from(compute)].mark_root_dirty(slot);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -2486,6 +2716,7 @@ impl State {
     pub(crate) fn host_compute_lost(&mut self) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+        self.invalidate_bind_cache();
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -2517,6 +2748,7 @@ impl State {
     /// The host list has none of the state the title set: the pipeline, root
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
+        self.invalidate_bind_cache();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -2896,6 +3128,46 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        let idx = usize::from(compute);
+        let pso = p.pso.as_raw() as usize;
+        let root = p.root.as_raw() as usize;
+        let list_id = list.id();
+        #[cfg(feature = "diagnostics")]
+        let diagnostics_bypass =
+            crate::heapfeed::check_on() || crate::pickwatch::wanted().is_some() || crate::shows::stale_any();
+        #[cfg(not(feature = "diagnostics"))]
+        let diagnostics_bypass = false;
+        let cache_enabled = bind_cache_enabled() && !diagnostics_bypass;
+        let pre_moved = crate::descriptor::stage::moved();
+        let pre_seq = crate::descriptor::stage::seq();
+        let pre_persistent_writes = crate::tablefill::persistent_writes();
+        if cache_enabled {
+            self.seen.refreshes_now(list);
+            self.seen.textures_now(list);
+            self.seen.objects_now();
+            let key = BindKey {
+                pso,
+                root,
+                list_id,
+                heaps: self.heaps,
+                moved: pre_moved,
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+                seq: pre_seq,
+                persistent_writes: pre_persistent_writes,
+            };
+            if self.host_pipeline == pso
+                && self.host_roots[idx] == root
+                && self.host_heaps == self.heaps
+                && self.bind_cache[idx].matches(key)
+            {
+                BIND_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        BIND_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        self.bind_cache[idx].invalidate();
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -2916,8 +3188,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let root = p.root.as_raw() as usize;
-        if self.host_roots[usize::from(compute)] != root {
+        if self.host_roots[idx] != root {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -2926,20 +3197,21 @@ impl State {
                     l.SetGraphicsRootSignature(&p.root);
                 }
             }
-            self.host_roots[usize::from(compute)] = root;
+            self.host_roots[idx] = root;
             self.sent.begin(compute);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            self.host_pipeline = pso;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        let mut stages_steady = true;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -2972,7 +3244,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, compute, &mut made, &mut stages_steady) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3191,6 +3463,25 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
+        }
+        if cache_enabled
+            && stages_steady
+            && CAST_USE.with_borrow(CastUse::is_empty)
+            && let Some(consumed_roots) = consumed_root_mask(p)
+        {
+            let key = BindKey {
+                pso,
+                root,
+                list_id,
+                heaps: self.heaps,
+                moved: pre_moved,
+                buffers: self.seen.buffers_emptied,
+                textures: self.seen.textures_emptied,
+                objects: self.seen.objects_emptied,
+                seq: pre_seq,
+                persistent_writes: pre_persistent_writes,
+            };
+            self.bind_cache[idx].store(key, consumed_roots);
         }
         true
     }
@@ -3864,6 +4155,7 @@ impl State {
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
+                self.bind_cache[1].invalidate();
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
@@ -4789,6 +5081,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        steady: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -4800,7 +5093,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, made, lists, steady);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -4827,6 +5120,7 @@ impl State {
     /// The stage reads its lists through one raw view of a scratch chunk: a
     /// list that lies in another chunk than the bind's is copied into it,
     /// its words only, and lies there from then on.
+    #[allow(clippy::too_many_arguments)]
     fn stage_lists(
         &mut self,
         list: &HostList,
@@ -4835,6 +5129,7 @@ impl State {
         compute: bool,
         made: &mut Vec<(u8, u32)>,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        steady: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -4946,6 +5241,17 @@ impl State {
             };
             let built = self.built_ref(compute, at);
             let len = built.words.len();
+            // Any read entry still owed (depth SRV, placed/aliased texture,
+            // non-steady UAV) or stage-owned twin/byte view means the next
+            // bind must run again rather than hitting the bind cache.
+            if *steady
+                && built.owed != 0
+                && ((0..built.owing.len().min(reads.bits.len()))
+                    .any(|at| built.owing[at] & reads.bits[at] != 0)
+                    || reads.picks.iter().any(|&k| built.owes(k)))
+            {
+                *steady = false;
+            }
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
@@ -4958,6 +5264,9 @@ impl State {
                 })
                 .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
+            if !twins.is_empty() || !viewed.is_empty() {
+                *steady = false;
+            }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -6421,6 +6730,7 @@ impl State {
             if !unclamped || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+                self.invalidate_bind_cache();
             }
             // Where the record is in what the execution reads: in the
             // scratch buffer, or in the host copy itself.
@@ -6474,6 +6784,7 @@ impl State {
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
+                self.bind_cache[1].invalidate();
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
@@ -7105,6 +7416,17 @@ impl CastUse {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.written.is_empty() && self.read.is_empty()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.written.is_empty()
+        }
+    }
+
     /// The command reads `texture` through a view in another format:
     /// whether it moved it to unordered access already.
     fn read(&mut self, texture: usize) -> bool {
@@ -7161,5 +7483,120 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // at every call, which came at every draw that set the bounds.
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key() -> BindKey {
+        BindKey {
+            pso: 0x1000,
+            root: 0x2000,
+            list_id: 42,
+            heaps: [0x3000, 0x4000],
+            moved: 1,
+            buffers: 2,
+            textures: 3,
+            objects: 4,
+            seq: 5,
+            persistent_writes: 6,
+        }
+    }
+
+    #[test]
+    fn bind_cache_hits_when_state_and_counters_match() {
+        let mut cache = BindCache::default();
+        let key = sample_key();
+        assert!(!cache.matches(key), "empty cache must miss");
+
+        let consumed = (1u64 << 0) | (1u64 << 3) | (1u64 << 7);
+        cache.store(key, consumed);
+        assert!(cache.matches(key));
+    }
+
+    #[test]
+    fn bind_cache_still_hits_when_unconsumed_root_is_dirty() {
+        let mut cache = BindCache::default();
+        let key = sample_key();
+        let consumed = (1u64 << 0) | (1u64 << 2);
+        cache.store(key, consumed);
+
+        cache.mark_root_dirty(1);
+        cache.mark_root_dirty(5);
+        cache.mark_root_dirty(63);
+        assert!(cache.matches(key), "dirtying unconsumed root slots must still hit");
+    }
+
+    #[test]
+    fn bind_cache_misses_when_consumed_root_is_dirty() {
+        let mut cache = BindCache::default();
+        let key = sample_key();
+        let consumed = (1u64 << 0) | (1u64 << 4);
+        cache.store(key, consumed);
+
+        cache.mark_root_dirty(4);
+        assert!(!cache.matches(key), "dirtying a consumed root slot must miss");
+    }
+
+    #[test]
+    fn bind_cache_misses_when_slot_64_or_higher_is_dirty() {
+        let mut cache = BindCache::default();
+        let key = sample_key();
+        cache.store(key, 1u64 << 0);
+
+        cache.mark_root_dirty(64);
+        assert!(!cache.matches(key), "dirtying slot >= 64 must miss");
+
+        cache.store(key, 1u64 << 0);
+        cache.mark_root_dirty(100);
+        assert!(!cache.matches(key), "dirtying high slot >= 64 must miss");
+    }
+
+    #[test]
+    fn bind_cache_misses_when_any_key_field_or_counter_changes() {
+        let mut cache = BindCache::default();
+        let base = sample_key();
+        cache.store(base, 1u64 << 1);
+
+        let variants = [
+            BindKey { pso: base.pso + 1, ..base },
+            BindKey { root: base.root + 1, ..base },
+            BindKey { list_id: base.list_id + 1, ..base },
+            BindKey { heaps: [base.heaps[0] + 1, base.heaps[1]], ..base },
+            BindKey { heaps: [base.heaps[0], base.heaps[1] + 1], ..base },
+            BindKey { moved: base.moved + 1, ..base },
+            BindKey { buffers: base.buffers + 1, ..base },
+            BindKey { textures: base.textures + 1, ..base },
+            BindKey { objects: base.objects + 1, ..base },
+            BindKey { seq: base.seq + 1, ..base },
+            BindKey { persistent_writes: base.persistent_writes + 1, ..base },
+        ];
+        for (i, key) in variants.into_iter().enumerate() {
+            assert!(!cache.matches(key), "variant {i} must miss");
+        }
+        assert!(cache.matches(base), "original key still hits");
+    }
+
+    #[test]
+    fn bind_cache_misses_after_invalidate() {
+        let mut cache = BindCache::default();
+        let key = sample_key();
+        cache.store(key, 1u64 << 0);
+        assert!(cache.matches(key));
+
+        cache.invalidate();
+        assert!(!cache.matches(key));
+    }
+
+    #[test]
+    fn parse_bind_cache_env_defaults_enabled_and_disables_on_zero() {
+        assert!(parse_bind_cache_env(None));
+        assert!(parse_bind_cache_env(Some("")));
+        assert!(parse_bind_cache_env(Some("1")));
+        assert!(parse_bind_cache_env(Some("true")));
+        assert!(!parse_bind_cache_env(Some("0")));
+        assert!(!parse_bind_cache_env(Some(" 0 ")));
     }
 }

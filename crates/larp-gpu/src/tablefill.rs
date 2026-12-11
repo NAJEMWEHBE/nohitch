@@ -252,9 +252,18 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+/// Total writes across all persistent descriptor tables so far, used to
+/// invalidate per-pipeline bind caches when a persistent table changes.
+static PERSISTENT_WRITES: AtomicU64 = AtomicU64::new(0);
+
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+}
+
+/// Total count of writes across all persistent descriptor tables so far.
+pub(crate) fn persistent_writes() -> u64 {
+    PERSISTENT_WRITES.load(Relaxed)
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
@@ -272,6 +281,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
             p.writes[t.index as usize].fetch_add(1, Relaxed);
+            PERSISTENT_WRITES.fetch_add(1, Relaxed);
         }
     }
 }

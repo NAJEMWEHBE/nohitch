@@ -10,12 +10,15 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
+//! - `fast` (also `split`), the default: the threads that run the title are
+//!   bound to the host's better cores ([`better`]), and the layer's threads
+//!   that do a frame's work (`larp_gpu::on_frame_thread`) are bound to the
+//!   remaining secondary cores of the process (`allowed & !better`) so that
+//!   layer service threads do not preempt title update, render, and recording
+//!   threads while secondary cores sit idle. The title's masks are not passed
+//!   on: the host's scheduler spreads each group over its assigned cores.
+//!   Every other thread runs on all the processors the process was started
+//!   with, so that compiles and writes do not take processors from the title's
 //!   threads while the others idle: the layer's pipeline workers, its
 //!   writers and watchers, the emulated console units (storage, XMA), and
 //!   the host libraries' threads (the host D3D12's, the card driver's, the
@@ -40,6 +43,9 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//! - `fast-shared`: like `fast`, except the layer's frame threads share the
+//!   host's better cores alongside the title's threads (the previous behavior,
+//!   kept for A/B comparison).
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -197,27 +203,73 @@ fn better() -> Option<u64> {
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
+/// Processor masks for title threads and layer frame threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlacementMasks {
+    title: usize,
+    layer: usize,
+}
+
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Fast,
+    FastShared,
     Title,
     Free,
+}
+
+/// Parses `LARP_CORES`, defaulting to [`Mode::Fast`] when unset or unknown.
+fn parse_mode(value: Option<&str>) -> Mode {
+    match value.map(str::trim) {
+        Some("title") => Mode::Title,
+        Some("free") => Mode::Free,
+        Some("fast-shared") => Mode::FastShared,
+        Some("fast") | Some("split") | None => Mode::Fast,
+        Some(_) => Mode::Fast,
+    }
+}
+
+/// Chooses thread-affinity masks for title threads and layer frame threads
+/// from `mode`, the host's better-core mask `better`, and the process's
+/// allowed processor mask `allowed`.
+///
+/// Returns `None` when `mode` does not bind threads or when the process's
+/// allowed cores are all alike (`better & allowed` is empty or equals
+/// `allowed`).
+fn choose_masks(mode: Mode, better: u64, allowed: u64) -> Option<PlacementMasks> {
+    if !matches!(mode, Mode::Fast | Mode::FastShared) {
+        return None;
+    }
+    // (Inside what the process was started with.)
+    let title_mask = better & allowed;
+    if title_mask == 0 || title_mask == allowed {
+        return None;
+    }
+    let layer_mask = match mode {
+        Mode::Fast => allowed & !title_mask,
+        Mode::FastShared => title_mask,
+        Mode::Title | Mode::Free => return None,
+    };
+    Some(PlacementMasks {
+        title: title_mask as usize,
+        layer: layer_mask as usize,
+    })
 }
 
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let raw = std::env::var("LARP_CORES").ok();
+        let mode = parse_mode(raw.as_deref());
+        if let Some(other) = raw.as_deref().map(str::trim)
+            && !matches!(other, "fast" | "split" | "fast-shared" | "title" | "free")
+        {
+            tracing::warn!(
+                "thread placement: LARP_CORES={other} is none of fast, split, fast-shared, title and free; fast is used"
+            );
+        }
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -225,9 +277,9 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and, in [`Mode::Fast`] or [`Mode::FastShared`], which
+/// processors threads are bound to, and has the layer's frame threads bound
+/// as they start. Called once, before any title code runs.
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
@@ -237,15 +289,23 @@ pub fn start() {
 }
 
 /// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
+/// bound to (the module's text): in [`Mode::Fast`], the host's better cores
+/// for title threads and the remaining secondary cores for layer frame
+/// threads; in [`Mode::FastShared`], the host's better cores for both;
 /// otherwise none, and nothing is bound.
-fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+fn bound_to() -> Option<PlacementMasks> {
+    static BOUND: OnceLock<Option<PlacementMasks>> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        let m = mode();
+        if matches!(m, Mode::Fast | Mode::FastShared) {
+            chosen(m)
+        } else {
+            None
+        }
+    })
 }
 
-fn chosen() -> Option<usize> {
+fn chosen(mode: Mode) -> Option<PlacementMasks> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -257,25 +317,35 @@ fn chosen() -> Option<usize> {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let Some(masks) = choose_masks(mode, better, allowed as u64) else {
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
         return None;
+    };
+    match mode {
+        Mode::Fast => tracing::info!(
+            title = listed(masks.title as u64),
+            layer = listed(masks.layer as u64),
+            free = listed(allowed as u64),
+            "thread placement: title threads are bound to the host's better cores and layer frame threads to the \
+             remaining secondary cores as each starts; every other thread (pipeline compiles, the layer's writers, \
+             storage and XMA, the host libraries' threads) runs on all of the process's processors"
+        ),
+        Mode::FastShared => tracing::info!(
+            title = listed(masks.title as u64),
+            layer = listed(masks.layer as u64),
+            free = listed(allowed as u64),
+            "thread placement: LARP_CORES=fast-shared; title threads and layer frame threads share the host's better \
+             cores as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the \
+             host libraries' threads) runs on all of the process's processors"
+        ),
+        Mode::Title | Mode::Free => {}
     }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    let free_cores = ((allowed as u64) & !wanted).count_ones() as usize;
+    let free_cores = ((allowed as u64) & !(masks.title as u64)).count_ones() as usize;
     larp_gpu::pipeline::set_free_tail_cores(free_cores);
-    Some(wanted as usize)
+    Some(masks)
 }
 
 /// Whose a bound thread is.
@@ -289,9 +359,13 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` to [`bound_to`]'s processors for `side`, if any.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
+    let Some(masks) = bound_to() else { return };
+    let mask = match side {
+        Side::Title => masks.title,
+        Side::Layer => masks.layer,
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -331,11 +405,18 @@ fn report() {
         return;
     }
     *said = now;
+    let (title_cores, layer_cores) = bound_to()
+        .map(|m| (listed(m.title as u64), listed(m.layer as u64)))
+        .unwrap_or_else(|| ("none".to_owned(), "none".to_owned()));
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
+        title = %title_cores,
+        layer = %layer_cores,
+        "thread placement: bound so far: {} title threads (cores {}), {} of the layer's frame threads (cores {}); \
          {} binds refused",
         now[0],
+        title_cores,
         now[1],
+        layer_cores,
         now[2]
     );
 }
@@ -369,20 +450,21 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: in [`Mode::Fast`] and
+/// [`Mode::FastShared`] not passed on (the module's text; the answer is the
+/// mask the thread is taken to have, the title's core mask); in the other
+/// modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
-        Some(bound) => {
+        Some(masks) => {
             SAID.call_once(|| {
                 tracing::debug!(
                     asked = listed(mask as u64),
                     "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
                 )
             });
-            bound
+            masks.title
         }
         None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
     }
@@ -511,5 +593,93 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_masks_splits_fast_and_secondary_cores_in_fast_mode() {
+        let fast = 0x0000_FFFFu64; // 16 fast logical processors (0-15)
+        let allowed = 0x00FF_FFFFu64; // 24 total logical processors (0-23)
+        let masks = choose_masks(Mode::Fast, fast, allowed).expect("hybrid CPU should produce split masks");
+        assert_eq!(
+            masks,
+            PlacementMasks {
+                title: 0x0000_FFFF,
+                layer: 0x00FF_0000,
+            }
+        );
+        assert_eq!(masks.title & masks.layer, 0, "title and layer masks must not overlap");
+        assert_eq!((masks.title | masks.layer) as u64, allowed);
+
+        // LARP_CORES=split maps to the same split placement.
+        assert_eq!(choose_masks(parse_mode(Some("split")), fast, allowed), Some(masks));
+    }
+
+    #[test]
+    fn choose_masks_keeps_both_on_fast_cores_in_fast_shared_mode() {
+        let fast = 0x0000_FFFFu64;
+        let allowed = 0x00FF_FFFFu64;
+        let masks = choose_masks(parse_mode(Some("fast-shared")), fast, allowed)
+            .expect("fast-shared should produce masks on hybrid CPU");
+        assert_eq!(
+            masks,
+            PlacementMasks {
+                title: 0x0000_FFFF,
+                layer: 0x0000_FFFF,
+            }
+        );
+    }
+
+    #[test]
+    fn choose_masks_returns_none_on_uniform_cpu_or_non_fast_modes() {
+        let all = 0x0000_FFFFu64;
+        assert_eq!(choose_masks(Mode::Fast, all, all), None);
+        assert_eq!(choose_masks(Mode::FastShared, all, all), None);
+        assert_eq!(choose_masks(Mode::Fast, 0, all), None);
+        assert_eq!(choose_masks(Mode::Fast, 0x00FF_0000, 0x0000_FFFF), None);
+
+        let fast = 0x0000_FFFFu64;
+        let allowed = 0x00FF_FFFFu64;
+        assert_eq!(choose_masks(Mode::Free, fast, allowed), None);
+        assert_eq!(choose_masks(Mode::Title, fast, allowed), None);
+    }
+
+    #[test]
+    fn choose_masks_respects_restricted_process_affinity() {
+        let fast = 0x0000_FFFFu64;
+        // Process restricted to processors 4-7 (fast) and 16-19 (secondary).
+        let allowed = 0x000F_00F0u64;
+        assert_eq!(
+            choose_masks(Mode::Fast, fast, allowed),
+            Some(PlacementMasks {
+                title: 0x0000_00F0,
+                layer: 0x000F_0000,
+            })
+        );
+        assert_eq!(
+            choose_masks(Mode::FastShared, fast, allowed),
+            Some(PlacementMasks {
+                title: 0x0000_00F0,
+                layer: 0x0000_00F0,
+            })
+        );
+        // Process restricted exclusively to fast cores -> all allowed cores are alike -> None.
+        assert_eq!(choose_masks(Mode::Fast, fast, 0x0000_00FF), None);
+    }
+
+    #[test]
+    fn parse_mode_handles_all_values_and_unknown_fallback() {
+        assert_eq!(parse_mode(None), Mode::Fast);
+        assert_eq!(parse_mode(Some("fast")), Mode::Fast);
+        assert_eq!(parse_mode(Some(" fast ")), Mode::Fast);
+        assert_eq!(parse_mode(Some("split")), Mode::Fast);
+        assert_eq!(parse_mode(Some("fast-shared")), Mode::FastShared);
+        assert_eq!(parse_mode(Some("title")), Mode::Title);
+        assert_eq!(parse_mode(Some("free")), Mode::Free);
+        assert_eq!(parse_mode(Some("bogus")), Mode::Fast);
     }
 }
