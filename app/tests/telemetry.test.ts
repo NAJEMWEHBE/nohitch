@@ -81,20 +81,21 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(amdSafe.presentMode).toBe('tearing_vrr');
     expect(amdSafe.name).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
     expect(amdSafe.description).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
-    expect(intelSafe.upscalerMode).toBe('xess');
+    // Intel gets FSR: XeSS has no Runtime support yet, so it would send nothing.
+    expect(intelSafe.upscalerMode).toBe('fsr');
     expect(intelSafe.presentMode).toBe('tearing_vrr');
     expect(intelSafe.name).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
     expect(intelSafe.description).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
 
-    // Switching AMD -> Intel -> AMD updates upscaler and copy to match the newly chosen vendor
+    // Switching AMD -> Intel -> NVIDIA updates upscaler and copy to match the newly chosen vendor
     const amdThenIntel = clampProfileForHardware(amdSafe, 'intel-arc', true);
-    expect(amdThenIntel.upscalerMode).toBe('xess');
-    expect(amdThenIntel.description).toContain('Intel XeSS');
-    expect(amdThenIntel.description).not.toContain('AMD FSR');
-    const intelThenAmd = clampProfileForHardware(amdThenIntel, 'amd-rdna', true);
-    expect(intelThenAmd.upscalerMode).toBe('fsr');
-    expect(intelThenAmd.description).toContain('AMD FSR');
-    expect(intelThenAmd.description).not.toContain('Intel XeSS');
+    expect(amdThenIntel.upscalerMode).toBe('fsr');
+    expect(amdThenIntel.description).toContain('FSR');
+    expect(amdThenIntel.description).not.toContain('XeSS');
+    const intelThenNvidia = clampProfileForHardware(amdThenIntel, 'nvidia-rtx', true);
+    expect(intelThenNvidia.upscalerMode).toBe('dlss_sr');
+    expect(intelThenNvidia.description).toContain('DLSS Super Resolution');
+    expect(intelThenNvidia.description).not.toContain('FSR');
 
     const badUpscaler = evaluatePreflightChecks(85, 0, rtxProfile, 'amd-rdna', false, null);
     expect(badUpscaler.verdict).toBe('BLOCKED');
@@ -201,10 +202,11 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(computePercentileLowFps(state.historyMs, 0.99)).toBeCloseTo(16.1, 1);
   });
 
-  it('flags Preflight CHECK when Strict Precision Guard is turned off', () => {
+  it('keeps Preflight READY when the unwired Strict Precision Guard switch is turned off', () => {
+    // The Runtime does not read this switch yet (see honestPreflight.test.ts), so it cannot move the verdict.
     const relaxed = { ...STOCK_PROFILES[1], precisionGuardStrict: false };
     const check = evaluatePreflightChecks(85, 0, relaxed, 'nvidia-rtx', false, null);
-    expect(check.verdict).toBe('CHECK');
+    expect(check.verdict).toBe('READY');
   });
 
   it('verifies real pure-base shader inventory has 85 shaders, 0 Precision Guard faults, and intact RGB9E5 qualifiers', () => {

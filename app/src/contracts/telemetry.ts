@@ -144,11 +144,11 @@ export interface ShaderInventory {
   items: ShaderInventoryItem[];
 }
 
-export const STOCK_PROFILES: TuningProfile[] = [
+const STOCK_PROFILE_SETTINGS: TuningProfile[] = [
   {
     id: 'stock-baseline',
     name: 'Stock Baseline',
-    description: 'Pure original runtime defaults with safe Commit Budget ceiling and Precision Guard active.',
+    description: '',
     targetFps: 60,
     targetFrameMs: 16.67,
     upscalerMode: 'native',
@@ -164,7 +164,7 @@ export const STOCK_PROFILES: TuningProfile[] = [
   {
     id: '60-fps-locked',
     name: '60 FPS Locked',
-    description: 'Vendor-matched upscaling and monotonic QPC pacing for flat 16.67 ms frametimes.',
+    description: '',
     targetFps: 60,
     targetFrameMs: 16.67,
     upscalerMode: 'dlss_sr',
@@ -179,7 +179,7 @@ export const STOCK_PROFILES: TuningProfile[] = [
   {
     id: '120-fps-high-refresh',
     name: '120 FPS High Refresh',
-    description: 'High-refresh target (8.33 ms) using vendor-matched frame pacing and 512 MiB VRAM headroom.',
+    description: '',
     targetFps: 120,
     targetFrameMs: 8.33,
     upscalerMode: 'dlss_sr',
@@ -194,7 +194,7 @@ export const STOCK_PROFILES: TuningProfile[] = [
   {
     id: 'low-commit-safe',
     name: 'Low-Commit Safe Compile',
-    description: 'Tight 6 GiB commit reserve and 4-worker bounded PSO queue for heavy first-run shader compilation.',
+    description: '',
     targetFps: 60,
     targetFrameMs: 16.67,
     upscalerMode: 'dlss_sr',
@@ -207,6 +207,46 @@ export const STOCK_PROFILES: TuningProfile[] = [
     telemetryPauseWhenHidden: true,
   },
 ];
+
+/** What each preset is for; the rest of its description is built from what a launch sends. */
+const PROFILE_PURPOSE: Record<string, string> = {
+  'stock-baseline': 'Runtime defaults',
+  '60-fps-locked': 'Steady 60 FPS',
+  '120-fps-high-refresh': 'High refresh',
+  'low-commit-safe': 'Fewer compile workers for heavy first-run shader builds',
+};
+
+const UPSCALER_TEXT: Record<TuningProfile['upscalerMode'], string> = {
+  native: 'upscaling off',
+  dlss_sr: 'DLSS Super Resolution',
+  fsr: 'FSR upscaling',
+  xess: 'Intel XeSS (Not wired yet: no Runtime support, nothing sent)',
+  dlss_rr: 'DLSS Ray Reconstruction (Not wired yet: no Runtime support, nothing sent)',
+  unknown: 'unknown upscaler (nothing sent)',
+};
+
+/**
+ * A preset's description, built only from settings a launch sends (see planRuntimeEnv), so it
+ * never claims something the Runtime does not read.
+ */
+export function describeProfile(p: TuningProfile): string {
+  const upscaling = p.upscalerMode === 'dlss_sr' || p.upscalerMode === 'fsr';
+  const parts = [
+    UPSCALER_TEXT[p.upscalerMode] ?? p.upscalerMode,
+    ...(p.presentMode === 'frame_gen_dlss_g' && upscaling ? ['DLSS Frame Generation'] : []),
+    `${p.targetFps} FPS target`,
+    `${p.compileWorkersCap} compile workers`,
+    `${p.subrenderWorkers} sub-render workers`,
+  ];
+  const purpose = PROFILE_PURPOSE[p.id];
+  const body = parts.join(', ');
+  return purpose ? `${purpose}: ${body}.` : `${body.charAt(0).toUpperCase()}${body.slice(1)}.`;
+}
+
+export const STOCK_PROFILES: TuningProfile[] = STOCK_PROFILE_SETTINGS.map((p) => ({
+  ...p,
+  description: describeProfile(p),
+}));
 
 /**
  * CapFrameX-aligned time-weighted percentile integral (1% low = 99th pct, 0.1% low = 99.9th pct):
@@ -258,42 +298,21 @@ export function clampProfileForHardware(
   const next = { ...profile };
   if (switchToVendorDefault && next.upscalerMode !== 'native') {
     next.upscalerMode =
-      vendor === 'nvidia-rtx' ? 'dlss_sr' : vendor === 'amd-rdna' ? 'fsr' : 'xess';
+      // FSR runs on every vendor and the Runtime takes it; XeSS has no Runtime support yet.
+      vendor === 'nvidia-rtx' ? 'dlss_sr' : 'fsr';
     if (vendor === 'nvidia-rtx' && next.id === '120-fps-high-refresh') {
       next.presentMode = 'frame_gen_dlss_g';
     }
   }
   if (vendor !== 'nvidia-rtx') {
     if (next.upscalerMode === 'dlss_sr' || next.upscalerMode === 'dlss_rr') {
-      next.upscalerMode = vendor === 'amd-rdna' ? 'fsr' : 'xess';
+      next.upscalerMode = 'fsr';
     }
     if (next.presentMode === 'frame_gen_dlss_g') {
       next.presentMode = 'tearing_vrr';
     }
   }
-  const upscalerText =
-    next.upscalerMode === 'dlss_sr'
-      ? 'DLSS Super Resolution'
-      : next.upscalerMode === 'dlss_rr'
-        ? 'DLSS Ray Reconstruction'
-        : next.upscalerMode === 'fsr'
-          ? 'AMD FSR 3.1'
-          : next.upscalerMode === 'xess'
-            ? 'Intel XeSS'
-            : 'Native resolution';
-  const presentText =
-    next.presentMode === 'frame_gen_dlss_g'
-      ? 'NVIDIA DLSS Frame Generation + Reflex QPC pacing'
-      : next.presentMode === 'tearing_vrr'
-        ? 'VRR Tearing + monotonic QPC pacing'
-        : next.presentMode === 'vsync'
-          ? 'VSync pacing'
-          : 'Mailbox pacing';
-  if (next.id === '60-fps-locked') {
-    next.description = `${upscalerText} with ${presentText} targeting flat 16.67 ms frametimes.`;
-  } else if (next.id === '120-fps-high-refresh') {
-    next.description = `${upscalerText} with ${presentText} targeting 8.33 ms and 512 MiB VRAM headroom.`;
-  }
+  next.description = describeProfile(next);
   return next;
 }
 

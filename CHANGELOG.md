@@ -9,7 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Control Deck **Preflight** no longer shows "BLOCKED" on every desktop PC. The UI read host-probe fields the backend never sends (`logical_cores`, `cache_dir_writable`, `live_telemetry_fresh`). It now uses the real ones: logical cores (`cpu_logical_cores`), a writable state folder (`state_dir_writable`) and shader cache kept apart from saves (`cache_save_isolated`, with the backend's reason when they overlap).
 - Tuning profiles are now really saved to the state folder. The UI sent `profileId` / `payloadJson`, which the backend's `save_tuning_profile` does not take, so every save was refused without a message.
-- **Hold to clear derived shader cache** shows a plain sentence ("Cleared 12 shader cache files (3.0 MB). Saves were not touched.") instead of trying to show the backend's raw result object.
+- **Hold to clear derived shader cache** shows a plain sentence ("Removed 12 shader cache files (3.0 MB) from <folder>. Save data was not touched; the Runtime rebuilds shaders on the next launch.") instead of trying to show the backend's raw result object.
+- Preflight and the preset descriptions no longer claim settings the Runtime does not read. The commit reserve and the Strict Precision Guard switch are labelled **Not wired yet** and no longer lower the verdict; XeSS and DLSS Ray Reconstruction show a CHECK saying `LARP_UPSCALER` is not sent; the AMD/Intel advice names FSR only; Intel Arc presets now pick FSR, which the Runtime takes, instead of XeSS.
+- Closing the Control Deck leaves a running title running; only **Stop Runtime** ends it.
+- A Runtime that ends with exit code 0 shows "Runtime ended (exit code 0)" and its last output line, not "closed normally": a launcher stub can exit 0 while its successor failed.
+- The DRED option "Off (Armed on Stall)" is now "Off": nothing is armed; only **Always On** sends `LARP_D3D12_DRED=1`.
+- The launch-settings preview and the real launch agree on odd values (a fraction such as `1e-17` workers, or a quality named like a built-in object key).
 
 ### Added
 

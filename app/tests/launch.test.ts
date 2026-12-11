@@ -69,7 +69,18 @@ describe('real Runtime launch contract', () => {
     ).toMatch(/running.*4242/i);
     expect(
       describeRuntimeStatus({ running: false, pid: 4242, exit_code: 0, log_tail: [], log_path: 'x' })
-    ).toMatch(/closed.*exit code 0/i);
+    ).toMatch(/ended.*exit code 0/i);
+    // Exit code 0 can come from a launcher stub whose successor failed, so the
+    // Deck never claims "normally" and still shows the last output line.
+    const zero = describeRuntimeStatus({
+      running: false,
+      pid: 4242,
+      exit_code: 0,
+      log_tail: ['relaunching', 'Error: successor could not start'],
+      log_path: 'x',
+    });
+    expect(zero).not.toMatch(/normally/i);
+    expect(zero).toContain('successor could not start');
     const failed = describeRuntimeStatus({
       running: false,
       pid: 4242,
