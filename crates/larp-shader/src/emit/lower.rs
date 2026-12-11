@@ -75,6 +75,10 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    #[cfg(test)]
+    pub dxil_funcs: Vec<String>,
+    #[cfg(test)]
+    pub sample_cmp_extracts: Vec<u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -3538,6 +3542,14 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let dxil_funcs = self.s.m.func_names();
+        #[cfg(test)]
+        let sample_cmp_extracts = {
+            let mut ex = self.s.m.extracts_of_func("dx.op.sampleCmpLevelZero.f32");
+            ex.extend(self.s.m.extracts_of_func("dx.op.sampleCmp.f32"));
+            ex
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3556,6 +3568,10 @@ impl<'a> Lower<'a> {
             dxil,
             user_data,
             samplers: self.samplers,
+            #[cfg(test)]
+            dxil_funcs,
+            #[cfg(test)]
+            sample_cmp_extracts,
         })
     }
 
@@ -12339,18 +12355,38 @@ impl<'a> Lower<'a> {
             self.end_guarded(at, &[]);
             return Ok(());
         }
-        let has_cl = name.ends_with("_cl");
+        let has_token = |tok: &str| name.split('_').any(|t| t == tok);
+        let has_cl = has_token("cl");
         let (op, sample) = match name {
-            "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
+            "image_sample" | "image_sample_o" | "image_sample_cl" | "image_sample_cl_o" => {
+                (60, true)
+            }
             "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
-            "image_sample_c_lz" => (65, true),
+            "image_sample_c_lz"
+            | "image_sample_c_lz_o"
+            | "image_sample_c_l"
+            | "image_sample_c_l_o" => (65, true),
             "image_sample_d" | "image_sample_d_cl" => (63, true),
             "image_get_lod" if self.s.pixel => (81, true),
-            // Implicit derivatives: pixel shaders only.
-            "image_sample_c" if self.s.pixel => (64, true),
-            "image_sample_c_cl" if self.s.pixel => (64, true),
-            "image_gather4" | "image_gather4_lz" | "image_gather4_lz_o" | "image_gather4_l" | "image_gather4_l_o" => (73, true),
+            // Implicit derivatives: pixel shaders emit hardware sampleCmp; non-pixel
+            // stages have no screen derivatives and lower to sampleCmpLevelZero.
+            "image_sample_c" | "image_sample_c_o" | "image_sample_c_cl" | "image_sample_c_cl_o" => {
+                (if self.s.pixel { 64 } else { 65 }, true)
+            }
+            "image_gather4"
+            | "image_gather4_lz"
+            | "image_gather4_lz_o"
+            | "image_gather4_l"
+            | "image_gather4_l_o" => (73, true),
+            "image_gather4_c"
+            | "image_gather4_c_o"
+            | "image_gather4_c_lz"
+            | "image_gather4_c_lz_o"
+            | "image_gather4_c_cl"
+            | "image_gather4_c_cl_o"
+            | "image_gather4_c_l"
+            | "image_gather4_c_l_o" => (74, true),
             "image_load" | "image_load_mip" => (66, false),
             "image_get_resinfo" => (72, false),
             _ => return Err(name),
@@ -12408,10 +12444,7 @@ impl<'a> Lower<'a> {
                 .ok_or("an untracked sampler")?;
             // Comparison: the reference value is the first address after
             // the bias, and the sampler is a comparison sampler.
-            let cmp = matches!(op, 64 | 65);
-            if cmp && (*a16 || dmask.count_ones() != 1) {
-                return Err("a comparison sample of 16-bit coordinates or several channels");
-            }
+            let cmp = matches!(op, 64 | 65 | 74);
             let sprops = (14 | if cmp { 0x8000 } else { 0 }, 0);
             let shs = match self.chosen_samplers(site, ss, sprops)? {
                 Some((handles, edge)) => {
@@ -12423,9 +12456,9 @@ impl<'a> Lower<'a> {
             let sh = shs[0];
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
             // signed (programmable offsets: gathers only).
-            let offset_word = name.ends_with("_o");
+            let offset_word = has_token("o");
             let first = usize::from(offset_word)
-                + usize::from(name.starts_with("image_sample_b"))
+                + usize::from(has_token("b"))
                 + usize::from(cmp);
             // Coordinates the size divides (not the array slice); explicit
             // gradients (x then y) come before the coordinates.
@@ -12559,6 +12592,23 @@ impl<'a> Lower<'a> {
                         let t = self.s.m.bin(c, Bin::Shl, w, left);
                         let k26 = self.s.m.i32(26);
                         os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                    }
+                    if matches!(op, 64 | 65) {
+                        // DXIL sampleCmp* requires immediate constant offsets in -8..=7.
+                        // Fold dynamic or out-of-range texel offsets into normalized UVs.
+                        let i32t = self.s.t.i32;
+                        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let d = self
+                            .s
+                            .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                        for k in 0..offsets {
+                            let n = self.s.m.extract(c, d, k as u32);
+                            let n = self.s.m.cast(c, Cast::UiToFp, n, self.s.t.f32);
+                            let off_f = self.s.m.cast(c, Cast::SiToFp, os[k], self.s.t.f32);
+                            let delta = self.s.m.bin(c, Bin::SDiv, off_f, n);
+                            cs[k] = self.s.m.bin(c, Bin::Add, cs[k], delta);
+                            os[k] = zero;
+                        }
                     }
                 }
             }
@@ -12711,6 +12761,17 @@ impl<'a> Lower<'a> {
                     };
                     Some((name, op))
                 }
+                74 => {
+                    if dmask.count_ones() != 1 {
+                        return Err("a gather of several channels");
+                    }
+                    let reference = addr_u32(self, first - 1)?;
+                    let reference = self.as_float(reference);
+                    args.extend(&os[..2]);
+                    args.push(self.s.m.i32(dmask.trailing_zeros()));
+                    args.push(reference);
+                    Some(("textureGatherCmp.f32", 74))
+                }
                 62 => {
                     let lod = if name == "image_sample_l" {
                         let x = addr_packed(self, coord_base, coords)?;
@@ -12844,10 +12905,13 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
-        let channels: Vec<u32> = if op == 73 {
-            vec![0, 1, 2, 3]
-        } else {
-            (0..4).filter(|ch| dmask >> ch & 1 != 0).collect()
+        let channels: Vec<u32> = match op {
+            73 | 74 => vec![0, 1, 2, 3],
+            // DXIL sampleCmp / sampleCmpLevelZero only populate ResRet.f32 field 0;
+            // fields 1..3 are undef, whereas RDNA2 broadcasts the scalar result to
+            // every channel selected by dmask.
+            64 | 65 => vec![0; dmask.count_ones() as usize],
+            _ => (0..4).filter(|ch| dmask >> ch & 1 != 0).collect(),
         };
         let mut xs = Vec::new();
         for ch in channels {
@@ -14304,4 +14368,404 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod shadow_lowering_tests {
+    use super::*;
+    use crate::native::{ComputeIo, RootParam};
+
+    /// Standard linear comparison sampler words (MIN/MAG/MIP LINEAR, LESS_EQUAL).
+    const LINEAR_CMP_SAMPLER: [u32; 4] = [0x0000_3092, 0x00c0_0000, 0x1850_0000, 0];
+
+    fn push_s_mov_lit(code: &mut Vec<u8>, sdst: u8, lit: u32) {
+        // SOP1 s_mov_b32 (op 0x003), src0 = 0xFF (literal)
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x003 << 8) | 0xFF;
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&lit.to_le_bytes());
+    }
+
+    fn push_s_load_dwordx8(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
+        // SMEM s_load_dwordx8 (op 0x003)
+        let w0 = (0x3D_u32 << 26)
+            | (0x003 << 18)
+            | (u32::from(sdst) << 6)
+            | u32::from(sbase >> 1);
+        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_v_mov_lit(code: &mut Vec<u8>, vdst: u8, lit: u32) {
+        // VOP1 v_mov_b32 (op 0x001), src0 = 0xFF (literal)
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFF;
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&lit.to_le_bytes());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_mimg(
+        code: &mut Vec<u8>,
+        opcode: u16,
+        vdata: u8,
+        vaddr: u8,
+        srsrc: u8,
+        ssamp: u8,
+        dmask: u8,
+        dim: u8,
+        a16: bool,
+    ) {
+        let w0 = (0x3C_u32 << 26)
+            | (u32::from(opcode & 0x7F) << 18)
+            | (u32::from(dmask & 0xF) << 8)
+            | (u32::from(dim & 7) << 3)
+            | u32::from((opcode >> 7) & 1);
+        let w1 = u32::from(vaddr)
+            | (u32::from(vdata) << 8)
+            | (u32::from(srsrc >> 2) << 16)
+            | (u32::from(ssamp >> 2) << 21)
+            | (u32::from(a16) << 30);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_exp_mrt0(code: &mut Vec<u8>, v0: u8, v1: u8, v2: u8, v3: u8) {
+        let w0 = (0x3E_u32 << 26) | (1 << 11) | 0xF;
+        let w1 = u32::from(v0)
+            | (u32::from(v1) << 8)
+            | (u32::from(v2) << 16)
+            | (u32::from(v3) << 24);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_s_endpgm(code: &mut Vec<u8>) {
+        let w0 = (0x17F_u32 << 23) | (1 << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn build_and_lower(stage: HwStage, body: impl FnOnce(&mut Vec<u8>)) -> Result<Lowered, ShaderError> {
+        let mut code = Vec::new();
+        // s0 holds the 32-bit SRV descriptor table address; zero the high half in s1
+        // before loading the 8-dword texture SRV into s[8:15].
+        push_s_mov_lit(&mut code, 1, 0);
+        push_s_load_dwordx8(&mut code, 8, 0, 0);
+        // Immediate linear comparison sampler in s[16:19].
+        for (i, &w) in LINEAR_CMP_SAMPLER.iter().enumerate() {
+            push_s_mov_lit(&mut code, 16 + i as u8, w);
+        }
+        body(&mut code);
+        push_s_endpgm(&mut code);
+
+        let (io_stage, outputs, mut layout, mut used) = match stage {
+            HwStage::Ps => (
+                StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: Vec::new(),
+                },
+                vec![SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 16,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 0,
+                    half: false,
+                }],
+                Vec::new(),
+                Vec::new(),
+            ),
+            HwStage::Cs => (
+                StageIo::Cs(ComputeIo {
+                    rsrc2: (3 << 1), // 3 user SGPRs (s0 SRV table, s2 UAV table), 1 thread-id VGPR
+                    threads: [8, 8, 1],
+                }),
+                Vec::new(),
+                vec![RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                }],
+                vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 2,
+                    slot: 1,
+                }],
+            ),
+            _ => unreachable!(),
+        };
+
+        layout.insert(
+            0,
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+        );
+        used.insert(
+            0,
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+        );
+
+        let native = NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 32,
+            layout,
+            used,
+            io: io_stage,
+            code,
+        };
+
+        let p = crate::spill::build(&native)?;
+        let st = crate::structure::structure(&p)?;
+        let io = crate::io::raise(&p, &native)?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = lower(&parts)?;
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut v) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            let mut container = lowered.dxil.clone();
+            v.validate(&mut container)
+                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+        }
+        Ok(lowered)
+    }
+
+    #[test]
+    fn lower_image_gather4_c_lz_and_offset_emits_texture_gather_cmp() {
+        // image_gather4_c_lz (0x04f): v0=ref, v1=u, v2=v -> v[10:13]
+        let lowered = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 0.5f32.to_bits());
+            push_v_mov_lit(code, 1, 0.25f32.to_bits());
+            push_v_mov_lit(code, 2, 0.75f32.to_bits());
+            push_mimg(code, 0x04f, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 11, 12, 13);
+        })
+        .expect("image_gather4_c_lz must lower to hardware textureGatherCmp");
+        assert_eq!(lowered.cmp_samplers, 1);
+        assert!(
+            lowered
+                .dxil_funcs
+                .iter()
+                .any(|f| f == "dx.op.textureGatherCmp.f32"),
+            "expected dx.op.textureGatherCmp.f32, got {:?}",
+            lowered.dxil_funcs
+        );
+
+        // image_gather4_c_lz_o (0x05f): v0=offset(1, -1), v1=ref, v2=u, v3=v -> v[10:13]
+        let off_1_neg1 = 1u32 | ((0x3Fu32) << 8);
+        let lowered_off = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, off_1_neg1);
+            push_v_mov_lit(code, 1, 0.5f32.to_bits());
+            push_v_mov_lit(code, 2, 0.25f32.to_bits());
+            push_v_mov_lit(code, 3, 0.75f32.to_bits());
+            push_mimg(code, 0x05f, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 11, 12, 13);
+        })
+        .expect("image_gather4_c_lz_o must lower to hardware textureGatherCmp");
+        assert_eq!(lowered_off.cmp_samplers, 1);
+        assert!(
+            lowered_off
+                .dxil_funcs
+                .iter()
+                .any(|f| f == "dx.op.textureGatherCmp.f32"),
+            "expected dx.op.textureGatherCmp.f32, got {:?}",
+            lowered_off.dxil_funcs
+        );
+
+        // 2D array (cascade shadow map, dim=5): v0=ref, v1=u, v2=v, v3=slice
+        let lowered_arr = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 0.5f32.to_bits());
+            push_v_mov_lit(code, 1, 0.25f32.to_bits());
+            push_v_mov_lit(code, 2, 0.75f32.to_bits());
+            push_v_mov_lit(code, 3, 1.0f32.to_bits());
+            push_mimg(code, 0x04f, 10, 0, 8, 16, 0x1, 5, false);
+            push_exp_mrt0(code, 10, 11, 12, 13);
+        })
+        .expect("2D array image_gather4_c_lz must lower and validate");
+        assert_eq!(lowered_arr.cmp_samplers, 1);
+
+        // Cube shadow map (dim=3): v0=ref, v1=s, v2=t, v3=face
+        let lowered_cube = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 0.5f32.to_bits());
+            push_v_mov_lit(code, 1, 1.5f32.to_bits());
+            push_v_mov_lit(code, 2, 1.5f32.to_bits());
+            push_v_mov_lit(code, 3, 0.0f32.to_bits());
+            push_mimg(code, 0x04f, 10, 0, 8, 16, 0x1, 3, false);
+            push_exp_mrt0(code, 10, 11, 12, 13);
+        })
+        .expect("cube image_gather4_c_lz must lower and validate");
+        assert_eq!(lowered_cube.cmp_samplers, 1);
+
+        // Dynamic offset in compute shader (v0 is thread-id X, non-constant)
+        let lowered_dyn = build_and_lower(HwStage::Cs, |code| {
+            push_s_mov_lit(code, 3, 0);
+            push_s_load_dwordx8(code, 20, 2, 0);
+            push_v_mov_lit(code, 1, 0.5f32.to_bits());
+            push_v_mov_lit(code, 2, 0.25f32.to_bits());
+            push_v_mov_lit(code, 3, 0.75f32.to_bits());
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_mimg(code, 0x05f, 10, 0, 8, 16, 0x1, 1, false); // offset=v0 (dynamic)
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false);
+        })
+        .expect("dynamic-offset image_gather4_c_lz_o must lower and validate");
+        assert_eq!(lowered_dyn.cmp_samplers, 1);
+    }
+
+    #[test]
+    fn lower_image_sample_c_offset_and_clamp_variants() {
+        let off_1_neg1 = 1u32 | ((0x3Fu32) << 8);
+        // image_sample_c_lz_o (0x03f) with constant offset
+        let lz_o = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, off_1_neg1);
+            push_v_mov_lit(code, 1, 0.5f32.to_bits());
+            push_v_mov_lit(code, 2, 0.25f32.to_bits());
+            push_v_mov_lit(code, 3, 0.75f32.to_bits());
+            push_mimg(code, 0x03f, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_lz_o must lower");
+        assert_eq!(lz_o.cmp_samplers, 1);
+        assert!(
+            lz_o.dxil_funcs
+                .iter()
+                .any(|f| f == "dx.op.sampleCmpLevelZero.f32")
+        );
+
+        // image_sample_c_o (0x038) and image_sample_c_cl_o (0x039) in PS
+        let cl_o = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, off_1_neg1);
+            push_v_mov_lit(code, 1, 0.5f32.to_bits());
+            push_v_mov_lit(code, 2, 0.25f32.to_bits());
+            push_v_mov_lit(code, 3, 0.75f32.to_bits());
+            push_v_mov_lit(code, 4, 0.0f32.to_bits()); // clamp
+            push_mimg(code, 0x039, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_cl_o must lower");
+        assert_eq!(cl_o.cmp_samplers, 1);
+        assert!(cl_o.dxil_funcs.iter().any(|f| f == "dx.op.sampleCmp.f32"));
+
+        // image_sample_c_lz_o with out-of-range offset (e.g. +12) must fold via getDimensions
+        let off_12 = 12u32;
+        let lz_o_wide = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, off_12);
+            push_v_mov_lit(code, 1, 0.5f32.to_bits());
+            push_v_mov_lit(code, 2, 0.25f32.to_bits());
+            push_v_mov_lit(code, 3, 0.75f32.to_bits());
+            push_mimg(code, 0x03f, 10, 0, 8, 16, 0x1, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_lz_o with out-of-range offset must lower cleanly");
+        assert!(lz_o_wide.dxil_funcs.iter().any(|f| f == "dx.op.getDimensions"));
+        assert!(
+            lz_o_wide
+                .dxil_funcs
+                .iter()
+                .any(|f| f == "dx.op.sampleCmpLevelZero.f32")
+        );
+    }
+
+    #[test]
+    fn lower_compute_image_sample_c_and_gather4_c() {
+        // Compute shader using image_sample_c (0x028), image_sample_c_l (0x02c), image_gather4_c (0x048)
+        let lowered = build_and_lower(HwStage::Cs, |code| {
+            // Load 2D UAV descriptor into s[20:27] from UAV table at s2 (high half s3 = 0).
+            push_s_mov_lit(code, 3, 0);
+            push_s_load_dwordx8(code, 20, 2, 0);
+            push_v_mov_lit(code, 1, 0.5f32.to_bits()); // ref
+            push_v_mov_lit(code, 2, 0.25f32.to_bits()); // u
+            push_v_mov_lit(code, 3, 0.75f32.to_bits()); // v
+            push_v_mov_lit(code, 4, 0.0f32.to_bits()); // lod
+            push_v_mov_lit(code, 20, 0); // UAV texel x
+            push_v_mov_lit(code, 21, 0); // UAV texel y
+            push_mimg(code, 0x028, 10, 1, 8, 16, 0x1, 1, false); // image_sample_c
+            push_mimg(code, 0x02c, 11, 1, 8, 16, 0x1, 1, false); // image_sample_c_l
+            push_mimg(code, 0x048, 12, 1, 8, 16, 0x1, 1, false); // image_gather4_c
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false); // image_store v[10:13]
+            push_mimg(code, 0x008, 12, 20, 20, 0, 0xF, 1, false); // image_store v[12:15]
+        })
+        .expect("compute comparison sample and gather4_c must lower");
+        assert_eq!(lowered.cmp_samplers, 1);
+        assert!(
+            lowered
+                .dxil_funcs
+                .iter()
+                .any(|f| f == "dx.op.sampleCmpLevelZero.f32")
+        );
+        assert!(
+            lowered
+                .dxil_funcs
+                .iter()
+                .any(|f| f == "dx.op.textureGatherCmp.f32")
+        );
+    }
+
+    #[test]
+    fn lower_image_sample_c_nonzero_dmask_and_a16_extracts_channel_zero() {
+        // dmask = 0x2 (bit 1 only): sampleCmpLevelZero only populates ResRet field 0.
+        let dmask2 = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 0.5f32.to_bits());
+            push_v_mov_lit(code, 1, 0.25f32.to_bits());
+            push_v_mov_lit(code, 2, 0.75f32.to_bits());
+            push_mimg(code, 0x02f, 10, 0, 8, 16, 0x2, 1, false);
+            push_exp_mrt0(code, 10, 10, 10, 10);
+        })
+        .expect("image_sample_c_lz with dmask=0x2 must lower");
+        assert_eq!(
+            dmask2.sample_cmp_extracts,
+            vec![0],
+            "sampleCmpLevelZero only populates ResRet.f32 field 0 (field 1 is undef)"
+        );
+
+        // a16 = true and multi-channel broadcast dmask = 0x3: v0 = f32 ref, v1 = packed f16 (u, v)
+        let packed_uv = 0x3400u32 | (0x3A00u32 << 16); // (0.25h, 0.75h)
+        let a16_multi = build_and_lower(HwStage::Ps, |code| {
+            push_v_mov_lit(code, 0, 0.5f32.to_bits());
+            push_v_mov_lit(code, 1, packed_uv);
+            push_mimg(code, 0x02f, 10, 0, 8, 16, 0x3, 1, true);
+            push_exp_mrt0(code, 10, 11, 10, 11);
+        })
+        .expect("image_sample_c_lz with a16 and multi-channel dmask must lower");
+        assert_eq!(a16_multi.sample_cmp_extracts, vec![0, 0]);
+    }
 }
