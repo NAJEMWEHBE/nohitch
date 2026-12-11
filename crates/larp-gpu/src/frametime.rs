@@ -939,8 +939,8 @@ impl Drop for ExitHook {
 thread_local! {
     /// Zero-init-overhead `const` TLS for the hot path (no per-call init check).
     static TLS: TlsState = const { TlsState::new() };
-    /// Separate lazy TLS destructor touched once per thread on slot claim.
-    static EXIT_HOOK: ExitHook = ExitHook;
+    /// Separate TLS destructor touched once per thread on slot claim.
+    static EXIT_HOOK: ExitHook = const { ExitHook };
 }
 
 #[inline]
