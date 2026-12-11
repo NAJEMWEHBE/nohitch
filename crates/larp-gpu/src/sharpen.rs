@@ -492,21 +492,6 @@ fn status_of(upscaler: u32, given_up: Option<&str>, ran: Option<bool>) -> String
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::status_of;
-    use crate::dlss::{DLSS, FSR};
-
-    #[test]
-    fn a_nis_failure_is_reported_only_with_dlss_selected() {
-        assert_eq!(status_of(FSR, Some("no pipeline"), None), "FSR's own sharpening (RCAS).");
-        assert_eq!(status_of(0, Some("no pipeline"), None), "The title's own upscaler is not sharpened.");
-        assert_eq!(status_of(DLSS, Some("no pipeline"), Some(true)), "NVIDIA Image Scaling failed: no pipeline.");
-        assert_eq!(status_of(DLSS, None, Some(false)), "NVIDIA Image Scaling on DLSS's picture (SDR).");
-        assert_eq!(status_of(DLSS, None, None), "NVIDIA Image Scaling on DLSS's picture.");
-    }
-}
-
 /// The report's line (diagnostics builds), once DLSS has evaluated.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
@@ -521,4 +506,19 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_of;
+    use crate::dlss::{DLSS, FSR};
+
+    #[test]
+    fn a_nis_failure_is_reported_only_with_dlss_selected() {
+        assert_eq!(status_of(FSR, Some("no pipeline"), None), "FSR's own sharpening (RCAS).");
+        assert_eq!(status_of(0, Some("no pipeline"), None), "The title's own upscaler is not sharpened.");
+        assert_eq!(status_of(DLSS, Some("no pipeline"), Some(true)), "NVIDIA Image Scaling failed: no pipeline.");
+        assert_eq!(status_of(DLSS, None, Some(false)), "NVIDIA Image Scaling on DLSS's picture (SDR).");
+        assert_eq!(status_of(DLSS, None, None), "NVIDIA Image Scaling on DLSS's picture.");
+    }
 }

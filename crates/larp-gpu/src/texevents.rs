@@ -808,24 +808,6 @@ fn meeting_of<E>(entries: &BTreeMap<u64, E>, widest: u64, start: u64, end: u64, 
     before.chain(entries.range(start..end).map(|(a, _)| *a)).collect()
 }
 
-#[cfg(test)]
-mod meeting_tests {
-    use super::meeting_of;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn a_wide_entry_holding_a_smaller_one_is_found() {
-        // A at 0x0 is 64 KiB; B at 0x1000 is 256 bytes, inside A.
-        let entries: BTreeMap<u64, u64> = [(0x0, 0x1_0000), (0x1000, 0x100)].into();
-        let meets = |from: u64, to: u64| move |a: u64, len: &u64| a < to && a + len > from;
-        assert_eq!(meeting_of(&entries, 0x1_0000, 0x8000, 0x8100, meets(0x8000, 0x8100)), vec![0x0]);
-        assert_eq!(meeting_of(&entries, 0x1_0000, 0x1080, 0x1090, meets(0x1080, 0x1090)), vec![0x0, 0x1000]);
-        // Past both, and an entry starting in the range.
-        assert_eq!(meeting_of(&entries, 0x1_0000, 0x2_0000, 0x2_0010, meets(0x2_0000, 0x2_0010)), Vec::<u64>::new());
-        assert_eq!(meeting_of(&entries, 0x1_0000, 0x800, 0x1001, meets(0x800, 0x1001)), vec![0x0, 0x1000]);
-    }
-}
-
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
@@ -4948,5 +4930,23 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::meeting_of;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_wide_entry_holding_a_smaller_one_is_found() {
+        // A at 0x0 is 64 KiB; B at 0x1000 is 256 bytes, inside A.
+        let entries: BTreeMap<u64, u64> = [(0x0, 0x1_0000), (0x1000, 0x100)].into();
+        let meets = |from: u64, to: u64| move |a: u64, len: &u64| a < to && a + len > from;
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x8000, 0x8100, meets(0x8000, 0x8100)), vec![0x0]);
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x1080, 0x1090, meets(0x1080, 0x1090)), vec![0x0, 0x1000]);
+        // Past both, and an entry starting in the range.
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x2_0000, 0x2_0010, meets(0x2_0000, 0x2_0010)), Vec::<u64>::new());
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x800, 0x1001, meets(0x800, 0x1001)), vec![0x0, 0x1000]);
     }
 }

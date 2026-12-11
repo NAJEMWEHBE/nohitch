@@ -219,23 +219,6 @@ fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-#[cfg(test)]
-mod read_or_empty_tests {
-    use super::read_or_empty;
-
-    #[test]
-    fn only_a_missing_file_reads_as_empty() {
-        let dir = std::env::temp_dir().join(format!("larp-created-read-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(read_or_empty(&dir.join("not-there.bin")).unwrap(), Vec::<u8>::new());
-        std::fs::write(dir.join("there.bin"), b"abc").unwrap();
-        assert_eq!(read_or_empty(&dir.join("there.bin")).unwrap(), b"abc");
-        // A folder cannot be read as a file: an error, not an empty list.
-        assert!(read_or_empty(&dir).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}
-
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
@@ -527,4 +510,21 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+}
+
+#[cfg(test)]
+mod read_or_empty_tests {
+    use super::read_or_empty;
+
+    #[test]
+    fn only_a_missing_file_reads_as_empty() {
+        let dir = std::env::temp_dir().join(format!("larp-created-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_or_empty(&dir.join("not-there.bin")).unwrap(), Vec::<u8>::new());
+        std::fs::write(dir.join("there.bin"), b"abc").unwrap();
+        assert_eq!(read_or_empty(&dir.join("there.bin")).unwrap(), b"abc");
+        // A folder cannot be read as a file: an error, not an empty list.
+        assert!(read_or_empty(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

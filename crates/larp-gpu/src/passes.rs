@@ -246,33 +246,6 @@ unsafe fn target_handles(
     targets
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_barrier_that_is_not_empty_is_counted() {
-        let mut pass = Pass::default();
-        legacy_barrier(&mut pass, 0, RESOURCE_BARRIER);
-        assert_eq!(pass.said[2], 0);
-        legacy_barrier(&mut pass, 2, RESOURCE_BARRIER);
-        assert_eq!(pass.said[2], 1);
-    }
-
-    #[test]
-    fn targets_set_by_range_match_targets_set_one_by_one() {
-        let handle = |ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
-        let one_by_one = [handle(1000), handle(1032), handle(1064)];
-        let depth = handle(5000);
-        // SAFETY: the handles above.
-        let (range, each) = unsafe {
-            (target_handles(3, &one_by_one[0], true, &depth, 32), target_handles(3, one_by_one.as_ptr(), false, &depth, 32))
-        };
-        assert_eq!(range, each);
-        assert_eq!(range, [1000, 1032, 1064, 0, 0, 0, 0, 0, 5000]);
-    }
-}
-
 fn end(list: *mut c_void, cause: usize) {
     with(list, |pass| {
         match cause {
@@ -764,5 +737,32 @@ pub(crate) fn report(frames: f64) {
              graphics queue and is waited for; a host list is a title list or its part between two waits; \
              dispatches are compute and rays, direct and indirect){text}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_barrier_that_is_not_empty_is_counted() {
+        let mut pass = Pass::default();
+        legacy_barrier(&mut pass, 0, RESOURCE_BARRIER);
+        assert_eq!(pass.said[2], 0);
+        legacy_barrier(&mut pass, 2, RESOURCE_BARRIER);
+        assert_eq!(pass.said[2], 1);
+    }
+
+    #[test]
+    fn targets_set_by_range_match_targets_set_one_by_one() {
+        let handle = |ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+        let one_by_one = [handle(1000), handle(1032), handle(1064)];
+        let depth = handle(5000);
+        // SAFETY: the handles above.
+        let (range, each) = unsafe {
+            (target_handles(3, &one_by_one[0], true, &depth, 32), target_handles(3, one_by_one.as_ptr(), false, &depth, 32))
+        };
+        assert_eq!(range, each);
+        assert_eq!(range, [1000, 1032, 1064, 0, 0, 0, 0, 0, 5000]);
     }
 }
