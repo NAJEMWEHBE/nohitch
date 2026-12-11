@@ -6,6 +6,7 @@ import {
   OVERLAY_SAMPLE_GRAPH,
   OVERLAY_SCALES,
   overlayPreviewLines,
+  overlayPreviewZoom,
   planOverlayEnv,
   toggleOverlayItem,
   type OverlayChoice,
@@ -47,7 +48,7 @@ export function OverlayPreview({
   const noteId = useId();
   const lines = overlayPreviewLines(choice, targetFps, { frameGen });
   const partTime = lines.filter((l) => l.onlyWhile);
-  const zoom = choice.scale === 'auto' ? 1 : Number(choice.scale) / 100;
+  const zoom = overlayPreviewZoom(choice.scale);
   return (
     <div className="kd-ov-preview">
       <div className="kd-label">{overlayText('overlay.preview')}</div>

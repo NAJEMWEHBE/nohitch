@@ -151,6 +151,17 @@ export type OverlayPosition = (typeof OVERLAY_POSITIONS)[number];
 export const OVERLAY_SCALES = ['auto', '100', '125', '150', '200'] as const;
 export type OverlayScale = (typeof OVERLAY_SCALES)[number];
 
+/**
+ * The preview's zoom for a size, as the Runtime draws it: its font has whole pixels only
+ * (`pixel_size` in the Runtime's hud.rs: 100 is 2 pixels, 125 and 150 are 3, 200 is 4), so 125
+ * is drawn as 150. Auto is shown at 100.
+ */
+export function overlayPreviewZoom(scale: OverlayScale): number {
+  if (scale === 'auto') return 1;
+  const pixels = Math.max(1, Math.floor((Number(scale) * 2 + 50) / 100));
+  return pixels / 2;
+}
+
 /** The user's overlay choice, as saved and as sent over IPC (`OverlayChoice` in launcher.rs). */
 export interface OverlayChoice {
   level: OverlayLevel;

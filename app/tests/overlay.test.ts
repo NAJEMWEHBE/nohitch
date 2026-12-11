@@ -16,6 +16,7 @@ import {
   overlayLaunchLines,
   overlayLevelValue,
   overlayPreviewLines,
+  overlayPreviewZoom,
   planOverlayEnv,
   toggleOverlayItem,
   type OverlayChoice,
@@ -472,6 +473,36 @@ describe('the Deck says what F11 does from Custom (the Runtime keeps Custom in t
     expect(overlayText('overlay.levelHint.custom')).toContain(
       'Right Shift + F11 then steps Off, FPS, Simple, Detailed, Custom'
     );
+  });
+});
+
+describe('the preview size follows the Runtime, which draws whole pixels only (hud.rs pixel_size)', () => {
+  const zoomOf = (scale: OverlayChoice['scale']) => {
+    const html = renderToStaticMarkup(
+      createElement(OverlayPreview, { choice: choice({ level: 'simple', scale }), targetFps: 60 })
+    );
+    return Number(/class="kd-ov-panel" style="transform:scale\(([\d.]+)\)"/.exec(html)?.[1]);
+  };
+
+  it('draws 125 as 150, and every other size as itself (auto at 100)', () => {
+    expect(overlayPreviewZoom('auto')).toBe(1);
+    expect(overlayPreviewZoom('100')).toBe(1);
+    expect(overlayPreviewZoom('125')).toBe(1.5);
+    expect(overlayPreviewZoom('150')).toBe(1.5);
+    expect(overlayPreviewZoom('200')).toBe(2);
+  });
+
+  it('the rendered preview panel is scaled the same way', () => {
+    expect(zoomOf('100')).toBe(1);
+    expect(zoomOf('125')).toBe(1.5);
+    expect(zoomOf('150')).toBe(1.5);
+    expect(zoomOf('200')).toBe(2);
+  });
+
+  it('the size hint says 125% is drawn as 150%', () => {
+    expect(overlayText('overlay.sizeHint')).toContain('125% is drawn as 150%');
+    const t = text(renderToStaticMarkup(createElement(OverlaySection, { choice: OVERLAY_DEFAULTS, targetFps: 60, onChange: () => {} })));
+    expect(t).toContain('125% is drawn as 150%');
   });
 });
 
