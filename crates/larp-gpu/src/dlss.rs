@@ -306,8 +306,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`, `_L` and `_M`
+/// (`nvsdk_ngx_defs.h`): NVIDIA's defaults for DLAA, Quality and Balanced
+/// (K), Ultra Performance (L) and Performance (M); [`preset_for`].
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -466,8 +469,12 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
-    negate_jitter: bool,
+    /// The preset `LARP_DLSS_PRESET` asks for every mode; none: each
+    /// mode's default ([`preset_for`]).
+    preset: Option<u32>,
+    /// How the dispatch's values reach DLSS (the documented mapping, or an
+    /// A/B the run asked for).
+    feed: Feed,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -590,21 +597,39 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+/// The preset asked for every mode (`LARP_DLSS_PRESET`: a letter or the
+/// number), else none: each mode's default ([`preset_for`]). A value DLSS
+/// does not use is refused with a warning, so the start line never names a
+/// preset that did not run.
+fn preset() -> Option<u32> {
+    let v = std::env::var("LARP_DLSS_PRESET").ok();
+    let asked = asked_preset(v.as_deref());
+    if asked.is_none()
+        && let Some(v) = v.as_deref().filter(|v| !v.trim().is_empty())
+    {
+        tracing::warn!(
+            value = v,
+            "LARP_DLSS_PRESET: not a preset DLSS uses (E, F, J, K, L or M); each mode's default is used"
+        );
     }
+    asked
+}
+
+/// The presets DLSS still runs (`nvsdk_ngx_defs.h`): E and F (deprecated
+/// but working), J, K, L and M. A to D are removed; G, H, I, N and O
+/// "revert to default behavior".
+const USABLE_PRESETS: [u32; 6] = [5, 6, 10, 11, 12, 13];
+
+fn asked_preset(v: Option<&str>) -> Option<u32> {
+    let v = v?.trim();
+    let n = match v.parse::<u32>() {
+        Ok(n) => n,
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'Z'] => u32::from(c - b'A') + 1,
+            _ => return None,
+        },
+    };
+    USABLE_PRESETS.contains(&n).then_some(n)
 }
 
 fn preset_name(preset: u32) -> String {
@@ -708,7 +733,10 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     let preset = preset();
-    let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
+    let (feed, not_understood) = Feed::from_vars(|key| std::env::var(key).ok());
+    for what in &not_understood {
+        tracing::warn!("DLSS: {what} not understood; the documented mapping is kept for it");
+    }
     let _ = NGX.set(Ngx {
         allocate,
         destroy,
@@ -717,14 +745,14 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
-        negate_jitter,
+        feed,
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.map_or("each mode's default (K; M at Performance, L at Ultra Performance)".to_owned(), preset_name),
         layout.name,
-        if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
+        feed.describe()
     ))
 }
 
@@ -781,6 +809,10 @@ struct Context {
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+    /// This context's dispatches in a row that asked a history reset: one
+    /// count for each context, so a second context that never resets does
+    /// not clear the first one's streak.
+    streak: ResetStreak,
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -907,6 +939,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         refused: Mutex::new(None),
         fsr,
+        streak: ResetStreak::new(),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1062,6 +1095,282 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// How the title's FidelityFX values reach DLSS. [`Feed::DOCUMENTED`] is
+/// the mapping both vendors' documents give ([`feature_flags`],
+/// [`jitter_offset`], [`mv_scale`], [`wants_auto_exposure`]); each part can
+/// be changed for an A/B in the game by a variable read once at start
+/// ([`Feed::from_vars`]):
+///
+/// - `LARP_DLSS_JITTER_SIGN`: a factor on the title's jitter offset, one
+///   for both axes or `x,y`: `-1,1` flips x alone, `-1` both; 0.5 and 2
+///   (with either sign) are the other configurations of NVIDIA's own jitter
+///   debugging (DLSS Programming Guide 3.18.1.1). `LARP_DLSS_JITTER=negate`,
+///   the older switch, is `-1`.
+/// - `LARP_DLSS_MV_SCALE`: factors on the title's motion-vector scale, one
+///   for both axes or `x,y` (`-1` reverses the vectors, `1,-1` flips y).
+/// - `LARP_DLSS_MV_JITTERED`: `on` or `off`, DLSS's MVJittered flag in
+///   place of the one the title's context gives.
+/// - `LARP_DLSS_AUTO_EXPOSURE`: `on` or `off`, DLSS's AutoExposure flag in
+///   place of the context's (on where the title gives no exposure texture).
+/// - `LARP_DLSS_RESET`: `off` passes none of the title's history resets
+///   (camera cuts) to DLSS; a title that asks one at every frame keeps DLSS
+///   from ever building its history ([`ResetStreak`] says so in the log).
+///
+/// Not mapped, on purpose: the title's reactive mask to DLSS's
+/// bias-current-colour mask. NVIDIA: "This buffer has not been introduced
+/// for use with latest models and should not be used" (Guide 3.15).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Feed {
+    pub(crate) jitter_sign: [f32; 2],
+    pub(crate) mv_scale: [f32; 2],
+    pub(crate) mv_jittered: Option<bool>,
+    pub(crate) auto_exposure: Option<bool>,
+    pub(crate) title_resets: bool,
+}
+
+impl Feed {
+    /// The vendors' documented mapping: every value as the title gives it.
+    pub(crate) const DOCUMENTED: Feed = Feed {
+        jitter_sign: [1.0, 1.0],
+        mv_scale: [1.0, 1.0],
+        mv_jittered: None,
+        auto_exposure: None,
+        title_resets: true,
+    };
+
+    /// The feed the variables `get` gives (the environment, in a run); a
+    /// value not understood leaves its part as documented and is named in
+    /// the second part of the answer.
+    pub(crate) fn from_vars(get: impl Fn(&str) -> Option<String>) -> (Feed, Vec<String>) {
+        let mut feed = Feed::DOCUMENTED;
+        let mut bad = Vec::new();
+        if get("LARP_DLSS_JITTER").is_some_and(|v| v.trim().eq_ignore_ascii_case("negate")) {
+            feed.jitter_sign = [-1.0, -1.0];
+        }
+        if let Some(v) = get("LARP_DLSS_JITTER_SIGN") {
+            match pair(&v).filter(|p| p.iter().all(|s| *s != 0.0 && s.abs() <= 2.0)) {
+                Some(p) => feed.jitter_sign = p,
+                None => bad.push(format!("LARP_DLSS_JITTER_SIGN={v:?} (1 or -1, or two: \"-1,1\"; at most 2)")),
+            }
+        }
+        if let Some(v) = get("LARP_DLSS_MV_SCALE") {
+            match pair(&v).filter(|p| p.iter().all(|s| *s != 0.0)) {
+                Some(p) => feed.mv_scale = p,
+                None => bad.push(format!("LARP_DLSS_MV_SCALE={v:?} (a factor other than 0, or two: \"-1,1\")")),
+            }
+        }
+        for (key, slot) in [
+            ("LARP_DLSS_MV_JITTERED", &mut feed.mv_jittered),
+            ("LARP_DLSS_AUTO_EXPOSURE", &mut feed.auto_exposure),
+        ] {
+            if let Some(v) = get(key) {
+                match switch(&v) {
+                    Some(on) => *slot = on,
+                    None => bad.push(format!("{key}={v:?} (on, off or auto)")),
+                }
+            }
+        }
+        if let Some(v) = get("LARP_DLSS_RESET") {
+            match switch(&v) {
+                Some(on) => feed.title_resets = on.unwrap_or(true),
+                None => bad.push(format!("LARP_DLSS_RESET={v:?} (on or off)")),
+            }
+        }
+        (feed, bad)
+    }
+
+    /// For the start's line: what differs from the documented mapping.
+    fn describe(&self) -> String {
+        let mut said = Vec::new();
+        if self.jitter_sign != Feed::DOCUMENTED.jitter_sign {
+            said.push(format!("jitter sign {},{}", self.jitter_sign[0], self.jitter_sign[1]));
+        }
+        if self.mv_scale != Feed::DOCUMENTED.mv_scale {
+            said.push(format!("motion-vector scale times {},{}", self.mv_scale[0], self.mv_scale[1]));
+        }
+        if let Some(on) = self.mv_jittered {
+            said.push(format!("MVJittered {}", if on { "on" } else { "off" }));
+        }
+        if let Some(on) = self.auto_exposure {
+            said.push(format!("auto exposure {}", if on { "on" } else { "off" }));
+        }
+        if !self.title_resets {
+            said.push("the title's resets not passed".to_owned());
+        }
+        if said.is_empty() { String::new() } else { format!(", A/B (LARP_DLSS_*): {}", said.join(", ")) }
+    }
+}
+
+/// One number for both axes, or two (`x,y`; a comma, a space or an `x`
+/// between), each finite.
+fn pair(v: &str) -> Option<[f32; 2]> {
+    let parts: Vec<f32> = v
+        .split(|c: char| c == ',' || c == 'x' || c == 'X' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse::<f32>().ok().filter(|f| f.is_finite()))
+        .collect::<Option<_>>()?;
+    match parts[..] {
+        [both] => Some([both, both]),
+        [x, y] => Some([x, y]),
+        _ => None,
+    }
+}
+
+/// `on` or `off` forces, `auto` (or nothing) leaves the context's; None if
+/// not understood.
+fn switch(v: &str) -> Option<Option<bool>> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Some(Some(true)),
+        "off" | "0" | "false" | "no" => Some(Some(false)),
+        "auto" | "" => Some(None),
+        _ => None,
+    }
+}
+
+/// DLSS's creation flags (`NVSDK_NGX_DLSS_Feature_Flags`) for a FidelityFX
+/// context's (`FfxApiCreateContextUpscaleFlags`), with `auto_exposure` from
+/// [`wants_auto_exposure`]:
+///
+/// - `FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE` (1 << 0) -> `IsHDR` (1 << 0):
+///   NVIDIA, "If the input color buffer sent to DLSS is stored in linear
+///   space ... set ... IsHDR to 1" (Guide 3.1.2).
+/// - no `FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS` (1 << 1) ->
+///   `MVLowRes` (1 << 1): the vectors are at render size, "the preferred
+///   option" (Guide 3.6.2).
+/// - `FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION` (1 << 2), "the
+///   motion vectors have the jittering pattern applied to them"
+///   (`ffx_upscale.h`) -> `MVJittered` (1 << 2), "Set this flag to 1 when
+///   the motion vectors do include sub-pixel jitter" (Guide 3.6.2).
+/// - `FFX_UPSCALE_ENABLE_DEPTH_INVERTED` (1 << 3), depth "inverted [1..0]"
+///   -> `DepthInverted` (1 << 3), "near plane at 1.0 and far plane at 0.0"
+///   (Guide 3.8.1).
+/// - auto exposure -> `AutoExposure` (1 << 6).
+///
+/// FidelityFX's infinite depth (1 << 4), dynamic resolution (1 << 6), debug
+/// checking (1 << 7) and non-linear colour space (1 << 8) have no DLSS
+/// flag. The run seen at 2560x1440 gave 0x29 (HDR, inverted depth, auto
+/// exposure) and DLSS got 0x4b (IsHDR, MVLowRes, DepthInverted,
+/// AutoExposure): as documented. `feed.mv_jittered` replaces the
+/// context's jitter-cancellation bit for an A/B only.
+pub(crate) fn feature_flags(ffx: u32, auto_exposure: bool, feed: &Feed) -> i32 {
+    let mut flags = 0;
+    if ffx & FFX_HDR != 0 {
+        flags |= DLSS_IS_HDR;
+    }
+    if ffx & FFX_DISPLAY_RESOLUTION_MV == 0 {
+        flags |= DLSS_MV_LOW_RES;
+    }
+    if feed.mv_jittered.unwrap_or(ffx & FFX_MV_JITTERED != 0) {
+        flags |= DLSS_MV_JITTERED;
+    }
+    if ffx & FFX_DEPTH_INVERTED != 0 {
+        flags |= DLSS_DEPTH_INVERTED;
+    }
+    if auto_exposure {
+        flags |= DLSS_AUTO_EXPOSURE;
+    }
+    flags
+}
+
+/// Whether DLSS finds the exposure itself: as the title's context asks
+/// (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`), or where the dispatch gives no
+/// exposure texture, unless the run forces it (`feed.auto_exposure`).
+pub(crate) fn wants_auto_exposure(ffx: u32, exposure_given: bool, feed: &Feed) -> bool {
+    feed.auto_exposure.unwrap_or(ffx & FFX_AUTO_EXPOSURE != 0 || !exposure_given)
+}
+
+/// DLSS's `Jitter.Offset` for the dispatch's `jitterOffset`: the same
+/// numbers, sign and units. AMD: the offsets "are in unit pixel space",
+/// put into the projection as `2.0f * jitterX / renderWidth` and
+/// `-2.0f * jitterY / renderHeight` (FSR 3.1 manual, "Camera jitter").
+/// NVIDIA: "provided in pixel-space at the render target size" and "Use
+/// the same co-ordinate and direction system as motion vectors", whose
+/// pixel [0,0] is "the upper left of the screen" (DLSS Programming Guide
+/// 3.7.3, 3.6.1): x right and y down in render pixels on both sides.
+/// `feed.jitter_sign` changes it for an A/B only.
+pub(crate) fn jitter_offset(title: [f32; 2], feed: &Feed) -> [f32; 2] {
+    [title[0] * feed.jitter_sign[0], title[1] * feed.jitter_sign[1]]
+}
+
+/// DLSS's `MV.Scale` for the dispatch's `motionVectorScale`: the same
+/// numbers. AMD: "pixelSpaceMV = motionVector * motionVectorScale"
+/// (`ffx_upscale.h`), the vectors encoding "the motion from a pixel in the
+/// current frame to the position of that same pixel in the previous frame"
+/// (FSR 3.1 manual). NVIDIA: the vectors map "a pixel from the current
+/// frame to its position in the previous frame" in render pixels, and the
+/// scale is for vectors not "in pixel space" (Guide 3.6, 3.6.1, 3.6.3).
+/// 0 is taken as 1: NVIDIA's "should never be 0.0f", which its own helper
+/// (`nvsdk_ngx_helpers_d3d.h`) also turns into 1. `feed.mv_scale`
+/// multiplies it for an A/B only.
+pub(crate) fn mv_scale(title: [f32; 2], feed: &Feed) -> [f32; 2] {
+    let one = |s: f32| if s == 0.0 { 1.0 } else { s };
+    [one(title[0]) * feed.mv_scale[0], one(title[1]) * feed.mv_scale[1]]
+}
+
+/// The `Reset` DLSS gets for the dispatch's `reset`: the title's, unless
+/// the run passes none (`feed.title_resets`, `LARP_DLSS_RESET=off`).
+/// AMD: reset "indicates the camera has moved discontinuously"
+/// (`ffx_upscale.h`); NVIDIA: "Set to 1 when scene changes completely", and
+/// "Improper use of this can result in temporal flickering, heavy aliasing"
+/// (Guide 3.13).
+pub(crate) fn reset_passed(title: bool, feed: &Feed) -> bool {
+    title && feed.title_resets
+}
+
+/// Dispatches in a row that asked a reset after which [`ResetStreak`]
+/// speaks: half a second at 60 frames a second, a second at 30. A camera
+/// cut asks one.
+const RESET_STREAK: u32 = 30;
+
+/// The dispatches in a row that asked a history reset: a title that asks
+/// one at every frame leaves DLSS (and FSR) no history, and the picture
+/// aliases and flickers as if nothing were upscaled temporally.
+pub(crate) struct ResetStreak(AtomicU32);
+
+impl ResetStreak {
+    pub(crate) const fn new() -> ResetStreak {
+        ResetStreak(AtomicU32::new(0))
+    }
+
+    /// A dispatch, with its reset or without: true once a streak reaches
+    /// [`RESET_STREAK`] (once for each streak).
+    pub(crate) fn note(&self, reset: bool) -> bool {
+        if reset {
+            self.0.fetch_add(1, Relaxed).saturating_add(1) == RESET_STREAK
+        } else {
+            self.0.store(0, Relaxed);
+            false
+        }
+    }
+}
+
+/// Each mode's preset hint, by its PerfQualityValue (`nvsdk_ngx_defs.h`
+/// `NVSDK_NGX_PerfQuality_Value`: MaxPerf 0, Balanced 1, MaxQuality 2,
+/// UltraPerformance 3, UltraQuality 4, DLAA 5).
+const PRESET_HINTS: [(&std::ffi::CStr, i32); 6] = [
+    (c"DLSS.Hint.Render.Preset.DLAA", 5),
+    (c"DLSS.Hint.Render.Preset.Quality", 2),
+    (c"DLSS.Hint.Render.Preset.Balanced", 1),
+    (c"DLSS.Hint.Render.Preset.Performance", 0),
+    (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
+    (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
+];
+
+/// The preset hinted for a PerfQualityValue ([`perf_quality`]): the one
+/// the run asks (`LARP_DLSS_PRESET`), else NVIDIA's default for that mode:
+/// "Preset K: Default preset for DLAA/Balanced/Quality modes", "Preset L:
+/// Default preset for UltraPerformance mode", "Preset M: Default preset for
+/// Performance mode" (Guide 3.12; `nvsdk_ngx_defs.h`). The layer hinted M
+/// for every mode before, so Quality, where it renders by default, ran
+/// Performance's model.
+pub(crate) fn preset_for(quality: i32, asked: Option<u32>) -> u32 {
+    asked.unwrap_or(match quality {
+        0 => PRESET_M,
+        3 => PRESET_L,
+        _ => PRESET_K,
+    })
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -1082,22 +1391,7 @@ fn make_feature(
     }
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
-    let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
-        flags |= DLSS_IS_HDR;
-    }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
-        flags |= DLSS_MV_LOW_RES;
-    }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
-        flags |= DLSS_MV_JITTERED;
-    }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
-        flags |= DLSS_DEPTH_INVERTED;
-    }
-    if auto_exposure {
-        flags |= DLSS_AUTO_EXPOSURE;
-    }
+    let flags = feature_flags(ctx.flags, auto_exposure, &ngx.feed);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"Width", render[0]);
@@ -1108,15 +1402,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, ngx.preset);
+    for (hint, mode) in PRESET_HINTS {
+        map.set_u32(hint, preset_for(mode, ngx.preset));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1141,7 +1428,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset_for(quality, ngx.preset)),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1216,8 +1503,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
+    if ctx.fsr.is_none()
+        && let Some(ngx) = NGX.get()
+    {
+        jitter = jitter_offset(jitter, &ngx.feed);
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
@@ -1225,6 +1514,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
+    {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if ctx.streak.note(reset) && !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                dispatches = RESET_STREAK,
+                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                "upscaler: the title asked a history reset at every one of its last dispatches; the upscaler keeps \
+                 no history, so edges alias and flicker (said once; with DLSS, LARP_DLSS_RESET=off passes none)"
+            );
+        }
+    }
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1306,7 +1606,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let (feature, old) = {
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
-            let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            let auto_exposure = wants_auto_exposure(ctx.flags, exposure.is_some(), &ngx.feed);
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
@@ -1342,6 +1642,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+        let vectors_scale = mv_scale(scale, &ngx.feed);
         let result = {
             let _held = lock();
             map.set_resource(c"Color", color);
@@ -1351,9 +1652,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
-            map.set_i32(c"Reset", i32::from(reset));
+            map.set_f32(c"MV.Scale.X", vectors_scale[0]);
+            map.set_f32(c"MV.Scale.Y", vectors_scale[1]);
+            map.set_i32(c"Reset", i32::from(reset_passed(reset, &ngx.feed)));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
@@ -1478,5 +1779,259 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(1.0), 1.0);
         assert_eq!(sanitize_pre_exposure(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
         assert_eq!(sanitize_pre_exposure(f32::MAX), f32::MAX);
+    }
+}
+
+/// The FidelityFX-to-DLSS mapping, value by value, against the vendors'
+/// documents (the comments of the functions tested).
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let owned: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    fn feed(pairs: &[(&str, &str)]) -> Feed {
+        let (feed, bad) = Feed::from_vars(vars(pairs));
+        assert!(bad.is_empty(), "{bad:?}");
+        feed
+    }
+
+    const D: &Feed = &Feed::DOCUMENTED;
+
+    #[test]
+    fn flag_values_are_the_headers() {
+        // `ffx_upscale.h` FfxApiCreateContextUpscaleFlags.
+        assert_eq!(
+            [FFX_HDR, FFX_DISPLAY_RESOLUTION_MV, FFX_MV_JITTERED, FFX_DEPTH_INVERTED, FFX_AUTO_EXPOSURE],
+            [1, 2, 4, 8, 32]
+        );
+        // `nvsdk_ngx_defs.h` NVSDK_NGX_DLSS_Feature_Flags.
+        assert_eq!(
+            [DLSS_IS_HDR, DLSS_MV_LOW_RES, DLSS_MV_JITTERED, DLSS_DEPTH_INVERTED, DLSS_AUTO_EXPOSURE],
+            [1, 2, 4, 8, 64]
+        );
+        // `nvsdk_ngx_defs.h` NVSDK_NGX_DLSS_Hint_Render_Preset.
+        assert_eq!([PRESET_K, PRESET_L, PRESET_M], [11, 12, 13]);
+    }
+
+    #[test]
+    fn the_seen_context_gives_the_seen_feature_flags() {
+        // The run's log: FidelityFX flags=0x29, DLSS flags=0x4b.
+        let auto = wants_auto_exposure(0x29, true, D);
+        assert!(auto);
+        assert_eq!(feature_flags(0x29, auto, D), 0x4b);
+    }
+
+    #[test]
+    fn each_fidelityfx_flag_gives_its_dlss_flag() {
+        assert_eq!(feature_flags(0, false, D), DLSS_MV_LOW_RES);
+        assert_eq!(feature_flags(FFX_HDR, false, D), DLSS_IS_HDR | DLSS_MV_LOW_RES);
+        assert_eq!(feature_flags(FFX_DISPLAY_RESOLUTION_MV, false, D), 0);
+        assert_eq!(feature_flags(FFX_MV_JITTERED, false, D), DLSS_MV_LOW_RES | DLSS_MV_JITTERED);
+        assert_eq!(feature_flags(FFX_DEPTH_INVERTED, false, D), DLSS_MV_LOW_RES | DLSS_DEPTH_INVERTED);
+        assert_eq!(feature_flags(0, true, D), DLSS_MV_LOW_RES | DLSS_AUTO_EXPOSURE);
+        // Auto exposure comes from `wants_auto_exposure`, not the bit.
+        assert_eq!(feature_flags(FFX_AUTO_EXPOSURE, false, D), DLSS_MV_LOW_RES);
+        // Infinite depth, dynamic resolution, debug checking, non-linear
+        // colour: no DLSS flag.
+        assert_eq!(feature_flags(1 << 4 | 1 << 6 | 1 << 7 | 1 << 8, false, D), DLSS_MV_LOW_RES);
+    }
+
+    #[test]
+    fn auto_exposure_as_the_context_asks_or_without_a_texture() {
+        assert!(wants_auto_exposure(FFX_AUTO_EXPOSURE, true, D));
+        assert!(wants_auto_exposure(0, false, D));
+        assert!(!wants_auto_exposure(0, true, D));
+    }
+
+    #[test]
+    fn jitter_and_vector_scale_pass_as_the_title_gives_them() {
+        assert_eq!(jitter_offset([0.25, -0.375], D), [0.25, -0.375]);
+        assert_eq!(jitter_offset([-0.5, 0.5], D), [-0.5, 0.5]);
+        assert_eq!(mv_scale([1712.0, 960.0], D), [1712.0, 960.0]);
+        assert_eq!(mv_scale([-1712.0, 960.0], D), [-1712.0, 960.0]);
+        assert_eq!(mv_scale([1.0, 1.0], D), [1.0, 1.0]);
+        // "should never be 0.0f": 1, as NVIDIA's helper does.
+        assert_eq!(mv_scale([0.0, 0.0], D), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_title_resets_pass() {
+        assert!(reset_passed(true, D));
+        assert!(!reset_passed(false, D));
+    }
+
+    #[test]
+    fn each_mode_hints_nvidias_default_preset() {
+        // PerfQualityValue: 0 MaxPerf, 1 Balanced, 2 MaxQuality,
+        // 3 UltraPerformance, 4 UltraQuality, 5 DLAA.
+        assert_eq!(preset_for(2, None), PRESET_K, "Quality");
+        assert_eq!(preset_for(1, None), PRESET_K, "Balanced");
+        assert_eq!(preset_for(5, None), PRESET_K, "DLAA");
+        assert_eq!(preset_for(4, None), PRESET_K, "Ultra Quality");
+        assert_eq!(preset_for(0, None), PRESET_M, "Performance");
+        assert_eq!(preset_for(3, None), PRESET_L, "Ultra Performance");
+        // LARP_DLSS_PRESET wins for every mode.
+        for mode in 0..=5 {
+            assert_eq!(preset_for(mode, Some(PRESET_M)), PRESET_M);
+        }
+    }
+
+    #[test]
+    fn each_hint_name_carries_its_modes_number() {
+        // NVSDK_NGX_PerfQuality_Value, by the name in each hint: a swapped
+        // number in the table would hint one mode another mode's preset.
+        for (hint, mode) in PRESET_HINTS {
+            let name = hint.to_str().unwrap().rsplit('.').next().unwrap();
+            let expected = match name {
+                "Performance" => 0,
+                "Balanced" => 1,
+                "Quality" => 2,
+                "UltraPerformance" => 3,
+                "UltraQuality" => 4,
+                "DLAA" => 5,
+                other => panic!("unknown hint {other}"),
+            };
+            assert_eq!(mode, expected, "{name}");
+        }
+        let modes: std::collections::BTreeSet<i32> = PRESET_HINTS.iter().map(|(_, m)| *m).collect();
+        assert_eq!(modes.len(), 6, "each mode hinted once");
+    }
+
+    #[test]
+    fn the_seen_run_is_quality_and_hints_k() {
+        // Render 1712x960 for an output of 2560x1440.
+        let quality = perf_quality(1712.0 / 2560.0);
+        assert_eq!(quality, 2);
+        assert_eq!(preset_for(quality, None), PRESET_K);
+    }
+
+    #[test]
+    fn the_asked_preset_is_a_letter_or_a_number() {
+        assert_eq!(asked_preset(Some("M")), Some(13));
+        assert_eq!(asked_preset(Some(" k ")), Some(11));
+        assert_eq!(asked_preset(Some("13")), Some(13));
+        assert_eq!(asked_preset(Some("Z")), None);
+        assert_eq!(asked_preset(Some("")), None);
+        assert_eq!(asked_preset(None), None);
+    }
+
+    #[test]
+    fn a_preset_dlss_no_longer_runs_is_refused() {
+        // Removed (A-D) or falling back to the default (G, H, I, N, O):
+        // naming one would make the start line name a preset that never ran.
+        for v in ["A", "D", "G", "H", "I", "N", "O", "7", "99", "0"] {
+            assert_eq!(asked_preset(Some(v)), None, "{v}");
+        }
+        for (v, n) in [("E", 5), ("F", 6), ("J", 10), ("K", 11), ("L", 12), ("M", 13), ("12", 12)] {
+            assert_eq!(asked_preset(Some(v)), Some(n), "{v}");
+        }
+    }
+
+    #[test]
+    fn each_context_keeps_its_own_reset_streak() {
+        // One context resets every frame, another never: the first one's
+        // streak still reaches the warning.
+        let (resets, steady) = (ResetStreak::new(), ResetStreak::new());
+        let mut warned = false;
+        for _ in 0..RESET_STREAK {
+            warned |= resets.note(true);
+            assert!(!steady.note(false));
+        }
+        assert!(warned);
+    }
+
+    #[test]
+    fn no_variable_is_the_documented_mapping() {
+        let (feed, bad) = Feed::from_vars(vars(&[]));
+        assert_eq!(feed, Feed::DOCUMENTED);
+        assert!(bad.is_empty());
+        assert_eq!(feed.describe(), "");
+    }
+
+    #[test]
+    fn the_jitter_sign_is_asked_per_axis_or_for_both() {
+        assert_eq!(feed(&[("LARP_DLSS_JITTER_SIGN", "-1,1")]).jitter_sign, [-1.0, 1.0]);
+        assert_eq!(feed(&[("LARP_DLSS_JITTER_SIGN", "1, -1")]).jitter_sign, [1.0, -1.0]);
+        assert_eq!(feed(&[("LARP_DLSS_JITTER_SIGN", "-1")]).jitter_sign, [-1.0, -1.0]);
+        assert_eq!(feed(&[("LARP_DLSS_JITTER_SIGN", "0.5")]).jitter_sign, [0.5, 0.5]);
+        assert_eq!(feed(&[("LARP_DLSS_JITTER_SIGN", "2,-2")]).jitter_sign, [2.0, -2.0]);
+        // The older switch, and the new one over it.
+        assert_eq!(feed(&[("LARP_DLSS_JITTER", "negate")]).jitter_sign, [-1.0, -1.0]);
+        let both = [("LARP_DLSS_JITTER", "negate"), ("LARP_DLSS_JITTER_SIGN", "1,-1")];
+        assert_eq!(feed(&both).jitter_sign, [1.0, -1.0]);
+        let f = feed(&[("LARP_DLSS_JITTER_SIGN", "-1,1")]);
+        assert_eq!(jitter_offset([0.25, 0.125], &f), [-0.25, 0.125]);
+        assert_eq!(f.describe(), ", A/B (LARP_DLSS_*): jitter sign -1,1");
+    }
+
+    #[test]
+    fn the_vector_scale_factor_is_asked_per_axis_or_for_both() {
+        let f = feed(&[("LARP_DLSS_MV_SCALE", "1,-1")]);
+        assert_eq!(mv_scale([1712.0, 960.0], &f), [1712.0, -960.0]);
+        let f = feed(&[("LARP_DLSS_MV_SCALE", "-1")]);
+        assert_eq!(mv_scale([1712.0, 960.0], &f), [-1712.0, -960.0]);
+        let f = feed(&[("LARP_DLSS_MV_SCALE", "1.5")]);
+        assert_eq!(mv_scale([2.0, 4.0], &f), [3.0, 6.0]);
+    }
+
+    #[test]
+    fn the_switches_force_or_leave_the_context() {
+        let f = feed(&[("LARP_DLSS_MV_JITTERED", "on")]);
+        assert_eq!(feature_flags(0x29, true, &f), 0x4b | DLSS_MV_JITTERED);
+        let f = feed(&[("LARP_DLSS_MV_JITTERED", "off")]);
+        assert_eq!(feature_flags(FFX_MV_JITTERED, false, &f), DLSS_MV_LOW_RES);
+        assert_eq!(feed(&[("LARP_DLSS_MV_JITTERED", "auto")]), Feed::DOCUMENTED);
+        let f = feed(&[("LARP_DLSS_AUTO_EXPOSURE", "off")]);
+        assert!(!wants_auto_exposure(0x29, false, &f));
+        let f = feed(&[("LARP_DLSS_AUTO_EXPOSURE", "on")]);
+        assert!(wants_auto_exposure(0, true, &f));
+        let f = feed(&[("LARP_DLSS_RESET", "off")]);
+        assert!(!reset_passed(true, &f));
+        assert_eq!(feed(&[("LARP_DLSS_RESET", "on")]), Feed::DOCUMENTED);
+    }
+
+    #[test]
+    fn a_value_not_understood_is_named_and_left_documented() {
+        for (key, value) in [
+            ("LARP_DLSS_JITTER_SIGN", "0"),
+            ("LARP_DLSS_JITTER_SIGN", "3"),
+            ("LARP_DLSS_JITTER_SIGN", "left"),
+            ("LARP_DLSS_JITTER_SIGN", "1,1,1"),
+            ("LARP_DLSS_JITTER_SIGN", "NaN"),
+            ("LARP_DLSS_MV_SCALE", "0"),
+            ("LARP_DLSS_MV_SCALE", "inf"),
+            ("LARP_DLSS_MV_JITTERED", "maybe"),
+            ("LARP_DLSS_AUTO_EXPOSURE", "2"),
+            ("LARP_DLSS_RESET", "sometimes"),
+        ] {
+            let (feed, bad) = Feed::from_vars(vars(&[(key, value)]));
+            assert_eq!(feed, Feed::DOCUMENTED, "{key}={value}");
+            assert_eq!(bad.len(), 1, "{key}={value}");
+            assert!(bad[0].starts_with(key), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_reset_at_every_dispatch_is_said_once_a_streak() {
+        let streak = ResetStreak::new();
+        for _ in 1..RESET_STREAK {
+            assert!(!streak.note(true));
+        }
+        assert!(streak.note(true));
+        assert!(!streak.note(true));
+        assert!(!streak.note(false));
+        // A camera cut now and then is no streak.
+        for _ in 0..100 {
+            assert!(!streak.note(true));
+            assert!(!streak.note(false));
+        }
+        for _ in 1..RESET_STREAK {
+            assert!(!streak.note(true));
+        }
+        assert!(streak.note(true));
     }
 }

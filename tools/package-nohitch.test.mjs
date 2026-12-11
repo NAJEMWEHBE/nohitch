@@ -78,7 +78,24 @@ function readZip(zipPath) {
 /** Temp inputs for one packager run. `sdl`: 'x64' | 'x86' | null; `sdlLicense`: 'beside' | 'explicit' | null. */
 const BINDINGS_STUB = '# test layout\nA = Enter\n';
 
-function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true, bindingsText = BINDINGS_STUB } = {}) {
+// AMD FidelityFX runtime (FSR upscaling and frame generation): the three DLLs the
+// Runtime loads from LARP_FSR_PATH, and the SDK's licence (MIT for these files).
+const FFX_DLLS = [
+  'amd_fidelityfx_loader_dx12.dll',
+  'amd_fidelityfx_upscaler_dx12.dll',
+  'amd_fidelityfx_framegeneration_dx12.dll',
+];
+const FFX_LICENSE_STUB = [
+  'Copyright (C) Advanced Micro Devices, Inc. All rights reserved.',
+  '',
+  'Permission is hereby granted, free of charge, to any person obtaining a copy of this software',
+  '',
+].join('\n');
+
+function makeInputs(
+  t,
+  { sdl = 'x64', sdlLicense = 'explicit', bindings = true, bindingsText = BINDINGS_STUB, ffx = 'x64', ffxLicense = true } = {}
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-pkg-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const inDir = path.join(root, 'in');
@@ -126,7 +143,20 @@ function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true, 
     fs.writeFileSync(lic, ZLIB_STUB);
     args.push('-SdlLicense', lic);
   }
-  return { root, args, sdlBytes, zipPath: path.join(root, 'out', `${PACKAGE}.zip`) };
+  const ffxBytes = new Map();
+  if (ffx) {
+    const ffxDir = path.join(inDir, 'fidelityfx');
+    fs.mkdirSync(ffxDir, { recursive: true });
+    FFX_DLLS.forEach((name, i) => {
+      const bytes = fakePe(ffx === 'x64' ? 0x8664 : 0x014c);
+      bytes.write(name, 0x100 - name.length - 1 - i, 'latin1'); // each file its own bytes
+      fs.writeFileSync(path.join(ffxDir, name), bytes);
+      ffxBytes.set(name, bytes);
+    });
+    if (ffxLicense) fs.writeFileSync(path.join(ffxDir, 'license.md'), FFX_LICENSE_STUB);
+    args.push('-FidelityFxDir', ffxDir);
+  }
+  return { root, args, sdlBytes, ffxBytes, zipPath: path.join(root, 'out', `${PACKAGE}.zip`) };
 }
 
 function runPackager(args) {
@@ -179,6 +209,44 @@ test('the packager calls no command Windows PowerShell loads from a script modul
   }
 });
 
+/** The 8.3 short form of a folder (the same string back where the drive keeps no short names). */
+function shortFolder(dir) {
+  const res = spawnSync(
+    PS_EXE,
+    ['-NoProfile', '-NonInteractive', '-Command', '(New-Object -ComObject Scripting.FileSystemObject).GetFolder($args[0]).ShortPath', dir],
+    { encoding: 'utf8', windowsHide: true }
+  );
+  return (res.stdout || '').trim() || dir;
+}
+
+// CI's temp folder comes as an 8.3 short path (a RUNNER~1 part), while
+// the files listed under it come back in their long form: entry names cut at
+// the short path's length came out as "NoHitch-x-win64/n64/LICENSE".
+// Drives without 8.3 names (most dev PCs) can't run the test below, so this
+// guard keeps the packager off length-cut paths everywhere.
+test('the packager builds relative paths from names, never by cutting at a root\'s length', () => {
+  const text = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  assert.ok(!/\.Substring\(/.test(text), 'package-nohitch.ps1 cuts a path with .Substring(');
+});
+
+test('entry names stay right when the package is built under an 8.3 short path', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t);
+  const short = shortFolder(inputs.root);
+  if (short.toLowerCase() === inputs.root.toLowerCase()) {
+    t.skip('this drive keeps no 8.3 short names');
+    return;
+  }
+  const args = inputs.args.map((a) => (a.startsWith(inputs.root) ? short + a.slice(inputs.root.length) : a));
+  const res = runPackager(args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  assert.ok(zip.has(`${PACKAGE}/nohitch-runtime.exe`), [...zip.keys()].join('\n'));
+  assert.ok(zip.has(`${PACKAGE}/shader-replace/a.dxil`), [...zip.keys()].join('\n'));
+  const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
+  assert.match(sums, new RegExp(`^${sha256(inputs.sdlBytes)}  SDL3\\.dll$`, 'm'), sums);
+  assert.match(sums, /^[0-9a-f]{64} {2}shader-replace\/a\.dxil$/m, sums);
+});
+
 test('packaging fails, and writes no zip, without assets/bindings.ini', { skip: !IS_WINDOWS }, (t) => {
   const inputs = makeInputs(t, { bindings: false });
   const res = runPackager(inputs.args);
@@ -229,6 +297,50 @@ test('the SDL licence defaults to LICENSE.txt beside SDL3.dll (the layout of SDL
   assert.equal(zip.get(`${PACKAGE}/licenses/SDL3-LICENSE.txt`)?.toString('utf8'), ZLIB_STUB);
 });
 
+test("AMD's FidelityFX runtime ships in fidelityfx\\ beside the Runtime with its licence, all in SHA256SUMS.txt", { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t);
+  const res = runPackager(inputs.args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
+  for (const name of FFX_DLLS) {
+    const entry = `${PACKAGE}/fidelityfx/${name}`;
+    assert.ok(zip.has(entry), `${name} must sit in fidelityfx\\ (the Deck's LARP_FSR_PATH):\n${[...zip.keys()].join('\n')}`);
+    assert.deepEqual(zip.get(entry), inputs.ffxBytes.get(name), `${name} must be copied byte for byte`);
+    assert.match(sums, new RegExp(`^${sha256(inputs.ffxBytes.get(name))}  fidelityfx/${name.replace(/\./g, '\\.')}$`, 'm'), sums);
+  }
+  assert.equal(zip.get(`${PACKAGE}/licenses/FidelityFX-LICENSE.md`)?.toString('utf8'), FFX_LICENSE_STUB);
+  // NVIDIA's files are never in the zip (ADR 0006): the Deck fetches them on the user's click.
+  for (const name of zip.keys()) assert.doesNotMatch(name, /sl\.interposer|nvngx|streamline/i, name);
+});
+
+test('packaging fails, and writes no zip, without the AMD FidelityFX runtime or its licence', { skip: !IS_WINDOWS }, (t) => {
+  for (const opts of [{ ffx: null }, { ffxLicense: false }, { ffx: 'x86' }]) {
+    const inputs = makeInputs(t, opts);
+    const res = runPackager(inputs.args);
+    assert.notEqual(res.status, 0, `${JSON.stringify(opts)}\n${res.all}`);
+    assert.match(res.all, /FidelityFX/, res.all);
+    assert.ok(!fs.existsSync(inputs.zipPath), `no zip may be written: ${JSON.stringify(opts)}`);
+  }
+});
+
+test('release.yml pins the AMD FidelityFX runtime by commit and per-file SHA-256 and hands it to the packager', () => {
+  const yml = fs.readFileSync(WORKFLOW_PATH, 'utf8');
+  assert.match(yml, /^\s*FFX_SDK_VERSION:\s*"?\d+\.\d+\.\d+"?\s*$/m, 'env FFX_SDK_VERSION must pin an exact release');
+  assert.match(yml, /^\s*FFX_SDK_COMMIT:\s*"?[0-9a-f]{40}"?\s*$/m, 'env FFX_SDK_COMMIT must pin the commit of that tag');
+  for (const name of [...FFX_DLLS, 'license.md']) {
+    assert.match(yml, new RegExp(`'${name.replace(/\./g, '\\.')}'\\s*=\\s*'[0-9a-f]{64}'`), `${name} must be pinned by SHA-256`);
+  }
+  assert.match(
+    yml,
+    /https:\/\/raw\.githubusercontent\.com\/GPUOpen-LibrariesAndSDKs\/FidelityFX-SDK\/\$\(\$env:FFX_SDK_COMMIT\)\//,
+    "the files must come from AMD's FidelityFX-SDK repository at the pinned commit"
+  );
+  const pkgStep = /& \.\/tools\/package-nohitch\.ps1[\s\S]*?\r?\n\r?\n/.exec(yml)?.[0] || '';
+  assert.match(pkgStep, /-FidelityFxDir\s/, 'the packager must get -FidelityFxDir');
+  assert.doesNotMatch(yml, /NVIDIA-RTX\/Streamline/, "NVIDIA's files are never fetched into the release");
+});
+
 test('release.yml pins SDL3 by version and SHA-256, checks the hash, and hands SDL3.dll to the packager', () => {
   const yml = fs.readFileSync(WORKFLOW_PATH, 'utf8');
   const ver = /^\s*SDL3_VERSION:\s*"?(3\.\d+\.\d+)"?\s*$/m.exec(yml);
@@ -251,4 +363,10 @@ test('release.yml pins SDL3 by version and SHA-256, checks the hash, and hands S
 test('README credits SDL under its zlib licence', () => {
   const readme = fs.readFileSync(README_PATH, 'utf8');
   assert.match(readme, /\[SDL\]\(https:\/\/(?:www\.)?libsdl\.org\/?\)[^\n]*zlib/i, 'README must credit SDL (zlib licence)');
+});
+
+test("README credits AMD's FidelityFX runtime (MIT) and says NVIDIA's frame generation files are fetched, not shipped", () => {
+  const readme = fs.readFileSync(README_PATH, 'utf8');
+  assert.match(readme, /FidelityFX[^\n]*MIT/i, 'README must credit AMD FidelityFX (MIT licence)');
+  assert.match(readme, /Streamline[^\n]*(not (?:shipped|included)|never (?:shipped|included|in the zip))/i, "README must say NVIDIA's files are not in the zip");
 });

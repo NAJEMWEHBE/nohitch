@@ -11,6 +11,9 @@
       - Runtime executable
       - SDL3.dll beside the Runtime (x64 PE; PlayStation pads through SDL's
         gamepad API) and its zlib licence as licenses/SDL3-LICENSE.txt
+      - AMD's FidelityFX runtime in fidelityfx\ beside the Runtime (x64 PE;
+        FSR upscaling and frame generation) and its MIT licence as
+        licenses/FidelityFX-LICENSE.md
       - Compiled shader-replace/ directory
       - LICENSE (strictly verified GNU GPL-3.0, excluding LGPL/AGPL)
       - README.md
@@ -45,6 +48,16 @@
 .PARAMETER SdlLicense
     SDL's zlib licence text. Defaults to LICENSE.txt beside -SdlDll, which is
     where SDL's own win32-x64 zip puts it.
+
+.PARAMETER FidelityFxDir
+    A folder holding AMD's prebuilt FidelityFX runtime from the FidelityFX SDK
+    (Kits/FidelityFX/signedbin): amd_fidelityfx_loader_dx12.dll,
+    amd_fidelityfx_upscaler_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll
+    (x64), with the SDK's license.md (MIT for these files). Required: they ship in
+    fidelityfx\ beside the Runtime, which the Control Deck sends as LARP_FSR_PATH
+    (FSR upscaling and frame generation). When omitted, fidelityfx\ in the repo
+    root and in target\release is looked for. NVIDIA's frame generation files are
+    never packaged (docs/adr/0006-frame-generation-runtimes.md).
 
 .EXAMPLE
     .\package-nohitch.ps1 -Version 0.2.0 -RepoRoot . -OutputDir .\dist -SdlDll .\sdl\SDL3.dll
@@ -82,6 +95,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$SdlLicense = '',
+
+    [Parameter(Mandatory = $false)]
+    [string]$FidelityFxDir = '',
 
     [Parameter(Mandatory = $false)]
     [string]$LicensePath = '',
@@ -248,6 +264,26 @@ function Assert-NoBinaryPathLeaks {
     }
 }
 
+# Every file under $Root with its path relative to $Root (forward slashes).
+# The relative path is built from names while walking, never by cutting the
+# full path at $Root's length: a root given as an 8.3 short path (CI's temp
+# folder, with a RUNNER~1 part) lists its files in their long form.
+function Get-RelativeFiles {
+    param([string]$Root, [string]$Prefix = '')
+    foreach ($file in [System.IO.Directory]::GetFiles($Root)) {
+        $name = [System.IO.Path]::GetFileName($file)
+        [pscustomobject]@{
+            FullName  = $file
+            Name      = $name
+            Extension = [System.IO.Path]::GetExtension($file)
+            RelPath   = "$Prefix$name"
+        }
+    }
+    foreach ($dir in [System.IO.Directory]::GetDirectories($Root)) {
+        Get-RelativeFiles -Root $dir -Prefix ($Prefix + [System.IO.Path]::GetFileName($dir) + '/')
+    }
+}
+
 function New-DeterministicZip {
     param(
         [string]$SourceDir,
@@ -257,12 +293,11 @@ function New-DeterministicZip {
     if (Test-Path -LiteralPath $DestinationZip) {
         Remove-Item -LiteralPath $DestinationZip -Force
     }
-    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).ProviderPath.TrimEnd('\', '/')
-    $entries = @(Get-ChildItem -LiteralPath $sourceFull -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
+    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
+    $entries = @(Get-RelativeFiles -Root $sourceFull | ForEach-Object {
         [pscustomobject]@{
             FullName  = $_.FullName
-            EntryName = "$RootFolderName/$rel"
+            EntryName = "$RootFolderName/$($_.RelPath)"
         }
     })
     [System.Array]::Sort($entries, [System.Comparison[object]]{
@@ -423,17 +458,21 @@ $resolvedSdlDll = Resolve-ExistingFile -ExplicitPath $SdlDll -Label 'SDL3.dll (p
 if ([System.IO.Path]::GetFileName($resolvedSdlDll) -ne 'SDL3.dll') {
     throw "-SdlDll must name a file called SDL3.dll (the Runtime loads that name): $resolvedSdlDll"
 }
-# PE machine field: 0x8664 is x64. An x86 or arm64 SDL3.dll would not load.
-$sdlBytes = [System.IO.File]::ReadAllBytes($resolvedSdlDll)
-$sdlMachine = -1
-if (($sdlBytes.Length -ge 0x40) -and ($sdlBytes[0] -eq 0x4D) -and ($sdlBytes[1] -eq 0x5A)) {
-    $peOffset = [System.BitConverter]::ToInt32($sdlBytes, 0x3C)
-    if (($peOffset -gt 0) -and (($peOffset + 6) -le $sdlBytes.Length) -and
-        ($sdlBytes[$peOffset] -eq 0x50) -and ($sdlBytes[$peOffset + 1] -eq 0x45) -and
-        ($sdlBytes[$peOffset + 2] -eq 0) -and ($sdlBytes[$peOffset + 3] -eq 0)) {
-        $sdlMachine = [int][System.BitConverter]::ToUInt16($sdlBytes, $peOffset + 4)
+# PE machine field: 0x8664 is x64. An x86 or arm64 DLL would not load.
+function Get-PeMachine {
+    param([string]$FilePath)
+    $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+    if (($bytes.Length -ge 0x40) -and ($bytes[0] -eq 0x4D) -and ($bytes[1] -eq 0x5A)) {
+        $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+        if (($peOffset -gt 0) -and (($peOffset + 6) -le $bytes.Length) -and
+            ($bytes[$peOffset] -eq 0x50) -and ($bytes[$peOffset + 1] -eq 0x45) -and
+            ($bytes[$peOffset + 2] -eq 0) -and ($bytes[$peOffset + 3] -eq 0)) {
+            return [int][System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+        }
     }
+    return -1
 }
+$sdlMachine = Get-PeMachine -FilePath $resolvedSdlDll
 if ($sdlMachine -ne 0x8664) {
     throw "SDL3.dll is not an x64 Windows DLL (PE machine $('0x{0:X4}' -f $sdlMachine)); use SDL3-<version>-win32-x64.zip: $resolvedSdlDll"
 }
@@ -447,6 +486,39 @@ if (
     ($sdlLicenseFlat -cnotmatch 'Permission is granted to anyone to use this software for any purpose')
 ) {
     throw "SDL3 licence verification failed: $resolvedSdlLicense is not SDL's zlib licence text."
+}
+
+# AMD's FidelityFX runtime in fidelityfx\ beside the Runtime: the Control Deck sends that
+# folder as LARP_FSR_PATH; without it FSR upscaling and FSR frame generation are off.
+$FidelityFxDlls = @(
+    'amd_fidelityfx_loader_dx12.dll',
+    'amd_fidelityfx_upscaler_dx12.dll',
+    'amd_fidelityfx_framegeneration_dx12.dll'
+)
+$resolvedFfxDir = Resolve-ExistingDirectory -ExplicitPath $FidelityFxDir -Label 'AMD FidelityFX runtime (pass -FidelityFxDir)' -CandidatePaths @(
+    (Join-Path $resolvedRepo 'fidelityfx'),
+    (Join-Path $resolvedRepo 'target\release\fidelityfx')
+)
+foreach ($ffxName in $FidelityFxDlls) {
+    $ffxPath = Join-Path $resolvedFfxDir $ffxName
+    if (-not (Test-Path -LiteralPath $ffxPath -PathType Leaf)) {
+        throw "AMD FidelityFX runtime is missing $ffxName in $resolvedFfxDir."
+    }
+    $ffxMachine = Get-PeMachine -FilePath $ffxPath
+    if ($ffxMachine -ne 0x8664) {
+        throw "AMD FidelityFX $ffxName is not an x64 Windows DLL (PE machine $('0x{0:X4}' -f $ffxMachine)): $ffxPath"
+    }
+}
+$resolvedFfxLicense = Join-Path $resolvedFfxDir 'license.md'
+if (-not (Test-Path -LiteralPath $resolvedFfxLicense -PathType Leaf)) {
+    throw "AMD FidelityFX licence (license.md from the SDK's Kits/FidelityFX/docs) is missing in $resolvedFfxDir."
+}
+$ffxLicenseFlat = ([System.IO.File]::ReadAllText($resolvedFfxLicense, $Utf8NoBom)) -replace '\s+', ' '
+if (
+    ($ffxLicenseFlat -cnotmatch 'Advanced Micro Devices') -or
+    ($ffxLicenseFlat -cnotmatch 'Permission is hereby granted, free of charge')
+) {
+    throw "AMD FidelityFX licence verification failed: $resolvedFfxLicense is not the FidelityFX SDK licence text."
 }
 
 $resolvedLicense = Resolve-ExistingFile -ExplicitPath $LicensePath -Label 'LICENSE (GPL-3.0)' -CandidatePaths @(
@@ -495,6 +567,13 @@ try {
     $stagedSdlLicense = Join-Path $stagedLicensesDir 'SDL3-LICENSE.txt'
     Copy-Item -LiteralPath $resolvedSdlLicense -Destination $stagedSdlLicense -Force
     Write-Step "Staged SDL3.dll beside nohitch-runtime.exe and licenses\SDL3-LICENSE.txt."
+    $stagedFfxDir = Join-Path $stageDir 'fidelityfx'
+    [void](New-Item -ItemType Directory -Path $stagedFfxDir -Force)
+    foreach ($ffxName in $FidelityFxDlls) {
+        Copy-Item -LiteralPath (Join-Path $resolvedFfxDir $ffxName) -Destination (Join-Path $stagedFfxDir $ffxName) -Force
+    }
+    Copy-Item -LiteralPath $resolvedFfxLicense -Destination (Join-Path $stagedLicensesDir 'FidelityFX-LICENSE.md') -Force
+    Write-Step "Staged AMD's FidelityFX runtime in fidelityfx\ and licenses\FidelityFX-LICENSE.md."
     Copy-Item -LiteralPath $resolvedLicense -Destination (Join-Path $stageDir 'LICENSE') -Force
     Copy-Item -LiteralPath $resolvedReadme -Destination (Join-Path $stageDir 'README.md') -Force
     Copy-Item -LiteralPath $resolvedBindings -Destination (Join-Path $stageDir 'bindings.ini') -Force
@@ -505,12 +584,11 @@ try {
     $excludedExts = @('.pdb', '.tmp', '.log', '.ilk', '.exp', '.lib')
     $excludedNames = @('.DS_Store', 'Thumbs.db')
 
-    $shaderFiles = @(Get-ChildItem -LiteralPath $resolvedShaders -Recurse -File | Sort-Object -Property FullName)
+    $shaderFiles = @(Get-RelativeFiles -Root $resolvedShaders | Sort-Object -Property RelPath)
     foreach ($sf in $shaderFiles) {
         if ($excludedExts -contains $sf.Extension.ToLowerInvariant()) { continue }
         if ($excludedNames -contains $sf.Name) { continue }
-        $relShader = $sf.FullName.Substring($resolvedShaders.TrimEnd('\', '/').Length).TrimStart('\', '/')
-        $destShader = Join-Path $stagedShadersDir $relShader
+        $destShader = Join-Path $stagedShadersDir ($sf.RelPath.Replace('/', '\'))
         $destParent = Split-Path -Path $destShader -Parent
         if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
             [void](New-Item -ItemType Directory -Path $destParent -Force)
@@ -539,11 +617,10 @@ try {
     }
 
     # --- 5. Generate internal SHA256SUMS.txt (ordinal-sorted relative forward-slash paths) ---
-    $stageEntries = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File | ForEach-Object {
-        $relPath = $_.FullName.Substring($stageDir.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/')
+    $stageEntries = @(Get-RelativeFiles -Root $stageDir | ForEach-Object {
         [pscustomobject]@{
             FullName = $_.FullName
-            RelPath  = $relPath
+            RelPath  = $_.RelPath
         }
     })
     [System.Array]::Sort($stageEntries, [System.Comparison[object]]{

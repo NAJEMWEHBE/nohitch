@@ -23,6 +23,8 @@ export const DECK_RUNTIME_VARS = [
   'LARP_FRAME_GENERATOR',
   'LARP_SUBRENDER_WORKERS',
   'LARP_D3D12_DRED',
+  'LARP_PREWARM_MODE',
+  'LARP_COMMIT_RESERVE_GB',
 ] as const;
 
 /**
@@ -32,11 +34,15 @@ export const DECK_RUNTIME_VARS = [
 export const LAUNCHER_EXTRAS = [
   'LARP_MNK_BINDINGS=<per-user bindings.ini in the Control Deck state folder, unless you set LARP_MNK_BINDINGS yourself>',
   'LARP_RESOLUTION_MAX=<largest output size that fits your main display, unless you set LARP_RESOLUTION yourself>',
+  "LARP_FSR_PATH=<fidelityfx\\ next to nohitch-runtime.exe: AMD's FSR runtime, shipped in the zip>",
+  "LARP_STREAMLINE_DIR=<NVIDIA's frame generation files, once Auto-Detect has fetched them>",
+  "LARP_DLSS_PATH=<the same folder, for NVIDIA's DLSS model (nvngx_dlss.dll)>",
 ] as const;
 
 /** The Runtime's limits for the values the Deck sends. */
 const MAX_PIPELINE_WORKERS = 24;
 const MAX_FRAME_RATE = 1000;
+const MAX_COMMIT_RESERVE_GB = 32;
 
 /** A typed target FPS: a whole number from 1 to 1000, else null (the field keeps its old value). */
 export function parseTargetFps(text: string): number | null {
@@ -51,6 +57,7 @@ const MAX_SUBRENDER_WORKERS = 8;
 /** Profile fields that reach a Runtime variable at launch. */
 export const RUNTIME_WIRED_PROFILE_FIELDS: ReadonlyArray<keyof TuningProfile> = [
   'compileWorkersCap',
+  'commitReserveGb',
   'targetFps',
   'upscalerMode',
   'presentMode',
@@ -59,7 +66,6 @@ export const RUNTIME_WIRED_PROFILE_FIELDS: ReadonlyArray<keyof TuningProfile> = 
 
 /** Profile fields that are saved and shown but have no Runtime support yet. */
 const UNWIRED_PROFILE_FIELDS: ReadonlyArray<{ field: keyof TuningProfile; label: string }> = [
-  { field: 'commitReserveGb', label: 'Commit reserve' },
   { field: 'precisionGuardStrict', label: 'Precision Guard strict' },
   { field: 'vramShieldEnabled', label: 'VRAM shield' },
   { field: 'telemetryPauseWhenHidden', label: 'Pause the Deck while hidden (Deck only)' },
@@ -80,6 +86,7 @@ export function isProfileFieldWired(field: keyof TuningProfile): boolean {
 /** Settings-catalog rows (by id) that reach the Runtime (launch env or live Keymap). */
 export const RUNTIME_WIRED_CATALOG_IDS: ReadonlyArray<string> = [
   'upscaler-quality',
+  'shader-prewarm',
   'input-mode',
   'dred-mode',
 ];
@@ -120,9 +127,18 @@ const UPSCALER_QUALITY_TOKENS: Record<string, string> = {
   Performance: 'performance',
 };
 
+/** Catalog `shader-prewarm`: its default and each option's token for the launch. */
+export const PREWARM_MODE_DEFAULT = 'Smart Pre-warm';
+const PREWARM_MODE_TOKENS: Record<string, string> = {
+  'Smart Pre-warm': 'smart',
+  'Full Pre-warm': 'full',
+  'On-Demand': 'on_demand',
+};
+
 /** The values a launch can send, per wired catalog row (anything else is not a valid choice). */
 export const WIRED_OVERRIDE_VALUES: Readonly<Record<string, readonly string[]>> = {
   'upscaler-quality': Object.keys(UPSCALER_QUALITY_TOKENS),
+  'shader-prewarm': Object.keys(PREWARM_MODE_TOKENS),
   'dred-mode': ['Off', 'Always On (Diag)'],
 };
 
@@ -137,9 +153,12 @@ export interface RuntimeLaunchSettings {
   targetFps?: number;
   upscalerMode?: string;
   upscalerQuality?: string;
+  /** `frame_gen_dlss_g` and `frame_gen_fsr` turn frame generation on (DLSS or FSR); the rest send nothing. */
   presentMode?: string;
   subrenderWorkers?: number;
   dredAlwaysOn?: boolean;
+  prewarmMode?: string;
+  commitReserveGb?: number;
 }
 
 export interface RuntimeLaunchRequest {
@@ -186,6 +205,7 @@ export function launchSettingsFor(
   overrides: Record<string, string> = {}
 ): RuntimeLaunchSettings {
   const quality = overrides['upscaler-quality'] ?? UPSCALER_QUALITY_DEFAULT;
+  const prewarm = overrides['shader-prewarm'] ?? PREWARM_MODE_DEFAULT;
   return {
     telemetry,
     pipelineWorkers: profile.compileWorkersCap,
@@ -196,6 +216,8 @@ export function launchSettingsFor(
     presentMode: profile.presentMode,
     subrenderWorkers: profile.subrenderWorkers,
     dredAlwaysOn: (overrides['dred-mode'] ?? DRED_MODE_DEFAULT) === DRED_MODE_ALWAYS_ON,
+    prewarmMode: Object.hasOwn(PREWARM_MODE_TOKENS, prewarm) ? PREWARM_MODE_TOKENS[prewarm] : prewarm,
+    commitReserveGb: profile.commitReserveGb,
   };
 }
 
@@ -218,6 +240,12 @@ const UPSCALER_SCALES: Record<string, string> = {
 };
 
 const PRESENT_MODES_WITHOUT_KNOB = new Set(['vsync', 'tearing_vrr', 'mailbox', 'immediate', 'unknown']);
+
+/** The present modes that turn frame generation on, and the generator each sends (`LARP_FRAME_GENERATOR`). */
+const FRAME_GENERATORS: Record<string, { value: 'dlss' | 'fsr'; name: string }> = {
+  frame_gen_dlss_g: { value: 'dlss', name: 'DLSS' },
+  frame_gen_fsr: { value: 'fsr', name: 'FSR' },
+};
 
 /**
  * The Runtime variables a launch sets and removes, and every refused value.
@@ -289,12 +317,13 @@ export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
     }
   }
 
-  if (s.presentMode === 'frame_gen_dlss_g') {
+  const generator = Object.hasOwn(FRAME_GENERATORS, s.presentMode ?? '') ? FRAME_GENERATORS[s.presentMode!] : null;
+  if (generator) {
     if (upscaling) {
-      set.push(['LARP_FRAME_GENERATION', '2x'], ['LARP_FRAME_GENERATOR', 'dlss']);
+      set.push(['LARP_FRAME_GENERATION', '2x'], ['LARP_FRAME_GENERATOR', generator.value]);
     } else {
       warnings.push(
-        'DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.'
+        `${generator.name} Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.`
       );
     }
   } else if (s.presentMode !== undefined && !PRESENT_MODES_WITHOUT_KNOB.has(s.presentMode)) {
@@ -316,6 +345,29 @@ export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
 
   // Presence-only in the Runtime: any value, even 0, turns DRED on.
   if (s.dredAlwaysOn === true) set.push(['LARP_D3D12_DRED', '1']);
+
+  if (s.prewarmMode !== undefined) {
+    if (s.prewarmMode === 'smart' || s.prewarmMode === 'full' || s.prewarmMode === 'on_demand') {
+      set.push(['LARP_PREWARM_MODE', s.prewarmMode]);
+    } else {
+      warnings.push(
+        `Pre-warm mode ${s.prewarmMode} is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent.`
+      );
+    }
+  }
+
+  if (s.commitReserveGb !== undefined) {
+    const n = s.commitReserveGb;
+    if (Number.isInteger(n)) {
+      const held = Math.min(MAX_COMMIT_RESERVE_GB, Math.max(1, n));
+      if (held !== n) {
+        warnings.push(`Commit reserve ${n} GiB: the Runtime takes 1 to ${MAX_COMMIT_RESERVE_GB} GiB, held to ${held}.`);
+      }
+      set.push(['LARP_COMMIT_RESERVE_GB', String(held)]);
+    } else {
+      warnings.push(`Commit reserve ${n} is not a whole number; LARP_COMMIT_RESERVE_GB not sent.`);
+    }
+  }
 
   const sent = new Set(set.map(([k]) => k));
   const unset = DECK_RUNTIME_VARS.filter((k) => !sent.has(k));

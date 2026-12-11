@@ -13,6 +13,7 @@ import {
   INPUT_MODE_DEFAULT,
   INPUT_MODE_OPTIONS,
   LAUNCHER_EXTRAS,
+  PREWARM_MODE_DEFAULT,
   RUNTIME_WIRED_CATALOG_IDS,
   UPSCALER_QUALITY_DEFAULT,
   inputModeLabel,
@@ -28,6 +29,7 @@ import {
 const CATALOG_RUNTIME_VAR: Record<string, string> = {
   'upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
   'input-mode': 'Live in Keymap: InputMode (bindings.ini)',
+  'shader-prewarm': 'Sent at launch: LARP_PREWARM_MODE',
   'dred-mode': `Sent at launch: LARP_D3D12_DRED (${DRED_MODE_ALWAYS_ON} only)`,
 };
 
@@ -161,12 +163,13 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
   {
     id: 'shader-prewarm',
     group: 'Graphics & Ray Tracing',
-    name: 'Shader pre-warm & Precision Guard',
-    impact: 'Compiles validated DXIL pipelines ahead of play and guards RGB9E5 math.',
-    safeDefault: 'Pre-warm + Strict',
-    value: 'Pre-warm + Strict',
+    name: 'Pipeline pre-warm mode',
+    impact:
+      'Smart Pre-warm compiles Played Set pipelines (graphics and compute) and drawn quad-mask variants up front and builds the rest gently in the background; Full Pre-warm compiles every pipeline before play; On-Demand skips pre-warming.',
+    safeDefault: PREWARM_MODE_DEFAULT,
+    value: PREWARM_MODE_DEFAULT,
     tag: 'All',
-    options: ['Pre-warm + Strict', 'Background Async', 'Diagnostic (-Gis)'],
+    options: ['Smart Pre-warm', 'Full Pre-warm', 'On-Demand'],
   },
   {
     id: 'dstorage-stream',
@@ -304,11 +307,14 @@ export function ProfilesPanel({
     { id: 'xess', label: 'XeSS (no Runtime support yet)', supported: true },
   ];
 
-  // Only DLSS Frame Gen reaches the Runtime; the other modes have no Runtime knob.
+  // Only the two frame generators reach the Runtime; the other modes have no Runtime knob.
+  // DLSS Frame Gen needs an RTX 40 or 50 card and NVIDIA's files (Auto-Detect fetches them);
+  // FSR Frame Gen runs on any card.
   const presentModes: { id: PresentMode; label: string; supported: boolean }[] = [
     { id: 'tearing_vrr', label: 'VRR Tearing (no Runtime support yet)', supported: true },
     { id: 'vsync', label: 'VSync (no Runtime support yet)', supported: true },
     { id: 'frame_gen_dlss_g', label: 'DLSS Frame Gen', supported: hardwareTier === 'nvidia-rtx' },
+    { id: 'frame_gen_fsr', label: 'FSR Frame Gen', supported: true },
     { id: 'mailbox', label: 'Mailbox (no Runtime support yet)', supported: true },
   ];
 
@@ -382,9 +388,9 @@ export function ProfilesPanel({
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--kd-kerosene)' }}>
-              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS Frame Gen,
-              target FPS, sub-render workers and the compile-worker cap. No Runtime support yet:
-              DLSS RR, XeSS, the other present modes, commit reserve, Precision Guard and VRAM shield
+              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS or FSR Frame Gen,
+              target FPS, sub-render workers, commit reserve and the compile-worker cap. No Runtime support yet:
+              DLSS RR, XeSS, the other present modes, Precision Guard and VRAM shield
               (saved, not sent).
             </div>
             <div>
@@ -430,12 +436,13 @@ export function ProfilesPanel({
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <span className="kd-label">
-                  Windows Commit Budget reserve ({activeProfile.commitReserveGb} GiB)
+                  Commit reserve ({activeProfile.commitReserveGb} GB)
                 </span>
                 <input
                   type="range"
-                  min={2}
-                  max={8}
+                  aria-label="Commit reserve"
+                  min={1}
+                  max={32}
                   step={1}
                   value={activeProfile.commitReserveGb}
                   onChange={(e) =>
@@ -647,8 +654,9 @@ export function ProfilesPanel({
           <div>
             <h2 className="kd-panel-title">Complete All-Settings Catalog (6 groups, hardware-tagged)</h2>
             <div className="kd-subtitle">
-              Upscaler quality, Input Mode and DRED reach the Runtime (Input Mode updates live in
-              bindings.ini). Every other row is saved but has no Runtime support yet.
+              Upscaler quality, pipeline pre-warm mode, Input Mode and DRED reach the Runtime (Input Mode updates
+              live in bindings.ini; the others are sent at launch). Every other row is saved but has no Runtime
+              support yet.
             </div>
           </div>
           <div className="kd-row-actions">
