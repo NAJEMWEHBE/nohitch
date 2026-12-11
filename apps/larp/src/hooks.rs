@@ -73,6 +73,39 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
     original(allocator, at)
 }
 
+/// What [`all_or_none`] left when a write failed.
+#[derive(Debug)]
+enum Undone {
+    /// Every write was put back: the code is as it was.
+    Clean(String),
+    /// A write could not be put back: the code is part patched, and the
+    /// title must not run.
+    Split(String),
+}
+
+/// Writes each `(address, old, new)` of `sites` with `patch`, in order, all
+/// or none: at the first that fails, the ones written are put back (new to
+/// old), last first, every one tried.
+fn all_or_none(
+    sites: &[(usize, Vec<u8>, Vec<u8>)],
+    mut patch: impl FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<(), Undone> {
+    for (i, (at, old, new)) in sites.iter().enumerate() {
+        let Err(e) = patch(*at, old, new) else { continue };
+        let kept: Vec<String> = sites[..i]
+            .iter()
+            .rev()
+            .filter_map(|(at, old, new)| patch(*at, new, old).err().map(|why| format!("{at:#x} ({why})")))
+            .collect();
+        return Err(if kept.is_empty() {
+            Undone::Clean(format!("{at:#x}: {e}"))
+        } else {
+            Undone::Split(format!("{at:#x}: {e}; and not put back: {}", kept.join(", ")))
+        });
+    }
+    Ok(())
+}
+
 /// Gives the title's write-combined heap and its alias pool room past the
 /// console's (`larp_game::hooks::Capacities`), in the image at `base`,
 /// if it is a build we have them for. Both are sized for the console's
@@ -88,11 +121,12 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 /// The pool's page numbers lie in a table in the image with room for 1 GiB
 /// of pages, so the table moves to memory of ours near the image and the
 /// four instructions that address it are aimed there; without that the
-/// pool keeps the console's size. Call before the title runs.
-pub fn capacities(blake3_hex: &str, base: usize) {
+/// pool keeps the console's size. Call before the title runs; an error
+/// (the table's uses half moved and not put back) means it must not run.
+pub fn capacities(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
-        return;
+        return Ok(());
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     backbuffer_budget(c, base);
@@ -152,7 +186,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return Ok(());
         }
     };
     // An instruction that addresses the table, aimed at `to`.
@@ -164,27 +198,29 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Some(code)
     };
     let image = base + c.alias_page_table;
-    let mut moved = 0;
-    for &(rva, head) in &c.alias_page_table_uses {
-        let done = match (lea(rva, head, image), lea(rva, head, table)) {
-            (Some(old), Some(new)) => unsafe { larp_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
-            _ => Err("the table of ours is out of reach".to_owned()),
-        };
-        if let Err(e) = done {
-            tracing::warn!("hook: alias pool not enlarged: its page table's use at title+{rva:#x}: {e}");
-            break;
+    let uses: Option<Vec<(usize, Vec<u8>, Vec<u8>)>> = c
+        .alias_page_table_uses
+        .iter()
+        .map(|&(rva, head)| Some((base + rva, lea(rva, head, image)?.to_vec(), lea(rva, head, table)?.to_vec())))
+        .collect();
+    let Some(uses) = uses else {
+        tracing::warn!("hook: alias pool not enlarged: the table of ours is out of reach");
+        return Ok(());
+    };
+    // All four or none: the page allocation fills the table the placer reads.
+    // SAFETY (each write and each put back): as above; a put back writes
+    // the bytes written a moment ago.
+    match all_or_none(&uses, |at, old, new| unsafe { larp_loader::patch(at, old, new) }.map_err(|e| e.to_string())) {
+        Ok(()) => {}
+        Err(Undone::Clean(e)) => {
+            tracing::warn!("hook: alias pool not enlarged: its page table's use at {e}");
+            return Ok(());
         }
-        moved += 1;
-    }
-    if moved < c.alias_page_table_uses.len() {
-        // All four or none: the page allocation fills the table the placer reads.
-        for &(rva, head) in &c.alias_page_table_uses[..moved] {
-            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
-                // SAFETY: as above; the bytes written a moment ago.
-                let _ = unsafe { larp_loader::patch(base + rva, &new, &old) };
-            }
+        Err(Undone::Split(e)) => {
+            return Err(format!(
+                "the alias pool's page table is half moved (title base {base:#x}): {e}; the title would read two tables"
+            ));
         }
-        return;
     }
     let pages = c
         .alias_pages
@@ -212,6 +248,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         ALIAS_PAGES as usize >> 4,
         c.alias_pages.len()
     );
+    Ok(())
 }
 
 /// The budget of the block the title's back buffers are carved from, sized
@@ -2281,5 +2318,51 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Patches that log each write and fail the ones `failing` names (by
+    /// address and new bytes).
+    fn patcher<'a>(
+        log: &'a mut Vec<(usize, u8)>,
+        failing: &'a [(usize, u8)],
+    ) -> impl FnMut(usize, &[u8], &[u8]) -> Result<(), String> + 'a {
+        move |at, _old, new| {
+            if failing.contains(&(at, new[0])) {
+                return Err(format!("{at:#x} refused"));
+            }
+            log.push((at, new[0]));
+            Ok(())
+        }
+    }
+
+    fn sites() -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+        (1..=4).map(|at| (at, vec![0], vec![1])).collect()
+    }
+
+    #[test]
+    fn all_written_or_none() {
+        let mut log = Vec::new();
+        assert!(all_or_none(&sites(), patcher(&mut log, &[])).is_ok());
+        assert_eq!(log, [(1, 1), (2, 1), (3, 1), (4, 1)]);
+
+        // The third fails: the two before it are put back, last first.
+        let mut log = Vec::new();
+        assert!(matches!(all_or_none(&sites(), patcher(&mut log, &[(3, 1)])), Err(Undone::Clean(_))));
+        assert_eq!(log, [(1, 1), (2, 1), (2, 0), (1, 0)]);
+    }
+
+    #[test]
+    fn a_write_not_put_back_is_a_split_image() {
+        let mut log = Vec::new();
+        let undone = all_or_none(&sites(), patcher(&mut log, &[(3, 1), (1, 0)]));
+        let Err(Undone::Split(why)) = undone else { panic!("{undone:?}") };
+        assert!(why.contains("0x1"), "{why}");
+        // The rest is still put back.
+        assert_eq!(log, [(1, 1), (2, 1), (2, 0)]);
     }
 }
