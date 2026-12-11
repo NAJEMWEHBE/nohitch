@@ -1792,6 +1792,14 @@ fn streamline_frame(
 /// `slDLSSGGetState` for the present that just executed, counts actual
 /// generated frames, drives the clean next-frame watchdog, and emits clear
 /// periodic diagnostics.
+/// The frames Streamline generated for one present: its count is of the
+/// frames presented since the last ask, which can span many presents after
+/// one with generation off, so it is held to the `each` asked for.
+const fn generated_this_present(presented: u32, each: u32) -> u32 {
+    let generated = presented.saturating_sub(1);
+    if generated < each { generated } else { each }
+}
+
 pub(crate) fn after_present() {
     if !SL_PRESENT_ON.swap(false, Relaxed) {
         return;
@@ -1805,12 +1813,12 @@ pub(crate) fn after_present() {
     let Some(state) = crate::streamline::dlssg_state() else {
         return;
     };
-    let generated_now = state.presented.saturating_sub(1);
+    let generated_now = generated_this_present(state.presented, SL_EACH.load(Relaxed));
     // The panel's shown rate (F9) and diagnostics count the frames Streamline
     // actually added to this present.
     crate::overlay::perf::presented_more(u64::from(generated_now));
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(generated_now), Relaxed);
-    DLSS_SHOWN_EACH.store(state.presented, Relaxed);
+    DLSS_SHOWN_EACH.store(generated_now + 1, Relaxed);
     // What the menu offers and a count asked for is held to (the most said yet).
     note_dlss_most(state.most_generated);
 
@@ -2163,6 +2171,20 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Streamline counts the frames presented since the last ask, and the
+    /// ask runs only on presents with generation on: after a menu, re-arm or
+    /// resize the first answer can hold many presents. One present never
+    /// carries more generated frames than the count asked for.
+    #[test]
+    fn one_present_counts_at_most_the_generated_frames_asked_for() {
+        assert_eq!(generated_this_present(2, 1), 1);
+        assert_eq!(generated_this_present(1, 1), 0);
+        assert_eq!(generated_this_present(0, 1), 0);
+        assert_eq!(generated_this_present(40, 1), 1);
+        assert_eq!(generated_this_present(40, 3), 3);
+        assert_eq!(generated_this_present(3, 3), 2);
+    }
 
     /// A frame the generator stepped aside for (a menu with no camera) shows
     /// no generation in the overlay, not "60 fps · 60 base ×2 FG", with
