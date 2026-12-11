@@ -3,6 +3,18 @@
 All notable changes to NoHitch are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-11
+
+### Fixed
+
+- Control Deck **Launch Runtime** now really starts `nohitch-runtime.exe run <title .exe> --execute`. Before, the button only changed the screen. You pick the title `.exe` in a Windows file dialog; the Deck shows the Runtime's real state, exit code and last output lines, and **Stop Runtime** ends it. Output goes to `%LOCALAPPDATA%\NoHitch\runtime-launch.log`.
+- Live telemetry bridge: the Control Deck called backend commands that did not exist and expected different fields, so live graphs could never connect. It now reads the Runtime's real `nohitch.telemetry.v1` / `nohitch.stall.v1` files. Old stall files from an earlier session are ignored; long frames with no named cause show as "Long frame (no single cause)".
+- Memory bars no longer get an invalid width when a budget is unknown.
+
+### Changed
+
+- Settings the Runtime does not read yet are labelled **Not wired yet**. Today the Runtime reads the compile-worker cap (`LARP_PIPELINE_WORKERS`), `NOHITCH_TELEMETRY` and `NOHITCH_STATE_DIR`.
+
 ## [1.0.0] - 2026-12-11
 
 First release. Clean-room GPL-3.0-or-later work rooted at original upstream `cnf src_3 / 67a25de` (not forked from Vodka).

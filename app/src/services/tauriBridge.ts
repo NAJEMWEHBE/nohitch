@@ -1,4 +1,6 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
+import type { RuntimeLaunchRequest, RuntimeProcessStatus } from '../contracts/launch';
+import { unwrapStallEnvelope, unwrapTelemetryEnvelope } from '../contracts/runtimeFeed';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -37,12 +39,8 @@ export async function probeHostEnvironment(): Promise<HostProbeReport | null> {
 export async function readLiveTelemetrySnapshot(): Promise<TelemetryFrame | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const raw = await window.__TAURI_INTERNALS__!.invoke<string | null>('read_telemetry_snapshot');
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as TelemetryFrame;
-    return parsed.schema === 'nohitch.telemetry.v1' || parsed.schema === 'kerosene.telemetry.v1'
-      ? parsed
-      : null;
+    const env = await window.__TAURI_INTERNALS__!.invoke<unknown>('read_live_telemetry');
+    return unwrapTelemetryEnvelope(env);
   } catch {
     return null;
   }
@@ -51,12 +49,50 @@ export async function readLiveTelemetrySnapshot(): Promise<TelemetryFrame | null
 export async function readLiveStallSnapshot(): Promise<StallDiagnostic | null> {
   if (!isTauriDesktop()) return null;
   try {
-    const raw = await window.__TAURI_INTERNALS__!.invoke<string | null>('read_stall_snapshot');
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as StallDiagnostic;
-    return parsed.schema === 'nohitch.stall.v1' || parsed.schema === 'kerosene.stall.v1'
-      ? parsed
-      : null;
+    const env = await window.__TAURI_INTERNALS__!.invoke<unknown>('read_stall_report');
+    return unwrapStallEnvelope(env);
+  } catch {
+    return null;
+  }
+}
+
+/** Opens the desktop file dialog; returns the picked title .exe or null. */
+export async function pickTitleExe(): Promise<string | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return (await window.__TAURI_INTERNALS__!.invoke<string | null>('pick_title_exe')) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Starts the real Runtime. Throws the backend's plain-English reason on failure. */
+export async function launchRuntime(req: RuntimeLaunchRequest): Promise<RuntimeProcessStatus> {
+  if (!isTauriDesktop()) throw new Error('Launching works only in the NoHitch Control Deck desktop app.');
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('launch_runtime', {
+      titleExe: req.titleExe,
+      pipelineWorkers: req.pipelineWorkers,
+      telemetry: req.telemetry,
+    });
+  } catch (err) {
+    throw new Error(String(err));
+  }
+}
+
+export async function getRuntimeStatus(): Promise<RuntimeProcessStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('runtime_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function stopRuntime(): Promise<RuntimeProcessStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('stop_runtime');
   } catch {
     return null;
   }

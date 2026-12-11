@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   STOCK_PROFILES,
-  buildRuntimeLaunchArgs,
   getHardwareGroupLabel,
   type HardwareVendor,
   type PresentMode,
   type TuningProfile,
   type UpscalerMode,
 } from '../contracts/telemetry';
+import { listUnwiredProfileFields } from '../contracts/launch';
 
 interface ProfilesPanelProps {
   activeProfile: TuningProfile;
@@ -177,7 +177,14 @@ export function ProfilesPanel({
   const [selectedGroup, setSelectedGroup] = useState<string>('All');
   const timerRef = useRef<number | null>(null);
 
-  const launchArgs = buildRuntimeLaunchArgs(activeProfile, overrides);
+  // Only what the Runtime really reads (see contracts/launch.ts); the rest is labelled "not wired yet".
+  const launchArgs = [
+    'nohitch-runtime.exe run "<your title .exe>" --execute',
+    `LARP_PIPELINE_WORKERS=${activeProfile.compileWorkersCap}`,
+    'NOHITCH_TELEMETRY=1',
+    'NOHITCH_STATE_DIR=<Control Deck state folder>',
+  ];
+  const unwiredFields = listUnwiredProfileFields();
   const groups = ['All', ...Array.from(new Set(DEFAULT_SETTINGS_CATALOG.map((s) => s.group)))];
 
   useEffect(() => {
@@ -306,6 +313,10 @@ export function ProfilesPanel({
             <span className="kd-label">Every change is reversible</span>
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--kd-kerosene)' }}>
+              Not wired yet: only the compile-worker cap reaches the Runtime today. Upscaler, present
+              mode, commit reserve, Precision Guard and VRAM shield are saved but not read.
+            </div>
             <div>
               <div className="kd-label" style={{ marginBottom: 8 }}>
                 Upscaler Mode
@@ -459,11 +470,19 @@ export function ProfilesPanel({
             <h2 className="kd-panel-title">Runtime environment &amp; cache reset</h2>
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div className="kd-label">Applied Runtime launch parameters</div>
+            <div className="kd-label">Sent to the Runtime at launch</div>
             <div style={{ border: 'var(--kd-rule)', backgroundColor: 'var(--kd-asphalt-950)', padding: 12 }}>
               {launchArgs.map((arg) => (
-                <div key={arg} style={{ fontSize: 13, color: 'var(--kd-text-mid)', padding: '2px 0' }}>
+                <div key={arg} style={{ fontSize: 13, color: 'var(--kd-text-hi)', padding: '2px 0' }}>
                   {arg}
+                </div>
+              ))}
+            </div>
+            <div className="kd-label">Saved in this profile — not wired yet (the Runtime does not read these)</div>
+            <div style={{ border: 'var(--kd-rule)', padding: 12 }}>
+              {unwiredFields.map((f) => (
+                <div key={f.field} style={{ fontSize: 13, color: 'var(--kd-text-mid)', padding: '2px 0' }}>
+                  {f.label}: {String(activeProfile[f.field])}
                 </div>
               ))}
             </div>
@@ -507,7 +526,12 @@ export function ProfilesPanel({
 
       <div className="kd-panel">
         <div className="kd-panel-head" style={{ flexWrap: 'wrap' }}>
-          <h2 className="kd-panel-title">Complete All-Settings Catalog (6 groups, hardware-tagged)</h2>
+          <div>
+            <h2 className="kd-panel-title">Complete All-Settings Catalog (6 groups, hardware-tagged)</h2>
+            <div className="kd-subtitle">
+              These choices are saved but not wired yet: the Runtime does not read them today.
+            </div>
+          </div>
           <div className="kd-row-actions">
             <select
               className="kd-input"
@@ -549,7 +573,12 @@ export function ProfilesPanel({
                 const modified = current !== row.safeDefault;
                 return (
                   <tr key={row.id} className={modified ? 'is-selected' : ''}>
-                    <td style={{ fontWeight: 600 }}>{row.name}</td>
+                    <td style={{ fontWeight: 600 }}>
+                      {row.name}
+                      <div style={{ fontSize: 11, fontWeight: 600, color: 'var(--kd-kerosene)', marginTop: 2 }}>
+                        Not wired yet
+                      </div>
+                    </td>
                     <td style={{ color: 'var(--kd-text-mid)' }}>
                       {getHardwareGroupLabel(row.group, hardwareTier)}
                     </td>

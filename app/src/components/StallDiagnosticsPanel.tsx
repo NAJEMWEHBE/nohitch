@@ -13,6 +13,7 @@ const CATEGORY_LABELS: Record<StallDiagnostic['category'], string> = {
   dead_hwnd_sleep: 'Display sleep / occluded HWND',
   commit_budget_exhaustion: 'Commit Budget exhaustion',
   audio_hle_stall: 'Host CPU / Audio HLE stall',
+  unclassified: 'Long frame (no single cause)',
 };
 
 export function StallDiagnosticsPanel({

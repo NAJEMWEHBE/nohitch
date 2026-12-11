@@ -21,8 +21,21 @@ import {
   probeHostEnvironment,
   readLiveStallSnapshot,
   readLiveTelemetrySnapshot,
+  pickTitleExe,
+  launchRuntime,
+  getRuntimeStatus,
+  stopRuntime,
   type HostProbeReport,
 } from './services/tauriBridge';
+import {
+  barWidthPercent,
+  buildRuntimeLaunchRequest,
+  describeRuntimeStatus,
+  validateTitleExePath,
+  type RuntimeProcessStatus,
+} from './contracts/launch';
+
+const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
@@ -56,6 +69,16 @@ export function App() {
   const [selectedFrameIndex, setSelectedFrameIndex] = useState<number | null>(null);
   const [cacheResetMessage, setCacheResetMessage] = useState<string | null>(null);
   const [launchState, setLaunchState] = useState<'standby' | 'launching' | 'hidden-gaming'>('standby');
+  // Real Runtime launch: the title .exe the user picked (kept in app storage, never in the repo).
+  const [titleExe, setTitleExe] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(TITLE_EXE_STORAGE_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [runtimeStatus, setRuntimeStatus] = useState<RuntimeProcessStatus | null>(null);
+  const [launchError, setLaunchError] = useState<string | null>(null);
   // Manual update check: idle until the user clicks "Check Updates". No call on startup.
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | { status: 'idle' | 'checking' }>({ status: 'idle' });
   // The rail collapses to icons at <=1360px (deck.css); the update status then floats beside the rail.
@@ -305,18 +328,90 @@ export function App() {
           ? 'var(--kd-flag-red)'
           : 'var(--kd-text-mid)';
 
-  const handleLaunchClick = () => {
-    if (preflight.verdict === 'BLOCKED') {
-      setActiveTab('preflight');
-      return;
+  const runtimeRunning = runtimeStatus?.running === true;
+
+  const rememberTitleExe = (path: string) => {
+    setTitleExe(path);
+    try {
+      window.localStorage.setItem(TITLE_EXE_STORAGE_KEY, path);
+    } catch {
+      // Storage unavailable: the pick still works for this session.
     }
+  };
+
+  const handlePickTitle = async (): Promise<string | null> => {
+    setLaunchError(null);
+    if (!isLiveDesktop) {
+      setLaunchError('Picking and launching a title works only in the NoHitch Control Deck desktop app.');
+      return null;
+    }
+    const picked = await pickTitleExe();
+    if (picked) rememberTitleExe(picked);
+    return picked;
+  };
+
+  const handleStopRuntime = async () => {
+    const st = await stopRuntime();
+    if (st) setRuntimeStatus(st);
+    setLaunchState('standby');
+  };
+
+  const handleLaunchClick = async () => {
     if (launchState === 'hidden-gaming') {
       setLaunchState('standby');
       return;
     }
+    if (launchState === 'launching') return;
+    // A running Runtime can always be stopped, even when Preflight shows a block.
+    if (runtimeRunning) {
+      await handleStopRuntime();
+      return;
+    }
+    if (preflight.verdict === 'BLOCKED') {
+      setActiveTab('preflight');
+      return;
+    }
+    setLaunchError(null);
+    if (!isLiveDesktop) {
+      setLaunchError('Launching works only in the NoHitch Control Deck desktop app (this is the web preview).');
+      return;
+    }
+    let target = titleExe;
+    if (validateTitleExePath(target)) {
+      const picked = await handlePickTitle();
+      if (!picked) return;
+      target = picked;
+    }
     setLaunchState('launching');
-    window.setTimeout(() => setLaunchState('hidden-gaming'), 350);
+    try {
+      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true));
+      setRuntimeStatus(st);
+      setLaunchState(st.running ? 'hidden-gaming' : 'standby');
+    } catch (err) {
+      setLaunchError(err instanceof Error ? err.message : String(err));
+      setLaunchState('standby');
+    }
   };
+
+  // On open (or a webview reload), pick up a Runtime the backend is already tracking.
+  useEffect(() => {
+    void getRuntimeStatus().then((st) => {
+      if (st && st.pid !== null) setRuntimeStatus(st);
+    });
+  }, []);
+
+  // While the Runtime runs, read its real state once a second; drop out of gaming mode when it exits.
+  useEffect(() => {
+    if (!runtimeRunning) return;
+    const id = window.setInterval(() => {
+      void getRuntimeStatus().then((st) => {
+        if (!st) return;
+        setRuntimeStatus(st);
+        if (!st.running) setLaunchState('standby');
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [runtimeRunning]);
 
   const isAlarm = preflight.verdict === 'BLOCKED' || latest?.watchdog_state === 'stalled';
   const verdictColorClass =
@@ -406,12 +501,16 @@ export function App() {
             <span className="kd-status-value is-amber">{activeProfile.name}</span>
           </div>
 
-          <button type="button" className="kd-key" onClick={handleLaunchClick}>
+          <button type="button" className="kd-key" onClick={() => void handleLaunchClick()}>
             {launchState === 'hidden-gaming'
               ? 'Resume Deck (0 Hz idle)'
-              : preflight.verdict === 'BLOCKED'
-                ? 'Inspect Block'
-                : 'Launch Runtime'}
+              : launchState === 'launching'
+                ? 'Starting…'
+                : runtimeRunning
+                  ? 'Stop Runtime'
+                  : preflight.verdict === 'BLOCKED'
+                    ? 'Inspect Block'
+                    : 'Launch Runtime'}
           </button>
         </div>
       </header>
@@ -522,25 +621,80 @@ export function App() {
       </aside>
 
       <main className="kd-main">
-        {launchState === 'hidden-gaming' && (
-          <div className="kd-panel" style={{ borderColor: 'var(--kd-kerosene)' }}>
-            <div className="kd-panel-body" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <div>
-                <strong style={{ color: 'var(--kd-kerosene)' }}>
-                  Gameplay isolation active — Control Deck paused at 0 Hz
-                </strong>
-                <div className="kd-subtitle">
-                  {liveRuntimeConnected
-                    ? 'DXGI Independent Flip protected. Headless Rust producer continues writing atomic snapshots.'
-                    : 'UI animation loop paused at 0 Hz (preview mode — live Rust telemetry attaches automatically under Tauri).'}
+        <div
+          className="kd-panel"
+          aria-label="Runtime launcher"
+          style={{
+            borderColor: launchError || (runtimeStatus && !runtimeStatus.running && runtimeStatus.exit_code !== 0)
+              ? 'var(--kd-flag-red)'
+              : runtimeRunning
+                ? 'var(--kd-kerosene)'
+                : undefined,
+          }}
+        >
+          <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
+              <div style={{ minWidth: 0 }}>
+                <div className="kd-label">Title to run</div>
+                <div
+                  style={{ fontSize: 13, color: titleExe ? 'var(--kd-text-hi)' : 'var(--kd-text-mid)', overflowWrap: 'anywhere' }}
+                >
+                  {titleExe || 'None picked yet — Launch Runtime asks you to pick the title .exe.'}
+                </div>
+                <div className="kd-subtitle" style={{ marginTop: 4 }}>
+                  {launchState === 'hidden-gaming'
+                    ? `${describeRuntimeStatus(runtimeStatus)} Control Deck paused at 0 Hz while it runs.`
+                    : describeRuntimeStatus(runtimeStatus)}
                 </div>
               </div>
-              <button type="button" className="kd-key" onClick={() => setLaunchState('standby')}>
-                Return to live deck
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="kd-key is-muted"
+                  disabled={runtimeRunning || launchState === 'launching'}
+                  onClick={() => void handlePickTitle()}
+                >
+                  {titleExe ? 'Change title…' : 'Pick title…'}
+                </button>
+                {runtimeRunning ? (
+                  <button type="button" className="kd-key is-danger" onClick={() => void handleStopRuntime()}>
+                    Stop Runtime
+                  </button>
+                ) : null}
+                {launchState === 'hidden-gaming' ? (
+                  <button type="button" className="kd-key" onClick={() => setLaunchState('standby')}>
+                    Return to live deck
+                  </button>
+                ) : null}
+              </div>
             </div>
+            {launchError ? (
+              <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
+                {launchError}
+              </div>
+            ) : null}
+            {runtimeStatus && !runtimeStatus.running && runtimeStatus.log_tail.length > 0 ? (
+              <div>
+                <div className="kd-label">Runtime output (last lines · full log: {runtimeStatus.log_path})</div>
+                <pre
+                  style={{
+                    margin: 0,
+                    border: 'var(--kd-rule)',
+                    backgroundColor: 'var(--kd-asphalt-950)',
+                    padding: 10,
+                    fontSize: 12,
+                    color: 'var(--kd-text-mid)',
+                    whiteSpace: 'pre-wrap',
+                    maxHeight: 180,
+                    overflow: 'auto',
+                  }}
+                >
+                  {runtimeStatus.log_tail.join('\n')}
+                </pre>
+              </div>
+            ) : null}
           </div>
-        )}
+        </div>
 
         {deckMode === 'compact' && activeTab === 'deck' && latest && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
@@ -612,8 +766,12 @@ export function App() {
                     </button>
                   ))}
                 </div>
-                <button type="button" className="kd-key" onClick={handleLaunchClick}>
-                  {preflight.verdict === 'BLOCKED' ? 'Fix Preflight Block' : 'Launch Runtime cleanly'}
+                <button type="button" className="kd-key" onClick={() => void handleLaunchClick()}>
+                  {preflight.verdict === 'BLOCKED'
+                    ? 'Fix Preflight Block'
+                    : runtimeRunning
+                      ? 'Stop Runtime'
+                      : 'Launch Runtime cleanly'}
                 </button>
               </div>
             </div>
@@ -731,8 +889,8 @@ export function App() {
                 </div>
                 <div className="kd-bar-track" style={{ marginTop: 10 }}>
                   <div
-                    className={`kd-bar-fill ${latest.vram_used_mb / latest.vram_budget_mb > 0.85 ? 'is-red' : 'is-green'}`}
-                    style={{ width: `${Math.min(100, (latest.vram_used_mb / latest.vram_budget_mb) * 100)}%` }}
+                    className={`kd-bar-fill ${barWidthPercent(latest.vram_used_mb, latest.vram_budget_mb) > 85 ? 'is-red' : 'is-green'}`}
+                    style={{ width: `${barWidthPercent(latest.vram_used_mb, latest.vram_budget_mb)}%` }}
                   />
                 </div>
               </div>
@@ -747,8 +905,8 @@ export function App() {
                 </div>
                 <div className="kd-bar-track" style={{ marginTop: 10 }}>
                   <div
-                    className={`kd-bar-fill ${latest.commit_used_mb / latest.commit_budget_mb >= 0.88 ? 'is-red' : ''}`}
-                    style={{ width: `${Math.min(100, (latest.commit_used_mb / latest.commit_budget_mb) * 100)}%` }}
+                    className={`kd-bar-fill ${barWidthPercent(latest.commit_used_mb, latest.commit_budget_mb) >= 88 ? 'is-red' : ''}`}
+                    style={{ width: `${barWidthPercent(latest.commit_used_mb, latest.commit_budget_mb)}%` }}
                   />
                 </div>
               </div>
