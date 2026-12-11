@@ -210,6 +210,32 @@ struct Disk {
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
+/// The bytes of the file at `path`; none if there is no file there. Any
+/// other failure to read it is an error.
+fn read_or_empty(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+#[cfg(test)]
+mod read_or_empty_tests {
+    use super::read_or_empty;
+
+    #[test]
+    fn only_a_missing_file_reads_as_empty() {
+        let dir = std::env::temp_dir().join(format!("larp-created-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_or_empty(&dir.join("not-there.bin")).unwrap(), Vec::<u8>::new());
+        std::fs::write(dir.join("there.bin"), b"abc").unwrap();
+        assert_eq!(read_or_empty(&dir.join("there.bin")).unwrap(), b"abc");
+        // A folder cannot be read as a file: an error, not an empty list.
+        assert!(read_or_empty(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
@@ -250,17 +276,35 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() {
         return None;
     }
-    let disk = disk.get_or_insert_with(|| {
-        let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
-        Disk {
-            keys: records.iter().map(Listed::key).collect(),
-            whole,
-            shaders: stored.into_keys().collect(),
-            shaders_whole,
-            quads: quads(),
+    // The files as they are, read once a run. A file that could not be read
+    // (not one that is not there) is not taken as empty: the first append
+    // would cut it to nothing. Nothing is consumed then; the next save tries
+    // again.
+    if disk.is_none() {
+        let read = read_or_empty(&dir.join(FILE)).and_then(|list| Ok((list, read_or_empty(&dir.join(SHADERS_FILE))?)));
+        match read {
+            Ok((list, shaders)) => {
+                let (records, whole) = parse(&list);
+                let (stored, shaders_whole) = parse_shaders(&shaders);
+                *disk = Some(Disk {
+                    keys: records.iter().map(Listed::key).collect(),
+                    whole,
+                    shaders: stored.into_keys().collect(),
+                    shaders_whole,
+                    quads: quads(),
+                });
+            }
+            Err(e) => {
+                if let Some(noted) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                    noted.fresh_shaders.extend(fresh_shaders);
+                    noted.fresh.extend(fresh);
+                    noted.fresh_quads.extend(fresh_quads);
+                }
+                return Some(Err(e));
+            }
         }
-    });
+    }
+    let disk = disk.as_mut()?;
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|(hash, _)| !disk.shaders.contains(hash)).collect();
     let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
