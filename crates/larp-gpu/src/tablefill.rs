@@ -354,7 +354,8 @@ pub(crate) enum N {
     /// (`crate::host::HostList::hold_copy`) found with no lock, and those
     /// that took the list's lock, of the fed heap's copy and of others; and
     /// the bytes of scratch memory taken for tables' lists, placed on 16
-    /// bytes (`crate::host::HostList::scratch_words`).
+    /// bytes (`crate::host::HostList::scratch_words`), in its chunks (a list
+    /// past a chunk has a buffer of its own, not counted).
     SlotReads,
     CarryOtherLayout,
     HoldsFree,
