@@ -1,0 +1,1444 @@
+//! Real Runtime launcher for the Control Deck.
+//!
+//! Starts `nohitch-runtime.exe run <title exe> --execute` as a child process (no shell),
+//! with only the environment the Runtime actually reads, writes its output to a log in
+//! the state folder, and reports the child's real state and exit code.
+//!
+//! Settings reach the Runtime as `LARP_*` variables, which win over the title's own
+//! settings file. Each value is checked against what the Runtime takes and turned into
+//! its form ([`settings_env`]); a value it does not take is left out with a warning, and
+//! every Deck-owned variable not set is removed from the child's environment.
+//!
+//! The title exe is always a file the user picked; nothing here knows any title by name.
+
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// File name of the Runtime binary, expected beside the Control Deck exe.
+pub const RUNTIME_EXE_NAME: &str = "nohitch-runtime.exe";
+/// Override for the Runtime binary path (development builds).
+pub const RUNTIME_EXE_VAR: &str = "NOHITCH_RUNTIME_EXE";
+/// Log file the child's stdout and stderr go to, inside the state folder.
+pub const LAUNCH_LOG_NAME: &str = "runtime-launch.log";
+/// Lines of log returned with each status.
+const LOG_TAIL_LINES: usize = 12;
+/// Bytes read from the end of the log to find the tail.
+const LOG_TAIL_BYTES: u64 = 16 * 1024;
+/// The Runtime's compile workers, 1 to 24 (`workers_override` in larp-gpu's pipeline/make.rs).
+const MAX_PIPELINE_WORKERS: f64 = 24.0;
+/// The Runtime's frame-rate cap, a whole number from 1 to 1000 (`env` in larp-hle's settings.rs).
+const MAX_FRAME_RATE: f64 = 1000.0;
+/// The title's own recording threads; the Runtime takes this or one more up to
+/// [`MAX_SUBRENDER_WORKERS`] (`asked` in apps/larp's subrender.rs).
+const BUILT_SUBRENDER_WORKERS: f64 = 5.0;
+/// The most recording threads the Runtime gives any build (fewer where a build has fewer added).
+const MAX_SUBRENDER_WORKERS: f64 = 8.0;
+
+/// Every Runtime variable the Deck decides. Each launch either sets it or removes it
+/// from the child's environment, so a value left in the Deck's own environment never
+/// reaches the Runtime by accident (DRED is on for any value at all, even `0`).
+pub const DECK_RUNTIME_VARS: [&str; 8] = [
+    "LARP_PIPELINE_WORKERS",
+    "LARP_FRAME_RATE",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_FRAME_GENERATION",
+    "LARP_FRAME_GENERATOR",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_D3D12_DRED",
+];
+
+/// Settings sent with a launch, as the Deck has them (camelCase over IPC). Each is
+/// checked and turned into the Runtime's own value by [`settings_env`]; a value the
+/// Runtime does not take is never passed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSettings {
+    /// `NOHITCH_TELEMETRY` (`1` or `0`).
+    pub telemetry: bool,
+    /// Compile-worker cap: `LARP_PIPELINE_WORKERS`, held to 1 to 24.
+    #[serde(default)]
+    pub pipeline_workers: Option<f64>,
+    /// Target FPS: `LARP_FRAME_RATE`, a whole number from 1 to 1000.
+    #[serde(default)]
+    pub target_fps: Option<f64>,
+    /// Deck upscaler mode: `native`, `dlss_sr` or `fsr` (`LARP_UPSCALER` off, dlss, fsr).
+    #[serde(default)]
+    pub upscaler_mode: Option<String>,
+    /// Catalog upscaler quality: `native_aa`, `quality`, `balanced` or `performance`
+    /// (`LARP_UPSCALER_SCALE`), sent only with DLSS or FSR.
+    #[serde(default)]
+    pub upscaler_quality: Option<String>,
+    /// Deck present mode; only `frame_gen_dlss_g` has a Runtime knob.
+    #[serde(default)]
+    pub present_mode: Option<String>,
+    /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 or 6 to 8.
+    #[serde(default)]
+    pub subrender_workers: Option<f64>,
+    /// Catalog DRED "Always On": `LARP_D3D12_DRED=1`; otherwise the variable is removed.
+    #[serde(default)]
+    pub dred_always_on: bool,
+}
+
+/// What the settings give the Runtime: variables to set (in order), Deck-owned
+/// variables to remove, and a plain-English line for every value left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsEnv {
+    pub set: Vec<(String, String)>,
+    pub unset: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// A whole number, if `v` is one.
+fn whole(v: f64) -> Option<f64> {
+    (v.is_finite() && v.fract() == 0.0).then_some(v)
+}
+
+/// The Runtime variables for `s`. Mirrored by `planRuntimeEnv` in the UI's
+/// contracts/launch.ts; both are checked against tests/fixtures/launch-env-cases.json.
+pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
+    fn put(set: &mut Vec<(String, String)>, k: &str, v: String) {
+        set.push((k.to_string(), v));
+    }
+    let mut set: Vec<(String, String)> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    put(&mut set, "NOHITCH_TELEMETRY", if s.telemetry { "1" } else { "0" }.to_string());
+
+    if let Some(n) = s.pipeline_workers {
+        match whole(n) {
+            Some(n) => {
+                let held = n.clamp(1.0, MAX_PIPELINE_WORKERS);
+                if !(1.0..=MAX_PIPELINE_WORKERS).contains(&n) {
+                    warnings.push(format!(
+                        "Compile workers {n}: the Runtime takes 1 to {MAX_PIPELINE_WORKERS}, held to {held}."
+                    ));
+                }
+                put(&mut set, "LARP_PIPELINE_WORKERS", format!("{held}"));
+            }
+            None => warnings.push(format!(
+                "Compile workers {n} is not a whole number; LARP_PIPELINE_WORKERS not sent."
+            )),
+        }
+    }
+
+    if let Some(n) = s.target_fps {
+        match whole(n).filter(|n| (1.0..=MAX_FRAME_RATE).contains(n)) {
+            Some(n) => put(&mut set, "LARP_FRAME_RATE", format!("{n}")),
+            None => warnings.push(format!(
+                "Target FPS {n} is not a whole number from 1 to {MAX_FRAME_RATE}; LARP_FRAME_RATE not sent."
+            )),
+        }
+    }
+
+    let upscaler: Option<&str> = match s.upscaler_mode.as_deref() {
+        None => None,
+        Some("native") => Some("off"),
+        Some("dlss_sr") => Some("dlss"),
+        Some("fsr") => Some("fsr"),
+        Some("dlss_rr") => {
+            warnings.push(
+                "DLSS Ray Reconstruction has no Runtime support yet; LARP_UPSCALER not sent, the title's settings file decides."
+                    .to_string(),
+            );
+            None
+        }
+        Some("xess") => {
+            warnings.push(
+                "XeSS has no Runtime support yet; LARP_UPSCALER not sent, the title's settings file decides.".to_string(),
+            );
+            None
+        }
+        Some(other) => {
+            warnings.push(format!(
+                "Upscaler mode {other} is not one the Runtime takes (native, DLSS or FSR); LARP_UPSCALER not sent."
+            ));
+            None
+        }
+    };
+    if let Some(u) = upscaler {
+        put(&mut set, "LARP_UPSCALER", u.to_string());
+    }
+    let upscaling = matches!(upscaler, Some("dlss" | "fsr"));
+
+    if let Some(q) = s.upscaler_quality.as_deref() {
+        let scale = match q {
+            "native_aa" => Some("1.0"),
+            "quality" => Some("0.6667"),
+            "balanced" => Some("0.58"),
+            "performance" => Some("0.5"),
+            _ => None,
+        };
+        match scale {
+            Some(v) if upscaling => put(&mut set, "LARP_UPSCALER_SCALE", v.to_string()),
+            // Nothing is upscaled: there is no render scale to send.
+            Some(_) => {}
+            None => warnings.push(format!(
+                "Upscaler quality {q} has no Runtime scale; LARP_UPSCALER_SCALE not sent."
+            )),
+        }
+    }
+
+    match s.present_mode.as_deref() {
+        Some("frame_gen_dlss_g") if upscaling => {
+            put(&mut set, "LARP_FRAME_GENERATION", "2x".to_string());
+            put(&mut set, "LARP_FRAME_GENERATOR", "dlss".to_string());
+        }
+        Some("frame_gen_dlss_g") => warnings.push(
+            "DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent."
+                .to_string(),
+        ),
+        // No Runtime knob for these.
+        None | Some("vsync" | "tearing_vrr" | "mailbox" | "immediate" | "unknown") => {}
+        Some(other) => warnings.push(format!("Present mode {other} is not one the Deck knows; nothing sent for it.")),
+    }
+
+    if let Some(n) = s.subrender_workers {
+        match whole(n).filter(|n| (BUILT_SUBRENDER_WORKERS..=MAX_SUBRENDER_WORKERS).contains(n)) {
+            Some(n) => put(&mut set, "LARP_SUBRENDER_WORKERS", format!("{n}")),
+            None => warnings.push(format!(
+                "Sub-render workers {n}: the Runtime takes {BUILT_SUBRENDER_WORKERS} (the title's own) or {} to \
+                 {MAX_SUBRENDER_WORKERS}; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the \
+                 title's build allows.",
+                BUILT_SUBRENDER_WORKERS + 1.0
+            )),
+        }
+    }
+
+    // Presence-only in the Runtime: any value, even `0`, turns DRED on.
+    if s.dred_always_on {
+        put(&mut set, "LARP_D3D12_DRED", "1".to_string());
+    }
+
+    let unset = DECK_RUNTIME_VARS
+        .iter()
+        .filter(|&&var| !set.iter().any(|(name, _)| name == var))
+        .map(|&var| var.to_string())
+        .collect();
+    SettingsEnv { set, unset, warnings }
+}
+
+/// Everything needed to start the child, decided before spawning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// Variables set for the child.
+    pub env: Vec<(String, String)>,
+    /// Variables removed from the child's environment (inherited from the Deck's otherwise).
+    pub env_remove: Vec<String>,
+    /// Settings left out because the Runtime does not take them.
+    pub warnings: Vec<String>,
+    pub cwd: PathBuf,
+    pub log_path: PathBuf,
+}
+
+/// What `launch_runtime` returns: the child's state, the settings left out, and the
+/// variables that were set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchOutcome {
+    #[serde(flatten)]
+    pub status: RuntimeProcessStatus,
+    pub warnings: Vec<String>,
+    pub sent_env: Vec<(String, String)>,
+}
+
+/// Gives `cmd` the plan's environment: removals first, then the values set.
+pub fn apply_env(cmd: &mut Command, plan: &LaunchPlan) {
+    for k in &plan.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &plan.env {
+        cmd.env(k, v);
+    }
+}
+
+/// The child's state as the UI sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeProcessStatus {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub exit_code: Option<i32>,
+    pub log_tail: Vec<String>,
+    pub log_path: String,
+}
+
+/// Where the Runtime binary is: `NOHITCH_RUNTIME_EXE` if set, else beside `deck_exe`.
+pub fn resolve_runtime_exe(deck_exe: &Path, override_var: Option<OsString>) -> PathBuf {
+    if let Some(v) = override_var.filter(|v| !v.is_empty()) {
+        return PathBuf::from(v);
+    }
+    deck_exe
+        .parent()
+        .map(|d| d.join(RUNTIME_EXE_NAME))
+        .unwrap_or_else(|| PathBuf::from(RUNTIME_EXE_NAME))
+}
+
+/// Checks the inputs and builds the plan. Nothing is started here.
+pub fn build_launch_plan(
+    runtime_exe: &Path,
+    title_exe: &Path,
+    settings: &LaunchSettings,
+    state_dir: &Path,
+) -> Result<LaunchPlan, String> {
+    if !title_exe.is_absolute() {
+        return Err("Use the full path to the title .exe.".into());
+    }
+    let is_exe = title_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return Err("The title must be a .exe file.".into());
+    }
+    if !title_exe.is_file() {
+        return Err(format!("Title not found: {}", title_exe.display()));
+    }
+    if !runtime_exe.is_file() {
+        return Err(format!(
+            "{RUNTIME_EXE_NAME} not found next to the Control Deck ({}).",
+            runtime_exe.display()
+        ));
+    }
+
+    let SettingsEnv { set, unset, warnings } = settings_env(settings);
+    let mut env = vec![("NOHITCH_STATE_DIR".to_string(), state_dir.to_string_lossy().into_owned())];
+    env.extend(set);
+
+    let cwd = runtime_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    Ok(LaunchPlan {
+        program: runtime_exe.to_path_buf(),
+        args: vec![
+            OsString::from("run"),
+            title_exe.as_os_str().to_os_string(),
+            OsString::from("--execute"),
+        ],
+        env,
+        env_remove: unset,
+        warnings,
+        cwd,
+        log_path: state_dir.join(LAUNCH_LOG_NAME),
+    })
+}
+
+/// Last `LOG_TAIL_LINES` non-empty lines of the log (lossy UTF-8).
+pub fn read_log_tail(path: &Path) -> Vec<String> {
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(LOG_TAIL_BYTES);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = strip_ansi(&String::from_utf8_lossy(&buf));
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let skip = lines.len().saturating_sub(LOG_TAIL_LINES);
+    lines.into_iter().skip(skip).collect()
+}
+
+/// Removes terminal colour sequences (`ESC [ ... letter`) the Runtime's logger writes.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for n in chars.by_ref() {
+                if n.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The Runtime's process tree as one unit.
+///
+/// The Runtime relaunches itself when a title calls `XLaunchNewGame`: the tracked child
+/// starts a successor process and exits. On Windows the child is put in a Job Object right
+/// after spawn, so every process it starts later is born inside the same job; "running"
+/// means the job still has live processes and Stop ends the whole job. Closing the Deck
+/// (the job handle) leaves a running Runtime alone, as a launcher should.
+#[cfg(windows)]
+mod job {
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
+
+    pub struct Job(HANDLE);
+
+    // SAFETY: the handle is a kernel object handle, usable from any thread, owned only by this Job.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        /// A new unnamed job. Its processes keep running when the handle closes (Deck exit);
+        /// only `terminate` ends them.
+        pub fn new() -> io::Result<Job> {
+            // SAFETY: null attributes and name are allowed; the handle is owned by the Job.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Job(handle))
+        }
+
+        /// Puts `child` in the job; processes it starts afterwards join the job too.
+        pub fn assign(&self, child: &Child) -> io::Result<()> {
+            self.assign_handle(child.as_raw_handle() as HANDLE)
+        }
+
+        /// Puts an already running process in the job (Windows 8+ nests jobs, so a
+        /// process still in an earlier Deck's job can join this one too).
+        pub fn assign_handle(&self, process: HANDLE) -> io::Result<()> {
+            // SAFETY: both handles are open for the duration of the call.
+            let ok = unsafe { AssignProcessToJobObject(self.0, process) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// Processes in the job that have not exited, or `None` if the query fails.
+        pub fn active_processes(&self) -> Option<u32> {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: `info` is a writable structure of the class and size passed.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            (ok != 0).then_some(info.ActiveProcesses)
+        }
+
+        /// Ends every process in the job with `exit_code`.
+        pub fn terminate(&self, exit_code: u32) {
+            // SAFETY: the job handle is open.
+            unsafe { TerminateJobObject(self.0, exit_code) };
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this Job and closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Without Job Objects only the child itself is tracked.
+#[cfg(not(windows))]
+mod job {
+    use std::process::Child;
+
+    pub struct Job;
+
+    impl Job {
+        pub fn new() -> std::io::Result<Job> {
+            Ok(Job)
+        }
+        pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
+            Ok(())
+        }
+        pub fn assign_handle(&self, _process: super::scan::RawProcess) -> std::io::Result<()> {
+            Ok(())
+        }
+        pub fn active_processes(&self) -> Option<u32> {
+            None
+        }
+        pub fn terminate(&self, _exit_code: u32) {}
+    }
+}
+
+/// Finds a Runtime that an earlier Deck started.
+///
+/// Closing the Deck leaves the Runtime running, and a new Deck process starts with nothing
+/// tracked. The Runtime's successor after a relaunch is the same image (`current_exe` in
+/// larp-hle's `lifecycle.rs`), so "a live process whose full image path is the Runtime exe"
+/// finds every process of an earlier launch, and nothing else.
+#[cfg(windows)]
+mod scan {
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    /// An open handle to a found Runtime process.
+    pub struct Found {
+        pub pid: u32,
+        pub handle: HANDLE,
+    }
+
+    // SAFETY: a process handle is a kernel object handle, usable from any thread.
+    unsafe impl Send for Found {}
+
+    impl Found {
+        pub fn alive(&self) -> bool {
+            let mut code = 0u32;
+            // SAFETY: the handle is open and has query rights.
+            let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+
+        pub fn terminate(&self, exit_code: u32) {
+            // SAFETY: the handle is open and has terminate rights.
+            unsafe { TerminateProcess(self.handle, exit_code) };
+        }
+    }
+
+    impl Drop for Found {
+        fn drop(&mut self) {
+            // SAFETY: the handle is owned by this value and closed once.
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    /// A path as Windows reports a process image: no `\\?\` prefix (`\\?\UNC\server\...`
+    /// becomes `\\server\...`), backslashes, lower case.
+    fn comparable(path: &str) -> String {
+        let path = path.replace('/', "\\");
+        let plain = match path.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+        };
+        plain.to_lowercase()
+    }
+
+    /// The process image is the Runtime exe: compared as reported, then (for a mapped drive,
+    /// a short 8.3 name or a junction) through the file system's own canonical path.
+    fn same_image(image: &str, want: &str) -> bool {
+        comparable(image) == want
+            || std::fs::canonicalize(image).is_ok_and(|full| comparable(&full.to_string_lossy()) == want)
+    }
+
+    fn image_path(handle: HANDLE) -> Option<String> {
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` u16s; the call writes at most that many.
+        let ok = unsafe { QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
+        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    /// Every live process running `exe`, opened with the rights to track and end it.
+    pub fn find(exe: &Path) -> Vec<Found> {
+        let Ok(full) = std::fs::canonicalize(exe) else {
+            return Vec::new();
+        };
+        let want = comparable(&full.to_string_lossy());
+        let Some(want_name) = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // SAFETY: plain Toolhelp calls on a snapshot handle we own and close.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return out;
+            }
+            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e);
+            while ok != 0 {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                // The file name first (cheap); the full path only for those.
+                if String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase() == want_name {
+                    let handle = OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE,
+                        0,
+                        e.th32ProcessID,
+                    );
+                    if !handle.is_null() {
+                        let found = Found { pid: e.th32ProcessID, handle };
+                        if image_path(handle).is_some_and(|p| same_image(&p, &want)) && found.alive() {
+                            out.push(found);
+                        }
+                    }
+                }
+                ok = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+}
+
+#[cfg(not(windows))]
+mod scan {
+    use std::path::Path;
+
+    pub type RawProcess = ();
+
+    pub struct Found {
+        pub pid: u32,
+        pub handle: RawProcess,
+    }
+
+    impl Found {
+        pub fn alive(&self) -> bool {
+            false
+        }
+        pub fn terminate(&self, _exit_code: u32) {}
+    }
+
+    pub fn find(_exe: &Path) -> Vec<Found> {
+        Vec::new()
+    }
+}
+
+/// Exit code given to every process Stop ends (the same code `Child::kill` uses).
+const STOP_EXIT_CODE: u32 = 1;
+/// How long Stop waits for the job's processes to be gone.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+struct Tracked {
+    /// The child this Deck started; `None` for a Runtime found from an earlier Deck.
+    child: Option<Child>,
+    /// The child and everything it starts (Stop ends them all; dropping it does not).
+    job: job::Job,
+    /// Processes of a Runtime an earlier Deck started, held open so Stop can end them
+    /// even if the job could not take them.
+    adopted: Vec<scan::Found>,
+    pid: u32,
+    /// The original child's exit code, kept for display.
+    exit_code: Option<i32>,
+    /// The original child has exited (a successor it started may still run).
+    exited: bool,
+    log_path: PathBuf,
+}
+
+/// Holds at most one Runtime process tree.
+#[derive(Default)]
+pub struct Launcher {
+    inner: Mutex<Option<Tracked>>,
+    /// The Runtime exe and its launch log, to find a Runtime an earlier Deck started.
+    runtime: Option<(PathBuf, PathBuf)>,
+}
+
+impl Launcher {
+    /// A launcher that also finds a Runtime started by an earlier Deck: before any
+    /// status, start or stop, a live process running `runtime_exe` is taken over.
+    pub fn with_runtime(runtime_exe: PathBuf, log_path: PathBuf) -> Launcher {
+        Launcher { inner: Mutex::new(None), runtime: Some((runtime_exe, log_path)) }
+    }
+
+    /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
+    fn adopt_running(&self, slot: &mut Option<Tracked>) {
+        let Some((exe, log_path)) = &self.runtime else {
+            return;
+        };
+        if let Some(t) = slot.as_mut() {
+            if is_running(t) {
+                return;
+            }
+        }
+        let found = scan::find(exe);
+        let Some(first) = found.first() else {
+            return;
+        };
+        let pid = first.pid;
+        let Ok(job) = job::Job::new() else {
+            return;
+        };
+        for p in &found {
+            // A process that cannot join is still ended through its own handle.
+            let _ = job.assign_handle(p.handle);
+        }
+        *slot = Some(Tracked {
+            child: None,
+            job,
+            adopted: found,
+            pid,
+            exit_code: None,
+            exited: true,
+            log_path: log_path.clone(),
+        });
+    }
+
+    /// Starts the plan. Refuses while any process of a previous launch is still running.
+    pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
+        let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
+        self.adopt_running(&mut guard);
+        if let Some(t) = guard.as_mut() {
+            if is_running(t) {
+                return Err(format!("The Runtime is already running (process {}).", t.pid));
+            }
+        }
+
+        if let Some(dir) = plan.log_path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("Cannot create state folder: {e}"))?;
+        }
+        let log = File::create(&plan.log_path).map_err(|e| format!("Cannot create launch log: {e}"))?;
+        let log_err = log.try_clone().map_err(|e| format!("Cannot open launch log: {e}"))?;
+
+        let mut cmd = Command::new(&plan.program);
+        cmd.args(&plan.args)
+            .current_dir(&plan.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err));
+        apply_env(&mut cmd, plan);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let job = job::Job::new().map_err(|e| format!("Could not set up Runtime tracking: {e}"))?;
+        let mut child = cmd.spawn().map_err(|e| format!("Could not start the Runtime: {e}"))?;
+        // Assign at once, before the Runtime gets far enough to relaunch itself: its
+        // successor is then born inside the job.
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Could not track the Runtime process: {e}"));
+        }
+        let pid = child.id();
+        *guard = Some(Tracked {
+            child: Some(child),
+            job,
+            adopted: Vec::new(),
+            pid,
+            exit_code: None,
+            exited: false,
+            log_path: plan.log_path.clone(),
+        });
+        Ok(status_of(guard.as_mut()))
+    }
+
+    /// The child's current state, reaping it if it has exited.
+    pub fn status(&self) -> RuntimeProcessStatus {
+        match self.inner.lock() {
+            Ok(mut guard) => {
+                self.adopt_running(&mut guard);
+                status_of(guard.as_mut())
+            }
+            Err(_) => status_of(None),
+        }
+    }
+
+    /// Ends the child and every process it started, then reports the state.
+    pub fn stop(&self) -> RuntimeProcessStatus {
+        let Ok(mut guard) = self.inner.lock() else {
+            return status_of(None);
+        };
+        self.adopt_running(&mut guard);
+        if let Some(t) = guard.as_mut() {
+            if is_running(t) {
+                t.job.terminate(STOP_EXIT_CODE);
+                for p in &t.adopted {
+                    p.terminate(STOP_EXIT_CODE);
+                }
+                if !t.exited {
+                    if let Some(child) = t.child.as_mut() {
+                        let _ = child.kill();
+                        if let Ok(st) = child.wait() {
+                            t.exited = true;
+                            t.exit_code = st.code();
+                        }
+                    }
+                }
+                // Termination is asynchronous: wait until the tree is really gone.
+                let deadline = Instant::now() + STOP_WAIT;
+                while (t.job.active_processes().unwrap_or(0) > 0 || t.adopted.iter().any(|p| p.alive()))
+                    && Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        status_of(guard.as_mut())
+    }
+}
+
+/// True while the child or any process it started is alive.
+fn is_running(t: &mut Tracked) -> bool {
+    refresh(t);
+    !t.exited || t.job.active_processes().unwrap_or(0) > 0 || t.adopted.iter().any(|p| p.alive())
+}
+
+/// Records the original child's exit once it has happened.
+fn refresh(t: &mut Tracked) {
+    if t.exited {
+        return;
+    }
+    let Some(child) = t.child.as_mut() else {
+        t.exited = true;
+        return;
+    };
+    if let Ok(Some(st)) = child.try_wait() {
+        t.exited = true;
+        t.exit_code = st.code();
+    }
+}
+
+fn status_of(t: Option<&mut Tracked>) -> RuntimeProcessStatus {
+    match t {
+        None => RuntimeProcessStatus {
+            running: false,
+            pid: None,
+            exit_code: None,
+            log_tail: Vec::new(),
+            log_path: String::new(),
+        },
+        Some(t) => {
+            let running = is_running(t);
+            RuntimeProcessStatus {
+                running,
+                pid: Some(t.pid),
+                exit_code: t.exit_code,
+                log_tail: read_log_tail(&t.log_path),
+                log_path: t.log_path.to_string_lossy().into_owned(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A temp folder removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
+        let d = std::env::temp_dir().join(format!("nohitch-launcher-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        TempDir(d)
+    }
+
+    fn system32(name: &str) -> PathBuf {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        PathBuf::from(root).join("System32").join(name)
+    }
+
+    fn wait_exit(l: &Launcher) -> RuntimeProcessStatus {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let s = l.status();
+            if !s.running || Instant::now() > deadline {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn runtime_resolves_beside_the_deck_or_from_override() {
+        let deck = Path::new(r"D:\Apps\NoHitch\NoHitch-Control-Deck.exe");
+        assert_eq!(
+            resolve_runtime_exe(deck, None),
+            PathBuf::from(r"D:\Apps\NoHitch\nohitch-runtime.exe")
+        );
+        assert_eq!(
+            resolve_runtime_exe(deck, Some(OsString::from(r"E:\dev\larp.exe"))),
+            PathBuf::from(r"E:\dev\larp.exe")
+        );
+        assert_eq!(
+            resolve_runtime_exe(deck, Some(OsString::new())),
+            PathBuf::from(r"D:\Apps\NoHitch\nohitch-runtime.exe")
+        );
+    }
+
+    #[test]
+    fn plan_rejects_bad_inputs() {
+        let state = temp_dir("reject");
+        let runtime = system32("where.exe");
+        let s = LaunchSettings { pipeline_workers: Some(4.0), telemetry: true, ..Default::default() };
+        assert!(build_launch_plan(&runtime, Path::new("title.exe"), &s, &state)
+            .unwrap_err()
+            .contains("full path"));
+        assert!(build_launch_plan(&runtime, &system32("drivers\\etc\\hosts"), &s, &state)
+            .unwrap_err()
+            .contains(".exe"));
+        assert!(build_launch_plan(&runtime, &state.join("missing.exe"), &s, &state)
+            .unwrap_err()
+            .contains("not found"));
+        assert!(build_launch_plan(&state.join("no-runtime.exe"), &runtime, &s, &state)
+            .unwrap_err()
+            .contains(RUNTIME_EXE_NAME));
+    }
+
+    #[test]
+    fn plan_runs_the_title_with_only_real_settings() {
+        let state = temp_dir("plan");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+        let s = LaunchSettings { pipeline_workers: Some(9999.0), telemetry: false, ..Default::default() };
+        let plan = build_launch_plan(&runtime, &title, &s, &state).unwrap();
+        assert_eq!(plan.program, runtime);
+        assert_eq!(
+            plan.args,
+            vec![OsString::from("run"), title.as_os_str().to_os_string(), OsString::from("--execute")]
+        );
+        assert_eq!(plan.cwd, runtime.parent().unwrap());
+        assert_eq!(plan.log_path, state.join(LAUNCH_LOG_NAME));
+        let keys: Vec<&str> = plan.env.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, vec!["NOHITCH_STATE_DIR", "NOHITCH_TELEMETRY", "LARP_PIPELINE_WORKERS"]);
+        assert!(plan.env.contains(&("NOHITCH_TELEMETRY".into(), "0".into())));
+        // Held to the Runtime's own 1 to 24, with a warning.
+        assert!(plan.env.contains(&("LARP_PIPELINE_WORKERS".into(), "24".into())));
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("held to 24"), "{:?}", plan.warnings);
+        let mut removed = plan.env_remove.clone();
+        removed.sort();
+        let mut others: Vec<String> = DECK_RUNTIME_VARS
+            .iter()
+            .filter(|&&v| v != "LARP_PIPELINE_WORKERS")
+            .map(|&v| v.to_string())
+            .collect();
+        others.sort();
+        assert_eq!(removed, others);
+    }
+
+    #[test]
+    fn settings_match_the_cases_shared_with_the_ui() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/launch-env-cases.json")).unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            // The IPC shape: camelCase, with missing values as None.
+            let s: LaunchSettings = serde_json::from_value(c["settings"].clone()).unwrap();
+            let got = settings_env(&s);
+            let want_env: Vec<(String, String)> = serde_json::from_value(c["env"].clone()).unwrap();
+            assert_eq!(got.set, want_env, "{name}");
+            let mut want_unset: Vec<String> = serde_json::from_value(c["unset"].clone()).unwrap();
+            let mut got_unset = got.unset.clone();
+            want_unset.sort();
+            got_unset.sort();
+            assert_eq!(got_unset, want_unset, "{name}");
+            let want_warnings: Vec<String> = serde_json::from_value(c["warnings"].clone()).unwrap();
+            assert_eq!(got.warnings.len(), want_warnings.len(), "{name}: {:?}", got.warnings);
+            for w in &want_warnings {
+                let hits = got.warnings.iter().filter(|x| x.contains(w.as_str())).count();
+                assert_eq!(hits, 1, "{name}: {w} in {:?}", got.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn each_mapping_gives_the_runtime_its_own_value() {
+        let env = |s: LaunchSettings| settings_env(&s).set;
+        let base = || LaunchSettings { telemetry: true, ..Default::default() };
+        fn has(set: &[(String, String)], k: &str, v: &str) -> bool {
+            set.iter().any(|(a, b)| a == k && b == v)
+        }
+
+        let fps = env(LaunchSettings { target_fps: Some(120.0), ..base() });
+        assert!(has(&fps, "LARP_FRAME_RATE", "120"));
+
+        for (deck, runtime) in [("native", "off"), ("dlss_sr", "dlss"), ("fsr", "fsr")] {
+            let set = env(LaunchSettings { upscaler_mode: Some(deck.into()), ..base() });
+            assert!(has(&set, "LARP_UPSCALER", runtime), "{deck}");
+        }
+
+        for (tier, scale) in [("native_aa", "1.0"), ("quality", "0.6667"), ("balanced", "0.58"), ("performance", "0.5")] {
+            let set = env(LaunchSettings {
+                upscaler_mode: Some("dlss_sr".into()),
+                upscaler_quality: Some(tier.into()),
+                ..base()
+            });
+            assert!(has(&set, "LARP_UPSCALER_SCALE", scale), "{tier}");
+            // Every scale is one the Runtime takes (0.33 to 1).
+            let v: f64 = scale.parse().unwrap();
+            assert!((0.33..=1.0).contains(&v), "{tier}");
+        }
+
+        let fg = env(LaunchSettings {
+            upscaler_mode: Some("dlss_sr".into()),
+            present_mode: Some("frame_gen_dlss_g".into()),
+            ..base()
+        });
+        assert!(has(&fg, "LARP_FRAME_GENERATION", "2x"));
+        assert!(has(&fg, "LARP_FRAME_GENERATOR", "dlss"));
+        for mode in ["vsync", "tearing_vrr", "mailbox"] {
+            let set = env(LaunchSettings {
+                upscaler_mode: Some("dlss_sr".into()),
+                present_mode: Some(mode.into()),
+                ..base()
+            });
+            assert!(!set.iter().any(|(k, _)| k.starts_with("LARP_FRAME_GEN")), "{mode}");
+        }
+
+        for n in [5.0, 6.0, 8.0] {
+            let set = env(LaunchSettings { subrender_workers: Some(n), ..base() });
+            assert!(has(&set, "LARP_SUBRENDER_WORKERS", &format!("{n}")), "{n}");
+        }
+
+        let dred = env(LaunchSettings { dred_always_on: true, ..base() });
+        assert!(has(&dred, "LARP_D3D12_DRED", "1"));
+    }
+
+    #[test]
+    fn xess_and_ray_reconstruction_are_refused_not_sent() {
+        for (mode, said) in [("xess", "XeSS"), ("dlss_rr", "Ray Reconstruction")] {
+            let out = settings_env(&LaunchSettings {
+                telemetry: true,
+                upscaler_mode: Some(mode.into()),
+                upscaler_quality: Some("quality".into()),
+                ..Default::default()
+            });
+            assert!(!out.set.iter().any(|(k, _)| k.starts_with("LARP_UPSCALER")), "{mode}: {:?}", out.set);
+            assert!(out.unset.contains(&"LARP_UPSCALER".to_string()), "{mode}");
+            assert_eq!(out.warnings.len(), 1, "{mode}: {:?}", out.warnings);
+            assert!(out.warnings[0].contains(said), "{mode}: {:?}", out.warnings);
+        }
+    }
+
+    #[test]
+    fn dred_off_is_unset_even_when_the_deck_inherited_it() {
+        let state = temp_dir("dred");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+        let set_lines = |dred_always_on: bool| {
+            let s = LaunchSettings { telemetry: true, dred_always_on, ..Default::default() };
+            let plan = build_launch_plan(&runtime, &title, &s, &state).unwrap();
+            let mut cmd = Command::new(system32("cmd.exe"));
+            cmd.args(["/d", "/c", "set", "LARP_"]);
+            // Stand-ins for values the Deck's own environment carries: DRED is on for any
+            // value, even 0, so it must be removed, not set to something.
+            cmd.env("LARP_D3D12_DRED", "0").env("LARP_UPSCALER", "xess");
+            apply_env(&mut cmd, &plan);
+            let out = cmd.output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let off = set_lines(false);
+        assert!(!off.contains("LARP_D3D12_DRED"), "{off}");
+        assert!(!off.contains("LARP_UPSCALER"), "{off}");
+        let on = set_lines(true);
+        assert!(on.lines().any(|l| l.trim() == "LARP_D3D12_DRED=1"), "{on}");
+        assert!(!on.contains("LARP_UPSCALER"), "{on}");
+    }
+
+    #[test]
+    fn launch_settings_arrive_in_the_ui_shape() {
+        let s: LaunchSettings = serde_json::from_value(serde_json::json!({
+            "telemetry": true,
+            "pipelineWorkers": 8,
+            "targetFps": 60,
+            "upscalerMode": "fsr",
+            "upscalerQuality": "balanced",
+            "presentMode": "vsync",
+            "subrenderWorkers": 6,
+            "dredAlwaysOn": true
+        }))
+        .unwrap();
+        assert_eq!(s.pipeline_workers, Some(8.0));
+        assert_eq!(s.upscaler_quality.as_deref(), Some("balanced"));
+        assert!(s.dred_always_on);
+        let bare: LaunchSettings = serde_json::from_value(serde_json::json!({ "telemetry": false })).unwrap();
+        assert_eq!(bare, LaunchSettings::default());
+    }
+
+    #[test]
+    fn launch_outcome_is_the_status_plus_warnings_and_sent_env() {
+        let out = LaunchOutcome {
+            status: Launcher::default().status(),
+            warnings: vec!["XeSS has no Runtime support yet".into()],
+            sent_env: vec![("NOHITCH_TELEMETRY".into(), "1".into())],
+        };
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v["running"], serde_json::Value::Bool(false));
+        assert_eq!(v["pid"], serde_json::Value::Null);
+        assert_eq!(v["warnings"][0], "XeSS has no Runtime support yet");
+        assert_eq!(v["sent_env"][0][0], "NOHITCH_TELEMETRY");
+        assert_eq!(v["sent_env"][0][1], "1");
+    }
+
+    #[test]
+    fn a_failing_runtime_reports_its_real_exit_code_and_output() {
+        let state = temp_dir("fail");
+        // where.exe rejects `run <path> --execute` with exit code 2 and an error line:
+        // a stand-in Runtime that fails the way a real one can.
+        let plan = build_launch_plan(
+            &system32("where.exe"),
+            &system32("hostname.exe"),
+            &LaunchSettings { telemetry: true, ..Default::default() },
+            &state,
+        )
+        .unwrap();
+        let l = Launcher::default();
+        let started = l.start(&plan).unwrap();
+        assert!(started.pid.is_some());
+        let done = wait_exit(&l);
+        assert!(!done.running);
+        assert_eq!(done.exit_code, Some(2));
+        assert!(done.log_tail.iter().any(|line| line.contains("ERROR")), "{:?}", done.log_tail);
+    }
+
+    #[test]
+    fn only_one_runtime_at_a_time_and_stop_ends_it() {
+        let state = temp_dir("busy");
+        let plan = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l = Launcher::default();
+        let first = l.start(&plan).unwrap();
+        assert!(first.running);
+        let err = l.start(&plan).unwrap_err();
+        assert!(err.contains("already running"), "{err}");
+        let stopped = l.stop();
+        assert!(!stopped.running);
+        assert_eq!(stopped.pid, first.pid);
+        // After it ended, a new start is allowed.
+        let again = l.start(&plan).unwrap();
+        assert!(again.running);
+        l.stop();
+    }
+
+    /// Every process on the machine, read with a Toolhelp snapshot (independent of the
+    /// launcher's own tracking).
+    #[cfg(windows)]
+    mod procs {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+        };
+
+        pub struct Proc {
+            pub pid: u32,
+            pub parent: u32,
+            pub exe: String,
+        }
+
+        pub fn snapshot() -> Vec<Proc> {
+            let mut out = Vec::new();
+            // SAFETY: plain Toolhelp calls on a snapshot handle we own and close.
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if snap == INVALID_HANDLE_VALUE {
+                    return out;
+                }
+                let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+                let mut ok = Process32FirstW(snap, &mut e);
+                while ok != 0 {
+                    let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                    out.push(Proc {
+                        pid: e.th32ProcessID,
+                        parent: e.th32ParentProcessID,
+                        exe: String::from_utf16_lossy(&e.szExeFile[..len]).to_ascii_lowercase(),
+                    });
+                    ok = Process32NextW(snap, &mut e);
+                }
+                CloseHandle(snap);
+            }
+            out
+        }
+
+        pub fn alive(pid: u32, exe: &str) -> bool {
+            snapshot().iter().any(|p| p.pid == pid && p.exe == exe)
+        }
+
+        /// Kills every `exe` whose parent is one of `parents` when dropped, so a failing
+        /// test never leaves a stray process behind.
+        pub struct Reaper {
+            pub parents: Vec<u32>,
+            pub exe: &'static str,
+        }
+
+        impl Drop for Reaper {
+            fn drop(&mut self) {
+                for p in snapshot() {
+                    if p.exe == self.exe && self.parents.contains(&p.parent) {
+                        let _ = std::process::Command::new(super::system32("taskkill.exe"))
+                            .args(["/F", "/PID", &p.pid.to_string()])
+                            .output();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Polls `f` until it returns `Some` or `secs` pass.
+    #[cfg(windows)]
+    fn poll<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(v) = f() {
+                return Some(v);
+            }
+            if Instant::now() > deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_that_relaunches_itself_stays_tracked_and_stop_ends_the_whole_tree() {
+        let state = temp_dir("relaunch");
+        // Stand-in for a Runtime that relaunches itself (XLaunchNewGame): the tracked
+        // child starts a successor process and exits at once.
+        let plan = LaunchPlan {
+            program: system32("cmd.exe"),
+            args: ["/c", "start", "", "/b", "ping", "-n", "30", "127.0.0.1"].map(OsString::from).to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l = Launcher::default();
+        let first = l.start(&plan).unwrap();
+        let child = first.pid.unwrap();
+        let mut reaper = procs::Reaper { parents: vec![child], exe: "ping.exe" };
+
+        let successor = poll(10, || {
+            procs::snapshot().into_iter().find(|p| p.parent == child && p.exe == "ping.exe").map(|p| p.pid)
+        })
+        .expect("the stand-in never started its successor");
+        assert!(poll(10, || (!procs::alive(child, "cmd.exe")).then_some(())).is_some(), "tracked child never exited");
+        assert!(procs::alive(successor, "ping.exe"));
+
+        // (a) While the successor lives, the Runtime is still running.
+        let s = l.status();
+        assert!(s.running, "status lost the relaunched Runtime: {s:?}");
+        assert_eq!(s.pid, first.pid);
+
+        // (b) A second start is refused while the successor lives.
+        match l.start(&plan) {
+            Ok(second) => {
+                reaper.parents.extend(second.pid);
+                l.stop();
+                panic!("a second Runtime was started while the first one's successor was alive");
+            }
+            Err(err) => assert!(err.contains("already running"), "{err}"),
+        }
+
+        // (c) Stop ends the whole tree, successor included.
+        let stopped = l.stop();
+        assert!(!stopped.running, "{stopped:?}");
+        assert_eq!(stopped.pid, first.pid);
+        assert!(
+            poll(5, || (!procs::alive(successor, "ping.exe")).then_some(())).is_some(),
+            "the successor survived Stop"
+        );
+        assert!(!l.status().running);
+    }
+
+    /// Closing the Deck (dropping the Launcher and its job handle) leaves a running Runtime
+    /// alone; only Stop ends it.
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_deck_leaves_the_runtime_running() {
+        let state = temp_dir("deck-close");
+        let plan = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: ["-n", "30", "127.0.0.1"].map(OsString::from).to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l = Launcher::default();
+        let pid = l.start(&plan).unwrap().pid.unwrap();
+        assert!(procs::alive(pid, "ping.exe"));
+        drop(l);
+        std::thread::sleep(Duration::from_millis(500));
+        let still_alive = procs::alive(pid, "ping.exe");
+        let _ = std::process::Command::new(system32("taskkill.exe"))
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+        assert!(still_alive, "closing the Deck ended the running Runtime");
+    }
+
+    /// A uniquely named copy of PING.EXE in `dir`, standing in for nohitch-runtime.exe
+    /// (a path scan must never match some other program's ping).
+    #[cfg(windows)]
+    fn stand_in_runtime(dir: &Path, name: &str) -> PathBuf {
+        let exe = dir.join(name);
+        fs::copy(system32("PING.EXE"), &exe).unwrap();
+        exe
+    }
+
+    #[cfg(windows)]
+    fn ping_plan(exe: &Path, state: &Path) -> LaunchPlan {
+        LaunchPlan {
+            program: exe.to_path_buf(),
+            args: ["-n", "60", "127.0.0.1"].map(OsString::from).to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        }
+    }
+
+    /// The Deck is closed while the Runtime runs, then opened again (a new Launcher, as a
+    /// new Deck process has). The reopened Deck must see the Runtime, refuse a second
+    /// launch, and Stop must end it.
+    #[cfg(windows)]
+    #[test]
+    fn a_reopened_deck_finds_the_running_runtime_and_can_stop_it() {
+        let state = temp_dir("reopen");
+        let name = format!("nohitch-reattach-{}.exe", std::process::id());
+        let exe = stand_in_runtime(&state, &name);
+        let plan = ping_plan(&exe, &state);
+        let log = state.join(LAUNCH_LOG_NAME);
+
+        let first_deck = Launcher::with_runtime(exe.clone(), log.clone());
+        let pid = first_deck.start(&plan).unwrap().pid.unwrap();
+        let _reaper = procs::Reaper { parents: vec![std::process::id()], exe: Box::leak(name.to_ascii_lowercase().into_boxed_str()) };
+        drop(first_deck); // the Deck is closed
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(procs::alive(pid, &name.to_ascii_lowercase()), "the Runtime should outlive the Deck");
+
+        let reopened = Launcher::with_runtime(exe.clone(), log.clone());
+        let status = reopened.status();
+        let second = reopened.start(&plan);
+        let stopped = reopened.stop();
+        let gone = poll(5, || (!procs::alive(pid, &name.to_ascii_lowercase())).then_some(())).is_some();
+
+        assert!(status.running, "the reopened Deck says the running Runtime is not running");
+        assert_eq!(status.pid, Some(pid));
+        assert!(second.is_err(), "a second Runtime was started beside the first");
+        assert!(!stopped.running);
+        assert!(gone, "Stop in the reopened Deck left the Runtime running");
+    }
+
+    /// The Runtime installed on a network share (here this PC's own drive share, by its UNC
+    /// name): a reopened Deck must still find it, and Stop must end it. Skipped where the
+    /// default drive share is not available.
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_on_a_network_path_is_found_after_reopen() {
+        let state = temp_dir("unc");
+        let name = format!("nohitch-unc-{}.exe", std::process::id());
+        let local = stand_in_runtime(&state, &name);
+        let text = local.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        let (drive, rest) = text.split_at(1);
+        let exe = PathBuf::from(format!(r"\\localhost\{drive}${}", &rest[1..]));
+        if !exe.is_file() {
+            eprintln!("skipped: {} is not reachable (no default drive share)", exe.display());
+            return;
+        }
+        let plan = ping_plan(&exe, &state);
+        let log = state.join(LAUNCH_LOG_NAME);
+
+        let first_deck = Launcher::with_runtime(exe.clone(), log.clone());
+        let pid = first_deck.start(&plan).unwrap().pid.unwrap();
+        let _reaper = procs::Reaper { parents: vec![std::process::id()], exe: Box::leak(name.to_ascii_lowercase().into_boxed_str()) };
+        drop(first_deck);
+        std::thread::sleep(Duration::from_millis(300));
+
+        let reopened = Launcher::with_runtime(exe.clone(), log.clone());
+        let status = reopened.status();
+        let stopped = reopened.stop();
+        let gone = poll(5, || (!procs::alive(pid, &name.to_ascii_lowercase())).then_some(())).is_some();
+
+        assert!(status.running, "the reopened Deck does not see a Runtime on a network path");
+        assert!(!stopped.running);
+        assert!(gone, "Stop left the Runtime on a network path running");
+    }
+
+    /// A program with the Runtime's file name but in another folder is not the Runtime:
+    /// it is never adopted, so Stop can never end it.
+    #[cfg(windows)]
+    #[test]
+    fn a_same_named_program_elsewhere_is_left_alone() {
+        let ours = temp_dir("ours");
+        let theirs = temp_dir("theirs");
+        let name = format!("nohitch-namesake-{}.exe", std::process::id());
+        let our_exe = stand_in_runtime(&ours, &name);
+        let their_exe = stand_in_runtime(&theirs, &name);
+        let mut stranger = Command::new(&their_exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let deck = Launcher::with_runtime(our_exe, ours.join(LAUNCH_LOG_NAME));
+        let status = deck.status();
+        deck.stop();
+        let stranger_alive = stranger.try_wait().unwrap().is_none();
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+
+        assert!(!status.running, "a program in another folder was taken for the Runtime");
+        assert!(stranger_alive, "Stop ended a program that is not the Runtime");
+    }
+
+    #[test]
+    fn log_tail_strips_terminal_colour_codes() {
+        let state = temp_dir("ansi");
+        let log = state.join(LAUNCH_LOG_NAME);
+        fs::write(
+            &log,
+            "\x1b[2m2026-12-11T09:47:01Z\x1b[0m \x1b[33m WARN\x1b[0m hook: none\nError: no table for this build\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_log_tail(&log),
+            vec!["2026-12-11T09:47:01Z  WARN hook: none".to_string(), "Error: no table for this build".to_string()]
+        );
+    }
+
+    #[test]
+    fn status_before_any_launch_is_empty() {
+        let s = Launcher::default().status();
+        assert!(!s.running);
+        assert_eq!(s.pid, None);
+        assert!(s.log_tail.is_empty());
+    }
+}
