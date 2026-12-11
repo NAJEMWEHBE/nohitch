@@ -259,3 +259,51 @@ test('real CLI --state-dir --out --json exits 0 and writes a clean bundle', () =
   const bad = spawnSync(process.execPath, [SCRIPT, '--bogus'], { encoding: 'utf8' });
   assert.equal(bad.status, 2);
 });
+
+test('hostname and username next to an underscore are redacted; placeholders stay intact', () => {
+  for (const text of [`${HOST}_dump.log`, `pc_${HOST}`, `x_${USER}`, `${USER}_notes.txt`]) {
+    const out = scrubText(text, { identities: IDS });
+    assert.equal(out.includes(HOST), false, out);
+    assert.equal(out.includes(USER), false, out);
+  }
+  // Running the scrub again leaves the placeholders alone.
+  const once = scrubText(`${HOST}_dump.log by ${USER}`, { identities: IDS });
+  assert.equal(scrubText(once, { identities: IDS }), once);
+});
+
+test('the e-mail rule is linear on long runs of local-part characters and still finds e-mails', () => {
+  // Quadratic before the fix: 40,000 characters took about 0.5 s, so 200,000 took over 10 s.
+  const run = 'a'.repeat(200_000);
+  const t0 = performance.now();
+  scrubText(run, { identities: { usernames: [], hostnames: [] } });
+  const ms = performance.now() - t0;
+  assert.ok(ms < 2000, `scrub of a 200,000-char run took ${Math.round(ms)} ms`);
+  const withMail = scrubText(`${'b'.repeat(50)} and ${EMAIL} done`, { identities: { usernames: [], hostnames: [] } });
+  assert.equal(withMail.includes(EMAIL), false);
+  assert.equal(scrubText(`x.${EMAIL}`, { identities: { usernames: [], hostnames: [] } }).includes(EMAIL), false);
+});
+
+test('a short write is finished, never left as a truncated bundle', () => {
+  const out = path.join(tmpDir('short-write'), 'diag.json');
+  const bundle = collectDiagnosticBundle({ stateDir: tmpDir('short-state'), identities: IDS, now: new Date(0) });
+  const realWrite = fs.writeSync;
+  let calls = 0;
+  // Each call writes at most 7 bytes, as a nearly full disk can.
+  fs.writeSync = (fd, data, ...rest) => {
+    calls += 1;
+    if (typeof data === 'string') {
+      const buf = Buffer.from(data, rest[1] ?? 'utf8');
+      return realWrite(fd, buf, 0, Math.min(7, buf.length));
+    }
+    const [offset = 0, length = data.length - offset] = rest;
+    return realWrite(fd, data, offset, Math.min(7, length));
+  };
+  try {
+    writeDiagnosticBundle(bundle, out);
+  } finally {
+    fs.writeSync = realWrite;
+  }
+  assert.ok(calls > 1);
+  const parsed = JSON.parse(fs.readFileSync(out, 'utf8'));
+  assert.ok(verifyBundle(parsed));
+});
