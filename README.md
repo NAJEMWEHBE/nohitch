@@ -89,6 +89,15 @@ It is drawn last, after the upscaler and after frame generation, so it shows in 
 
 The Control Deck sends the first three. The F9 memory panel is separate and stays as it was.
 
+### Sampler mip bias and anisotropy switches
+
+When DLSS or FSR renders below output resolution, the Runtime applies the recommended negative mip LOD bias (`log2(render/output) - 1.0`) as a floor on wrap- and mirror-addressed mipmapped linear/anisotropic host heap samplers (leaving clamp/border/mirror-once UI, post-process, LUT, and cubemap samplers untouched). Two optional environment variables control this for A/B testing (read once at launch):
+
+| Variable | Values (default first) |
+|---|---|
+| `LARP_SAMPLER_MIP_BIAS` | `auto` (apply `log2(render/output) - 1.0` floor when upscaling on wrap/mirror samplers), `off` (leave title sampler bias untouched), or a float in `-16.0`..`15.99` |
+| `LARP_ANISOTROPY` | `auto` (preserve the title's filter and `MaxAnisotropy`), or an integer `2`..`16` floor for eligible mipmapped linear/anisotropic samplers |
+
 ---
 
 ## What the Code Does

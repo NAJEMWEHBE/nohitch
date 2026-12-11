@@ -11,6 +11,7 @@ import {
 } from './setupSheet';
 import type { HardwareVendor, UpscalerMode } from './telemetry';
 import type { HostProbeReport } from '../services/tauriBridge';
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
 
 export const QUICK_GUIDE_SEEN_KEY = 'nohitch.quick-guide.seen.v1';
 export const QUICK_GUIDE_TITLE_EXE_KEY = 'nohitch.titleExe';
@@ -75,14 +76,24 @@ const UPSCALER_LABELS: Record<UpscalerMode, string> = {
 };
 
 /** Maps internal upscaler ids (`dlss_sr`, `fsr`, etc.) to plain human-readable labels. */
-export function formatUpscalerLabel(mode: UpscalerMode | string): string {
+export function formatUpscalerLabel(mode: UpscalerMode | string, t: TranslateFn = defaultTranslate): string {
+  if (mode === 'native') return t('quickGuide.upscaler.native');
+  if (mode === 'dlss_sr') return t('quickGuide.upscaler.dlss_sr');
+  if (mode === 'dlss_rr') return t('quickGuide.upscaler.dlss_rr');
+  if (mode === 'fsr') return t('quickGuide.upscaler.fsr');
+  if (mode === 'xess') return t('quickGuide.upscaler.xess');
+  if (mode === 'unknown') return t('quickGuide.upscaler.unknown');
   return Object.hasOwn(UPSCALER_LABELS, mode) ? UPSCALER_LABELS[mode as UpscalerMode] : mode;
 }
 
 /** Formats a setup-sheet row value for Card 2 without ever showing raw internal ids. */
-export function formatQuickGuideRowValue(row: SheetRow, which: 'now' | 'recommended'): string {
+export function formatQuickGuideRowValue(
+  row: SheetRow,
+  which: 'now' | 'recommended',
+  t: TranslateFn = defaultTranslate
+): string {
   if (row.id === 'upscaler') {
-    return formatUpscalerLabel(which === 'now' ? row.nowValue : row.recValue);
+    return formatUpscalerLabel(which === 'now' ? row.nowValue : row.recValue, t);
   }
   return which === 'now' ? row.now : row.recommended;
 }
@@ -211,16 +222,117 @@ export const QUICK_GUIDE_FIXES: readonly QuickGuideFix[] = [
   },
 ];
 
+export function getQuickGuideSteps(t: TranslateFn = defaultTranslate): QuickGuideStep[] {
+  return [
+    {
+      id: 'folder',
+      stepNumber: 1,
+      title: t('quickGuide.step.folder.title'),
+      headline: t('quickGuide.step.folder.headline'),
+      summary: t('quickGuide.step.folder.summary'),
+      bullets: [
+        t('quickGuide.step.folder.bullet1'),
+        t('quickGuide.step.folder.bullet2'),
+        t('quickGuide.step.folder.bullet3'),
+      ],
+    },
+    {
+      id: 'gpu',
+      stepNumber: 2,
+      title: t('quickGuide.step.gpu.title'),
+      headline: t('quickGuide.step.gpu.headline'),
+      summary: t('quickGuide.step.gpu.summary'),
+      bullets: [
+        t('quickGuide.step.gpu.bullet1'),
+        t('quickGuide.step.gpu.bullet2'),
+        t('quickGuide.step.gpu.bullet3'),
+      ],
+    },
+    {
+      id: 'title',
+      stepNumber: 3,
+      title: t('quickGuide.step.title.title'),
+      headline: t('quickGuide.step.title.headline'),
+      summary: t('quickGuide.step.title.summary'),
+      bullets: [
+        t('quickGuide.step.title.bullet1'),
+        t('quickGuide.step.title.bullet2'),
+        t('quickGuide.step.title.bullet3'),
+      ],
+    },
+    {
+      id: 'preflight',
+      stepNumber: 4,
+      title: t('quickGuide.step.preflight.title'),
+      headline: t('quickGuide.step.preflight.headline'),
+      summary: t('quickGuide.step.preflight.summary'),
+      bullets: [
+        t('quickGuide.step.preflight.bullet1'),
+        t('quickGuide.step.preflight.bullet2'),
+        t('quickGuide.step.preflight.bullet3'),
+      ],
+    },
+    {
+      id: 'modes',
+      stepNumber: 5,
+      title: t('quickGuide.step.modes.title'),
+      headline: t('quickGuide.step.modes.headline'),
+      summary: t('quickGuide.step.modes.summary'),
+      bullets: [
+        t('quickGuide.step.modes.bullet1'),
+        t('quickGuide.step.modes.bullet2'),
+        t('quickGuide.step.modes.bullet3'),
+      ],
+    },
+  ];
+}
+
+export function getQuickGuideFixes(t: TranslateFn = defaultTranslate): QuickGuideFix[] {
+  return [
+    {
+      id: 'smartscreen',
+      title: t('quickGuide.fix.smartscreen.title'),
+      symptom: t('quickGuide.fix.smartscreen.symptom'),
+      fix: t('quickGuide.fix.smartscreen.fix'),
+    },
+    {
+      id: 'folder-access',
+      title: t('quickGuide.fix.folder-access.title'),
+      symptom: t('quickGuide.fix.folder-access.symptom'),
+      fix: t('quickGuide.fix.folder-access.fix'),
+    },
+    {
+      id: 'vcruntime',
+      title: t('quickGuide.fix.vcruntime.title'),
+      symptom: t('quickGuide.fix.vcruntime.symptom'),
+      fix: t('quickGuide.fix.vcruntime.fix'),
+    },
+    {
+      id: 'blocked-zip',
+      title: t('quickGuide.fix.blocked-zip.title'),
+      symptom: t('quickGuide.fix.blocked-zip.symptom'),
+      fix: t('quickGuide.fix.blocked-zip.fix'),
+    },
+    {
+      id: 'overlay-conflicts',
+      title: t('quickGuide.fix.overlay-conflicts.title'),
+      symptom: t('quickGuide.fix.overlay-conflicts.symptom'),
+      fix: t('quickGuide.fix.overlay-conflicts.fix'),
+    },
+  ];
+}
+
 export function assessFolderStatus(
-  probe: Pick<HostProbeReport, 'install_dir' | 'install_dir_safe' | 'install_dir_warning'> | null
+  probe: Pick<HostProbeReport, 'install_dir' | 'install_dir_safe' | 'install_dir_warning'> | null,
+  t: TranslateFn = defaultTranslate,
+  tBackend: (raw: string) => string = (raw) => raw
 ): FolderStatusView {
   if (!probe) {
     return {
       state: 'preview',
       path: null,
-      headline: 'Live folder check runs in the desktop app',
-      detail:
-        'Click Check my folder in the Windows desktop app to verify that NoHitch sits outside OneDrive, Program Files, and Windows system folders.',
+      headline: t('quickGuide.folder.previewHeadline'),
+      detail: t('quickGuide.folder.previewDetail'),
     };
   }
   const path = probe.install_dir?.trim() || null;
@@ -228,37 +340,46 @@ export function assessFolderStatus(
     return {
       state: 'safe',
       path,
-      headline: 'Safe local folder confirmed',
+      headline: t('quickGuide.folder.safeHeadline'),
       detail: path
-        ? `Running from ${path}, outside OneDrive and Program Files.`
-        : 'Install folder is outside OneDrive and Program Files.',
+        ? t('quickGuide.folder.safeDetailPath', { path })
+        : t('quickGuide.folder.safeDetailGeneric'),
     };
   }
   return {
     state: 'warning',
     path,
-    headline: 'Move NoHitch to a plain local folder',
-    detail:
-      probe.install_dir_warning ??
-      'Move NoHitch out of cloud-synced or protected system folders into C:\\Games\\NoHitch.',
+    headline: t('quickGuide.folder.warningHeadline'),
+    detail: probe.install_dir_warning
+      ? tBackend(probe.install_dir_warning)
+      : t('quickGuide.folder.warningDetailDefault'),
   };
 }
 
-export function formatHardwareSnapshot(probe: HostProbeReport): {
+export function formatHardwareSnapshot(
+  probe: HostProbeReport,
+  t: TranslateFn = defaultTranslate
+): {
   gpu: string;
   vram: string;
   ram: string;
   display: string;
 } {
-  const gpu = probe.adapter_name?.trim() || 'GPU not reported';
+  const gpu = probe.adapter_name?.trim() || t('quickGuide.gpu.notReported');
   const vram =
     probe.dedicated_vram_mb > 0
-      ? `${(probe.dedicated_vram_mb / 1024).toFixed(probe.dedicated_vram_mb % 1024 === 0 ? 0 : 1)} GB VRAM`
-      : 'VRAM unknown';
+      ? t('quickGuide.gpu.vramValue', {
+          gb: (probe.dedicated_vram_mb / 1024).toFixed(probe.dedicated_vram_mb % 1024 === 0 ? 0 : 1),
+        })
+      : t('quickGuide.gpu.vramUnknown');
   const ram =
-    probe.total_ram_mb > 0 ? `${Math.round(probe.total_ram_mb / 1024)} GB RAM` : 'RAM unknown';
+    probe.total_ram_mb > 0
+      ? t('quickGuide.gpu.ramValue', { gb: Math.round(probe.total_ram_mb / 1024) })
+      : t('quickGuide.gpu.ramUnknown');
   const display =
-    probe.display_refresh_hz > 0 ? `${Math.round(probe.display_refresh_hz)} Hz display` : 'Refresh unknown';
+    probe.display_refresh_hz > 0
+      ? t('quickGuide.gpu.displayValue', { hz: Math.round(probe.display_refresh_hz) })
+      : t('quickGuide.gpu.displayUnknown');
   return { gpu, vram, ram, display };
 }
 
@@ -273,10 +394,11 @@ export function computeQuickGuideRecommendation(
   current: SettingsState,
   touched: readonly LaunchSettingId[],
   vendor: HardwareVendor,
-  nvidiaFrameGenFiles = false
+  nvidiaFrameGenFiles = false,
+  t: TranslateFn = defaultTranslate
 ): QuickGuideRecommendationBundle {
-  const rec = recommendForHost(probe, { bias: 'balanced', vrr: 'unsure', nvidiaFrameGenFiles });
-  const rows = buildSetupSheet(current, rec, touched, vendor);
+  const rec = recommendForHost(probe, { bias: 'balanced', vrr: 'unsure', nvidiaFrameGenFiles, t });
+  const rows = buildSetupSheet(current, rec, touched, vendor, t);
   const vrrMatters = vrrChangesTarget(probe, 'balanced');
   const vrrAnswered = !vrrMatters;
   const ticked = defaultTicks(rows, { vrrAnswered });
@@ -286,8 +408,8 @@ export function computeQuickGuideRecommendation(
     .map((r) => ({
       id: r.id,
       label: r.label,
-      now: formatQuickGuideRowValue(r, 'now'),
-      recommended: formatQuickGuideRowValue(r, 'recommended'),
+      now: formatQuickGuideRowValue(r, 'now', t),
+      recommended: formatQuickGuideRowValue(r, 'recommended', t),
       userSet: r.userSet,
     }));
   const targetFpsWaitingOnVrr =
@@ -302,6 +424,6 @@ export function computeQuickGuideRecommendation(
     vrrMatters,
     targetFpsWaitingOnVrr,
     allRowsMatch,
-    apply: () => applyTicked(current, rec, ticked, touched, vendor),
+    apply: () => applyTicked(current, rec, ticked, touched, vendor, t),
   };
 }
