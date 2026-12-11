@@ -227,23 +227,118 @@ fn quad_report(frames: f64) {
     );
 }
 
-/// Global hit/miss counts for the per-pipeline bind cache (`State::bind`).
-static BIND_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
-static BIND_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+/// Cache-line-aligned atomic counter so concurrent flushes across recording
+/// threads never false-share adjacent hit/miss totals.
+#[repr(align(64))]
+struct AlignedAtomicU64(AtomicU64);
 
-/// Parses `LARP_BIND_CACHE`: enabled by default, disabled on `"0"`.
-fn parse_bind_cache_env(value: Option<&str>) -> bool {
-    !matches!(value.map(str::trim), Some("0"))
+impl AlignedAtomicU64 {
+    const fn new(v: u64) -> Self {
+        Self(AtomicU64::new(v))
+    }
+
+    fn load(&self, order: Ordering) -> u64 {
+        self.0.load(order)
+    }
+
+    fn fetch_add(&self, val: u64, order: Ordering) -> u64 {
+        self.0.fetch_add(val, order)
+    }
 }
 
-/// Whether the per-pipeline bind cache fast path is enabled (`LARP_BIND_CACHE=0`
-/// disables it for A/B comparison).
+/// Global hit/miss totals for the per-pipeline bind cache (`State::bind`),
+/// flushed in batches from thread-local counters only when diagnostics or
+/// `LARP_CARD_TIMES` reporting is active.
+static BIND_CACHE_HITS: AlignedAtomicU64 = AlignedAtomicU64::new(0);
+static BIND_CACHE_MISSES: AlignedAtomicU64 = AlignedAtomicU64::new(0);
+
+/// Number of bind-cache outcomes a recording thread accumulates locally before
+/// flushing to [`BIND_CACHE_HITS`] / [`BIND_CACHE_MISSES`], matching
+/// `crate::tablefill::add`.
+const BIND_CACHE_BATCH: u32 = 256;
+
+struct BindCacheLocal {
+    hits: std::cell::Cell<u64>,
+    misses: std::cell::Cell<u64>,
+    adds: std::cell::Cell<u32>,
+}
+
+impl BindCacheLocal {
+    const fn new() -> Self {
+        Self {
+            hits: std::cell::Cell::new(0),
+            misses: std::cell::Cell::new(0),
+            adds: std::cell::Cell::new(0),
+        }
+    }
+
+    fn flush(&self) {
+        self.adds.set(0);
+        let hits = self.hits.replace(0);
+        if hits != 0 {
+            BIND_CACHE_HITS.fetch_add(hits, Ordering::Relaxed);
+        }
+        let misses = self.misses.replace(0);
+        if misses != 0 {
+            BIND_CACHE_MISSES.fetch_add(misses, Ordering::Relaxed);
+        }
+    }
+
+    fn record(&self, hit: bool) {
+        if hit {
+            self.hits.set(self.hits.get() + 1);
+        } else {
+            self.misses.set(self.misses.get() + 1);
+        }
+        let adds = self.adds.get() + 1;
+        if adds >= BIND_CACHE_BATCH {
+            self.flush();
+        } else {
+            self.adds.set(adds);
+        }
+    }
+}
+
+thread_local! {
+    static BIND_CACHE_LOCAL: BindCacheLocal = const { BindCacheLocal::new() };
+}
+
+/// Whether bind-cache hit/miss counts are being reported (`diagnostics`
+/// feature or `LARP_CARD_TIMES`).
+#[inline(always)]
+fn bind_cache_counting_enabled() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times()
+}
+
+fn record_bind_cache_outcome(hit: bool, counting: bool) {
+    if !counting {
+        return;
+    }
+    BIND_CACHE_LOCAL.with(|local| local.record(hit));
+}
+
+#[cfg(test)]
+fn flush_bind_cache_local() {
+    BIND_CACHE_LOCAL.with(BindCacheLocal::flush);
+}
+
+/// Parses `LARP_BIND_CACHE`: disabled by default; only `"1"`, `"true"`, or
+/// `"on"` (case-insensitive, trimmed) enables it.
+fn parse_bind_cache_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+    })
+}
+
+/// Whether the per-pipeline bind cache fast path is enabled (default off;
+/// `LARP_BIND_CACHE=1` opts in for A/B comparison).
 fn bind_cache_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         let on = parse_bind_cache_env(std::env::var("LARP_BIND_CACHE").ok().as_deref());
-        if !on {
-            tracing::info!("draw bind cache: disabled via LARP_BIND_CACHE=0");
+        if on {
+            tracing::info!("draw bind cache: enabled via LARP_BIND_CACHE");
         }
         on
     })
@@ -353,6 +448,61 @@ impl BindCache {
     }
 }
 
+/// Builds a [`BindKey`] from the current bind state and invalidation counters.
+fn make_bind_key(seen: &Seen, heaps: [usize; 2], list: &HostList, pso: usize, root: usize, list_id: u64) -> BindKey {
+    BindKey {
+        pso,
+        root,
+        list_id,
+        heaps,
+        moved: crate::descriptor::stage::moved(),
+        buffers: seen.buffers_emptied,
+        textures: seen.textures_emptied,
+        objects: seen.objects_emptied,
+        seq: crate::descriptor::stage::seq(),
+        persistent_writes: crate::tablefill::persistent_writes(),
+        gpu_writes: list.gpu_write_epoch(),
+    }
+}
+
+/// Checks `cache` for a bind-cache hit on `State::bind`, accounting hits/misses
+/// only when the cache is enabled and reporting is active, and invalidating on
+/// miss. Disabled mode performs zero atomic or counter work.
+fn check_bind_cache(
+    cache: &mut BindCache,
+    cache_enabled: bool,
+    host_matches: bool,
+    list_id: u64,
+    build_key: impl FnOnce() -> BindKey,
+) -> bool {
+    if !cache_enabled {
+        if cache.valid {
+            cache.invalidate();
+        }
+        return false;
+    }
+    check_bind_cache_enabled(cache, bind_cache_counting_enabled(), host_matches, list_id, build_key)
+}
+
+fn check_bind_cache_enabled(
+    cache: &mut BindCache,
+    counting: bool,
+    host_matches: bool,
+    list_id: u64,
+    build_key: impl FnOnce() -> BindKey,
+) -> bool {
+    if cache.valid && host_matches && cache.list_id == list_id {
+        let key = build_key();
+        if cache.matches(key) {
+            record_bind_cache_outcome(true, counting);
+            return true;
+        }
+    }
+    record_bind_cache_outcome(false, counting);
+    cache.invalidate();
+    false
+}
+
 /// Strategy used by [`root_view`] for a non-null root CBV.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootCbvKind {
@@ -373,78 +523,6 @@ fn classify_root_cbv(gpu: u64, owned: bool) -> RootCbvKind {
 
 fn root_cbv_is_steady(kind: RootCbvKind) -> bool {
     !matches!(kind, RootCbvKind::CardSnapshot)
-}
-
-/// Computes the bitmask of root parameter slots consumed across every stage of
-/// `p`, or `None` if `p` must not use the bind cache fast path (stages that
-/// store to buffers or images, walk title memory or ray-tracing structures,
-/// read mutable non-root host words, or consume any root slot `>= 64`).
-fn consumed_root_mask(p: &HostPipeline) -> Option<u64> {
-    use larp_shader::emit::{
-        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_VIEW_BIAS, sites,
-    };
-    let add_slot = |mask: &mut u64, slot: u8| -> Option<()> {
-        if slot >= 64 {
-            return None;
-        }
-        *mask |= 1u64 << slot;
-        Some(())
-    };
-    let mut mask = 0u64;
-    for stage in &p.stages {
-        let t = stage.translated();
-        let plan = &stage.plan;
-        if plan.memory
-            || plan.structures
-            || stage.heap_structures
-            || stage.walks_listed
-            || t.stores
-            || t.stores_images
-        {
-            return None;
-        }
-        if plan.lists {
-            for table_plan in &plan.tables {
-                add_slot(&mut mask, table_plan.slot)?;
-                for index in &table_plan.indexed {
-                    add_slot(&mut mask, index.constant_slot)?;
-                }
-            }
-        } else {
-            for u in &plan.table_used {
-                add_slot(&mut mask, u.slot)?;
-            }
-        }
-        if stage.user_data.is_some() {
-            for u in &t.host.user_data {
-                match u.root {
-                    RootType::Other(USER_VIEW_BIAS) => add_slot(&mut mask, u.slot)?,
-                    RootType::Other(USER_GROUP_BASE) => {}
-                    RootType::Other(_) => return None,
-                    _ => add_slot(&mut mask, u.slot)?,
-                }
-            }
-        }
-        for &(slot, _) in &stage.root_cbvs {
-            add_slot(&mut mask, slot)?;
-        }
-        for &(slot, _) in &stage.root_srvs {
-            if slot == SLOT_TABLES || slot == SLOT_STRIDES || slot == SLOT_SHIFTS {
-                continue;
-            }
-            if slot == SLOT_MEMORY || sites::is_rtas_slot(slot) {
-                return None;
-            }
-            add_slot(&mut mask, slot)?;
-        }
-        for &(slot, _) in &stage.root_uavs {
-            if crate::rt::is_positions_slot(slot) || slot == sites::SLOT_RT_COUNTS || slot == SLOT_FAULTS {
-                return None;
-            }
-            add_slot(&mut mask, slot)?;
-        }
-    }
-    Some(mask)
 }
 
 /// Computes `(hits_per_frame, misses_per_frame, hit_rate_pct)` since the last
@@ -1987,6 +2065,39 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
+/// Resolves a non-null root CBV's host GPU address by classification,
+/// updating `steady` when the draw-time card-constants snapshot path is taken.
+fn resolve_root_cbv(
+    gpu: u64,
+    owned: bool,
+    steady: &mut bool,
+    refresh: impl FnOnce(),
+    card_snapshot: impl FnOnce() -> Option<u64>,
+    refused_constants: impl FnOnce(),
+    scratch_fill: impl FnOnce() -> Option<u64>,
+) -> Option<u64> {
+    let kind = classify_root_cbv(gpu, owned);
+    match kind {
+        RootCbvKind::Direct => {
+            refresh();
+            return Some(gpu);
+        }
+        // Memory the GPU owns: from its host copy, on the card where the list
+        // stands. The snapshot is taken at draw time, so the draw is not steady
+        // for `BindCache`.
+        RootCbvKind::CardSnapshot => {
+            refresh();
+            if let Some(snap_gpu) = card_snapshot() {
+                *steady &= root_cbv_is_steady(kind);
+                return Some(snap_gpu);
+            }
+            refused_constants();
+        }
+        RootCbvKind::ScratchFill => {}
+    }
+    scratch_fill()
+}
+
 fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64, steady: &mut bool) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
@@ -1998,29 +2109,23 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64, steady: 
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
-    let kind = classify_root_cbv(gpu, shadow.owned());
-    match kind {
-        RootCbvKind::Direct => {
-            shadow.refresh(list, address, len, ask);
-            return Some(gpu);
-        }
-        // Memory the GPU owns: from its host copy, on the card where the list
-        // stands. The snapshot is taken at draw time, so the draw is not steady
-        // for `BindCache`.
-        RootCbvKind::CardSnapshot => {
-            shadow.refresh(list, address, len, ask);
-            if let Some(gpu) = list.card_constants(&shadow, address, len) {
-                *steady &= root_cbv_is_steady(kind);
-                crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
-                return Some(gpu);
-            }
-            crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
-        }
-        RootCbvKind::ScratchFill => {}
-    }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
-    Some(gpu)
+    resolve_root_cbv(
+        gpu,
+        shadow.owned(),
+        steady,
+        || shadow.refresh(list, address, len, ask),
+        || {
+            let gpu = list.card_constants(&shadow, address, len)?;
+            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            Some(gpu)
+        },
+        || crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize),
+        || {
+            let (gpu, to) = list.scratch(len)?;
+            list.defer_fill(to, address as *const u8, len as usize, crate::host::StepFrom::FillRoot);
+            Some(gpu)
+        },
+    )
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -3157,19 +3262,7 @@ impl State {
     }
 
     fn bind_key(&self, list: &HostList, pso: usize, root: usize, list_id: u64) -> BindKey {
-        BindKey {
-            pso,
-            root,
-            list_id,
-            heaps: self.heaps,
-            moved: crate::descriptor::stage::moved(),
-            buffers: self.seen.buffers_emptied,
-            textures: self.seen.textures_emptied,
-            objects: self.seen.objects_emptied,
-            seq: crate::descriptor::stage::seq(),
-            persistent_writes: crate::tablefill::persistent_writes(),
-            gpu_writes: list.gpu_write_epoch(),
-        }
+        make_bind_key(&self.seen, self.heaps, list, pso, root, list_id)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -3195,31 +3288,29 @@ impl State {
         let idx = usize::from(compute);
         let pso = p.pso.as_raw() as usize;
         let root = p.root.as_raw() as usize;
-        let list_id = list.id();
-        #[cfg(feature = "diagnostics")]
-        let diagnostics_bypass =
-            crate::heapfeed::check_on() || crate::pickwatch::wanted().is_some() || crate::shows::stale_any();
-        #[cfg(not(feature = "diagnostics"))]
-        let diagnostics_bypass = false;
-        let cache_enabled = bind_cache_enabled() && !diagnostics_bypass;
-        if cache_enabled
-            && self.bind_cache[idx].valid
-            && self.host_pipeline == pso
-            && self.host_roots[idx] == root
-            && self.host_heaps == self.heaps
-            && self.bind_cache[idx].list_id == list_id
-        {
-            self.seen.refreshes_now(list);
-            self.seen.textures_now(list);
-            self.seen.objects_now();
-            let key = self.bind_key(list, pso, root, list_id);
-            if self.bind_cache[idx].matches(key) {
-                BIND_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-                return true;
+        let cache_enabled = bind_cache_enabled() && {
+            #[cfg(feature = "diagnostics")]
+            {
+                !(crate::heapfeed::check_on() || crate::pickwatch::wanted().is_some() || crate::shows::stale_any())
             }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                true
+            }
+        };
+        let list_id = if cache_enabled { list.id() } else { 0 };
+        let host_matches =
+            self.host_pipeline == pso && self.host_roots[idx] == root && self.host_heaps == self.heaps;
+        let heaps = self.heaps;
+        let seen = &mut self.seen;
+        if check_bind_cache(&mut self.bind_cache[idx], cache_enabled, host_matches, list_id, || {
+            seen.refreshes_now(list);
+            seen.textures_now(list);
+            seen.objects_now();
+            make_bind_key(seen, heaps, list, pso, root, list_id)
+        }) {
+            return true;
         }
-        BIND_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-        self.bind_cache[idx].invalidate();
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -3263,7 +3354,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
-        let eligible_roots = if cache_enabled { consumed_root_mask(p) } else { None };
+        let eligible_roots = if cache_enabled { p.consumed_roots } else { None };
         if eligible_roots.is_some() && p.stages.iter().any(|s| s.plan.lists) {
             let live = self.live.begin();
             self.seen.begin(list, live);
@@ -7647,13 +7738,165 @@ mod tests {
     }
 
     #[test]
-    fn parse_bind_cache_env_defaults_enabled_and_disables_on_zero() {
-        assert!(parse_bind_cache_env(None));
-        assert!(parse_bind_cache_env(Some("")));
-        assert!(parse_bind_cache_env(Some("1")));
-        assert!(parse_bind_cache_env(Some("true")));
+    fn parse_bind_cache_env_defaults_disabled_and_enables_on_opt_in() {
+        assert!(!parse_bind_cache_env(None));
+        assert!(!parse_bind_cache_env(Some("")));
+        assert!(!parse_bind_cache_env(Some("   ")));
         assert!(!parse_bind_cache_env(Some("0")));
         assert!(!parse_bind_cache_env(Some(" 0 ")));
+        assert!(!parse_bind_cache_env(Some("false")));
+        assert!(!parse_bind_cache_env(Some("off")));
+        assert!(!parse_bind_cache_env(Some("bogus")));
+        assert!(parse_bind_cache_env(Some("1")));
+        assert!(parse_bind_cache_env(Some(" 1 ")));
+        assert!(parse_bind_cache_env(Some("true")));
+        assert!(parse_bind_cache_env(Some("TRUE")));
+        assert!(parse_bind_cache_env(Some("on")));
+        assert!(parse_bind_cache_env(Some(" On ")));
+    }
+
+    static BIND_CACHE_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn bind_cache_disabled_performs_zero_counter_updates() {
+        let _guard = BIND_CACHE_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_bind_cache_local();
+
+        let mut cache = BindCache::default();
+        let key = sample_key();
+        cache.store(key, 1u64 << 0);
+
+        let before_hits = BIND_CACHE_HITS.load(Ordering::Relaxed);
+        let before_misses = BIND_CACHE_MISSES.load(Ordering::Relaxed);
+        let mut key_built = false;
+        for _ in 0..(BIND_CACHE_BATCH + 44) {
+            let hit = check_bind_cache(&mut cache, false, true, key.list_id, || {
+                key_built = true;
+                key
+            });
+            assert!(!hit, "disabled bind cache must never hit");
+        }
+        flush_bind_cache_local();
+        let after_hits = BIND_CACHE_HITS.load(Ordering::Relaxed);
+        let after_misses = BIND_CACHE_MISSES.load(Ordering::Relaxed);
+        assert!(!key_built, "disabled bind cache must not build bind key");
+        assert!(!cache.valid, "disabled bind cache must invalidate stale cache entry");
+        assert_eq!(after_hits, before_hits, "disabled bind cache must not touch hit counter");
+        assert_eq!(after_misses, before_misses, "disabled bind cache must not touch miss counter");
+    }
+
+    #[test]
+    fn bind_cache_counters_respect_gating_and_batch_into_report() {
+        let _guard = BIND_CACHE_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_bind_cache_local();
+
+        let key = sample_key();
+        let mut cache = BindCache::default();
+        cache.store(key, 1u64 << 0);
+
+        // Enabled cache with reporting/counting OFF: hits and misses work, zero atomic updates.
+        let before_hits = BIND_CACHE_HITS.load(Ordering::Relaxed);
+        let before_misses = BIND_CACHE_MISSES.load(Ordering::Relaxed);
+        for _ in 0..BIND_CACHE_BATCH {
+            assert!(check_bind_cache_enabled(&mut cache, false, true, key.list_id, || key));
+        }
+        assert!(!check_bind_cache_enabled(&mut cache, false, false, key.list_id, || key));
+        flush_bind_cache_local();
+        assert_eq!(BIND_CACHE_HITS.load(Ordering::Relaxed), before_hits);
+        assert_eq!(BIND_CACHE_MISSES.load(Ordering::Relaxed), before_misses);
+
+        // Enabled cache with reporting/counting ON: outcomes stay thread-local until
+        // BIND_CACHE_BATCH is reached, then flush cleanly into globals and bind_cache_delta.
+        let seen = std::sync::Mutex::new([
+            BIND_CACHE_HITS.load(Ordering::Relaxed),
+            BIND_CACHE_MISSES.load(Ordering::Relaxed),
+        ]);
+        cache.store(key, 1u64 << 0);
+        let hits_in_batch = BIND_CACHE_BATCH - 64;
+        let misses_in_batch = 64u32;
+        for _ in 0..hits_in_batch {
+            assert!(check_bind_cache_enabled(&mut cache, true, true, key.list_id, || key));
+        }
+        assert_eq!(
+            BIND_CACHE_HITS.load(Ordering::Relaxed),
+            before_hits,
+            "outcomes below BIND_CACHE_BATCH must stay thread-local without atomic flush"
+        );
+        for _ in 0..misses_in_batch {
+            assert!(!check_bind_cache_enabled(&mut cache, true, false, key.list_id, || key));
+        }
+        assert_eq!(BIND_CACHE_HITS.load(Ordering::Relaxed) - before_hits, u64::from(hits_in_batch));
+        assert_eq!(BIND_CACHE_MISSES.load(Ordering::Relaxed) - before_misses, u64::from(misses_in_batch));
+
+        let (hits_per_frame, misses_per_frame, rate) = bind_cache_delta(&seen, 4.0);
+        assert!((hits_per_frame - f64::from(hits_in_batch) / 4.0).abs() < 1e-6);
+        assert!((misses_per_frame - f64::from(misses_in_batch) / 4.0).abs() < 1e-6);
+        assert!((rate - 75.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn root_cbv_card_snapshot_clears_steady_and_refused_falls_back_to_scratch() {
+        // Aligned direct root CBV keeps steady = true.
+        let mut steady = true;
+        let mut refreshed = false;
+        let got = resolve_root_cbv(
+            0x1000,
+            true,
+            &mut steady,
+            || refreshed = true,
+            || panic!("direct root CBV must not call card_snapshot"),
+            || panic!("direct root CBV must not call refused_constants"),
+            || panic!("direct root CBV must not call scratch_fill"),
+        );
+        assert_eq!(got, Some(0x1000));
+        assert!(refreshed);
+        assert!(steady, "aligned direct root CBV must stay steady");
+
+        // Unaligned GPU-owned root CBV taking card_constants snapshot MUST clear steady.
+        let mut steady = true;
+        let mut refreshed = false;
+        let got = resolve_root_cbv(
+            0x1010,
+            true,
+            &mut steady,
+            || refreshed = true,
+            || Some(0x9000),
+            || panic!("successful card_snapshot must not call refused_constants"),
+            || panic!("successful card_snapshot must not fall back to scratch_fill"),
+        );
+        assert_eq!(got, Some(0x9000));
+        assert!(refreshed);
+        assert!(!steady, "unaligned GPU-owned root CBV taking card_constants snapshot must mark draw unsteady");
+
+        // Unaligned GPU-owned root CBV whose card_constants returns None logs refused and falls back to scratch.
+        let mut steady = true;
+        let mut refused = false;
+        let got = resolve_root_cbv(
+            0x1010,
+            true,
+            &mut steady,
+            || {},
+            || None,
+            || refused = true,
+            || Some(0xA000),
+        );
+        assert_eq!(got, Some(0xA000));
+        assert!(refused);
+        assert!(steady, "refused card_constants fallback to scratch fill keeps steady");
+
+        // Unaligned non-owned root CBV takes scratch_fill directly and preserves existing steady flag.
+        let mut steady = false;
+        let got = resolve_root_cbv(
+            0x1010,
+            false,
+            &mut steady,
+            || panic!("scratch-fill root CBV must not call refresh"),
+            || panic!("scratch-fill root CBV must not call card_snapshot"),
+            || panic!("scratch-fill root CBV must not call refused_constants"),
+            || Some(0xB000),
+        );
+        assert_eq!(got, Some(0xB000));
+        assert!(!steady, "already-unsteady draw must stay unsteady");
     }
 
     #[test]

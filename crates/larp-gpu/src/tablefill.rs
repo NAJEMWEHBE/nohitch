@@ -28,7 +28,10 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -265,7 +268,7 @@ pub(crate) fn writes(i: u32) -> u64 {
 
 /// Total count of writes across all persistent descriptor tables so far.
 pub(crate) fn persistent_writes() -> u64 {
-    PERSISTENT_WRITES.load(Relaxed)
+    PERSISTENT_WRITES.load(Acquire)
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
@@ -283,7 +286,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
             p.writes[t.index as usize].fetch_add(1, Relaxed);
-            PERSISTENT_WRITES.fetch_add(1, Relaxed);
+            PERSISTENT_WRITES.fetch_add(1, Release);
         }
     }
 }

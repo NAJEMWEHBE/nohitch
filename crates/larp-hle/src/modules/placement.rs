@@ -216,6 +216,11 @@ fn better() -> Option<u64> {
 /// `larp-late-wait`, `larp-value-wait`) onto a secondary-only mask.
 const MIN_SPLIT_SECONDARY_CORES: u32 = 4;
 
+/// Minimum fast logical processors required before binding title threads to
+/// the better-core subset (avoids pinning title, layer, and frame threads onto
+/// a single logical processor under tight process affinity).
+const MIN_TITLE_CORES: u32 = 2;
+
 /// Processor masks for title threads, background layer service threads, and
 /// latency-critical layer frame threads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,16 +272,16 @@ fn parse_mode(value: Option<&str>) -> Mode {
 /// from `mode`, the host's better-core mask `better`, and the process's
 /// allowed processor mask `allowed`.
 ///
-/// Returns `None` when `mode` does not bind threads or when the process's
-/// allowed cores are all alike (`better & allowed` is empty or equals
-/// `allowed`).
+/// Returns `None` when `mode` does not bind threads, when the process's
+/// allowed cores are all alike (`better & allowed` equals `allowed`), or when
+/// `better & allowed` has fewer than [`MIN_TITLE_CORES`] logical processors.
 fn choose_masks(mode: Mode, better: u64, allowed: u64) -> Option<PlacementMasks> {
     if !matches!(mode, Mode::Fast | Mode::FastShared) {
         return None;
     }
     // (Inside what the process was started with.)
     let title_mask = better & allowed;
-    if title_mask == 0 || title_mask == allowed {
+    if title_mask.count_ones() < MIN_TITLE_CORES || title_mask == allowed {
         return None;
     }
     let secondary_mask = allowed & !title_mask;
@@ -361,7 +366,8 @@ fn chosen(mode: Mode) -> Option<PlacementMasks> {
     let Some(masks) = choose_masks(mode, better, allowed as u64) else {
         tracing::info!(
             processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
+            "thread placement: the host's cores are all alike to the process or fewer than {MIN_TITLE_CORES} fast \
+             processors are allowed; nothing is bound"
         );
         return None;
     };
@@ -787,6 +793,27 @@ mod tests {
 
         // Process restricted exclusively to fast cores -> all allowed cores are alike -> None.
         assert_eq!(choose_masks(Mode::Fast, fast, 0x000F), None);
+    }
+
+    #[test]
+    fn choose_masks_returns_none_when_title_mask_has_fewer_than_two_lps() {
+        // Single fast logical processor under Mode::Fast or Mode::FastShared must
+        // stay unbound instead of pinning title/layer/frame threads to one LP.
+        assert_eq!(choose_masks(Mode::Fast, 0x01, 0x0F), None);
+        assert_eq!(choose_masks(Mode::Fast, 0x01, 0x1F), None);
+        assert_eq!(choose_masks(Mode::FastShared, 0x01, 0x0F), None);
+        assert_eq!(choose_masks(Mode::Fast, 0x08, 0xFF), None);
+
+        // At 2 fast logical processors, binding is allowed (split when >= 4 secondary LPs).
+        let split = choose_masks(Mode::Fast, 0x03, 0x3F).expect("2 fast + 4 secondary should bind and split");
+        assert_eq!(split.title, 0x03);
+        assert_eq!(split.layer, 0x3C);
+        assert_eq!(split.frame_mask(), 0x3F);
+
+        let unsplit = choose_masks(Mode::Fast, 0x03, 0x0F).expect("2 fast + 2 secondary should bind unsplit");
+        assert_eq!(unsplit.title, 0x03);
+        assert_eq!(unsplit.layer, 0x03);
+        assert_eq!(unsplit.frame_mask(), 0x03);
     }
 
     #[test]
