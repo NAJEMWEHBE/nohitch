@@ -359,7 +359,34 @@ fn ink_frame(panel: &Panel, look: &Look) -> Frame {
         .unwrap_or(1);
     let x = m.saturating_sub(lead);
     let grid = u32::from(panel.columns) * CELL_W;
-    let w = (x + grid - 1 + m).max(look.least_width);
+    // A glyph that stops short of its cell ("1", "l", ")") at the text's
+    // right end would leave the right side wider: pull the edge in by how
+    // far the drawn ink ends before where full-width glyphs would end.
+    let ends = |trailing: bool| {
+        panel
+            .rows
+            .iter()
+            .filter(|row| matches!(row.band, Band::Head | Band::Plain))
+            .flat_map(|row| {
+                let head = row.band == Band::Head;
+                row.spans.iter().enumerate().flat_map(move |(n, span)| {
+                    let big = if head && n == 0 { 2 } else { 1 };
+                    span.text.chars().enumerate().filter_map(move |(i, c)| {
+                        let column = u32::from(span.column) + i as u32 * big;
+                        let trail = if trailing { font::trail(c) } else { 0 };
+                        (c != ' ' && column + big <= u32::from(panel.columns))
+                            .then(|| column * CELL_W + big + (2 * (font::WIDTH - trail) as u32) * big)
+                    })
+                })
+            })
+            .max()
+    };
+    let short = match (ends(false), ends(true)) {
+        (Some(full), Some(drawn)) => full - drawn,
+        _ => 0,
+    };
+    let right = grid - 1 - short;
+    let w = (x + right + m).max(look.least_width);
     let y = match panel.rows.first() {
         Some(row) if row.band == Band::Title => 1,
         Some(row) => m.saturating_sub(ink_rows(row, look).0),
@@ -368,7 +395,7 @@ fn ink_frame(panel: &Panel, look: &Look) -> Frame {
     let rows: u32 = panel.rows.iter().map(|r| row_height(&r.band, look)).sum();
     let below = panel.rows.last().map_or(0, |row| row_height(&row.band, look) - ink_rows(row, look).1);
     let h = y + rows + m.saturating_sub(below);
-    Frame { x, y, w, h, left: x + lead, right: x + grid - 1 }
+    Frame { x, y, w, h, left: x + lead, right: x + right }
 }
 
 /// Of a row, where its text's ink starts and ends from its top before
