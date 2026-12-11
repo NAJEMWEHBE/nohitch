@@ -5,7 +5,7 @@
 # hostname.exe) in the real file dialog, checks the Deck shows exactly that path,
 # then presses Launch Runtime and waits for the Runtime's real stop state.
 #
-# Pass: the Deck shows "Runtime stopped (exit code N)" or "Runtime closed normally"
+# Pass: the Deck shows "Runtime stopped (exit code N)" or "Runtime ended (exit code 0)"
 # for the stand-in. The stand-in is not a supported title, so the Runtime is
 # expected to stop with an error; the test checks the Deck reports it.
 #
@@ -108,7 +108,7 @@ try {
   $until = (Get-Date).AddSeconds(90)
   $final = $null
   do {
-    $final = (All-Names $deck) | Where-Object { $_ -match '^Runtime (stopped|closed normally)' } | Select-Object -First 1
+    $final = (All-Names $deck) | Where-Object { $_ -match '^Runtime (stopped|ended)' } | Select-Object -First 1
     if (-not $final) { Start-Sleep -Milliseconds 500 }
   } while (-not $final -and (Get-Date) -lt $until)
   if (-not $final) { throw 'no final Runtime state shown within 90 s' }

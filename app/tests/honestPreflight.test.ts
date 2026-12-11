@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
 import { NOT_WIRED_LABEL } from '../src/contracts/launch';
-import { STOCK_PROFILES, clampProfileForHardware, type HardwareVendor } from '../src/contracts/telemetry';
+import { STOCK_PROFILES, clampProfileForHardware, classifyStall, type HardwareVendor } from '../src/contracts/telemetry';
 import { evaluatePreflightChecks } from '../src/services/telemetryFeed';
 
 // Words that claim a setting the Runtime does not read yet is in force.
@@ -89,6 +89,30 @@ describe('presets only describe what is sent at launch', () => {
       expect(p.description).toContain(`${p.targetFps} FPS`);
       expect(p.description).toContain(`${p.compileWorkersCap} compile workers`);
     }
+  });
+
+  it('no preset claims to be the Runtime defaults, and "off" says the title keeps its own upscaler', () => {
+    // LARP_UPSCALER=off leaves the title's own upscaler on (crates/larp-gpu/src/dlss.rs), and every
+    // preset sends its own worker counts, so none of them is "the Runtime defaults".
+    for (const p of STOCK_PROFILES) expect(p.description).not.toMatch(/Runtime defaults/i);
+    const native = STOCK_PROFILES.find((p) => p.upscalerMode === 'native')!;
+    expect(native.description).toMatch(/title's own upscaler/i);
+    expect(native.description).not.toMatch(/upscaling off/i);
+  });
+
+  it('a simulated commit stall does not advise the unwired commit reserve', () => {
+    const s = classifyStall({
+      frameIndex: 1,
+      timestampQpcUs: 1,
+      durationMs: 80,
+      cpuMs: 10,
+      gpuMs: 60,
+      shaderQueueDepth: 2,
+      commitUsedMb: 9500,
+      commitBudgetMb: 10000,
+    });
+    expect(s.category).toBe('commit_budget_exhaustion');
+    expect(s.remediation).not.toMatch(/commit reserve/i);
   });
 
   it('the vendor label does not claim heap limits', () => {
