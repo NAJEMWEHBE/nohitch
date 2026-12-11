@@ -23,6 +23,7 @@ import {
   STREAMLINE_ZIP_BYTES,
   describeNvidiaFiles,
   downloadSizeText,
+  nvidiaFilesButton,
   type NvidiaFilesStatus,
 } from '../contracts/nvidiaFiles';
 
@@ -34,6 +35,8 @@ type NvidiaPhase = 'idle' | 'confirm' | 'downloading';
  */
 function NvidiaFilesBox(props: {
   status: NvidiaFilesStatus | null;
+  /** An RTX 40 or 50: the files bring DLSS frame generation too, not only the DLSS upscaler. */
+  frameGenCard: boolean;
   phase: NvidiaPhase;
   error: string | null;
   onAsk: () => void;
@@ -42,11 +45,11 @@ function NvidiaFilesBox(props: {
 }) {
   const size = downloadSizeText(STREAMLINE_ZIP_BYTES);
   return (
-    <div className="kd-subtitle" role="group" aria-label="NVIDIA frame generation files" style={{ marginBottom: 12 }}>
-      <div>{describeNvidiaFiles(props.status)}</div>
+    <div className="kd-subtitle" role="group" aria-label="NVIDIA's files" style={{ marginBottom: 12 }}>
+      <div>{describeNvidiaFiles(props.status, props.frameGenCard)}</div>
       {!props.status?.ready && props.phase === 'idle' && (
         <button type="button" className="kd-key" style={{ marginTop: 8 }} onClick={props.onAsk}>
-          Get NVIDIA frame generation files ({size})
+          {nvidiaFilesButton(props.frameGenCard)} ({size})
         </button>
       )}
       {props.phase === 'confirm' && (
@@ -416,6 +419,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
           {phase === 'sheet' && rec.vendor === 'nvidia-rtx' && props.getNvidiaFiles && (
             <NvidiaFilesBox
               status={nvidia}
+              frameGenCard={rec.dlssFrameGenCard}
               phase={nvidiaPhase}
               error={nvidiaError}
               onAsk={() => setNvidiaPhase('confirm')}

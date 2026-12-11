@@ -63,7 +63,8 @@ export interface AutoDetectOptions {
   vrr?: VrrAnswer;
   /**
    * NVIDIA's frame generation files are in place (the backend's `nvidia_frame_gen_status`).
-   * Without them an RTX 40 or 50 card gets FSR's frame generation instead of DLSS's.
+   * Without them an RTX card gets the FSR upscaler instead of DLSS (the DLSS model is one of
+   * the files), and an RTX 40 or 50 card FSR's frame generation instead of DLSS's.
    */
   nvidiaFrameGenFiles?: boolean;
 }
@@ -95,6 +96,11 @@ const REASON_ORDER: readonly AutoDetectSettingId[] = [
 
 export interface AutoDetectResult {
   vendor: AutoDetectVendor;
+  /**
+   * The card can run DLSS Frame Generation (an NVIDIA RTX 40 or 50). NVIDIA's files bring
+   * it DLSS frame generation and the DLSS upscaler; an older RTX card gains the upscaler only.
+   */
+  dlssFrameGenCard: boolean;
   hardwareSummary: string;
   profile: TuningProfile;
   overrides: { 'upscaler-quality': UpscalerQuality; 'dred-mode': 'Off' };
@@ -203,13 +209,20 @@ export function recommendForHost(
 
   // ---- Wired settings ----
   const vendor: AutoDetectVendor = fallback ? 'unknown' : (VENDOR_KEY[t.vendor] ?? 'unknown');
-  const upscalerMode = fallback ? 'native' : mapUpscaler(t);
+  const nvidiaFiles = opts.nvidiaFrameGenFiles === true;
+  const tunedUpscaler = fallback ? 'native' : mapUpscaler(t);
+  // DLSS needs NVIDIA's DLSS model, which comes with NVIDIA's files. Without it the Runtime
+  // keeps the title's own upscaler, and frame generation needs the layer's upscaler on: FSR.
+  const dlssWithoutFiles = tunedUpscaler === 'dlss_sr' && !nvidiaFiles;
+  const upscalerMode: TuningProfile['upscalerMode'] = dlssWithoutFiles ? 'fsr' : tunedUpscaler;
   const quality: UpscalerQuality = upscalerMode === 'native' ? 'Native AA' : t.upscalerQuality;
   // Frame generation: DLSS's on an RTX 40 or 50 card once NVIDIA's files are here, FSR's
   // everywhere else; both need an upscaler on, no quality aim, and a frame rate before
   // generation of at least the minimum. The tuner's own verdict is for DLSS's.
   const dlssCard = t.frameGenEnabled && vendor === 'nvidia-rtx';
-  const nvidiaFiles = opts.nvidiaFrameGenFiles === true;
+  // The card itself can run DLSS Frame Generation (an RTX 40 or 50), whatever the display.
+  const dlssFrameGenCard = !fallback && vendor === 'nvidia-rtx'
+    && !['vendor', 'no-dlss', 'arch'].includes(t.frameGenBlock ?? '');
   const fsrBase = Math.floor(t.outputFpsCap / FSR_MULTIPLIER);
   let generator: 'dlss' | 'fsr' | null = null;
   if (!fallback && upscalerMode !== 'native' && t.bias !== 'quality') {
@@ -251,6 +264,8 @@ export function recommendForHost(
   let upscalerReason: string;
   if (fallback) {
     upscalerReason = `Upscaler: Native (off), because GPU detection failed (${failure}), so no vendor upscaler is used on hardware we cannot confirm.`;
+  } else if (dlssWithoutFiles) {
+    upscalerReason = `Upscaler: FSR, because ${gpuName} (${t.archLabel}) can run DLSS Super Resolution but NVIDIA's DLSS files are not on this PC yet (getting NVIDIA's files switches it to DLSS), and FSR runs on any modern GPU.`;
   } else if (upscalerMode === 'dlss_sr' && t.arch === 'rtx-unknown') {
     upscalerReason = `Upscaler: DLSS Super Resolution, because ${gpuName} reports ray tracing tier ${T.dxrTierRtClass} or higher, which points to a GeForce RTX card although its generation is not in the name.`;
   } else if (upscalerMode === 'dlss_sr') {
@@ -406,6 +421,7 @@ export function recommendForHost(
 
   return {
     vendor,
+    dlssFrameGenCard,
     hardwareSummary,
     profile,
     overrides: { 'upscaler-quality': quality, 'dred-mode': 'Off' },

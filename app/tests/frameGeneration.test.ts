@@ -13,6 +13,7 @@ import {
   STREAMLINE_ZIP_URL,
   STREAMLINE_VERSION,
   describeNvidiaFiles,
+  nvidiaFilesButton,
   downloadSizeText,
 } from '../src/contracts/nvidiaFiles';
 
@@ -100,5 +101,21 @@ describe('NVIDIA frame generation files: the Deck and the backend pin the same r
     expect(text).toContain('276 MB');
     expect(text).toMatch(/NVIDIA/);
     expect(describeNvidiaFiles({ ready: true, folder: 'X', missing: [] })).toMatch(/ready/i);
+  });
+
+  it('tells RTX 20 and 30 owners they gain the DLSS upscaler only, not frame generation', () => {
+    const missing = { ready: false, folder: 'X', missing: ['nvngx_dlss.dll'] };
+    const older = describeNvidiaFiles(missing, false);
+    expect(older).toContain('276 MB');
+    expect(older).toMatch(/DLSS upscaler only/);
+    expect(older).toMatch(/Frame Generation needs an RTX 40 or 50/);
+    expect(older).not.toMatch(/Until then, FSR Frame Generation is used/);
+    const readyOlder = describeNvidiaFiles({ ready: true, folder: 'X', missing: [] }, false);
+    expect(readyOlder).toMatch(/DLSS upscaler/);
+    expect(readyOlder).not.toMatch(/Frame Generation can run/);
+    // RTX 40 and 50: the files bring DLSS frame generation and the DLSS upscaler.
+    expect(describeNvidiaFiles(missing, true)).toMatch(/DLSS Frame Generation/);
+    expect(nvidiaFilesButton(false)).not.toMatch(/frame generation/i);
+    expect(nvidiaFilesButton(true)).toMatch(/frame generation/i);
   });
 });
