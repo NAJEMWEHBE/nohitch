@@ -155,7 +155,7 @@ pub struct OverlayEnv {
 
 /// The `LARP_OVERLAY*` variables for the overlay choice. Only values that differ from
 /// the Runtime's defaults are sent, and none over a value the user set himself
-/// (`user_value` reads the Deck's environment; an empty value counts as not set), as
+/// (`user_value` reads the Deck's environment; an empty or spaces-only value counts as not set), as
 /// with `LARP_RESOLUTION_MAX`. `LARP_OVERLAY_KEYS` is never sent. Mirrored by
 /// `planOverlayEnv` in contracts/overlay.ts; both are checked against
 /// tests/fixtures/overlay-env-cases.json.
@@ -215,7 +215,8 @@ pub fn overlay_env(
     }
 
     for (k, v) in want {
-        if user_value(k).is_some_and(|own| !own.is_empty()) {
+        // As the Runtime reads it: empty, spaces only or not UTF-8 counts as not set.
+        if user_value(k).is_some_and(|own| own.to_str().is_some_and(|s| !s.trim().is_empty())) {
             out.warnings.push(format!(
                 "{k} is already set on this PC, so the Runtime uses that value; the Deck's choice ({v}) is not sent."
             ));
@@ -1409,7 +1410,7 @@ mod tests {
 
     #[test]
     fn the_plan_carries_the_overlay_lines() {
-        let own = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        let own = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
         if own("LARP_OVERLAY") || own("LARP_OVERLAY_POS") || own("LARP_OVERLAY_SCALE") {
             return; // The user's own values win: the Deck sends nothing over them (the cases above).
         }

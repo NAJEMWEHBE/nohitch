@@ -214,7 +214,8 @@ export interface OverlayEnvPlan {
 
 /**
  * The LARP_OVERLAY* variables a launch sends for `choice`, and a line for every value left
- * out. `userValue` reads the PC's own environment (a non-empty value there wins).
+ * out. `userValue` reads the PC's own environment (a value there that is not empty or spaces
+ * only wins).
  * Same rules, order and warnings as `overlay_env` in launcher.rs.
  */
 export function planOverlayEnv(
@@ -264,7 +265,8 @@ export function planOverlayEnv(
 
   for (const [k, v] of want) {
     const own = userValue(k);
-    if (own !== undefined && own !== '') {
+    // As the Runtime reads it: an empty or spaces-only value counts as not set.
+    if (own !== undefined && own.trim() !== '') {
       warnings.push(`${k} is already set on this PC, so the Runtime uses that value; the Deck's choice (${v}) is not sent.`);
     } else {
       set.push([k, v]);
