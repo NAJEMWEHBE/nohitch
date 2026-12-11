@@ -34,11 +34,20 @@ fn a_saved_size_larger_than_the_cap_is_held_to_it_and_a_smaller_one_stays() {
     load(dir.join("settings.ini"));
 
     // The title's first apply carries its saved 4K: held to the cap, and the
-    // back-buffer sizing is told the capped size.
+    // back-buffer sizing is told the capped size. The separate 4K UI overlay
+    // plane stays off so UI renders at the real output size.
     let mut first = block_with(3840, 2160);
     // SAFETY: a block of BLOCK_SIZE writable bytes, ours alone.
     unsafe { applying(first.as_mut_ptr()) };
     assert_eq!(out(&first), (2560, 1440));
+    assert_eq!(first[0x638], 0, "separate 4K UI overlay plane must stay off");
+    assert_eq!(
+        (
+            u32::from_le_bytes(first[0x63C..0x640].try_into().unwrap()),
+            u32::from_le_bytes(first[0x640..0x644].try_into().unwrap()),
+        ),
+        (2560, 1440)
+    );
     assert_eq!(*seen.lock().unwrap(), vec![(2560, 1440)]);
 
     // A later apply carrying 4K again is held too.

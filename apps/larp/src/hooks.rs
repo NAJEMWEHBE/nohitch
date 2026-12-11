@@ -223,14 +223,14 @@ pub fn capacities(blake3_hex: &str, base: usize) {
 /// rounded up to 2 MiB, not a most, and the stock Series X one (two 4K
 /// buffers) starts at no other output.
 ///
-/// The use here: two back buffers of the output's size and two of the UI
-/// plane's, which `larp_hle::settings` `ui_layout` turns on at 4K for every
-/// other output; each is this layer's own footprint of an RGBA8 target
-/// (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
-/// 1920x1080 0x5200000, 2560x1440 0x5E00000, 1664x936 0x4E00000, 1280x720
-/// 0x4800000. Patched now where the run's size is known (the environment),
-/// else at the title's first settings apply, which names it and comes
-/// before the device is made.
+/// The use here: two back buffers of the output's size (`larp_hle::settings`
+/// `ui_layout` keeps the separate 4K UI overlay plane off so the title renders
+/// its UI at the real output size); each is this layer's own footprint of an
+/// RGBA8 target (`larp_gpu` `resource.rs` `footprint`: 64 KiB tiles of 128x128).
+/// 2560x1440 0x1E00000, 1920x1080 0x1200000, 1664x936 0xE00000, 1280x720
+/// 0x800000. Patched now where the run's size is known (the environment or
+/// native display), else at the title's first settings apply, which names it
+/// and comes before the device is made.
 // shortcut: two buffers a set (the title makes three with triple buffering
 // on) of four bytes a pixel, at the size asked for (the title takes the
 // nearest of its listed modes).
@@ -242,13 +242,14 @@ fn backbuffer_budget(c: &larp_game::hooks::Capacities, base: usize) {
     larp_hle::settings::on_output(move |w, h| patch_backbuffer_budget(&sites, base, w, h));
 }
 
-/// The budget for a `w` x `h` output, or `None` at 4K (the stock).
+/// The budget for a single-plane `w` x `h` output (two back buffers, no
+/// separate 4K UI overlay), or `None` at 4K (the stock Series X budget).
 fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
     if (w, h) == (3840, 2160) || w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    u32::try_from((2 * surface(3840, 2160) + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+    u32::try_from((2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
 }
 
 /// The back-buffer block's budget patched for a `w` x `h` output, once a run.
@@ -273,7 +274,7 @@ fn patch_backbuffer_budget(sites: &[(usize, u8, u32); 2], base: usize, w: u32, h
             Err(e) => tracing::warn!("hook: back-buffer budget at title+{rva:#x} not patched: {e}"),
         }
     }
-    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (the UI plane at 4K), {patched} of 2 budgets patched");
+    tracing::info!("hook: back-buffer block of {size:#x} bytes for a {w}x{h} output (single plane, native UI), {patched} of 2 budgets patched");
 }
 
 /// The title's functions as they were, for the detours below, and where
@@ -2280,5 +2281,20 @@ pub fn speech(blake3_hex: &str, base: usize) {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backbuffer_budget_for;
+
+    #[test]
+    fn backbuffer_budget_fits_two_native_planes_with_under_2_mib_spare() {
+        assert_eq!(backbuffer_budget_for(3840, 2160), None);
+        assert_eq!(backbuffer_budget_for(0, 1440), None);
+        assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x01E0_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x0120_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936), Some(0x00E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0080_0000));
     }
 }

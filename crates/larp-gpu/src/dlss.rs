@@ -1596,6 +1596,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
+            if let Some(d) = crate::display::decided()
+                && (upscale[0], upscale[1]) != d.buffers
+            {
+                tracing::warn!(
+                    upscale = format_args!("{}x{}", upscale[0], upscale[1]),
+                    buffers = format_args!("{}x{}", d.buffers.0, d.buffers.1),
+                    upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                    "upscaler: output size differs from swap-chain buffers (said once)"
+                );
+            }
             tracing::debug!(
                 render = format_args!("{}x{}", render[0], render[1]),
                 upscale = format_args!("{}x{}", upscale[0], upscale[1]),
