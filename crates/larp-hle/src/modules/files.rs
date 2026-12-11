@@ -16,7 +16,9 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -532,6 +534,8 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    // Said with its age by the stall report and a load that lasts too long.
+    let _reading = larp_gpu::reading_file(u64::from(len));
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -565,10 +569,98 @@ pub extern "system" fn ReadFile(
         }
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
+    let failed = (done == 0 && error != ERROR_IO_PENDING).then_some(error);
+    if failed.is_some() || FAILING.load(Ordering::Relaxed) {
+        let mut failures = lock_failures();
+        if let Some(in_a_row) = failures.note(buffer as usize, len, failed) {
+            tracing::warn!(
+                in_a_row,
+                len,
+                buffer = format_args!("{:#x}", buffer as usize),
+                error,
+                "ReadFile: the same read into title memory failed again; the title retries its synchronous reads \
+                 without end, so a load can stand here (said at each power of two from 4)"
+            );
+        }
+        FAILING.store(failures.same.is_some(), Ordering::Relaxed);
+    }
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
     done
+}
+
+/// Failed `ReadFile`s: for the warning when one read keeps failing (the
+/// title's retry loop) and for a load that lasts too long.
+#[derive(Default)]
+struct Failures {
+    total: u64,
+    last_error: u32,
+    last_at: Option<Instant>,
+    /// The read (destination, length) that failed last, until it succeeds.
+    same: Option<(usize, u32)>,
+    in_a_row: u64,
+}
+
+impl Failures {
+    /// A read of `len` bytes into `buffer` ended, with `failed`'s error if
+    /// it failed. Returns how many times in a row this same read has failed
+    /// when that is 4, 8, 16 and so on (a warning's worth).
+    fn note(&mut self, buffer: usize, len: u32, failed: Option<u32>) -> Option<u64> {
+        let Some(error) = failed else {
+            if self.same == Some((buffer, len)) {
+                (self.same, self.in_a_row) = (None, 0);
+            }
+            return None;
+        };
+        self.total += 1;
+        (self.last_error, self.last_at) = (error, Some(Instant::now()));
+        if self.same == Some((buffer, len)) {
+            self.in_a_row += 1;
+        } else {
+            (self.same, self.in_a_row) = (Some((buffer, len)), 1);
+        }
+        (self.in_a_row >= 4 && self.in_a_row.is_power_of_two()).then_some(self.in_a_row)
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let Some(at) = self.last_at else {
+            return vec!["file reads: no ReadFile has failed".to_owned()];
+        };
+        let mut line = format!(
+            "file reads: {} ReadFile calls failed so far, the last {} s ago (error {})",
+            self.total,
+            at.elapsed().as_secs(),
+            self.last_error
+        );
+        if let Some((buffer, len)) = self.same {
+            line += &format!(
+                "; the same read ({len} bytes into {buffer:#x}) has failed {} times in a row and not succeeded since",
+                self.in_a_row
+            );
+        }
+        vec![line]
+    }
+}
+
+static FAILURES: Mutex<Failures> = Mutex::new(Failures {
+    total: 0,
+    last_error: 0,
+    last_at: None,
+    same: None,
+    in_a_row: 0,
+});
+/// A read is failing again and again: successes look at [`FAILURES`] too.
+static FAILING: AtomicBool = AtomicBool::new(false);
+
+fn lock_failures() -> MutexGuard<'static, Failures> {
+    FAILURES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a load that lasts too long says of file reads (threads in a read
+/// are in the stall report's lines, with their age).
+pub(crate) fn waiting_lines() -> Vec<String> {
+    lock_failures().lines()
 }
 
 /// The host CRT reads large requests straight into the caller's buffer
@@ -793,5 +885,39 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The title's synchronous reads retry a failed `ReadFile` forever: one
+    /// read that keeps failing is counted in a row, warned of at 4, 8,
+    /// 16..., and named in a load's report until it succeeds.
+    #[test]
+    fn one_read_failing_again_and_again_is_counted_in_a_row() {
+        let mut f = Failures::default();
+        let said: Vec<u64> = (0..20).filter_map(|_| f.note(0x7000, 4096, Some(5))).collect();
+        assert_eq!(said, [4, 8, 16]);
+        let line = &f.lines()[0];
+        assert!(line.starts_with("file reads: 20 ReadFile calls failed so far, the last 0 s ago (error 5)"), "{line}");
+        assert!(line.contains("the same read (4096 bytes into 0x7000) has failed 20 times in a row"), "{line}");
+        // Another read's success does not end the run; its own does.
+        f.note(0x9000, 64, None);
+        assert_eq!(f.same, Some((0x7000, 4096)));
+        f.note(0x7000, 4096, None);
+        assert_eq!(f.same, None);
+        assert!(!f.lines()[0].contains("in a row"));
+    }
+
+    #[test]
+    fn failures_of_different_reads_are_not_in_a_row() {
+        let mut f = Failures::default();
+        for i in 0..10 {
+            assert_eq!(f.note(0x1000 * (i + 1), 512, Some(998)), None);
+        }
+        assert_eq!(f.in_a_row, 1);
+        assert_eq!(Failures::default().lines(), ["file reads: no ReadFile has failed"]);
     }
 }

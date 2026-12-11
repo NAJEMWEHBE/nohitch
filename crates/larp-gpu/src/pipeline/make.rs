@@ -1625,6 +1625,8 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    // The title builds its render phases as it loads a world: a load request.
+    crate::loading::requested("the title built its render phases (a world load)");
     if prewarm_mode() == PrewarmMode::OnDemand {
         return;
     }
@@ -1646,6 +1648,21 @@ pub fn wait_until_all_made() {
         ms = began.elapsed().as_millis() as u64,
         "pipelines: render phases ready (essential pipelines finished)"
     );
+}
+
+/// What a load that lasts too long says of the pipelines (`crate::loading`):
+/// queued, essential, being made, and the two holds a load can stand in.
+pub(crate) fn loading_line() -> String {
+    format!(
+        "pipelines: {} queued ({} essential), {} being made now, {} made so far; the title {} in its render-phase \
+         wait for essential pipelines; its input {} held at the menu",
+        WAITING.load(Ordering::Relaxed),
+        ESSENTIAL_WAITING.load(Ordering::Relaxed),
+        making_now(),
+        FINISHED.load(Ordering::Relaxed),
+        if AT_PHASES.load(Ordering::Relaxed) { "stands" } else { "does not stand" },
+        if HOLD.load(Ordering::Relaxed) { "is" } else { "is not" },
+    )
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).

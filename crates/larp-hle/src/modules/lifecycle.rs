@@ -358,6 +358,8 @@ fn end() {
     larp_gpu::pipeline::save_pipeline_cache();
     // The live telemetry's last samples written, its thread joined.
     larp_gpu::livetelemetry::shutdown();
+    // The audio summary: late refills, underruns, decode times.
+    super::audio::exit_summary();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
