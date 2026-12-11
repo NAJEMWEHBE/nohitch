@@ -7,8 +7,10 @@
 //! - Resolves the active state directory via `NOHITCH_STATE_DIR` -> `KEROSENE_STATE_DIR`
 //!   -> `%LOCALAPPDATA%\NoHitch` (delegating to `dxgi_probe::state_dir`).
 //! - Reads live `telemetry.v1.json` (fresh within 5 seconds) and `stall.v1.json` safely.
-//! - Clears ONLY derived shader cache files while strictly refusing overlapping or nested
-//!   cache/save directories and never touching save files.
+//! - Clears ONLY the Runtime's derived shader cache (`LARP_CACHE_DIR` ->
+//!   `%LOCALAPPDATA%\larp\cache`, sub-folder `shaders`, as `larp_core::Config` resolves it)
+//!   while strictly refusing a cache that overlaps the Runtime's data folder (`LARP_DATA_DIR`,
+//!   where titles keep their saves) or the Deck's state folder, and never touching save files.
 //! - Saves and loads tuning profiles atomically (write sibling temp file + flush + replace).
 
 pub mod dxgi_probe;
@@ -63,7 +65,72 @@ const RESERVED_PROFILE_NAMES: &[&str] = &[
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
+/// Environment variable the Runtime reads for the root of its derived data (`larp_core::Config`).
+pub const RUNTIME_CACHE_DIR_VAR: &str = "LARP_CACHE_DIR";
+/// Environment variable the Runtime reads for what titles write and must keep (saves).
+pub const RUNTIME_DATA_DIR_VAR: &str = "LARP_DATA_DIR";
+/// Sub-folder of the Runtime's cache root holding translated shaders (`apps/larp/src/run.rs`).
+pub const RUNTIME_SHADER_CACHE_SUBDIR: &str = "shaders";
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// The Runtime's own folders, resolved exactly as `larp_core::Config::load` does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeDirs {
+    /// `LARP_CACHE_DIR`, else `<user dir>/larp/cache`: derived data the Runtime can rebuild.
+    pub cache_root: PathBuf,
+    /// `<cache_root>/shaders`: the translated shader cache this Deck may clear.
+    pub shader_cache_dir: PathBuf,
+    /// `LARP_DATA_DIR`, else `<user dir>/larp/data`: title saves, never touched.
+    pub data_dir: PathBuf,
+}
+
+/// Resolves the Runtime's folders from `get` (an environment lookup), mirroring
+/// `larp_core::Config::load`: a non-empty `LARP_CACHE_DIR` / `LARP_DATA_DIR`, else
+/// `LOCALAPPDATA` (then `XDG_CACHE_HOME`, then `HOME/.cache`) joined with `larp/cache` or
+/// `larp/data`. The Runtime the Deck launches inherits the Deck's environment, so both
+/// resolve the same folders.
+pub fn resolve_runtime_dirs_with(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<RuntimeDirs, String> {
+    let env_path = |key: &str| get(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let default_dir = |name: &str| -> Result<PathBuf, String> {
+        let base = get("LOCALAPPDATA")
+            .or_else(|| get("XDG_CACHE_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| get("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .ok_or_else(|| {
+                format!(
+                    "cannot find the Runtime's folders: set {RUNTIME_CACHE_DIR_VAR} and {RUNTIME_DATA_DIR_VAR}"
+                )
+            })?;
+        Ok(base.join("larp").join(name))
+    };
+    let cache_root = env_path(RUNTIME_CACHE_DIR_VAR).map_or_else(|| default_dir("cache"), Ok)?;
+    let data_dir = env_path(RUNTIME_DATA_DIR_VAR).map_or_else(|| default_dir("data"), Ok)?;
+    Ok(RuntimeDirs {
+        shader_cache_dir: cache_root.join(RUNTIME_SHADER_CACHE_SUBDIR),
+        cache_root,
+        data_dir,
+    })
+}
+
+/// The Runtime's folders from this process's environment.
+pub fn resolve_runtime_dirs() -> Result<RuntimeDirs, String> {
+    resolve_runtime_dirs_with(process_env)
+}
+
+fn process_env(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(key)
+}
+
+/// A trimmed, non-empty path argument from the UI, else `None`.
+fn non_empty_path(arg: Option<String>) -> Option<PathBuf> {
+    arg.as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Combined host OS/CPU/storage/isolation and native DXGI hardware probe report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -212,16 +279,12 @@ fn probe_host_environment(
     save_dir: Option<String>,
 ) -> HostProbeReport {
     let state_root = resolve_state_dir();
-    let cache_override = cache_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let save_override = save_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    // Report on the folders the Runtime really uses when the UI names none.
+    let runtime = resolve_runtime_dirs().ok();
+    let cache_override = non_empty_path(cache_dir)
+        .or_else(|| runtime.as_ref().map(|r| r.shader_cache_dir.clone()));
+    let save_override =
+        non_empty_path(save_dir).or_else(|| runtime.as_ref().map(|r| r.data_dir.clone()));
 
     probe_host_environment_in(
         &state_root,
@@ -413,27 +476,43 @@ pub fn clear_derived_shader_cache_in(
     })
 }
 
-/// Tauri command: clears ONLY derived shader cache files, refusing overlapping/nested dirs.
+/// Clears the Runtime's translated shader cache (`runtime.shader_cache_dir`, or
+/// `cache_override`). Refuses, deleting nothing, when that folder overlaps or nests with the
+/// save folder (`save_override`, else the Runtime's data folder), the Runtime's data folder
+/// itself, or the Deck's state folder (`state_root`, which holds the tuning profiles).
+pub fn clear_runtime_shader_cache_in(
+    runtime: &RuntimeDirs,
+    state_root: &Path,
+    cache_override: Option<&Path>,
+    save_override: Option<&Path>,
+) -> Result<ClearCacheResult, String> {
+    let cache_dir = cache_override.unwrap_or(runtime.shader_cache_dir.as_path());
+    let save_dir = save_override.unwrap_or(runtime.data_dir.as_path());
+    validate_cache_save_isolation(cache_dir, &runtime.data_dir)
+        .map_err(|e| format!("{e} (the Runtime's data folder, {RUNTIME_DATA_DIR_VAR})"))?;
+    validate_cache_save_isolation(cache_dir, state_root)
+        .map_err(|e| format!("{e} (the Control Deck's state folder)"))?;
+    clear_derived_shader_cache_in(cache_dir, save_dir)
+}
+
+/// Tauri command: clears ONLY the Runtime's derived shader cache, refusing overlapping/nested
+/// dirs and refusing while the Runtime runs (it reads that cache).
 #[tauri::command]
 fn clear_derived_shader_cache(
+    launcher: tauri::State<'_, launcher::Launcher>,
     cache_dir: Option<String>,
     save_dir: Option<String>,
 ) -> Result<ClearCacheResult, String> {
-    let state_root = resolve_state_dir();
-    let resolved_cache = cache_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_root.join("shader-cache"));
-    let resolved_save = save_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_root.join("saves"));
-
-    clear_derived_shader_cache_in(&resolved_cache, &resolved_save)
+    if launcher.status().running {
+        return Err("stop the Runtime first: it reads the shader cache while it runs".into());
+    }
+    let runtime = resolve_runtime_dirs()?;
+    clear_runtime_shader_cache_in(
+        &runtime,
+        &resolve_state_dir(),
+        non_empty_path(cache_dir).as_deref(),
+        non_empty_path(save_dir).as_deref(),
+    )
 }
 
 /// Atomically persists a tuning profile JSON object to `<state_root>/profiles/<name>.json`.
@@ -654,6 +733,18 @@ fn is_derived_shader_cache_file(path: &Path) -> bool {
         .any(|allowed| *allowed == lower_ext)
 }
 
+/// A Runtime shader cache entry (`larp_pipeline::Cache::path_for`): the 64 lowercase hex
+/// digits of its BLAKE3 key split as `<2 hex>/<62 hex>`, with no extension. Only valid one
+/// level below the cache folder; in-flight `.tmp-*` writes never match.
+fn is_runtime_shader_cache_entry(path: &Path) -> bool {
+    fn is_lower_hex(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    let name = path.file_name().and_then(|n| n.to_str());
+    let parent = path.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+    matches!((parent, name), (Some(p), Some(n)) if is_lower_hex(p, 2) && is_lower_hex(n, 62))
+}
+
 fn clear_cache_dir_recursive(
     dir: &Path,
     depth: usize,
@@ -694,7 +785,9 @@ fn clear_cache_dir_recursive(
             continue;
         }
 
-        if meta.is_file() && is_derived_shader_cache_file(&path) {
+        let derived = is_derived_shader_cache_file(&path)
+            || (depth == 1 && is_runtime_shader_cache_entry(&path));
+        if meta.is_file() && derived {
             let file_len = meta.len();
             fs::remove_file(&path)
                 .map_err(|e| format!("failed to remove derived cache file {}: {e}", path.display()))?;
@@ -1046,6 +1139,139 @@ mod tests {
         assert!(nested_err.is_err());
         assert!(real_save.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn env_of(
+        pairs: Vec<(&'static str, std::ffi::OsString)>,
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |key: &str| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn runtime_dirs_match_the_runtime_config() {
+        let base = unique_test_dir("runtime-dirs");
+        let local = vec![("LOCALAPPDATA", base.clone().into_os_string())];
+
+        // %LOCALAPPDATA%\larp\cache\shaders, as `larp_core::Config` + `run.rs` resolve it.
+        let dirs = resolve_runtime_dirs_with(env_of(local.clone())).unwrap();
+        assert_eq!(dirs.cache_root, base.join("larp").join("cache"));
+        assert_eq!(dirs.shader_cache_dir, base.join("larp").join("cache").join("shaders"));
+        assert_eq!(dirs.data_dir, base.join("larp").join("data"));
+        assert!(!dirs.shader_cache_dir.starts_with(base.join("NoHitch")));
+
+        // LARP_CACHE_DIR / LARP_DATA_DIR win over the default.
+        let cache = base.join("custom-cache");
+        let data = base.join("custom-data");
+        let mut custom = local.clone();
+        custom.push((RUNTIME_CACHE_DIR_VAR, cache.clone().into_os_string()));
+        custom.push((RUNTIME_DATA_DIR_VAR, data.clone().into_os_string()));
+        let dirs = resolve_runtime_dirs_with(env_of(custom)).unwrap();
+        assert_eq!(dirs.shader_cache_dir, cache.join("shaders"));
+        assert_eq!(dirs.data_dir, data);
+
+        // An empty override is ignored, as in the Runtime.
+        let mut empty = local;
+        empty.push((RUNTIME_CACHE_DIR_VAR, std::ffi::OsString::new()));
+        let dirs = resolve_runtime_dirs_with(env_of(empty)).unwrap();
+        assert_eq!(dirs.shader_cache_dir, base.join("larp").join("cache").join("shaders"));
+
+        // Same fallbacks as the Runtime: XDG_CACHE_HOME, then HOME/.cache; none is an error.
+        let dirs = resolve_runtime_dirs_with(env_of(vec![("HOME", base.clone().into_os_string())])).unwrap();
+        assert_eq!(dirs.data_dir, base.join(".cache").join("larp").join("data"));
+        assert!(resolve_runtime_dirs_with(env_of(vec![])).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    const ENTRY_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn clears_the_runtime_shader_cache_and_never_its_data() {
+        let root = unique_test_dir("runtime-cache");
+        let runtime =
+            resolve_runtime_dirs_with(env_of(vec![("LOCALAPPDATA", root.clone().into_os_string())]))
+                .unwrap();
+        let state = root.join("NoHitch");
+
+        // A translated shader: `<shaders>/<2 hex>/<62 hex>` (`larp_pipeline::Cache::path_for`).
+        let entry_dir = runtime.shader_cache_dir.join(&ENTRY_KEY[..2]);
+        fs::create_dir_all(&entry_dir).unwrap();
+        let entry = entry_dir.join(&ENTRY_KEY[2..]);
+        fs::write(&entry, b"VSH1-translated").unwrap();
+        // A write still in flight, and an entry-like name in the wrong place: both left alone.
+        let in_flight = entry_dir.join(".tmp-42-0");
+        fs::write(&in_flight, b"partial").unwrap();
+        let misplaced = runtime.shader_cache_dir.join(&ENTRY_KEY[2..]);
+        fs::write(&misplaced, b"?").unwrap();
+        // The Runtime's other caches, its title data and the Deck's profiles: never touched.
+        let images = runtime.cache_root.join("images");
+        fs::create_dir_all(&images).unwrap();
+        let image = images.join("title.image");
+        fs::write(&image, b"image").unwrap();
+        let storage = runtime.data_dir.join("0000ABCD").join("storage");
+        fs::create_dir_all(&storage).unwrap();
+        let save = storage.join("slot0.sav");
+        fs::write(&save, b"precious-save").unwrap();
+        fs::create_dir_all(state.join("profiles")).unwrap();
+        let profile = state.join("profiles").join("active.json");
+        fs::write(&profile, b"{}").unwrap();
+
+        let res = clear_runtime_shader_cache_in(&runtime, &state, None, None)
+            .expect("isolated clear must pass");
+        assert_eq!(res.cache_dir, runtime.shader_cache_dir.to_string_lossy());
+        assert_eq!(res.save_dir, runtime.data_dir.to_string_lossy());
+        assert_eq!(res.removed_files, 1);
+        assert_eq!(res.skipped_files, 2);
+        assert_eq!(res.reclaimed_bytes, b"VSH1-translated".len() as u64);
+        assert!(!entry.exists());
+        assert!(in_flight.exists());
+        assert!(misplaced.exists());
+        assert!(image.exists());
+        assert!(save.exists());
+        assert!(profile.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_runtime_cache_that_overlaps_saves_or_deck_state() {
+        let root = unique_test_dir("runtime-overlap");
+        let shaders = root.join("larp").join("cache").join("shaders");
+        let entry_dir = shaders.join(&ENTRY_KEY[..2]);
+        fs::create_dir_all(&entry_dir).unwrap();
+        let entry = entry_dir.join(&ENTRY_KEY[2..]);
+        fs::write(&entry, b"VSH1").unwrap();
+
+        // LARP_DATA_DIR pointing inside the shader cache.
+        let nested_data = resolve_runtime_dirs_with(env_of(vec![
+            ("LOCALAPPDATA", root.clone().into_os_string()),
+            (RUNTIME_DATA_DIR_VAR, shaders.join("saves").into_os_string()),
+        ]))
+        .unwrap();
+        assert!(clear_runtime_shader_cache_in(&nested_data, &root.join("NoHitch"), None, None).is_err());
+
+        let runtime =
+            resolve_runtime_dirs_with(env_of(vec![("LOCALAPPDATA", root.clone().into_os_string())]))
+                .unwrap();
+        // The Deck's own state folder inside the shader cache.
+        assert!(clear_runtime_shader_cache_in(&runtime, &shaders.join("NoHitch"), None, None).is_err());
+        // A cache override holding the Runtime's data folder, even with a harmless save override.
+        let elsewhere = root.join("elsewhere");
+        assert!(clear_runtime_shader_cache_in(
+            &runtime,
+            &root.join("NoHitch"),
+            Some(root.join("larp").as_path()),
+            Some(elsewhere.as_path()),
+        )
+        .is_err());
+
+        assert!(entry.exists(), "a refused clear must not delete anything");
         let _ = fs::remove_dir_all(&root);
     }
 
