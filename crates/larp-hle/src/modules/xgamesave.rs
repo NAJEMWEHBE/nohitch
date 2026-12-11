@@ -423,6 +423,13 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        // The old layout's save moves first: a version committed past it
+        // would have the next start drop the blobs it still holds.
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let old = root.join(file_name(&self.name));
+        if old.is_dir() && migrate(root, &self.name, &old).is_none() {
+            return NO_ACCESS;
+        }
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -462,7 +469,6 @@ impl Update {
             let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
             changed.map(|(_, size)| size).sum()
         });
-        let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
@@ -956,5 +962,34 @@ mod tests {
         names.sort();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn update_waits_for_the_old_save_to_move() {
+        let root = std::env::temp_dir().join(format!("larp-save-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join(file_name("slot1"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(file_name("a")), b"first").unwrap();
+        std::fs::write(old.join(file_name("b")), b"second").unwrap();
+        let update = Update {
+            name: "slot1".into(),
+            dir: container_dir(&root, "slot1"),
+            display: None,
+            changes: vec![("c".into(), Some(b"third".to_vec()))],
+        };
+        let first = {
+            // Blob `b` unreadable: the old save cannot move yet.
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b"))).unwrap();
+            update.submit()
+        };
+        // Readable again: the update keeps the old save's blobs.
+        let second = update.submit();
+        let version = current_named(&update.dir, "slot1").unwrap().expect("a committed version");
+        let mut names: Vec<String> = version.sizes().iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((first, second), (NO_ACCESS, S_OK));
+        assert_eq!(names, ["a", "b", "c"]);
     }
 }
