@@ -45,7 +45,7 @@ impl Config {
 /// may be deleted whole, and what titles save must survive that.
 fn check_roots(cache: &Path, data: &Path) -> Result<()> {
     let (cache_at, data_at) = (crate::policy::resolve(cache)?, crate::policy::resolve(data)?);
-    if data_at.starts_with(&cache_at) {
+    if crate::policy::path_starts_with(&data_at, &cache_at) {
         anyhow::bail!(
             "LARP_DATA_DIR ({}) is inside LARP_CACHE_DIR ({}); the cache may be deleted, so keep saved data outside it",
             data.display(),
@@ -76,15 +76,34 @@ fn default_dir(name: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    fn assert_inside_cache_err(res: Result<()>) {
+        let err = res.expect_err("expected inside-cache error");
+        let msg = err.to_string();
+        assert!(msg.contains("is inside LARP_CACHE_DIR"), "unexpected error: {msg}");
+    }
+
     #[test]
     fn data_root_may_not_be_the_cache_or_inside_it() {
         let base = std::env::temp_dir().join("larp-config-roots");
         let cache = base.join("cache");
-        assert!(check_roots(&cache, &cache).is_err());
-        assert!(check_roots(&cache, &cache.join("data")).is_err());
-        assert!(check_roots(&cache, &cache.join("x").join("..").join("data")).is_err());
+        assert_inside_cache_err(check_roots(&cache, &cache));
+        assert_inside_cache_err(check_roots(&cache, &cache.join("data")));
+        assert_inside_cache_err(check_roots(&cache, &cache.join("x").join("..").join("data")));
         assert!(check_roots(&cache, &base.join("data")).is_ok());
         assert!(check_roots(&cache, &base.join("cache-data")).is_ok());
         assert!(check_roots(&cache.join("inner"), &cache).is_ok());
+        // A non-existent path with `..` that lands outside the cache must resolve cleanly and pass.
+        assert!(check_roots(&cache, &base.join("nonexistent").join("..").join("data")).is_ok());
+        assert!(check_roots(&cache, &cache.join("x").join("..").join("..").join("data")).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn data_root_check_is_case_insensitive_on_windows() {
+        let base = std::env::temp_dir().join("larp-config-roots-case");
+        let cache = base.join("Cache");
+        let data = base.join("cache").join("data");
+        assert_inside_cache_err(check_roots(&cache, &data));
+        assert_inside_cache_err(check_roots(&base.join("CACHE"), &base.join("cache")));
     }
 }
