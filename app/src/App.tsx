@@ -1366,6 +1366,7 @@ export function App(props: AppProps) {
             onSelectPromptProfile={handleSelectPromptProfile}
             onPatchKeymap={handlePatchKeymap}
             onResetKeymap={handleResetKeymap}
+            liveInputTest={isLiveDesktop}
           />
         )}
 

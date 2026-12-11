@@ -15,6 +15,7 @@ import {
 } from '../contracts/runtimeFeed';
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
 import { unwrapRuntimeInput, type InputDevices, type RuntimeInput } from '../contracts/inputDevice';
+import type { InputTestStatus } from '../contracts/inputTest';
 
 interface TauriInternals {
   invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -265,6 +266,38 @@ export async function writeKeymapLines(
 export async function resetKeymap(): Promise<KeymapState | null> {
   if (!isTauriDesktop()) return null;
   return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('reset_keymap');
+}
+
+/**
+ * The Controls tab's live test strip (ADR 0007). `start` opens pads only when no Runtime
+ * runs (else it reports the paused state); `poll` reads what is down; `stop` closes every
+ * pad and quits SDL's gamepads. Null outside the desktop app or on a failed call.
+ */
+export async function startInputTest(): Promise<InputTestStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('start_input_test');
+  } catch {
+    return null;
+  }
+}
+
+export async function pollInputTest(): Promise<InputTestStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('poll_input_test');
+  } catch {
+    return null;
+  }
+}
+
+export async function stopInputTest(): Promise<InputTestStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('stop_input_test');
+  } catch {
+    return null;
+  }
 }
 
 /** Saves the profile to `<state folder>/profiles/<id>.json`; returns that path, or null on failure. */
