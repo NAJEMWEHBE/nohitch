@@ -728,6 +728,7 @@ impl HostPipeline {
                     });
                 }
             }
+            crate::sampler::note_static_samplers(t.static_samplers.len());
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(crate::edges::code_filter(s.filter) as i32),
