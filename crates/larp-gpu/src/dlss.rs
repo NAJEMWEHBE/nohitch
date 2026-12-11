@@ -1329,9 +1329,11 @@ impl ResetStreak {
 /// for every mode before, so Quality, where it renders by default, ran
 /// Performance's model.
 pub(crate) fn preset_for(quality: i32, asked: Option<u32>) -> u32 {
-    // The layer's mapping before this change: M for every mode.
-    let _ = (quality, PRESET_K, PRESET_L);
-    asked.unwrap_or(PRESET_M)
+    asked.unwrap_or(match quality {
+        0 => PRESET_M,
+        3 => PRESET_L,
+        _ => PRESET_K,
+    })
 }
 
 /// Makes a feature on `list` for a render size up to `render` and an output
