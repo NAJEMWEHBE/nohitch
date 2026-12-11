@@ -195,6 +195,30 @@ jobs:
             if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
           }
 
+      # Microsoft DirectX 12 Agility SDK 1.620.2 redistributable DLLs go into
+      # D3D12\ beside nohitch-runtime.exe (apps/larp/src/agility.rs exports
+      # D3D12SDKVersion=620 and D3D12SDKPath=".\\D3D12\\").
+      - name: Fetch Microsoft DirectX 12 Agility SDK 1.620.2
+        run: |
+          $nupkg = Join-Path $env:RUNNER_TEMP 'Microsoft.Direct3D.D3D12.1.620.2.nupkg'
+          $ext = Join-Path $env:RUNNER_TEMP 'agility-1.620.2'
+          $redist = Join-Path $env:GITHUB_WORKSPACE 'd3d12-redist'
+          if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }
+          if (Test-Path -LiteralPath $redist) { Remove-Item -LiteralPath $redist -Recurse -Force }
+          New-Item -ItemType Directory -Path $redist -Force | Out-Null
+          Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg' -OutFile $nupkg -UseBasicParsing
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $ext)
+          $binDir = Join-Path $ext 'build\native\bin\x64'
+          foreach ($dll in @('D3D12Core.dll', 'd3d12SDKLayers.dll')) {
+            $src = Join-Path $binDir $dll
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Missing Agility SDK DLL: $src" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $src
+            if ("$($sig.Status)" -ne 'Valid') { throw "Unexpected Authenticode status for ${dll}: $($sig.Status)" }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $redist $dll) -Force
+            Write-Host "Verified & staged $dll ($($sig.SignerCertificate.Subject))"
+          }
+
       - name: Package with binary hygiene gate
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
@@ -206,6 +230,7 @@ jobs:
             -ControlDeckExe app/src-tauri/target/release/nohitch-control-deck.exe `
             -RuntimeExe target/release/larp.exe `
             -ShaderReplaceDir target/shader-replace `
+            -D3D12Dir (Join-Path $env:GITHUB_WORKSPACE 'd3d12-redist') `
             -LicensePath LICENSE `
             -ReadmePath README.md
 
@@ -254,7 +279,7 @@ jobs:
             '',
             '| File | What it is |',
             '| --- | --- |',
-            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck, Runtime, compiled shader replacements, LICENSE, README, SHA256SUMS.txt |",
+            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, DirectX 12 Agility SDK 1.620.2 (`D3D12\\`), compiled `.dxil` shader replacements, LICENSE, README, SHA256SUMS.txt |",
             '| `NoHitch-Control-Deck.exe` | Control Deck on its own |',
             '| `nohitch-runtime.exe` | Runtime on its own |',
             "| ``NoHitch-$v-win64.sha256.txt`` | SHA-256 of every file above |",
