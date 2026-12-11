@@ -42,8 +42,9 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
 }
 
 pub use larp_gpu::pipeline::{
-    available_commit_bytes, effective_compile_slots, pipeline_workers_override, save_pipeline_cache, stacks_at_stall,
-    wait_until_all_made,
+    PrewarmMode, available_commit_bytes, commit_reserve_override, effective_compile_slots,
+    effective_compile_slots_with_reserve, pipeline_workers_override, save_pipeline_cache, stacks_at_stall,
+    use_early_pipeline_seed, wait_until_all_made,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.

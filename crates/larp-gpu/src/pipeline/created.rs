@@ -33,8 +33,10 @@
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
 //! aside ([`note`]); the files are read and written by whoever saves
-//! ([`save`]: the blobs' writer, and the end). A run's first save reads the files whole
-//! and works out every record's key, on the saving thread. A file's
+//! ([`save`]: the pipelines' metadata flusher, `larp-pipeline-meta`, and the
+//! end). A run's first save reads the files whole and works out every
+//! record's key, on the saving thread: never the blobs' writer, so a save
+//! (its reads, its `sync_data`) holds up no blob. A file's
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
