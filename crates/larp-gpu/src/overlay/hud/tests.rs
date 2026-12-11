@@ -469,13 +469,25 @@ fn the_one_percent_low_is_time_based() {
     // slowest ten's mean, it would be 35.7.)
     let mut times = vec![10.0f32; 998];
     times.extend([100.0, 100.0]);
-    let low = one_percent_low(&times).expect("a low");
+    let low = one_percent_low(&mut times).expect("a low");
     assert!((low - 10.0).abs() < 0.01, "{low}");
     // Even frames: their own rate.
-    let even = one_percent_low(&[1000.0 / 60.0; 300]).expect("a low");
+    let even = one_percent_low(&mut [1000.0 / 60.0; 300]).expect("a low");
     assert!((even - 60.0).abs() < 0.01, "{even}");
     // Too few frames: none.
-    assert_eq!(one_percent_low(&[10.0; LOW_LEAST - 1]), None);
+    assert_eq!(one_percent_low(&mut [10.0; LOW_LEAST - 1]), None);
+}
+
+/// The 1% low sorts the times it is given (a copy already, taken under
+/// the sampler's lock), not another copy of them.
+#[cfg(not(feature = "diagnostics"))]
+#[test]
+fn the_one_percent_low_sorts_its_times_in_place() {
+    let mut times: Vec<f32> = (0..600).map(|i| 10.0 + (i % 7) as f32).collect();
+    let mut low = None;
+    let made = allocations::counted(|| low = one_percent_low(&mut times));
+    assert_eq!(made, 0, "allocations for the 1% low");
+    assert!(low.is_some_and(|l| (l - 1000.0 / 16.0).abs() < 0.01), "{low:?}");
 }
 
 #[test]
