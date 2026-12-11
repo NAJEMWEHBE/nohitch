@@ -92,6 +92,8 @@ difference may give one repeated or dropped frame about every 17 seconds.
 | Fixed refresh, no VRR | 1 | Off | Classic V-Sync; no tearing, slightly more latency |
 | NVIDIA with DLSS Frame Gen | Managed by Reflex | Managed by Reflex | Do not override |
 
+**Auto-Detect's FPS cap** follows your answer to "Is G-SYNC or FreeSync on?": with VRR on, or Not sure, it caps 3 FPS under the refresh rate (lower still from 240 Hz up) so VRR stays engaged; with VRR off, it caps at the refresh rate. With DLSS frame generation on, the cap sent is the game's own rate, half of that, because frame generation doubles it on screen. The FPS row stays unticked until you answer, because a cap under the refresh rate repeats frames on a fixed-refresh display.
+
 ### HAGS for NVIDIA Frame Gen
 
 DLSS Frame Gen requires **Hardware-accelerated GPU scheduling (HAGS)** enabled:

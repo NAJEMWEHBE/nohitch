@@ -104,11 +104,18 @@ export function buildSetupSheet(
   });
 }
 
-/** Rows ticked when the sheet opens: every changed row the user did not set by hand. */
-export function defaultTicks(rows: readonly SheetRow[]): LaunchSettingId[] {
+/**
+ * Rows ticked when the sheet opens: every changed row the user did not set by hand. Until
+ * the G-SYNC/FreeSync question is answered the FPS cap row waits: a cap just under the
+ * refresh rate suits a VRR display but repeats frames on a fixed-refresh one.
+ */
+export function defaultTicks(
+  rows: readonly SheetRow[],
+  { vrrAnswered = true }: { vrrAnswered?: boolean } = {}
+): LaunchSettingId[] {
   return normalizeTicks(
     rows,
-    rows.filter((r) => !r.same && !r.userSet).map((r) => r.id)
+    rows.filter((r) => !r.same && !r.userSet && (vrrAnswered || r.id !== 'target-fps')).map((r) => r.id)
   );
 }
 

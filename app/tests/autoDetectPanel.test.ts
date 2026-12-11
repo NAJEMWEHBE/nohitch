@@ -108,6 +108,14 @@ describe('the setup sheet', () => {
     expect(html).toMatch(/aria-pressed="true"[^>]*>No</);
   });
 
+  it('asks for the display answer on the FPS cap row while it is "Not sure"', () => {
+    const rec = recommendForHost(probe);
+    const current = { profile: { ...STOCK_PROFILES[1], targetFps: 30 }, overrides: {} };
+    const rows = buildSetupSheet(current, rec, []);
+    expect(rowHtml(view({ rows, vrr: 'unsure' }), 'Target FPS')).toContain('Answer the G-SYNC or FreeSync question first');
+    expect(rowHtml(view({ rows, vrr: 'yes' }), 'Target FPS')).not.toContain('question first');
+  });
+
   it('lists the advice the Runtime cannot take yet, apart from the sheet', () => {
     const html = view();
     expect(html).toContain('Not sent yet');
