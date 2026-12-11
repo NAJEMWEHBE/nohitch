@@ -83,11 +83,34 @@ pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
 
 #[cfg(windows)]
 fn component_eq_windows(a: Component<'_>, b: Component<'_>) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    if std::mem::discriminant(&a) != std::mem::discriminant(&b) {
-        return false;
+    match (a, b) {
+        (Component::Prefix(pa), Component::Prefix(pb)) => {
+            use std::path::Prefix;
+            match (pa.kind(), pb.kind()) {
+                (
+                    Prefix::Disk(da) | Prefix::VerbatimDisk(da),
+                    Prefix::Disk(db) | Prefix::VerbatimDisk(db),
+                ) => da.eq_ignore_ascii_case(&db),
+                (
+                    Prefix::UNC(sa, sha) | Prefix::VerbatimUNC(sa, sha),
+                    Prefix::UNC(sb, shb) | Prefix::VerbatimUNC(sb, shb),
+                ) => os_str_eq_windows(sa, sb) && os_str_eq_windows(sha, shb),
+                (Prefix::Verbatim(va), Prefix::Verbatim(vb)) => os_str_eq_windows(va, vb),
+                (Prefix::DeviceNS(da), Prefix::DeviceNS(db)) => os_str_eq_windows(da, db),
+                _ => false,
+            }
+        }
+        (Component::RootDir, Component::RootDir)
+        | (Component::CurDir, Component::CurDir)
+        | (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(na), Component::Normal(nb)) => os_str_eq_windows(na, nb),
+        _ => false,
     }
-    let (a, b) = (a.as_os_str(), b.as_os_str());
+}
+
+#[cfg(windows)]
+fn os_str_eq_windows(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    use std::os::windows::ffi::OsStrExt;
     match (a.to_str(), b.to_str()) {
         (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
         _ => a
@@ -99,8 +122,9 @@ fn component_eq_windows(a: Component<'_>, b: Component<'_>) -> bool {
     }
 }
 
-/// Canonicalizes the longest existing prefix of `path` and re-appends the
-/// rest, so that paths which do not exist yet can still be compared.
+/// Canonicalizes the longest existing prefix of `path` and replays the rest,
+/// re-canonicalizing whenever the replayed path lands back on an existing
+/// entry (for example a junction or symlink reached after `..`).
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -125,7 +149,12 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
                         Component::ParentDir => {
                             out.pop();
                         }
-                        Component::Normal(name) => out.push(name),
+                        Component::Normal(name) => {
+                            out.push(name);
+                            if let Ok(resolved) = std::fs::canonicalize(&out) {
+                                out = resolved;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -163,4 +192,41 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_starts_with_treats_verbatim_and_plain_prefixes_equally() {
+        assert!(path_starts_with(
+            Path::new(r"\\?\C:\work\cache\data"),
+            Path::new(r"C:\work\cache"),
+        ));
+        assert!(path_starts_with(
+            Path::new(r"c:\work\cache\data"),
+            Path::new(r"\\?\C:\WORK\CACHE"),
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"\\?\D:\work\cache\data"),
+            Path::new(r"C:\work\cache"),
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"\\?\C:\work\cache-other"),
+            Path::new(r"C:\work\cache"),
+        ));
+        assert!(path_starts_with(
+            Path::new(r"\\?\UNC\server\share\cache\data"),
+            Path::new(r"\\SERVER\Share\cache"),
+        ));
+        assert!(path_starts_with(
+            Path::new(r"\\server\share\cache\data"),
+            Path::new(r"\\?\UNC\server\share\cache"),
+        ));
+        assert!(!path_starts_with(
+            Path::new(r"\\?\UNC\server\other\cache"),
+            Path::new(r"\\server\share\cache"),
+        ));
+    }
 }
