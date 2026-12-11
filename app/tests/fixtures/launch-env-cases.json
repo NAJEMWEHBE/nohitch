@@ -266,6 +266,37 @@
         "LARP_D3D12_DRED"
       ],
       "warnings": ["Upscaler mode unknown", "Present mode triple_buffer"]
+    },
+    {
+      "name": "a tiny fraction of a worker is not a whole number",
+      "settings": { "telemetry": true, "pipelineWorkers": 1e-17 },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["is not a whole number; LARP_PIPELINE_WORKERS not sent."]
+    },
+    {
+      "name": "a quality named like a built-in object key has no scale",
+      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "constructor" },
+      "env": [["NOHITCH_TELEMETRY", "1"], ["LARP_UPSCALER", "fsr"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": ["Upscaler quality constructor has no Runtime scale; LARP_UPSCALER_SCALE not sent."]
     }
   ]
 }

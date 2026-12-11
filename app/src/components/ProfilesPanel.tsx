@@ -157,7 +157,7 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
     id: 'dred-mode',
     group: 'Storage & Diagnostics',
     name: 'DRED crash breadcrumbs',
-    impact: 'Captures exact GPU page-fault context on stalls (adds 2–5% cost only when armed).',
+    impact: 'Always On sends LARP_D3D12_DRED=1 so the Runtime records GPU page-fault context; Off sends nothing.',
     safeDefault: DRED_MODE_DEFAULT,
     value: DRED_MODE_DEFAULT,
     tag: 'All',
@@ -278,7 +278,7 @@ export function ProfilesPanel({
         <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
           <div>
             <div className="kd-label" style={{ marginBottom: 8 }}>
-              GPU vendor profile (automatically adjusts available upscalers &amp; heap limits)
+              GPU vendor profile (picks the upscalers offered and what is sent at launch)
             </div>
             <div className="kd-detent-group" role="group" aria-label="Hardware vendor">
               {(

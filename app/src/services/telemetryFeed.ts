@@ -9,6 +9,7 @@ import {
   type TuningProfile,
   type WarningCode,
 } from '../contracts/telemetry';
+import { NOT_WIRED_LABEL } from '../contracts/launch';
 import type { HostProbeReport } from './tauriBridge';
 
 export interface TelemetryStreamSample {
@@ -231,6 +232,14 @@ export function evaluatePreflightChecks(
   const frameGenInvalidForVendor =
     vendor !== 'nvidia-rtx' && profile.presentMode === 'frame_gen_dlss_g';
   const vendorMismatch = upscalerInvalidForVendor || frameGenInvalidForVendor;
+  // The Deck offers these, but the Runtime has no support for them yet, so nothing is sent.
+  const unsentUpscaler =
+    profile.upscalerMode === 'xess'
+      ? 'Intel XeSS'
+      : profile.upscalerMode === 'dlss_rr'
+        ? 'DLSS Ray Reconstruction'
+        : null;
+  const preciseFault = precisionFaults > 0 || simulateFault;
 
   const checks: PreflightCheck[] = [
     {
@@ -252,24 +261,17 @@ export function evaluatePreflightChecks(
     {
       id: 'shader-precision',
       label: 'Shader Precision Guards',
-      status:
-        precisionFaults > 0 || simulateFault
-          ? 'blocked'
-          : !profile.precisionGuardStrict
-            ? 'check'
-            : 'pass',
-      detail:
-        precisionFaults > 0 || simulateFault
-          ? 'Missing precise qualifier detected in lighting shader; launch blocked.'
-          : !profile.precisionGuardStrict
-            ? 'Strict Precision Guard is disabled; shader math regressions will only warn.'
-            : `${shaderCount} replacement shaders verified from repo inventory with 0 RGB9E5 faults.`,
-      action:
-        precisionFaults > 0 || simulateFault
-          ? 'Restore Precision Guard in shaders/replace'
-          : !profile.precisionGuardStrict
-            ? 'Re-enable Strict Precision Guard'
-            : undefined,
+      // Only the bundled shader inventory moves this check: the Runtime does not read the
+      // Strict Precision Guard setting yet, so turning it off changes nothing at launch.
+      status: preciseFault ? 'blocked' : 'pass',
+      detail: preciseFault
+        ? 'Missing precise qualifier detected in lighting shader; launch blocked.'
+        : `${shaderCount} replacement shaders verified from repo inventory with 0 RGB9E5 faults.${
+            profile.precisionGuardStrict
+              ? ''
+              : ` The Strict Precision Guard switch is ${NOT_WIRED_LABEL}: the Runtime does not read it.`
+          }`,
+      action: preciseFault ? 'Restore Precision Guard in shaders/replace' : undefined,
     },
     {
       id: 'vendor-upscaler',
@@ -277,20 +279,27 @@ export function evaluatePreflightChecks(
         vendor === 'nvidia-rtx'
           ? 'GPU Vendor & Upscaler/FG Match'
           : 'GPU Vendor & Upscaler/Pacing Match',
-      status: vendorMismatch ? 'blocked' : 'pass',
+      status: vendorMismatch ? 'blocked' : unsentUpscaler ? 'check' : 'pass',
       detail: frameGenInvalidForVendor
         ? `NVIDIA DLSS Frame Generation (frame_gen_dlss_g) is unsupported on ${vendor}; switch to VRR Tearing or VSync.`
         : upscalerInvalidForVendor
-          ? `Selected ${profile.upscalerMode} is unsupported on ${vendor}; switch to FSR 3.1 or XeSS.`
-          : `Active mode ${profile.upscalerMode} / ${profile.presentMode} matches ${vendor}.`,
-      action: vendorMismatch ? 'Switch to vendor-supported mode' : undefined,
+          ? `Selected ${profile.upscalerMode} is unsupported on ${vendor}; switch to FSR.`
+          : unsentUpscaler
+            ? `${unsentUpscaler} has no Runtime support yet, so LARP_UPSCALER not sent and the title runs without it.`
+            : `Active mode ${profile.upscalerMode} / ${profile.presentMode} matches ${vendor}.`,
+      action: vendorMismatch
+        ? 'Switch to vendor-supported mode'
+        : unsentUpscaler
+          ? `Pick ${vendor === 'nvidia-rtx' ? 'DLSS Super Resolution or FSR' : 'FSR'} to send an upscaler`
+          : undefined,
     },
     {
       id: 'commit-headroom',
       label: 'Windows Commit Budget',
-      status: profile.commitReserveGb >= 4 ? 'pass' : 'check',
-      detail: `${profile.commitReserveGb} GiB reserve enforced; pipeline queue capped at ${profile.compileWorkersCap} workers.`,
-      action: profile.commitReserveGb < 4 ? 'Raise commit reserve to 4 GiB' : undefined,
+      // The Runtime does not read the commit reserve yet, so it cannot move the verdict.
+      status: 'pass',
+      detail: `Commit reserve ${profile.commitReserveGb} GiB is ${NOT_WIRED_LABEL}: the Runtime does not read it. Compile workers ${profile.compileWorkersCap}, sent as LARP_PIPELINE_WORKERS.`,
+      action: undefined,
     },
     {
       id: 'flip-isolation',

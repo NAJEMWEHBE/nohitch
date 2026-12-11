@@ -78,7 +78,7 @@ const UPSCALER_QUALITY_TOKENS: Record<string, string> = {
 };
 
 /** Catalog `dred-mode`: its default and the one option that turns DRED on. */
-export const DRED_MODE_DEFAULT = 'Off (Armed on Stall)';
+export const DRED_MODE_DEFAULT = 'Off';
 export const DRED_MODE_ALWAYS_ON = 'Always On (Diag)';
 
 /** What the Deck sends with a launch. Mirrors `LaunchSettings` in launcher.rs (camelCase). */
@@ -143,7 +143,7 @@ export function launchSettingsFor(
     targetFps: profile.targetFps,
     upscalerMode: profile.upscalerMode,
     // An option the Runtime has no scale for goes as it is, and the backend refuses it.
-    upscalerQuality: UPSCALER_QUALITY_TOKENS[quality] ?? quality,
+    upscalerQuality: Object.hasOwn(UPSCALER_QUALITY_TOKENS, quality) ? UPSCALER_QUALITY_TOKENS[quality] : quality,
     presentMode: profile.presentMode,
     subrenderWorkers: profile.subrenderWorkers,
     dredAlwaysOn: (overrides['dred-mode'] ?? DRED_MODE_DEFAULT) === DRED_MODE_ALWAYS_ON,
@@ -232,7 +232,7 @@ export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
   const upscaling = upscaler === 'dlss' || upscaler === 'fsr';
 
   if (s.upscalerQuality !== undefined) {
-    const scale = UPSCALER_SCALES[s.upscalerQuality];
+    const scale = Object.hasOwn(UPSCALER_SCALES, s.upscalerQuality) ? UPSCALER_SCALES[s.upscalerQuality] : undefined;
     if (scale === undefined) {
       warnings.push(`Upscaler quality ${s.upscalerQuality} has no Runtime scale; LARP_UPSCALER_SCALE not sent.`);
     } else if (upscaling) {
@@ -310,7 +310,9 @@ export function describeRuntimeStatus(status: RuntimeProcessStatus | null): stri
   if (status.running) return `Runtime running (process ${status.pid}).`;
   const code = status.exit_code;
   const last = [...status.log_tail].reverse().find((l) => l.trim().length > 0);
-  if (code === 0) return `Runtime closed normally (exit code 0).`;
+  const lastText = last ? ` Last output: ${last.trim()}` : '';
+  // Exit code 0 can come from a launcher stub whose successor failed, so it is not called normal.
+  if (code === 0) return `Runtime ended (exit code 0).${lastText}`;
   const codeText = code === null ? 'no exit code' : `exit code ${code}`;
-  return `Runtime stopped (${codeText}).${last ? ` Last output: ${last.trim()}` : ''}`;
+  return `Runtime stopped (${codeText}).${lastText}`;
 }

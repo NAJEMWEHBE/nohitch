@@ -97,7 +97,7 @@ pub struct SettingsEnv {
 
 /// A whole number, if `v` is one.
 fn whole(v: f64) -> Option<f64> {
-    (v.is_finite() && v.fract().abs() < f64::EPSILON).then_some(v)
+    (v.is_finite() && v.fract() == 0.0).then_some(v)
 }
 
 /// The Runtime variables for `s`. Mirrored by `planRuntimeEnv` in the UI's
@@ -379,8 +379,8 @@ fn strip_ansi(s: &str) -> String {
 /// The Runtime relaunches itself when a title calls `XLaunchNewGame`: the tracked child
 /// starts a successor process and exits. On Windows the child is put in a Job Object right
 /// after spawn, so every process it starts later is born inside the same job; "running"
-/// means the job still has live processes and Stop ends the whole job. Closing the job
-/// (Deck exit) ends the tree too.
+/// means the job still has live processes and Stop ends the whole job. Closing the Deck
+/// (the job handle) leaves a running Runtime alone, as a launcher should.
 #[cfg(windows)]
 mod job {
     use std::io;
@@ -389,9 +389,8 @@ mod job {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        QueryInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     };
 
     pub struct Job(HANDLE);
@@ -400,34 +399,15 @@ mod job {
     unsafe impl Send for Job {}
 
     impl Job {
-        /// A new unnamed job whose processes all end when its last handle closes.
+        /// A new unnamed job. Its processes keep running when the handle closes (Deck exit);
+        /// only `terminate` ends them.
         pub fn new() -> io::Result<Job> {
             // SAFETY: null attributes and name are allowed; the handle is owned by the Job.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let job = Job(handle);
-            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            // SAFETY: `info` is a valid structure of the class and size passed.
-            let ok = unsafe {
-                SetInformationJobObject(
-                    job.0,
-                    JobObjectExtendedLimitInformation,
-                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            };
-            if ok == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(job)
+            Ok(Job(handle))
         }
 
         /// Puts `child` in the job; processes it starts afterwards join the job too.
@@ -499,7 +479,7 @@ const STOP_WAIT: Duration = Duration::from_secs(5);
 
 struct Tracked {
     child: Child,
-    /// The child and everything it starts; dropping it ends them all.
+    /// The child and everything it starts (Stop ends them all; dropping it does not).
     job: job::Job,
     pid: u32,
     /// The original child's exit code, kept for display.
@@ -1083,6 +1063,33 @@ mod tests {
             "the successor survived Stop"
         );
         assert!(!l.status().running);
+    }
+
+    /// Closing the Deck (dropping the Launcher and its job handle) leaves a running Runtime
+    /// alone; only Stop ends it.
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_deck_leaves_the_runtime_running() {
+        let state = temp_dir("deck-close");
+        let plan = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: ["-n", "30", "127.0.0.1"].map(OsString::from).to_vec(),
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let l = Launcher::default();
+        let pid = l.start(&plan).unwrap().pid.unwrap();
+        assert!(procs::alive(pid, "ping.exe"));
+        drop(l);
+        std::thread::sleep(Duration::from_millis(500));
+        let still_alive = procs::alive(pid, "ping.exe");
+        let _ = std::process::Command::new(system32("taskkill.exe"))
+            .args(["/F", "/PID", &pid.to_string()])
+            .output();
+        assert!(still_alive, "closing the Deck ended the running Runtime");
     }
 
     #[test]
