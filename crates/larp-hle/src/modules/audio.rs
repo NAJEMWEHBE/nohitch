@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -572,9 +572,9 @@ struct Taken {
     takes: u32,
     partial_takes: u32,
     /// When the title's read last emptied the ring while the context had
-    /// input left; cleared by the decoder's next block (the audio
-    /// telemetry's late refills).
-    emptied_at: Option<Instant>,
+    /// input left, and how many blocks the title took (whose play time is the
+    /// refill budget); cleared by the decoder's next block.
+    emptied_at: Option<(Instant, u32)>,
 }
 
 /// A context's state on our side, under its two locks (the text above).
@@ -583,6 +583,9 @@ struct Slot {
     voice: Mutex<Option<Voice>>,
     /// Held over every write of the ring's shared words.
     ring: Mutex<Taken>,
+    /// True while the decoder still holds decoded (or pending-flush) PCM for
+    /// this context after all input packets have been consumed.
+    pcm_buffered: AtomicBool,
     /// Its underruns and late refills since the last audio line.
     counts: telemetry::Counts,
 }
@@ -592,6 +595,7 @@ impl Slot {
         Slot {
             voice: Mutex::new(None),
             ring: Mutex::new(Taken::default()),
+            pcm_buffered: AtomicBool::new(false),
             counts: telemetry::Counts::new(),
         }
     }
@@ -654,6 +658,18 @@ fn take_kept(token: u32, channels: usize, rate: u32) -> Option<xma::Decoder> {
     (k.at.elapsed() < KEPT_FOR && k.channels == channels && k.rate == rate).then_some(k.decoder)
 }
 
+fn next_token(counter: &AtomicU32) -> u32 {
+    let mut prev = counter.load(Ordering::Relaxed);
+    loop {
+        let token = if prev == 0 { 1 } else { prev };
+        let next = if token == u32::MAX { 1 } else { token + 1 };
+        match counter.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return token,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 /// Reads the token the context's overlap buffer (word 8) holds, if it is
 /// one of ours, and writes a new one there for this context. Both none
 /// when the context has no overlap buffer in the heap.
@@ -665,7 +681,7 @@ fn mark_overlap(context: Context) -> (Option<u32>, Option<u32>) {
     let bytes = buffer.as_bytes();
     let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     let found = (word(0) == OVERLAP_MARK && word(4) != 0).then(|| word(4));
-    let ours = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed).max(1);
+    let ours = next_token(&NEXT_TOKEN);
     let mut mark = [0u8; 8];
     mark[..4].copy_from_slice(&OVERLAP_MARK.to_le_bytes());
     mark[4..].copy_from_slice(&ours.to_le_bytes());
@@ -819,6 +835,7 @@ impl Xma {
             kept: false,
         });
         *lock(&slot.ring) = Taken::default();
+        slot.pcm_buffered.store(false, Ordering::Release);
         drop(voice);
         #[cfg(feature = "diagnostics")]
         count::ENABLES.fetch_add(1, Ordering::Relaxed);
@@ -831,6 +848,7 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let (voice, taken) = {
             let mut voice = lock_for_command(&slot.voice);
+            slot.pcm_buffered.store(false, Ordering::Release);
             (voice.take(), *lock(&slot.ring))
         };
         #[cfg(feature = "diagnostics")]
@@ -838,10 +856,12 @@ impl Xma {
         let Some(mut voice) = voice else {
             return;
         };
-        // Ended with every decoded sample written but before the decoder
-        // saw its input run out (the title took the last block and
-        // disabled it at once): its state is still the stream's.
-        if let (Some(token), false, true) = (voice.overlap, voice.kept, voice.pcm.is_empty())
+        // Ended with every decoded sample written and all input consumed,
+        // before the decoder saw its input run out: its state is still the
+        // stream's. Never keep state on a mid-stream stop or seek.
+        let input_used_up = voice.ended || context.field(0, 20, 2) == 0;
+        if input_used_up
+            && let (Some(token), false, true) = (voice.overlap, voice.kept, voice.pcm.is_empty())
             && let Some(decoder) = voice.decoder.take()
         {
             keep(token, decoder, context.channels(), rate(context));
@@ -891,8 +911,10 @@ impl Xma {
         let mut taken = lock_for_command(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
         let write = context.field(0, 27, 5);
-        // Input left: the decoder has not said it ran out.
-        let input_left = context.field(2, 31, 1) == 0;
+        // Input left: not yet errored out, and either an input buffer is still
+        // valid or the decoder still holds buffered samples to write out.
+        let input_left = context.field(2, 31, 1) == 0
+            && (context.field(0, 20, 2) != 0 || slot.pcm_buffered.load(Ordering::Acquire));
         // Empty: writable, and the write block at the read block.
         if input_left && context.field(1, 31, 1) == 1 && write == context.field(9, 0, 5) {
             slot.counts.underrun();
@@ -903,7 +925,7 @@ impl Xma {
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
             if input_left && read == write {
-                taken.emptied_at = Some(Instant::now());
+                taken.emptied_at = Some((Instant::now(), blocks.min(size).max(1)));
             }
         }
         taken.blocks += blocks as usize;
@@ -913,7 +935,7 @@ impl Xma {
         {
             count::READS.fetch_add(1, Ordering::Relaxed);
             // Empty (writable, and the write block at the read block) before the input ran out.
-            if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) == read && context.field(2, 31, 1) == 0 {
+            if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) == read && input_left {
                 count::DRAINED.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -1036,10 +1058,13 @@ fn step(index: u32, context: Context, voice: &mut Voice, slot: &Slot) -> bool {
     out.write_from(&block);
     telemetry::DECODE.record(decoding.elapsed().as_micros() as u64);
     voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
+    let has_more_pcm = !voice.pcm.is_empty()
+        || (voice.overlap.is_none() && voice.decoder.is_some() && !voice.ended);
+    slot.pcm_buffered.store(has_more_pcm, Ordering::Release);
     let write = (write + 1) % size;
     let mut taken = lock(ring);
-    if let Some(emptied) = taken.emptied_at.take() {
-        slot.counts.refilled(emptied.elapsed(), block_play_time(context));
+    if let Some((emptied, queued_blocks)) = taken.emptied_at.take() {
+        slot.counts.refilled(emptied.elapsed(), block_play_time(context) * queued_blocks);
     }
     context.set_field(0, 27, 5, write);
     if write == context.field(9, 0, 5) {
@@ -1086,16 +1111,20 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let valid = context.field(0, 20, 2);
     if valid & (1 << current) == 0 {
         if valid & (1 << (1 - current)) == 0 {
-            // Out of input: the state kept for a context that continues
-            // the stream, the overlap tail, then nothing.
+            // Out of input: when this context has an overlap buffer, keep the
+            // decoder state for the continuing context and skip the 256-sample
+            // flush tail (otherwise the next context overlap-adds it and those
+            // samples are heard twice). Without an overlap buffer, flush the
+            // tail as before.
             if let Some(decoder) = &mut voice.decoder {
                 if let (Some(token), false) = (voice.overlap, voice.kept) {
                     keep(token, decoder.clone(), channels, rate(context));
                     voice.kept = true;
+                } else if !voice.kept {
+                    voice.pcm_scratch.clear();
+                    decoder.flush(&mut voice.pcm_scratch);
+                    voice.pcm.extend(voice.pcm_scratch.iter().copied());
                 }
-                voice.pcm_scratch.clear();
-                decoder.flush(&mut voice.pcm_scratch);
-                voice.pcm.extend(voice.pcm_scratch.iter().copied());
             }
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
@@ -1829,7 +1858,7 @@ mod tests {
         contexts.start(0, &inputs[0], FRAMES as u32, &rings[0], Some(&overlaps[0]));
         contexts.decode();
         let a = contexts.written(0, &rings[0]);
-        assert_eq!(a[..FRAMES * 512], stream[..FRAMES * 512], "the first block decodes as the stream");
+        assert_eq!(a, stream[..FRAMES * 512], "the first block decodes as the stream with no extra flush tail");
         // The title copies the overlap buffer on, ends the first context and starts the next.
         overlaps[1].write(0, overlaps[0].bytes(256));
         contexts.xma.disable(0);
@@ -1837,11 +1866,63 @@ mod tests {
         contexts.decode();
         let b = contexts.written(1, &rings[1]);
         assert_eq!(
-            b[..FRAMES * 512],
+            b,
             stream[FRAMES * 512..],
-            "the second block continues the stream (no seam at the join)"
+            "the second block continues the stream (no seam at the join and no extra tail)"
         );
         contexts.xma.disable(1);
+    }
+
+    /// Disabling a context mid-stream (stop or seek) must not keep its
+    /// decoder state: a new sound reusing that overlap buffer starts cold.
+    #[test]
+    fn a_mid_stream_disable_does_not_carry_state_into_a_reused_overlap_buffer() {
+        const FIRST_FRAMES: usize = 4;
+        const SECOND_FRAMES: usize = 2;
+        let first = xma::synth::packets(FIRST_FRAMES, 11);
+        let second = xma::synth::packets(SECOND_FRAMES, 21);
+        let input0 = Memory::new(FIRST_FRAMES * xma::PACKET_BYTES, 2048);
+        input0.write(0, &first);
+        let input1 = Memory::new(SECOND_FRAMES * xma::PACKET_BYTES, 2048);
+        input1.write(0, &second);
+        let ring0 = Memory::new(4 * BLOCK_BYTES, 256);
+        let ring1 = Memory::new(RING as usize * BLOCK_BYTES, 256);
+        let overlap = Memory::new(256, 16);
+        let mut contexts = Contexts::new(2);
+
+        // Fill a 4-block ring (exactly 1 frame = 512 samples) out of 4 frames:
+        // `voice.pcm` is empty, but input is still valid (3 frames remain).
+        contexts.start_with_ring(0, &input0, FIRST_FRAMES as u32, &ring0, Some(&overlap), 4);
+        contexts.xma.pump(&mut Vec::new());
+        assert_eq!(contexts.words[1] >> 31, 0, "the 4-block ring is full after frame 0");
+        assert!(
+            lock(&contexts.xma.slots[0].voice).as_ref().expect("enabled").pcm.is_empty(),
+            "voice.pcm drained exactly into the 4-block ring"
+        );
+        // Stop/seek mid-stream, then reuse the same overlap buffer for a new sound.
+        contexts.xma.disable(0);
+        contexts.start(1, &input1, SECOND_FRAMES as u32, &ring1, Some(&overlap));
+        contexts.decode();
+        let out = contexts.written(1, &ring1);
+        assert_eq!(
+            out[..SECOND_FRAMES * 512],
+            decode_all(&second)[..],
+            "reusing an overlap buffer after a mid-stream disable must start cold"
+        );
+        contexts.xma.disable(1);
+    }
+
+    /// Wrapping past `u32::MAX` never emits 0 and never emits 1 twice.
+    #[test]
+    fn overlap_tokens_wrap_without_repeating_one_or_zero() {
+        let counter = AtomicU32::new(u32::MAX - 1);
+        let got = [
+            next_token(&counter),
+            next_token(&counter),
+            next_token(&counter),
+            next_token(&counter),
+        ];
+        assert_eq!(got, [u32::MAX - 1, u32::MAX, 1, 2]);
     }
 
     /// A context whose overlap buffer the title did not copy (a new
@@ -1857,7 +1938,7 @@ mod tests {
         let mut contexts = Contexts::new(1);
         contexts.start(0, &input, FRAMES as u32, &ring, Some(&overlap));
         contexts.decode();
-        assert_eq!(contexts.written(0, &ring)[..FRAMES * 512], decode_all(&data)[..]);
+        assert_eq!(contexts.written(0, &ring), decode_all(&data));
         contexts.xma.disable(0);
     }
 
@@ -1882,9 +1963,9 @@ mod tests {
         let (contexts, _input, _ring) = filled_ring();
         contexts.xma.advance_read(0, 4);
         let slot = &contexts.xma.slots[0];
-        let emptied = lock(&slot.ring).emptied_at.expect("the read emptied a ring with input left");
+        let (emptied, blocks) = lock(&slot.ring).emptied_at.expect("the read emptied a ring with input left");
         // As if the decoder came back 20 ms later.
-        lock(&slot.ring).emptied_at = Some(emptied - Duration::from_millis(20));
+        lock(&slot.ring).emptied_at = Some((emptied - Duration::from_millis(20), blocks));
         contexts.xma.pump(&mut Vec::new());
         assert_eq!(slot.counts.peek(), (0, 1), "(underruns, late refills)");
         assert_eq!(lock(&slot.ring).emptied_at, None, "the refill is counted once");
@@ -1899,6 +1980,50 @@ mod tests {
         contexts.xma.advance_read(0, 4);
         contexts.xma.advance_read(0, 0);
         assert_eq!(contexts.xma.slots[0].counts.peek(), (1, 0), "(underruns, late refills)");
+        contexts.xma.disable(0);
+    }
+
+    /// Taking 4 blocks (10.7 ms at 48 kHz mono) gives the decoder 4 blocks'
+    /// play time before a refill is late, not 1 block's (2.7 ms).
+    #[test]
+    fn late_refill_threshold_counts_the_blocks_the_title_took() {
+        let (contexts, _input, _ring) = filled_ring();
+        contexts.xma.advance_read(0, 4);
+        let slot = &contexts.xma.slots[0];
+        let (emptied, blocks) = lock(&slot.ring).emptied_at.expect("emptied with input left");
+        assert_eq!(blocks, 4);
+        // 5 ms is longer than 1 block (2.67 ms) but well within 4 blocks (10.67 ms).
+        lock(&slot.ring).emptied_at = Some((emptied - Duration::from_millis(5), blocks));
+        contexts.xma.pump(&mut Vec::new());
+        assert_eq!(slot.counts.peek(), (0, 0), "5 ms is not late after taking 4 blocks");
+
+        contexts.xma.advance_read(0, 4);
+        let (emptied, blocks) = lock(&slot.ring).emptied_at.expect("emptied with input left");
+        // 12 ms exceeds 4 blocks (10.67 ms).
+        lock(&slot.ring).emptied_at = Some((emptied - Duration::from_millis(12), blocks));
+        contexts.xma.pump(&mut Vec::new());
+        assert_eq!(slot.counts.peek(), (0, 1), "12 ms is late after taking 4 blocks");
+        contexts.xma.disable(0);
+    }
+
+    /// When the last frame fills the ring with no more input or buffered
+    /// samples left, reading those final blocks is neither an underrun nor a
+    /// refill wait.
+    #[test]
+    fn taking_the_final_blocks_of_a_stream_is_not_an_underrun_or_late_refill() {
+        let input = Memory::new(xma::PACKET_BYTES, 2048);
+        input.write(0, &xma::synth::packets(1, 51));
+        let ring = Memory::new(4 * BLOCK_BYTES, 256);
+        let overlap = Memory::new(256, 16);
+        let mut contexts = Contexts::new(1);
+        contexts.start_with_ring(0, &input, 1, &ring, Some(&overlap), 4);
+        contexts.xma.pump(&mut Vec::new());
+        assert_eq!(contexts.words[1] >> 31, 0, "ring is full with the stream's 4 blocks");
+        // Title reads the final 4 blocks and checks again before the decoder runs again.
+        contexts.xma.advance_read(0, 4);
+        assert!(lock(&contexts.xma.slots[0].ring).emptied_at.is_none(), "no input left to wait on");
+        contexts.xma.advance_read(0, 0);
+        assert_eq!(contexts.xma.slots[0].counts.peek(), (0, 0), "not an underrun after the last frame");
         contexts.xma.disable(0);
     }
 
