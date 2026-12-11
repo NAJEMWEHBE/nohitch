@@ -32,6 +32,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Settings the Runtime does not read yet are labelled **Not wired yet**. Today the Runtime reads the compile-worker cap (`LARP_PIPELINE_WORKERS`), `NOHITCH_TELEMETRY` and `NOHITCH_STATE_DIR`.
 
+## [1.0.1] - 2026-12-11
+
+### Added
+
+- GitHub Actions: CI (Node tools and Control Deck on Windows, Runtime and Control Deck Rust checks), a cloud release workflow (path remapping, Control Deck built with `tauri/custom-protocol`, optional signing step, SHA-256 manifest), and GitHub Pages deployment of `site/`.
+- `docs/RELEASE-SIGNING.md` and the release checker `scripts/Verify-NoHitchRelease.ps1`.
+- Compatibility registry: `docs/compatibility.json`, `tools/compat-tracker.mjs` and the generated `COMPATIBILITY.md`.
+- `tools/cross-vendor-audit.mjs`: static NVIDIA / AMD / Intel checks of the shader sources and presets.
+- Control Deck update check that runs only when you click it.
+- `--vrr on|off` flag for `tools/profile-cli.mjs`, used by the project page's command builder.
+
+### Fixed
+
+- The release ZIP now bundles the DirectX 12 Agility SDK 1.620.2 (`D3D12Core.dll`, `d3d12SDKLayers.dll` in `D3D12\`), the compiled `.dxil` shader replacements, and a Control Deck built with its bundled UI.
+- Setup Doctor treats the Hyper-V video adapter as a virtual/basic adapter, and its test expects BLOCKED on a headless CI machine with only the basic display adapter.
+- `Verify-NoHitchRelease.ps1` computes SHA-256 through .NET, so Windows PowerShell 5.1 works when started from PowerShell 7.
+- `preflight-cli` tests use the tool's own RAM and CPU thresholds.
+- Project page: Portable ZIP steps are kept apart from the Git-clone CLI commands, and the top Download button links the ZIP.
+
 ## [1.0.0] - 2026-12-11
 
 First release. Clean-room GPL-3.0-or-later work rooted at original upstream `cnf src_3 / 67a25de` (not forked from Vodka).
@@ -40,42 +59,45 @@ First release. Clean-room GPL-3.0-or-later work rooted at original upstream `cnf
 
 - Lock-free `TelemetryRing`, atomic snapshot writer, `StallReport` classifier, and live `nohitch.telemetry.v1` / `nohitch.stall.v1` bridge with clean shutdown flush.
 - Unified cross-vendor descriptor heap layout: 1M slots (NVIDIA) and 2M slots (AMD/Intel) sharing host window `[606783, 1000000)` and title null slot `606782`.
-- Generated `nohitch_slots.hlsli` macros replacing all 15,247 hardcoded slot literals across all 85 replacement shaders (DXIL byte-for-byte identical).
-- Real DXGI display mode enumeration with exact rational refresh rates (preserving 59.94 Hz = `60000/1001`).
-- Windows Commit Budget PSO compile gate and bounded `ByteGate` blob queue for 16 GB RAM stability.
-- 512 MiB VRAM headroom shield floor and `CleanOnly` 64 KiB sparse tiled-UMA page manager.
+- Generated `nohitch_slots.hlsli` macros in place of the hardcoded descriptor slot numbers in the 85 replacement shaders.
+- DXGI display mode enumeration with rational refresh rates (59.94 Hz stays `60000/1001`).
+- Windows commit-budget PSO compile gate (one compile per free GiB of commit above a 2 GiB reserve) and bounded `ByteGate` blob queue, aimed at low-RAM PCs.
+- VRAM placement cap: title copies stay under four fifths of the card's budget, and 512 MiB more is kept free only with frame generation on and a budget under 10 GiB.
+- `CleanOnly` 64 KiB sparse tiled-UMA page manager: a prototype, unit-tested, not used by the Runtime yet.
 - Desktop Control Deck (Tauri v2 + React 19 + TypeScript):
-  - System32-pinned live DXGI hardware probe.
+  - System32-pinned DXGI hardware probe in the backend (the UI does not show its results yet; you pick the GPU vendor).
   - 60 Hz 4-channel telemetry oscilloscope and CapFrameX 1% / 0.1% lows.
-  - Cross-vendor NVIDIA / AMD / Intel clamping with 1-click revert.
-  - Precision Guard Inspector covering all 85 guarded shaders.
-- Interactive offline-ready product showcase and quick-start portal (`site/index.html`).
+  - Cross-vendor NVIDIA / AMD / Intel clamping, and a button that applies the Stock Baseline preset.
+  - Precision Guard Inspector covering the 85 replacement shaders.
+- Interactive project page and quick-start portal (`site/index.html`).
 - Portable CLI suite: `setup-doctor.mjs`, `profile-cli.mjs`, `diag-bundle.mjs`, `preflight-cli.mjs`, `bench-harness.mjs`, `shader-audit.mjs`, `privacy-check.mjs`, `release-audit.mjs`, `verify-all.mjs`.
 - PowerShell 5.1 tooling: `tools/package-nohitch.ps1` and `scripts/Start-NoHitch.ps1`.
 - Plain-English guides: `docs/EASY-INSTALL-AND-PLAY-GUIDE.md` and `docs/SETTINGS-AND-TUNING-GUIDE.md`.
 
 ### Performance
 
-- Parallel `dxc` shader build: 6.4× faster (81.2 s → 12.7 s).
-- Zero-drift 128-bit rational QPC frame pacer with high-resolution waitable timers and overrun skip.
+No performance numbers were recorded in the repo for these changes.
+
+- Parallel `dxc` shader build (a developer build step; the release ZIP ships compiled `.dxil`).
+- QPC frame pacer on a fixed microsecond grid, with high-resolution waitable timers and overrun skip.
 - D3D12 Enhanced Barrier narrowing (shader-read guarded) and batch deduplication.
 - Tiered hybrid queue waiter (spin → yield → high-resolution timer).
-- Lock-free `SlotTable` and 64-shard fence-safe `ShardedViews`.
-- O(N) zero-alloc `XmaFramer`, 64 MiB DirectStorage `StagingPool`, O(log N) AVL `IntervalIndex`, zero-alloc `BcScratch`, and zero-alloc Streamline tags.
+- Lock-free `SlotTable` and 64-shard fence-safe `ShardedViews`: built and unit-tested, not used by the Runtime yet.
+- O(N) zero-alloc XMA framing, 64 MiB DirectStorage `StagingPool`, O(log N) AVL `IntervalIndex`, zero-alloc `BcScratch`, and zero-alloc Streamline tags.
 - Direct `ID3D12GraphicsCommandList7::OMSetDepthBounds` and shared offline `Arc<Host>`.
 
 ### Fixed
 
 - D3D12-spec-compliant RT compaction (`ALLOW_COMPACTION` preserved on in-place updates; post-build query skipped on updates).
 - Monotonic DLSS frame-generation cap and sanitized pre-exposure input.
-- APU heap `HeapPin` refcounted guards eliminating audio use-after-free races.
-- Dead-HWND `IsWindow` check before GPU work/`Present` and occluded `DXGI_PRESENT_TEST` backoff preventing hangs and CPU/GPU spin.
-- Replaced all 5 deprecated `Atomic::fetch_update` calls for a zero-warning workspace build.
+- APU heap `HeapPin` refcounted guards against audio use-after-free races.
+- Dead-HWND `IsWindow` check before GPU work/`Present`, and occluded `DXGI_PRESENT_TEST` backoff, aimed at hangs and CPU/GPU spin.
+- Replaced the 5 deprecated `Atomic::fetch_update` calls. (In CI only the Control Deck runs clippy with `-D warnings`.)
 
 ### Security & Privacy
 
 - DXGI probe pins DLL loading via `LOAD_LIBRARY_SEARCH_SYSTEM32`.
-- Derived shader cache clearing strictly enforces save-folder isolation (refusing equal, nested, symlinked, or root paths).
-- `privacy-check.mjs` and `release-audit.mjs` verify zero personal paths, hostnames, emails, secrets, AI trailers, or time-locks.
-- `diag-bundle.mjs` scrubs personal paths (including spaced usernames), hostnames, IPs, emails, and tokens before export.
-- Zero third-party titles, DRM, or keys.
+- The Control Deck's shader cache clearing refuses equal, nested, symlinked, or root paths next to the save folder.
+- `privacy-check.mjs` and `release-audit.mjs` check for personal paths, hostnames, e-mails, secrets, AI trailers, and time-locks.
+- `diag-bundle.mjs` replaces Windows user-profile paths (including names with spaces), UNC network paths, this PC's hostname and username, IPv4 addresses, e-mails, and known token formats before export.
+- No third-party titles, DRM, or keys in the repo.

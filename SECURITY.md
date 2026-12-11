@@ -1,12 +1,12 @@
 # Security & Privacy Policy
 
-## Privacy Guarantee
+## Privacy
 
-NoHitch is designed to run **100% locally** with zero cloud telemetry, zero analytics, and zero background network calls.
+NoHitch has no analytics or telemetry upload. The Control Deck's update check runs only when you click it (it asks the GitHub releases API for the latest version).
 
-- **Diagnostic bundles** (`node tools/diag-bundle.mjs`) automatically scrub usernames, Windows user-profile paths (including spaces), IP addresses, tokens, and environment secrets before saving.
-- **Portable releases** (`tools/package-nohitch.ps1`) scan every staged text file and compiled `.exe`/`.dll` (ASCII and UTF-16LE) to block leaked builder paths or credentials.
-- **Cache safety** guarantees derived shader cache resets never touch game saves or overlapping directories.
+- **Diagnostic bundles** (`node tools/diag-bundle.mjs`) replace these before saving: IPv4 addresses (except loopback and `0.0.0.0`), e-mail addresses, known token formats (`Bearer` tokens, GitHub `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` and `github_pat_` tokens, `sk-` keys, Google `AIza` keys, AWS `AKIA` keys), Windows user-profile paths (a drive's `Users` folder plus the profile name, including names with spaces), UNC network paths (`\\server\share\...`), and this PC's hostname and username. Other secrets, such as arbitrary environment-variable values, and IPv6 addresses are not matched: read a bundle before you share it.
+- **Portable releases** (`tools/package-nohitch.ps1`) scan the staged `README.md` and `LICENSE`, every staged file with one of a fixed list of text extensions (`.txt`, `.md`, `.json`, `.toml`, `.yaml`, `.yml`, `.ini`, `.cfg`, `.hlsl`, `.glsl`, `.xml`), and every staged `.exe` and `.dll` (as ASCII and UTF-16LE). They look for user-profile paths (Windows, macOS, Linux), the builder's own user-profile path, and AWS `AKIA`, GitHub `ghp_` and `sk-` keys. Files with other extensions are not scanned.
+- **Cache safety:** the Control Deck's cache button clears only its own folder, `%LOCALAPPDATA%\NoHitch\shader-cache`. It refuses a cache folder that is a symlink or junction, equal to the save folder, or nested inside it (or the other way round). It does not touch the Runtime's own cache, `%LOCALAPPDATA%\larp\cache\shaders`.
 
 ## Reporting a Vulnerability or Privacy Leak
 
@@ -16,4 +16,4 @@ If you discover a security bug (such as an unsafe DLL load, path traversal in ca
 2. Open a private security advisory via GitHub's **Security -> Report a vulnerability** tab on `NAJEMWEHBE/nohitch`.
 3. Include minimal reproduction steps, affected component (`runtime`, `control-deck`, `tools`), and your OS/Rust/Node version.
 
-We aim to acknowledge reports promptly and ship verified fixes with regression tests.
+We aim to acknowledge reports and to ship fixes with regression tests.

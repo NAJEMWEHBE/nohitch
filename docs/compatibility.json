@@ -48,61 +48,59 @@
       "id": "nvidia-rtx-40-50",
       "tier": "NVIDIA RTX 40 / 50 (Ada / Blackwell)",
       "vendor": "NVIDIA",
-      "profile": "nvidia-rtx-balanced / nvidia-rtx-max",
+      "profile": "nvidia-rtx-flagship / nvidia-rtx-balanced",
       "descriptorHeap": "1M Unified (D3D12 Tier 3)",
-      "upscaler": "DLSS SR + optional Frame Generation (FSR 3.1 fallback)",
+      "upscaler": "DLSS or FSR; DLSS or FSR frame generation",
       "automatedTests": "verified",
-      "automatedSummary": "196/196 Rust engine tests + 13/13 live DXGI probe tests",
-      "physicalSilicon": "verified-probe",
-      "notes": "Verified via live native DXGI probe (D3D12 Resource Binding Tier 3, DXR 1.1, Shader Model 6.8, VRAM budget, display refresh) and 196 Rust engine tests. Live in-game FPS is untested pending community title reports."
+      "automatedSummary": "Rust engine unit tests + Control Deck backend tests (7 DXGI probe tests, one a smoke test that accepts the fallback probe)",
+      "physicalSilicon": "pending-hardware",
+      "notes": "Not verified on hardware: no saved DXGI probe output is kept in the repo. Not tested with a game."
     },
     {
       "id": "nvidia-rtx-20-30",
       "tier": "NVIDIA RTX 20 / 30 (Turing / Ampere)",
       "vendor": "NVIDIA",
-      "profile": "nvidia-rtx-balanced",
+      "profile": "nvidia-rtx-balanced / nvidia-rtx-8gb-safe",
       "descriptorHeap": "1M Unified (D3D12 Tier 3)",
-      "upscaler": "DLSS SR (512 MiB VRAM shield <= 10 GB; Frame Gen off)",
+      "upscaler": "DLSS or FSR; FSR frame generation (DLSS frame generation needs RTX 40 / 50); 512 MiB kept free only with frame generation on and a budget under 10 GiB",
       "automatedTests": "verified",
-      "automatedSummary": "196/196 Rust engine tests + Setup Doctor dual-GPU checks",
-      "physicalSilicon": "verified-probe",
-      "notes": "Verified via live native DXGI Tier 3 / DXR 1.1 probe, Setup Doctor discrete-over-integrated GPU selection, and automated VRAM-shield tests. Live in-game runs pending community reports."
+      "automatedSummary": "Rust engine unit tests + Setup Doctor GPU-selection tests",
+      "physicalSilicon": "pending-hardware",
+      "notes": "Not verified on hardware: no saved DXGI probe output is kept in the repo. Not tested with a game."
     },
     {
       "id": "amd-radeon-rdna-2-3-4",
       "tier": "AMD Radeon RDNA 2 / 3 / 4 (RX 6000 / 7000 / 9000)",
       "vendor": "AMD",
-      "profile": "amd-radeon-parity",
+      "profile": "amd-radeon-rdna",
       "descriptorHeap": "2M Unified (D3D12 Tier 3, nohitch_slots.hlsli)",
-      "upscaler": "FSR 3.1 (NVIDIA DLSS stripped cleanly)",
+      "upscaler": "FSR; FSR frame generation (DLSS needs an NVIDIA card)",
       "automatedTests": "verified",
-      "automatedSummary": "2M heap unit tests + 15,247 slot-literal sweep + 85-shader DXC audit",
       "physicalSilicon": "pending-hardware",
-      "notes": "2M unified descriptor heap, cross-vendor shader slot macros, and FSR 3.1 auto-tuning are verified by automated unit and shader tests. Physical AMD Radeon silicon validation is explicitly pending community hardware reports."
+      "notes": "Passes static checks; untested on AMD hardware. Not tested with a game."
     },
     {
       "id": "intel-arc-a-b",
       "tier": "Intel Arc A / B Series (Alchemist / Battlemage)",
       "vendor": "Intel",
-      "profile": "intel-arc-parity",
+      "profile": "intel-arc-xess",
       "descriptorHeap": "2M Unified / 1M Safe Parity (D3D12 Tier 3, nohitch_slots.hlsli)",
-      "upscaler": "XeSS (DLSS stripped; 768 MiB conservative VRAM shield <= 8 GB)",
+      "upscaler": "FSR or the title's own upscaler (the Runtime has no XeSS); FSR frame generation",
       "automatedTests": "verified",
-      "automatedSummary": "2M/1M heap unit tests + 85-shader DXC audit + conservative shield tests",
       "physicalSilicon": "pending-hardware",
-      "notes": "Descriptor heap layout, shader precision guard, and XeSS / conservative VRAM shield tuning pass automated unit and shader tests. Physical Intel Arc silicon validation is explicitly pending community hardware reports."
+      "notes": "Passes static checks; untested on Arc. The preset name intel-arc-xess is historical: the Runtime's upscaler choices are off, DLSS and FSR. Not tested with a game."
     },
     {
       "id": "ram-16gb-safe",
-      "tier": "16 GB RAM Safe Tier (All GPU Vendors)",
+      "tier": "Low-RAM PCs (All GPU Vendors)",
       "vendor": "All Vendors",
       "profile": "low-ram-16gb-safe",
-      "descriptorHeap": "Vendor-matched (1M NVIDIA / 2M AMD & Intel) + clamped PSO workers",
-      "upscaler": "Vendor-matched + 6 GiB OS commit reserve & 64 KiB CleanOnly sparse UMA",
+      "descriptorHeap": "Vendor-matched (1M NVIDIA / 2M AMD & Intel)",
+      "upscaler": "Vendor-matched; compile gate: one PSO compile at a time per free GiB of Windows commit above a 2 GiB reserve",
       "automatedTests": "verified",
-      "automatedSummary": "16 GB RAM clamping, sparse UMA, and worker-cap unit/stress tests",
+      "automatedSummary": "Compile-gate and worker-cap unit tests",
       "physicalSilicon": "verified-unit-stress",
-      "notes": "Shader/PSO compile worker caps, 6 GiB OS commit headroom reserve, and 64 KiB sparse UMA page clamping are verified via Rust engine and auto-tuner unit/stress tests. Extended live-title RAM traces pending community reports."
+      "notes": "The Runtime limits concurrent compiles by free commit and does not detect installed RAM. The CleanOnly sparse UMA manager and its 6 GiB reserve helper are a prototype with no callers. No live-title RAM traces."
     }
   ],
   "schemaExample": {

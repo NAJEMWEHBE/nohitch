@@ -1,10 +1,12 @@
 # NoHitch: Easy Install and Play Guide
 
-About one minute to get running. Short steps. Skip what you don't need.
+Short steps. Skip what you don't need.
+
+NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
 
 ---
 
-## 1. 60-Second Portable Install
+## 1. Portable Install
 
 1. Download `NoHitch-<ver>-win64.zip`.
 2. Right-click the zip, choose **Properties**, tick **Unblock** if you see it, then click **OK**.
@@ -13,16 +15,21 @@ About one minute to get running. Short steps. Skip what you don't need.
    - **Not** inside Program Files. Windows blocks apps from writing there.
 4. Open the folder and run **NoHitch Control Deck**.
 5. Check the **Preflight Health** panel:
-   - **All green:** you're ready. Go to section 3.
-   - **Any yellow or red:** run the Setup Doctor (section 2).
+   - **All green:** the Control Deck's settings checks passed. Go to section 3.
+   - **Any yellow or red:** fix what it names, or run the Setup Doctor (section 2).
 
-> NoHitch is portable: there's no installer. To remove it, delete the folder.
+> NoHitch is portable: there's no installer. To remove it:
+>
+> 1. Delete the NoHitch folder.
+> 2. Delete `%LOCALAPPDATA%\NoHitch` (Control Deck state, logs and its shader cache).
+> 3. Delete `%LOCALAPPDATA%\larp` (the Runtime's cache and data).
+> 4. On NVIDIA cards the Runtime may have written a driver profile for its program (this needs administrator rights). It stays after the folders are gone. Remove it with NVIDIA Profile Inspector or the driver's own settings program.
 
 ---
 
-## 2. One-Click Setup Doctor
+## 2. Setup Doctor (needs a GitHub clone)
 
-Open a terminal in the NoHitch folder and run:
+The ZIP has no `tools\` folder. To run the Setup Doctor, clone the repository from GitHub (or download its source code ZIP), open a terminal in that folder and run:
 
     node tools/setup-doctor.mjs
 
@@ -32,35 +39,37 @@ You need Node.js installed (the LTS version from nodejs.org). The Doctor only ch
 |---|---|---|
 | **VC++ Runtime** | Microsoft Visual C++ Redistributable (x64) | Install the latest x64 package from Microsoft. |
 | **DirectX 12** | GPU and driver support DirectX 12 | Update your graphics driver. |
-| **Pagefile headroom** | Enough virtual memory on 16 GB RAM PCs | Set the pagefile to **System managed size**. |
+| **Pagefile headroom** | Enough virtual memory (commit) | Set the pagefile to **System managed size**. |
 | **HAGS** | Hardware-Accelerated GPU Scheduling is on (needed for DLSS Frame Generation) | Turn it on (path below), then restart. |
 | **Overlay conflicts** | Other overlays hooking the game (chat, recording, FPS counters) | Close or disable the extra overlays. |
 | **Save-folder isolation** | NoHitch's own data folder is kept apart from your saves | Move the NoHitch folder somewhere separate. |
 
 **Turn on HAGS:** Settings → System → Display → Graphics → **Advanced graphics settings** → Hardware-accelerated GPU scheduling → **On** → restart.
 
-Run the Doctor again after any fix. Then reopen Control Deck and confirm Preflight Health is green.
+Run the Doctor again after any fix. Then reopen Control Deck and check Preflight Health.
 
 ---
 
 ## 3. Picking Your GPU Profile
 
-Not sure what GPU you have? Open **Task Manager → Performance → GPU**. The name is top right.
+Not sure what GPU you have? Open **Task Manager → Performance → GPU**. The name is top right. The Control Deck does not detect it for you: you pick the vendor.
 
-| Your GPU | Choose this profile | Upscaling and pacing |
+| Your GPU | Choose this vendor | Runtime upscaler options |
 |---|---|---|
-| **NVIDIA RTX 20 / 30 series** | NVIDIA RTX | DLSS upscaling with monotonic QPC pacing (DLSS Frame Gen requires RTX 40/50). |
-| **NVIDIA RTX 40 / 50 series** | NVIDIA RTX | DLSS upscaling plus optional DLSS Frame Generation (needs HAGS on). |
-| **AMD Radeon RX 6000 / 7000 / 9000** | AMD Radeon RDNA | FSR 3.1 upscaling with VRR Tearing and monotonic QPC pacing. |
-| **Intel Arc A / B series** | Intel Arc | XeSS upscaling with VRR Tearing and monotonic QPC pacing. |
+| **NVIDIA RTX 20 / 30 series** | NVIDIA RTX | DLSS or FSR. FSR frame generation works on any card; DLSS Frame Gen needs RTX 40/50. |
+| **NVIDIA RTX 40 / 50 series** | NVIDIA RTX | DLSS or FSR, plus DLSS or FSR frame generation (DLSS Frame Gen needs HAGS on). |
+| **AMD Radeon RX 6000 / 7000 / 9000** | AMD Radeon RDNA | FSR and FSR frame generation. Untested on AMD hardware. |
+| **Intel Arc A / B series** | Intel Arc | FSR or the title's own upscaler, and FSR frame generation. There is no XeSS. Untested on Arc. |
+
+> **Not wired yet:** choosing a vendor or profile in the Control Deck does not set DLSS, FSR, frame generation or VRR in the Runtime. Only the compile-worker cap is sent when you launch. Settings are not saved between sessions yet.
 
 ### Only 16 GB of RAM?
 
-Also turn on **Low-Commit Safe Compile** mode.
+You can pick the **Low-Commit Safe Compile** profile.
 
-- It keeps memory use lower while shaders compile, so the PC doesn't run out.
-- The first load can take longer. Later loads are normal.
-- Leave it off if you have 32 GB or more.
+- It sends a lower compile-worker cap (4) to the Runtime at launch. This one setting is wired.
+- The Runtime also limits compiles on its own: one at a time per free GiB of Windows commit above 2 GiB.
+- The first load may take longer.
 
 ---
 
@@ -71,19 +80,21 @@ Control Deck has two views. Play in one, tune in the other.
 | | **Compact Play** | **Pit-Wall Bay** |
 |---|---|---|
 | **Use it for** | Playing | Tuning and checking |
-| **What you see** | A clean quick-launch screen | Full panel: 60 Hz scope, settings, diagnostics |
-| **While gaming** | **0 Hz**: paused while hidden | Live when open |
+| **What you see** | A clean quick-launch screen | Full panel: scope, settings, diagnostics |
+| **While gaming** | Graphs pause while the Deck is hidden or after Launch | Same |
 
-### Why 0 Hz matters
+With no Runtime attached, the graphs show a demo, not your PC.
 
-When hidden behind your game, NoHitch stops refreshing completely.
+### What pausing does
 
-That keeps zero overhead on your game and protects **DXGI Independent Flip**, the fastest, lowest-latency way Windows shows game frames. A busy overlay can knock a game off that path. NoHitch won't.
+When the Control Deck is hidden, or after you press Launch, its graphs stop redrawing. The Deck still checks once a second whether the Runtime is running.
+
+The aim is to keep the Deck's own work small while you play, so it does not get in the way of **DXGI Independent Flip**, the low-latency way Windows shows game frames. This has not been measured.
 
 ### Two buttons worth knowing
 
-- **Revert all to Stock Baseline:** one click puts every setting NoHitch changed back to how it was before.
-- **Stall Diagnostics:** records each hitch with its time and burst count so you can see when and why it happened.
+- **Revert all to Stock Baseline:** applies the Stock Baseline preset. It is not an undo of your earlier changes, and it does not remove the NVIDIA driver profile (see section 1).
+- **Stall Diagnostics:** while the Runtime is live, shows recent long frames with their time and a possible cause. There is no burst count for live data; the inject buttons on that page are a demo.
 
 > **Rule of thumb:** play in Compact Play. Open Pit-Wall Bay only when tuning or checking telemetry.
 
@@ -96,7 +107,7 @@ That keeps zero overhead on your game and protects **DXGI Independent Flip**, th
 | **"Windows protected your PC"** pop-up | Click **More info → Run anyway**, only for a zip from the official NoHitch release. |
 | **App won't start, or files look blocked** | Delete the folder, **Unblock** the zip in its Properties, and unzip again. |
 | **"VCRUNTIME140.dll was not found"** | Install the latest Microsoft Visual C++ Redistributable (x64) and restart. |
-| **"Access denied" or settings won't save** | Move NoHitch out of OneDrive and Program Files, or allow it in Windows Security → Ransomware protection. |
+| **"Access denied"** | Move NoHitch out of OneDrive and Program Files, or allow it in Windows Security → Ransomware protection. |
 | **"'node' is not recognized"** | Install Node.js LTS from nodejs.org, then close and reopen the terminal. |
 
-Still stuck? Run the Setup Doctor (`node tools/setup-doctor.mjs`) and check the action list it prints.
+Still stuck? From a GitHub clone, run the Setup Doctor (`node tools/setup-doctor.mjs`) and check the action list it prints.

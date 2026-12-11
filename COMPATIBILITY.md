@@ -2,7 +2,7 @@
 
 # NoHitch Compatibility & Hardware Validation Tracker
 
-Strict, evidence-first tracking of verified subsystems, live DXGI hardware probes, and community title reports across NVIDIA RTX, AMD Radeon, and Intel Arc.
+Tracking of subsystem checks, DXGI hardware probes, and community title reports across NVIDIA RTX, AMD Radeon, and Intel Arc.
 
 > **Submit a Hardware or Title Report:** [Open the 1-Click Hardware Report Form](https://github.com/NAJEMWEHBE/nohitch/issues/new?template=hardware_report.yml) (template: [`.github/ISSUE_TEMPLATE/hardware_report.yml`](.github/ISSUE_TEMPLATE/hardware_report.yml))
 
@@ -12,10 +12,10 @@ Strict, evidence-first tracking of verified subsystems, live DXGI hardware probe
 
 NoHitch is a clean-room repository containing zero copyrighted game files, encryption keys, or assets. Subsystem and DXGI hardware-probe results are tracked separately from game title reports. Zero copyrighted titles have been tested in this repository yet; every title entry will require a verified community or clean-room runtime report.
 
-- **Automated Engine & Shader Matrix:** **5/5** tiers verified via automated unit, shader, and auto-tuner tests.
-- **Live Native DXGI Hardware Probes:** **2/5** tiers verified on physical silicon via live DXGI probe (`D3D12 Tier 3`, `DXR 1.1`, `SM 6.8`) and `196` Rust engine tests.
-- **Unit & Stress Clamping Tiers:** **1/5** tier verified via automated memory-clamping and sparse UMA stress tests.
-- **Pending Physical Silicon:** **2/5** tiers (`AMD Radeon RDNA 2 / 3 / 4 (RX 6000 / 7000 / 9000)`, `Intel Arc A / B Series (Alchemist / Battlemage)`) explicitly marked `pending-hardware` until physical hardware reports arrive.
+- **Automated Engine & Shader Matrix:** **5/5** tiers with passing automated unit, shader, or auto-tuner tests (no hardware run).
+- **DXGI Hardware Probes:** **0/5** tiers with a saved live DXGI probe result in the repo.
+- **Unit-Test-Only Tiers:** **1/5** tier covered by automated unit tests only.
+- **Pending Physical Silicon:** **4/5** tiers (`NVIDIA RTX 40 / 50 (Ada / Blackwell)`, `NVIDIA RTX 20 / 30 (Turing / Ampere)`, `AMD Radeon RDNA 2 / 3 / 4 (RX 6000 / 7000 / 9000)`, `Intel Arc A / B Series (Alchemist / Battlemage)`) explicitly marked `pending-hardware` until physical hardware reports arrive.
 - **Title Compatibility Registry:** **0 titles tested** in this clean-room repository (zero copyrighted game titles tested yet).
 
 ---
@@ -24,11 +24,9 @@ NoHitch is a clean-room repository containing zero copyrighted game files, encry
 
 | Hardware Tier | Descriptor Heap | Upscaler & Safety Guard | Automated Tests | Physical Silicon | Evidence & Honesty Notes |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA RTX 40 / 50 (Ada / Blackwell)** | 1M Unified (D3D12 Tier 3) | DLSS SR + optional Frame Generation (FSR 3.1 fallback) | `verified` — 196/196 Rust engine tests + 13/13 live DXGI probe tests | `verified-probe` | Verified via live native DXGI probe (D3D12 Resource Binding Tier 3, DXR 1.1, Shader Model 6.8, VRAM budget, display refresh) and 196 Rust engine tests. Live in-game FPS is untested pending community title reports. |
-| **NVIDIA RTX 20 / 30 (Turing / Ampere)** | 1M Unified (D3D12 Tier 3) | DLSS SR (512 MiB VRAM shield <= 10 GB; Frame Gen off) | `verified` — 196/196 Rust engine tests + Setup Doctor dual-GPU checks | `verified-probe` | Verified via live native DXGI Tier 3 / DXR 1.1 probe, Setup Doctor discrete-over-integrated GPU selection, and automated VRAM-shield tests. Live in-game runs pending community reports. |
-| **AMD Radeon RDNA 2 / 3 / 4 (RX 6000 / 7000 / 9000)** | 2M Unified (D3D12 Tier 3, nohitch_slots.hlsli) | FSR 3.1 (NVIDIA DLSS stripped cleanly) | `verified` — 2M heap unit tests + 15,247 slot-literal sweep + 85-shader DXC audit | `pending-hardware` | 2M unified descriptor heap, cross-vendor shader slot macros, and FSR 3.1 auto-tuning are verified by automated unit and shader tests. Physical AMD Radeon silicon validation is explicitly pending community hardware reports. |
-| **Intel Arc A / B Series (Alchemist / Battlemage)** | 2M Unified / 1M Safe Parity (D3D12 Tier 3, nohitch_slots.hlsli) | XeSS (DLSS stripped; 768 MiB conservative VRAM shield <= 8 GB) | `verified` — 2M/1M heap unit tests + 85-shader DXC audit + conservative shield tests | `pending-hardware` | Descriptor heap layout, shader precision guard, and XeSS / conservative VRAM shield tuning pass automated unit and shader tests. Physical Intel Arc silicon validation is explicitly pending community hardware reports. |
-| **16 GB RAM Safe Tier (All GPU Vendors)** | Vendor-matched (1M NVIDIA / 2M AMD & Intel) + clamped PSO workers | Vendor-matched + 6 GiB OS commit reserve & 64 KiB CleanOnly sparse UMA | `verified` — 16 GB RAM clamping, sparse UMA, and worker-cap unit/stress tests | `verified-unit-stress` | Shader/PSO compile worker caps, 6 GiB OS commit headroom reserve, and 64 KiB sparse UMA page clamping are verified via Rust engine and auto-tuner unit/stress tests. Extended live-title RAM traces pending community reports. |
+| **NVIDIA RTX 40 / 50 (Ada / Blackwell)** | 1M Unified (D3D12 Tier 3) | DLSS or FSR; DLSS or FSR frame generation | `verified` — Rust engine unit tests + Control Deck backend tests (7 DXGI probe tests, one a smoke test that accepts the fallback probe) | `pending-hardware` | Not verified on hardware: no saved DXGI probe output is kept in the repo. Not tested with a game. |
+| **NVIDIA RTX 20 / 30 (Turing / Ampere)** | 1M Unified (D3D12 Tier 3) | DLSS or FSR; FSR frame generation (DLSS frame generation needs RTX 40 / 50); 512 MiB kept free only with frame generation on and a budget under 10 GiB | `verified` — Rust engine unit tests + Setup Doctor GPU-selection tests | `pending-hardware` | Not verified on hardware: no saved DXGI probe output is kept in the repo. Not tested with a game. |
+| **Low-RAM PCs (All GPU Vendors)** | Vendor-matched (1M NVIDIA / 2M AMD & Intel) | Vendor-matched; compile gate: one PSO compile at a time per free GiB of Windows commit above a 2 GiB reserve | `verified` — Compile-gate and worker-cap unit tests | `verified-unit-stress` | The Runtime limits concurrent compiles by free commit and does not detect installed RAM. The CleanOnly sparse UMA manager and its 6 GiB reserve helper are a prototype with no callers. No live-title RAM traces. |
 
 ---
 
