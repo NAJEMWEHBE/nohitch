@@ -12454,6 +12454,12 @@ impl<'a> Lower<'a> {
             if kind == 5 && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
+            // Texel coordinates the immediate sampler asks for (`FORCE_UNNORMALIZED`,
+            // [`super::sampler::unnormalized`]) are taken as the instruction's `unorm` bit's:
+            // a D3D12 sampler has no such mode.
+            let unorm = &(*unorm
+                || matches!(ss, Source::Constant(w)
+                    if w.len() >= 4 && super::sampler::unnormalized([w[0], w[1], w[2], w[3]])));
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.

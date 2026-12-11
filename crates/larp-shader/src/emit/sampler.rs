@@ -80,8 +80,7 @@ impl StaticSampler {
 /// bit. A D3D12 sampler has no such mode, so the translation divides them by
 /// the size of level 0 (`crate::emit::lower`, the sample's coordinates).
 pub fn unnormalized(w: [u32; 4]) -> bool {
-    let _ = w;
-    false // stub: the test comes first
+    w[0] >> 15 & 1 != 0
 }
 
 #[cfg(test)]
