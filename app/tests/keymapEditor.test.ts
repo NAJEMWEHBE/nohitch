@@ -34,6 +34,7 @@ import {
 import { readKeymap, resetKeymap, writeKeymapLines } from '../src/services/tauriBridge';
 import rustKeymapSource from '../../crates/larp-keymap/src/lib.rs?raw';
 import keymapStateFixture from './fixtures/ipc/KeymapState.json';
+import keymapSwapCases from './fixtures/keymap-swap-cases.json';
 
 describe('keymapEditor: pure bind, auto-swap, linked pairs, reserved keys, clear, reset', () => {
   it('binds a Primary or Secondary slot and preserves extra tokens past slot 2', () => {
@@ -489,5 +490,18 @@ describe('keymapEditor: sensitivity, Sprint Mode, and Tauri IPC bridge', () => {
     const resetRes = await resetKeymap();
     expect(invoke).toHaveBeenCalledWith('reset_keymap');
     expect(resetRes?.keymap_path).toBe(keymapStateFixture.keymap_path);
+  });
+
+  it('matches the shared backend/frontend auto-swap fixture cases (including Sprint/LS linked pair)', () => {
+    for (const c of keymapSwapCases) {
+      const base = parseShippedDefaultBindings(c.ini);
+      const res = bindActionSlot(base, c.action, c.slot as 'primary' | 'secondary', c.key);
+      expect(res.ok, c.name).toBe(true);
+      if (!res.ok) continue;
+      for (const [actName, expectedSlots] of Object.entries(c.expected)) {
+        const row = res.nextBindings.find((b) => b.output.toLowerCase() === actName.toLowerCase());
+        expect([row?.primary ?? null, row?.secondary ?? null], `${c.name}:${actName}`).toEqual(expectedSlots);
+      }
+    }
   });
 });

@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -21,6 +21,42 @@ pub const SHIPPED_DEFAULT_KEYMAP: &str = include_str!("../../../assets/bindings.
 pub const BINDINGS_ENV_VAR: &str = "LARP_MNK_BINDINGS";
 /// Environment variable overriding the NoHitch per-user state folder.
 pub const STATE_DIR_ENV_VAR: &str = "NOHITCH_STATE_DIR";
+/// Maximum accepted `bindings.ini` size in bytes (64 KiB).
+pub const MAX_KEYMAP_BYTES: u64 = 64 * 1024;
+/// Valid finite range for stick/wheel `Sensitivity` (`bindings.ini`).
+pub const SENSITIVITY_MIN: f32 = 0.0001;
+pub const SENSITIVITY_MAX: f32 = 1.0;
+/// Valid finite range for native mouse look `AimSensitivity` (radians per count).
+pub const AIM_SENSITIVITY_MIN: f32 = 0.00005;
+pub const AIM_SENSITIVITY_MAX: f32 = 0.05;
+
+/// Reads a `bindings.ini` file with a strict [`MAX_KEYMAP_BYTES`] size cap.
+pub fn read_keymap_bytes_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_KEYMAP_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("keymap file exceeds {MAX_KEYMAP_BYTES} byte size limit"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_KEYMAP_BYTES as usize));
+    file.take(MAX_KEYMAP_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_KEYMAP_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("keymap file exceeds {MAX_KEYMAP_BYTES} byte size limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reads a UTF-8 `bindings.ini` file with a strict [`MAX_KEYMAP_BYTES`] size cap.
+pub fn read_keymap_string_bounded(path: &Path) -> std::io::Result<String> {
+    let bytes = read_keymap_bytes_bounded(path)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid UTF-8: {e}")))
+}
 
 /// Pseudo virtual-key codes for mouse wheel notches (unassigned in Win32 VK space).
 pub const WHEEL_UP_VK: u8 = 0x0E;
@@ -737,7 +773,8 @@ pub fn parse_keymap(file: &str) -> Result<ParsedKeymap, ParseError> {
                 .parse::<f32>()
                 .ok()
                 .filter(|s| s.is_finite() && *s > 0.0)
-                .ok_or_else(err)?;
+                .ok_or_else(err)?
+                .clamp(SENSITIVITY_MIN, SENSITIVITY_MAX);
             continue;
         }
         if out.eq_ignore_ascii_case("AimSensitivity") {
@@ -745,7 +782,8 @@ pub fn parse_keymap(file: &str) -> Result<ParsedKeymap, ParseError> {
                 val.parse::<f32>()
                     .ok()
                     .filter(|s| s.is_finite() && *s > 0.0)
-                    .ok_or_else(err)?,
+                    .ok_or_else(err)?
+                    .clamp(AIM_SENSITIVITY_MIN, AIM_SENSITIVITY_MAX),
             );
             continue;
         }
@@ -1294,7 +1332,7 @@ where
     F: FnOnce(&str) -> Result<Vec<Patch>, String>,
 {
     let _lock = FileLock::acquire(target, LOCK_TIMEOUT)?;
-    let existing = match fs::read_to_string(target) {
+    let existing = match read_keymap_string_bounded(target) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", target.display())),
@@ -1319,7 +1357,8 @@ pub fn patch_file_locked(target: &Path, patches: &[Patch]) -> Result<String, Str
 pub fn reset_file_locked(user_path: &Path, shipped_path: Option<&Path>) -> Result<(), String> {
     let _lock = FileLock::acquire(user_path, LOCK_TIMEOUT)?;
     let bytes = if let Some(src) = shipped_path.filter(|p| p.is_file()) {
-        fs::read(src).map_err(|e| format!("cannot read shipped keymap {}: {e}", src.display()))?
+        read_keymap_bytes_bounded(src)
+            .map_err(|e| format!("cannot read shipped keymap {}: {e}", src.display()))?
     } else {
         SHIPPED_DEFAULT_KEYMAP.as_bytes().to_vec()
     };
@@ -1346,7 +1385,7 @@ pub fn seed_or_merge_user_keymap(
         let Some(src) = shipped else {
             return Ok(SeedOutcome::NoSource);
         };
-        let bytes = fs::read(src)
+        let bytes = read_keymap_bytes_bounded(src)
             .map_err(|e| format!("cannot read shipped keymap {}: {e}", src.display()))?;
         atomic_write_bytes(user_path, &bytes)
             .map_err(|e| format!("cannot seed keymap {}: {e}", user_path.display()))?;
@@ -1357,9 +1396,9 @@ pub fn seed_or_merge_user_keymap(
         return Ok(SeedOutcome::AlreadyPresent { merged_lines: 0 });
     };
 
-    let existing = fs::read_to_string(user_path)
+    let existing = read_keymap_string_bounded(user_path)
         .map_err(|e| format!("cannot read user keymap {}: {e}", user_path.display()))?;
-    let shipped_text = fs::read_to_string(src)
+    let shipped_text = read_keymap_string_bounded(src)
         .map_err(|e| format!("cannot read shipped keymap {}: {e}", src.display()))?;
 
     if let Some((merged, count)) = merge_missing_from_shipped(&existing, &shipped_text) {
@@ -1810,5 +1849,43 @@ mod tests {
         assert_eq!(fs::read_to_string(&user).unwrap(), SHIPPED_DEFAULT_KEYMAP);
         let parsed = parse_keymap(&fs::read_to_string(&user).unwrap()).unwrap();
         assert_eq!(parsed.buttons[0], vec![13, 32]);
+    }
+
+    #[test]
+    fn parse_keymap_clamps_sensitivity_to_finite_safe_range() {
+        let huge = parse_keymap("Sensitivity = 1e38\nAimSensitivity = 100\n").unwrap();
+        assert!(
+            huge.sensitivity <= 1.0 && huge.sensitivity.is_finite(),
+            "Sensitivity must be clamped to safe max, got {}",
+            huge.sensitivity
+        );
+        let tiny = parse_keymap("Sensitivity = 1e-30\nAimSensitivity = 1e-30\n").unwrap();
+        assert!(
+            tiny.sensitivity >= 0.0001,
+            "Sensitivity must be clamped to safe min, got {}",
+            tiny.sensitivity
+        );
+        assert!(
+            tiny.aim.sensitivity.unwrap() >= 0.00005 && huge.aim.sensitivity.unwrap() <= 0.05,
+            "AimSensitivity must stay in runtime safe range"
+        );
+    }
+
+    #[test]
+    fn keymap_file_ops_refuse_files_larger_than_64_kib() {
+        let dir = TempDir::new("oversized");
+        let path = dir.join("bindings.ini");
+        let oversized = format!("A = Enter\n# {}\n", "x".repeat(70 * 1024));
+        fs::write(&path, &oversized).unwrap();
+
+        let err = patch_file_locked(
+            &path,
+            &[Patch::Setting {
+                key: "InvertY".into(),
+                value: "on".into(),
+            }],
+        )
+        .expect_err("oversized bindings.ini (>64 KiB) must be refused");
+        assert!(err.to_ascii_lowercase().contains("limit") || err.to_ascii_lowercase().contains("too large") || err.contains("65536"), "{err}");
     }
 }

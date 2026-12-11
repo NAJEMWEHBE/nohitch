@@ -271,12 +271,10 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
                 Some(prev) if prev != at => {
                     let dx = at.0 - prev.0;
                     let dy = at.1 - prev.1;
-                    super::mnk::record_mouse_motion(dx, dy);
                     let mag = u64::from(dx.unsigned_abs()).saturating_add(u64::from(dy.unsigned_abs()));
                     super::tracker::MENU_MOUSE.motion(mag);
                 }
                 None if moved => {
-                    super::mnk::record_mouse_motion(1, 0);
                     super::tracker::MENU_MOUSE.motion(1);
                 }
                 _ => {}
@@ -300,7 +298,6 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
         wm::WM_LBUTTONDOWN => {
             place(norm);
             ui.lmb.press(at, norm);
-            super::mnk::record_mouse_click();
             super::tracker::MENU_MOUSE.click();
             if map {
                 set_map_cursor_active(true);
@@ -318,7 +315,6 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             place(norm);
             set_map_cursor_active(true);
             ui.mmb.press(at, norm);
-            super::mnk::record_mouse_click();
             super::tracker::MENU_MOUSE.click();
         }
         wm::WM_MBUTTONUP if map => {
@@ -328,7 +324,6 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             }
         }
         wm::WM_MBUTTONDOWN => {
-            super::mnk::record_mouse_click();
             super::tracker::MENU_MOUSE.click();
         }
         wm::WM_MBUTTONUP => {}
@@ -338,7 +333,6 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             }
             ui.rmb = true;
             ui.pulse(B);
-            super::mnk::record_mouse_click();
             super::tracker::MENU_MOUSE.click();
         }
         wm::WM_RBUTTONUP => ui.rmb = false,
@@ -349,13 +343,11 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             *held = down;
             if down {
                 ui.pulse(button);
-                super::mnk::record_mouse_click();
                 super::tracker::MENU_MOUSE.click();
             }
         }
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
-            super::mnk::record_mouse_wheel(delta);
             if delta != 0 {
                 super::tracker::MENU_MOUSE.wheel(u64::from(delta.unsigned_abs() / 120));
             }
@@ -447,7 +439,6 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::gameinput::mnk;
 
     fn lparam_xy(x: i16, y: i16) -> isize {
         ((u32::from(y as u16) << 16) | u32::from(x as u16)) as isize
@@ -459,8 +450,9 @@ mod tests {
 
     #[test]
     fn controller_mode_blocks_menu_and_map_hover_drag_wheel_and_clicks() {
+        use super::super::tracker::MENU_MOUSE;
         let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mnk::take_mouse_activity();
+        let before = MENU_MOUSE.read();
 
         // Enabled: menu hover, click, and wheel all work and publish mouse activity.
         set_allowed(true);
@@ -474,17 +466,16 @@ mod tests {
         assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(120), 0));
         let wheel_pad = pad(UiMode::Menu, 0);
         assert_ne!(wheel_pad.buttons & UP, 0, "wheel up must scroll menu up when allowed");
-        let activity = mnk::take_mouse_activity();
-        assert!(activity.motion_counts >= 70, "expected pixel motion >= 70, got {activity:?}");
-        assert_eq!(activity.clicks, 1);
-        assert_eq!(activity.wheel_delta, 120);
+        let after = MENU_MOUSE.read();
+        assert!(after.motion - before.motion >= 70, "expected pixel motion >= 70, got {before:?} -> {after:?}");
+        assert_eq!(after.clicks - before.clicks, 1);
+        assert_eq!(after.wheel - before.wheel, 1);
 
         // Map drag & cursor active work when allowed.
         assert!(window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(400, 400)));
         assert!(window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(430, 440)));
         assert!(map_cursor_active());
         assert!(take_drag().is_some());
-        let _ = mnk::take_mouse_activity();
 
         // Switch to Controller Only (menumouse disallowed): everything clears & blocks.
         assert!(window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(460, 470)));
@@ -495,7 +486,7 @@ mod tests {
         assert!(take_drag().is_none());
         assert_eq!(take_zoom_wheel(), 0);
         assert_eq!(pad(UiMode::Menu, 1 << 1), PadState::default());
-        let _ = mnk::take_mouse_activity();
+        let blocked_before = MENU_MOUSE.read();
 
         // Further mouse messages in Menu or Map mode are ignored when disallowed.
         assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(100, 100)));
@@ -508,7 +499,7 @@ mod tests {
         assert!(!map_cursor_active());
         assert_eq!(pad(UiMode::Menu, 1 << 1), PadState::default());
         assert_eq!(pad(UiMode::Map, 1 << 1), PadState::default());
-        assert_eq!(mnk::take_mouse_activity(), mnk::MouseActivity::default());
+        assert_eq!(MENU_MOUSE.read(), blocked_before);
     }
 
     #[test]
@@ -517,7 +508,6 @@ mod tests {
         use larp_gpu::livetelemetry::InputFamily;
 
         let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = mnk::take_mouse_activity();
         set_allowed(true);
 
         let mut tracker = Tracker::new();

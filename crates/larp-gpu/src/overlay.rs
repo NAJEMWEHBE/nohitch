@@ -843,6 +843,34 @@ mod copy {
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     /// Computes the `(x, y)` top-left destination pixel for `place` on a
+    /// `width` x `height` back buffer given the performance HUD's corner,
+    /// returning `None` if the panel with its inset does not fit.
+    /// When the performance HUD occupies `BottomRight`, `Place::Notice`
+    /// moves to the opposite free bottom corner (`BottomLeft`).
+    pub(super) fn place_origin_for_hud(
+        place: Place,
+        width: u32,
+        height: u32,
+        panel_w: u32,
+        panel_h: u32,
+        inset: u32,
+        hud_corner: super::hud::Corner,
+    ) -> Option<(u32, u32)> {
+        if panel_w.saturating_add(inset) > width || panel_h.saturating_add(inset) > height {
+            return None;
+        }
+        Some(match place {
+            Place::Middle => ((width - panel_w) / 2, (height - panel_h) / 2),
+            Place::Corner => (inset, inset),
+            Place::Top => ((width - panel_w) / 2, inset),
+            Place::Notice => match hud_corner {
+                super::hud::Corner::BottomRight => (inset, height - panel_h - inset),
+                _ => (width - panel_w - inset, height - panel_h - inset),
+            },
+        })
+    }
+
+    /// Computes the `(x, y)` top-left destination pixel for `place` on a
     /// `width` x `height` back buffer, returning `None` if the panel with its
     /// inset does not fit.
     pub(super) fn place_origin(
@@ -853,15 +881,7 @@ mod copy {
         panel_h: u32,
         inset: u32,
     ) -> Option<(u32, u32)> {
-        if panel_w.saturating_add(inset) > width || panel_h.saturating_add(inset) > height {
-            return None;
-        }
-        Some(match place {
-            Place::Middle => ((width - panel_w) / 2, (height - panel_h) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - panel_w) / 2, inset),
-            Place::Notice => (width - panel_w - inset, height - panel_h - inset),
-        })
+        place_origin_for_hud(place, width, height, panel_w, panel_h, inset, super::hud::corner())
     }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
@@ -1072,5 +1092,36 @@ mod tests {
 
         clear_all();
         assert!(!shown());
+    }
+
+    #[test]
+    fn notice_moves_to_free_corner_when_hud_is_bottom_right() {
+        let (w, h, pw, ph, inset) = (1920, 1080, 240, 48, 16);
+        let rects_overlap = |(ax, ay, aw, ah): (u32, u32, u32, u32), (bx, by, bw, bh): (u32, u32, u32, u32)| {
+            ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+        };
+        let f9_rect = (inset, inset, 300, 120);
+        for hud_corner in [
+            hud::Corner::TopLeft,
+            hud::Corner::TopRight,
+            hud::Corner::BottomLeft,
+            hud::Corner::BottomRight,
+        ] {
+            let (nx, ny) = copy::place_origin_for_hud(Place::Notice, w, h, pw, ph, inset, hud_corner).unwrap();
+            let (hx, hy) = hud::place(hud_corner, (300, 120), (w, h), inset).unwrap();
+            assert!(
+                !rects_overlap((nx, ny, pw, ph), (hx, hy, 300, 120)),
+                "Place::Notice at ({nx},{ny}) overlaps HUD at ({hx},{hy}) for {hud_corner:?}"
+            );
+            assert!(
+                !rects_overlap((nx, ny, pw, ph), f9_rect),
+                "Place::Notice at ({nx},{ny}) overlaps top-left F9 corner for {hud_corner:?}"
+            );
+        }
+        // Specifically when HUD is BottomRight, Notice sits in the opposite free bottom corner (BottomLeft).
+        assert_eq!(
+            copy::place_origin_for_hud(Place::Notice, w, h, pw, ph, inset, hud::Corner::BottomRight),
+            Some((inset, h - ph - inset))
+        );
     }
 }

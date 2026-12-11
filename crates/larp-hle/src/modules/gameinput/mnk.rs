@@ -54,62 +54,6 @@ pub(crate) fn forget_buttons() {
     LATCHED.store(0, Relaxed);
 }
 
-/// Mouse activity accumulated since the last poll across native mouse look,
-/// menu/map mouse, and stick-emulated mouse (`mnk`).
-///
-/// Consumed by the last-input device tracker (Ticket 03) via [`take_mouse_activity`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MouseActivity {
-    /// Accumulated absolute motion magnitude (raw counts or client pixels).
-    pub motion_counts: u32,
-    /// Number of mouse button presses.
-    pub clicks: u32,
-    /// Accumulated absolute wheel delta (`120` per standard notch).
-    pub wheel_delta: u32,
-}
-
-impl MouseActivity {
-    /// Returns `true` if any mouse motion, click, or wheel activity occurred.
-    pub fn any(&self) -> bool {
-        self.motion_counts > 0 || self.clicks > 0 || self.wheel_delta > 0
-    }
-}
-
-static MOUSE_MOTION_COUNTS: AtomicU32 = AtomicU32::new(0);
-static MOUSE_CLICKS: AtomicU32 = AtomicU32::new(0);
-static MOUSE_WHEEL_DELTA: AtomicU32 = AtomicU32::new(0);
-
-/// Records mouse movement counts/pixels into the lock-free activity counter.
-pub(crate) fn record_mouse_motion(dx: i32, dy: i32) {
-    let mag = dx.unsigned_abs().saturating_add(dy.unsigned_abs()).min(100_000);
-    if mag > 0 {
-        MOUSE_MOTION_COUNTS.fetch_add(mag, Relaxed);
-    }
-}
-
-/// Records a mouse button press into the lock-free activity counter.
-pub(crate) fn record_mouse_click() {
-    MOUSE_CLICKS.fetch_add(1, Relaxed);
-}
-
-/// Records mouse wheel scroll delta into the lock-free activity counter.
-pub(crate) fn record_mouse_wheel(delta: i32) {
-    let mag = delta.unsigned_abs().min(100_000);
-    if mag > 0 {
-        MOUSE_WHEEL_DELTA.fetch_add(mag, Relaxed);
-    }
-}
-
-/// Atomically drains and returns mouse activity recorded since the previous call.
-pub fn take_mouse_activity() -> MouseActivity {
-    use std::sync::atomic::Ordering::AcqRel;
-    MouseActivity {
-        motion_counts: MOUSE_MOTION_COUNTS.swap(0, AcqRel),
-        clicks: MOUSE_CLICKS.swap(0, AcqRel),
-        wheel_delta: MOUSE_WHEEL_DELTA.swap(0, AcqRel),
-    }
-}
-
 /// A mouse message from the window's loop. Returns whether it was a button's.
 pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
     let (vk, held) = match message {
@@ -129,7 +73,6 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
     if held {
         super::tracker::STICK_MOUSE.click();
         LATCHED.fetch_or(1 << vk, Relaxed);
-        record_mouse_click();
     } else {
         LATCHED.fetch_and(!(1 << vk), Relaxed);
     }
@@ -211,7 +154,6 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     // Which device the player touches, before any gate (`tracker`).
     super::tracker::STICK_MOUSE.wheel((delta.unsigned_abs() / WHEEL_DELTA as u32).into());
     if kbm_allowed() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
-        record_mouse_wheel(delta);
         wheel().scroll(delta);
     }
 }
@@ -232,7 +174,7 @@ pub(super) struct Bindings {
     input_mode: InputMode,
     prompt_profile: PromptProfile,
     profile_indicator: bool,
-    parsed: larp_keymap::ParsedKeymap,
+    parsed: Arc<larp_keymap::ParsedKeymap>,
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
@@ -251,7 +193,7 @@ fn parse(file: &str) -> Result<Bindings, String> {
         input_mode: km.input_mode,
         prompt_profile: km.prompt_profile,
         profile_indicator: km.profile_indicator,
-        parsed: km,
+        parsed: Arc::new(km),
     })
 }
 
@@ -315,9 +257,9 @@ fn config() -> Option<Arc<Bindings>> {
     global_store()?.snapshot()
 }
 
-/// Current parsed Keymap snapshot (`None` while off).
-pub(crate) fn parsed_keymap() -> Option<larp_keymap::ParsedKeymap> {
-    config().map(|b| b.parsed.clone())
+/// Current parsed Keymap snapshot (`None` while off), shared via `Arc` without deep-cloning.
+pub(crate) fn parsed_keymap() -> Option<Arc<larp_keymap::ParsedKeymap>> {
+    config().map(|b| Arc::clone(&b.parsed))
 }
 
 /// Monotonic revision of the active Keymap store (increments on every reload).
@@ -360,13 +302,11 @@ pub(crate) fn invert_y() -> bool {
     global_store().is_some_and(|s| s.invert_y())
 }
 
-/// Releases mouse look capture and clears buffered mouse/wheel state (used when
+/// Releases mouse look capture and clears buffered mouse/wheel/sprint state (used when
 /// switching into `Controller Only` mode so the cursor is never left trapped).
 pub(super) fn release_mouse_capture() {
     if crate::mouselook::captured() {
-        // SAFETY: plain Win32 query.
-        let hwnd = unsafe { wm::GetForegroundWindow() };
-        crate::mouselook::set_captured(hwnd, false);
+        crate::mouselook::set_captured(std::ptr::null_mut(), false);
     }
     super::menumouse::clear_all();
     let mut m = mouse();
@@ -375,6 +315,7 @@ pub(super) fn release_mouse_capture() {
     }
     forget_buttons();
     *wheel() = Wheel::default();
+    *lock_sprint() = Sprint::default();
 }
 
 /// The cursor is hidden: mouse and keyboard allowed, F10 closed, the cursor held
@@ -466,6 +407,15 @@ impl Mouse {
     }
 }
 
+fn suspend_input_state(m: &mut Mouse) {
+    // Pass null instead of a possibly foreign foreground HWND when releasing capture.
+    crate::mouselook::set_captured(std::ptr::null_mut(), false);
+    *m = Mouse::default();
+    forget_buttons();
+    *wheel() = Wheel::default();
+    *lock_sprint() = Sprint::default();
+}
+
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
 /// the poll has them; `None` while off or blocked by `InputMode`.
 pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
@@ -480,9 +430,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     let mut pid = 0;
     unsafe { wm::GetWindowThreadProcessId(hwnd, &mut pid) };
     if MENU_OPEN.load(Relaxed) || hwnd.is_null() || pid != std::process::id() {
-        crate::mouselook::set_captured(hwnd, false);
-        *m = Mouse::default();
-        *wheel() = Wheel::default();
+        suspend_input_state(&mut m);
         return Some(PadState::default());
     }
     if m.window != hwnd as usize {
@@ -515,9 +463,6 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
             super::tracker::STICK_MOUSE.motion(u64::from(delta[0].unsigned_abs() + delta[1].unsigned_abs()));
         }
         m.centered = displacement.is_some();
-        if delta != [0, 0] {
-            record_mouse_motion(delta[0], delta[1]);
-        }
         let stick_invert_y = !wheel_active && invert_y();
         m.update_look(delta, now, elapsed, sensitivity(), stick_invert_y);
         m.last = Some(now);
@@ -788,7 +733,7 @@ fn is_transient_io(err: &std::io::Error) -> bool {
 
 fn read_with_retry(path: &Path) -> ReadOutcome {
     for attempt in 0..8 {
-        match std::fs::read(path) {
+        match larp_keymap::read_keymap_bytes_bounded(path) {
             Ok(bytes) => {
                 return match String::from_utf8(bytes.clone()) {
                     Ok(text) => ReadOutcome::Ok(bytes, text),
@@ -796,6 +741,9 @@ fn read_with_retry(path: &Path) -> ReadOutcome {
                 };
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReadOutcome::NotFound,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return ReadOutcome::InvalidUtf8(e.to_string());
+            }
             Err(e) if is_transient_io(&e) && attempt < 7 => {
                 std::thread::sleep(Duration::from_millis(15));
             }
@@ -803,6 +751,13 @@ fn read_with_retry(path: &Path) -> ReadOutcome {
         }
     }
     unreachable!()
+}
+
+type FileStamp = (u64, Option<std::time::SystemTime>, Instant);
+
+fn file_meta(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 /// Hot-reloadable store for a single Keymap file path.
@@ -820,6 +775,9 @@ pub(crate) struct KeymapStore {
     revision: AtomicU64,
     publish_runtime: bool,
     last_bytes: Mutex<Option<Vec<u8>>>,
+    last_meta: Mutex<Option<FileStamp>>,
+    #[cfg(test)]
+    file_reads: AtomicU64,
 }
 
 impl KeymapStore {
@@ -838,7 +796,15 @@ impl KeymapStore {
             revision: AtomicU64::new(0),
             publish_runtime: false,
             last_bytes: Mutex::new(None),
+            last_meta: Mutex::new(None),
+            #[cfg(test)]
+            file_reads: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn file_read_count(&self) -> u64 {
+        self.file_reads.load(Relaxed)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -850,8 +816,8 @@ impl KeymapStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn parsed_snapshot(&self) -> Option<larp_keymap::ParsedKeymap> {
-        self.snapshot().map(|b| b.parsed.clone())
+    pub(crate) fn parsed_snapshot(&self) -> Option<Arc<larp_keymap::ParsedKeymap>> {
+        self.snapshot().map(|b| Arc::clone(&b.parsed))
     }
 
     /// Enables live publishing of aim settings and `InputMode` gating into
@@ -880,6 +846,8 @@ impl KeymapStore {
                     self.loaded.store(true, Relaxed);
                     self.revision.fetch_add(1, Relaxed);
                     *self.last_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    *self.last_meta.lock().unwrap_or_else(|e| e.into_inner()) =
+                        file_meta(&self.path).map(|(len, mtime)| (len, mtime, Instant::now()));
                     if self.publish_runtime {
                         crate::mouselook::apply_keymap_state(aim, kbm_ok);
                     }
@@ -891,6 +859,8 @@ impl KeymapStore {
                         "bindings.ini reload failed ({msg}); keeping previous layout"
                     );
                     *self.last_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    *self.last_meta.lock().unwrap_or_else(|e| e.into_inner()) =
+                        file_meta(&self.path).map(|(len, mtime)| (len, mtime, Instant::now()));
                     ReloadStatus::ParseFailed(msg)
                 }
             },
@@ -951,7 +921,25 @@ impl KeymapStore {
     }
 
     fn reload_if_changed(&self) {
-        let Ok(bytes) = std::fs::read(&self.path) else {
+        let Some((len, mtime)) = file_meta(&self.path) else {
+            return;
+        };
+        let meta_unchanged = self
+            .last_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|&(prev_len, prev_mtime, checked_at)| {
+                prev_len == len
+                    && prev_mtime == mtime
+                    && checked_at.elapsed() >= Duration::from_millis(50)
+            });
+        if meta_unchanged {
+            return;
+        }
+        #[cfg(test)]
+        self.file_reads.fetch_add(1, Relaxed);
+        let Ok(bytes) = larp_keymap::read_keymap_bytes_bounded(&self.path) else {
             return;
         };
         let unchanged = self
@@ -960,7 +948,10 @@ impl KeymapStore {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_some_and(|prev| prev == &bytes);
-        if !unchanged {
+        if unchanged {
+            *self.last_meta.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((len, mtime, Instant::now()));
+        } else {
             let _ = self.reload_now();
         }
     }
@@ -1002,25 +993,28 @@ fn watch_loop(store: &KeymapStore, stop: &AtomicBool) {
                         | FILE_NOTIFY_CHANGE_SIZE,
                 )
             };
+            if handle != INVALID_HANDLE_VALUE {
+                // Catch any write that raced before the directory watch handle opened.
+                store.reload_if_changed();
+            }
         }
 
         if handle != INVALID_HANDLE_VALUE {
             // SAFETY: `handle` is an open change notification handle.
             let waited = unsafe { WaitForSingleObject(handle, 100) };
             if waited == WAIT_OBJECT_0 {
-                store.reload_if_changed();
-                // SAFETY: `handle` is open; reset it to keep watching.
+                // Re-arm BEFORE reading so writes arriving during reload are not missed.
                 if unsafe { FindNextChangeNotification(handle) } == 0 {
                     unsafe { FindCloseChangeNotification(handle) };
                     handle = INVALID_HANDLE_VALUE;
                 }
-            } else {
-                // Coalesced or pre-watch writes are caught here without polling hot paths.
                 store.reload_if_changed();
             }
         } else {
             std::thread::sleep(Duration::from_millis(100));
-            store.reload_if_changed();
+            if file_meta(&store.path).is_some() {
+                store.reload_if_changed();
+            }
         }
     }
 
@@ -1335,27 +1329,29 @@ mod tests {
     }
 
     #[test]
-    fn mouse_activity_accumulates_and_drains_cleanly() {
+    fn mouse_activity_accumulates_into_tracker_stick_mouse_counters() {
         let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = take_mouse_activity();
+        let before = super::super::tracker::STICK_MOUSE.read();
 
-        record_mouse_motion(12, -8);
-        record_mouse_motion(-3, 4);
+        super::super::tracker::STICK_MOUSE.motion(20);
         assert!(note_button(wm::WM_LBUTTONDOWN, 0));
         assert!(note_button(wm::WM_LBUTTONUP, 0));
-        record_mouse_wheel(-120);
+        wheel_scroll(std::ptr::null_mut(), -WHEEL_DELTA);
 
-        let taken = take_mouse_activity();
-        assert!(taken.any());
-        assert_eq!(taken.motion_counts, 27);
-        assert_eq!(taken.clicks, 1);
-        assert_eq!(taken.wheel_delta, 120);
-
-        // Second drain is empty.
-        let empty = take_mouse_activity();
-        assert!(!empty.any());
-        assert_eq!(empty, MouseActivity::default());
+        let after = super::super::tracker::STICK_MOUSE.read();
+        assert_eq!(after.motion, before.motion + 20);
+        assert_eq!(after.clicks, before.clicks + 1);
+        assert_eq!(after.wheel, before.wheel + 1);
         forget_buttons();
+    }
+
+    #[test]
+    fn clamped_extreme_sensitivity_never_produces_nan_or_inf_stick() {
+        let b = parse("Sensitivity = 1e38\nA = Enter\n").unwrap();
+        let mut m = Mouse::default();
+        m.update_look([500, -500], Instant::now(), Duration::from_millis(8), b.sensitivity, false);
+        assert!(m.stick[0].is_finite() && m.stick[1].is_finite(), "stick must stay finite: {:?}", m.stick);
+        assert!(m.stick[0].abs() <= 1.001 && m.stick[1].abs() <= 1.001, "stick out of bounds: {:?}", m.stick);
     }
 
     #[test]
@@ -1390,5 +1386,64 @@ mod tests {
             keymap_access_for(Some(&custom_keymap), None),
             KeymapAccess::ReadOnlyOverride(custom_keymap)
         );
+    }
+
+    #[test]
+    fn latched_mouse_buttons_and_sprint_reset_on_f10_open_and_focus_loss() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        forget_buttons();
+        *lock_sprint() = Sprint::default();
+
+        // Latch left mouse button and engage sprint.
+        assert!(note_button(wm::WM_LBUTTONDOWN, 0));
+        assert!(latched(1));
+        let now = Instant::now();
+        let _ = lock_sprint().step(true, now, SprintMode::Click);
+        assert!(lock_sprint().since.is_some());
+
+        // Suspending input on F10 open or focus loss must clear latched mouse buttons and sprint state.
+        let mut m = Mouse { centered: true, stick: [0.5, -0.5], ..Default::default() };
+        suspend_input_state(&mut m);
+        assert!(!latched(1), "latched mouse button must be cleared on F10/focus-loss");
+        assert!(lock_sprint().since.is_none(), "sprint state must be reset on F10/focus-loss");
+        assert!(!m.centered);
+        assert_eq!(m.stick, [0.0; 2]);
+    }
+
+    #[test]
+    fn watch_loop_does_not_read_file_on_idle_timeout() {
+        let dir = TempDir::new("idle-watch");
+        let path = dir.join("bindings.ini");
+        fs::write(&path, "InputMode = auto\nA = Enter\n").unwrap();
+
+        let store = Arc::new(KeymapStore::new(path.clone()));
+        assert_eq!(store.reload_now(), ReloadStatus::Loaded);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = store.spawn_watcher(stop.clone());
+        // Allow initial watcher setup to settle, then observe 350ms of idle timeouts.
+        std::thread::sleep(Duration::from_millis(80));
+        let reads_before = store.file_read_count();
+        std::thread::sleep(Duration::from_millis(350));
+        let reads_after = store.file_read_count();
+        assert_eq!(
+            reads_after, reads_before,
+            "watch_loop must not read bindings.ini on idle timeouts (reads: {reads_before} -> {reads_after})"
+        );
+
+        // Actual file write still triggers reload promptly.
+        larp_keymap::patch_file_locked(
+            &path,
+            &[larp_keymap::Patch::Setting { key: "InputMode".into(), value: "kbm".into() }],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store.input_mode() != InputMode::Kbm && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(store.input_mode(), InputMode::Kbm);
+
+        stop.store(true, Relaxed);
+        handle.join().unwrap();
     }
 }

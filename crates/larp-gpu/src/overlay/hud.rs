@@ -349,6 +349,36 @@ pub struct Chord {
     pub key: u8,
 }
 
+impl Chord {
+    /// Human-readable ASCII label for this chord (e.g. `RShift+F12`, `F6`).
+    pub fn label(self) -> String {
+        let prefix = match self.modifier {
+            Modifier::None => "",
+            Modifier::LeftShift => "LShift+",
+            Modifier::RightShift => "RShift+",
+            Modifier::LeftCtrl => "LCtrl+",
+            Modifier::RightCtrl => "RCtrl+",
+            Modifier::LeftAlt => "LAlt+",
+            Modifier::RightAlt => "RAlt+",
+        };
+        let key = match self.key {
+            0x70..=0x87 => format!("F{}", self.key - 0x6F),
+            0x60..=0x69 => format!("Numpad{}", self.key - 0x60),
+            b'A'..=b'Z' | b'0'..=b'9' => (self.key as char).to_string(),
+            0x2D => "Ins".to_owned(),
+            0x2E => "Del".to_owned(),
+            0x24 => "Home".to_owned(),
+            0x23 => "End".to_owned(),
+            0x21 => "PgUp".to_owned(),
+            0x22 => "PgDn".to_owned(),
+            0x13 => "Pause".to_owned(),
+            0x91 => "ScrollLock".to_owned(),
+            other => format!("0x{other:02X}"),
+        };
+        format!("{prefix}{key}")
+    }
+}
+
 /// The overlay's two keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keys {
@@ -1720,6 +1750,16 @@ fn note_auto(height: u32, seen: u32, scale: u32) {
         let seen = if seen == 0 { "not known".to_owned() } else { seen.to_string() };
         tracing::info!(picture_lines = height, lines_seen = %seen, scale, "performance overlay: auto size");
     }
+}
+
+/// The panel's configured corner (`LARP_OVERLAY_POS`, default `TopLeft`).
+pub fn corner() -> Corner {
+    config().corner
+}
+
+/// The overlay's configured toggle and cycle keys (`LARP_OVERLAY_KEYS`).
+pub fn keys() -> Keys {
+    config().keys
 }
 
 /// The panel's corner and its inset in pixels, for the pass.

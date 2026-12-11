@@ -240,14 +240,43 @@ pub struct InputModeState {
     pub error: Option<String>,
 }
 
+/// Maximum IPC character lengths for echoed Keymap error fields.
+const MAX_IPC_ERROR_LINE_CHARS: usize = 160;
+const MAX_IPC_ERROR_MSG_CHARS: usize = 240;
+
+fn truncate_ipc_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_none() {
+        prefix
+    } else {
+        let keep = max_chars.saturating_sub(3);
+        let mut out: String = prefix.chars().take(keep).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 fn parse_mode_from_file(path: &Path) -> (String, Option<String>) {
-    match fs::read_to_string(path) {
+    match larp_keymap::read_keymap_string_bounded(path) {
         Ok(text) => match larp_keymap::parse_keymap(&text) {
             Ok(km) => (km.input_mode.as_str().to_string(), None),
-            Err(e) => ("auto".to_string(), Some(format!("Keymap parse error ({e})"))),
+            Err(e) => (
+                "auto".to_string(),
+                Some(truncate_ipc_text(
+                    &format!("Keymap parse error ({e})"),
+                    MAX_IPC_ERROR_MSG_CHARS,
+                )),
+            ),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("auto".to_string(), None),
-        Err(e) => ("auto".to_string(), Some(format!("Cannot read Keymap: {e}"))),
+        Err(e) => (
+            "auto".to_string(),
+            Some(truncate_ipc_text(
+                &format!("Cannot read Keymap: {e}"),
+                MAX_IPC_ERROR_MSG_CHARS,
+            )),
+        ),
     }
 }
 
@@ -465,11 +494,16 @@ fn parse_keymap_state_from_file(
     display_path: String,
     read_only: bool,
 ) -> KeymapState {
-    match fs::read_to_string(read_path) {
+    match larp_keymap::read_keymap_string_bounded(read_path) {
         Ok(text) => match larp_keymap::parse_keymap(&text) {
             Ok(km) => keymap_state_from_parsed(&km, display_path, true, read_only),
             Err(e) => {
                 let defaults = larp_keymap::ParsedKeymap::default();
+                let clipped_line = truncate_ipc_text(&e.text, MAX_IPC_ERROR_LINE_CHARS);
+                let clipped_err = truncate_ipc_text(
+                    &format!("Keymap line {} is invalid: {}", e.line, clipped_line),
+                    MAX_IPC_ERROR_MSG_CHARS,
+                );
                 KeymapState {
                     keymap_path: display_path,
                     exists: true,
@@ -485,8 +519,8 @@ fn parse_keymap_state_from_file(
                     sprint_mode: defaults.sprint_mode.as_str().to_string(),
                     bindings: Vec::new(),
                     error_line: Some(e.line),
-                    error_line_text: Some(e.text.clone()),
-                    error: Some(format!("Keymap line {} is invalid: {}", e.line, e.text)),
+                    error_line_text: Some(clipped_line),
+                    error: Some(clipped_err),
                 }
             }
         },
@@ -512,7 +546,10 @@ fn parse_keymap_state_from_file(
                 bindings: Vec::new(),
                 error_line: None,
                 error_line_text: None,
-                error: Some(format!("Cannot read Keymap: {e}")),
+                error: Some(truncate_ipc_text(
+                    &format!("Cannot read Keymap: {e}"),
+                    MAX_IPC_ERROR_MSG_CHARS,
+                )),
             }
         }
     }
@@ -683,28 +720,46 @@ fn validate_keymap_setting_patch(key: &str, value: &str) -> Result<larp_keymap::
         let parsed: f32 = v
             .parse()
             .ok()
-            .filter(|s: &f32| s.is_finite() && *s > 0.0)
-            .ok_or_else(|| format!("Invalid Sensitivity '{v}'. Expected a positive number."))?;
+            .filter(|s: &f32| {
+                s.is_finite()
+                    && (larp_keymap::SENSITIVITY_MIN..=larp_keymap::SENSITIVITY_MAX).contains(s)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Invalid Sensitivity '{v}'. Expected a number between {} and {}.",
+                    larp_keymap::SENSITIVITY_MIN,
+                    larp_keymap::SENSITIVITY_MAX
+                )
+            })?
+            .clamp(larp_keymap::SENSITIVITY_MIN, larp_keymap::SENSITIVITY_MAX);
         return Ok(larp_keymap::Patch::Setting {
             key: "Sensitivity".to_string(),
-            value: format!("{parsed:.4}")
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string(),
+            value: parsed.to_string(),
         });
     }
     if k.eq_ignore_ascii_case("AimSensitivity") {
         let parsed: f32 = v
             .parse()
             .ok()
-            .filter(|s: &f32| s.is_finite() && *s > 0.0)
-            .ok_or_else(|| format!("Invalid AimSensitivity '{v}'. Expected a positive number."))?;
+            .filter(|s: &f32| {
+                s.is_finite()
+                    && (larp_keymap::AIM_SENSITIVITY_MIN..=larp_keymap::AIM_SENSITIVITY_MAX)
+                        .contains(s)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Invalid AimSensitivity '{v}'. Expected a number between {} and {}.",
+                    larp_keymap::AIM_SENSITIVITY_MIN,
+                    larp_keymap::AIM_SENSITIVITY_MAX
+                )
+            })?
+            .clamp(
+                larp_keymap::AIM_SENSITIVITY_MIN,
+                larp_keymap::AIM_SENSITIVITY_MAX,
+            );
         return Ok(larp_keymap::Patch::Setting {
             key: "AimSensitivity".to_string(),
-            value: format!("{parsed:.5}")
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string(),
+            value: parsed.to_string(),
         });
     }
     if k.eq_ignore_ascii_case("InvertY")
@@ -809,6 +864,16 @@ fn validate_keymap_patches(
     Ok(out)
 }
 
+fn normalize_vk_slots(primary: Option<u8>, secondary: Option<u8>) -> (Option<u8>, Option<u8>) {
+    if primary.is_some() && primary == secondary {
+        return (primary, None);
+    }
+    if primary.is_none() && secondary.is_some() {
+        return (secondary, None);
+    }
+    (primary, secondary)
+}
+
 fn expand_patches_with_optional_swap(
     existing_text: &str,
     validated: &[ValidatedPatch],
@@ -822,11 +887,21 @@ fn expand_patches_with_optional_swap(
         }
     }
 
-    let parsed_existing = if auto_swap {
-        larp_keymap::parse_keymap(existing_text).ok()
-    } else {
-        None
-    };
+    let mut current_slots: Option<Vec<(&'static larp_keymap::ActionSpec, Option<u8>, Option<u8>)>> =
+        if auto_swap {
+            larp_keymap::parse_keymap(existing_text).ok().map(|km| {
+                larp_keymap::CANONICAL_ACTIONS
+                    .iter()
+                    .map(|spec| {
+                        let vks = larp_keymap::slots_for_action(&km, spec.output);
+                        let (p, s) = normalize_vk_slots(vks.first().copied(), vks.get(1).copied());
+                        (spec, p, s)
+                    })
+                    .collect()
+            })
+        } else {
+            None
+        };
 
     for item in validated {
         match item {
@@ -838,10 +913,24 @@ fn expand_patches_with_optional_swap(
                     secondary: act.secondary.as_ref().map(|(tok, _)| tok.clone()),
                 });
 
-                if let Some(km) = parsed_existing.as_ref() {
-                    let old_vks = larp_keymap::slots_for_action(km, act.spec.output);
-                    let old_primary = old_vks.first().copied();
-                    let old_secondary = old_vks.get(1).copied();
+                if let Some(slots) = current_slots.as_mut() {
+                    let (old_primary, old_secondary) = slots
+                        .iter()
+                        .find(|(s, _, _)| s.output.eq_ignore_ascii_case(act.spec.output))
+                        .map(|(_, p, s)| (*p, *s))
+                        .unwrap_or((None, None));
+
+                    let (new_primary, new_secondary) = normalize_vk_slots(
+                        act.primary.as_ref().map(|(_, vk)| *vk),
+                        act.secondary.as_ref().map(|(_, vk)| *vk),
+                    );
+                    if let Some((_, p, s)) = slots
+                        .iter_mut()
+                        .find(|(s, _, _)| s.output.eq_ignore_ascii_case(act.spec.output))
+                    {
+                        *p = new_primary;
+                        *s = new_secondary;
+                    }
 
                     let slot_changes: [(Option<u8>, Option<u8>); 2] = [
                         (act.primary.as_ref().map(|(_, vk)| *vk), old_primary),
@@ -853,7 +942,8 @@ fn expand_patches_with_optional_swap(
                         if Some(new_vk) == replaced_vk_opt {
                             continue;
                         }
-                        for other in larp_keymap::CANONICAL_ACTIONS {
+                        for other_idx in 0..slots.len() {
+                            let (other, mut other_pri, mut other_sec) = slots[other_idx];
                             if other.output.eq_ignore_ascii_case(act.spec.output) {
                                 continue;
                             }
@@ -867,28 +957,46 @@ fn expand_patches_with_optional_swap(
                             if act.spec.linked && other.linked {
                                 continue;
                             }
-                            let other_vks = larp_keymap::slots_for_action(km, other.output);
-                            let mut other_pri = other_vks.first().copied();
-                            let mut other_sec = other_vks.get(1).copied();
-                            let mut touched = false;
-                            if other_pri == Some(new_vk) {
-                                other_pri = replaced_vk_opt;
-                                touched = true;
-                            } else if other_sec == Some(new_vk) {
-                                other_sec = replaced_vk_opt;
-                                touched = true;
+                            let conflict_primary = other_pri == Some(new_vk);
+                            let conflict_secondary = !conflict_primary && other_sec == Some(new_vk);
+                            if !conflict_primary && !conflict_secondary {
+                                continue;
                             }
-                            if touched {
-                                if other_pri.is_some() && other_pri == other_sec {
-                                    other_sec = None;
-                                }
-                                explicit_actions.push(other.output);
-                                result.push(larp_keymap::Patch::ActionSlots {
-                                    action: other.output.to_string(),
-                                    primary: other_pri.and_then(larp_keymap::format_key_token),
-                                    secondary: other_sec.and_then(larp_keymap::format_key_token),
-                                });
+                            // Mirror TS guard (`keymapEditor.ts`): only place the replaced key if
+                            // no other non-linked action already holds it (prevents Sprint/LS dup).
+                            let can_place_previous = replaced_vk_opt.is_some_and(|prev_vk| {
+                                !slots.iter().any(|(holder, hp, hs)| {
+                                    if holder.output.eq_ignore_ascii_case(other.output) {
+                                        return false;
+                                    }
+                                    if other.linked && holder.linked {
+                                        return false;
+                                    }
+                                    *hp == Some(prev_vk) || *hs == Some(prev_vk)
+                                })
+                            });
+                            let replacement = if can_place_previous {
+                                replaced_vk_opt
+                            } else {
+                                None
+                            };
+                            if conflict_primary {
+                                other_pri = replacement;
+                            } else {
+                                other_sec = replacement;
                             }
+                            if other_pri.is_some() && other_pri == other_sec {
+                                other_sec = None;
+                            }
+                            let (norm_pri, norm_sec) = normalize_vk_slots(other_pri, other_sec);
+                            slots[other_idx].1 = norm_pri;
+                            slots[other_idx].2 = norm_sec;
+                            explicit_actions.push(other.output);
+                            result.push(larp_keymap::Patch::ActionSlots {
+                                action: other.output.to_string(),
+                                primary: other_pri.and_then(larp_keymap::format_key_token),
+                                secondary: other_sec.and_then(larp_keymap::format_key_token),
+                            });
                         }
                     }
                 }
@@ -2990,5 +3098,156 @@ mod tests {
             let msg = warn.expect("Windows system warning");
             assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
         }
+    }
+
+    #[test]
+    fn sensitivity_patches_format_losslessly_and_refuse_out_of_range() {
+        // Out-of-range tiny positive values must be refused rather than serialized as "0" or "".
+        for bad in ["0.00001", "1e-9", "0", "-0.01", "10.0", "NaN", "inf"] {
+            assert!(
+                validate_keymap_setting_patch("Sensitivity", bad).is_err(),
+                "Sensitivity '{bad}' must be refused"
+            );
+        }
+        for bad in ["0.000001", "0.00001", "0", "-0.001", "0.5", "NaN", "inf"] {
+            assert!(
+                validate_keymap_setting_patch("AimSensitivity", bad).is_err(),
+                "AimSensitivity '{bad}' must be refused"
+            );
+        }
+        // In-range boundary and high-precision values must serialize losslessly and round-trip cleanly.
+        for (key, raw) in [
+            ("Sensitivity", "0.0001"),
+            ("Sensitivity", "0.00015"),
+            ("Sensitivity", "0.04567"),
+            ("Sensitivity", "1.0"),
+            ("AimSensitivity", "0.00005"),
+            ("AimSensitivity", "0.000055"),
+            ("AimSensitivity", "0.00155"),
+            ("AimSensitivity", "0.05"),
+        ] {
+            let patch = validate_keymap_setting_patch(key, raw)
+                .unwrap_or_else(|e| panic!("{key}={raw} must be accepted: {e}"));
+            let larp_keymap::Patch::Setting { value, .. } = patch else {
+                panic!("expected setting patch");
+            };
+            assert_ne!(value, "0", "{key}={raw} must never serialize as 0");
+            assert!(!value.is_empty(), "{key}={raw} must never serialize empty");
+            let parsed_back: f32 = value.parse().expect("serialized value must parse");
+            let expected: f32 = raw.parse().unwrap();
+            assert_eq!(parsed_back, expected, "{key}={raw} must round-trip losslessly (got '{value}')");
+            let km = larp_keymap::parse_keymap(&format!("{key} = {value}\n"))
+                .unwrap_or_else(|e| panic!("re-parsing {key} = {value} failed: {e}"));
+            if key == "Sensitivity" {
+                assert_eq!(km.sensitivity, expected);
+            } else {
+                assert_eq!(km.aim.sensitivity, Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn backend_auto_swap_matches_frontend_swap_fixture_cases() {
+        #[derive(Deserialize)]
+        struct SwapCase {
+            name: String,
+            ini: String,
+            action: String,
+            slot: String,
+            key: String,
+            expected: std::collections::BTreeMap<String, [Option<String>; 2]>,
+        }
+        let cases: Vec<SwapCase> = serde_json::from_str(include_str!(
+            "../../tests/fixtures/keymap-swap-cases.json"
+        ))
+        .expect("parse keymap-swap-cases.json");
+        assert!(!cases.is_empty());
+
+        for case in cases {
+            let root = unique_test_dir(&format!("swap-parity-{}", case.name));
+            let user_path = larp_keymap::default_keymap_path(&root);
+            fs::write(&user_path, &case.ini).unwrap();
+
+            let before = read_keymap_state_in(&root, None, None);
+            let row = before
+                .bindings
+                .iter()
+                .find(|b| b.output.eq_ignore_ascii_case(&case.action))
+                .unwrap();
+            let (primary, secondary) = if case.slot == "primary" {
+                (Some(case.key.clone()), row.secondary.clone())
+            } else {
+                (row.primary.clone(), Some(case.key.clone()))
+            };
+            let after = write_keymap_lines_in(
+                &root,
+                None,
+                None,
+                &[KeymapPatchInput::ActionSlots {
+                    action: case.action.clone(),
+                    primary,
+                    secondary,
+                }],
+                false,
+                true,
+            )
+            .expect("write_keymap_lines_in must succeed");
+
+            for (act_name, expected_slots) in &case.expected {
+                let got = after
+                    .bindings
+                    .iter()
+                    .find(|b| b.output.eq_ignore_ascii_case(act_name))
+                    .unwrap_or_else(|| panic!("{}: missing action {act_name}", case.name));
+                assert_eq!(
+                    [got.primary.clone(), got.secondary.clone()],
+                    *expected_slots,
+                    "case '{}' mismatch for action {}",
+                    case.name,
+                    act_name
+                );
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn keymap_ipc_caps_file_size_and_truncates_huge_error_lines() {
+        let root = unique_test_dir("keymap-bounds");
+        let user_path = larp_keymap::default_keymap_path(&root);
+
+        // 1. Oversized bindings.ini (>64 KiB) is refused with an error instead of reading unbounded bytes.
+        let huge_file = format!("A = Enter\n# {}\n", "a".repeat(70 * 1024));
+        fs::write(&user_path, &huge_file).unwrap();
+        let state_big = read_keymap_state_in(&root, None, None);
+        assert!(state_big.error.is_some(), "oversized bindings.ini must report an error");
+        let mode_big = read_input_mode_in(&root, None, None);
+        assert!(mode_big.error.is_some(), "oversized bindings.ini must report an error in read_input_mode");
+
+        // 2. Huge invalid line inside the 64 KiB cap has its IPC error_line_text and error truncated.
+        let huge_bad_line = format!("BadAction = {}\n", "Z".repeat(4000));
+        fs::write(&user_path, &huge_bad_line).unwrap();
+        let state_err = read_keymap_state_in(&root, None, None);
+        let line_text = state_err.error_line_text.expect("expected error_line_text");
+        let err_msg = state_err.error.expect("expected error");
+        assert!(
+            line_text.chars().count() <= 200,
+            "error_line_text must be truncated for IPC, got {} chars",
+            line_text.chars().count()
+        );
+        assert!(
+            err_msg.chars().count() <= 260,
+            "error must be truncated for IPC, got {} chars",
+            err_msg.chars().count()
+        );
+        let mode_err = read_input_mode_in(&root, None, None);
+        let mode_msg = mode_err.error.expect("expected mode error");
+        assert!(
+            mode_msg.chars().count() <= 260,
+            "input mode error must be truncated for IPC, got {} chars",
+            mode_msg.chars().count()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
