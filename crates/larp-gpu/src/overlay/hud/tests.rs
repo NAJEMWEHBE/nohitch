@@ -637,6 +637,73 @@ fn cases() -> Vec<(&'static str, Image)> {
     ]
 }
 
+/// Figures as the next refresh might give them: most values moved, the
+/// labels and the rows' kinds as they were.
+fn moved(f: &Figures, step: u32) -> Figures {
+    let s = step as f32;
+    Figures {
+        fps: f.fps.map(|v| v + 0.7 * s),
+        frame_ms: f.frame_ms.map(|v| v - 0.1 * s),
+        low: f.low.map(|v| v + s),
+        shaders: f.shaders.map(|(left, rate)| (left.saturating_sub(u64::from(step) * 9), rate + s)),
+        cpu: f.cpu.map(|[a, b]| [a + 0.1 * s, b]),
+        gpu: f.gpu.map(|(ms, busy)| (ms + 0.2 * s, busy + s)),
+        draws: f.draws.map(|d| d + 17.0 * s),
+        stall: f.stall.map(|(ms, cause, ago)| (ms, cause, ago + step)),
+        cost: f.cost.map(|(cpu, gpu)| (cpu + 0.01 * s, gpu)),
+        ..f.clone()
+    }
+}
+
+/// The drawer, keeping glyphs and unchanged rows from panel to panel, draws
+/// every panel byte for byte as the plain drawing does, whatever came
+/// before it (another level, another size, a flash, figures moved).
+#[test]
+fn the_drawer_draws_what_the_plain_drawing_does() {
+    let f = sample();
+    let custom = parse_level("custom:fps,gpu,vram,cost").expect("custom").custom;
+    let quiet = Figures { shaders: None, stall: None, upscaler: None, cost: Some((0.04, None)), ..sample() };
+    let flash = Figures { flash: Some(Level::Detailed), ..sample() };
+    let generated = Figures { generation: Some(("FSR", 117.4, 2)), ..sample() };
+    let mut steps: Vec<(Level, Items, Figures, u32)> = Vec::new();
+    for k in [2, 3, 4] {
+        for level in [Level::Fps, Level::Simple, Level::Detailed, Level::Custom] {
+            for (n, figures) in [&f, &quiet, &flash, &generated].into_iter().enumerate() {
+                for step in 0..3 {
+                    steps.push((level, custom, moved(figures, step + n as u32), k));
+                }
+            }
+        }
+    }
+    let mut drawer = Drawer::default();
+    for (n, (level, custom, figures, k)) in steps.iter().enumerate() {
+        let (p, graph) = panel(*level, *custom, figures).expect("a panel");
+        let fast = drawer.draw(&p, graph, *k);
+        let plain = draw_plainly(&p, graph, *k);
+        assert_eq!(fast.graph, plain.graph, "step {n}: {level:?} at {k}");
+        assert!(fast.image == plain.image, "step {n}: {level:?} at {k}: the pictures differ");
+    }
+}
+
+/// Of the next refresh's panel, only the rows whose text changed are drawn;
+/// the same panel again draws none.
+#[test]
+fn the_drawer_draws_only_the_rows_that_changed() {
+    let f = sample();
+    let mut drawer = Drawer::default();
+    let (p, graph) = panel(Level::Detailed, Items::NONE, &f).expect("a panel");
+    drawer.draw(&p, graph, 4);
+    assert_eq!(drawer.rows_drawn, p.rows.len(), "the first, whole");
+    drawer.draw(&p, graph, 4);
+    assert_eq!(drawer.rows_drawn, 0, "the same again");
+    let draws = Figures { draws: Some(5000.0), ..sample() };
+    let (q, graph) = panel(Level::Detailed, Items::NONE, &draws).expect("a panel");
+    drawer.draw(&q, graph, 4);
+    assert_eq!(drawer.rows_drawn, 1, "the draws' row");
+    drawer.draw(&q, graph, 3);
+    assert_eq!(drawer.rows_drawn, q.rows.len(), "another size: whole");
+}
+
 fn hash(image: &Image) -> String {
     let mut h = blake3::Hasher::new();
     h.update(&image.width.to_le_bytes());
@@ -709,7 +776,10 @@ fn each_level_draws_its_reference_picture() {
 /// The processor's share of the overlay, timed (not a check: run with
 /// `cargo test --release -p larp-gpu --lib overlay::hud::tests::cost -- --ignored --nocapture`):
 /// what each present does (the graph's strip and its copy) and what the
-/// overlay's thread does four times a second (the panel drawn).
+/// overlay's thread does four times a second (the panel drawn: from
+/// nothing, once; and a refresh, its figures moved, by the drawer that
+/// drew the one before), and the two together a frame at 60 frames a
+/// second.
 #[test]
 #[ignore = "a timing, not a check"]
 fn cost_of_the_processor_side() {
@@ -719,11 +789,28 @@ fn cost_of_the_processor_side() {
         let (p, graph) = panel(Level::Detailed, Items::NONE, &f).expect("a panel");
         let n = 40;
         let started = Instant::now();
-        let mut drawn = draw(&p, graph, k);
+        let mut drawn = draw_plainly(&p, graph, k);
         for _ in 1..n {
-            drawn = draw(&p, graph, k);
+            drawn = draw_plainly(&p, graph, k);
         }
-        let panel_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        let plain_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        let started = Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(draw(&p, graph, k));
+        }
+        let whole_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+        // Refreshes: each panel's figures moved from the last's, by one
+        // drawer, as the overlay's thread draws them.
+        let panels: Vec<_> = (0..8).map(|step| panel(Level::Detailed, Items::NONE, &moved(&f, step)).expect("a panel")).collect();
+        let mut drawer = Drawer::default();
+        drawer.draw(&p, graph, k);
+        let m = 400;
+        let started = Instant::now();
+        for i in 0..m {
+            let (q, g) = &panels[i % panels.len()];
+            std::hint::black_box(drawer.draw(q, *g, k));
+        }
+        let refresh_ms = started.elapsed().as_secs_f64() * 1000.0 / m as f64;
         let (_, _, w, h) = drawn.graph.expect("a graph");
         let mut out = vec![0u32; (w * h) as usize];
         let m = 2000;
@@ -734,9 +821,12 @@ fn cost_of_the_processor_side() {
         }
         let strip_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(m);
         println!(
-            "k {k}: Detailed panel {}x{} drawn in {panel_ms:.3} ms (four times a second, on the overlay's thread); \
-             strip {w}x{h} drawn and copied in {strip_ms:.4} ms (each present)",
-            drawn.image.width, drawn.image.height
+            "k {k}: Detailed panel {}x{}: plain {plain_ms:.3} ms, drawer from nothing {whole_ms:.3} ms, refresh \
+             {refresh_ms:.3} ms (four times a second, on the overlay's thread); strip {w}x{h} drawn and copied in \
+             {strip_ms:.4} ms (each present); a frame at 60 fps: {:.4} ms",
+            drawn.image.width,
+            drawn.image.height,
+            refresh_ms * 4.0 / 60.0 + strip_ms
         );
         std::hint::black_box(&out);
     }
