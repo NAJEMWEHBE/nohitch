@@ -459,7 +459,7 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
-    made_for: [(u64, u32, i32); 2],
+    made_for: [CopyKey; 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -508,10 +508,26 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
-fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
+fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, CopyKey) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
-    (desc, (desc.Width, desc.Height, desc.Format.0))
+    (desc, copy_key(&desc))
+}
+
+/// What a copy made like a texture of `desc` must share with it for a
+/// whole-resource copy: size, format, slices, levels and samples.
+type CopyKey = (u64, u32, i32, u16, u16, u32, u32);
+
+fn copy_key(desc: &D3D12_RESOURCE_DESC) -> CopyKey {
+    (
+        desc.Width,
+        desc.Height,
+        desc.Format.0,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.SampleDesc.Count,
+        desc.SampleDesc.Quality,
+    )
 }
 
 /// A texture of ours like `desc`, in `state`.
@@ -667,6 +683,19 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
+/// Whether the camera's planes `near` and `far` and its field of view `fov`
+/// (radians) are the dispatch's (`planes` in either order, `dispatch_fov`).
+fn projection_matches(near: f64, far: f64, fov: f64, planes: [f32; 2], dispatch_fov: f32) -> bool {
+    // Infinite or no numbers: an infinite plane is within any tolerance of
+    // itself scaled (inf <= inf), so it would match every camera.
+    if !(planes.iter().all(|p| p.is_finite()) && dispatch_fov.is_finite()) {
+        return false;
+    }
+    let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))
+}
+
 #[derive(Clone, Copy)]
 struct View {
     /// Camera space to the world, and back.
@@ -709,9 +738,7 @@ impl View {
             return None;
         }
         // The dispatch's planes and field of view come from this record.
-        let (least, most) = (f64::from(inputs.planes[0].min(inputs.planes[1])), f64::from(inputs.planes[0].max(inputs.planes[1])));
-        let close = |a: f64, b: f64| (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
-        if !(close(near, least) && close(far, most) && close(fov, f64::from(inputs.fov))) {
+        if !projection_matches(near, far, fov, inputs.planes, inputs.fov) {
             return None;
         }
         let to_world = [
@@ -770,7 +797,7 @@ struct Pictures {
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    over_for: Vec<CopyKey>,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -1970,5 +1997,46 @@ mod tests {
         assert_eq!(most_now(Generator::Dlss, 3), 3);
         note_dlss_most(0);
         assert_eq!(most_now(Generator::Dlss, 1), 3);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_FLOAT;
+
+    #[test]
+    fn an_infinite_dispatch_plane_never_matches_a_finite_camera() {
+        let fov = 1.0f64;
+        assert!(projection_matches(0.1, 1000.0, fov, [0.1, 1000.0], fov as f32));
+        assert!(projection_matches(0.1, 1000.0, fov, [1000.0, 0.1], fov as f32), "either order");
+        assert!(!projection_matches(0.1, 1000.0, fov, [0.1, f32::INFINITY], fov as f32));
+        assert!(!projection_matches(0.1, 1000.0, fov, [f32::NEG_INFINITY, 1000.0], fov as f32));
+        assert!(!projection_matches(0.1, 1000.0, fov, [0.1, 1000.0], f32::INFINITY));
+        assert!(!projection_matches(0.1, 1000.0, fov, [0.1, f32::NAN], fov as f32));
+    }
+
+    #[test]
+    fn copies_are_made_again_when_any_shape_field_changes() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R16G16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let base = copy_key(&desc);
+        assert_eq!(copy_key(&desc), base);
+        for changed in [
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
+            D3D12_RESOURCE_DESC { Width: 1280, ..desc },
+        ] {
+            assert_ne!(copy_key(&changed), base, "{changed:?}");
+        }
     }
 }
