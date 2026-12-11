@@ -267,6 +267,22 @@ fn fallback_probe(state_root: &Path, free_disk_gb: Option<f64>) -> HardwareProbe
     }
 }
 
+/// Resolves the detected display refresh rate from the adapter's exact/mode queries
+/// and the primary desktop fallback; returns `0.0` when no rate could be read so
+/// callers never mistake an unknown display for a real 60 Hz monitor.
+pub fn resolve_display_refresh_hz(
+    adapter_exact_hz: Option<f64>,
+    adapter_mode_hz: Option<f64>,
+    primary_exact_hz: Option<f64>,
+    primary_mode_hz: Option<f64>,
+) -> f64 {
+    adapter_exact_hz
+        .or(adapter_mode_hz)
+        .or(primary_exact_hz)
+        .or(primary_mode_hz)
+        .unwrap_or(0.0)
+}
+
 /// A display path's exact refresh rate (`DISPLAYCONFIG_RATIONAL`), rounded to 0.001 Hz.
 /// None when the rational is unusable, or more than 1 Hz from the whole-Hz display mode
 /// (then the mode's own rate is kept).
@@ -698,6 +714,9 @@ mod win32_dxgi {
     }
 
     fn query_display_refresh_hz(adapter: &ComPtr) -> f64 {
+        let mut adapter_mode_hz = None;
+        let mut adapter_exact_hz = None;
+
         // 1. Prefer the monitor directly attached to the selected GPU adapter.
         let mut output_raw: *mut c_void = ptr::null_mut();
         let hr_out = unsafe {
@@ -712,24 +731,30 @@ mod win32_dxgi {
                     get_desc(output.as_ptr(), &mut desc)
                 };
                 if hr_desc >= 0 {
-                    let mode_hz = query_devmode_hz(desc.device_name.as_ptr());
-                    if let Some(hz) = query_exact_hz(&desc.device_name, mode_hz) {
-                        return hz;
-                    }
-                    if let Some(hz) = mode_hz {
-                        return hz;
-                    }
+                    adapter_mode_hz = query_devmode_hz(desc.device_name.as_ptr());
+                    adapter_exact_hz = query_exact_hz(&desc.device_name, adapter_mode_hz);
                 }
             }
         }
 
         // 2. Fallback for headless/Optimus dGPUs where displays hang off the iGPU: the primary
         // monitor, exact rate first (59.94 stays 59.94), then its whole-Hz display mode.
-        let mode_hz = query_devmode_hz(ptr::null());
-        if let Some(hz) = primary_gdi_name().and_then(|name| query_exact_hz(&name, mode_hz)) {
-            return hz;
-        }
-        mode_hz.unwrap_or(60.0)
+        let (primary_exact_hz, primary_mode_hz) =
+            if adapter_exact_hz.is_none() && adapter_mode_hz.is_none() {
+                let mode_hz = query_devmode_hz(ptr::null());
+                let exact_hz =
+                    primary_gdi_name().and_then(|name| query_exact_hz(&name, mode_hz));
+                (exact_hz, mode_hz)
+            } else {
+                (None, None)
+            };
+
+        resolve_display_refresh_hz(
+            adapter_exact_hz,
+            adapter_mode_hz,
+            primary_exact_hz,
+            primary_mode_hz,
+        )
     }
 
     /// The exact refresh rate of the active display path shown on `gdi_name` (for example
@@ -1012,6 +1037,27 @@ mod win32_dxgi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_refresh_returns_zero_when_no_monitor_rate_can_be_read() {
+        assert_eq!(
+            resolve_display_refresh_hz(Some(239.972), Some(239.0), Some(60.0), Some(60.0)),
+            239.972
+        );
+        assert_eq!(
+            resolve_display_refresh_hz(None, Some(144.0), Some(60.0), Some(60.0)),
+            144.0
+        );
+        assert_eq!(
+            resolve_display_refresh_hz(None, None, Some(59.94), Some(59.0)),
+            59.94
+        );
+        assert_eq!(
+            resolve_display_refresh_hz(None, None, None, Some(60.0)),
+            60.0
+        );
+        assert_eq!(resolve_display_refresh_hz(None, None, None, None), 0.0);
+    }
 
     #[test]
     fn exact_refresh_keeps_fractional_rates_the_whole_hz_mode_drops() {

@@ -474,6 +474,71 @@ describe('Auto-Detect choices (bias and VRR)', () => {
     }
   });
 
+  it('treats probe_mode fallback or 0 Hz refresh as undetected so target-fps certainty is estimate', () => {
+    const fallbackProbe: AutoDetectProbe = {
+      adapter_name: 'Unknown GPU Adapter',
+      vendor_id: 0,
+      vendor_profile: 'unknown',
+      dedicated_vram_mb: 0,
+      dxr_tier: 'None',
+      cpu_logical_cores: 8,
+      display_refresh_hz: 60,
+      probe_mode: 'fallback',
+      total_ram_mb: 16384,
+    };
+    const r = recommendForHost(fallbackProbe, { vrr: 'no' });
+    expect(r.profile.targetFps).toBe(60);
+    expect(r.settings['target-fps'].certainty).toBe('estimate');
+    // The Detected line says the rate was assumed, not read.
+    expect(r.hardwareSummary).toContain('display rate not detected (60 Hz assumed)');
+    expect(recommendForHost({ ...fallbackProbe, probe_mode: 'real_dxgi', display_refresh_hz: 0 }).hardwareSummary).toContain('not detected');
+    expect(recommendForHost({ ...fallbackProbe, probe_mode: 'real_dxgi', display_refresh_hz: 144 }).hardwareSummary).toContain('144 Hz display');
+
+    const nestedFallback: AutoDetectProbe = {
+      ...fallbackProbe,
+      probe_mode: undefined,
+      hardware: { probe_mode: 'fallback', total_ram_mb: 16384 },
+    };
+    expect(recommendForHost(nestedFallback, { vrr: 'no' }).settings['target-fps'].certainty).toBe('estimate');
+
+    const undetectedRefresh = probe({ gpu: EXAMPLE_4070, vramGb: 12, hz: 0, cores: 16 });
+    const rNoHz = recommendForHost(undetectedRefresh, { ramGb: 32, vrr: 'no' });
+    expect(rNoHz.profile.targetFps).toBe(60);
+    expect(rNoHz.settings['target-fps'].certainty).toBe('estimate');
+    expect(rNoHz.settings['target-fps'].reason).toContain('assumed 60 Hz');
+  });
+
+  it('gives the same 240 Hz VRR targetFps for 239.972 Hz and 240.000 Hz on an AMD probe', () => {
+    const amdGpu: Gpu = {
+      adapter: 'Example Radeon RX 7900 XT',
+      vendorId: 0x1002,
+      vendorProfile: 'amd-rdna',
+    };
+    const exact = recommendForHost(
+      probe({ gpu: amdGpu, vramGb: 20, hz: 239.972, cores: 16, dxr: '1.1', totalRamMb: 32 * 1024 }),
+      { vrr: 'yes' },
+    );
+    const whole = recommendForHost(
+      probe({ gpu: amdGpu, vramGb: 20, hz: 240.0, cores: 16, dxr: '1.1', totalRamMb: 32 * 1024 }),
+      { vrr: 'yes' },
+    );
+    expect(exact.profile.targetFps).toBe(225);
+    expect(exact.profile.targetFps).toBe(whole.profile.targetFps);
+  });
+
+  it('tags frame-generation as estimate on an NVIDIA card whose generation is not in the name', () => {
+    const unknownGen: Gpu = {
+      adapter: 'Example NVIDIA GeForce',
+      vendorId: 0x10de,
+      vendorProfile: 'nvidia-rtx',
+    };
+    for (const dxr of ['1.1', 'None']) {
+      const r = recommendForHost(probe({ gpu: unknownGen, vramGb: 12, hz: 144, cores: 16, dxr }), 32);
+      expect(r.settings.upscaler.certainty, `dxr ${dxr}`).toBe('estimate');
+      expect(r.settings['frame-generation'].certainty, `dxr ${dxr}`).toBe('estimate');
+    }
+  });
+
   it('builds its reasons from the numbers in hardwareProfiles.json', async () => {
     const data = structuredClone(profileData) as typeof profileData;
     Object.assign(data.thresholds, {
