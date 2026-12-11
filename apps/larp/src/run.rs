@@ -178,6 +178,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_hle::frametime::log_exit_summary();
     println!("title exited with {code}");
     Ok(())
 }
