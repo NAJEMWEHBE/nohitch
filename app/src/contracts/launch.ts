@@ -31,7 +31,7 @@ export const DECK_RUNTIME_VARS = [
  */
 export const LAUNCHER_EXTRAS = [
   'LARP_MNK_BINDINGS=<bindings.ini next to nohitch-runtime.exe, when it is there>',
-  'LARP_RESOLUTION_MAX=<largest output size that fits your main display>',
+  'LARP_RESOLUTION_MAX=<largest output size that fits your main display, unless you set LARP_RESOLUTION yourself>',
 ] as const;
 
 /** The Runtime's limits for the values the Deck sends. */
