@@ -1445,6 +1445,19 @@ pub(crate) fn finished_total() -> u64 {
     FINISHED.load(Ordering::Relaxed)
 }
 
+/// When the queue last emptied: microseconds after [`EPOCH`], and one (0:
+/// never).
+static EMPTIED_AT: AtomicU64 = AtomicU64::new(0);
+static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// When the queue last emptied, its last pipeline made (the performance
+/// overlay's shader line holds from then).
+pub(crate) fn emptied_at() -> Option<Instant> {
+    let at = EMPTIED_AT.load(Ordering::Relaxed);
+    let epoch = EPOCH.get()?;
+    (at != 0).then(|| *epoch + Duration::from_micros(at - 1))
+}
+
 /// One left the queue made.
 fn finished_pending(p: &Pending) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
@@ -1453,6 +1466,8 @@ fn finished_pending(p: &Pending) {
         ESSENTIAL_WAITING.fetch_sub(1, Ordering::Relaxed);
     }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        let epoch = EPOCH.get_or_init(Instant::now);
+        EMPTIED_AT.store(epoch.elapsed().as_micros() as u64 + 1, Ordering::Relaxed);
         say_drained();
     }
 }

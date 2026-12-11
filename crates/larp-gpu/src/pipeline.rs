@@ -696,6 +696,12 @@ pub(crate) fn finished_total() -> u64 {
     make::finished_total()
 }
 
+/// When the queue of host pipelines last emptied (the performance
+/// overlay's).
+pub(crate) fn emptied_at() -> Option<std::time::Instant> {
+    make::emptied_at()
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.

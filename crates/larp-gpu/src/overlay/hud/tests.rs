@@ -4,9 +4,11 @@
 //! with the reference hashes in `refs.txt`.
 //!
 //! The references change only on purpose: run
-//! `LARP_BLESS_OVERLAY=1 cargo test -p larp-gpu overlay::hud` to write
-//! `refs.txt` anew (and PNGs of every panel, alone and over a light and a
-//! dark ground, into `target/overlay-hud/` to look at), then commit it.
+//! `LARP_BLESS_OVERLAY=1 cargo test -p larp-gpu overlay::hud` (1 exactly;
+//! refused where `CI` is set) to write `refs.txt` anew (and PNGs of every
+//! panel, alone and over a light and a dark ground, into
+//! `target/overlay-hud/` to look at); that run fails on purpose. Run again
+//! without it to check them, then commit.
 
 use super::*;
 
@@ -37,11 +39,25 @@ fn a_custom_level_takes_the_items_named_in_any_order() {
     assert!(!s.custom.has(Item::Low));
     let every: Vec<&str> = ITEMS.iter().map(|i| i.1).collect();
     assert_eq!(parse_level(&format!("custom:{}", every.join(","))).map(|s| s.custom), Ok(Items::ALL));
-    assert!(parse_level("custom:fps,temperature").unwrap_err().contains("temperature"));
     assert!(parse_level("custom:").is_err());
-    // The Deck's id is low1, not low.
-    assert!(parse_level("custom:low").is_err());
+    // The Deck's id is low1, not low: a list of no id the Runtime knows is
+    // not taken (the level then falls back to FPS).
+    assert!(parse_level("custom:low").unwrap_err().contains("low"));
     assert!(parse_level("custom:low1").unwrap().custom.has(Item::Low));
+}
+
+/// An id the Runtime does not know (a newer Deck's) is skipped, the rest
+/// kept, with one warning naming every id skipped.
+#[test]
+fn an_unknown_custom_id_is_skipped_with_one_warning() {
+    let (s, warning) = read_level("custom:fps,temperature,gpu,fan").expect("the known ids are kept");
+    assert_eq!(s.level, Level::Custom);
+    assert_eq!(s.custom, Items::NONE.with(Item::Fps).with(Item::Gpu));
+    let warning = warning.expect("one warning");
+    assert!(warning.contains("`temperature`") && warning.contains("`fan`"), "{warning}");
+    assert_eq!(read_level("custom:fps,gpu").map(|(_, w)| w), Ok(None), "no warning when every id is known");
+    assert_eq!(parse_level("custom:fps,temperature").map(|s| s.custom), Ok(Items::NONE.with(Item::Fps)));
+    assert!(parse_level("custom:temperature").unwrap_err().contains("temperature"));
 }
 
 #[test]
@@ -84,10 +100,134 @@ fn the_keys_are_right_shift_f12_and_f11_unless_named() {
     assert!(parse_keys("rshift+f25,rshift+f11").is_err());
 }
 
+/// Whether the Control Deck's contract files must be there. True once the
+/// Deck's side (PR #18) is in the base: then a missing file fails the
+/// parity tests instead of skipping them.
+const DECK_FILES_REQUIRED: bool = false;
+
+/// The Control Deck's contract `file` (from the repository's root): its
+/// text, or, while [`DECK_FILES_REQUIRED`] is false, None where it is not
+/// there (said on the test's output). A missing file fails the test once
+/// it is required.
+fn deck_file(file: &str) -> Option<String> {
+    deck_file_in(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."), file, DECK_FILES_REQUIRED)
+}
+
+fn deck_file_in(root: &std::path::Path, file: &str, required: bool) -> Option<String> {
+    match std::fs::read_to_string(root.join(file)) {
+        Ok(text) => Some(text),
+        Err(e) if required => panic!("{file}: {e}: the Control Deck's contract must be there for the parity tests"),
+        Err(e) => {
+            eprintln!("NOT CHECKED: {file}: {e} (the Deck's side is not in this base yet)");
+            None
+        }
+    }
+}
+
+#[test]
+fn a_missing_deck_file_fails_once_required() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(deck_file_in(root, "Cargo.toml", true).is_some());
+    assert_eq!(deck_file_in(root, "no-such-contract.ts", false), None);
+    let required = std::panic::catch_unwind(|| deck_file_in(root, "no-such-contract.ts", true));
+    assert!(required.is_err(), "a required file missing fails");
+}
+
+/// The Control Deck's contract (`app/src/contracts/overlay.ts`) says the
+/// keys do what the Runtime's do: Right Shift+F11 steps the levels in the
+/// Runtime's cycle (Custom after Detailed, where one is set), and Right
+/// Shift+F12 hides the panel and shows it again at the level it had (FPS
+/// where there was none).
+#[test]
+fn the_control_deck_says_the_keys_do_what_they_do() {
+    let Some(contract) = deck_file("app/src/contracts/overlay.ts") else { return };
+    check_keys_in_contract(&contract).unwrap_or_else(|e| panic!("app/src/contracts/overlay.ts: {e}"));
+}
+
+/// The levels from Off back to Off on the cycle key.
+fn cycle_from_off(custom_set: bool) -> Vec<&'static str> {
+    let mut names = vec![Level::Off.name()];
+    let mut level = cycled(Level::Off, custom_set);
+    while level != Level::Off {
+        names.push(level.name());
+        level = cycled(level, custom_set);
+    }
+    names.push(Level::Off.name());
+    names
+}
+
+/// The contract's key lines checked against [`cycled`] and [`toggled`].
+fn check_keys_in_contract(contract: &str) -> Result<(), String> {
+    // A bullet's text: from its key to the next bullet (or the block's end).
+    let bullet = |key: &str| -> Result<String, String> {
+        let at = contract.find(key).ok_or_else(|| format!("no `{key}` line"))?;
+        let rest = &contract[at + key.len()..];
+        let end = [rest.find("\n * -"), rest.find("\n *\n"), rest.find("*/")].into_iter().flatten().min();
+        Ok(rest[..end.unwrap_or(rest.len())].split_whitespace().filter(|w| *w != "*").collect::<Vec<_>>().join(" "))
+    };
+    // F11: the first chain of levels, "Off -> FPS -> ... -> Off".
+    let f11 = bullet("Right Shift+F11:")?;
+    let pieces: Vec<&str> = f11.split("->").collect();
+    if pieces.len() < 2 {
+        return Err(format!("Right Shift+F11 names no cycle (`A -> B -> ...`): {f11}"));
+    }
+    let word = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_owned();
+    let mut chain = vec![word(pieces[0].split_whitespace().last().unwrap_or_default())];
+    for piece in &pieces[1..] {
+        let mut words = piece.split_whitespace();
+        chain.push(word(words.next().unwrap_or_default()));
+        if words.next().is_some() {
+            break;
+        }
+    }
+    let with_custom = cycle_from_off(true);
+    if chain != with_custom {
+        return Err(format!(
+            "Right Shift+F11's cycle is {}; the Runtime's is {} (Custom only where LARP_OVERLAY set one, else {}): {f11}",
+            chain.join(" -> "),
+            with_custom.join(" -> "),
+            cycle_from_off(false).join(" -> ")
+        ));
+    }
+    // F12: off, and back to the level it had; FPS where there was none.
+    let f12 = bullet("Right Shift+F12:")?;
+    let (back, none) = (toggled(Level::Off, Level::Detailed), toggled(Level::Off, Level::Off));
+    if back != Level::Detailed || toggled(Level::Simple, Level::Simple) != Level::Off {
+        return Err("the Runtime's toggle is not off-and-back".to_owned());
+    }
+    if !(f12.contains("the level it had") && f12.contains(none.name())) {
+        return Err(format!(
+            "Right Shift+F12 should say it shows the panel again at the level it had, and {} where there was none: {f12}",
+            none.name()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_key_lines_are_checked_against_the_runtime() {
+    let line = |f12: &str, f11: &str| format!("/*\n * - Right Shift+F12: {f12}\n * - Right Shift+F11: {f11}\n *\n */");
+    let good = line(
+        "hide the panel, or show it again at the level it had (FPS if it\n *   was never on).",
+        "the next level in the cycle Off -> FPS -> Simple -> Detailed -> Custom -> Off; Custom only\n *   when LARP_OVERLAY set one (else Detailed -> Off).",
+    );
+    assert_eq!(check_keys_in_contract(&good), Ok(()));
+    // Custom left out of the cycle, as the Deck first had it.
+    let no_custom = line(
+        "hide the panel, or show it again at the level it had. At Off it shows FPS.",
+        "the next level in the cycle Off -> FPS -> Simple -> Detailed -> Off.",
+    );
+    assert!(check_keys_in_contract(&no_custom).unwrap_err().contains("Custom"));
+    let reordered = line("show it again at the level it had, FPS where none", "Off -> Simple -> FPS -> Detailed -> Custom -> Off");
+    assert!(check_keys_in_contract(&reordered).is_err());
+    let no_fps = line("hide the panel, or show it again at the level it had.", "Off -> FPS -> Simple -> Detailed -> Custom -> Off");
+    assert!(check_keys_in_contract(&no_fps).unwrap_err().contains("F12"));
+}
+
 /// Every value the Control Deck sends (its shared cases,
-/// `app/tests/fixtures/overlay-env-cases.json`, read where the file is
-/// there, and the same values written here) is one the Runtime takes; and
-/// its item ids are the Runtime's, in the Runtime's order.
+/// `app/tests/fixtures/overlay-env-cases.json`, and the same values written
+/// here) is one the Runtime takes; and its item ids are the Runtime's, in
+/// the Runtime's order.
 #[test]
 fn every_value_the_control_deck_sends_is_taken() {
     let mut sent: Vec<(String, String)> = [
@@ -108,8 +248,7 @@ fn every_value_the_control_deck_sends_is_taken() {
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if let Ok(cases) = std::fs::read_to_string(root.join("app/tests/fixtures/overlay-env-cases.json")) {
+    if let Some(cases) = deck_file("app/tests/fixtures/overlay-env-cases.json") {
         // Each sent pair is written ["LARP_OVERLAY...", "value"].
         let mut rest = cases.as_str();
         while let Some(at) = rest.find("[\"LARP_OVERLAY") {
@@ -131,7 +270,7 @@ fn every_value_the_control_deck_sends_is_taken() {
         };
         assert_eq!(taken, None, "{name}={value}");
     }
-    if let Ok(contract) = std::fs::read_to_string(root.join("app/src/contracts/overlay.ts")) {
+    if let Some(contract) = deck_file("app/src/contracts/overlay.ts") {
         let list = contract.split("OVERLAY_ITEM_IDS = [").nth(1).and_then(|s| s.split(']').next()).expect("the ids");
         let ids: Vec<&str> = list.split(',').map(|s| s.trim().trim_matches('\'')).filter(|s| !s.is_empty()).collect();
         assert_eq!(ids, ITEMS.iter().map(|i| i.1).collect::<Vec<_>>());
@@ -161,6 +300,23 @@ fn only_right_shift_makes_the_keys_match() {
     assert_eq!(f.message(&keys, DOWN, 0x7B, 0, left), (false, None), "left shift is not right shift");
     assert_eq!(f.message(&keys, DOWN, 0x7B, 0, |_| false), (false, None));
     assert_eq!(f.message(&keys, DOWN, 0x41, 0, right), (false, None));
+}
+
+/// F12 held alone, then Right Shift pressed: the key's repeats are not a
+/// press, so they do not toggle and go on to the title, as its press and
+/// its release do. Only a first press with Right Shift held acts.
+#[test]
+fn a_repeat_of_a_key_held_before_the_shift_does_not_act() {
+    let keys = Keys::default();
+    let right = |m: Modifier| m == Modifier::RightShift;
+    let mut f = KeyFilter::default();
+    assert_eq!(f.message(&keys, DOWN, 0x7B, 0, |_| false), (false, None), "F12 alone is the title's");
+    assert_eq!(f.message(&keys, DOWN, 0x7B, REPEATED, right), (false, None), "its repeat with the shift now held");
+    assert_eq!(f.message(&keys, DOWN, 0x7A, REPEATED, right), (false, None), "the cycle's key alike");
+    assert!(!f.taken(0x7B));
+    assert_eq!(f.message(&keys, UP, 0x7B, 0, right), (false, None), "its release goes on as its press did");
+    assert_eq!(f.message(&keys, DOWN, 0x7B, 0, right), (true, Some(Action::Toggle)), "a first press acts");
+    assert_eq!(f.message(&keys, DOWN, 0x7B, REPEATED, right), (true, None), "and its own repeats are taken");
 }
 
 #[test]
@@ -219,26 +375,81 @@ fn the_shader_line_shows_while_building_and_leaves_after_its_hold() {
     let t0 = Instant::now();
     let at = |ms: u64| t0 + Duration::from_millis(ms);
     let mut line = ShaderLine::default();
-    assert_eq!(line.line(0, 0.0, at(0)), None, "nothing was being built");
-    assert_eq!(line.line(312, 46.0, at(100)), Some((312, 46.0)));
-    assert_eq!(line.line(1, 40.0, at(200)), Some((1, 40.0)));
+    assert_eq!(line.line(0, 0.0, at(0), None), None, "nothing was being built");
+    assert_eq!(line.line(312, 46.0, at(100), None), Some((312, 46.0)));
+    assert_eq!(line.line(1, 40.0, at(200), None), Some((1, 40.0)));
     // Built: "0 left" for the hold, then gone.
-    assert_eq!(line.line(0, 38.0, at(300)), Some((0, 38.0)));
-    assert_eq!(line.line(0, 0.0, at(1699)), Some((0, 0.0)));
-    assert_eq!(line.line(0, 0.0, at(1700)), None);
-    assert_eq!(line.line(0, 0.0, at(1800)), None);
+    assert_eq!(line.line(0, 38.0, at(300), None), Some((0, 38.0)));
+    assert_eq!(line.line(0, 0.0, at(1699), None), Some((0, 0.0)));
+    assert_eq!(line.line(0, 0.0, at(1700), None), None);
+    assert_eq!(line.line(0, 0.0, at(1800), None), None);
     // A new batch brings it back.
-    assert_eq!(line.line(5, 9.0, at(5000)), Some((5, 9.0)));
+    assert_eq!(line.line(5, 9.0, at(5000), None), Some((5, 9.0)));
 }
 
+/// The hold counts from when the queue emptied, not from the last of the
+/// four-a-second looks that saw it busy.
+#[test]
+fn the_shader_line_holds_from_when_the_queue_emptied() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut line = ShaderLine::default();
+    assert_eq!(line.line(3, 46.0, at(100), None), Some((3, 46.0)), "seen busy at 100");
+    // It emptied at 340, between that look and the next.
+    let emptied = Some(at(340));
+    assert_eq!(line.line(0, 38.0, at(350), emptied), Some((0, 38.0)));
+    assert_eq!(line.line(0, 0.0, at(1650), emptied), Some((0, 0.0)), "1.5 s from 340, not from 100");
+    assert_eq!(line.line(0, 0.0, at(1839), emptied), Some((0, 0.0)));
+    assert_eq!(line.line(0, 0.0, at(1840), emptied), None);
+    // An emptying long before the look that saw it busy does not cut the hold short.
+    let mut line = ShaderLine::default();
+    assert_eq!(line.line(3, 46.0, at(100), Some(at(20))), Some((3, 46.0)));
+    assert_eq!(line.line(0, 0.0, at(1599), Some(at(20))), Some((0, 0.0)));
+}
+
+/// As the Control Deck's `fpsTone`: the rate as measured, not as shown
+/// rounded, against the target.
 #[test]
 fn the_fps_colour_is_against_the_target() {
     assert_eq!(fps_colour(60.0, 60.0), GREEN);
-    assert_eq!(fps_colour(59.6, 60.0), GREEN, "shown as 60");
+    assert_eq!(fps_colour(59.6, 60.0), AMBER, "under the target, though shown as 60");
     assert_eq!(fps_colour(59.4, 60.0), AMBER);
     assert_eq!(fps_colour(30.0, 60.0), AMBER);
+    assert_eq!(fps_colour(29.9, 60.0), RED, "under half, though shown as 30");
     assert_eq!(fps_colour(29.4, 60.0), RED);
     assert_eq!(fps_colour(40.0, 40.0), GREEN);
+}
+
+/// Tests that change the running overlay's state (its level, its sampler)
+/// take this first.
+static RUNNING_STATE: Mutex<()> = Mutex::new(());
+
+/// On, off for a while, on again: the time it was off is no frame, so no
+/// stall is said, and the figures start over from the next frames.
+#[test]
+fn off_and_on_again_counts_no_frame_across_the_gap() {
+    let _state = lock(&RUNNING_STATE);
+    let frame = Duration::from_micros(16_667);
+    set_level(Level::Fps);
+    let t0 = Instant::now();
+    {
+        let mut s = lock(&SAMPLER);
+        s.stall = None;
+        for i in 0..200 {
+            s.note(t0 + frame * i, [0; 3]);
+        }
+        assert!(s.usual_ms > 16.0 && s.usual_ms < 17.5, "{}", s.usual_ms);
+    }
+    set_level(Level::Off);
+    set_level(Level::Fps);
+    let back = t0 + frame * 200 + Duration::from_secs(5);
+    let mut s = lock(&SAMPLER);
+    for i in 0..3 {
+        s.note(back + frame * i, [0; 3]);
+    }
+    assert_eq!(s.stall, None, "no stall across the gap");
+    assert!(s.frames.iter().all(|f| f.1 < 20.0), "no frame spans the gap: {:?}", s.frames.iter().map(|f| f.1).collect::<Vec<_>>());
+    assert_eq!(s.frames.len(), 2, "the frames before Off are gone");
 }
 
 #[test]
@@ -371,13 +582,37 @@ fn hash(image: &Image) -> String {
 
 const REFS: &str = include_str!("refs.txt");
 
+/// Whether this run writes the references anew, from `LARP_BLESS_OVERLAY`
+/// (`value`) and whether the `CI` variable is set: only for `1` exactly,
+/// and never under CI (refused, not skipped). Err: why the test fails.
+fn bless(value: Option<&str>, ci: bool) -> Result<bool, String> {
+    match value {
+        None => Ok(false),
+        Some("1") if ci => Err("LARP_BLESS_OVERLAY=1 under CI: the references are written on purpose, by hand, never in CI".to_owned()),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!("LARP_BLESS_OVERLAY is `{other}`: 1 writes the references anew; unset it to check them")),
+    }
+}
+
+#[test]
+fn only_one_exactly_and_never_under_ci_writes_the_references() {
+    assert_eq!(bless(None, false), Ok(false));
+    assert_eq!(bless(None, true), Ok(false), "CI checks");
+    assert_eq!(bless(Some("1"), false), Ok(true));
+    for other in ["", "0", "true", "yes", " 1", "1 "] {
+        assert!(bless(Some(other), false).is_err(), "`{other}` is not 1");
+    }
+    assert!(bless(Some("1"), true).unwrap_err().contains("CI"), "refused under CI, not skipped");
+}
+
 #[test]
 fn each_level_draws_its_reference_picture() {
     let lines: Vec<String> = cases()
         .iter()
         .map(|(name, image)| format!("{name} {}x{} {}", image.width, image.height, hash(image)))
         .collect();
-    if std::env::var_os("LARP_BLESS_OVERLAY").is_some() {
+    let value = std::env::var("LARP_BLESS_OVERLAY").ok();
+    if bless(value.as_deref(), std::env::var_os("CI").is_some()).unwrap_or_else(|e| panic!("{e}")) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/overlay/hud");
         std::fs::write(dir.join("refs.txt"), lines.join("\n") + "\n").expect("refs written");
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/overlay-hud");
@@ -386,7 +621,8 @@ fn each_level_draws_its_reference_picture() {
             png(&out.join(format!("{name}.png")), &image);
             png(&out.join(format!("{name}-over.png")), &over_grounds(&image));
         }
-        return;
+        // A run that wrote them checked nothing: it never passes.
+        panic!("refs.txt written anew (and the pictures in target/overlay-hud); run again without LARP_BLESS_OVERLAY to check them");
     }
     let refs: Vec<&str> = REFS.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut wrong = Vec::new();
