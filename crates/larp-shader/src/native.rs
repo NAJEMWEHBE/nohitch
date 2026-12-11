@@ -556,9 +556,13 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 slot: e[17],
             })
             .collect();
-        // A parameter's SGPR, and a root descriptor's high half after it,
-        // must be SGPR numbers: past 255 they would wrap onto others.
-        let last = |p: &RootParam| u16::from(stage.user_sgpr(0)) + u16::from(p.user_data) + 1;
+        // A parameter's SGPRs (all `sgprs` of them), and a root
+        // descriptor's high half after its first, must be SGPR numbers:
+        // past 255 they would wrap onto others.
+        let last = |p: &RootParam| {
+            let first = u64::from(stage.user_sgpr(0)) + u64::from(p.user_data);
+            (first + 1).max(first + u64::from(p.sgprs).saturating_sub(1))
+        };
         if layout.iter().any(|p| last(p) > 255) {
             return Err(Malformed("root parameter past the SGPRs"));
         }
@@ -747,6 +751,11 @@ mod bound_tests {
     /// An FSSM blob with one geometry-stage program whose single root
     /// parameter arrives at user-data dword `user_data`.
     fn geometry_program(user_data: u8) -> Vec<u8> {
+        spanning_program(user_data, 1)
+    }
+
+    /// [`geometry_program`] with a parameter of `sgprs` dwords.
+    fn spanning_program(user_data: u8, sgprs: u32) -> Vec<u8> {
         let record = 0x68;
         let table = record + RECORD_SIZE as usize;
         let mut payload = vec![0u8; table + ENTRY_SIZE as usize];
@@ -757,7 +766,7 @@ mod bound_tests {
         put64(&mut payload, 0x20, record as u64);
         put64(&mut payload, record + RECORD_LAYOUT, table as u64);
         put32(&mut payload, record + RECORD_COUNTS, 1);
-        put32(&mut payload, table + 8, 1);
+        put32(&mut payload, table + 8, sgprs);
         payload[table + 16] = user_data;
         let mut fssm = b"FSSM".to_vec();
         fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
@@ -770,6 +779,14 @@ mod bound_tests {
     fn user_data_past_the_sgprs_is_malformed() {
         assert!(programs(&geometry_program(4)).is_ok());
         assert!(matches!(programs(&geometry_program(250)), Err(Malformed(_))));
+    }
+
+    #[test]
+    fn a_parameter_spanning_past_the_sgprs_is_malformed() {
+        // A geometry stage's user data starts at s8: from s254, four
+        // dwords would be s254..s257; two end at s255.
+        assert!(matches!(programs(&spanning_program(246, 4)), Err(Malformed(_))));
+        assert!(programs(&spanning_program(246, 2)).is_ok());
     }
 
     #[test]
