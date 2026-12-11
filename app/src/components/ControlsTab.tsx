@@ -6,6 +6,7 @@ import {
   applyPcPress,
   emptyInputTestView,
   litActionOutputs,
+  markInputTestStopped,
   pcTokenFromKeyEvent,
   pcTokenFromMouseButton,
   pcTokenFromWheel,
@@ -210,7 +211,7 @@ export function ControlsTab({
   useEffect(() => {
     testLoopRef.current?.setActive(testRuns);
     if (!testRuns) {
-      setTestView((prev) => ({ ...prev, lit: prev.lit.filter((l) => l.family === 'pc') }));
+      setTestView((prev) => markInputTestStopped(prev));
     }
   }, [testRuns, liveInputTest]);
 
