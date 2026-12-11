@@ -113,7 +113,7 @@ const AUTO_TABLE: [(u32, u32, u32, u32); 14] = [
 
 #[test]
 fn auto_sizes_by_the_height_the_player_sees() {
-    // The owner's case: a 3840x2160 swap chain in a 2560x1440 window.
+    // A 4K picture in a 1440p window: a 3840x2160 swap chain in a 2560x1440 one.
     assert_eq!(auto_scale(2160, 1440), 150);
     for (buffer, seen, old, new) in AUTO_TABLE {
         assert_eq!(default_scale(buffer), old, "the old auto for {buffer} lines");
@@ -890,6 +890,24 @@ fn the_fps_panels_margin_is_the_same_on_all_four_sides() {
     for (k, scale) in [(2, 100), (3, 150), (4, 200)] {
         for (what, f) in &cases {
             let (p, graph) = panel(Level::Fps, Items::NONE, f).expect("a panel");
+            let m = ink_margins(&draw(&p, graph, k).image);
+            let (least, most) = (m.iter().min().unwrap(), m.iter().max().unwrap());
+            assert!(most - least <= 1, "{what} at {scale}: left, right, top, bottom {m:?}");
+        }
+    }
+}
+
+/// Where the widest row ends in a glyph whose ink stops short of its cell
+/// ("1", "l", ")"), the right margin is still measured from that ink, so it
+/// matches the other sides within a pixel.
+#[test]
+fn a_row_ending_in_a_narrow_glyph_keeps_the_right_margin() {
+    let custom = |items: &str| parse_level(&format!("custom:{items}")).expect("custom").custom;
+    let ends_in_one = Figures { cost: Some((0.05, Some(0.01))), ..sample() };
+    let cases = [("Custom cost", custom("cost")), ("Custom fps,cost", custom("fps,cost"))];
+    for (k, scale) in [(2, 100), (3, 150), (4, 200)] {
+        for (what, items) in &cases {
+            let (p, graph) = panel(Level::Custom, *items, &ends_in_one).expect("a panel");
             let m = ink_margins(&draw(&p, graph, k).image);
             let (least, most) = (m.iter().min().unwrap(), m.iter().max().unwrap());
             assert!(most - least <= 1, "{what} at {scale}: left, right, top, bottom {m:?}");

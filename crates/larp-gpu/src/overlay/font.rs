@@ -150,6 +150,13 @@ pub(crate) fn lead(c: char) -> usize {
     if any == 0 { 0 } else { any.leading_zeros() as usize - (8 - WIDTH) }
 }
 
+/// The font's columns after `c`'s last pixel (0 for most; 1 for "1");
+/// 0 for a glyph with none (the space).
+pub(crate) fn trail(c: char) -> usize {
+    let any = rows(c).iter().fold(0u8, |all, &r| all | r);
+    if any == 0 { 0 } else { any.trailing_zeros() as usize }
+}
+
 /// The glyph of `c` smoothed to twice its size: `2 * HEIGHT` rows of
 /// `2 * WIDTH` pixels, true where set.
 pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
