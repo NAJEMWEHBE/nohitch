@@ -268,8 +268,17 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             let prev_px = ui.last_cursor_px.replace(at);
             let moved = if size.is_some() { place(norm) } else { false };
             match prev_px {
-                Some(prev) if prev != at => super::mnk::record_mouse_motion(at.0 - prev.0, at.1 - prev.1),
-                None if moved => super::mnk::record_mouse_motion(1, 0),
+                Some(prev) if prev != at => {
+                    let dx = at.0 - prev.0;
+                    let dy = at.1 - prev.1;
+                    super::mnk::record_mouse_motion(dx, dy);
+                    let mag = u64::from(dx.unsigned_abs()).saturating_add(u64::from(dy.unsigned_abs()));
+                    super::tracker::MENU_MOUSE.motion(mag);
+                }
+                None if moved => {
+                    super::mnk::record_mouse_motion(1, 0);
+                    super::tracker::MENU_MOUSE.motion(1);
+                }
                 _ => {}
             }
             if map {
@@ -292,6 +301,7 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             place(norm);
             ui.lmb.press(at, norm);
             super::mnk::record_mouse_click();
+            super::tracker::MENU_MOUSE.click();
             if map {
                 set_map_cursor_active(true);
             } else {
@@ -309,6 +319,7 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             set_map_cursor_active(true);
             ui.mmb.press(at, norm);
             super::mnk::record_mouse_click();
+            super::tracker::MENU_MOUSE.click();
         }
         wm::WM_MBUTTONUP if map => {
             let was = std::mem::take(&mut ui.mmb);
@@ -318,6 +329,7 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
         }
         wm::WM_MBUTTONDOWN => {
             super::mnk::record_mouse_click();
+            super::tracker::MENU_MOUSE.click();
         }
         wm::WM_MBUTTONUP => {}
         wm::WM_RBUTTONDOWN => {
@@ -327,6 +339,7 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             ui.rmb = true;
             ui.pulse(B);
             super::mnk::record_mouse_click();
+            super::tracker::MENU_MOUSE.click();
         }
         wm::WM_RBUTTONUP => ui.rmb = false,
         wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
@@ -337,11 +350,15 @@ fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32
             if down {
                 ui.pulse(button);
                 super::mnk::record_mouse_click();
+                super::tracker::MENU_MOUSE.click();
             }
         }
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
             super::mnk::record_mouse_wheel(delta);
+            if delta != 0 {
+                super::tracker::MENU_MOUSE.wheel(u64::from(delta.unsigned_abs() / 120));
+            }
             if map && crate::mouselook::map_zoom_hooked() {
                 set_map_cursor_active(true);
                 ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
@@ -492,5 +509,62 @@ mod tests {
         assert_eq!(pad(UiMode::Menu, 1 << 1), PadState::default());
         assert_eq!(pad(UiMode::Map, 1 << 1), PadState::default());
         assert_eq!(mnk::take_mouse_activity(), mnk::MouseActivity::default());
+    }
+
+    #[test]
+    fn menu_mouse_move_click_and_wheel_switch_tracker_to_pc() {
+        use super::super::tracker::{HOLD_US, MENU_MOUSE, Mice, PadFamily, Tracker};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = mnk::take_mouse_activity();
+        set_allowed(true);
+
+        let mut tracker = Tracker::new();
+        let ps_pressed = [Some((PadFamily::PlayStation, PadState { buttons: A, ..Default::default() })), None, None, None];
+        let ps_idle = [Some((PadFamily::PlayStation, PadState::default())), None, None, None];
+        let xbox_pressed = [Some((PadFamily::Xbox, PadState { buttons: A, ..Default::default() })), None, None, None];
+        let xbox_idle = [Some((PadFamily::Xbox, PadState::default())), None, None, None];
+        let menu_mice = || Mice { menu_mouse: MENU_MOUSE.read(), ..Mice::default() };
+
+        // Start on PlayStation, then left-click on menu -> immediate switch to PC.
+        assert_eq!(tracker.observe(0, &ps_pressed, &[], &menu_mice()), InputFamily::PlayStation);
+        assert_eq!(tracker.observe(20_000, &ps_idle, &[], &menu_mice()), InputFamily::PlayStation);
+        let clicks_before = MENU_MOUSE.read().clicks;
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(300, 300)));
+        assert_eq!(MENU_MOUSE.read().clicks, clicks_before + 1);
+        assert_eq!(tracker.observe(30_000, &ps_idle, &[], &menu_mice()), InputFamily::Pc);
+
+        // Switch to Xbox, then scroll wheel on menu -> immediate switch to PC.
+        assert_eq!(tracker.observe(50_000, &xbox_pressed, &[], &menu_mice()), InputFamily::Xbox);
+        assert_eq!(tracker.observe(70_000, &xbox_idle, &[], &menu_mice()), InputFamily::Xbox);
+        let wheel_before = MENU_MOUSE.read().wheel;
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(120), 0));
+        assert_eq!(MENU_MOUSE.read().wheel, wheel_before + 1);
+        assert_eq!(tracker.observe(80_000, &xbox_idle, &[], &menu_mice()), InputFamily::Pc);
+
+        // Switch back to PlayStation, then move cursor continuously past HOLD_US -> switches to PC.
+        assert_eq!(tracker.observe(100_000, &ps_pressed, &[], &menu_mice()), InputFamily::PlayStation);
+        assert_eq!(tracker.observe(120_000, &ps_idle, &[], &menu_mice()), InputFamily::PlayStation);
+        let motion_before = MENU_MOUSE.read().motion;
+        let mut now = 120_000u64;
+        let mut active = InputFamily::PlayStation;
+        for step in 1..=6 {
+            now += 25_000;
+            let x = 300 + step * 15;
+            let y = 300 + step * 10;
+            assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(x, y)));
+            active = tracker.observe(now, &ps_idle, &[], &menu_mice());
+        }
+        assert!(now - 120_000 >= HOLD_US);
+        assert!(MENU_MOUSE.read().motion > motion_before);
+        assert_eq!(active, InputFamily::Pc, "sustained menu mouse movement must switch tracker to PC");
+
+        // Disallow menu mouse (Controller Only): events must no longer advance MENU_MOUSE.
+        set_allowed(false);
+        let gated_before = MENU_MOUSE.read();
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(100, 100)));
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(120), 0));
+        assert_eq!(MENU_MOUSE.read(), gated_before);
     }
 }

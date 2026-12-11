@@ -127,6 +127,7 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
         _ => return false,
     };
     if held {
+        super::tracker::STICK_MOUSE.click();
         LATCHED.fetch_or(1 << vk, Relaxed);
         record_mouse_click();
     } else {
@@ -207,6 +208,8 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
 /// and keyboard is on and allowed by Input Mode, the window has focus, and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
+    // Which device the player touches, before any gate (`tracker`).
+    super::tracker::STICK_MOUSE.wheel((delta.unsigned_abs() / WHEEL_DELTA as u32).into());
     if kbm_allowed() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
         record_mouse_wheel(delta);
         wheel().scroll(delta);
@@ -493,6 +496,9 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     } else if elapsed >= Duration::from_millis(8) {
         let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
+        if delta != [0, 0] {
+            super::tracker::STICK_MOUSE.motion(u64::from(delta[0].unsigned_abs() + delta[1].unsigned_abs()));
+        }
         m.centered = displacement.is_some();
         if delta != [0, 0] {
             record_mouse_motion(delta[0], delta[1]);
@@ -944,6 +950,20 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn mouse_buttons_and_the_wheel_count_as_mouse_activity_before_any_gate() {
+        let activity = &super::super::tracker::STICK_MOUSE;
+        let before = activity.read();
+        // The right button down and up: one click (a release is no click).
+        assert!(note_button(wm::WM_RBUTTONDOWN, 0));
+        assert!(note_button(wm::WM_RBUTTONUP, 0));
+        // A notch on a window that is not in front: counted, though not scrolled.
+        wheel_scroll(std::ptr::null_mut(), -WHEEL_DELTA);
+        let after = activity.read();
+        assert!(after.clicks > before.clicks, "{before:?} -> {after:?}");
+        assert!(after.wheel > before.wheel, "{before:?} -> {after:?}");
+    }
 
     /// The layout the release ships next to the Runtime (`assets/bindings.ini`).
     const SHIPPED: &str = include_str!("../../../../../assets/bindings.ini");

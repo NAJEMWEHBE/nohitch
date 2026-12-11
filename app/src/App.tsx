@@ -26,6 +26,8 @@ import {
   resetKeymap,
   pickTitleExe,
   launchRuntime,
+  listInputDevices,
+  readLiveInputSnapshot,
   getRuntimeStatus,
   stopRuntime,
   writeInputMode,
@@ -64,8 +66,16 @@ import {
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
 import { hardwareChanged } from './contracts/setupSheet';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
-import { ControlsList } from './components/ControlsList';
 import { ControlsTab } from './components/ControlsTab';
+import { DeviceBadge } from './components/DeviceBadge';
+import {
+  DEVICE_BADGE_POLL_MS,
+  describeDeviceBadge,
+  resolveDetectedInputFamily,
+  shouldPollDeviceBadge,
+  type DeviceBadgeView,
+  type InputFamily,
+} from './contracts/inputDevice';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
@@ -101,11 +111,30 @@ function readSavedChoices(): DeckChoices | null {
   }
 }
 
-export function App() {
+/** Polls live Runtime input telemetry first, falling back to the local Deck device probe. */
+export async function pollInputDeviceState(): Promise<{
+  badge: DeviceBadgeView;
+  detectedFamily: InputFamily | null;
+}> {
+  const runtime = await readLiveInputSnapshot();
+  const probe = runtime ? null : await listInputDevices();
+  return {
+    badge: describeDeviceBadge({ runtime, probe }),
+    detectedFamily: resolveDetectedInputFamily({ runtime, probe }),
+  };
+}
+
+export interface AppProps {
+  initialTab?: NavTab;
+  initialDetectedFamily?: InputFamily | null;
+}
+
+export function App(props: AppProps) {
+  const { initialTab = 'deck', initialDetectedFamily = null } = props;
   const isLiveDesktop = isTauriDesktop();
   const [savedChoices] = useState(readSavedChoices);
   const [deckMode, setDeckMode] = useState<DeckMode>('compact');
-  const [activeTab, setActiveTab] = useState<NavTab>('deck');
+  const [activeTab, setActiveTab] = useState<NavTab>(initialTab);
   const [hardwareTier, setHardwareTier] = useState<HardwareVendor>(savedChoices?.hardwareTier ?? 'nvidia-rtx');
   const [activeProfile, setActiveProfile] = useState<TuningProfile>(() =>
     savedChoices
@@ -375,6 +404,35 @@ export function App() {
     query.addEventListener('change', onChange);
     return () => query.removeEventListener('change', onChange);
   }, []);
+
+  // The live device badge: the Runtime's input report when fresh, else the backend's
+  // non-locking probe (before a launch, or with telemetry off). ADR 0003: it polls only
+  // while the Deck is visible and the title is not in front; otherwise no timer runs.
+  const [deviceBadge, setDeviceBadge] = useState<DeviceBadgeView>(() => describeDeviceBadge({}));
+  const [detectedInputFamily, setDetectedInputFamily] = useState<InputFamily | null>(initialDetectedFamily);
+  const [deckVisible, setDeckVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
+  useEffect(() => {
+    const onVisibility = () => setDeckVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+  useEffect(() => {
+    if (!isLiveDesktop || !shouldPollDeviceBadge({ documentHidden: !deckVisible, launchState })) return;
+    let cancelled = false;
+    let timer = 0;
+    const tick = async () => {
+      const { badge, detectedFamily } = await pollInputDeviceState();
+      if (cancelled) return;
+      setDeviceBadge(badge);
+      setDetectedInputFamily(detectedFamily);
+      timer = window.setTimeout(() => void tick(), DEVICE_BADGE_POLL_MS);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isLiveDesktop, deckVisible, launchState]);
 
   const simRef = useRef<TelemetrySimulatorState | null>(null);
   const lastLiveFrameRef = useRef<number>(-1);
@@ -957,7 +1015,7 @@ export function App() {
                 ) : null}
               </div>
             </div>
-            <ControlsList />
+            <DeviceBadge badge={deviceBadge} onOpenControls={() => setActiveTab('controls')} />
             {launchError ? (
               <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
                 {launchError}
@@ -1304,6 +1362,7 @@ export function App() {
         {activeTab === 'controls' && (
           <ControlsTab
             keymapState={keymapView}
+            detectedFamily={detectedInputFamily ?? undefined}
             onSelectPromptProfile={handleSelectPromptProfile}
             onPatchKeymap={handlePatchKeymap}
             onResetKeymap={handleResetKeymap}

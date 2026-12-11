@@ -1,9 +1,10 @@
 /// <reference types="vite/client" />
-import { createElement } from 'react';
+import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { App } from '../src/App';
+import { App, pollInputDeviceState } from '../src/App';
 import { ControlsTab, type ControlsTabProps } from '../src/components/ControlsTab';
+import { DeviceBadge } from '../src/components/DeviceBadge';
 import { PlayStationGlyph } from '../src/components/PlayStationGlyph';
 import {
   CANONICAL_ACTIONS,
@@ -16,9 +17,17 @@ import {
   getQuickGuideControlsCard,
   tControls,
 } from '../src/contracts/controlsStrings';
+import {
+  describeDeviceBadge,
+  resolveDetectedInputFamily,
+  type InputDevices,
+} from '../src/contracts/inputDevice';
 import { readKeymapState, writePromptProfile } from '../src/services/tauriBridge';
+import appSource from '../src/App.tsx?raw';
 import deckCss from '../src/styles/deck.css?raw';
 import keymapStateFixture from './fixtures/ipc/KeymapState.json';
+import inputNoFramesFixture from './fixtures/runtime/telemetry-input-no-frames.json';
+import probeFixture from './fixtures/ipc/InputDevices.json';
 
 const noop = () => {};
 
@@ -258,14 +267,121 @@ describe('App left rail & Tauri IPC bridge for Controls tab', () => {
     vi.unstubAllGlobals();
   });
 
-  it('shows the Controls tab in the Control Deck left rail while keeping ControlsList on the main deck', () => {
+  it('shows the Controls tab in the Control Deck left rail and wires the Device Badge button on the main deck', () => {
     vi.stubGlobal('window', {
       matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
       localStorage: { getItem: () => null, setItem() {} },
     });
     const html = renderToStaticMarkup(createElement(App));
     expect(html).toMatch(/class="kd-rail-label">Controls</);
-    expect(html).toContain("This list is the release&#x27;s layout");
+    expect(html).toMatch(/<button[^>]*aria-label="Input device:[^"]*Open the Controls tab"/);
+  });
+
+  it('clicking the Device Badge opens the Controls tab and live detected device updates Auto mode in ControlsTab', async () => {
+    // 1. Clicking the DeviceBadge button invokes onOpenControls to navigate to the Controls tab.
+    let activeTab: 'deck' | 'controls' = 'deck';
+    const badgeTree = DeviceBadge({
+      badge: describeDeviceBadge({ probe: probeFixture as InputDevices }),
+      onOpenControls: () => {
+        activeTab = 'controls';
+      },
+    });
+    const findButton = (node: ReactNode): ReactElement<{ onClick?: () => void; 'aria-label'?: string }> | null => {
+      if (!isValidElement(node)) return null;
+      if (node.type === 'button') return node as ReactElement<{ onClick?: () => void; 'aria-label'?: string }>;
+      const children = (node.props as { children?: ReactNode }).children;
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          const found = findButton(child);
+          if (found) return found;
+        }
+      } else {
+        return findButton(children);
+      }
+      return null;
+    };
+    const button = findButton(badgeTree);
+    expect(button).not.toBeNull();
+    expect(button?.props['aria-label']).toContain('Open the Controls tab');
+    button?.props.onClick?.();
+    expect(activeTab).toBe('controls');
+    expect(appSource).toContain("<DeviceBadge badge={deviceBadge} onOpenControls={() => setActiveTab('controls')} />");
+    expect(appSource).toContain('detectedFamily={detectedInputFamily ?? undefined}');
+
+    // 2. Live Runtime telemetry (including when PromptProfile is locked) and local probe fallback
+    //    both produce the live detected device family via pollInputDeviceState().
+    let mode: 'ps-runtime' | 'xbox-runtime-locked' | 'pc-runtime' | 'probe-fallback' = 'ps-runtime';
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'read_live_telemetry') {
+        if (mode === 'probe-fallback') {
+          return { connected: false, fresh: false, payload: null };
+        }
+        const activeFamily =
+          mode === 'ps-runtime' ? 'playstation' : mode === 'xbox-runtime-locked' ? 'xbox' : 'pc';
+        const promptProfile = mode === 'xbox-runtime-locked' ? 'pc' : 'auto';
+        return {
+          connected: true,
+          fresh: true,
+          payload: {
+            ...inputNoFramesFixture,
+            input: {
+              ...inputNoFramesFixture.input,
+              active_family: activeFamily,
+              prompt_profile: promptProfile,
+            },
+          },
+        };
+      }
+      if (cmd === 'list_input_devices') {
+        return probeFixture;
+      }
+      throw new Error(`unexpected cmd ${cmd}`);
+    });
+    vi.stubGlobal('window', {
+      __TAURI_INTERNALS__: { invoke },
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      localStorage: { getItem: () => null, setItem() {} },
+    });
+
+    // Runtime reports PlayStation -> Auto mode in ControlsTab resolves to PlayStation glyphs.
+    const psPoll = await pollInputDeviceState();
+    expect(psPoll.detectedFamily).toBe('playstation');
+    const psAppHtml = renderToStaticMarkup(
+      createElement(App, { initialTab: activeTab, initialDetectedFamily: psPoll.detectedFamily })
+    );
+    expect(psAppHtml).toContain('aria-label="PlayStation Cross"');
+    expect(psAppHtml).toMatch(/aria-pressed="true"[^>]*>Auto</);
+
+    // Runtime reports Xbox (even while locked to PC) -> detectedFamily stays 'xbox', so Auto resolves to Xbox.
+    mode = 'xbox-runtime-locked';
+    const xboxPoll = await pollInputDeviceState();
+    expect(xboxPoll.detectedFamily).toBe('xbox');
+    const xboxAppHtml = renderToStaticMarkup(
+      createElement(App, { initialTab: 'controls', initialDetectedFamily: xboxPoll.detectedFamily })
+    );
+    expect(xboxAppHtml).toContain('Xbox');
+    expect(xboxAppHtml).not.toContain('aria-label="PlayStation Cross"');
+    expect(xboxAppHtml).not.toContain('data-slot="primary"');
+
+    // Runtime reports PC -> Auto mode in ControlsTab resolves to PC Keyboard & Mouse slots.
+    mode = 'pc-runtime';
+    const pcPoll = await pollInputDeviceState();
+    expect(pcPoll.detectedFamily).toBe('pc');
+    const pcAppHtml = renderToStaticMarkup(
+      createElement(App, { initialTab: 'controls', initialDetectedFamily: pcPoll.detectedFamily })
+    );
+    expect(pcAppHtml).toContain('PC Keyboard &amp; Mouse');
+    expect(pcAppHtml).toContain('data-slot="primary"');
+
+    // Telemetry off -> falls back to local Deck probe (`list_input_devices`, PlayStation pad connected).
+    mode = 'probe-fallback';
+    const probePoll = await pollInputDeviceState();
+    expect(probePoll.detectedFamily).toBe('playstation');
+    expect(resolveDetectedInputFamily({ probe: probeFixture as InputDevices })).toBe('playstation');
+    const probeAppHtml = renderToStaticMarkup(
+      createElement(App, { initialTab: 'controls', initialDetectedFamily: probePoll.detectedFamily })
+    );
+    expect(probeAppHtml).toContain('aria-label="PlayStation Cross"');
   });
 
   it('reads KeymapState and writes PromptProfile via the Tauri bridge with exact backend shape', async () => {
