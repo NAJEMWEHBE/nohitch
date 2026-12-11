@@ -68,7 +68,9 @@ function cleanList(list) {
 function identityRegex(names) {
   if (!names.length) return null;
   const alt = names.map(escapeRegExp).join('|');
-  return new RegExp(`(?<![A-Za-z0-9_<])(?:${alt})(?![A-Za-z0-9_>])`, 'gi');
+  // `_` is a boundary (MYPC_dump.log, x_user); `<` and `>` keep <HOST>/<USER>
+  // placeholders from being matched again.
+  return new RegExp(`(?<![A-Za-z0-9<])(?:${alt})(?![A-Za-z0-9>])`, 'gi');
 }
 
 function isValidOctet(s) {
@@ -87,8 +89,10 @@ function buildRules(identities) {
     { re: /\bsk-[A-Za-z0-9_-]{16,}/g, to: T.SECRET },
     { re: /\bAIza[0-9A-Za-z_-]{30,}/g, to: T.SECRET },
     { re: /\bAKIA[0-9A-Z]{16}\b/g, to: T.SECRET },
-    // Email addresses.
-    { re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, to: T.USER },
+    // Email addresses. The lookbehind starts a match only at the start of a run
+    // of local-part characters, so a long run with no @ is scanned once, not
+    // once per position (quadratic); the same strings match.
+    { re: /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, to: T.USER },
     // Windows user profile paths (backslash, forward slash, or JSON-escaped), including usernames with spaces.
     { re: /\b[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)(?:[^\\/\r\n"'<>|:*?]+(?=(?:\\+|\/+))|[^\\/\s"'<>|:*?]+)/gi, to: T.PATH },
     // UNC paths: \\server\share\... (also JSON-escaped \\\\server\\share).
@@ -318,7 +322,15 @@ export function writeDiagnosticBundle(bundle, outPath) {
   let fd;
   try {
     fd = fs.openSync(tmp, 'wx', 0o600);
-    fs.writeSync(fd, body, 0, 'utf8');
+    // writeSync may write fewer bytes than asked (a nearly full disk); loop
+    // until the whole body is on disk, or let the error surface.
+    const bytes = Buffer.from(body, 'utf8');
+    let written = 0;
+    while (written < bytes.length) {
+      const n = fs.writeSync(fd, bytes, written, bytes.length - written);
+      if (n <= 0) throw new Error('could not write the diagnostic bundle (0 bytes written)');
+      written += n;
+    }
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
