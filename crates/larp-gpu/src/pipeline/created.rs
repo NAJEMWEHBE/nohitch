@@ -25,9 +25,12 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Four files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
-//! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
+//! [`INDEX_FILE`]: where each of them lies in that file (`ShaderStore`: a
+//! start reads only this small index, and a container only when a pipeline
+//! needs compiling; the file of containers, hundreds of MB, is not read
+//! whole). [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
 //! variant of, which the title says only at the draw ([`note_quad`]). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
@@ -42,9 +45,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::io::{Seek, SeekFrom, Write};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -58,6 +63,13 @@ const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
 const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
+/// Where each container of [`SHADERS_FILE`] lies: [`INDEX_TAG`], then one
+/// [`INDEX_ENTRY`] of 20 bytes for each container, in the order they were
+/// appended: its hash (the first 8 bytes of its BLAKE3, `u64`), the file offset of its
+/// bytes (after its 4-byte length, `u64`) and their length (`u32`), all little endian.
+const INDEX_FILE: &str = "created-shaders.idx";
+const INDEX_TAG: &[u8; 8] = b"VICSIDX1";
+const INDEX_ENTRY: usize = 20;
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
 
@@ -206,7 +218,8 @@ struct Disk {
     keys: HashSet<String>,
     whole: u64,
     shaders: HashSet<String>,
-    shaders_whole: u64,
+    /// The containers' file and its index, as far as whole.
+    shader_files: ShaderFiles,
     quads: HashSet<String>,
 }
 
@@ -254,12 +267,13 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     }
     let disk = disk.get_or_insert_with(|| {
         let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
-        let (stored, shaders_whole) = parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default());
+        // The index, not the containers' file: only a missing or short index has the file scanned.
+        let store = ShaderStore::open_in(dir);
         Disk {
             keys: records.iter().map(Listed::key).collect(),
             whole,
-            shaders: stored.into_keys().collect(),
-            shaders_whole,
+            shaders: store.hashes().map(str::to_owned).collect(),
+            shader_files: store.files(),
             quads: quads(),
         }
     });
@@ -274,9 +288,8 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     };
     if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
-            Ok(whole) => {
-                disk.shaders_whole = whole;
+        match append_shaders(dir, &mut disk.shader_files, &new_shaders) {
+            Ok(()) => {
                 disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
             }
             Err(e) => {
@@ -311,27 +324,307 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     Some(Ok((count, disk.keys.len())))
 }
 
-/// The stored containers of a file's bytes by their hash as logged, and
-/// the length up to the last whole one.
-fn parse_shaders(bytes: &[u8]) -> (HashMap<String, Vec<u8>>, u64) {
-    let mut stored = HashMap::new();
-    if !bytes.starts_with(SHADERS_TAG) {
-        return (stored, 0);
-    }
-    let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
-    let mut whole = SHADERS_TAG.len();
-    while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
-        whole += 4 + container.len();
-        stored.insert(blake3::hash(container).to_hex()[..16].to_owned(), container.to_vec());
-    }
-    (stored, whole as u64)
+/// How far the containers' file and its index are whole, as a save
+/// appends to them: the file's length up to its last whole container, and
+/// the index's up to its last whole entry (`None`: the index is not kept
+/// up with the file, as one that could not be written; the next start
+/// scans the file back into a new one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShaderFiles {
+    whole: u64,
+    index_len: Option<u64>,
 }
 
-/// The container of every shader a listed creation names, by its hash as
-/// logged; empty with no cache folder or no file.
-pub(crate) fn containers() -> HashMap<String, Vec<u8>> {
-    let Some(dir) = super::blobs::dir() else { return HashMap::new() };
-    parse_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default()).0
+impl Default for ShaderFiles {
+    fn default() -> Self {
+        ShaderFiles { whole: 0, index_len: Some(0) }
+    }
+}
+
+/// The index's bytes for `bodies` appended to the containers' file at
+/// offset `at` (after the tag in a new file), or `None` if a hash does not
+/// read.
+fn index_entries(mut at: u64, bodies: &[(String, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(bodies.len() * INDEX_ENTRY);
+    for (hash, body) in bodies {
+        out.extend_from_slice(&u64::from_str_radix(hash, 16).ok()?.to_le_bytes());
+        out.extend_from_slice(&(at + 4).to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        at += 4 + body.len() as u64;
+    }
+    Some(out)
+}
+
+/// Appends `entries` at `whole` of the index at `path` (behind its tag in
+/// a new file); the index's length then.
+fn append_index(path: &Path, whole: u64, entries: &[u8]) -> std::io::Result<u64> {
+    let mut out = Vec::with_capacity(INDEX_TAG.len() + entries.len());
+    if whole == 0 {
+        out.extend_from_slice(INDEX_TAG);
+    }
+    out.extend_from_slice(entries);
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
+    file.set_len(whole)?;
+    file.seek(SeekFrom::End(0))?;
+    file.write_all(&out)?;
+    Ok(whole + out.len() as u64)
+}
+
+/// Writes a whole index of `entries` to a temporary name beside `path`
+/// and renames it over: a reader never sees half of one.
+fn write_index(path: &Path, entries: &[u8]) -> std::io::Result<u64> {
+    let tmp = path.with_extension("idx.tmp");
+    let written = std::fs::write(&tmp, [INDEX_TAG.as_slice(), entries].concat()).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.map(|()| (INDEX_TAG.len() + entries.len()) as u64)
+}
+
+/// Appends containers to the file and then their entries to the index (the
+/// file first and synced: the index is never ahead of it). `files` is
+/// updated; a failed index write only stops the index being kept, which the
+/// next start scans back.
+fn append_shaders(dir: &Path, files: &mut ShaderFiles, bodies: &[(String, Vec<u8>)]) -> std::io::Result<()> {
+    // A file started afresh starts its index afresh.
+    let index_from = if files.whole == 0 { Some(0) } else { files.index_len };
+    let entries = index_entries(if files.whole == 0 { SHADERS_TAG.len() as u64 } else { files.whole }, bodies);
+    files.whole = append(&dir.join(SHADERS_FILE), files.whole, SHADERS_TAG, bodies)?;
+    files.index_len = match (index_from, entries) {
+        (Some(from), Some(entries)) => match append_index(&dir.join(INDEX_FILE), from, &entries) {
+            Ok(len) => Some(len),
+            Err(e) => {
+                tracing::warn!(error = %e, "pipeline creations: the shader index is not written, the next start scans for it");
+                None
+            }
+        },
+        _ => None,
+    };
+    Ok(())
+}
+
+/// The containers of the shaders the listed creations name, kept on disk and
+/// found by the index: only the index is in memory, a container is read when
+/// asked for ([`ShaderStore::read`]). The index is made again from the
+/// containers' file, once, when it is not there, does not fit the file
+/// (corrupt, or past its end) or is behind it (its entries are then
+/// scanned in from where it ends); a torn end of it is cut.
+pub(crate) struct ShaderStore {
+    dir: Option<PathBuf>,
+    /// Hash as logged (16 hex digits) to offset and length of the container.
+    index: HashMap<String, (u64, u32)>,
+    /// The file and the index as far as whole, for the saves.
+    files: ShaderFiles,
+    /// The file, opened by the first read.
+    file: OnceLock<Option<std::fs::File>>,
+    /// Bytes of containers read since open; of the file scanned by open.
+    #[cfg_attr(not(test), allow(dead_code))]
+    read_bytes: AtomicU64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    scanned: u64,
+}
+
+impl ShaderStore {
+    /// The store of the cache folder; empty without one.
+    pub(crate) fn open() -> ShaderStore {
+        match super::blobs::dir() {
+            Some(dir) => ShaderStore::open_in(dir),
+            None => ShaderStore::empty(None),
+        }
+    }
+
+    fn empty(dir: Option<&Path>) -> ShaderStore {
+        ShaderStore {
+            dir: dir.map(Path::to_owned),
+            index: HashMap::new(),
+            files: ShaderFiles::default(),
+            file: OnceLock::new(),
+            read_bytes: AtomicU64::new(0),
+            scanned: 0,
+        }
+    }
+
+    /// The store of the files in `dir`.
+    pub(crate) fn open_in(dir: &Path) -> ShaderStore {
+        let mut store = ShaderStore::empty(Some(dir));
+        let Ok(mut file) = std::fs::File::open(dir.join(SHADERS_FILE)) else { return store };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else { return store };
+        let mut tag = [0u8; 8];
+        if file.read_exact(&mut tag).is_err() || &tag != SHADERS_TAG {
+            return store;
+        }
+        let path = dir.join(INDEX_FILE);
+        let kept = std::fs::read(&path).ok().and_then(|bytes| kept_index(&bytes, &file, file_len));
+        let (entries, covered, index_whole, rebuild) = match kept {
+            Some((entries, covered, index_whole)) => (entries, covered, index_whole, false),
+            None => (Vec::new(), SHADERS_TAG.len() as u64, 0, true),
+        };
+        let mut index: Vec<(u64, u64, u32)> = entries;
+        let mut whole = covered;
+        let mut written = Some(index_whole);
+        if covered < file_len {
+            let (found, end, scanned) = scan(&mut file, covered, file_len);
+            store.scanned = scanned;
+            whole = end;
+            let new: Vec<u8> = found.iter().flat_map(|e| entry_bytes(*e)).collect();
+            index.extend(found);
+            if rebuild {
+                written = write_index(&path, &new).map_err(|e| warn_index(&e)).ok();
+            } else if !new.is_empty() {
+                written = append_index(&path, index_whole, &new).map_err(|e| warn_index(&e)).ok();
+            } else if let Some(len) = written {
+                written = cut_index(&path, len);
+            }
+        } else if rebuild {
+            // An empty file of containers: an empty index.
+            written = write_index(&path, &[]).map_err(|e| warn_index(&e)).ok();
+        } else {
+            written = cut_index(&path, index_whole);
+        }
+        store.index = index.into_iter().map(|(hash, offset, len)| (format!("{hash:016x}"), (offset, len))).collect();
+        store.files = ShaderFiles { whole, index_len: written };
+        store
+    }
+
+    /// Whether a container with `hash` is stored.
+    pub(crate) fn contains(&self, hash: &str) -> bool {
+        self.index.contains_key(hash)
+    }
+
+    /// The container with `hash`: only its bytes are read, and checked against the hash.
+    pub(crate) fn read(&self, hash: &str) -> Option<Vec<u8>> {
+        let &(offset, len) = self.index.get(hash)?;
+        let file = self
+            .file
+            .get_or_init(|| self.dir.as_ref().and_then(|dir| std::fs::File::open(dir.join(SHADERS_FILE)).ok()))
+            .as_ref()?;
+        let mut bytes = vec![0u8; len as usize];
+        let mut done = 0;
+        while done < bytes.len() {
+            match file.seek_read(&mut bytes[done..], offset + done as u64) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => done += n,
+            }
+        }
+        self.read_bytes.fetch_add(u64::from(len), Ordering::Relaxed);
+        (blake3::hash(&bytes).to_hex()[..16] == *hash).then_some(bytes)
+    }
+
+    /// The hashes stored, as logged.
+    fn hashes(&self) -> impl Iterator<Item = &str> {
+        self.index.keys().map(String::as_str)
+    }
+
+    /// The files' state for the saves that follow.
+    fn files(&self) -> ShaderFiles {
+        self.files
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn whole(&self) -> u64 {
+        self.files.whole
+    }
+
+    #[cfg(test)]
+    fn bytes_read(&self) -> u64 {
+        self.read_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn scanned(&self) -> u64 {
+        self.scanned
+    }
+}
+
+fn warn_index(e: &std::io::Error) {
+    tracing::warn!(error = %e, "pipeline creations: the shader index is not written, the next start scans for it");
+}
+
+/// An index entry's 20 bytes.
+fn entry_bytes((hash, offset, len): (u64, u64, u32)) -> [u8; INDEX_ENTRY] {
+    let mut out = [0u8; INDEX_ENTRY];
+    out[..8].copy_from_slice(&hash.to_le_bytes());
+    out[8..16].copy_from_slice(&offset.to_le_bytes());
+    out[16..].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+/// Cuts the index at `path` to `whole`, if it is longer (a torn end);
+/// its length then, `None` if that failed.
+fn cut_index(path: &Path, whole: u64) -> Option<u64> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == whole {
+        return Some(whole);
+    }
+    std::fs::OpenOptions::new().write(true).open(path).and_then(|f| f.set_len(whole)).map_err(|e| warn_index(&e)).ok()?;
+    Some(whole)
+}
+
+/// The entries of an index's `bytes` that fit the containers' `file` of
+/// `file_len` bytes, where they end in it and the index's length up to its
+/// last whole entry; `None` for an index to be made again (another tag, an
+/// entry outside the file, or an end that is not where a container ends).
+fn kept_index(bytes: &[u8], file: &std::fs::File, file_len: u64) -> Option<(Vec<(u64, u64, u32)>, u64, u64)> {
+    let body = bytes.strip_prefix(INDEX_TAG.as_slice())?;
+    let mut entries = Vec::with_capacity(body.len() / INDEX_ENTRY);
+    for e in body.chunks_exact(INDEX_ENTRY) {
+        let hash = u64::from_le_bytes(e[..8].try_into().ok()?);
+        let offset = u64::from_le_bytes(e[8..16].try_into().ok()?);
+        let len = u32::from_le_bytes(e[16..].try_into().ok()?);
+        if offset < (SHADERS_TAG.len() + 4) as u64 || offset.checked_add(u64::from(len))? > file_len {
+            return None;
+        }
+        entries.push((hash, offset, len));
+    }
+    let covered = match entries.last() {
+        None => SHADERS_TAG.len() as u64,
+        Some(&(_, offset, len)) => {
+            // The container's own length stands before its bytes.
+            let mut before = [0u8; 4];
+            file.seek_read(&mut before, offset - 4).ok().filter(|&n| n == 4)?;
+            (u32::from_le_bytes(before) == len).then_some(offset + u64::from(len))?
+        }
+    };
+    let whole = (INDEX_TAG.len() + entries.len() * INDEX_ENTRY) as u64;
+    Some((entries, covered, whole))
+}
+
+/// The containers whole in `file` from offset `from` (a container's start)
+/// to `file_len`: hash, offset and length of each, where the last whole one
+/// ends, and the bytes read.
+fn scan(file: &mut std::fs::File, from: u64, file_len: u64) -> (Vec<(u64, u64, u32)>, u64, u64) {
+    let mut found = Vec::new();
+    let mut at = from;
+    let mut scanned = 0;
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return (found, at, scanned);
+    }
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    let mut container = Vec::new();
+    loop {
+        let mut len = [0u8; 4];
+        if reader.read_exact(&mut len).is_err() {
+            break;
+        }
+        let len = u32::from_le_bytes(len);
+        if at + 4 + u64::from(len) > file_len {
+            break;
+        }
+        container.resize(len as usize, 0);
+        if reader.read_exact(&mut container).is_err() {
+            break;
+        }
+        scanned += 4 + u64::from(len);
+        let hash = u64::from_be_bytes(blake3::hash(&container).as_bytes()[..8].try_into().unwrap_or_default());
+        found.push((hash, at + 4, len));
+        at += 4 + u64::from(len);
+    }
+    (found, at, scanned)
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant
@@ -486,3 +779,6 @@ pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
     parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }
+
+#[cfg(test)]
+mod tests;

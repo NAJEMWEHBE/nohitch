@@ -781,15 +781,16 @@ fn strip_ansi(s: &str) -> String {
 /// means the job still has live processes and Stop ends the whole job. Closing the Deck
 /// (the job handle) leaves a running Runtime alone, as a launcher should.
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-        QueryInformationJobObject, TerminateJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     pub struct Job(HANDLE);
@@ -807,6 +808,27 @@ mod job {
                 return Err(io::Error::last_os_error());
             }
             Ok(Job(handle))
+        }
+
+        /// Ends every process in the job when the last handle to it closes (this `Job` being
+        /// dropped, or the Deck exiting). Only the offline shader pre-compile asks for this: a
+        /// Runtime that plays a title must outlive the Deck.
+        pub fn kill_on_close(&self) -> io::Result<()> {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is a readable structure of the class and size passed.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         /// Puts `child` in the job; processes it starts afterwards join the job too.
@@ -858,7 +880,7 @@ mod job {
 
 /// Without Job Objects only the child itself is tracked.
 #[cfg(not(windows))]
-mod job {
+pub(crate) mod job {
     use std::process::Child;
 
     pub struct Job;
@@ -866,6 +888,9 @@ mod job {
     impl Job {
         pub fn new() -> std::io::Result<Job> {
             Ok(Job)
+        }
+        pub fn kill_on_close(&self) -> std::io::Result<()> {
+            Ok(())
         }
         pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
             Ok(())

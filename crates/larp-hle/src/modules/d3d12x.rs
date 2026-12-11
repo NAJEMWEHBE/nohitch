@@ -46,6 +46,8 @@ pub use larp_gpu::pipeline::{
     effective_compile_slots_with_reserve, pipeline_workers_override, save_pipeline_cache, stacks_at_stall,
     use_early_pipeline_seed, wait_until_all_made,
 };
+/// The offline pre-compile of the pipelines of earlier runs (`larp prewarm`).
+pub use larp_gpu::pipeline::prewarm;
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;
