@@ -333,7 +333,8 @@ if ($BuildNsis) {
         throw "No *-setup.exe installer artifact found in: $($existingNsisDirs -join ', ')"
     }
 
-    $versionPattern = '(?<![0-9A-Za-z\.])' + [regex]::Escape($Version) + '(?![0-9A-Za-z\.])'
+    # The whole version field: '-' or '+' after it would mean a pre-release or build of it.
+    $versionPattern = '(?<![0-9A-Za-z\.])' + [regex]::Escape($Version) + '(?![0-9A-Za-z\.+-])'
     $matchedInstallers = @($allInstallers | Where-Object {
         ($_.Name -match $versionPattern) -and ($_.LastWriteTime -ge $buildStart)
     } | Sort-Object -Property LastWriteTimeUtc -Descending)
