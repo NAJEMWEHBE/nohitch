@@ -1,3 +1,4 @@
+import type { OverlayChoice } from './overlay';
 import type { TuningProfile } from './telemetry';
 
 /**
@@ -136,6 +137,8 @@ export interface RuntimeLaunchSettings {
   dredAlwaysOn?: boolean;
   prewarmMode?: string;
   commitReserveGb?: number;
+  /** The in-game performance overlay; the backend sends LARP_OVERLAY* (contracts/overlay.ts). */
+  overlay?: OverlayChoice;
 }
 
 export interface RuntimeLaunchRequest {
@@ -179,11 +182,13 @@ export function validateTitleExePath(path: string): string | null {
 export function launchSettingsFor(
   profile: TuningProfile,
   telemetry: boolean,
-  overrides: Record<string, string> = {}
+  overrides: Record<string, string> = {},
+  overlay?: OverlayChoice
 ): RuntimeLaunchSettings {
   const quality = overrides['upscaler-quality'] ?? UPSCALER_QUALITY_DEFAULT;
   const prewarm = overrides['shader-prewarm'] ?? PREWARM_MODE_DEFAULT;
   return {
+    ...(overlay ? { overlay } : {}),
     telemetry,
     pipelineWorkers: profile.compileWorkersCap,
     targetFps: profile.targetFps,
@@ -202,11 +207,23 @@ export function buildRuntimeLaunchRequest(
   profile: TuningProfile,
   titleExe: string,
   telemetry: boolean,
-  overrides: Record<string, string> = {}
+  overrides: Record<string, string> = {},
+  overlay?: OverlayChoice
 ): RuntimeLaunchRequest {
   const problem = validateTitleExePath(titleExe);
   if (problem) throw new Error(problem);
-  return { titleExe: titleExe.trim(), settings: launchSettingsFor(profile, telemetry, overrides) };
+  return { titleExe: titleExe.trim(), settings: launchSettingsFor(profile, telemetry, overrides, overlay) };
+}
+
+/**
+ * The Deck's launch request: the active profile, the catalog choices and the overlay, with
+ * telemetry on. App's Launch key sends exactly this.
+ */
+export function deckLaunchRequest(
+  own: { profile: TuningProfile; overrides: Record<string, string>; overlay: OverlayChoice },
+  titleExe: string
+): RuntimeLaunchRequest {
+  return buildRuntimeLaunchRequest(own.profile, titleExe, true, own.overrides, own.overlay);
 }
 
 const UPSCALER_SCALES: Record<string, string> = {

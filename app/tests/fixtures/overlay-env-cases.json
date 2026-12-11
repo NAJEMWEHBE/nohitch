@@ -1,0 +1,133 @@
+{
+  "about": "Performance overlay choice -> LARP_OVERLAY* variables a launch sends. Read by app/tests/overlay.test.ts (the Deck's preview) and by app/src-tauri/src/launcher.rs tests (what is really sent), so both stay the same. 'overlay' is the IPC shape (camelCase, null for none); 'userSet' is the Runtime variables already set on the PC outside the Deck; 'env' is the exact ordered list sent; each 'warnings' entry must appear in exactly one warning, and the warning count must match. The Runtime's defaults (fps, top-left, automatic size, its own keys) are never sent.",
+  "cases": [
+    {
+      "name": "no overlay choice sends nothing",
+      "overlay": null,
+      "userSet": {},
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "the Runtime's defaults send nothing",
+      "overlay": { "level": "fps", "items": ["fps", "frametime", "low1", "shaders"], "position": "top-left", "scale": "auto" },
+      "userSet": {},
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "off is sent",
+      "overlay": { "level": "off", "items": [], "position": "top-left", "scale": "auto" },
+      "userSet": {},
+      "env": [["LARP_OVERLAY", "off"]],
+      "warnings": []
+    },
+    {
+      "name": "simple is sent",
+      "overlay": { "level": "simple", "items": [], "position": "top-left", "scale": "auto" },
+      "userSet": {},
+      "env": [["LARP_OVERLAY", "simple"]],
+      "warnings": []
+    },
+    {
+      "name": "detailed in the bottom-right corner at 150 percent",
+      "overlay": { "level": "detailed", "items": [], "position": "bottom-right", "scale": "150" },
+      "userSet": {},
+      "env": [
+        ["LARP_OVERLAY", "detailed"],
+        ["LARP_OVERLAY_POS", "bottom-right"],
+        ["LARP_OVERLAY_SCALE", "150"]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "the default level with another corner and size sends only those",
+      "overlay": { "level": "fps", "items": [], "position": "top-right", "scale": "200" },
+      "userSet": {},
+      "env": [
+        ["LARP_OVERLAY_POS", "top-right"],
+        ["LARP_OVERLAY_SCALE", "200"]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "custom items go in the Runtime's order, each once",
+      "overlay": { "level": "custom", "items": ["vram", "fps", "gpu", "fps", "cost"], "position": "top-left", "scale": "auto" },
+      "userSet": {},
+      "env": [["LARP_OVERLAY", "custom:fps,gpu,vram,cost"]],
+      "warnings": []
+    },
+    {
+      "name": "every item ticked is still custom",
+      "overlay": {
+        "level": "custom",
+        "items": ["cost", "framegen", "upscaler", "vram", "stall", "pipelines", "draws", "gpu", "cpu", "graph", "shaders", "low1", "frametime", "fps"],
+        "position": "bottom-left",
+        "scale": "100"
+      },
+      "userSet": {},
+      "env": [
+        ["LARP_OVERLAY", "custom:fps,frametime,low1,shaders,graph,cpu,gpu,draws,pipelines,stall,vram,upscaler,framegen,cost"],
+        ["LARP_OVERLAY_POS", "bottom-left"],
+        ["LARP_OVERLAY_SCALE", "100"]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "an item the Runtime does not draw is left out with a warning",
+      "overlay": { "level": "custom", "items": ["fps", "temperature"], "position": "top-left", "scale": "auto" },
+      "userSet": {},
+      "env": [["LARP_OVERLAY", "custom:fps"]],
+      "warnings": ["temperature"]
+    },
+    {
+      "name": "a custom overlay with no items is refused",
+      "overlay": { "level": "custom", "items": [], "position": "top-left", "scale": "auto" },
+      "userSet": {},
+      "env": [],
+      "warnings": ["at least one item"]
+    },
+    {
+      "name": "an unknown level, corner and size are refused",
+      "overlay": { "level": "huge", "items": [], "position": "middle", "scale": "300" },
+      "userSet": {},
+      "env": [],
+      "warnings": ["Overlay level huge", "Overlay corner middle", "Overlay size 300"]
+    },
+    {
+      "name": "a value the user set outside the Deck wins, the rest is still sent",
+      "overlay": { "level": "detailed", "items": [], "position": "top-right", "scale": "auto" },
+      "userSet": { "LARP_OVERLAY": "simple" },
+      "env": [["LARP_OVERLAY_POS", "top-right"]],
+      "warnings": ["LARP_OVERLAY is already set"]
+    },
+    {
+      "name": "a user value over a default choice: nothing sent, nothing to warn about",
+      "overlay": { "level": "fps", "items": [], "position": "top-left", "scale": "auto" },
+      "userSet": { "LARP_OVERLAY": "detailed", "LARP_OVERLAY_POS": "bottom-left" },
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "an empty user value counts as not set",
+      "overlay": { "level": "detailed", "items": [], "position": "top-left", "scale": "125" },
+      "userSet": { "LARP_OVERLAY": "", "LARP_OVERLAY_SCALE": "" },
+      "env": [
+        ["LARP_OVERLAY", "detailed"],
+        ["LARP_OVERLAY_SCALE", "125"]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "a user value of spaces only counts as not set (the Runtime reads it as unset)",
+      "overlay": { "level": "simple", "items": [], "position": "bottom-left", "scale": "200" },
+      "userSet": { "LARP_OVERLAY": "   ", "LARP_OVERLAY_POS": " \t ", "LARP_OVERLAY_SCALE": "\t" },
+      "env": [
+        ["LARP_OVERLAY", "simple"],
+        ["LARP_OVERLAY_POS", "bottom-left"],
+        ["LARP_OVERLAY_SCALE", "200"]
+      ],
+      "warnings": []
+    }
+  ]
+}
