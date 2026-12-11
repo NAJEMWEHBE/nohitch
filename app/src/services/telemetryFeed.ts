@@ -265,7 +265,7 @@ export function applyLiveTelemetryPoll(
     lastTimestampUs = lastFrame.timestamp_qpc_us;
     if (lastFrame.pid > 0) lastPid = lastFrame.pid;
     state.historyMs = [lastFrame.frame_time_ms];
-    state.samples = [{ frame: lastFrame, stallFlag: null, shaderEvent: lastFrame.shader_queue_depth > 0 }];
+    state.samples = [liveSampleFor(lastFrame, stall.stall ? [stall.stall] : [])];
     if (stall.stall && !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)) {
       state.stalls = [stall.stall];
     }
