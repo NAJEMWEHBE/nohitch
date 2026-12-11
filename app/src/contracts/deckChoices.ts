@@ -1,5 +1,5 @@
 import { WIRED_OVERRIDE_VALUES } from './launch';
-import { restoreOverlayChoice, type OverlayChoice } from './overlay';
+import { OVERLAY_DEFAULTS, restoreOverlayChoice, type OverlayChoice } from './overlay';
 import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
 import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
 
@@ -19,6 +19,37 @@ export interface DeckChoices {
   hardwareFingerprint: string | null;
   /** The in-game performance overlay (a save from before it loads with the Runtime defaults). */
   overlay: OverlayChoice;
+}
+
+/** The user's own choices as the Deck holds them while it runs (everything saved but the version). */
+export type DeckOwnChoices = Omit<DeckChoices, 'version'>;
+
+/** What the Deck saves: every own choice, the overlay included. */
+export function choicesToSave(own: DeckOwnChoices): DeckChoices {
+  return {
+    version: 1,
+    hardwareTier: own.hardwareTier,
+    profile: own.profile,
+    overrides: own.overrides,
+    touched: own.touched,
+    hardwareFingerprint: own.hardwareFingerprint,
+    overlay: own.overlay,
+  };
+}
+
+/** The overlay the Deck opens on: the saved one, else a fresh copy of the Runtime defaults. */
+export function openingOverlay(saved: DeckChoices | null): OverlayChoice {
+  return saved?.overlay ?? { ...OVERLAY_DEFAULTS, items: [...OVERLAY_DEFAULTS.items] };
+}
+
+/** Revert all: the first stock profile, no catalog choices, nothing hand-set, the overlay's defaults. */
+export function revertedChoices(): Pick<DeckOwnChoices, 'profile' | 'overrides' | 'touched' | 'overlay'> {
+  return {
+    profile: STOCK_PROFILES[0],
+    overrides: {},
+    touched: [],
+    overlay: { ...OVERLAY_DEFAULTS, items: [...OVERLAY_DEFAULTS.items] },
+  };
 }
 
 export const DECK_CHOICES_STORAGE_KEY = 'nohitch.deck-choices.v1';

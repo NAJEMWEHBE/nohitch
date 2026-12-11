@@ -30,7 +30,7 @@ import {
 import {
   barWidthPercent,
   describeCommit,
-  buildRuntimeLaunchRequest,
+  deckLaunchRequest,
   describeRuntimeStatus,
   listUnwiredProfileFields,
   NOT_WIRED_LABEL,
@@ -44,8 +44,16 @@ const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
-import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
-import { OVERLAY_DEFAULTS, type OverlayChoice } from './contracts/overlay';
+import {
+  choicesToSave,
+  loadDeckChoices,
+  openingOverlay,
+  revertedChoices,
+  saveDeckChoices,
+  type DeckChoices,
+  type DeckOwnChoices,
+} from './contracts/deckChoices';
+import type { OverlayChoice } from './contracts/overlay';
 import { OverlayQuickPicker } from './components/OverlaySection';
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
 import { hardwareChanged, type ApplyResult } from './contracts/setupSheet';
@@ -103,25 +111,24 @@ export function App() {
     savedChoices?.hardwareFingerprint ?? null
   );
   // The in-game performance overlay (sent as LARP_OVERLAY* only where it differs from the Runtime defaults).
-  const [overlayChoice, setOverlayChoice] = useState<OverlayChoice>(() => savedChoices?.overlay ?? { ...OVERLAY_DEFAULTS });
+  const [overlayChoice, setOverlayChoice] = useState<OverlayChoice>(() => openingOverlay(savedChoices));
+  // The user's own choices in one place: what is saved and what a launch sends (tests/appWiring.test.ts).
+  const ownChoices: DeckOwnChoices = {
+    hardwareTier,
+    profile: activeProfile,
+    overrides: settingsOverrides,
+    touched: touchedSettings,
+    hardwareFingerprint,
+    overlay: overlayChoice,
+  };
   // Every change to the user's own settings is kept for the next start.
   useEffect(() => {
     try {
-      saveDeckChoices(
-        {
-          version: 1,
-          hardwareTier,
-          profile: activeProfile,
-          overrides: settingsOverrides,
-          touched: touchedSettings,
-          hardwareFingerprint,
-          overlay: overlayChoice,
-        },
-        window.localStorage
-      );
+      saveDeckChoices(choicesToSave(ownChoices), window.localStorage);
     } catch {
       // No storage (browser preview without it): the choices still apply to this session.
     }
+    // ownChoices is rebuilt every render; its six parts are the real dependencies.
   }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint, overlayChoice]);
   // Auto-Detect: the Compact Play Detect key opens All Settings and starts a detect there.
   const [autoDetectStart, setAutoDetectStart] = useState(false);
@@ -516,7 +523,7 @@ export function App() {
     setLaunchState('launching');
     setLaunchWarnings([]);
     try {
-      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true, settingsOverrides, overlayChoice));
+      const st = await launchRuntime(deckLaunchRequest(ownChoices, target));
       setLaunchWarnings(st.warnings);
       setRuntimeStatus(st);
       setLaunchState(st.running ? 'hidden-gaming' : 'standby');
@@ -1260,10 +1267,11 @@ export function App() {
                 applyProfileSafely(safe);
               }}
               onRevertStock={() => {
-                setSettingsOverrides({});
-                setTouchedSettings([]);
-                setOverlayChoice({ ...OVERLAY_DEFAULTS, items: [...OVERLAY_DEFAULTS.items] });
-                applyProfileSafely(STOCK_PROFILES[0]);
+                const reverted = revertedChoices();
+                setSettingsOverrides(reverted.overrides);
+                setTouchedSettings(reverted.touched);
+                setOverlayChoice(reverted.overlay);
+                applyProfileSafely(reverted.profile);
               }}
               onCacheReset={() => {
                 void clearDerivedShaderCache().then((msg) => setCacheResetMessage(msg));
