@@ -515,3 +515,36 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+/// The layer's test switches for stair-stepped edges on lit surfaces
+/// (`larp_gpu::edges`, which reads them): environment variables only, read
+/// once at the start, off unless set, offered in no menu and sent by no
+/// Deck. Each says in the log, once, the first time it changes something.
+/// They are for A/B runs: one at a time, the same place in the game, a
+/// screenshot of each.
+///
+/// The same module logs, with no switch: a jitter the title hands its
+/// upscaler that stays the same or hardly moves ("edges: the title's
+/// jitter ..."), and whether Windows scales the picture to show it
+/// ("edges: Windows scales the picture ..." or "... pixel for pixel").
+/// The title's own `taa` setting above (0 turns its temporal anti-aliasing
+/// off) is worth checking first: a title commonly jitters its camera only
+/// while its temporal anti-aliasing is on.
+pub const EDGE_SWITCHES: [(&str, &str); 3] = [
+    (
+        "LARP_EDGE_LINEAR",
+        "null: the sampler the layer puts in sampler slots the title gave nothing is linear, not point. all: \
+         that one and every point sampler (the title's and those in its translated programs) gets linear \
+         minification and magnification; mip filter, comparison and anisotropy stay.",
+    ),
+    (
+        "LARP_EDGE_SCALING",
+        "none: the swap chain shows its buffers unscaled from the window's top left (DXGI_SCALING_NONE) \
+         instead of stretched to the window.",
+    ),
+    (
+        "LARP_EDGE_DPI_AWARE",
+        "on: the process declares itself per-monitor DPI aware before the title makes its window, so \
+         Windows does not stretch the window by the monitor's scale setting.",
+    ),
+];
