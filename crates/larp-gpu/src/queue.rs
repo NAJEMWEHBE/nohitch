@@ -482,12 +482,7 @@ fn submit_cut(this: This, lists: &[This]) {
         // Take the host sides (and any memory-value waits) on the title thread
         // so the title may immediately reset its lists once this call returns.
         let parts = crate::list::detach_parts(lists);
-        worker.enqueue(SubmitOp::Execute {
-            queue: this as usize,
-            kind: queue(this).kind,
-            list_count: lists.len(),
-            parts,
-        });
+        enqueue_execute(worker, this, queue(this).kind, lists.len(), parts);
         return;
     }
     let first = if lock(&queue(this).held).is_empty() {
@@ -739,10 +734,18 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// good (the title's synchronous texture read-back does, in three runs).
 /// Looks without waiting: a lock found held is said.
 pub(crate) fn held_report() -> Vec<String> {
-    let Ok(waiting) = WAITING.try_lock() else {
-        return vec!["queues: the list of waiting queues is locked".into()];
-    };
+    held_report_with_worker(SUBMIT_WORKER.get().and_then(Option::as_ref))
+}
+
+fn held_report_with_worker(worker: Option<&SubmitWorker<SubmitOp>>) -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(worker) = worker {
+        lines.push(worker.status_report());
+    }
+    let Ok(waiting) = WAITING.try_lock() else {
+        lines.push("queues: the list of waiting queues is locked".into());
+        return lines;
+    };
     for &q in waiting.iter() {
         // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
         let queue = unsafe { &*(q as *const Queue) };
@@ -1414,6 +1417,23 @@ thread_local! {
     static IN_RELEASE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+struct InSubmitWorkerGuard {
+    prev: bool,
+}
+
+impl InSubmitWorkerGuard {
+    fn enter() -> Self {
+        let prev = IN_SUBMIT_WORKER.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for InSubmitWorkerGuard {
+    fn drop(&mut self) {
+        IN_SUBMIT_WORKER.with(|flag| flag.set(self.prev));
+    }
+}
+
 struct InReleaseHeldGuard {
     prev: bool,
 }
@@ -1448,31 +1468,51 @@ fn async_submit_enabled() -> bool {
 }
 
 /// Returns the active `larp-submit` worker if it has already been started by a
-/// submission (does not lazily create a host D3D12 device from `Signal`/`Wait`).
+/// submission and has not panicked (does not lazily create a host D3D12 device
+/// from `Signal`/`Wait`). If the worker previously panicked, drains any
+/// leftover ops synchronously before falling back to the legacy path.
 fn active_submit_worker() -> Option<&'static SubmitWorker<SubmitOp>> {
-    SUBMIT_WORKER.get().and_then(Option::as_ref)
+    let worker = SUBMIT_WORKER.get().and_then(Option::as_ref)?;
+    if worker.has_panicked() {
+        worker.drain();
+        return None;
+    }
+    Some(worker)
 }
 
 struct WorkerState<Op> {
-    queue: std::collections::VecDeque<Op>,
+    /// Queued `(op, weight)` entries in FIFO order (`weight` is the op's
+    /// backpressure cost: detached host list count for `Execute`, 1 for
+    /// `Signal`/`Wait`).
+    queue: std::collections::VecDeque<(Op, usize)>,
+    queued_weight: usize,
+    in_flight_weight: usize,
     enqueued: u64,
     completed: u64,
     sleeping: bool,
     drain_waiters: usize,
+    space_waiters: usize,
     closed: bool,
+    panicked: bool,
 }
 
 struct WorkerShared<Op> {
+    name: String,
+    max_queued: usize,
     state: std::sync::Mutex<WorkerState<Op>>,
+    handler: std::sync::Mutex<Box<dyn FnMut(Op) + Send>>,
     has_work: std::sync::Condvar,
     drained: std::sync::Condvar,
+    space_available: std::sync::Condvar,
     enqueued: AtomicU64,
     completed: AtomicU64,
+    panicked: AtomicBool,
 }
 
 /// Single-consumer FIFO worker that offloads host submissions off the title's
-/// submit thread while preserving strict call order and providing a fast
-/// lock-free [`drain`](Self::drain) barrier.
+/// submit thread while preserving strict call order, applying backpressure at
+/// `LATE_MOST`, falling back synchronously if the worker ever panics, and
+/// providing a fast lock-free [`drain`](Self::drain) barrier.
 struct SubmitWorker<Op: Send + 'static> {
     shared: std::sync::Arc<WorkerShared<Op>>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1482,50 +1522,98 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
     fn spawn<F>(
         name: &str,
         on_start: impl FnOnce() + Send + 'static,
-        mut handle: F,
+        handle: F,
+    ) -> std::io::Result<Self>
+    where
+        F: FnMut(Op) + Send + 'static,
+    {
+        Self::spawn_bounded(name, crate::host::LATE_MOST, on_start, handle)
+    }
+
+    fn spawn_bounded<F>(
+        name: &str,
+        max_queued: usize,
+        on_start: impl FnOnce() + Send + 'static,
+        handle: F,
     ) -> std::io::Result<Self>
     where
         F: FnMut(Op) + Send + 'static,
     {
         let shared = std::sync::Arc::new(WorkerShared {
+            name: name.to_owned(),
+            max_queued: max_queued.max(1),
             state: std::sync::Mutex::new(WorkerState {
                 queue: std::collections::VecDeque::new(),
+                queued_weight: 0,
+                in_flight_weight: 0,
                 enqueued: 0,
                 completed: 0,
                 sleeping: false,
                 drain_waiters: 0,
+                space_waiters: 0,
                 closed: false,
+                panicked: false,
             }),
+            handler: std::sync::Mutex::new(Box::new(handle)),
             has_work: std::sync::Condvar::new(),
             drained: std::sync::Condvar::new(),
+            space_available: std::sync::Condvar::new(),
             enqueued: AtomicU64::new(0),
             completed: AtomicU64::new(0),
+            panicked: AtomicBool::new(false),
         });
         let worker_shared = shared.clone();
         let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
             struct ExitGuard<T> {
                 shared: std::sync::Arc<WorkerShared<T>>,
+                in_flight: std::sync::Arc<AtomicBool>,
             }
             impl<T> Drop for ExitGuard<T> {
                 fn drop(&mut self) {
                     IN_SUBMIT_WORKER.with(|flag| flag.set(false));
+                    let panicking = std::thread::panicking();
                     let mut state = lock(&self.shared.state);
                     state.closed = true;
+                    if panicking {
+                        state.panicked = true;
+                        self.shared.panicked.store(true, Ordering::Release);
+                        if self.in_flight.swap(false, Ordering::AcqRel) {
+                            state.in_flight_weight = 0;
+                            state.completed += 1;
+                            self.shared
+                                .completed
+                                .store(state.completed, Ordering::Release);
+                        }
+                    }
+                    let remaining = state.queue.len();
                     drop(state);
+                    if panicking {
+                        tracing::error!(
+                            worker = %self.shared.name,
+                            remaining,
+                            "submissions: async submit worker panicked; falling back to synchronous execution on the calling thread"
+                        );
+                    }
                     self.shared.drained.notify_all();
+                    self.shared.space_available.notify_all();
                 }
             }
 
+            let in_flight = std::sync::Arc::new(AtomicBool::new(false));
             IN_SUBMIT_WORKER.with(|flag| flag.set(true));
             let _exit = ExitGuard {
                 shared: worker_shared.clone(),
+                in_flight: in_flight.clone(),
             };
             on_start();
             loop {
                 let op = {
                     let mut state = lock(&worker_shared.state);
                     loop {
-                        if let Some(op) = state.queue.pop_front() {
+                        if let Some((op, weight)) = state.queue.pop_front() {
+                            state.queued_weight = state.queued_weight.saturating_sub(weight);
+                            state.in_flight_weight = weight;
+                            in_flight.store(true, Ordering::Release);
                             break Some(op);
                         }
                         if state.closed {
@@ -1543,17 +1631,25 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
                 let Some(op) = op else {
                     break;
                 };
-                handle(op);
-                let notify_drain = {
+                {
+                    let mut handle = lock(&worker_shared.handler);
+                    handle(op);
+                }
+                in_flight.store(false, Ordering::Release);
+                let (notify_drain, notify_space) = {
                     let mut state = lock(&worker_shared.state);
+                    state.in_flight_weight = 0;
                     state.completed += 1;
                     worker_shared
                         .completed
                         .store(state.completed, Ordering::Release);
-                    state.drain_waiters > 0
+                    (state.drain_waiters > 0, state.space_waiters > 0)
                 };
                 if notify_drain {
                     worker_shared.drained.notify_all();
+                }
+                if notify_space {
+                    worker_shared.space_available.notify_all();
                 }
             }
         })?;
@@ -1563,16 +1659,100 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
         })
     }
 
+    fn has_panicked(&self) -> bool {
+        self.shared.panicked.load(Ordering::Acquire)
+    }
+
     fn enqueue(&self, op: Op) {
-        let wake = {
+        self.enqueue_weighted(op, 1);
+    }
+
+    fn enqueue_weighted(&self, op: Op, weight: usize) {
+        let weight = weight.max(1);
+        let reentrant = IN_SUBMIT_WORKER.with(std::cell::Cell::get)
+            || IN_RELEASE_HELD.with(std::cell::Cell::get);
+        let (wake, run_sync) = {
             let mut state = lock(&self.shared.state);
-            state.queue.push_back(op);
+            if !reentrant
+                && !state.panicked
+                && !state.closed
+                && (state.queued_weight + state.in_flight_weight) > 0
+                && state.queued_weight + state.in_flight_weight + weight > self.shared.max_queued
+            {
+                state.space_waiters += 1;
+                let _noted = crate::stall::doing(
+                    crate::stall::Doing::SubmitWait,
+                    (state.queued_weight + state.in_flight_weight) as u64,
+                );
+                while !state.panicked
+                    && !state.closed
+                    && (state.queued_weight + state.in_flight_weight) > 0
+                    && state.queued_weight + state.in_flight_weight + weight > self.shared.max_queued
+                {
+                    state = self
+                        .shared
+                        .space_available
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                state.space_waiters -= 1;
+            }
+            state.queue.push_back((op, weight));
+            state.queued_weight += weight;
             state.enqueued += 1;
             self.shared.enqueued.store(state.enqueued, Ordering::Release);
-            state.sleeping
+            let run_sync = state.panicked || state.closed;
+            let wake = !run_sync && state.sleeping;
+            (wake, run_sync)
         };
-        if wake {
+        if run_sync {
+            self.drain_sync_after_panic();
+        } else if wake {
             self.shared.has_work.notify_one();
+        }
+    }
+
+    fn drain_sync_after_panic(&self) {
+        if IN_SUBMIT_WORKER.with(std::cell::Cell::get) {
+            return;
+        }
+        let mut handle = lock(&self.shared.handler);
+        let _guard = InSubmitWorkerGuard::enter();
+        loop {
+            let op = {
+                let mut state = lock(&self.shared.state);
+                match state.queue.pop_front() {
+                    Some((op, weight)) => {
+                        state.queued_weight = state.queued_weight.saturating_sub(weight);
+                        state.in_flight_weight = weight;
+                        Some(op)
+                    }
+                    None => None,
+                }
+            };
+            let Some(op) = op else {
+                break;
+            };
+            struct CompleteGuard<'a, T>(&'a WorkerShared<T>);
+            impl<T> Drop for CompleteGuard<'_, T> {
+                fn drop(&mut self) {
+                    let (notify_drain, notify_space) = {
+                        let mut state = lock(&self.0.state);
+                        state.in_flight_weight = 0;
+                        state.completed += 1;
+                        self.0.completed.store(state.completed, Ordering::Release);
+                        (state.drain_waiters > 0, state.space_waiters > 0)
+                    };
+                    if notify_drain {
+                        self.0.drained.notify_all();
+                    }
+                    if notify_space {
+                        self.0.space_available.notify_all();
+                    }
+                }
+            }
+            let _complete = CompleteGuard(&self.shared);
+            handle(op);
         }
     }
 
@@ -1583,20 +1763,56 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
             return;
         }
         let target = self.shared.enqueued.load(Ordering::Acquire);
-        if self.shared.completed.load(Ordering::Acquire) >= target {
+        if !self.shared.panicked.load(Ordering::Acquire)
+            && self.shared.completed.load(Ordering::Acquire) >= target
+        {
             return;
         }
-        let mut state = lock(&self.shared.state);
-        if state.completed < target && !state.closed {
-            state.drain_waiters += 1;
-            while state.completed < target && !state.closed {
-                state = self
-                    .shared
-                    .drained
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
+        let need_sync = {
+            let mut state = lock(&self.shared.state);
+            if state.completed < target && !state.closed {
+                state.drain_waiters += 1;
+                let pending = target.saturating_sub(state.completed);
+                let _noted = crate::stall::doing(crate::stall::Doing::SubmitWait, pending);
+                while state.completed < target && !state.closed {
+                    state = self
+                        .shared
+                        .drained
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                state.drain_waiters -= 1;
             }
-            state.drain_waiters -= 1;
+            state.panicked && (!state.queue.is_empty() || state.completed < target)
+        };
+        if need_sync {
+            self.drain_sync_after_panic();
+        }
+    }
+
+    fn status_report(&self) -> String {
+        let enqueued = self.shared.enqueued.load(Ordering::Acquire);
+        let completed = self.shared.completed.load(Ordering::Acquire);
+        let pending = enqueued.saturating_sub(completed);
+        let panicked = self.shared.panicked.load(Ordering::Acquire);
+        match self.shared.state.try_lock() {
+            Ok(state) => format!(
+                "submit worker `{}`: pending {} (queued {} ops, weight {} + in_flight {}, max {}; enqueued {}, completed {}, drain waiters {}, panicked {})",
+                self.shared.name,
+                pending,
+                state.queue.len(),
+                state.queued_weight,
+                state.in_flight_weight,
+                self.shared.max_queued,
+                enqueued,
+                completed,
+                state.drain_waiters,
+                panicked,
+            ),
+            Err(_) => format!(
+                "submit worker `{}`: pending {} (state locked; enqueued {}, completed {}, panicked {})",
+                self.shared.name, pending, enqueued, completed, panicked,
+            ),
         }
     }
 }
@@ -1623,6 +1839,7 @@ enum SubmitOp {
         kind: u32,
         list_count: usize,
         parts: crate::list::Parts,
+        pending: crate::host::PendingSubmit,
     },
     Signal {
         queue: usize,
@@ -1645,9 +1862,40 @@ unsafe impl Send for SubmitOp {}
 static SUBMIT_WORKER: std::sync::OnceLock<Option<SubmitWorker<SubmitOp>>> =
     std::sync::OnceLock::new();
 
+fn submit_worker_start() {
+    crate::host::frame_thread();
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::own_thread();
+}
+
+fn enqueue_execute(
+    worker: &SubmitWorker<SubmitOp>,
+    this: This,
+    kind: u32,
+    list_count: usize,
+    parts: crate::list::Parts,
+) {
+    let weight = parts
+        .iter()
+        .map(|(_, taken, _)| taken.len())
+        .sum::<usize>()
+        .max(1);
+    let pending = crate::host::PendingSubmit::reserve(parts.len().max(1));
+    worker.enqueue_weighted(
+        SubmitOp::Execute {
+            queue: this as usize,
+            kind,
+            list_count,
+            parts,
+            pending,
+        },
+        weight,
+    );
+}
+
 fn submit_worker() -> Option<&'static SubmitWorker<SubmitOp>> {
-    SUBMIT_WORKER
-        .get_or_init(|| match SubmitWorker::spawn("larp-submit", crate::host::frame_thread, run_submit_op) {
+    let worker = SUBMIT_WORKER
+        .get_or_init(|| match SubmitWorker::spawn("larp-submit", submit_worker_start, run_submit_op) {
             Ok(worker) => {
                 tracing::info!(
                     "submissions: async submit worker on (LARP_ASYNC_SUBMIT=0 to turn off)"
@@ -1662,7 +1910,12 @@ fn submit_worker() -> Option<&'static SubmitWorker<SubmitOp>> {
                 None
             }
         })
-        .as_ref()
+        .as_ref()?;
+    if worker.has_panicked() {
+        worker.drain();
+        return None;
+    }
+    Some(worker)
 }
 
 /// Runs one queued queue operation on the `larp-submit` worker thread in strict
@@ -1674,7 +1927,9 @@ fn run_submit_op(op: SubmitOp) {
             kind,
             list_count,
             mut parts,
+            pending,
         } => {
+            let mut active_pending = pending.activate();
             let Some(host) = crate::host::host() else {
                 return;
             };
@@ -1711,6 +1966,7 @@ fn run_submit_op(op: SubmitOp) {
                         held.push(Held::Run(taken, order, [0; 2]));
                     }
                 }
+                active_pending.keep_stamps();
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&q) {
                     waiting.push(q);
@@ -1737,10 +1993,15 @@ fn run_submit_op(op: SubmitOp) {
     }
 }
 
+#[cfg(test)]
+pub(crate) static DRAIN_SUBMIT_WORKER_CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// Waits until every queue operation enqueued on `larp-submit` so far has
 /// finished. Lock-free fast path when caught up, and an immediate no-op when
 /// called re-entrantly from `larp-submit` or from inside [`release_held`].
 pub(crate) fn drain_submit_worker() {
+    #[cfg(test)]
+    DRAIN_SUBMIT_WORKER_CALLS.fetch_add(1, Ordering::AcqRel);
     if let Some(Some(worker)) = SUBMIT_WORKER.get() {
         worker.drain();
     }
@@ -2209,5 +2470,613 @@ mod tests {
 
         release_worker.store(true, Ordering::Release);
         worker.drain();
+    }
+
+    #[test]
+    fn probe_43_retire_must_not_drop_while_submit_op_pending() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = crate::host::test_advance_idle_submission();
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let ran_sub = Arc::new(AtomicU64::new(0));
+        let entered_clone = entered_gate.clone();
+        let release_clone = release_gate.clone();
+        let ran_clone = ran_sub.clone();
+
+        let worker = SubmitWorker::spawn("probe-43-retire", || {}, move |op: SubmitOp| match op {
+            SubmitOp::Signal { .. } => {
+                entered_clone.store(true, Ordering::Release);
+                while !release_clone.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            SubmitOp::Execute { pending, .. } => {
+                let _active = pending.activate();
+                let n = crate::host::test_start_submission();
+                ran_clone.store(n, Ordering::Release);
+            }
+            SubmitOp::Wait { .. } => {}
+        })
+        .expect("worker should spawn");
+
+        // Block worker on gate op so the following Execute stays queued before STARTED advances.
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Enqueue SubmitOp::Execute while STARTED == FINISHED == base.
+        enqueue_execute(&worker, std::ptr::null_mut(), 0, 1, Vec::new());
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        crate::host::retire(DropFlag(dropped.clone()));
+
+        let dropped_while_pending = dropped.load(Ordering::Acquire);
+        release_gate.store(true, Ordering::Release);
+        worker.drain();
+
+        assert!(
+            !dropped_while_pending,
+            "host::retire dropped object immediately while SubmitOp::Execute was still pending in larp-submit"
+        );
+        let sub = ran_sub.load(Ordering::Acquire);
+        assert_eq!(sub, base + 1);
+        assert!(
+            !dropped.load(Ordering::Acquire),
+            "retired object must stay alive until submission {sub} finishes"
+        );
+        crate::host::test_finish_submission(sub);
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "retired object should drop once pending submission {sub} finishes"
+        );
+
+        // Second scenario: an earlier submission (sub + 1) is already in flight while another
+        // SubmitOp::Execute is queued behind it. Finishing (sub + 1) must NOT drop an object
+        // retired while the queued op is pending; it must wait for (sub + 2).
+        let in_flight = crate::host::test_start_submission();
+        assert_eq!(in_flight, sub + 1);
+        entered_gate.store(false, Ordering::Release);
+        release_gate.store(false, Ordering::Release);
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not re-enter gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        enqueue_execute(&worker, std::ptr::null_mut(), 0, 1, Vec::new());
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        crate::host::retire(DropFlag(dropped2.clone()));
+
+        // Earlier flight completes while the queued Execute is still waiting on the gate.
+        crate::host::test_finish_submission(in_flight);
+        let dropped_after_earlier = dropped2.load(Ordering::Acquire);
+
+        release_gate.store(true, Ordering::Release);
+        worker.drain();
+
+        assert!(
+            !dropped_after_earlier,
+            "completing earlier submission {in_flight} dropped object still needed by queued Execute"
+        );
+        let sub2 = ran_sub.load(Ordering::Acquire);
+        assert_eq!(sub2, in_flight + 1);
+        assert!(
+            !dropped2.load(Ordering::Acquire),
+            "retired object must stay alive until queued submission {sub2} finishes"
+        );
+        crate::host::test_finish_submission(sub2);
+        assert!(
+            dropped2.load(Ordering::Acquire),
+            "retired object should drop once queued submission {sub2} finishes"
+        );
+
+        // Cancelled reservation (e.g., empty/no-host Execute) must release pending count and
+        // bury retired objects cleanly without leaking.
+        let dropped3 = Arc::new(AtomicBool::new(false));
+        {
+            let _cancelled = crate::host::PendingSubmit::reserve(1);
+            crate::host::retire(DropFlag(dropped3.clone()));
+            assert!(!dropped3.load(Ordering::Acquire), "must stay alive while reservation is held");
+        }
+        assert!(
+            dropped3.load(Ordering::Acquire),
+            "cancelling an unused reservation must release and bury objects retired solely for it"
+        );
+    }
+
+    #[test]
+    fn probe_43_slotfree_must_not_push_while_submit_op_pending() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = crate::host::test_advance_idle_submission();
+
+        static PUSHED_SLOT: AtomicU64 = AtomicU64::new(0);
+        PUSHED_SLOT.store(0, Ordering::SeqCst);
+
+        extern "system" fn fake_push(slot: u64) -> u64 {
+            PUSHED_SLOT.store(slot, Ordering::SeqCst);
+            0
+        }
+
+        struct ResetPush;
+        impl Drop for ResetPush {
+            fn drop(&mut self) {
+                crate::slotfree::placed(0);
+            }
+        }
+        crate::slotfree::placed(fake_push as *const () as usize);
+        let _reset = ResetPush;
+
+        let mut slot_word = 0x1234_5678u32;
+        let slot_addr = (&mut slot_word as *mut u32) as u64;
+        crate::slotfree::defer(slot_addr);
+        // Advance past slotfree::FRAMES (3) so send() is ready to stamp and push.
+        crate::frame::advance_for_test(4);
+
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let ran_sub = Arc::new(AtomicU64::new(0));
+        let entered_clone = entered_gate.clone();
+        let release_clone = release_gate.clone();
+        let ran_clone = ran_sub.clone();
+
+        let worker = SubmitWorker::spawn("probe-43-slotfree", || {}, move |op: SubmitOp| match op {
+            SubmitOp::Signal { .. } => {
+                entered_clone.store(true, Ordering::Release);
+                while !release_clone.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            SubmitOp::Execute { pending, .. } => {
+                let _active = pending.activate();
+                let n = crate::host::test_start_submission();
+                ran_clone.store(n, Ordering::Release);
+            }
+            SubmitOp::Wait { .. } => {}
+        })
+        .expect("worker should spawn");
+
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        enqueue_execute(&worker, std::ptr::null_mut(), 0, 1, Vec::new());
+        crate::slotfree::send();
+
+        let pushed_while_pending = PUSHED_SLOT.load(Ordering::SeqCst);
+        release_gate.store(true, Ordering::Release);
+        worker.drain();
+
+        assert_eq!(
+            pushed_while_pending, 0,
+            "slotfree::send pushed freed slot back to title pool while SubmitOp::Execute was still pending"
+        );
+        let sub = ran_sub.load(Ordering::Acquire);
+        assert_eq!(sub, base + 1);
+        crate::slotfree::send();
+        assert_eq!(
+            PUSHED_SLOT.load(Ordering::SeqCst),
+            0,
+            "slot must stay held until pending submission {sub} finishes"
+        );
+        crate::host::test_finish_submission(sub);
+        crate::slotfree::send();
+        assert_eq!(
+            PUSHED_SLOT.load(Ordering::SeqCst),
+            slot_addr,
+            "slot must be pushed once pending submission {sub} finishes"
+        );
+    }
+
+    #[test]
+    fn probe_43_worker_panic_must_not_silently_lose_and_leak_subsequent_ops() {
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let entered_clone = entered_gate.clone();
+        let release_clone = release_gate.clone();
+        let ran_clone = ran.clone();
+
+        let worker = SubmitWorker::spawn("probe-43-panic", || {}, move |op: u32| {
+            if op == 0 {
+                entered_clone.store(true, Ordering::Release);
+                while !release_clone.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            } else if op == 1 {
+                panic!("probe_43 intentional worker panic");
+            }
+            ran_clone.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+        })
+        .expect("worker should spawn");
+
+        worker.enqueue(0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter op 0");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Queue op 1 (will panic) and op 2 (queued behind the panicking op).
+        worker.enqueue(1);
+        worker.enqueue(2);
+        release_gate.store(true, Ordering::Release);
+
+        // Wait until worker has panicked and marked itself closed, then drain.
+        let panic_deadline = Instant::now() + Duration::from_secs(2);
+        while !lock(&worker.shared.state).closed {
+            assert!(Instant::now() < panic_deadline, "worker did not close after panic");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        worker.drain();
+
+        // Enqueue subsequent ops AFTER the worker panicked.
+        worker.enqueue(3);
+        worker.enqueue(4);
+        worker.drain();
+
+        let executed = ran.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let leaked = lock(&worker.shared.state).queue.len();
+        assert_eq!(
+            executed,
+            vec![0, 2, 3, 4],
+            "ops queued behind panic and subsequent ops must run synchronously in FIFO order, not be lost"
+        );
+        assert_eq!(leaked, 0, "no ops may remain leaked in VecDeque after worker panic");
+        assert!(worker.has_panicked(), "worker must record panicked state for caller fallback");
+    }
+
+    #[test]
+    fn probe_43_worker_panic_wakes_backpressure_waiter_and_runs_fifo() {
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<u32>::new()));
+        let entered_clone = entered_gate.clone();
+        let release_clone = release_gate.clone();
+        let ran_clone = ran.clone();
+
+        let worker = Arc::new(
+            SubmitWorker::spawn_bounded("probe-43-panic-bp", 2, || {}, move |op: u32| {
+                if op == 0 {
+                    entered_clone.store(true, Ordering::Release);
+                    while !release_clone.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else if op == 1 {
+                    panic!("probe_43 intentional panic under backpressure");
+                }
+                ran_clone.lock().unwrap_or_else(|e| e.into_inner()).push(op);
+            })
+            .expect("worker should spawn"),
+        );
+
+        worker.enqueue(0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter op 0");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Fill the remaining slot (in_flight=1 + queued=1 == max_queued=2).
+        worker.enqueue(1);
+
+        // Producer trying to enqueue op 2 must block on backpressure until op 1 panics, then wake and run op 2.
+        let producer_done = Arc::new(AtomicBool::new(false));
+        let producer_done_clone = producer_done.clone();
+        let worker_prod = worker.clone();
+        let producer = std::thread::spawn(move || {
+            worker_prod.enqueue(2);
+            worker_prod.enqueue(3);
+            producer_done_clone.store(true, Ordering::Release);
+        });
+
+        let bp_deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&worker.shared.state).space_waiters == 0 {
+            assert!(
+                Instant::now() < bp_deadline,
+                "producer should block on backpressure before gate opens"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !producer_done.load(Ordering::Acquire),
+            "producer must still be blocked on backpressure before gate opens"
+        );
+
+        release_gate.store(true, Ordering::Release);
+        producer.join().expect("producer must wake cleanly on worker panic");
+        worker.drain();
+
+        assert!(worker.has_panicked());
+        assert_eq!(*ran.lock().unwrap_or_else(|e| e.into_inner()), vec![0, 2, 3]);
+        assert!(lock(&worker.shared.state).queue.is_empty());
+    }
+
+    #[test]
+    fn probe_43_enqueue_must_apply_backpressure_above_late_most() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let completed = Arc::new(AtomicU64::new(0));
+        let entered_clone = entered.clone();
+        let release_clone = release.clone();
+        let completed_clone = completed.clone();
+
+        let worker = Arc::new(
+            SubmitWorker::spawn("probe-43-backpressure", || {}, move |op: usize| {
+                if op == 0 {
+                    entered_clone.store(true, Ordering::Release);
+                    while !release_clone.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                completed_clone.fetch_add(1, Ordering::AcqRel);
+            })
+            .expect("worker should spawn"),
+        );
+
+        worker.enqueue(0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker never started op 0");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let total_extra = crate::host::LATE_MOST + 16;
+        let pushed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pushed_clone = pushed.clone();
+        let worker_clone = worker.clone();
+        let producer = std::thread::spawn(move || {
+            for i in 1..=total_extra {
+                worker_clone.enqueue(i);
+                pushed_clone.fetch_add(1, Ordering::Release);
+            }
+        });
+
+        // Wait deterministically until the producer hits backpressure and blocks in `space_available`.
+        let bp_deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&worker.shared.state).space_waiters == 0 {
+            if pushed.load(Ordering::Acquire) == total_extra {
+                break;
+            }
+            assert!(
+                Instant::now() < bp_deadline,
+                "producer neither blocked on backpressure nor finished within 2s"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pushed_while_blocked = pushed.load(Ordering::Acquire);
+
+        // Always unblock the worker before asserting so the test cannot leak a blocked thread.
+        release.store(true, Ordering::Release);
+        producer.join().expect("producer thread should finish once unblocked");
+        worker.drain();
+
+        assert!(
+            pushed_while_blocked <= crate::host::LATE_MOST,
+            "enqueue accepted {pushed_while_blocked} ops while worker was blocked, bypassing LATE_MOST={}",
+            crate::host::LATE_MOST
+        );
+        assert_eq!(completed.load(Ordering::Acquire), (total_extra + 1) as u64);
+
+        // Weighted backpressure (multi-list Execute ops) and single oversized op (> LATE_MOST) must not deadlock.
+        let w_entered = Arc::new(AtomicBool::new(false));
+        let w_release = Arc::new(AtomicBool::new(false));
+        let w_done = Arc::new(AtomicU64::new(0));
+        let w_entered_c = w_entered.clone();
+        let w_release_c = w_release.clone();
+        let w_done_c = w_done.clone();
+        let weighted_worker = Arc::new(
+            SubmitWorker::spawn("probe-43-weighted", || {}, move |op: usize| {
+                if op == 0 {
+                    w_entered_c.store(true, Ordering::Release);
+                    while !w_release_c.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                w_done_c.fetch_add(1, Ordering::AcqRel);
+            })
+            .expect("worker should spawn"),
+        );
+
+        weighted_worker.enqueue_weighted(0, 64);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !w_entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "weighted worker never started op 0");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let w_pushed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w_pushed_c = w_pushed.clone();
+        let ww = weighted_worker.clone();
+        let w_prod = std::thread::spawn(move || {
+            // 3 more ops of weight 64 fill 64 + 3*64 = 256 (LATE_MOST); 4th (op 4) must block;
+            // then an oversized op (> LATE_MOST) must succeed once the queue empties.
+            for i in 1..=5 {
+                ww.enqueue_weighted(i, 64);
+                w_pushed_c.fetch_add(1, Ordering::Release);
+            }
+            ww.enqueue_weighted(6, crate::host::LATE_MOST + 100);
+            w_pushed_c.fetch_add(1, Ordering::Release);
+        });
+
+        let w_bp_deadline = Instant::now() + Duration::from_secs(2);
+        while lock(&weighted_worker.shared.state).space_waiters == 0 {
+            if w_pushed.load(Ordering::Acquire) == 6 {
+                break;
+            }
+            assert!(
+                Instant::now() < w_bp_deadline,
+                "weighted producer neither blocked on backpressure nor finished within 2s"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let w_pushed_blocked = w_pushed.load(Ordering::Acquire);
+        w_release.store(true, Ordering::Release);
+        w_prod.join().expect("weighted producer should finish");
+        weighted_worker.drain();
+
+        assert_eq!(
+            w_pushed_blocked, 3,
+            "weighted enqueue should hold at 4*64=256 (3 queued + 1 in flight), got {w_pushed_blocked}"
+        );
+        assert_eq!(w_done.load(Ordering::Acquire), 7);
+    }
+
+    #[test]
+    fn probe_43_host_execute_drains_submit_worker_unless_on_worker() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let before = DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        crate::host::before_sync_execute();
+        let after = DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert!(
+            after > before,
+            "Host::execute entry must call drain_submit_worker before taking host.submitted"
+        );
+
+        // When already on the submit worker thread (IN_SUBMIT_WORKER), draining must return
+        // immediately without blocking or deadlocking.
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let entered_c = entered.clone();
+        let release_c = release.clone();
+        let worker = SubmitWorker::spawn("probe-43-sync-exec", || {}, move |_: u32| {
+            entered_c.store(true, Ordering::Release);
+            while !release_c.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .expect("worker should spawn");
+        worker.enqueue(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let t0 = Instant::now();
+        {
+            let _in_worker = InSubmitWorkerGuard::enter();
+            crate::host::before_sync_execute();
+            worker.drain();
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "before_sync_execute/drain on IN_SUBMIT_WORKER must not block"
+        );
+        release.store(true, Ordering::Release);
+        worker.drain();
+    }
+
+    #[test]
+    fn probe_43_drain_notes_stall_doing_and_held_report_shows_worker_depth() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let entered_clone = entered.clone();
+        let release_clone = release.clone();
+
+        let worker = Arc::new(
+            SubmitWorker::spawn("probe-43-stall", || {}, move |op: SubmitOp| {
+                if matches!(op, SubmitOp::Signal { .. }) {
+                    entered_clone.store(true, Ordering::Release);
+                    while !release_clone.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })
+            .expect("worker should spawn"),
+        );
+
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter signal op");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        worker.enqueue(SubmitOp::Wait { queue: 0, fence: 0, value: 1 });
+        worker.enqueue(SubmitOp::Wait { queue: 0, fence: 0, value: 2 });
+
+        let report = held_report_with_worker(Some(&worker));
+
+        let waiter_tid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let waiter_tid_clone = waiter_tid.clone();
+        let worker_drain = worker.clone();
+        let waiter = std::thread::spawn(move || {
+            waiter_tid_clone.store(crate::stall::current_tid(), Ordering::Release);
+            worker_drain.drain();
+        });
+
+        let mut observed = crate::stall::Doing::Nothing;
+        let observe_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < observe_deadline {
+            let tid = waiter_tid.load(Ordering::Acquire);
+            if tid != 0 {
+                let d = crate::stall::doing_of_thread(tid);
+                if d != crate::stall::Doing::Nothing && d != crate::stall::Doing::Idle {
+                    observed = d;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        release.store(true, Ordering::Release);
+        waiter.join().expect("waiter thread should finish");
+        worker.drain();
+
+        assert!(
+            report
+                .iter()
+                .any(|line| line.contains("submit worker") && line.contains("pending 3") && line.contains("queued 2 ops")),
+            "held_report must include the submit worker's pending and queued depth; got {report:?}"
+        );
+        assert_eq!(
+            observed,
+            crate::stall::Doing::SubmitWait,
+            "SubmitWorker::drain must record stall::Doing::SubmitWait while waiting on the worker"
+        );
+        let final_tid = waiter_tid.load(Ordering::Acquire);
+        assert_ne!(
+            crate::stall::doing_of_thread(final_tid),
+            crate::stall::Doing::SubmitWait,
+            "SubmitWorker::drain must restore stall::doing after returning"
+        );
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn probe_43_submit_worker_sets_copystat_own_thread_under_diagnostics() {
+        let is_own = Arc::new(AtomicBool::new(false));
+        let is_own_clone = is_own.clone();
+        let worker = SubmitWorker::spawn("probe-43-copystat", submit_worker_start, move |_: u32| {
+            is_own_clone.store(crate::copystat::is_own_thread(), Ordering::Release);
+        })
+        .expect("worker should spawn");
+        worker.enqueue(1);
+        worker.drain();
+        assert!(
+            is_own.load(Ordering::Acquire),
+            "larp-submit worker must call copystat::own_thread() under diagnostics"
+        );
     }
 }

@@ -55,11 +55,14 @@ pub(crate) enum Doing {
     /// wait: a submission's preparing stood here for up to 2 s with
     /// nothing noted before.
     TextureDrain,
+    /// Waiting for the async submit worker (`larp-submit`) to drain or make
+    /// room for another submission (argument: pending ops or weight).
+    SubmitWait,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 13] = [
+        const ALL: [Doing; 14] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -73,6 +76,7 @@ impl Doing {
             Doing::PipelineWait,
             Doing::PipelineMake,
             Doing::TextureDrain,
+            Doing::SubmitWait,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -140,6 +144,22 @@ fn thread_id() -> u32 {
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
+#[cfg(test)]
+pub(crate) fn current_tid() -> u32 {
+    thread_id()
+}
+
+#[cfg(test)]
+pub(crate) fn doing_of_thread(tid: u32) -> Doing {
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    for s in &SLOT[..taken] {
+        if s.thread.load(Relaxed) == tid {
+            return Doing::from(s.what.load(Relaxed));
+        }
+    }
+    Doing::Nothing
+}
+
 fn slot() -> Option<&'static Slot> {
     let i = MINE.try_with(|m| {
         if m.get() == u32::MAX {
@@ -182,6 +202,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::TextureDrain => at!("textures: read and detiled for a submission"),
+        Doing::SubmitWait => at!("wait: the async submit worker"),
     })
 }
 
@@ -427,6 +448,7 @@ mod tests {
             Doing::PipelineWait,
             Doing::PipelineMake,
             Doing::TextureDrain,
+            Doing::SubmitWait,
         ] {
             assert_eq!(Doing::from(what as u32), what);
         }
