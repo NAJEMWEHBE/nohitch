@@ -1,0 +1,159 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import cases from './fixtures/launch-env-cases.json';
+import { STOCK_PROFILES } from '../src/contracts/telemetry';
+import * as telemetry from '../src/contracts/telemetry';
+import {
+  DECK_RUNTIME_VARS,
+  RUNTIME_WIRED_CATALOG_IDS,
+  RUNTIME_WIRED_PROFILE_FIELDS,
+  buildRuntimeLaunchRequest,
+  listUnwiredCatalogIds,
+  listUnwiredProfileFields,
+  planRuntimeEnv,
+  type RuntimeLaunchSettings,
+} from '../src/contracts/launch';
+import { launchRuntime } from '../src/services/tauriBridge';
+
+const TITLE = 'D:\\Titles\\title.exe';
+
+describe('launch settings -> Runtime environment (shared cases with the Rust launcher)', () => {
+  for (const c of cases.cases) {
+    it(c.name, () => {
+      const plan = planRuntimeEnv(c.settings as RuntimeLaunchSettings);
+      expect(plan.set).toEqual(c.env);
+      expect([...plan.unset].sort()).toEqual([...c.unset].sort());
+      expect(plan.warnings).toHaveLength(c.warnings.length);
+      for (const w of c.warnings) {
+        expect(plan.warnings.filter((x) => x.includes(w)), `${w} in ${plan.warnings.join(' | ')}`).toHaveLength(1);
+      }
+    });
+  }
+
+  it('owns exactly the Runtime variables it can set: each one is either sent or removed', () => {
+    for (const c of cases.cases) {
+      const plan = planRuntimeEnv(c.settings as RuntimeLaunchSettings);
+      const larpSet = plan.set.map(([k]) => k).filter((k) => k.startsWith('LARP_'));
+      expect([...larpSet, ...plan.unset].sort()).toEqual([...DECK_RUNTIME_VARS].sort());
+    }
+  });
+
+  it('never sends LARP_D3D12_DRED unless DRED is always on (the Runtime turns it on for any value, even 0)', () => {
+    const off = planRuntimeEnv({ telemetry: true, dredAlwaysOn: false });
+    expect(off.set.some(([k]) => k === 'LARP_D3D12_DRED')).toBe(false);
+    expect(off.unset).toContain('LARP_D3D12_DRED');
+    const on = planRuntimeEnv({ telemetry: true, dredAlwaysOn: true });
+    expect(on.set).toContainEqual(['LARP_D3D12_DRED', '1']);
+  });
+});
+
+describe('building the launch request from the profile and the settings catalog', () => {
+  it('carries the profile and the two wired catalog choices', () => {
+    const p = STOCK_PROFILES.find((x) => x.id === '120-fps-high-refresh')!;
+    const req = buildRuntimeLaunchRequest(p, TITLE, true, {
+      'upscaler-quality': 'Performance',
+      'dred-mode': 'Always On (Diag)',
+      'hdr-mode': 'SDR Reference',
+    });
+    expect(req).toEqual({
+      titleExe: TITLE,
+      settings: {
+        telemetry: true,
+        pipelineWorkers: p.compileWorkersCap,
+        targetFps: 120,
+        upscalerMode: 'dlss_sr',
+        upscalerQuality: 'performance',
+        presentMode: 'frame_gen_dlss_g',
+        subrenderWorkers: p.subrenderWorkers,
+        dredAlwaysOn: true,
+      },
+    });
+  });
+
+  it('uses the catalog defaults when nothing is overridden: Quality, DRED off', () => {
+    const req = buildRuntimeLaunchRequest(STOCK_PROFILES[0], TITLE, false);
+    expect(req.settings.upscalerQuality).toBe('quality');
+    expect(req.settings.dredAlwaysOn).toBe(false);
+    expect(req.settings.telemetry).toBe(false);
+  });
+
+  it('maps every upscaler quality tier of the catalog', () => {
+    const tier = (t: string) =>
+      buildRuntimeLaunchRequest(STOCK_PROFILES[1], TITLE, true, { 'upscaler-quality': t }).settings.upscalerQuality;
+    expect(tier('Native AA')).toBe('native_aa');
+    expect(tier('Quality')).toBe('quality');
+    expect(tier('Balanced')).toBe('balanced');
+    expect(tier('Performance')).toBe('performance');
+  });
+
+  it('refuses an invalid title path', () => {
+    expect(() => buildRuntimeLaunchRequest(STOCK_PROFILES[1], 'notes.txt', true)).toThrow();
+  });
+
+  it('every stock profile launches without a refused value on an NVIDIA card', () => {
+    for (const p of STOCK_PROFILES) {
+      const req = buildRuntimeLaunchRequest(p, TITLE, true);
+      expect(planRuntimeEnv(req.settings).warnings, p.id).toEqual([]);
+    }
+  });
+});
+
+describe('wired and unwired labels', () => {
+  it('lists as wired only the profile fields that reach a Runtime variable', () => {
+    expect([...RUNTIME_WIRED_PROFILE_FIELDS].sort()).toEqual(
+      ['compileWorkersCap', 'presentMode', 'subrenderWorkers', 'targetFps', 'upscalerMode'].sort()
+    );
+    const unwired = listUnwiredProfileFields().map((f) => f.field);
+    expect(unwired.sort()).toEqual(
+      ['commitReserveGb', 'precisionGuardStrict', 'telemetryPauseWhenHidden', 'vramShieldEnabled'].sort()
+    );
+  });
+
+  it('lists as wired only the catalog rows that reach a Runtime variable', () => {
+    expect([...RUNTIME_WIRED_CATALOG_IDS].sort()).toEqual(['dred-mode', 'upscaler-quality']);
+    const unwired = listUnwiredCatalogIds([
+      'window-mode',
+      'upscaler-quality',
+      'fg-floor',
+      'dred-mode',
+      'cache-cap',
+    ]);
+    expect(unwired).toEqual(['window-mode', 'fg-floor', 'cache-cap']);
+  });
+
+  it('no longer offers the old NOHITCH_* launch-args builder the Runtime never read', () => {
+    expect('buildRuntimeLaunchArgs' in telemetry).toBe(false);
+  });
+});
+
+describe('the desktop bridge', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends the title and the settings object to launch_runtime and returns the warnings', async () => {
+    const invoke = vi.fn().mockResolvedValue({
+      running: true,
+      pid: 7,
+      exit_code: null,
+      log_tail: [],
+      log_path: 'x',
+      warnings: ['XeSS has no Runtime support yet'],
+      sent_env: [['NOHITCH_TELEMETRY', '1']],
+    });
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+    const req = buildRuntimeLaunchRequest(STOCK_PROFILES[1], TITLE, true);
+    const out = await launchRuntime(req);
+    expect(invoke).toHaveBeenCalledWith('launch_runtime', { titleExe: TITLE, settings: req.settings });
+    expect(out.warnings).toEqual(['XeSS has no Runtime support yet']);
+    expect(out.sent_env).toEqual([['NOHITCH_TELEMETRY', '1']]);
+    expect(out.pid).toBe(7);
+  });
+
+  it('treats a backend that sends no warnings as none', async () => {
+    const invoke = vi.fn().mockResolvedValue({ running: false, pid: 7, exit_code: 2, log_tail: [], log_path: 'x' });
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: { invoke } });
+    const out = await launchRuntime(buildRuntimeLaunchRequest(STOCK_PROFILES[1], TITLE, true));
+    expect(out.warnings).toEqual([]);
+    expect(out.sent_env).toEqual([]);
+  });
+});

@@ -1,0 +1,254 @@
+import { describe, expect, it } from 'vitest';
+import shaderInventory from '../src/data/shaderInventory.json';
+import hostProbeFixture from './fixtures/ipc/HostProbeReport.json';
+import type { HostProbeReport } from '../src/services/tauriBridge';
+import {
+  STOCK_PROFILES,
+  clampProfileForHardware,
+  classifyStall,
+  computeP95JitterMs,
+  computePercentileLowFps,
+  describeDxgiCode,
+  getHardwareGroupLabel,
+} from '../src/contracts/telemetry';
+import {
+  createInitialTelemetryState,
+  evaluatePreflightChecks,
+  stepTelemetrySimulator,
+} from '../src/services/telemetryFeed';
+
+describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
+  it('computes exact CapFrameX integral 1% and 0.1% lows on multi-stall captures', () => {
+    // 995 frames at 16.67 ms + 5 stalls (50, 60, 70, 80, 90 ms)
+    const frames = [...Array(995).fill(16.67), 50, 60, 70, 80, 90];
+    const low1 = computePercentileLowFps(frames, 0.99);
+    const low01 = computePercentileLowFps(frames, 0.999);
+    expect(low1).toBeCloseTo(12.5, 1); // cutoff lands in the 80 ms frame -> 1000 / 80 = 12.5 FPS
+    expect(low01).toBeCloseTo(11.1, 1); // cutoff lands in the 90 ms frame -> 1000 / 90 = 11.1 FPS
+  });
+
+  it('computes P95 pacing jitter cleanly around target frametime', () => {
+    const frames = [16.5, 16.6, 16.7, 16.8, 16.9, 17.2, 16.67, 16.67, 16.67, 21.67];
+    const jitter = computeP95JitterMs(frames, 16.67);
+    expect(jitter).toBeGreaterThan(0.4);
+    expect(jitter).toBeLessThanOrEqual(5.0);
+  });
+
+  it('normalizes DXGI hex strings, whitespace, signed HRESULTs, and 64-bit sign-extended hex', () => {
+    expect(describeDxgiCode('0x887A0001')).toContain('DXGI_ERROR_INVALID_CALL');
+    expect(describeDxgiCode('887A0005')).toContain('DXGI_ERROR_DEVICE_REMOVED');
+    expect(describeDxgiCode('  0x887a0005  ')).toContain('DXGI_ERROR_DEVICE_REMOVED');
+    expect(describeDxgiCode(-2005270523)).toContain('DXGI_ERROR_DEVICE_REMOVED');
+    expect(describeDxgiCode('-2005270523')).toContain('DXGI_ERROR_DEVICE_REMOVED');
+    expect(describeDxgiCode('0xFFFFFFFF887A0006')).toContain('DXGI_ERROR_DEVICE_HUNG');
+  });
+
+  it('never invents DXGI error codes when none were reported by the Runtime', () => {
+    const slowGpu = classifyStall({
+      frameIndex: 20,
+      timestampQpcUs: 5000,
+      durationMs: 260,
+      cpuMs: 8,
+      gpuMs: 240,
+      shaderQueueDepth: 0,
+      commitUsedMb: 5000,
+      commitBudgetMb: 20000,
+    });
+    expect(slowGpu.category).toBe('gpu_hang');
+    expect(slowGpu.dxgi_code).toBeNull();
+
+    const sleep = classifyStall({
+      frameIndex: 21,
+      timestampQpcUs: 6000,
+      durationMs: 60,
+      cpuMs: 2,
+      gpuMs: 0,
+      shaderQueueDepth: 0,
+      commitUsedMb: 5000,
+      commitBudgetMb: 20000,
+      hwndOccluded: true,
+    });
+    expect(sleep.category).toBe('dead_hwnd_sleep');
+    expect(sleep.dxgi_code).toBeNull();
+  });
+
+  it('clamps NVIDIA-only DLSS upscalers AND DLSS Frame Gen on AMD and Intel hardware', () => {
+    const rtxProfile = STOCK_PROFILES[1]; // dlss_sr
+    const fgProfile = STOCK_PROFILES[2]; // dlss_sr + frame_gen_dlss_g
+    const amdSafe = clampProfileForHardware(fgProfile, 'amd-rdna');
+    const intelSafe = clampProfileForHardware(fgProfile, 'intel-arc');
+    expect(amdSafe.upscalerMode).toBe('fsr');
+    expect(amdSafe.presentMode).toBe('tearing_vrr');
+    expect(amdSafe.name).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
+    expect(amdSafe.description).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
+    // Intel gets FSR: XeSS has no Runtime support yet, so it would send nothing.
+    expect(intelSafe.upscalerMode).toBe('fsr');
+    expect(intelSafe.presentMode).toBe('tearing_vrr');
+    expect(intelSafe.name).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
+    expect(intelSafe.description).not.toMatch(/DLSS|RTX|Reflex|Streamline/i);
+
+    // Switching AMD -> Intel -> NVIDIA updates upscaler and copy to match the newly chosen vendor
+    const amdThenIntel = clampProfileForHardware(amdSafe, 'intel-arc', true);
+    expect(amdThenIntel.upscalerMode).toBe('fsr');
+    expect(amdThenIntel.description).toContain('FSR');
+    expect(amdThenIntel.description).not.toContain('XeSS');
+    const intelThenNvidia = clampProfileForHardware(amdThenIntel, 'nvidia-rtx', true);
+    expect(intelThenNvidia.upscalerMode).toBe('dlss_sr');
+    expect(intelThenNvidia.description).toContain('DLSS Super Resolution');
+    expect(intelThenNvidia.description).not.toContain('FSR');
+
+    const badUpscaler = evaluatePreflightChecks(85, 0, rtxProfile, 'amd-rdna', false, null);
+    expect(badUpscaler.verdict).toBe('BLOCKED');
+
+    const badFg = evaluatePreflightChecks(
+      85,
+      0,
+      { ...fgProfile, upscalerMode: 'fsr' },
+      'amd-rdna',
+      false,
+      null
+    );
+    expect(badFg.verdict).toBe('BLOCKED');
+  });
+
+  it('adapts the Upscaling & Frame Generation group label to Upscaling & Pacing on AMD and Intel', () => {
+    expect(getHardwareGroupLabel('Upscaling & Frame Generation', 'nvidia-rtx')).toBe(
+      'Upscaling & Frame Generation'
+    );
+    expect(getHardwareGroupLabel('Upscaling & Frame Generation', 'amd-rdna')).toBe(
+      'Upscaling & Pacing'
+    );
+    expect(getHardwareGroupLabel('Upscaling & Frame Generation', 'intel-arc')).toBe(
+      'Upscaling & Pacing'
+    );
+    expect(getHardwareGroupLabel('Upscaling & Frame Generation', 'amd-rdna')).not.toMatch(
+      /Frame Gen/i
+    );
+    expect(getHardwareGroupLabel('Upscaling & Frame Generation', 'intel-arc')).not.toMatch(
+      /Frame Gen/i
+    );
+    expect(getHardwareGroupLabel('Display & Ultrawide/HDR', 'amd-rdna')).toBe(
+      'Display & Ultrawide/HDR'
+    );
+    expect(getHardwareGroupLabel('All', 'intel-arc')).toBe('All');
+  });
+
+  it('keeps every Preflight check label and detail free of NVIDIA/FG copy on healthy AMD and Intel clamped profiles', () => {
+    const forbidden = /\b(FG|Frame Gen|DLSS|Reflex|RTX)\b/i;
+    for (const vendor of ['amd-rdna', 'intel-arc'] as const) {
+      for (const stock of STOCK_PROFILES) {
+        const clamped = clampProfileForHardware(stock, vendor, true);
+        const preflight = evaluatePreflightChecks(85, 0, clamped, vendor, false, null);
+        expect(preflight.verdict).toBe('READY');
+        for (const check of preflight.checks) {
+          expect(check.label).not.toMatch(forbidden);
+          expect(check.detail).not.toMatch(forbidden);
+        }
+      }
+      const vendorCheck = evaluatePreflightChecks(
+        85,
+        0,
+        clampProfileForHardware(STOCK_PROFILES[1], vendor, true),
+        vendor,
+        false,
+        null
+      ).checks.find((c) => c.id === 'vendor-upscaler');
+      expect(vendorCheck?.label).toBe('GPU Vendor & Upscaler/Pacing Match');
+    }
+
+    const nvCheck = evaluatePreflightChecks(
+      85,
+      0,
+      STOCK_PROFILES[1],
+      'nvidia-rtx',
+      false,
+      null
+    ).checks.find((c) => c.id === 'vendor-upscaler');
+    expect(nvCheck?.label).toBe('GPU Vendor & Upscaler/FG Match');
+  });
+
+  it('seeds a 1,000-frame capture whose 1% and 0.1% lows match the single visible stall spike', () => {
+    const state = createInitialTelemetryState(STOCK_PROFILES[1]);
+    expect(state.historyMs.length).toBe(1000);
+    expect(state.stalls.length).toBe(1);
+    const low1 = computePercentileLowFps(state.historyMs, 0.99);
+    const low01 = computePercentileLowFps(state.historyMs, 0.999);
+    expect(low1).toBeGreaterThanOrEqual(50);
+    expect(low01).toBeLessThan(25);
+  });
+
+  it('shader burst reaches shader_compile_saturation and coalesces consecutive stall frames', () => {
+    const state = createInitialTelemetryState(STOCK_PROFILES[1]);
+    const before = state.stalls.length;
+    state.pendingBurstFrames = 14;
+    for (let i = 0; i < 14; i += 1) {
+      stepTelemetrySimulator(state, STOCK_PROFILES[1]);
+    }
+    expect(state.stalls.some((s) => s.category === 'shader_compile_saturation')).toBe(true);
+    expect(state.stalls.length).toBeLessThanOrEqual(before + 1);
+  });
+
+  it('tracks multi-frame burst count and total ms when Display Sleep coalesces 4 consecutive 62 ms frames', () => {
+    const state = createInitialTelemetryState(STOCK_PROFILES[1]);
+    state.pendingSleepFrames = 4;
+    for (let i = 0; i < 4; i += 1) {
+      stepTelemetrySimulator(state, STOCK_PROFILES[1]);
+    }
+    const sleep = state.stalls.find((s) => s.category === 'dead_hwnd_sleep');
+    expect(sleep).toBeDefined();
+    expect(sleep?.burst_frames).toBe(4);
+    expect(sleep?.burst_total_ms).toBeGreaterThanOrEqual(240);
+    // 4 x 62 ms = 248 ms > 1% of the 1,000-frame ~16.8 s capture window, so 1% low legitimately lands on 16.1 FPS
+    expect(computePercentileLowFps(state.historyMs, 0.99)).toBeCloseTo(16.1, 1);
+  });
+
+  it('keeps Preflight READY when the unwired Strict Precision Guard switch is turned off', () => {
+    // The Runtime does not read this switch yet (see honestPreflight.test.ts), so it cannot move the verdict.
+    const relaxed = { ...STOCK_PROFILES[1], precisionGuardStrict: false };
+    const check = evaluatePreflightChecks(85, 0, relaxed, 'nvidia-rtx', false, null);
+    expect(check.verdict).toBe('READY');
+  });
+
+  it('verifies real pure-base shader inventory has 85 shaders, 0 Precision Guard faults, and intact RGB9E5 qualifiers', () => {
+    expect(shaderInventory.totalShaders).toBe(85);
+    expect(shaderInventory.precisionFaults).toBe(0);
+    expect(shaderInventory.totalPreciseQualifiers).toBeGreaterThan(90000);
+    const smoke = shaderInventory.items.find((i) => i.hash === '2561af9577c47289');
+    expect(smoke).toBeDefined();
+    expect(smoke?.preciseCount).toBeGreaterThan(1700);
+  });
+});
+
+describe('Preflight with the real backend host probe', () => {
+  // The exact JSON shape probe_host_environment returns (written by src-tauri/tests/ipc_fixtures.rs).
+  const probe: HostProbeReport = {
+    ...hostProbeFixture,
+    state_dir_writable: true,
+    cache_save_isolated: true,
+    cache_save_isolation_reason: null,
+  };
+  const byId = (p: HostProbeReport, id: string) =>
+    evaluatePreflightChecks(85, 0, STOCK_PROFILES[0], 'nvidia-rtx', false, p).checks.find((c) => c.id === id)!;
+
+  it('passes the host and folder checks when the state folder is writable and cache and saves are apart', () => {
+    expect(byId(probe, 'd3d12-agility').status).toBe('pass');
+    expect(byId(probe, 'clean-paths').status).toBe('pass');
+    expect(byId(probe, 'd3d12-agility').detail).toContain(`${hostProbeFixture.cpu_logical_cores} logical cores`);
+    expect(byId(probe, 'd3d12-agility').detail).not.toContain('undefined');
+  });
+
+  it('blocks on a read-only state folder and says which folder', () => {
+    const check = byId({ ...probe, state_dir_writable: false }, 'd3d12-agility');
+    expect(check.status).toBe('blocked');
+    expect(check.detail).toContain('state folder');
+    expect(check.action).toBeDefined();
+  });
+
+  it('blocks cache and save isolation when the backend reports them overlapping, with its reason', () => {
+    const reason = 'refusing operation: cache_dir and save_dir point to the same directory';
+    const check = byId({ ...probe, cache_save_isolated: false, cache_save_isolation_reason: reason }, 'clean-paths');
+    expect(check.status).toBe('blocked');
+    expect(check.detail).toContain(reason);
+    expect(check.action).toBeDefined();
+  });
+});
