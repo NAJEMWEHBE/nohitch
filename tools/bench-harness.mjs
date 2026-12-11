@@ -5,6 +5,13 @@
  * Clean-room, zero-dependency Node.js CLI and library for analyzing
  * `nohitch.telemetry.v1` (and legacy `kerosene.telemetry.v1`) JSON/JSONL
  * frame-pacing telemetry captures and enforcing performance regression gates.
+ *
+ * It reads the Runtime's own state-dir file, `telemetry.v1.json` (one
+ * snapshot from crates/larp-core/src/telemetry.rs `TelemetrySnapshot::to_json`,
+ * with the newest sample in `last`), and JSONL sequences of those snapshots:
+ * one frame time per new `last` sample, `commit_avail_mib` as free commit
+ * headroom (never as commit used), `pso_queue` / `pso_in_flight` as the
+ * pipeline queue.
  */
 
 import fs from 'node:fs';
@@ -217,8 +224,46 @@ function extractCommitMiB(record) {
   return null;
 }
 
+// Free commit headroom (the Runtime's `commit_avail_mib`): what is left, the
+// opposite of commit used, so it never feeds peakCommitMiB.
+function extractCommitAvailMiB(record) {
+  const candidates = [record.commit_avail_mib, record.commitAvailMiB];
+  for (const value of candidates) {
+    if (isFiniteNonNegative(value)) return value;
+  }
+  return null;
+}
+
+function extractPsoInFlight(record) {
+  const candidates = [record.pso_in_flight, record.psoInFlight];
+  for (const value of candidates) {
+    if (isFiniteNonNegative(value)) return value;
+  }
+  return null;
+}
+
+/**
+ * A `nohitch.telemetry.v1` snapshot as the Runtime writes it
+ * (crates/larp-core/src/telemetry.rs `TelemetrySnapshot::to_json`): a summary
+ * with an integer `frames` count and the newest sample in `last` (or null).
+ */
+export function isRuntimeSnapshot(record) {
+  return (
+    isPlainObject(record) &&
+    extractSchemaFromObject(record) === 'nohitch.telemetry.v1' &&
+    typeof record.frames === 'number' &&
+    Object.prototype.hasOwnProperty.call(record, 'last') &&
+    (record.last === null || isPlainObject(record.last))
+  );
+}
+
+function finiteOrNull(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
 function extractShaderQueueDepth(record) {
   const candidates = [
+    record.pso_queue,
     record.shader_queue_depth,
     record.shaderQueueDepth,
     record.shader_queue,
@@ -281,11 +326,12 @@ export function parseTelemetryContent(text, sourceName = '<memory>') {
       const topSchema = extractSchemaFromObject(parsedSingle);
       if (topSchema) schemasFound.add(topSchema);
 
-      const arrayField =
-        parsedSingle.frames ??
-        parsedSingle.samples ??
-        parsedSingle.records ??
-        parsedSingle.events;
+      const arrayField = isRuntimeSnapshot(parsedSingle)
+        ? null
+        : parsedSingle.frames ??
+          parsedSingle.samples ??
+          parsedSingle.records ??
+          parsedSingle.events;
 
       if (Array.isArray(arrayField)) {
         // Also collect any top-level summary/telemetry fields without treating as a frame
@@ -358,12 +404,64 @@ export function parseTelemetryContent(text, sourceName = '<memory>') {
   const frametimesMs = [];
   let peakVramMiB = null;
   let peakCommitMiB = null;
+  let minCommitAvailMiB = null;
   let shaderQueueMaxDepth = null;
+  let psoInFlightMax = null;
   let zeroOrNegativeFrames = 0;
   let malformedFrames = 0;
   let nonFrameRecords = 0;
+  let duplicateSnapshots = 0;
+  let runtimeSummary = null;
+  const runtimeWarnings = [];
+  let previousLast = null;
 
-  for (const record of records) {
+  for (const rawRecord of records) {
+    // A Runtime snapshot carries one sample, its newest, in `last`; its
+    // summary figures are kept as they are (the newest snapshot's win).
+    let record = rawRecord;
+    if (isRuntimeSnapshot(rawRecord)) {
+      runtimeSummary = {
+        snapshots: (runtimeSummary?.snapshots ?? 0) + 1,
+        frames: rawRecord.frames,
+        avgFps: finiteOrNull(rawRecord.avg_fps),
+        low1Fps: finiteOrNull(rawRecord.low_1pct_fps),
+        low01Fps: finiteOrNull(rawRecord.low_01pct_fps),
+        targetMs: finiteOrNull(rawRecord.target_ms),
+        p95JitterMs: finiteOrNull(rawRecord.p95_jitter_ms),
+        droppedSamples: finiteOrNull(rawRecord.dropped_samples),
+      };
+      const last = rawRecord.last;
+      if (last === null) {
+        nonFrameRecords += 1; // taken before any frame came in
+        continue;
+      }
+      if (
+        previousLast !== null &&
+        last.frame === previousLast.frame &&
+        last.timestamp_us === previousLast.timestamp_us
+      ) {
+        duplicateSnapshots += 1; // the same sample read twice
+        continue;
+      }
+      previousLast = last;
+      if (Array.isArray(last.warnings)) {
+        for (const w of last.warnings) {
+          if (typeof w === 'string' && !runtimeWarnings.includes(w)) runtimeWarnings.push(w);
+        }
+      }
+      record = last;
+    }
+
+    const commitAvail = extractCommitAvailMiB(record);
+    if (commitAvail !== null && (minCommitAvailMiB === null || commitAvail < minCommitAvailMiB)) {
+      minCommitAvailMiB = commitAvail;
+    }
+
+    const inFlight = extractPsoInFlight(record);
+    if (inFlight !== null && (psoInFlightMax === null || inFlight > psoInFlightMax)) {
+      psoInFlightMax = inFlight;
+    }
+
     const vram = extractVramMiB(record);
     if (vram !== null && (peakVramMiB === null || vram > peakVramMiB)) {
       peakVramMiB = vram;
@@ -391,7 +489,13 @@ export function parseTelemetryContent(text, sourceName = '<memory>') {
       malformedFrames += 1;
     } else if (isNonFrameEventType(record)) {
       nonFrameRecords += 1;
-    } else if (vram !== null || commit !== null || shaderDepth !== null) {
+    } else if (
+      vram !== null ||
+      commit !== null ||
+      shaderDepth !== null ||
+      commitAvail !== null ||
+      inFlight !== null
+    ) {
       // Telemetry side-channel sample (e.g. memory/shader sample without frametime)
       nonFrameRecords += 1;
     } else if (extractSchemaFromObject(record) !== null) {
@@ -402,8 +506,11 @@ export function parseTelemetryContent(text, sourceName = '<memory>') {
   }
 
   if (frametimesMs.length === 0) {
+    const hint = runtimeSummary
+      ? ' The Runtime snapshot holds no frame yet ("last": null); capture again after frames ran.'
+      : '';
     throw new Error(
-      `Telemetry capture "${sourceName}" contains zero valid positive frametime samples.`
+      `Telemetry capture "${sourceName}" contains zero valid positive frametime samples.${hint}`
     );
   }
 
@@ -415,13 +522,18 @@ export function parseTelemetryContent(text, sourceName = '<memory>') {
     frametimesMs,
     peakVramMiB,
     peakCommitMiB,
+    minCommitAvailMiB,
     shaderQueueMaxDepth,
+    psoInFlightMax,
+    runtimeSummary,
+    runtimeWarnings,
     filtering: {
       validFrames: frametimesMs.length,
       zeroOrNegativeFrames,
       malformedFrames,
       malformedLines,
       nonFrameRecords,
+      duplicateSnapshots,
       totalFiltered: zeroOrNegativeFrames + malformedFrames + malformedLines,
     },
   };
@@ -525,10 +637,14 @@ export function computeMetrics(parsedCapture, options = {}) {
       parsedCapture.peakVramMiB === null ? null : round(parsedCapture.peakVramMiB, 2),
     peakCommitMiB:
       parsedCapture.peakCommitMiB === null ? null : round(parsedCapture.peakCommitMiB, 2),
+    minCommitAvailMiB:
+      parsedCapture.minCommitAvailMiB == null ? null : round(parsedCapture.minCommitAvailMiB, 2),
     shaderQueueMaxDepth:
       parsedCapture.shaderQueueMaxDepth === null
         ? null
         : Math.round(parsedCapture.shaderQueueMaxDepth),
+    psoInFlightMax:
+      parsedCapture.psoInFlightMax == null ? null : Math.round(parsedCapture.psoInFlightMax),
     _exact: {
       meanFps,
       low1Fps: low1.fps,
@@ -541,6 +657,34 @@ export function computeMetrics(parsedCapture, options = {}) {
 function stripExact(metrics) {
   const { _exact, ...publicMetrics } = metrics;
   return publicMetrics;
+}
+
+// A capture's own fields for a report; the Runtime's summary only when it
+// came from Runtime snapshots.
+function captureReport(parsed, metrics) {
+  const out = {
+    file: parsed.file,
+    format: parsed.format,
+    schema: parsed.schema,
+    legacySchema: parsed.legacySchema,
+    metrics: stripExact(metrics),
+    filtering: parsed.filtering,
+  };
+  if (parsed.runtimeSummary) {
+    out.runtimeSummary = parsed.runtimeSummary;
+    out.runtimeWarnings = parsed.runtimeWarnings ?? [];
+  }
+  return out;
+}
+
+function missingCommitDetail(parsed, budget, where) {
+  const base = `Peak Commit MiB telemetry missing${where}; cannot verify budget <= ${budget} MiB.`;
+  return parsed.minCommitAvailMiB == null
+    ? base
+    : `${base} This capture reports free commit headroom (commit_avail_mib, lowest ${round(
+        parsed.minCommitAvailMiB,
+        2
+      )} MiB), not commit used.`;
 }
 
 function computeDelta(baseVal, candVal) {
@@ -574,7 +718,7 @@ export function evaluateSingleCapture(parsedCapture, thresholds = {}) {
         passed: false,
         candidate: null,
         limit: `<= ${merged.maxCommitMb} MiB`,
-        detail: `Peak Commit MiB telemetry missing; cannot verify budget <= ${merged.maxCommitMb} MiB.`,
+        detail: missingCommitDetail(parsedCapture, merged.maxCommitMb, ''),
       });
     } else {
       const passed = commit <= merged.maxCommitMb + FLOAT_EPSILON;
@@ -602,14 +746,7 @@ export function evaluateSingleCapture(parsedCapture, thresholds = {}) {
     mode: 'single',
     verdict: failures.length === 0 ? 'PASS' : 'FAIL',
     thresholds: merged,
-    capture: {
-      file: parsedCapture.file,
-      format: parsedCapture.format,
-      schema: parsedCapture.schema,
-      legacySchema: parsedCapture.legacySchema,
-      metrics: stripExact(metrics),
-      filtering: parsedCapture.filtering,
-    },
+    capture: captureReport(parsedCapture, metrics),
     gates,
     failures,
   };
@@ -703,7 +840,7 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
         baseline: baseMetrics.peakCommitMiB,
         candidate: null,
         limit: `<= ${merged.maxCommitMb} MiB`,
-        detail: `Peak Commit MiB telemetry missing in candidate; cannot verify budget <= ${merged.maxCommitMb} MiB.`,
+        detail: missingCommitDetail(candidateParsed, merged.maxCommitMb, ' in candidate'),
       });
     } else {
       const commitPassed = candCommit <= merged.maxCommitMb + FLOAT_EPSILON;
@@ -741,10 +878,12 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
     stallCount: { delta: newStalls },
     peakVramMiB: computeDelta(baseMetrics.peakVramMiB, candMetrics.peakVramMiB),
     peakCommitMiB: computeDelta(baseMetrics.peakCommitMiB, candMetrics.peakCommitMiB),
+    minCommitAvailMiB: computeDelta(baseMetrics.minCommitAvailMiB, candMetrics.minCommitAvailMiB),
     shaderQueueMaxDepth: computeDelta(
       baseMetrics.shaderQueueMaxDepth,
       candMetrics.shaderQueueMaxDepth
     ),
+    psoInFlightMax: computeDelta(baseMetrics.psoInFlightMax, candMetrics.psoInFlightMax),
   };
 
   return {
@@ -753,22 +892,8 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
     mode: 'compare',
     verdict: failures.length === 0 ? 'PASS' : 'FAIL',
     thresholds: merged,
-    baseline: {
-      file: baselineParsed.file,
-      format: baselineParsed.format,
-      schema: baselineParsed.schema,
-      legacySchema: baselineParsed.legacySchema,
-      metrics: stripExact(baseMetrics),
-      filtering: baselineParsed.filtering,
-    },
-    candidate: {
-      file: candidateParsed.file,
-      format: candidateParsed.format,
-      schema: candidateParsed.schema,
-      legacySchema: candidateParsed.legacySchema,
-      metrics: stripExact(candMetrics),
-      filtering: candidateParsed.filtering,
-    },
+    baseline: captureReport(baselineParsed, baseMetrics),
+    candidate: captureReport(candidateParsed, candMetrics),
     deltas,
     gates,
     failures,
@@ -818,7 +943,21 @@ export function formatMarkdownScorecard(report) {
     lines.push(`| Stall Count (>${m.stallThresholdMs} ms) | ${fmtVal(m.stallCount)} |`);
     lines.push(`| Peak VRAM | ${fmtVal(m.peakVramMiB, 'MiB')} |`);
     lines.push(`| Peak Commit | ${fmtVal(m.peakCommitMiB, 'MiB')} |`);
+    lines.push(`| Min Free Commit | ${fmtVal(m.minCommitAvailMiB, 'MiB')} |`);
     lines.push(`| Shader Queue Max Depth | ${fmtVal(m.shaderQueueMaxDepth)} |`);
+    lines.push(`| PSO In Flight Max | ${fmtVal(m.psoInFlightMax)} |`);
+    const rs = c.runtimeSummary;
+    if (rs) {
+      lines.push(`| Runtime Frames | ${fmtVal(rs.frames)} |`);
+      lines.push(`| Runtime Avg FPS | ${fmtVal(rs.avgFps, 'FPS')} |`);
+      lines.push(`| Runtime 1% Low FPS | ${fmtVal(rs.low1Fps, 'FPS')} |`);
+      lines.push(`| Runtime 0.1% Low FPS | ${fmtVal(rs.low01Fps, 'FPS')} |`);
+      lines.push(`| Runtime P95 Jitter | ${fmtVal(rs.p95JitterMs, 'ms')} |`);
+      lines.push(`| Runtime Dropped Samples | ${fmtVal(rs.droppedSamples)} |`);
+      lines.push(
+        `| Runtime Warnings | ${c.runtimeWarnings && c.runtimeWarnings.length ? c.runtimeWarnings.join(', ') : 'none'} |`
+      );
+    }
   } else {
     const b = report.baseline;
     const c = report.candidate;
@@ -839,7 +978,9 @@ export function formatMarkdownScorecard(report) {
     lines.push(`| Stall Count (>${bm.stallThresholdMs} ms) | ${fmtVal(bm.stallCount)} | ${fmtVal(cm.stallCount)} | ${fmtDelta(d.stallCount)} |`);
     lines.push(`| Peak VRAM | ${fmtVal(bm.peakVramMiB, 'MiB')} | ${fmtVal(cm.peakVramMiB, 'MiB')} | ${fmtDelta(d.peakVramMiB, 'MiB')} |`);
     lines.push(`| Peak Commit | ${fmtVal(bm.peakCommitMiB, 'MiB')} | ${fmtVal(cm.peakCommitMiB, 'MiB')} | ${fmtDelta(d.peakCommitMiB, 'MiB')} |`);
+    lines.push(`| Min Free Commit | ${fmtVal(bm.minCommitAvailMiB, 'MiB')} | ${fmtVal(cm.minCommitAvailMiB, 'MiB')} | ${fmtDelta(d.minCommitAvailMiB, 'MiB')} |`);
     lines.push(`| Shader Queue Max Depth | ${fmtVal(bm.shaderQueueMaxDepth)} | ${fmtVal(cm.shaderQueueMaxDepth)} | ${fmtDelta(d.shaderQueueMaxDepth)} |`);
+    lines.push(`| PSO In Flight Max | ${fmtVal(bm.psoInFlightMax)} | ${fmtVal(cm.psoInFlightMax)} | ${fmtDelta(d.psoInFlightMax)} |`);
   }
 
   if (report.gates.length > 0) {

@@ -21,7 +21,9 @@
     Workflow to run: doctor, autotune, diag, verify, or all. Default: doctor.
 
 .PARAMETER StateDir
-    Optional portable state directory path. Defaults to <AppRoot>\state.
+    Optional state directory path. Defaults to the folder the Runtime and
+    the Control Deck use: NOHITCH_STATE_DIR when set and not empty, else
+    %LOCALAPPDATA%\NoHitch. The legacy KEROSENE_STATE_DIR is not read.
 
 .PARAMETER AppRoot
     Optional NoHitch portable root folder. Defaults to the launcher directory.
@@ -114,6 +116,29 @@ function Resolve-PortablePath {
     }
 
     return [System.IO.Path]::GetFullPath($chosen)
+}
+
+function Get-RuntimeStateDir {
+    # The state folder the Runtime writes telemetry.v1.json and stall.v1.json
+    # to (crates/larp-core/src/telemetry.rs resolve_state_dir, and
+    # tools/runtime-contract.mjs): NOHITCH_STATE_DIR when set and not empty,
+    # else %LOCALAPPDATA%\NoHitch. With neither (not a normal Windows
+    # session) the Runtime writes nothing; fall back to <FallbackRoot>\state.
+    param(
+        [string]$FallbackRoot
+    )
+
+    $explicit = [System.Environment]::GetEnvironmentVariable('NOHITCH_STATE_DIR')
+    if (-not [string]::IsNullOrEmpty($explicit)) {
+        return $explicit
+    }
+
+    $localAppData = [System.Environment]::GetEnvironmentVariable('LOCALAPPDATA')
+    if (-not [string]::IsNullOrEmpty($localAppData)) {
+        return [System.IO.Path]::Combine($localAppData, 'NoHitch')
+    }
+
+    return [System.IO.Path]::Combine($FallbackRoot, 'state')
 }
 
 function Test-PortableFolderSafety {
@@ -541,7 +566,7 @@ try {
     }
 
     $resolvedAppRoot = Resolve-PortablePath -CandidatePath $AppRoot -FallbackPath $defaultRoot
-    $defaultStateDir = [System.IO.Path]::Combine($resolvedAppRoot, 'state')
+    $defaultStateDir = Get-RuntimeStateDir -FallbackRoot $resolvedAppRoot
     $resolvedStateDir = Resolve-PortablePath -CandidatePath $StateDir -FallbackPath $defaultStateDir
 
     $safety = Test-PortableFolderSafety -RootPath $resolvedAppRoot -StatePath $resolvedStateDir

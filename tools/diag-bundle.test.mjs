@@ -16,6 +16,7 @@ import {
   computeBundleHash,
   verifyBundle,
   MAX_ARTIFACT_BYTES,
+  ARTIFACT_FILES,
 } from './diag-bundle.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -112,10 +113,59 @@ test('missing state dir and missing files are handled without throwing', () => {
 
   const empty = tmpDir('empty');
   const b2 = collectDiagnosticBundle({ stateDir: empty, identities: IDS });
-  assert.deepEqual(Object.keys(b2.artifacts).sort(), ['preflight.v1.json', 'profiles/active.json', 'stall.v1.json', 'telemetry.v1.json']);
+  assert.deepEqual(Object.keys(b2.artifacts).sort(), ['profiles/active.json', 'stall.v1.json', 'telemetry.v1.json']);
   for (const a of Object.values(b2.artifacts)) assert.equal(a.status, 'missing');
   assert.equal(b2.warnings.length, 0);
   assert.ok(verifyBundle(b2));
+});
+
+test('only files the Runtime or profile-cli write are collected: no preflight.v1.json, never reported missing', () => {
+  assert.deepEqual([...ARTIFACT_FILES].sort(), ['profiles/active.json', 'stall.v1.json', 'telemetry.v1.json']);
+  const dir = tmpDir('nopreflight');
+  writeJson(dir, 'preflight.v1.json', { stale: true });
+  const b = collectDiagnosticBundle({ stateDir: dir, identities: IDS });
+  assert.equal('preflight.v1.json' in b.artifacts, false);
+  assert.equal(JSON.stringify(b).includes('preflight'), false);
+});
+
+function runDiagCli(env, args) {
+  const clean = { ...process.env };
+  delete clean.NOHITCH_STATE_DIR;
+  delete clean.KEROSENE_STATE_DIR;
+  delete clean.LOCALAPPDATA;
+  const out = path.join(tmpDir('env-out'), 'diag.json');
+  const r = spawnSync(process.execPath, [SCRIPT, '--out', out, '--json', ...args], {
+    encoding: 'utf8',
+    env: { ...clean, ...env },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return JSON.parse(fs.readFileSync(out, 'utf8'));
+}
+
+test('CLI state dir default matches the Runtime: NOHITCH_STATE_DIR, else %LOCALAPPDATA%\\NoHitch, never KEROSENE_STATE_DIR', () => {
+  const custom = tmpDir('env-custom');
+  writeJson(custom, 'telemetry.v1.json', { schema: 'nohitch.telemetry.v1', frames: 3 });
+  const viaEnv = runDiagCli({ NOHITCH_STATE_DIR: custom }, []);
+  assert.equal(viaEnv.artifacts['telemetry.v1.json'].status, 'ok');
+  assert.equal(viaEnv.artifacts['telemetry.v1.json'].data.frames, 3);
+
+  const lad = tmpDir('env-lad');
+  writeJson(path.join(lad, 'NoHitch'), 'stall.v1.json', { schema: 'nohitch.stall.v1' });
+  const viaLad = runDiagCli({ NOHITCH_STATE_DIR: '', LOCALAPPDATA: lad }, []);
+  assert.equal(viaLad.artifacts['stall.v1.json'].status, 'ok');
+
+  // The legacy variable is not read: the Runtime never writes there.
+  const legacy = runDiagCli({ KEROSENE_STATE_DIR: custom, LOCALAPPDATA: lad }, []);
+  assert.equal(legacy.artifacts['telemetry.v1.json'].status, 'missing');
+  assert.equal(legacy.artifacts['stall.v1.json'].status, 'ok');
+
+  // Neither set: the Runtime writes nothing, so there is no state dir to guess.
+  const none = runDiagCli({}, []);
+  assert.ok(none.warnings.includes('no state directory given'));
+
+  // --state-dir still wins.
+  const flag = runDiagCli({ NOHITCH_STATE_DIR: lad }, ['--state-dir', custom]);
+  assert.equal(flag.artifacts['telemetry.v1.json'].status, 'ok');
 });
 
 test('corrupt JSON and oversized files are reported safely', () => {
@@ -136,13 +186,11 @@ test('corrupt JSON and oversized files are reported safely', () => {
 test('valid telemetry, stall and active profile round-trip with paths scrubbed', () => {
   const dir = tmpDir('valid');
   const telemetry = { version: 1, fps_p1: 58.2, frames: [16.6, 17.1], log: WIN_BS, peer: IP_LAN };
-  const stall = { version: 1, stalls: [{ ms: 120, module: WIN_FS, host: HOST }] };
+  const stall = { version: 1, stalls: [{ ms: 120, module: WIN_FS, host: HOST }], token: SECRET_GH };
   const profile = { name: 'balanced', owner: EMAIL, cache: UNC, flags: { vsync: false } };
-  const preflight = { ok: true, token: SECRET_GH };
   writeJson(dir, 'telemetry.v1.json', '\uFEFF' + JSON.stringify(telemetry));
   writeJson(dir, 'stall.v1.json', stall);
   writeJson(dir, 'profiles/active.json', profile);
-  writeJson(dir, 'preflight.v1.json', preflight);
   const b = collectDiagnosticBundle({ stateDir: dir, identities: IDS });
   const t = b.artifacts['telemetry.v1.json'];
   assert.equal(t.status, 'ok');
@@ -154,7 +202,7 @@ test('valid telemetry, stall and active profile round-trip with paths scrubbed',
   assert.deepEqual(s, { ms: 120, module: '<REDACTED_PATH>/Documents/game.exe', host: '<REDACTED_HOST>' });
   const p = b.artifacts['profiles/active.json'].data;
   assert.deepEqual(p, { name: 'balanced', owner: '<REDACTED_USER>', cache: '<REDACTED_PATH>', flags: { vsync: false } });
-  assert.equal(b.artifacts['preflight.v1.json'].data.token, '<REDACTED_SECRET>');
+  assert.equal(b.artifacts['stall.v1.json'].data.token, '<REDACTED_SECRET>');
   assert.ok(b.redaction_count >= 7);
 });
 

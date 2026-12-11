@@ -3,6 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import {
+  DISK_BLOCK_GIB,
+  DISK_WARN_GIB,
+  resolveCacheDir,
+  shaderCacheLayout,
+} from './runtime-contract.mjs';
 
 export const TOOL_NAME = 'nohitch-setup-doctor';
 export const TOOL_VERSION = '1.0.0';
@@ -27,8 +33,8 @@ const DEFAULT_THRESHOLDS = Object.freeze({
   minRecommendedCommitGiB: 24,
   minBlockingCommitGiB: 16,
   minFreeCommitGiB: 4,
-  minFreeDiskBlockingGiB: 1,
-  minFreeDiskRecommendedGiB: 4,
+  minFreeDiskBlockingGiB: DISK_BLOCK_GIB,
+  minFreeDiskRecommendedGiB: DISK_WARN_GIB,
   maxDriverAgeDays: 180,
   criticalDriverAgeDays: 540,
   minSafeRtssVersion: '7.3.6',
@@ -192,9 +198,10 @@ function defaultSystem32Dir() {
   return path.join(sysRoot, 'System32');
 }
 
-function defaultCacheDir() {
-  const base = process.env.LOCALAPPDATA || os.tmpdir();
-  return path.join(base, 'NoHitch', 'ShaderCache');
+// The Runtime's real shader cache (runtime-contract.mjs): LARP_CACHE_DIR,
+// else %LOCALAPPDATA%\larp\cache.
+function defaultCacheDir(env = process.env) {
+  return resolveCacheDir(env) ?? path.join(os.tmpdir(), 'larp', 'cache');
 }
 
 function normalizeProcessName(name) {
@@ -255,21 +262,33 @@ function runWindowsTelemetryBatch() {
   return JSON.parse(trimmed);
 }
 
+// The folder itself when it exists, else its nearest existing parent: the
+// Runtime creates the cache on first run, so a fresh PC has none yet.
+function nearestExistingDir(resolved) {
+  let current = resolved;
+  while (!fs.existsSync(current)) {
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+  return current;
+}
+
 function probeFolderSafetyOnDisk(targetDir) {
   const resolved = path.resolve(targetDir);
-  let createdDir = false;
   let writable = false;
   let freeBytes = null;
   let errorMessage = null;
+  let probedPath = null;
 
   try {
-    if (!fs.existsSync(resolved)) {
-      fs.mkdirSync(resolved, { recursive: true });
-      createdDir = true;
-    }
+    // Never creates a folder: probes the nearest one that exists.
+    probedPath = nearestExistingDir(resolved);
+    if (!probedPath) throw new Error('no existing parent folder');
+    if (!fs.statSync(probedPath).isDirectory()) throw new Error('a file is in the way of the folder');
 
     const probeFile = path.join(
-      resolved,
+      probedPath,
       `.nohitch-write-probe-${process.pid}-${Date.now()}.tmp`,
     );
     try {
@@ -282,28 +301,19 @@ function probeFolderSafetyOnDisk(targetDir) {
     }
 
     if (typeof fs.statfsSync === 'function') {
-      const stats = fs.statfsSync(resolved);
+      const stats = fs.statfsSync(probedPath);
       if (stats && typeof stats.bavail === 'number' && typeof stats.bsize === 'number') {
         freeBytes = stats.bavail * stats.bsize;
       }
     }
   } catch (err) {
     errorMessage = err instanceof Error ? err.message : String(err);
-  } finally {
-    if (createdDir) {
-      try {
-        const remaining = fs.readdirSync(resolved);
-        if (remaining.length === 0) {
-          fs.rmdirSync(resolved);
-        }
-      } catch {
-        // Leave directory undisturbed if cleanup cannot remove it.
-      }
-    }
   }
 
   return {
     path: resolved,
+    probedPath,
+    exists: probedPath === resolved,
     writable,
     freeBytes,
     error: errorMessage,
@@ -763,7 +773,8 @@ export function checkDisplayAndHags(probes, options = {}) {
 }
 
 export function checkCacheAndSaveSafety(probes, options = {}) {
-  const cacheDir = options.cacheDir || defaultCacheDir();
+  const cacheDir = options.cacheDir || defaultCacheDir(options.env);
+  const layout = shaderCacheLayout(cacheDir);
   const minBlockingGiB =
     options.minFreeDiskBlockingGiB ?? DEFAULT_THRESHOLDS.minFreeDiskBlockingGiB;
   const minRecommendedGiB =
@@ -775,12 +786,15 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
     freeBytes: null,
   };
 
-  const freeGiB =
-    typeof probeResult.freeBytes === 'number'
-      ? roundTo(probeResult.freeBytes / GIB, 1)
-      : null;
+  // Compared unrounded, so 1.97 GiB still blocks; shown to two decimals.
+  const freeExactGiB =
+    typeof probeResult.freeBytes === 'number' ? probeResult.freeBytes / GIB : null;
+  const freeGiB = freeExactGiB == null ? null : roundTo(freeExactGiB, 2);
 
   const details = {
+    cacheDir,
+    shaderDir: layout.shaders,
+    pipelineBlobDir: layout.pipelineBlobs,
     isolated: isolation.isolated,
     isolationReason: isolation.reason,
     writable: Boolean(probeResult.writable),
@@ -799,13 +813,13 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
     };
   }
 
-  if (freeGiB != null && freeGiB < minBlockingGiB) {
+  if (freeExactGiB != null && freeExactGiB < minBlockingGiB) {
     return {
       id: 'cache-save-safety',
       name: 'Shader Cache & Save Folder Safety',
       status: STATUS.BLOCKED,
       summary: `Cache drive has only ${freeGiB} GiB free (minimum ${minBlockingGiB} GiB required).`,
-      fix: 'Free at least 4 GiB of disk space on the cache drive or move the shader cache folder to another SSD.',
+      fix: `Free at least ${minRecommendedGiB} GiB of disk space on the cache drive or move the shader cache folder to another SSD.`,
       details,
     };
   }
@@ -821,13 +835,13 @@ export function checkCacheAndSaveSafety(probes, options = {}) {
     };
   }
 
-  if (freeGiB != null && freeGiB < minRecommendedGiB) {
+  if (freeExactGiB != null && freeExactGiB < minRecommendedGiB) {
     return {
       id: 'cache-save-safety',
       name: 'Shader Cache & Save Folder Safety',
       status: STATUS.FIX_NEEDED,
       summary: `Cache drive has ${freeGiB} GiB free (recommended ${minRecommendedGiB} GiB+ for shader caches).`,
-      fix: 'Free at least 4 GiB of disk space on your cache drive so shader caches never truncate.',
+      fix: `Free at least ${minRecommendedGiB} GiB of disk space on your cache drive so shader caches never truncate.`,
       details,
     };
   }
@@ -1061,6 +1075,7 @@ export function main(argv = process.argv.slice(2), io = { stdout: process.stdout
       [
         'NoHitch 1-Click Setup Doctor',
         'Usage: node setup-doctor.mjs [--json] [--dlss-g] [--work-dir <dir>] [--cache-dir <dir>] [--system32 <dir>]',
+        '--cache-dir defaults to the Runtime shader cache: LARP_CACHE_DIR, else %LOCALAPPDATA%\\larp\\cache.',
         'Exit codes: 0 = PASS, 1 = FIX NEEDED, 2 = BLOCKED',
         '',
       ].join('\n'),
