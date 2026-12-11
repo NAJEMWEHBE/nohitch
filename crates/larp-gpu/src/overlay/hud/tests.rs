@@ -572,6 +572,16 @@ fn frame_generation_shows_the_rate_shown_and_the_base() {
     assert!(!detailed.iter().any(|t| t.contains("base")), "said once, in its own row");
 }
 
+/// The upscaler's sizes are written with the times sign (the font has
+/// it), as the Deck's preview writes them.
+#[test]
+fn the_upscalers_sizes_are_written_with_the_times_sign() {
+    let (p, _) = panel(Level::Detailed, Items::NONE, &sample()).expect("a panel");
+    let text: Vec<&str> = p.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.as_str())).collect();
+    assert!(text.contains(&"1712×960 → 2560×1440"), "{text:?}");
+    assert_ne!(super::super::font::crisp('×', 2), super::super::font::crisp('?', 2), "the font draws ×, not the box");
+}
+
 // ---- Reference pictures ----
 
 fn sample() -> Figures {

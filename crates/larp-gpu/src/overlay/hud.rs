@@ -835,7 +835,7 @@ pub fn panel(level: Level, custom: Items, f: &Figures) -> Option<(Panel, Option<
         match &f.upscaler {
             Some((name, render, output)) => {
                 item(&mut rows, columns, label(Item::Upscaler), name.clone(), Tone::Value);
-                let sizes = format!("{}x{} → {}x{}", render[0], render[1], output[0], output[1]);
+                let sizes = format!("{}×{} → {}×{}", render[0], render[1], output[0], output[1]);
                 rows.push(Row { band: Band::Plain, spans: vec![right(columns, sizes, Tone::Text)] });
             }
             None => item(&mut rows, columns, label(Item::Upscaler), "the game's own", Tone::Dim),
