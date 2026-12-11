@@ -145,19 +145,26 @@ impl Fed {
                 said.push(name);
             }
         };
+        // Floats by their bits: a value read from title memory that is not
+        // a number would otherwise differ from itself every frame.
+        let bits = |v: [f32; 2]| v.map(f32::to_bits);
         differ(self.render != before.render, "render size");
         differ(self.output != before.output, "output size");
         differ(self.feature_render != before.feature_render, "feature");
         differ(self.perf_quality != before.perf_quality || self.preset != before.preset, "mode or preset");
-        differ(self.jitter_factor != before.jitter_factor, "jitter factor");
+        differ(bits(self.jitter_factor) != bits(before.jitter_factor), "jitter factor");
         differ(self.phases != before.phases, "phase count");
-        differ(self.mv_scale_title != before.mv_scale_title || self.mv_scale_passed != before.mv_scale_passed, "MV scale");
+        differ(
+            bits(self.mv_scale_title) != bits(before.mv_scale_title)
+                || bits(self.mv_scale_passed) != bits(before.mv_scale_passed),
+            "MV scale",
+        );
         differ(self.flags != before.flags, "feature flags");
         differ(self.exposure != before.exposure, "exposure source");
         differ(self.resets_passed != before.resets_passed, "reset passing");
         differ(self.reactive != before.reactive || self.composition != before.composition, "masks");
-        differ(self.sharpen != before.sharpen, "sharpening");
-        differ(self.mip_bias != before.mip_bias, "mip bias");
+        differ(self.sharpen.to_bits() != before.sharpen.to_bits(), "sharpening");
+        differ(self.mip_bias.map(f32::to_bits) != before.mip_bias.map(f32::to_bits), "mip bias");
         said
     }
 
@@ -218,13 +225,76 @@ pub(crate) struct ThisFrame {
     pub(crate) reset: bool,
 }
 
-/// Lines said when something changed, after the first; past them the
-/// changes are counted only.
+/// Lines said as they come; past them ([`Budget`]) a line at most every
+/// [`SPACING`] evaluations.
 const CHANGE_LINES: u64 = 32;
+const SPACING: u64 = 600;
 
-/// The last [`Fed`] said, and the lines said.
+/// How many change lines are said: the first [`CHANGE_LINES`] as they
+/// come, then one every [`SPACING`] evaluations with the changes not said
+/// counted in it; and once the changes stop, the state they left, so the
+/// log always ends with what DLSS is fed (a render size that moves every
+/// frame cannot hide a later change of a flag).
+#[derive(Debug)]
+pub(crate) struct Budget {
+    said: u64,
+    last_at: u64,
+    unsaid: u64,
+}
+
+impl Budget {
+    pub(crate) const fn new() -> Budget {
+        Budget { said: 0, last_at: 0, unsaid: 0 }
+    }
+
+    /// At evaluation `evaluation`, with a change or without: the changes
+    /// not said before, where a line is to be said now.
+    pub(crate) fn take(&mut self, evaluation: u64, changed: bool) -> Option<u64> {
+        let due = self.said < CHANGE_LINES || evaluation >= self.last_at + SPACING;
+        if (changed || self.unsaid > 0) && due {
+            self.said += 1;
+            self.last_at = evaluation;
+            let unsaid = std::mem::take(&mut self.unsaid);
+            return Some(unsaid);
+        }
+        self.unsaid += u64::from(changed);
+        None
+    }
+}
+
+/// The line for the state changes not said left ([`Budget`]).
+pub(crate) fn settled_line(now: &Fed, frame: &ThisFrame, unsaid: u64) -> String {
+    format!(
+        "DLSS evidence: now, after {unsaid} change{} not said: {}; this frame: jitter {:.4},{:.4} px passed, reset {}",
+        if unsaid == 1 { "" } else { "s" },
+        now.describe(),
+        frame.jitter_passed[0],
+        frame.jitter_passed[1],
+        frame.reset,
+    )
+}
+
+/// Resets said one by one; past them counted (the report's line).
+const RESET_LINES: u64 = 16;
+
+/// The line for the title's `k`-th history reset, at `evaluation`.
+pub(crate) fn reset_line(k: u64, evaluation: u64) -> Option<String> {
+    match k {
+        k if k <= RESET_LINES => {
+            Some(format!("DLSS evidence: the title asked a history reset at evaluation {evaluation}, its reset {k}"))
+        }
+        k if k == RESET_LINES + 1 => Some(format!(
+            "DLSS evidence: more than {RESET_LINES} history resets; counted only from here on (the upscaler report's \
+             resets)"
+        )),
+        _ => None,
+    }
+}
+
+/// The last [`Fed`] seen, the change lines' budget, and the resets passed.
 static LAST: Mutex<Option<Fed>> = Mutex::new(None);
-static LINES: AtomicU64 = AtomicU64::new(0);
+static BUDGET: Mutex<Budget> = Mutex::new(Budget::new());
+static RESETS: AtomicU64 = AtomicU64::new(0);
 
 /// The line for an evaluation fed `now` after `before`: none if nothing
 /// changed.
@@ -253,19 +323,26 @@ pub(crate) fn line(before: Option<&Fed>, now: &Fed, frame: &ThisFrame) -> Option
 }
 
 /// A DLSS evaluation, fed `now`: said at the first, and when something
-/// changed (the first [`CHANGE_LINES`] times); and the jitter's check.
+/// changed ([`Budget`]); a reset passed ([`reset_line`]); and the jitter's
+/// check.
 pub(crate) fn evaluated(now: Fed, frame: ThisFrame) {
+    let evaluation = EVALUATIONS.load(Relaxed);
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(said) = line(last.as_ref(), &now, &frame) {
-            let n = LINES.fetch_add(1, Relaxed);
-            if n <= CHANGE_LINES {
-                tracing::info!("{said}");
-            } else if n == CHANGE_LINES + 1 {
-                tracing::info!("DLSS evidence: more changes than {CHANGE_LINES}; not said from here on");
-            }
+        let said = line(last.as_ref(), &now, &frame);
+        let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        match (budget.take(evaluation, said.is_some()), said) {
+            (Some(0), Some(said)) => tracing::info!("{said}"),
+            (Some(unsaid), Some(said)) => tracing::info!("{said} ({unsaid} changes before it not said)"),
+            (Some(unsaid), None) => tracing::info!("{}", settled_line(&now, &frame, unsaid)),
+            (None, _) => {}
         }
         *last = Some(now);
+    }
+    if frame.reset
+        && let Some(said) = reset_line(RESETS.fetch_add(1, Relaxed) + 1, evaluation)
+    {
+        tracing::info!("{said}");
     }
     jitter_seen(frame.jitter_title);
 }
@@ -454,10 +531,20 @@ fn capture_wanted() -> Option<u64> {
     })
 }
 
-/// A DLSS evaluation is recorded: true at the one whose vectors are read.
+/// The capture was recorded (or tried with the resources found).
+static CAPTURED: AtomicBool = AtomicBool::new(false);
+
+/// A DLSS evaluation is recorded: true from the one whose vectors are read
+/// until a dispatch records the capture ([`capture_vectors`]), so a
+/// dispatch that records nothing does not spend it.
 pub(crate) fn capture_now() -> bool {
     let n = EVALUATIONS.fetch_add(1, Relaxed) + 1;
-    capture_wanted() == Some(n)
+    capture_due(capture_wanted(), n, CAPTURED.load(Relaxed))
+}
+
+/// Whether evaluation `n` reads the vectors, for the run's switch `at`.
+pub(crate) fn capture_due(at: Option<u64>, n: u64, captured: bool) -> bool {
+    !captured && at.is_some_and(|at| n >= at)
 }
 
 /// The previous evaluation's jitter, as the title gave it.
@@ -710,7 +797,8 @@ impl Drop for VectorRead {
     fn drop(&mut self) {
         let f = self.footprint.Footprint;
         let size = [self.render[0].min(f.Width) as usize, self.render[1].min(f.Height) as usize];
-        let len = f.RowPitch as usize * f.Height as usize;
+        // SAFETY: a live buffer of ours.
+        let len = unsafe { self.buffer.GetDesc() }.Width as usize;
         let mut data = std::ptr::null_mut();
         // SAFETY: a buffer of ours on the readback heap, the list that
         // wrote it no longer running; the slice spans its footprint.
@@ -719,7 +807,7 @@ impl Drop for VectorRead {
             tracing::warn!("DLSS evidence: the motion vectors read back could not be mapped");
             return;
         }
-        // SAFETY: the mapping spans the footprint's rows (`len`).
+        // SAFETY: the mapping spans the buffer (`len`, its width).
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
         let stats = &mut self.stats;
         let read = texels(bytes, f.Format.0, size, f.RowPitch as usize, |t| stats.add(t));
@@ -741,20 +829,23 @@ impl Drop for VectorRead {
     }
 }
 
-/// Records on `list`, before DLSS reads them, a copy of the title's motion
-/// vectors `vectors` into a readback buffer, summed up once the list has
-/// run ([`VectorRead`]). `scale` is the scale DLSS is given, `jitter` the
-/// title's jitter at the evaluation before and at this one.
+/// Records on `list`, before DLSS reads them and after `crate::dlss`'s
+/// `input` brought them up to date, a copy of the title's motion vectors
+/// `vectors` into a readback buffer, summed up once the list has run
+/// ([`VectorRead`]); then takes them back to the layout DLSS reads them
+/// in. `region` is the part of the texture the vectors cover (the render
+/// size, or the output size for vectors at display resolution), `scale`
+/// the scale DLSS is given, `jitter` the title's jitter at the evaluation
+/// before and at this one.
 pub(crate) fn capture_vectors(
     list: &crate::host::HostList,
     vectors: crate::object::This,
-    render: [u32; 2],
+    region: [u32; 2],
     scale: [f32; 2],
     jitter: (Option<[f32; 2]>, [f32; 2]),
     jittered_flag: bool,
 ) {
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Relaxed) {
+    if CAPTURED.swap(true, Relaxed) {
         return;
     }
     let evaluation = EVALUATIONS.load(Relaxed);
@@ -763,16 +854,21 @@ pub(crate) fn capture_vectors(
         return;
     };
     const COPY_SOURCE: u32 = 0x800;
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     crate::list::uses(list, vectors, COPY_SOURCE);
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     let made = crate::capture::read_back(&host.device, &list.list, texture);
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    // Back where `input` left them for DLSS.
+    crate::list::uses(list, vectors, NON_PIXEL_SHADER_RESOURCE);
     let Some((buffer, footprint)) = made else {
         tracing::warn!("DLSS evidence: no readback buffer for the motion vectors; not read");
         return;
     };
-    // Filled before the list runs: what the copy leaves is seen.
-    let len = footprint.Footprint.RowPitch as usize * footprint.Footprint.Height as usize;
+    // Filled before the list runs: what the copy leaves is seen. The
+    // buffer's width, not rows times pitch: its last row is not padded.
+    // SAFETY: a live buffer of ours.
+    let len = unsafe { buffer.GetDesc() }.Width as usize;
     let mut data = std::ptr::null_mut();
     // SAFETY: our buffer on the readback heap, not yet written by the GPU
     // (the list is still being recorded); the range is its footprint.
@@ -787,7 +883,7 @@ pub(crate) fn capture_vectors(
     list.hold(Box::new(VectorRead {
         buffer,
         footprint,
-        render,
+        render: region,
         stats: MvStats::new(scale, delta),
         jittered_flag,
         evaluation,
@@ -866,6 +962,50 @@ mod tests {
     }
 
     #[test]
+    fn a_value_that_is_not_a_number_is_no_change() {
+        // Read raw from title memory: NaN never equals itself.
+        let mut a = fed();
+        a.mip_bias = Some(f32::NAN);
+        a.sharpen = f32::NAN;
+        assert_eq!(line(Some(&a), &a, &FRAME), None);
+        let mut b = a;
+        b.mip_bias = Some(-1.0);
+        assert_eq!(b.changed(&a), ["mip bias"]);
+    }
+
+    #[test]
+    fn changes_past_the_budget_are_said_spaced_out_and_counted() {
+        let mut b = Budget::new();
+        for n in 0..CHANGE_LINES {
+            assert_eq!(b.take(n, true), Some(0), "{n}");
+        }
+        // A render size that moves every frame: the rest wait their turn.
+        for n in CHANGE_LINES..CHANGE_LINES + 10 {
+            assert_eq!(b.take(n, true), None);
+        }
+        let next = CHANGE_LINES - 1 + SPACING;
+        assert_eq!(b.take(next - 1, true), None);
+        assert_eq!(b.take(next, true), Some(11), "said, with the 11 not said before it");
+        // Changes that stop: the state they left is said once, later.
+        assert_eq!(b.take(next + 1, true), None);
+        assert_eq!(b.take(next + 2, false), None);
+        assert_eq!(b.take(next + SPACING, false), Some(1));
+        assert_eq!(b.take(next + 3 * SPACING, false), None, "nothing left to say");
+        let settled = settled_line(&fed(), &FRAME, 1);
+        assert!(settled.starts_with("DLSS evidence: now, after 1 change not said: render 1712x960"), "{settled}");
+    }
+
+    #[test]
+    fn the_first_resets_are_said_then_counted() {
+        for k in 1..=RESET_LINES {
+            let said = reset_line(k, 100 + k).unwrap();
+            assert_eq!(said, format!("DLSS evidence: the title asked a history reset at evaluation {}, its reset {k}", 100 + k));
+        }
+        assert!(reset_line(RESET_LINES + 1, 999).unwrap().contains("counted only"));
+        assert_eq!(reset_line(RESET_LINES + 2, 1000), None);
+    }
+
+    #[test]
     fn the_exposure_source_is_the_choice_dlss_makes() {
         // Every case against `crate::dlss::wants_auto_exposure`.
         for ffx_auto in [false, true] {
@@ -938,6 +1078,16 @@ mod tests {
         assert_eq!(capture_at(Some(" 1200 ")), Ok(Some(1200)));
         assert_eq!(capture_at(Some("1")), Ok(Some(1)));
         assert!(capture_at(Some("soon")).unwrap_err().starts_with("LARP_DLSS_CAPTURE_MV="));
+    }
+
+    #[test]
+    fn the_capture_waits_for_a_dispatch_that_records_it() {
+        assert!(!capture_due(None, 600, false));
+        assert!(!capture_due(Some(600), 599, false));
+        assert!(capture_due(Some(600), 600, false));
+        // The 600th recorded nothing: the next one reads them.
+        assert!(capture_due(Some(600), 601, false));
+        assert!(!capture_due(Some(600), 602, true));
     }
 
     #[test]
