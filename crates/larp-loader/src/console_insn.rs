@@ -719,7 +719,7 @@ fn query(at: u64) -> Option<MEMORY_BASIC_INFORMATION> {
 /// caching modifier aside; a guard page is not). Asks Windows only when the
 /// thread remembers no such region.
 #[cfg(windows)]
-fn writable_end(at: u64) -> Option<u64> {
+pub(crate) fn writable_end(at: u64) -> Option<u64> {
     let remembered = REGIONS.try_with(|r| {
         let mut regions = r.get();
         let end = regions.find(at);
