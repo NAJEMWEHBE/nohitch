@@ -910,6 +910,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+pub(crate) mod pack;
+pub(crate) mod played;
 mod blobs;
 mod created;
 pub(crate) mod host;
