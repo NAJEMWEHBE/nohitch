@@ -186,6 +186,10 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
 pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
+    // Only bytes that were checked are written.
+    if new.is_empty() || new.len() != expected.len() {
+        bail!("a patch of {} bytes over {} checked ones at {at:#x}", new.len(), expected.len());
+    }
     // SAFETY: the caller's mapped code.
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
     if found != expected {
@@ -213,4 +217,29 @@ pub fn after_stub(after: After) -> Result<usize> {
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detour::tests::Pages;
+
+    /// A replacement of another length than the bytes checked, or none, is
+    /// refused and nothing is written.
+    #[test]
+    fn patch_bytes_refuses_another_length() {
+        let pages = Pages::new(1);
+        let at = pages.0;
+        // SAFETY: our page.
+        unsafe { std::ptr::copy_nonoverlapping([1u8, 2, 3, 4].as_ptr(), at as *mut u8, 4) };
+        // SAFETY: our page, which nothing runs.
+        unsafe {
+            assert!(patch_bytes(at, &[1, 2], &[7, 8, 9]).is_err());
+            assert!(patch_bytes(at, &[1, 2, 3], &[7]).is_err());
+            assert!(patch_bytes(at, &[], &[]).is_err());
+            assert_eq!(std::slice::from_raw_parts(at as *const u8, 4), [1, 2, 3, 4]);
+            patch_bytes(at, &[1, 2], &[7, 8]).unwrap();
+            assert_eq!(std::slice::from_raw_parts(at as *const u8, 4), [7, 8, 3, 4]);
+        }
+    }
 }
