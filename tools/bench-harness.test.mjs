@@ -758,16 +758,20 @@ test('16. Both captures use one low estimator: 99 and 100 snapshot samples of on
 });
 
 test('17. Stalls seen only in sampled Runtime snapshots are reported but never decide the verdict', () => {
-  // 99 samples each, so the lows come from the Runtime and only the stall gate is in question.
-  const base = parseTelemetryContent(snapshotSeries(99), 'base.jsonl');
-  const cand = parseTelemetryContent(snapshotSeries(99, { stallAt: [40] }), 'cand.jsonl');
-  const report = compareCaptures(base, cand);
-  const stall = report.gates.find((g) => g.id === 'stallCount');
-  assert.equal(stall.candidate, 1);
-  assert.equal(stall.judged, false);
-  assert.match(stall.detail, /not judged/i);
-  assert.equal(report.verdict, 'PASS');
-  assert.match(formatMarkdownScorecard(report), /\| NOT JUDGED \|/);
+  // Under and over the 100-frame line: one sampled 80 ms frame decides neither the stall
+  // gate nor (through the sampled frame times) the low-FPS gates.
+  for (const count of [99, 120]) {
+    const base = parseTelemetryContent(snapshotSeries(count), 'base.jsonl');
+    const cand = parseTelemetryContent(snapshotSeries(count, { stallAt: [40] }), 'cand.jsonl');
+    const report = compareCaptures(base, cand);
+    const stall = report.gates.find((g) => g.id === 'stallCount');
+    assert.equal(stall.candidate, 1, String(count));
+    assert.equal(stall.judged, false);
+    assert.match(stall.detail, /not judged/i);
+    assert.equal(report.lows.candidate.source, 'runtime');
+    assert.equal(report.verdict, 'PASS', String(count));
+    assert.match(formatMarkdownScorecard(report), /\| NOT JUDGED \|/);
+  }
 
   // Complete frame captures still gate on stalls.
   const fullBase = parseTelemetryContent(buildJsonlCapture('nohitch.telemetry.v1', Array(200).fill(16.67)), 'b.jsonl');
@@ -816,6 +820,12 @@ test('19. --md-out never overwrites an input capture, under any spelling of its 
     const r2 = runHarnessCli(['--baseline', cap, '--candidate', other, '--md-out', other]);
     assert.equal(r2.status, 2);
     assert.equal(fs.readFileSync(other, 'utf8'), text);
+    // A hard link is another name for the same file (same device and inode).
+    const link = path.join(dir, 'link-to-run.jsonl');
+    fs.linkSync(cap, link);
+    const r3 = runHarnessCli(['--capture', cap, '--md-out', link]);
+    assert.equal(r3.status, 2, r3.stderr);
+    assert.equal(fs.readFileSync(cap, 'utf8'), text, 'capture untouched through its hard link');
     // A separate report path still works.
     const md = path.join(dir, 'score.md');
     assert.equal(runHarnessCli(['--capture', cap, '--md-out', md]).status, 0);

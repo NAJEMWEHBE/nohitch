@@ -768,16 +768,14 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
 
   // A 1% low needs at least 100 frames. A Runtime snapshot carries only its newest frame,
   // but also the Runtime's own lows over its whole window: those are judged instead.
-  // When both captures carry the Runtime's lows and either one is too short, both use the
-  // Runtime's figures, so 99 and 100 samples of one run are never judged by two estimators.
+  // When both captures carry the Runtime's lows, both use them at any sample count: snapshot
+  // frame times are samples, not every frame, and 99 and 100 samples of one run must never
+  // be judged by two estimators.
   const hasRuntimeLows = (parsed) => {
     const rs = parsed.runtimeSummary;
     return Boolean(rs && rs.low1Fps !== null && rs.low01Fps !== null);
   };
-  const bothRuntime =
-    hasRuntimeLows(baselineParsed) &&
-    hasRuntimeLows(candidateParsed) &&
-    (baseMetrics.frameCount < MIN_FRAMES_FOR_LOW1 || candMetrics.frameCount < MIN_FRAMES_FOR_LOW1);
+  const bothRuntime = hasRuntimeLows(baselineParsed) && hasRuntimeLows(candidateParsed);
   const lowsOf = (parsed, metrics) => {
     const rs = parsed.runtimeSummary;
     if (hasRuntimeLows(parsed) && (bothRuntime || metrics.frameCount < MIN_FRAMES_FOR_LOW1)) {
