@@ -7,7 +7,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Removed
 
-- Material copied from the title, against the clean-room rule in CONTRIBUTING.md and REVIEW.md rule 5: the title's own instruction words in the replaced-code table (each rule now holds only the words it changes; the water-surface vertex rule, which reorders the title's instructions, is gone), and 73 replacement shaders that were translations or decompiles of the title's programs (with their `.views`, `.interface` and shared include). 12 hand-written replacement shaders remain; the other programs run as the translator gives them.
 - Store add-ons can no longer be marked as owned: `LARP_OWNED` is gone and no add-on licence is ever valid offline. The game's own licence is unchanged.
 
 ## [1.1.0] - 2026-12-11
