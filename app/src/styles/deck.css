@@ -658,6 +658,159 @@ select {
   color: var(--kd-flag-red);
 }
 
+/* Performance overlay: settings beside a preview of the in-game panel */
+.kd-ov-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+@media (max-width: 1100px) {
+  .kd-ov-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kd-ov-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.kd-ov-items {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  margin: 0;
+  padding: 10px 12px 12px;
+  border: var(--kd-rule);
+}
+
+.kd-ov-items legend {
+  padding: 0 6px;
+}
+
+.kd-ov-items .kd-subtitle {
+  grid-column: 1 / -1;
+}
+
+.kd-ov-tick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--kd-t-label);
+  color: var(--kd-text-hi);
+  cursor: pointer;
+}
+
+.kd-ov-tick input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--kd-kerosene);
+}
+
+.kd-ov-keys {
+  padding-left: 10px;
+  border-left: 3px solid var(--kd-asphalt-600);
+  font-weight: 600;
+  color: var(--kd-text-hi);
+}
+
+.kd-ov-changed {
+  font-weight: 600;
+  color: var(--kd-kerosene);
+}
+
+.kd-ov-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kd-ov-screen {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  min-height: 220px;
+  overflow: hidden;
+  border: var(--kd-rule);
+  background:
+    linear-gradient(180deg, rgba(61, 139, 255, 0.06) 0%, rgba(11, 12, 13, 0) 55%),
+    linear-gradient(0deg, var(--kd-asphalt-700) 0%, var(--kd-asphalt-950) 60%);
+}
+
+.kd-ov-panel {
+  position: absolute;
+  padding: 6px 8px;
+  background-color: rgba(11, 12, 13, 0.55);
+  outline: 1px solid rgba(232, 234, 236, 0.18);
+  font-family: Consolas, 'Cascadia Mono', ui-monospace, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.kd-ov-screen[data-corner='top-left'] .kd-ov-panel {
+  top: 10px;
+  left: 10px;
+  transform-origin: top left;
+}
+
+.kd-ov-screen[data-corner='top-right'] .kd-ov-panel {
+  top: 10px;
+  right: 10px;
+  transform-origin: top right;
+}
+
+.kd-ov-screen[data-corner='bottom-left'] .kd-ov-panel {
+  bottom: 10px;
+  left: 10px;
+  transform-origin: bottom left;
+}
+
+.kd-ov-screen[data-corner='bottom-right'] .kd-ov-panel {
+  bottom: 10px;
+  right: 10px;
+  transform-origin: bottom right;
+}
+
+.kd-ov-line {
+  white-space: nowrap;
+  color: var(--kd-text-hi);
+}
+
+.kd-ov-label {
+  color: var(--kd-text-mid);
+}
+
+.kd-ov-line.is-good .kd-ov-value {
+  color: var(--kd-flag-green);
+}
+
+.kd-ov-line.is-warn .kd-ov-value {
+  color: var(--kd-kerosene);
+}
+
+.kd-ov-line.is-bad .kd-ov-value {
+  color: var(--kd-flag-red);
+}
+
+.kd-ov-graph {
+  display: block;
+  color: var(--kd-text-mid);
+}
+
+.kd-ov-off {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--kd-text-low);
+  font-size: var(--kd-t-label);
+}
+
 /* Quick Guide onboarding modal & full-page deck panel */
 .qg-modal-backdrop {
   position: fixed;

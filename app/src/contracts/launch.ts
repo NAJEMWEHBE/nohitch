@@ -1,3 +1,4 @@
+import type { OverlayChoice } from './overlay';
 import type { TuningProfile } from './telemetry';
 
 /**
@@ -114,6 +115,8 @@ export interface RuntimeLaunchSettings {
   presentMode?: string;
   subrenderWorkers?: number;
   dredAlwaysOn?: boolean;
+  /** The in-game performance overlay; the backend sends LARP_OVERLAY* (contracts/overlay.ts). */
+  overlay?: OverlayChoice;
 }
 
 export interface RuntimeLaunchRequest {
@@ -157,10 +160,12 @@ export function validateTitleExePath(path: string): string | null {
 export function launchSettingsFor(
   profile: TuningProfile,
   telemetry: boolean,
-  overrides: Record<string, string> = {}
+  overrides: Record<string, string> = {},
+  overlay?: OverlayChoice
 ): RuntimeLaunchSettings {
   const quality = overrides['upscaler-quality'] ?? UPSCALER_QUALITY_DEFAULT;
   return {
+    ...(overlay ? { overlay } : {}),
     telemetry,
     pipelineWorkers: profile.compileWorkersCap,
     targetFps: profile.targetFps,
@@ -177,11 +182,12 @@ export function buildRuntimeLaunchRequest(
   profile: TuningProfile,
   titleExe: string,
   telemetry: boolean,
-  overrides: Record<string, string> = {}
+  overrides: Record<string, string> = {},
+  overlay?: OverlayChoice
 ): RuntimeLaunchRequest {
   const problem = validateTitleExePath(titleExe);
   if (problem) throw new Error(problem);
-  return { titleExe: titleExe.trim(), settings: launchSettingsFor(profile, telemetry, overrides) };
+  return { titleExe: titleExe.trim(), settings: launchSettingsFor(profile, telemetry, overrides, overlay) };
 }
 
 const UPSCALER_SCALES: Record<string, string> = {
