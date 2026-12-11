@@ -4,9 +4,9 @@ Every performance optimization, shader fix, graphics correction, or stability pa
 
 ## Considered Options
 
-- **Bulk-porting all 133 upstream fork commits in one merge:** Re-introduces untested regressions (such as audio crackling, placed-mip residency faults, and frame-pacing stutters seen in downstream fork releases) and defeats the purpose of a clean root.
+- **Bulk-porting all upstream fork commits in one merge (quoted as 133; not measured):** Re-introduces untested regressions (such as audio crackling, placed-mip residency faults, and frame-pacing stutters seen in downstream fork releases) and defeats the purpose of a clean root.
 - **Ad-hoc manual patching without benchmarks:** Risks adding CPU complexity or shader hacks that look faster on paper while hurting 1% lows or breaking specific scenes.
-- **Strict Clean-Room Win gate (Chosen):** Guarantees that every single change to `crates/*` and `shaders/replace/*` is understood, isolated, test-covered, and measurably superior.
+- **Strict Clean-Room Win gate (Chosen):** Requires that every change to `crates/*` and `shaders/replace/*` is understood, isolated, test-covered, reviewed, and backed by a measured before/after benchmark or an invariant proof.
 
 ## Consequences
 

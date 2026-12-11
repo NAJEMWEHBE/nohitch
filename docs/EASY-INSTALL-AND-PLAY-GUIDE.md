@@ -56,10 +56,12 @@ Not sure what GPU you have? Press **Detect my hardware** in the Control Deck: it
 
 | Your GPU | Choose this vendor | Runtime upscaler options |
 |---|---|---|
-| **NVIDIA RTX 20 / 30 series** | NVIDIA RTX | DLSS or FSR. FSR frame generation works on any card; DLSS Frame Gen needs RTX 40/50. |
-| **NVIDIA RTX 40 / 50 series** | NVIDIA RTX | DLSS or FSR, plus DLSS or FSR frame generation (DLSS Frame Gen needs HAGS on). |
-| **AMD Radeon RX 6000 / 7000 / 9000** | AMD Radeon RDNA | FSR and FSR frame generation. Untested on AMD hardware. |
-| **Intel Arc A / B series** | Intel Arc | FSR or the title's own upscaler, and FSR frame generation. There is no XeSS. Untested on Arc. |
+| **NVIDIA RTX 20 / 30 series** | NVIDIA RTX | DLSS or FSR. DLSS Frame Gen needs RTX 40/50. FSR frame generation: **Not wired yet** in the Deck. |
+| **NVIDIA RTX 40 / 50 series** | NVIDIA RTX | DLSS or FSR, plus DLSS frame generation (needs HAGS on). FSR frame generation: **Not wired yet** in the Deck. |
+| **AMD Radeon RX 6000 / 7000 / 9000** | AMD Radeon RDNA | FSR. FSR frame generation: **Not wired yet** in the Deck. Untested on AMD hardware. |
+| **Intel Arc A / B series** | Intel Arc | FSR or the title's own upscaler. FSR frame generation: **Not wired yet** in the Deck. There is no XeSS. Untested on Arc. |
+
+> **Where these come from:** the upscaler choices are the Runtime's own list (`off`, `dlss`, `fsr` in `crates/larp-game/src/settings.rs`; there is no XeSS entry). The Runtime also takes FSR frame generation (`LARP_FRAME_GENERATOR=fsr`), but the Control Deck only ever sends `dlss` for it, so from the Deck it is **Not wired yet**. None of these options has been measured with a game.
 
 > **What is sent:** at launch the Control Deck sends up to seven settings: compile workers, target FPS, the upscaler (off, DLSS or FSR), its quality and DLSS frame generation (both only with DLSS or FSR on), sub-render workers, and DRED (only when Always On). Present mode and VRR are not sent (**Not wired yet**). Your settings are saved and come back when the Deck reopens.
 
@@ -75,8 +77,8 @@ Not sure what GPU you have? Press **Detect my hardware** in the Control Deck: it
 You can pick the **Low-Commit Safe Compile** profile.
 
 - It sends a lower compile-worker cap (4) to the Runtime at launch.
-- The Runtime also limits compiles on its own: one at a time per free GiB of Windows commit above 2 GiB.
-- The first load may take longer.
+- The Runtime also limits compiles on its own: one compile at once for each whole GiB of free Windows commit above 2 GiB, and always at least one (`effective_compile_slots` in `crates/larp-gpu/src/pipeline/make.rs`).
+- The first load may take longer. How much longer has not been measured.
 
 ---
 
