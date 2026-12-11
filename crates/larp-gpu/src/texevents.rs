@@ -180,6 +180,16 @@ impl Shape {
         self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
     }
 
+    /// How far from its start the levels it shows reach (as [`Shape::meets`]
+    /// takes them).
+    fn reach(&self) -> u64 {
+        if self.runs.len() > 1 {
+            self.runs.iter().map(|&(at, len)| at + len).max().unwrap_or(0)
+        } else {
+            self.len.max(1)
+        }
+    }
+
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
     fn meets(&self, start: u64, from: u64, to: u64) -> bool {
         if self.runs.len() > 1 {
@@ -708,6 +718,10 @@ struct Entry {
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
+    /// The largest reach of an entry ever put in `entries`, from its start
+    /// ([`Shape::reach`]): how far before a write [`Registry::meeting`]
+    /// looks.
+    widest: u64,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
@@ -781,8 +795,34 @@ impl Registry {
 
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        meeting_of(&self.entries, self.widest, start, end, |a, e| e.shape.meets(a, start, end))
+    }
+}
+
+/// The starts of the entries of `entries` whose range meets `[start, end)`
+/// (`meets`, for those that start before it): entries may overlap, so every
+/// one that starts less than `widest` (the largest reach of any entry from
+/// its start) before `start` is asked, not only the nearest.
+fn meeting_of<E>(entries: &BTreeMap<u64, E>, widest: u64, start: u64, end: u64, meets: impl Fn(u64, &E) -> bool) -> Vec<u64> {
+    let before = entries.range(start.saturating_sub(widest)..start).filter(|(a, e)| meets(**a, e)).map(|(a, _)| *a);
+    before.chain(entries.range(start..end).map(|(a, _)| *a)).collect()
+}
+
+#[cfg(test)]
+mod meeting_tests {
+    use super::meeting_of;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_wide_entry_holding_a_smaller_one_is_found() {
+        // A at 0x0 is 64 KiB; B at 0x1000 is 256 bytes, inside A.
+        let entries: BTreeMap<u64, u64> = [(0x0, 0x1_0000), (0x1000, 0x100)].into();
+        let meets = |from: u64, to: u64| move |a: u64, len: &u64| a < to && a + len > from;
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x8000, 0x8100, meets(0x8000, 0x8100)), vec![0x0]);
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x1080, 0x1090, meets(0x1080, 0x1090)), vec![0x0, 0x1000]);
+        // Past both, and an entry starting in the range.
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x2_0000, 0x2_0010, meets(0x2_0000, 0x2_0010)), Vec::<u64>::new());
+        assert_eq!(meeting_of(&entries, 0x1_0000, 0x800, 0x1001, meets(0x800, 0x1001)), vec![0x0, 0x1000]);
     }
 }
 
@@ -1376,6 +1416,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            r.widest = r.widest.max(shape.reach());
             let replaced = r.entries.insert(
                 address,
                 Entry {
@@ -2539,6 +2580,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        r.widest = r.widest.max(entry.shape.reach());
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
         }
