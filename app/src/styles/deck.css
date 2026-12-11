@@ -1268,6 +1268,51 @@ select {
   cursor: not-allowed;
 }
 
+/* Shader pre-compile: the control beside the cache clear, and the quiet Compact Play strip */
+.kd-cache-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 24px 40px;
+}
+
+.kd-prewarm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 260px;
+  max-width: 420px;
+}
+
+.kd-prewarm-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.kd-prewarm-percent {
+  font-size: var(--kd-t-label);
+  font-weight: 600;
+  color: var(--kd-kerosene);
+  font-variant-numeric: tabular-nums;
+}
+
+.kd-prewarm .kd-subtitle {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.kd-prewarm-strip {
+  padding: 12px 16px;
+  border: var(--kd-rule);
+  background-color: var(--kd-asphalt-800);
+}
+
+.kd-prewarm-strip .kd-prewarm {
+  max-width: none;
+}
+
 /* Quick Guide 2D SVG animations */
 @keyframes qgFolderGlide {
   0%, 15% {

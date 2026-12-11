@@ -27,8 +27,13 @@ import {
   stopRuntime,
   getNvidiaFrameGenStatus,
   getNvidiaFrameGenFiles,
+  getPrewarmStatus,
+  startPrewarm,
+  stopPrewarm,
   type HostProbeReport,
 } from './services/tauriBridge';
+import { shouldShowCompactPrewarm, type PrewarmStatus } from './contracts/prewarm';
+import { PrewarmControl } from './components/PrewarmControl';
 import {
   barWidthPercent,
   describeCommit,
@@ -469,6 +474,58 @@ export function App() {
           : 'var(--kd-text-mid)';
 
   const runtimeRunning = runtimeStatus?.running === true;
+
+  // Shader pre-compile: read on startup and when the game stops, polled while a run is active.
+  const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
+  const [prewarmError, setPrewarmError] = useState<string | null>(null);
+  const prewarmReadInFlight = useRef(false);
+  // Bumped by Start and Stop: a read that began before one of them is older than its answer and is dropped.
+  const prewarmEpoch = useRef(0);
+  const refreshPrewarm = useCallback(() => {
+    if (prewarmReadInFlight.current) return;
+    prewarmReadInFlight.current = true;
+    const epoch = prewarmEpoch.current;
+    void getPrewarmStatus()
+      .then((st) => {
+        if (st && epoch === prewarmEpoch.current) setPrewarmStatus(st);
+      })
+      .finally(() => {
+        prewarmReadInFlight.current = false;
+      });
+  }, []);
+  useEffect(() => {
+    refreshPrewarm();
+  }, [refreshPrewarm]);
+  const wasRuntimeRunningRef = useRef(false);
+  useEffect(() => {
+    if (wasRuntimeRunningRef.current && !runtimeRunning) refreshPrewarm();
+    wasRuntimeRunningRef.current = runtimeRunning;
+  }, [runtimeRunning, refreshPrewarm]);
+  const prewarmActive = prewarmStatus?.state === 'running' || prewarmStatus?.state === 'stopping';
+  useEffect(() => {
+    if (!prewarmActive) return;
+    const id = window.setInterval(refreshPrewarm, 500);
+    return () => window.clearInterval(id);
+  }, [prewarmActive, refreshPrewarm]);
+
+  const handleStartPrewarm = async () => {
+    setPrewarmError(null);
+    prewarmEpoch.current += 1;
+    try {
+      const st = await startPrewarm(activeProfile.compileWorkersCap, activeProfile.commitReserveGb);
+      prewarmEpoch.current += 1;
+      setPrewarmStatus(st);
+    } catch (err) {
+      setPrewarmError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const handleStopPrewarm = async () => {
+    prewarmEpoch.current += 1;
+    const st = await stopPrewarm();
+    prewarmEpoch.current += 1;
+    if (st) setPrewarmStatus(st);
+    else refreshPrewarm();
+  };
 
   const rememberTitleExe = (path: string) => {
     setTitleExe(path);
@@ -943,6 +1000,20 @@ export function App() {
               onOpenAll={() => setActiveTab('profiles')}
             />
 
+            {shouldShowCompactPrewarm(prewarmStatus) && (
+              <div className="kd-prewarm-strip">
+                <PrewarmControl
+                  variant="compact"
+                  status={prewarmStatus}
+                  gameRunning={runtimeRunning}
+                  desktop={isLiveDesktop}
+                  onStart={() => void handleStartPrewarm()}
+                  onStop={() => void handleStopPrewarm()}
+                  error={prewarmError}
+                />
+              </div>
+            )}
+
             <div className="kd-bay">
               <div className="kd-panel">
                 <div className="kd-panel-head">
@@ -1250,6 +1321,12 @@ export function App() {
               onApply={(result) => applyAutoDetectResult(result)}
             />
             <ProfilesPanel
+              prewarmStatus={prewarmStatus}
+              gameRunning={runtimeRunning}
+              onStartPrewarm={() => void handleStartPrewarm()}
+              onStopPrewarm={() => void handleStopPrewarm()}
+              onRefreshPrewarm={refreshPrewarm}
+              prewarmError={prewarmError}
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
