@@ -368,6 +368,10 @@ export interface OverlayPanelFigures {
   shaders?: readonly [left: number, perSecond: number];
   /** Frame generation: the generator's name, the rate shown and the multiple. */
   generation?: readonly [name: string, shown: number, multiple: number];
+  /** The submitting thread's preparing and waiting for the card, milliseconds a frame (hud.rs `Figures::cpu`). */
+  cpu?: readonly [prep: number, wait: number];
+  /** Top-3 frame-timeline buckets sub-row under CPU when timeline instrumentation is on (hud.rs `Figures::cpu_top3`). */
+  cpuTop3?: string;
   /** The level whose name shows (a change in the last second). */
   flash?: OverlayLevel;
   /** The other items' values as the Runtime writes them (CPU, GPU, ...), and a row under one (the upscaler's sizes). */
@@ -480,10 +484,15 @@ export function overlayPanel(level: OverlayLevel, custom: readonly OverlayItemId
       if (f.shaders) pushItem(rows, columns, id, `${f.shaders[0]} left · ${f.shaders[1].toFixed(0)}/s`, 'warn');
     } else if (id === 'graph') {
       rows.push({ band: 'graph', item: id, spans: [] });
+    } else if (id === 'cpu' && !f.values?.cpu) {
+      const value = f.cpu ? `prep ${f.cpu[0].toFixed(1)} · wait ${f.cpu[1].toFixed(1)} ms` : '-';
+      pushItem(rows, columns, id, value, f.cpu ? 'plain' : 'dim');
+      if (f.cpuTop3) rows.push({ band: 'plain', spans: [rightSpan(columns, f.cpuTop3, 'text')] });
     } else {
       const v = f.values?.[id] ?? { value: '-', tone: 'dim' as const };
       pushItem(rows, columns, id, v.value, v.tone);
-      if (v.sub) rows.push({ band: 'plain', spans: [rightSpan(columns, v.sub, 'text')] });
+      const sub = v.sub ?? (id === 'cpu' ? f.cpuTop3 : undefined);
+      if (sub) rows.push({ band: 'plain', spans: [rightSpan(columns, sub, 'text')] });
     }
   }
   return fitPanel(rows, columns);
@@ -506,6 +515,8 @@ export interface OverlayPreviewOptions {
   upscaler?: 'dlss' | 'fsr' | 'off';
   /** The render scale the launch sends (`LARP_UPSCALER_SCALE`). Default: 2/3 (quality). */
   upscalerScale?: number;
+  /** Whether frame-timeline instrumentation is on (`LARP_FRAME_TIMELINE=1` or `LARP_CARD_TIMES=1`), adding the top-3 CPU sub-row. */
+  frameTimeline?: boolean;
 }
 
 /** The preview's options from a launch's variables (`planRuntimeEnv(...).set`). */
@@ -518,6 +529,11 @@ export function overlayPreviewOptions(set: ReadonlyArray<readonly [string, strin
   if (sent.has('LARP_UPSCALER_SCALE') && scale > 0 && scale <= 1) options.upscalerScale = scale;
   const generator = sent.has('LARP_FRAME_GENERATION') ? sent.get('LARP_FRAME_GENERATOR') : undefined;
   options.frameGen = generator === 'dlss' || generator === 'fsr' ? generator : false;
+  const flagOn = (k: string) => {
+    const v = sent.get(k);
+    return v !== undefined && v !== '' && v !== '0';
+  };
+  if (flagOn('LARP_FRAME_TIMELINE') || flagOn('LARP_CARD_TIMES')) options.frameTimeline = true;
   return options;
 }
 
@@ -554,13 +570,16 @@ function previewUpscaler(upscaler: 'dlss' | 'fsr', scale: number): { value: stri
 export function overlayPreviewLines(
   choice: OverlayChoice,
   targetFps: number,
-  { frameGen = false, upscaler = 'dlss', upscalerScale = 2 / 3 }: OverlayPreviewOptions = {}
+  { frameGen = false, upscaler = 'dlss', upscalerScale = 2 / 3, frameTimeline = false }: OverlayPreviewOptions = {}
 ): OverlayLine[] {
   const fps = targetFps;
   const frameMs = 1000 / targetFps;
   const low = Math.round(fps * 0.88);
   const ids = overlayItemsFor(choice);
   const upscaling = upscaler === 'off' ? null : previewUpscaler(upscaler, upscalerScale);
+  const cpuTop3 = frameTimeline
+    ? `sub ${(frameMs * 0.25).toFixed(1)} · rec ${(frameMs * 0.17).toFixed(1)} · xlat ${(frameMs * 0.08).toFixed(1)}`
+    : undefined;
   const sample: Record<OverlayItemId, string> = {
     fps: fpsLineValue(fps, frameGen !== false && !ids.includes('framegen')),
     frametime: `${frameMs.toFixed(1)} ms`,
@@ -593,6 +612,7 @@ export function overlayPreviewLines(
       label: item.label,
       value: sample[id],
       tone: tone[id] ?? 'plain',
+      ...(id === 'cpu' && cpuTop3 ? { sub: cpuTop3 } : {}),
       ...(id === 'upscaler' && upscaling ? { sub: upscaling.sub } : {}),
       ...(item.onlyWhile ? { onlyWhile: true as const } : {}),
     };
