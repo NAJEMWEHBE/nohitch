@@ -1,6 +1,6 @@
 # NoHitch
 
-NoHitch is an independent open-source Windows/RTX compatibility runtime and desktop control deck that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
+NoHitch is an independent open-source Windows/RTX compatibility runtime and desktop control deck that aims to run console titles on Windows hardware while exposing live telemetry, safe tuning, and diagnostics. No game has been run through it yet, so how smoothly titles run is not measured.
 
 ## Language
 
@@ -59,7 +59,7 @@ A compact, lock-free snapshot emitted by the **Runtime** containing live frameti
 _Avoid_: Metrics dump, perf log, stats blob
 
 **Upscaler Mode**:
-The active spatial/temporal reconstruction and frame-generation pipeline (native, DLSS Super Resolution, DLSS Ray Reconstruction, DLSS Frame Generation, FSR, or XeSS) configured in a **Tuning Profile**.
+The upscaler answering the title's, as a **Tuning Profile** sets it: `off` (the title's own), `dlss` (NVIDIA DLSS) or `fsr` (AMD FSR), with optional DLSS or FSR frame generation. The Runtime has no XeSS.
 _Avoid_: AA mode, scaler, AI frames
 
 **Stall Diagnostic**:
