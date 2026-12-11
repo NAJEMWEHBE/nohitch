@@ -12,6 +12,7 @@ import {
 import type { LaunchSettingId, SettingsState } from '../contracts/settingOrigins';
 import type { ApplyResult } from '../contracts/setupSheet';
 import type { HardwareVendor, PreflightCheck } from '../contracts/telemetry';
+import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
 import type { HostProbeReport } from '../services/tauriBridge';
 import { QuickGuideIllustration } from './QuickGuideIllustrations';
 
@@ -34,6 +35,8 @@ export interface QuickGuidePanelProps {
   onApplyAutoDetect: (result: ApplyResult, probe: HostProbeReport | null) => void;
   onPickTitle: () => Promise<string | null>;
   onRunPreflight: () => Promise<HostProbeReport | null>;
+  /** Whether NVIDIA's files are in place; without them RTX cards are recommended FSR. */
+  nvidiaStatus?: () => Promise<NvidiaFilesStatus | null>;
   onOpenPreflightTab: () => void;
   onOpenAllSettingsTab: () => void;
   onOpenCompactPlay: () => void;
@@ -595,6 +598,7 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
   const [preflightRunning, setPreflightRunning] = useState(false);
   const [preflightFeedback, setPreflightFeedback] = useState<PreflightFeedbackState>('none');
   const [fixesOpen, setFixesOpen] = useState(false);
+  const [nvidiaFiles, setNvidiaFiles] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const onDismissRef = useRef(props.onDismiss);
   onDismissRef.current = props.onDismiss;
@@ -621,15 +625,33 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
     () => (activeProbe ? formatHardwareSnapshot(activeProbe) : null),
     [activeProbe]
   );
+  // NVIDIA's files decide DLSS or FSR on RTX cards: read whenever the probe changes.
+  useEffect(() => {
+    if (!props.nvidiaStatus) return;
+    let live = true;
+    props
+      .nvidiaStatus()
+      .then((status) => {
+        if (live) setNvidiaFiles(status?.ready === true);
+      })
+      .catch(() => {
+        if (live) setNvidiaFiles(false);
+      });
+    return () => {
+      live = false;
+    };
+  }, [activeProbe, props.nvidiaStatus]);
+
   const recommendation = useMemo(
     () =>
       computeQuickGuideRecommendation(
         activeProbe,
         props.currentSettings,
         props.touchedSettings,
-        props.hardwareTier
+        props.hardwareTier,
+        nvidiaFiles
       ),
-    [activeProbe, props.currentSettings, props.touchedSettings, props.hardwareTier]
+    [activeProbe, props.currentSettings, props.touchedSettings, props.hardwareTier, nvidiaFiles]
   );
 
   const runLiveProbe = async (origin: 'folder' | 'gpu') => {

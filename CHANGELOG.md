@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Frame generation runs for users, both ways ([ADR 0006](docs/adr/0006-frame-generation-runtimes.md)):
+  - **FSR frame generation (2x) on every DirectX 12 GPU.** The release zip now ships AMD's FidelityFX runtime (FidelityFX SDK 2.4.0, MIT licence in `licenses/FidelityFX-LICENSE.md`) in `fidelityfx\` beside `nohitch-runtime.exe`, and the Control Deck sends it as `LARP_FSR_PATH`. Before, nothing set `LARP_FSR_PATH`, so FSR upscaling and FSR frame generation never loaded. `tools/package-nohitch.ps1` takes `-FidelityFxDir` and refuses to package without the three x64 DLLs and their licence; the release workflow fetches them from AMD's repository at a pinned commit and checks each file's SHA-256.
+  - **DLSS frame generation on NVIDIA RTX 40 and 50 cards, on your click.** NVIDIA's files cannot ship in this GPL release. Auto-Detect offers **Get NVIDIA frame generation files**: it shows the size (276 MB), the source and NVIDIA's licence first, then downloads NVIDIA's official Streamline 2.14.16 release, checks its pinned SHA-256 and puts the files in `streamline\` in the Deck's state folder. The Deck sends that folder as `LARP_STREAMLINE_DIR` and `LARP_DLSS_PATH`. On RTX 20 and 30 cards the same download is offered as **Get NVIDIA DLSS upscaler files**, and says plainly that it brings the DLSS upscaler only.
+  - **Auto-Detect picks the upscaler and the generator:** the DLSS upscaler on RTX cards once NVIDIA's files are present (the DLSS model is one of them), FSR's until then, so frame generation always has an upscaler that runs; DLSS frame generation on RTX 40 and 50 cards once NVIDIA's files are present, FSR frame generation on every other card (and on RTX cards without the files) when the display leaves enough room. Frame generation stays off at native resolution and for quality-first profiles, since the Runtime needs upscaling on.
+  - Profiles gain an **FSR Frame Gen** present mode beside **DLSS Frame Gen**, and the Deck sends `LARP_FRAME_GENERATOR=fsr` or `dlss` to match (it only ever sent `dlss` before). If DLSS is picked and NVIDIA's files are missing, the launch sends FSR for the upscaler and the generator and says why; if AMD's `fidelityfx\` folder is missing too, the warning says nothing will upscale or generate frames. The **Sent to the Runtime** list names the three new variables.
+
 ### Fixed
 
 - DLSS now uses NVIDIA's default preset for each mode: K at DLAA, Quality and Balanced, M at Performance, L at Ultra Performance. Before, it asked for preset M (NVIDIA's Performance model) in every mode, so the default Quality setting ran the Performance model. `LARP_DLSS_PRESET` still forces one preset for every mode; `LARP_DLSS_PRESET=M` gives the old picture. Whether this changes the stair-stepped lit edges reported with DLSS is not measured yet (no game run behind this change).
