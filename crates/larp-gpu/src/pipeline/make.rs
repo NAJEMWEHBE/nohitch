@@ -724,6 +724,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() && !p.promote_prehydrated() {
+        let _ft = crate::frametime::enter(crate::frametime::Bucket::PipelineWait);
         let stood = Instant::now();
         start(p, REQUESTED);
         if p.made.get().is_none() && !p.promote_prehydrated() {
