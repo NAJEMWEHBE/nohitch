@@ -175,6 +175,47 @@ test('-Mode all -DryRun -Json plans all four built-in CLI tools in order', () =>
   assert.equal(data.summary.dryRun, 4);
 });
 
+test('Default state dir is the one the Runtime and Deck read: NOHITCH_STATE_DIR, else %LOCALAPPDATA%\\NoHitch', () => {
+  const lad = ['X:', 'Profile', 'AppData', 'Local'].join(path.sep);
+  const custom = ['X:', 'Tuning', 'nohitch-state'].join(path.sep);
+  const appRoot = ['X:', 'PortableApps', 'NoHitch'].join(path.sep);
+
+  const byLad = runLauncherJson(['-Mode', 'diag', '-AppRoot', appRoot, '-DryRun'], {
+    LOCALAPPDATA: lad,
+    NOHITCH_STATE_DIR: ''
+  });
+  assert.equal(byLad.status, 0);
+  assert.equal(byLad.data.stateDir, path.join(lad, 'NoHitch'));
+  assert.notEqual(byLad.data.stateDir, path.join(appRoot, 'state'));
+
+  const byEnv = runLauncherJson(['-Mode', 'diag', '-AppRoot', appRoot, '-DryRun'], {
+    LOCALAPPDATA: lad,
+    NOHITCH_STATE_DIR: custom
+  });
+  assert.equal(byEnv.data.stateDir, custom);
+
+  // The legacy variable is not read: the Runtime never writes there.
+  const legacy = runLauncherJson(['-Mode', 'diag', '-AppRoot', appRoot, '-DryRun'], {
+    LOCALAPPDATA: lad,
+    NOHITCH_STATE_DIR: '',
+    KEROSENE_STATE_DIR: custom
+  });
+  assert.equal(legacy.data.stateDir, path.join(lad, 'NoHitch'));
+
+  // -StateDir still wins.
+  const explicit = ['X:', 'Elsewhere', 'state'].join(path.sep);
+  const byFlag = runLauncherJson(['-Mode', 'diag', '-AppRoot', appRoot, '-StateDir', explicit, '-DryRun'], {
+    NOHITCH_STATE_DIR: custom
+  });
+  assert.equal(byFlag.data.stateDir, explicit);
+});
+
+test('Launcher help and docs no longer point the state dir at <AppRoot>\\state', () => {
+  const source = fs.readFileSync(SCRIPT_PATH, 'ascii');
+  assert.doesNotMatch(source, /Defaults to <AppRoot>\\state/);
+  assert.doesNotMatch(source, /Combine\(\$resolvedAppRoot, 'state'\)/);
+});
+
 test('Portable folder safety warns on synthetic OneDrive and Program Files paths and passes on safe paths', () => {
   const safeRoot = ['X:', 'PortableApps', 'NoHitch'].join(path.sep);
   const safeState = ['X:', 'PortableApps', 'NoHitch', 'state'].join(path.sep);

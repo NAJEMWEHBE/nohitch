@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DISK_BLOCK_GIB, DISK_WARN_GIB } from './runtime-contract.mjs';
 
 export const TOOL_NAME = 'nohitch-preflight';
 export const TOOL_VERSION = '1.0.0';
@@ -28,8 +29,8 @@ const RAM_BLOCK_BYTES = 8 * GiB;
 const RAM_FREE_HEADROOM_WARN_BYTES = 2 * GiB;
 const CPU_PASS_CORES = 6;
 const CPU_BLOCK_CORES = 4;
-const DISK_PASS_BYTES = 5 * GiB;
-const DISK_BLOCK_BYTES = 2 * GiB;
+const DISK_PASS_BYTES = DISK_WARN_GIB * GiB;
+const DISK_BLOCK_BYTES = DISK_BLOCK_GIB * GiB;
 
 function roundGiB(bytes) {
   return Math.round((bytes / GiB) * 100) / 100;
@@ -447,8 +448,8 @@ export function checkDiskSpace({ cacheDir, probes }) {
       id: 'disk_space',
       name: 'Free Disk Space',
       status: 'BLOCKED',
-      detail: `${freeGiB} GiB free on cache volume is below the 2 GiB minimum.`,
-      recommendation: 'Free at least 5 GiB (2 GiB hard minimum) before building derived shader caches.',
+      detail: `${freeGiB} GiB free on cache volume is below the ${DISK_BLOCK_GIB} GiB minimum.`,
+      recommendation: `Free at least ${DISK_WARN_GIB} GiB (${DISK_BLOCK_GIB} GiB hard minimum) before building derived shader caches.`,
       metrics: { freeGiB },
     };
   }
@@ -458,7 +459,7 @@ export function checkDiskSpace({ cacheDir, probes }) {
       id: 'disk_space',
       name: 'Free Disk Space',
       status: 'CHECK',
-      detail: `${freeGiB} GiB free on cache volume (recommended: 5+ GiB).`,
+      detail: `${freeGiB} GiB free on cache volume (recommended: ${DISK_WARN_GIB}+ GiB).`,
       recommendation: 'Free additional disk space to prevent shader cache eviction or write failures.',
       metrics: { freeGiB },
     };

@@ -97,6 +97,8 @@ export function buildVerificationPlan(options = {}) {
     'tools/hostProbeAdapter.test.mjs',
     'tools/autoTune.test.mjs',
     'tools/release-audit.test.mjs',
+    'tools/runtime-contract.test.mjs',
+    'tools/diag-bundle.test.mjs',
   ].filter((rel) => fs.existsSync(path.join(resolvedRoot, rel)));
 
   const steps = [

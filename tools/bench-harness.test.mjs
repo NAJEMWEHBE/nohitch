@@ -457,3 +457,226 @@ test('10. P95 pacing jitter preserves chronological order and normalizes byte/mi
   });
   assert.match(md, /P95 Pacing Jitter \| 10 ms/);
 });
+
+// ---------------------------------------------------------------------------
+// The Runtime's own file: crates/larp-core/src/telemetry.rs
+// `TelemetrySnapshot::to_json` and `sample_json`, keys in the same order and
+// the same types (integers as integers, floats with three decimals or null).
+// ---------------------------------------------------------------------------
+
+function rustF64(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) : 'null';
+}
+
+function rustSampleJson(s) {
+  return (
+    '{' +
+    `"frame":${s.frame},` +
+    `"timestamp_us":${s.timestamp_us},` +
+    `"frame_time_us":${s.frame_time_us},` +
+    `"cpu_submit_us":${s.cpu_submit_us},` +
+    `"gpu_busy_us":${s.gpu_busy_us},` +
+    `"pso_queue":${s.pso_queue},` +
+    `"pso_in_flight":${s.pso_in_flight},` +
+    `"vram_used_mib":${s.vram_used_mib},` +
+    `"vram_budget_mib":${s.vram_budget_mib},` +
+    `"commit_avail_mib":${s.commit_avail_mib},` +
+    `"warning_bits":${s.warning_bits},` +
+    `"warnings":[${s.warnings.map((w) => JSON.stringify(w)).join(',')}],` +
+    `"upscaler":${JSON.stringify(s.upscaler)},` +
+    `"present":${JSON.stringify(s.present)},` +
+    `"watchdog":${JSON.stringify(s.watchdog)},` +
+    `"generated_frames":${s.generated_frames}` +
+    '}'
+  );
+}
+
+function rustSnapshotJson(snap) {
+  return (
+    '{' +
+    `"schema":"nohitch.telemetry.v1",` +
+    `"taken_us":${snap.taken_us},` +
+    `"frames":${snap.frames},` +
+    `"avg_fps":${rustF64(snap.avg_fps)},` +
+    `"low_1pct_fps":${rustF64(snap.low_1pct_fps)},` +
+    `"low_01pct_fps":${rustF64(snap.low_01pct_fps)},` +
+    `"target_ms":${rustF64(snap.target_ms)},` +
+    `"p95_jitter_ms":${rustF64(snap.p95_jitter_ms)},` +
+    `"dropped_samples":${snap.dropped_samples},` +
+    `"last":${snap.last ? rustSampleJson(snap.last) : 'null'}` +
+    '}'
+  );
+}
+
+// The newest sample of the Rust unit test that pins `to_json`.
+function runtimeSample(overrides = {}) {
+  return {
+    frame: 99,
+    timestamp_us: 1_650_033,
+    frame_time_us: 50_000,
+    cpu_submit_us: 2_100,
+    gpu_busy_us: 14_000,
+    pso_queue: 12,
+    pso_in_flight: 6,
+    vram_used_mib: 7_900,
+    vram_budget_mib: 9_216,
+    commit_avail_mib: 1_024,
+    warning_bits: 0b101,
+    warnings: ['commit_low', 'pso_backlog'],
+    upscaler: 'dlss',
+    present: 'allow_tearing',
+    watchdog: 'fed',
+    generated_frames: 1,
+    ...overrides,
+  };
+}
+
+function runtimeSnapshot(overrides = {}, lastOverrides = {}) {
+  return {
+    taken_us: 2_000_000,
+    frames: 100,
+    avg_fps: 58.5,
+    low_1pct_fps: 20,
+    low_01pct_fps: 20,
+    target_ms: 16.667,
+    p95_jitter_ms: 1.25,
+    dropped_samples: 3,
+    last: runtimeSample(lastOverrides),
+    ...overrides,
+  };
+}
+
+const EMPTY_SNAPSHOT = {
+  frames: 0,
+  avg_fps: null,
+  low_1pct_fps: null,
+  low_01pct_fps: null,
+  p95_jitter_ms: null,
+  last: null,
+};
+
+test('11. Runtime fixture matches the byte layout the Rust unit test pins', () => {
+  const json = rustSnapshotJson(runtimeSnapshot());
+  assert.ok(json.startsWith('{"schema":"nohitch.telemetry.v1","taken_us":2000000,"frames":100,'));
+  assert.ok(json.includes('"low_1pct_fps":20.000'));
+  assert.ok(json.includes('"target_ms":16.667'));
+  assert.ok(json.includes('"dropped_samples":3'));
+  assert.ok(json.includes('"warnings":["commit_low","pso_backlog"]'));
+  assert.ok(json.includes('"upscaler":"dlss","present":"allow_tearing","watchdog":"fed"'));
+  const empty = rustSnapshotJson(runtimeSnapshot(EMPTY_SNAPSHOT));
+  assert.ok(empty.includes('"avg_fps":null') && empty.includes('"last":null'));
+  assert.equal(typeof JSON.parse(json).frames, 'number');
+});
+
+test('12. A single Runtime telemetry.v1.json snapshot parses: frame time, VRAM, PSO queue, commit headroom', () => {
+  const parsed = parseTelemetryContent(rustSnapshotJson(runtimeSnapshot()), 'telemetry.v1.json');
+  assert.equal(parsed.schema, 'nohitch.telemetry.v1');
+  assert.deepEqual(parsed.frametimesMs, [50]);
+  assert.equal(parsed.peakVramMiB, 7900);
+  assert.equal(parsed.shaderQueueMaxDepth, 12);
+  assert.equal(parsed.psoInFlightMax, 6);
+  // commit_avail_mib is free headroom, never commit used.
+  assert.equal(parsed.peakCommitMiB, null);
+  assert.equal(parsed.minCommitAvailMiB, 1024);
+  assert.deepEqual(parsed.runtimeWarnings, ['commit_low', 'pso_backlog']);
+  assert.deepEqual(parsed.runtimeSummary, {
+    snapshots: 1,
+    frames: 100,
+    avgFps: 58.5,
+    low1Fps: 20,
+    low01Fps: 20,
+    targetMs: 16.667,
+    p95JitterMs: 1.25,
+    droppedSamples: 3,
+  });
+
+  // A snapshot taken before any frame: a clear error, not a silent pass.
+  assert.throws(
+    () => parseTelemetryContent(rustSnapshotJson(runtimeSnapshot(EMPTY_SNAPSHOT)), 'telemetry.v1.json'),
+    /zero valid positive frametime samples\. The Runtime snapshot holds no frame yet/
+  );
+
+  const metrics = computeMetrics(parsed);
+  assert.equal(metrics.frameCount, 1);
+  assert.equal(metrics.peakCommitMiB, null);
+  assert.equal(metrics.minCommitAvailMiB, 1024);
+  assert.equal(metrics.psoInFlightMax, 6);
+});
+
+test('13. A JSONL sequence of Runtime snapshots yields one frame time per new sample, in order', () => {
+  const frameTimesUs = [16_600, 16_700, 33_400, 16_650, 16_640];
+  const lines = frameTimesUs.map((ft, i) =>
+    rustSnapshotJson(
+      runtimeSnapshot(
+        { taken_us: 1_000_000 * (i + 1), frames: 10 * (i + 1), dropped_samples: i },
+        {
+          frame: 10 * (i + 1) - 1,
+          timestamp_us: 1_000_000 * (i + 1),
+          frame_time_us: ft,
+          pso_queue: i === 2 ? 40 : 1,
+          pso_in_flight: i === 2 ? 8 : 0,
+          vram_used_mib: 6000 + i * 100,
+          commit_avail_mib: 9000 - i * 1000,
+          warnings: i === 2 ? ['pso_backlog', 'compile_saturated'] : [],
+          warning_bits: i === 2 ? 0b1100 : 0,
+        }
+      )
+    )
+  );
+  // A reader that copied the file twice without a new frame in between.
+  lines.splice(3, 0, lines[2]);
+  // A snapshot taken before any frame came in.
+  lines.unshift(rustSnapshotJson(runtimeSnapshot(EMPTY_SNAPSHOT)));
+
+  const parsed = parseTelemetryContent(`${lines.join('\n')}\n`, 'telemetry.v1.jsonl');
+  assert.equal(parsed.format, 'jsonl');
+  assert.deepEqual(parsed.frametimesMs, [16.6, 16.7, 33.4, 16.65, 16.64]);
+  assert.equal(parsed.filtering.duplicateSnapshots, 1);
+  assert.equal(parsed.filtering.malformedFrames, 0);
+  assert.equal(parsed.shaderQueueMaxDepth, 40);
+  assert.equal(parsed.psoInFlightMax, 8);
+  assert.equal(parsed.peakVramMiB, 6400);
+  assert.equal(parsed.peakCommitMiB, null);
+  assert.equal(parsed.minCommitAvailMiB, 5000);
+  assert.deepEqual(parsed.runtimeWarnings, ['pso_backlog', 'compile_saturated']);
+  assert.equal(parsed.runtimeSummary.snapshots, 7);
+  assert.equal(parsed.runtimeSummary.frames, 50);
+  assert.equal(parsed.runtimeSummary.droppedSamples, 4);
+});
+
+test('14. CLI --capture reads the Runtime state-dir file and a JSONL of snapshots (exit 0, not 2)', () => {
+  const dir = makeTempDir();
+  try {
+    const single = path.join(dir, 'telemetry.v1.json');
+    fs.writeFileSync(single, rustSnapshotJson(runtimeSnapshot()), 'utf8');
+    const r1 = runHarnessCli(['--capture', single]);
+    assert.equal(r1.status, 0, r1.stderr);
+    const rep1 = JSON.parse(r1.stdout);
+    assert.equal(rep1.capture.metrics.frameCount, 1);
+    assert.equal(rep1.capture.metrics.minCommitAvailMiB, 1024);
+    assert.equal(rep1.capture.metrics.peakCommitMiB, null);
+    assert.equal(rep1.capture.runtimeSummary.low1Fps, 20);
+
+    const seq = path.join(dir, 'telemetry.v1.jsonl');
+    const lines = [16_000, 17_000, 18_000].map((ft, i) =>
+      rustSnapshotJson(runtimeSnapshot({}, { frame: i, timestamp_us: (i + 1) * 1000, frame_time_us: ft }))
+    );
+    fs.writeFileSync(seq, `${lines.join('\n')}\n`, 'utf8');
+    const md = path.join(dir, 'score.md');
+    const r2 = runHarnessCli(['--capture', seq, '--md-out', md]);
+    assert.equal(r2.status, 0, r2.stderr);
+    const rep2 = JSON.parse(r2.stdout);
+    assert.equal(rep2.capture.metrics.frameCount, 3);
+    const text = fs.readFileSync(md, 'utf8');
+    assert.match(text, /Min Free Commit \| 1024 MiB/);
+    assert.match(text, /Runtime 1% Low FPS \| 20 FPS/);
+
+    // --max-commit-mb never mistakes free headroom for commit used.
+    const r3 = runHarnessCli(['--capture', single, '--max-commit-mb', '2048']);
+    const rep3 = JSON.parse(r3.stdout);
+    const gate = rep3.gates.find((g) => g.id === 'peakCommitMiB');
+    assert.equal(gate.candidate, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

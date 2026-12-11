@@ -75,6 +75,11 @@ export const BROWSER_PREVIEW_BADGE =
 export const FALLBACK_PROBE_BADGE =
   'Fallback host probe — needs native DXGI probe for live GPU/DXR status';
 
+// These two equal DISK_BLOCK_GIB / DISK_WARN_GIB in runtime-contract.mjs.
+// They are copied, not imported, so this file stays free of imports;
+// runtime-contract.test.mjs fails if any tool drifts from 2 / 5 GiB.
+// The judgement uses free_disk_gb, not the probe's disk_space_status.
+
 /** Free disk below 2 GiB blocks Preflight (`fail`). */
 export const DISK_BLOCK_THRESHOLD_GIB = 2.0;
 

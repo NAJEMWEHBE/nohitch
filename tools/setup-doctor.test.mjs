@@ -533,3 +533,75 @@ test('14. CLI --json returns exit code 2 (BLOCKED) when required System32 DLLs a
     fs.rmSync(tmpCache, { recursive: true, force: true });
   }
 });
+
+test('15. Default cache dir is the Runtime shader cache (%LOCALAPPDATA%\\larp\\cache), LARP_CACHE_DIR wins', () => {
+  const seen = [];
+  const probes = makeHealthyProbes({
+    checkFolderSafety: (p) => {
+      seen.push(p);
+      return { path: p, writable: true, freeBytes: 80 * GIB, error: null };
+    },
+  });
+  const lad = ['X:', 'Profile', 'AppData', 'Local'].join(path.sep);
+  const custom = ['X:', 'FastDisk', 'larp-cache'].join(path.sep);
+
+  const byDefault = runSetupDoctor(
+    makeHealthyOptions({ cacheDir: undefined, probes, env: { LOCALAPPDATA: lad } }),
+  );
+  const expected = path.join(lad, 'larp', 'cache');
+  assert.equal(seen.at(-1), expected);
+  const details = getCheck(byDefault, 'cache-save-safety').details;
+  assert.equal(details.cacheDir, expected);
+  assert.equal(details.shaderDir, path.join(expected, 'shaders'));
+  assert.equal(details.pipelineBlobDir, path.join(expected, 'pipelines', 'blobs'));
+  assert.ok(!seen.some((p) => /ShaderCache/.test(p)), 'never the old NoHitch\\ShaderCache guess');
+
+  runSetupDoctor(
+    makeHealthyOptions({ cacheDir: undefined, probes, env: { LOCALAPPDATA: lad, LARP_CACHE_DIR: custom } }),
+  );
+  assert.equal(seen.at(-1), custom);
+
+  // An explicit --cache-dir still wins over both.
+  runSetupDoctor(makeHealthyOptions({ probes, env: { LARP_CACHE_DIR: custom } }));
+  assert.equal(seen.at(-1), 'D:\\Games\\NoHitch\\ShaderCache');
+});
+
+test('16. Disk thresholds are 2 GiB block and 5 GiB fix, on raw bytes, with fixes that say 5 GiB', () => {
+  const at = (gib) =>
+    getCheck(
+      runSetupDoctor(
+        makeHealthyOptions({
+          probes: makeHealthyProbes({
+            checkFolderSafety: (p) => ({ path: p, writable: true, freeBytes: gib * GIB, error: null }),
+          }),
+        }),
+      ),
+      'cache-save-safety',
+    );
+  assert.equal(at(1.5).status, STATUS.BLOCKED);
+  assert.equal(at(1.97).status, STATUS.BLOCKED);
+  assert.match(at(1.5).summary, /minimum 2 GiB/);
+  assert.match(at(1.5).fix, /5 GiB/);
+  assert.equal(at(2).status, STATUS.FIX_NEEDED);
+  assert.equal(at(4.5).status, STATUS.FIX_NEEDED);
+  assert.equal(at(4.97).status, STATUS.FIX_NEEDED);
+  assert.match(at(4.5).fix, /5 GiB/);
+  assert.equal(at(5).status, STATUS.PASS);
+});
+
+test('17. Real disk probe of a cache dir that does not exist yet creates nothing', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-doctor-fresh-'));
+  try {
+    const target = path.join(tmp, 'larp', 'cache');
+    // Every probe mocked except the real on-disk folder probe.
+    const probes = makeHealthyProbes();
+    delete probes.checkFolderSafety;
+    const report = runSetupDoctor(makeHealthyOptions({ cacheDir: target, probes }));
+    const check = getCheck(report, 'cache-save-safety');
+    assert.equal(check.details.writable, true);
+    assert.equal(typeof check.details.freeGiB, 'number');
+    assert.deepEqual(fs.readdirSync(tmp), [], 'no larp\\ folder left behind');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

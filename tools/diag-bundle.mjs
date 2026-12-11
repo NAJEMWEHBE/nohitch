@@ -2,20 +2,25 @@
 // NoHitch privacy-scrubbed diagnostic bundle exporter.
 // Pure Node.js built-ins, no dependencies.
 // CLI: node tools/diag-bundle.mjs [--state-dir <dir>] [--out <file>] [--json]
+// The state dir defaults to the Runtime's: NOHITCH_STATE_DIR, else
+// %LOCALAPPDATA%\NoHitch (runtime-contract.mjs).
 
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveStateDir } from './runtime-contract.mjs';
 
 export const SCHEMA = 'nohitch.diag.v1';
 export const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
+// Only files something writes: the Runtime's two reports
+// (crates/larp-core/src/telemetry.rs TELEMETRY_FILE, STALL_FILE) and the
+// profile profile-cli.mjs applies.
 export const ARTIFACT_FILES = Object.freeze([
   'telemetry.v1.json',
   'stall.v1.json',
   'profiles/active.json',
-  'preflight.v1.json',
 ]);
 
 const T = Object.freeze({
@@ -326,10 +331,10 @@ export function writeDiagnosticBundle(bundle, outPath) {
   return { path: abs, bytes: Buffer.byteLength(body, 'utf8'), sha256: bundle.sha256 };
 }
 
+// The Runtime's state dir, or undefined when it would write none (then the
+// bundle says "no state directory given" rather than guessing a folder).
 function defaultStateDir() {
-  if (process.env.NOHITCH_STATE_DIR) return process.env.NOHITCH_STATE_DIR;
-  const base = process.env.LOCALAPPDATA || path.join(os.homedir(), '.local', 'state');
-  return path.join(base, 'NoHitch');
+  return resolveStateDir(process.env) ?? undefined;
 }
 
 export function parseArgs(argv) {
