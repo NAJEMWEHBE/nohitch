@@ -412,8 +412,8 @@ mod tests {
         fn start() -> Other {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let child = std::process::Command::new("cmd")
-                .args(["/c", "ping -n 30 127.0.0.1"])
+            let child = std::process::Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

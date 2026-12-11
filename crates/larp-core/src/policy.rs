@@ -41,7 +41,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
 
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
         && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
+        && path_starts_with(&resolved, &root)
     {
         return Err(PolicyError::InsideRepo {
             path: path.to_path_buf(),
@@ -60,6 +60,45 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Whether `path` equals `base` or lies inside it (case-insensitive on Windows).
+pub(crate) fn path_starts_with(path: &Path, base: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut path_comps = path.components();
+        for base_comp in base.components() {
+            let Some(path_comp) = path_comps.next() else {
+                return false;
+            };
+            if !component_eq_windows(path_comp, base_comp) {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(base)
+    }
+}
+
+#[cfg(windows)]
+fn component_eq_windows(a: Component<'_>, b: Component<'_>) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    if std::mem::discriminant(&a) != std::mem::discriminant(&b) {
+        return false;
+    }
+    let (a, b) = (a.as_os_str(), b.as_os_str());
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => a
+            .encode_wide()
+            .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })
+            .eq(b
+                .encode_wide()
+                .map(|u| if (b'A' as u16..=b'Z' as u16).contains(&u) { u + 32 } else { u })),
+    }
+}
+
 /// Canonicalizes the longest existing prefix of `path` and re-appends the
 /// rest, so that paths which do not exist yet can still be compared.
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
@@ -75,28 +114,38 @@ pub(crate) fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
     };
 
     let mut existing = absolute.as_path();
-    let mut rest = Vec::new();
+    let mut rest: Vec<Component<'_>> = Vec::new();
     loop {
         match std::fs::canonicalize(existing) {
             Ok(canon) => {
                 let mut out = canon;
                 for component in rest.iter().rev() {
-                    out.push(component);
+                    match component {
+                        Component::CurDir => {}
+                        Component::ParentDir => {
+                            out.pop();
+                        }
+                        Component::Normal(name) => out.push(name),
+                        _ => {}
+                    }
                 }
                 return Ok(normalize(&out));
             }
-            Err(source) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_os_string());
-                    existing = parent;
+            Err(source) => {
+                let mut comps = existing.components();
+                match comps.next_back() {
+                    Some(c @ (Component::Normal(_) | Component::CurDir | Component::ParentDir)) => {
+                        rest.push(c);
+                        existing = comps.as_path();
+                    }
+                    _ => {
+                        return Err(PolicyError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
                 }
-                _ => {
-                    return Err(PolicyError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            },
+            }
         }
     }
 }
