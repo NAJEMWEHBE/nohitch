@@ -71,8 +71,20 @@ test("lists all 7 built-in presets and validates every preset against validatePr
   assert.equal(BUILTIN_PRESETS["intel-arc-xess"].settings.vrr_tearing, true);
 
   assert.ok(BUILTIN_PRESETS["low-ram-16gb-safe"].settings.pso_workers <= 2);
+  assert.equal(BUILTIN_PRESETS["low-ram-16gb-safe"].settings.commit_reserve_gb, 6);
+  assert.equal(BUILTIN_PRESETS["low-ram-16gb-safe"].settings.prewarm_mode, "smart");
   assert.ok(BUILTIN_PRESETS["low-ram-16gb-safe"].settings.vram_headroom_mb >= 512);
   assert.equal(BUILTIN_PRESETS["low-ram-16gb-safe"].settings.uma_eviction_policy, "clean-only");
+
+  for (const preset of presets) {
+    assert.equal(preset.settings.prewarm_mode, "smart", `${preset.id} default prewarm_mode`);
+    assert.ok(
+      Number.isInteger(preset.settings.commit_reserve_gb) &&
+        preset.settings.commit_reserve_gb >= 1 &&
+        preset.settings.commit_reserve_gb <= 32,
+      `${preset.id} commit_reserve_gb in 1..=32`
+    );
+  }
 
   assert.equal(BUILTIN_PRESETS["competitive-low-latency"].settings.max_frame_latency, 1);
   assert.equal(BUILTIN_PRESETS["competitive-low-latency"].settings.catch_up_frames, 0);
@@ -648,7 +660,7 @@ test("Deck schema: rejects snake_case keys, legacy enum values and values outsid
     upscalerMode: "fsr3",
     presentMode: "vrr-tearing",
     compileWorkersCap: 25,
-    commitReserveGb: 9,
+    commitReserveGb: 33,
     compile_workers_cap: 4,
   };
   const r = validateDeckProfile(bad);
@@ -715,11 +727,13 @@ test("Deck schema: profile-cli field list and allowed values match TuningProfile
 test("Deck schema: every value the Deck's editors and the Runtime take is valid, and nothing else", async () => {
   const { validateDeckProfile, listBuiltinPresets, applyProfileAtomic } = await import("./profile-cli.mjs");
   const ok = (patch) => validateDeckProfile({ ...DECK_FIXTURE, ...patch }).valid;
-  // ProfilesPanel: compile workers 1..24, Target FPS 1..1000, sub-render 5..8 (the Runtime's ranges).
+  // ProfilesPanel: compile workers 1..24, commit reserve 1..32, Target FPS 1..1000, sub-render 5..8 (the Runtime's ranges).
   for (const n of [1, 24]) assert.ok(ok({ compileWorkersCap: n }), `compile workers ${n}`);
+  for (const n of [1, 6, 32]) assert.ok(ok({ commitReserveGb: n }), `commit reserve ${n}`);
   for (const fps of [1, 24, 1000]) assert.ok(ok({ targetFps: fps, targetFrameMs: Number((1000 / fps).toFixed(2)) }), `${fps} FPS`);
   for (const n of [5, 8]) assert.ok(ok({ subrenderWorkers: n }), `sub-render ${n}`);
   for (const n of [0, 25]) assert.ok(!ok({ compileWorkersCap: n }), `compile workers ${n}`);
+  for (const n of [0, 33]) assert.ok(!ok({ commitReserveGb: n }), `commit reserve ${n}`);
   for (const n of [4, 9]) assert.ok(!ok({ subrenderWorkers: n }), `sub-render ${n}`);
   assert.ok(!ok({ targetFps: 1001, targetFrameMs: 1 }), "1001 FPS");
   // What the CLI writes must be what the Deck's launch code sends (it refuses sub-render 4).
@@ -757,4 +771,35 @@ test("Deck schema: without --state-dir, apply writes to the Deck's own state fol
   } finally {
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("CLI profiles support prewarm_mode (smart/full/on_demand, default smart) and commit_reserve_gb (1..=32)", () => {
+  for (const mode of ["smart", "full", "on_demand"]) {
+    const p = getBuiltinPreset("nvidia-rtx-balanced");
+    p.settings.prewarm_mode = mode;
+    p.settings.commit_reserve_gb = 16;
+    const res = validateProfile(p);
+    assert.equal(res.valid, true, `${mode}: ${res.errors.join("; ")}`);
+  }
+
+  const badPrewarm = getBuiltinPreset("nvidia-rtx-balanced");
+  badPrewarm.settings.prewarm_mode = "turbo";
+  const rBadPrewarm = validateProfile(badPrewarm);
+  assert.equal(rBadPrewarm.valid, false);
+  assert.ok(rBadPrewarm.errors.some((e) => /prewarm_mode/.test(e)));
+
+  for (const badReserve of [0, 33, 4.5, -1]) {
+    const p = getBuiltinPreset("nvidia-rtx-balanced");
+    p.settings.commit_reserve_gb = badReserve;
+    const r = validateProfile(p);
+    assert.equal(r.valid, false, `commit_reserve_gb=${badReserve} should fail`);
+    assert.ok(r.errors.some((e) => /commit_reserve_gb/.test(e)));
+  }
+
+  const lowRamDeck = toDeckProfile(getBuiltinPreset("low-ram-16gb-safe")).profile;
+  assert.equal(lowRamDeck.commitReserveGb, 6);
+
+  const clamped16 = clampProfileForVendor(getBuiltinPreset("nvidia-rtx-flagship"), { ramGb: 16 });
+  assert.equal(clamped16.profile.settings.commit_reserve_gb, 6);
+  assert.equal(validateProfile(clamped16.profile).valid, true);
 });
