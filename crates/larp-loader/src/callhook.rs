@@ -22,9 +22,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
 
 /// The general registers as the thunk saved them, lowest address first;
 /// `ret` is the return address on the stack (writable: see the module).
@@ -108,25 +106,6 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
     Ok(page as usize)
 }
 
-/// Writes `bytes` over the code at `at`.
-///
-/// # Safety
-/// `at..at + bytes.len()` is mapped code no thread is running.
-unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
-    let mut old = 0;
-    // SAFETY: the caller's range.
-    if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-        bail!("VirtualProtect(code) failed: {}", std::io::Error::last_os_error());
-    }
-    // SAFETY: writable now; see the caller's promise.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as _, bytes.len(), old, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
-    }
-    Ok(())
-}
-
 fn rel32(from_end: usize, to: usize) -> Result<[u8; 4]> {
     let rel = to as i64 - from_end as i64;
     match i32::try_from(rel) {
@@ -151,7 +130,8 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     let mut call = vec![0xE8];
     call.extend(rel32(site + 5, thunk)?);
     // SAFETY: the caller's promise.
-    unsafe { write_code(site, &call) }
+    unsafe { crate::detour::write_code(site, &call) }?;
+    Ok(())
 }
 
 /// Turns the function entry at `entry`, whose first bytes must be
@@ -177,7 +157,8 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
     // SAFETY: the caller's promise.
-    unsafe { write_code(entry, &jump) }
+    unsafe { crate::detour::write_code(entry, &jump) }?;
+    Ok(())
 }
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
@@ -196,7 +177,8 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
         bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
     }
     // SAFETY: the caller's promise.
-    unsafe { write_code(at, new) }
+    unsafe { crate::detour::write_code(at, new) }?;
+    Ok(())
 }
 
 /// The address of a stub that calls `after` (see the module); one per
@@ -241,5 +223,24 @@ mod tests {
             patch_bytes(at, &[1, 2], &[7, 8]).unwrap();
             assert_eq!(std::slice::from_raw_parts(at as *const u8, 4), [7, 8, 3, 4]);
         }
+    }
+
+    /// A patch across two pages gives each page its own protection back.
+    #[test]
+    fn patch_bytes_across_pages_keeps_each_pages_protection() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        let pages = Pages::new(2);
+        let target = pages.0 + 0x1000 - 3;
+        // SAFETY: our pages, writable now.
+        unsafe { std::ptr::copy_nonoverlapping([1u8, 2, 3, 4, 5, 6].as_ptr(), target as *mut u8, 6) };
+        pages.protect(0, PAGE_EXECUTE_READ);
+        pages.protect(1, PAGE_READONLY);
+        // SAFETY: our pages, which nothing runs.
+        unsafe { patch_bytes(target, &[1, 2, 3, 4, 5, 6], &[7, 8, 9, 10, 11, 12]) }.unwrap();
+        // SAFETY: readable pages of ours.
+        assert_eq!(unsafe { std::slice::from_raw_parts(target as *const u8, 6) }, [7, 8, 9, 10, 11, 12]);
+        assert_eq!(pages.protection(0), PAGE_EXECUTE_READ);
+        assert_eq!(pages.protection(1), PAGE_READONLY);
     }
 }

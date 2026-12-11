@@ -377,10 +377,8 @@ fn parse_tls(
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
         let array_rva = va_to_rva(callbacks_va, image_base)?;
-        let array = sections
-            .pe_data_at(data, array_rva)
-            .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        callback_rvas = tls_callbacks(array, image_base)?;
+        let (backed, virtual_len) = section_virtual_tail(&sections, data, array_rva)?;
+        callback_rvas = tls_callbacks(backed, virtual_len, image_base)?;
     }
     Ok(Some(TlsInfo {
         directory_rva,
@@ -389,14 +387,68 @@ fn parse_tls(
     }))
 }
 
-/// The RVAs of a TLS callback array (`array` runs from its start to the end
-/// of its section): the callbacks up to the zero that ends it. An array
-/// without that zero, or longer than [`MAX_TLS_CALLBACKS`], is malformed:
-/// the Windows loader would read on past it.
-fn tls_callbacks(array: &[u8], image_base: u64) -> Result<Vec<u32>, PeError> {
+/// Returns `(backed, virtual_len)` from `rva` to the end of its section's
+/// virtual range; bytes in `backed.len()..virtual_len` are zero-filled.
+fn section_virtual_tail<'a>(
+    sections: &object::read::pe::SectionTable<'_>,
+    data: &'a [u8],
+    rva: u32,
+) -> Result<(&'a [u8], usize), PeError> {
+    let section = sections
+        .iter()
+        .find(|s| {
+            let virtual_size = match s.virtual_size.get(LE) {
+                0 => s.size_of_raw_data.get(LE),
+                vs => vs,
+            };
+            rva.checked_sub(s.virtual_address.get(LE))
+                .is_some_and(|offset| offset < virtual_size)
+        })
+        .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
+
+    let offset = rva - section.virtual_address.get(LE);
+    let raw_size = section.size_of_raw_data.get(LE);
+    let virtual_size = match section.virtual_size.get(LE) {
+        0 => raw_size,
+        vs => vs,
+    };
+    let virtual_len = (virtual_size - offset) as usize;
+    let backed_total = virtual_size.min(raw_size);
+    let backed = if offset < backed_total {
+        let file_start = section
+            .pointer_to_raw_data
+            .get(LE)
+            .checked_add(offset)
+            .ok_or_else(|| PeError::Malformed("TLS callback array offset overflows".into()))?
+            as usize;
+        let backed_len = (backed_total - offset) as usize;
+        let file_end = file_start
+            .checked_add(backed_len)
+            .ok_or_else(|| PeError::Malformed("TLS callback array offset overflows".into()))?;
+        data.get(file_start..file_end)
+            .ok_or_else(|| PeError::Malformed("TLS callback array truncated in file".into()))?
+    } else {
+        &[]
+    };
+    Ok((backed, virtual_len))
+}
+
+/// The RVAs of a TLS callback array (`backed` is the file-backed prefix and
+/// `virtual_len` runs from its start to the end of its section, with zero
+/// bytes past `backed.len()`): the callbacks up to the zero that ends it.
+/// An array without that zero, or longer than [`MAX_TLS_CALLBACKS`], is
+/// malformed: the Windows loader would read on past it.
+fn tls_callbacks(backed: &[u8], virtual_len: usize, image_base: u64) -> Result<Vec<u32>, PeError> {
     let mut rvas = Vec::new();
-    for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS + 1) {
-        let va = u64::from_le_bytes(*slot);
+    let slots = virtual_len / 8;
+    for i in 0..slots.min(MAX_TLS_CALLBACKS + 1) {
+        let mut slot = [0u8; 8];
+        let at = i * 8;
+        if let Some(rest) = backed.get(at..) {
+            let take = rest.len().min(8);
+            slot[..take].copy_from_slice(&rest[..take]);
+        }
+        let va = u64::from_le_bytes(slot);
         if va == 0 {
             return Ok(rvas);
         }
@@ -428,23 +480,100 @@ mod tests {
 
     #[test]
     fn tls_callbacks_end_at_their_zero() {
-        let rvas = tls_callbacks(&array(&[BASE + 0x1000, BASE + 0x2000, 0, BASE + 0x3000]), BASE).unwrap();
+        let bytes = array(&[BASE + 0x1000, BASE + 0x2000, 0, BASE + 0x3000]);
+        let rvas = tls_callbacks(&bytes, bytes.len(), BASE).unwrap();
         assert_eq!(rvas, [0x1000, 0x2000]);
-        assert!(tls_callbacks(&array(&[0]), BASE).unwrap().is_empty());
+        let zero = array(&[0]);
+        assert!(tls_callbacks(&zero, zero.len(), BASE).unwrap().is_empty());
+        // Null terminator straddling file-backed bytes and zero-filled tail.
+        let mut straddle = array(&[BASE + 0x1000]);
+        straddle.extend_from_slice(&[0u8; 4]);
+        assert_eq!(tls_callbacks(&straddle, 16, BASE).unwrap(), [0x1000]);
     }
 
     #[test]
     fn tls_callbacks_without_their_zero_are_malformed() {
         // The section ends before the zero: no partial list.
-        assert!(matches!(tls_callbacks(&array(&[BASE + 0x1000, BASE + 0x2000]), BASE), Err(PeError::Malformed(_))));
-        assert!(matches!(tls_callbacks(&[], BASE), Err(PeError::Malformed(_))));
+        let two = array(&[BASE + 0x1000, BASE + 0x2000]);
+        assert!(matches!(tls_callbacks(&two, two.len(), BASE), Err(PeError::Malformed(_))));
+        assert!(matches!(tls_callbacks(&[], 0, BASE), Err(PeError::Malformed(_))));
         // More callbacks than the cap, then the zero: not cut short.
         let mut long = vec![BASE + 0x1000; MAX_TLS_CALLBACKS + 1];
         long.push(0);
-        assert!(matches!(tls_callbacks(&array(&long), BASE), Err(PeError::Malformed(_))));
+        let long_bytes = array(&long);
+        assert!(matches!(tls_callbacks(&long_bytes, long_bytes.len(), BASE), Err(PeError::Malformed(_))));
         // Exactly the cap, then the zero: fine.
         let mut full = vec![BASE + 0x1000; MAX_TLS_CALLBACKS];
         full.push(0);
-        assert_eq!(tls_callbacks(&array(&full), BASE).unwrap().len(), MAX_TLS_CALLBACKS);
+        let full_bytes = array(&full);
+        assert_eq!(tls_callbacks(&full_bytes, full_bytes.len(), BASE).unwrap().len(), MAX_TLS_CALLBACKS);
+    }
+
+    /// Builds a minimal PE32+ image with one `.data` section at RVA `0x1000`
+    /// containing an `IMAGE_TLS_DIRECTORY64` at `+0x00` and `raw_tail` right
+    /// after it, with `virtual_size` possibly larger than `SizeOfRawData`.
+    fn minimal_pe_with_tls(callbacks_rva: u32, raw_tail: &[u8], virtual_size: u32) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x200 + 40 + raw_tail.len()];
+        // DOS header
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[layout::DOS_E_LFANEW..layout::DOS_E_LFANEW + 4].copy_from_slice(&0x40u32.to_le_bytes());
+        // PE signature
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        // IMAGE_FILE_HEADER at 0x44 (20 bytes)
+        pe[0x44..0x46].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        pe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+        pe[0x54..0x56].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes()); // Characteristics
+        // IMAGE_OPTIONAL_HEADER64 at 0x58 (240 bytes)
+        let opt = 0x58;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+
+        pe[opt + 24..opt + 32].copy_from_slice(&BASE.to_le_bytes()); // ImageBase
+        pe[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+        pe[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+        pe[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfImage
+        pe[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        pe[opt + layout::OPT_NUMBER_OF_RVA_AND_SIZES..opt + layout::OPT_NUMBER_OF_RVA_AND_SIZES + 4]
+            .copy_from_slice(&16u32.to_le_bytes());
+        let tls_dd = opt + layout::OPT_DATA_DIRECTORY + pe::IMAGE_DIRECTORY_ENTRY_TLS * layout::DATA_DIRECTORY_SIZE;
+        pe[tls_dd..tls_dd + 4].copy_from_slice(&0x1000u32.to_le_bytes()); // TLS RVA
+        pe[tls_dd + 4..tls_dd + 8].copy_from_slice(&40u32.to_le_bytes()); // TLS size
+        // IMAGE_SECTION_HEADER at 0x148 (40 bytes)
+        let sec = opt + 240;
+        pe[sec..sec + 5].copy_from_slice(b".data");
+        pe[sec + 8..sec + 12].copy_from_slice(&virtual_size.to_le_bytes()); // VirtualSize
+        pe[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+        let raw_size = (40 + raw_tail.len()) as u32;
+        pe[sec + 16..sec + 20].copy_from_slice(&raw_size.to_le_bytes()); // SizeOfRawData
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
+        pe[sec + 36..sec + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes()); // Characteristics
+        // Section data at 0x200: IMAGE_TLS_DIRECTORY64 (40 bytes) + raw_tail
+        let callbacks_va = BASE + u64::from(callbacks_rva);
+        pe[0x200 + layout::TLS64_ADDRESS_OF_CALLBACKS..0x200 + layout::TLS64_ADDRESS_OF_CALLBACKS + 8]
+            .copy_from_slice(&callbacks_va.to_le_bytes());
+        pe[0x200 + 40..].copy_from_slice(raw_tail);
+        pe
+    }
+
+    #[test]
+    fn tls_callbacks_null_terminator_in_zero_filled_tail() {
+        let callbacks = array(&[BASE + 0x1000, BASE + 0x2000]);
+        // Raw data ends right after the two callbacks (40 + 16 = 56 bytes),
+        // while VirtualSize extends 8 bytes further for the zero terminator.
+        let pe = minimal_pe_with_tls(0x1028, &callbacks, 64);
+        let info = ImageInfo::parse(&pe).unwrap();
+        assert_eq!(info.tls.unwrap().callback_rvas, [0x1000, 0x2000]);
+
+        // Only 4 zero bytes in the virtual tail is not a full 8-byte null terminator.
+        let pe_short = minimal_pe_with_tls(0x1028, &callbacks, 60);
+        assert!(matches!(ImageInfo::parse(&pe_short), Err(PeError::Malformed(_))));
+
+        // No virtual tail and no null terminator in raw data: malformed.
+        let pe_none = minimal_pe_with_tls(0x1028, &callbacks, 56);
+        assert!(matches!(ImageInfo::parse(&pe_none), Err(PeError::Malformed(_))));
+
+        // Callback array starting inside the zero-filled tail: empty callback list.
+        let pe_zero_only = minimal_pe_with_tls(0x1038, &callbacks, 64);
+        let info = ImageInfo::parse(&pe_zero_only).unwrap();
+        assert!(info.tls.unwrap().callback_rvas.is_empty());
     }
 }

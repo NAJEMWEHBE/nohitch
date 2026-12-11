@@ -141,11 +141,16 @@ pub unsafe fn detour(
         std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
         VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
         FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
+        let prior = original.load(Ordering::Acquire);
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
 
         // The jump, and traps over what is left of the last instruction.
-        write_code(target, &jump_over(jump, len))?;
+        if let Err(err) = write_code(target, &jump_over(jump, len)) {
+            original.store(prior, Ordering::Release);
+            pages[index].1 = used;
+            return Err(err);
+        }
     }
     tracing::trace!(
         target = format_args!("{target:#x}"),
@@ -303,7 +308,7 @@ fn jump_over(jump: i32, len: usize) -> Vec<u8> {
 ///
 /// # Safety
 /// `at..at + bytes.len()` is mapped code no thread is running.
-unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), DetourError> {
+pub(crate) unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), DetourError> {
     let end = at + bytes.len();
     let mut changed: Vec<(usize, usize, u32)> = Vec::with_capacity(2);
     // SAFETY: pages of the caller's range: made writable one by one, and
@@ -312,7 +317,14 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), DetourError> {
         let give_back = |changed: &[(usize, usize, u32)]| {
             for &(from, len, protection) in changed {
                 let mut was = 0u32;
-                VirtualProtect(from as *const _, len, protection, &mut was);
+                if VirtualProtect(from as *const _, len, protection, &mut was) == 0 {
+                    tracing::warn!(
+                        address = format_args!("{from:#x}"),
+                        protection = format_args!("{protection:#x}"),
+                        error = %std::io::Error::last_os_error(),
+                        "write_code: VirtualProtect restore failed"
+                    );
+                }
             }
         };
         let mut from = at;
@@ -472,5 +484,55 @@ pub(crate) mod tests {
         let placed = unsafe { call_stub(pages.0, &[9, 9, 9, 9, 9], &[0xC3]) };
         assert!(matches!(placed, Err(DetourError::OtherCode(_))));
         assert_eq!(*PAGES.lock().unwrap_or_else(|e| e.into_inner()), before);
+    }
+
+    /// A failed code write leaves `original` and the relay page's used offset
+    /// as they were.
+    #[test]
+    fn a_failed_write_in_detour_restores_original_and_slot() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, UnmapViewOfFile,
+        };
+
+        let _lock = PAGES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: anonymous read-only view; VirtualProtect to RWX fails with ACCESS_DENIED.
+        let (mapping, view) = unsafe {
+            let mapping = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                PAGE as u32,
+                std::ptr::null(),
+            );
+            assert!(!mapping.is_null());
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, PAGE);
+            assert!(!view.Value.is_null());
+            (mapping, view)
+        };
+        let used_before: usize = PAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|&(_, used)| used)
+            .sum();
+        let original = AtomicUsize::new(0x1234);
+        // SAFETY: readable view; write_code fails at VirtualProtect before writing.
+        let placed = unsafe { detour(view.Value as usize, &[0u8; 5], &[], 0x5678, &original) };
+        let used_after: usize = PAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|&(_, used)| used)
+            .sum();
+        // SAFETY: unmaps our view and closes our mapping handle.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(mapping);
+        }
+        assert!(matches!(placed, Err(DetourError::Protect(_))));
+        assert_eq!(original.load(Ordering::Acquire), 0x1234);
+        assert_eq!(used_after, used_before);
     }
 }

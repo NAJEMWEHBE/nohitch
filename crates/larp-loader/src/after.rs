@@ -136,7 +136,10 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
         let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        if VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was) == 0 {
+            VirtualFree(stub as *mut _, 0, MEM_RELEASE);
+            return Err(DetourError::Protect(target));
+        }
         let placed = call_site(target, old, stub);
         if placed.is_err() {
             // The call is as it was: nothing reaches the stub.
