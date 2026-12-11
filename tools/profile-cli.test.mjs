@@ -410,3 +410,57 @@ test("CLI end-to-end: validate and diff commands plus path safety errors", () =>
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test("CLI --vrr off and --vrr on update vrr_tearing and present_mode cleanly", () => {
+  const stateDir = makeTempDir();
+  try {
+    const offRun = runCliSubprocess([
+      "apply",
+      "nvidia-rtx-balanced",
+      "--state-dir",
+      stateDir,
+      "--vendor",
+      "nvidia",
+      "--refresh-hz",
+      "144",
+      "--vrr",
+      "off",
+      "--json",
+    ]);
+    assert.equal(offRun.status, 0, offRun.stderr);
+    const offData = JSON.parse(offRun.stdout);
+    assert.equal(offData.profile.settings.vrr_tearing, false);
+    assert.equal(offData.profile.settings.present_mode, "fifo");
+
+    const onRun = runCliSubprocess([
+      "apply",
+      "nvidia-rtx-balanced",
+      "--state-dir",
+      stateDir,
+      "--vendor",
+      "nvidia",
+      "--refresh-hz",
+      "144",
+      "--vrr",
+      "on",
+      "--json",
+    ]);
+    assert.equal(onRun.status, 0, onRun.stderr);
+    const onData = JSON.parse(onRun.stdout);
+    assert.equal(onData.profile.settings.vrr_tearing, true);
+    assert.equal(onData.profile.settings.present_mode, "vrr-tearing");
+
+    const badVrr = runCliSubprocess([
+      "apply",
+      "nvidia-rtx-balanced",
+      "--state-dir",
+      stateDir,
+      "--vrr",
+      "maybe",
+      "--json",
+    ]);
+    assert.equal(badVrr.status, 1);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

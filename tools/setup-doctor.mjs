@@ -52,7 +52,7 @@ const HOOK_DLL_PATTERNS = Object.freeze([
 const HOOK_DLL_MAP = new Map(HOOK_DLL_PATTERNS.map((item) => [item.file, item.kind]));
 
 const VIRTUAL_OR_BASIC_GPU_RE =
-  /microsoft basic display|microsoft remote display|parsec|virtual desktop|citrix|vmware|rdpdd|spacedesk|indirect display/i;
+  /microsoft basic display|microsoft remote display|hyper-v|parsec|virtual desktop|citrix|vmware|rdpdd|spacedesk|indirect display/i;
 const DISCRETE_GPU_RE =
   /nvidia|geforce|rtx|gtx|quadro|radeon\s+rx|radeon\s+pro|radeon\s+vii|intel.*arc/i;
 const INTEGRATED_GPU_RE =

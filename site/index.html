@@ -632,7 +632,7 @@
         el('out-pso-sub').textContent = isTightRam ? 'Commit-Budget Gate ON for 16 GB RAM' : (isFlagship ? 'Full 8-worker flagship compile burst' : 'Balanced 4-worker parallel compiles');
         el('out-clock').textContent = isNtsc ? '59.94 Hz (60000/1001)' : state.hz + '/1 Exact Hz';
         el('out-clock-sub').textContent = isNtsc ? 'True NTSC TV rational cap preserved' : (state.vrr ? 'VRR tearing enabled' : 'Fixed V-Sync rational lock');
-        el('out-cli').textContent = 'node tools/profile-cli.mjs apply ' + cliPreset + ' --state-dir .\\state --vendor ' + cliVendor + ' --vram-gb ' + state.vram + ' --ram-gb ' + state.ram + ' --refresh-hz ' + state.hz;
+        el('out-cli').textContent = 'node tools/profile-cli.mjs apply ' + cliPreset + ' --state-dir .\\state --vendor ' + cliVendor + ' --vram-gb ' + state.vram + ' --ram-gb ' + state.ram + ' --refresh-hz ' + state.hz + ' --vrr ' + (state.vrr ? 'on' : 'off');
       }
 
       function renderArch(key) {
