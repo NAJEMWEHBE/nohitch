@@ -30,7 +30,7 @@ export const DECK_RUNTIME_VARS = [
  * finds at launch (shown in the launch preview as placeholders).
  */
 export const LAUNCHER_EXTRAS = [
-  'LARP_MNK_BINDINGS=<bindings.ini next to nohitch-runtime.exe, when it is there>',
+  'LARP_MNK_BINDINGS=<per-user bindings.ini in the Control Deck state folder, unless you set LARP_MNK_BINDINGS yourself>',
   'LARP_RESOLUTION_MAX=<largest output size that fits your main display, unless you set LARP_RESOLUTION yourself>',
 ] as const;
 
@@ -77,8 +77,34 @@ export function isProfileFieldWired(field: keyof TuningProfile): boolean {
   return RUNTIME_WIRED_PROFILE_FIELDS.includes(field);
 }
 
-/** Settings-catalog rows (by id) that reach a Runtime variable at launch. */
-export const RUNTIME_WIRED_CATALOG_IDS: ReadonlyArray<string> = ['upscaler-quality', 'dred-mode'];
+/** Settings-catalog rows (by id) that reach the Runtime (launch env or live Keymap). */
+export const RUNTIME_WIRED_CATALOG_IDS: ReadonlyArray<string> = [
+  'upscaler-quality',
+  'input-mode',
+  'dred-mode',
+];
+
+/** Canonical Runtime Input Mode values stored on `InputMode = ...` in bindings.ini. */
+export type InputModeValue = 'auto' | 'controller' | 'kbm';
+
+export const INPUT_MODE_DEFAULT: InputModeValue = 'auto';
+
+export const INPUT_MODE_OPTIONS: ReadonlyArray<{ value: InputModeValue; label: string }> = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'controller', label: 'Controller Only' },
+  { value: 'kbm', label: 'Keyboard & Mouse Only' },
+];
+
+export function inputModeLabel(mode: InputModeValue): string {
+  return INPUT_MODE_OPTIONS.find((o) => o.value === mode)?.label ?? 'Auto';
+}
+
+export function parseInputModeLabel(label: string): InputModeValue {
+  const trimmed = label.trim().toLowerCase();
+  if (trimmed === 'controller' || trimmed === 'controller only') return 'controller';
+  if (trimmed === 'kbm' || trimmed === 'keyboard & mouse only') return 'kbm';
+  return 'auto';
+}
 
 /** The catalog ids, in order, that have no Runtime support yet. */
 export function listUnwiredCatalogIds(ids: ReadonlyArray<string>): string[] {

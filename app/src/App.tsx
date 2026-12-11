@@ -19,22 +19,28 @@ import {
   isTauriDesktop,
   persistTuningProfile,
   probeHostEnvironment,
+  readInputMode,
   readLiveStallSnapshot,
   readLiveTelemetrySnapshot,
   pickTitleExe,
   launchRuntime,
   getRuntimeStatus,
   stopRuntime,
+  writeInputMode,
   type HostProbeReport,
+  type InputModeState,
 } from './services/tauriBridge';
 import {
   barWidthPercent,
   describeCommit,
   buildRuntimeLaunchRequest,
   describeRuntimeStatus,
+  INPUT_MODE_DEFAULT,
   listUnwiredProfileFields,
   NOT_WIRED_LABEL,
+  parseInputModeLabel,
   validateTitleExePath,
+  type InputModeValue,
   type RuntimeProcessStatus,
   planRuntimeEnv,
   launchSettingsFor,
@@ -44,7 +50,13 @@ const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
-import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
+import {
+  dropLegacyInputModeFromStorage,
+  extractLegacyInputMode,
+  loadDeckChoices,
+  saveDeckChoices,
+  type DeckChoices,
+} from './contracts/deckChoices';
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
 import { hardwareChanged } from './contracts/setupSheet';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
@@ -85,6 +97,90 @@ export function App() {
       : { ...STOCK_PROFILES[1] }
   );
   const [settingsOverrides, setSettingsOverrides] = useState<Record<string, string>>(savedChoices?.overrides ?? {});
+  const [inputMode, setInputMode] = useState<InputModeValue>(INPUT_MODE_DEFAULT);
+  const [inputModeReadOnly, setInputModeReadOnly] = useState(false);
+  const [inputModePath, setInputModePath] = useState<string | null>(null);
+  const [inputModeError, setInputModeError] = useState<string | null>(null);
+
+  const applyInputModeState = (state: InputModeState | null) => {
+    if (!state) return;
+    setInputMode(parseInputModeLabel(state.mode));
+    setInputModeReadOnly(state.read_only);
+    setInputModePath(state.keymap_path || null);
+    setInputModeError(state.error);
+  };
+
+  // One-time migration of legacy input-mode values in Deck storage -> Keymap `auto`,
+  // plus syncing with the Keymap whenever the Deck opens or returns to the front (e.g. after F10 edits).
+  useEffect(() => {
+    let cancelled = false;
+    const migrateAndLoad = async () => {
+      let legacy = null;
+      try {
+        legacy = extractLegacyInputMode(window.localStorage);
+      } catch {
+        legacy = null;
+      }
+
+      if (legacy) {
+        if (isLiveDesktop) {
+          try {
+            const migrated = await writeInputMode(legacy.migratedMode);
+            if (!cancelled) applyInputModeState(migrated);
+          } catch {
+            // Read-only user override or I/O error: still drop legacy Deck copy and show real Keymap state.
+            const current = await readInputMode();
+            if (!cancelled) applyInputModeState(current);
+          }
+        }
+        try {
+          dropLegacyInputModeFromStorage(window.localStorage);
+        } catch {
+          // Storage unavailable: safe to ignore.
+        }
+        return;
+      }
+
+      if (isLiveDesktop) {
+        const current = await readInputMode();
+        if (!cancelled) applyInputModeState(current);
+      }
+    };
+
+    void migrateAndLoad();
+
+    if (!isLiveDesktop) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const refresh = () => {
+      if (document.hidden) return;
+      void readInputMode().then((state) => {
+        if (!cancelled) applyInputModeState(state);
+      });
+    };
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [isLiveDesktop]);
+
+  const handleChangeInputMode = (nextMode: InputModeValue) => {
+    setInputMode(nextMode);
+    setInputModeError(null);
+    if (!isLiveDesktop) return;
+    void writeInputMode(nextMode)
+      .then((state) => applyInputModeState(state))
+      .catch((err) => {
+        setInputModeError(err instanceof Error ? err.message : String(err));
+        void readInputMode().then((state) => applyInputModeState(state));
+      });
+  };
   // Launch settings the user set by hand (Auto-Detect leaves them unticked) and the hardware
   // fingerprint of the last Auto-Detect.
   const [touchedSettings, setTouchedSettings] = useState<LaunchSettingId[]>(savedChoices?.touched ?? []);
@@ -1196,6 +1292,11 @@ export function App() {
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
+              inputMode={inputMode}
+              inputModeReadOnly={inputModeReadOnly}
+              inputModePath={inputModePath}
+              inputModeError={inputModeError}
+              onChangeInputMode={handleChangeInputMode}
               onChangeOverrides={(next) => {
                 setTouchedSettings((t) =>
                   markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: activeProfile, overrides: next })

@@ -214,6 +214,128 @@ pub struct LoadProfileResult {
     pub payload: Option<serde_json::Value>,
 }
 
+/// Current Input Mode state from the active Keymap (`bindings.ini`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputModeState {
+    /// Canonical Runtime token: `"auto"`, `"controller"`, or `"kbm"`.
+    pub mode: String,
+    /// Active Keymap path (player override when `read_only`, else per-user state-folder `bindings.ini`).
+    pub keymap_path: String,
+    /// True when the player set `LARP_MNK_BINDINGS` themselves (the Deck treats it as read-only).
+    pub read_only: bool,
+    /// Parse or I/O note when the file could not be read cleanly.
+    pub error: Option<String>,
+}
+
+fn parse_mode_from_file(path: &Path) -> (String, Option<String>) {
+    match fs::read_to_string(path) {
+        Ok(text) => match larp_keymap::parse_keymap(&text) {
+            Ok(km) => (km.input_mode.as_str().to_string(), None),
+            Err(e) => ("auto".to_string(), Some(format!("Keymap parse error ({e})"))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ("auto".to_string(), None),
+        Err(e) => ("auto".to_string(), Some(format!("Cannot read Keymap: {e}"))),
+    }
+}
+
+/// Reads the current Input Mode from `user_override` (read-only) or `<state_root>/bindings.ini`.
+pub fn read_input_mode_in(
+    state_root: &Path,
+    shipped_bindings: Option<&Path>,
+    user_override: Option<std::ffi::OsString>,
+) -> InputModeState {
+    if let Some(ov) = user_override.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ov);
+        let (mode, error) = parse_mode_from_file(&path);
+        return InputModeState {
+            mode,
+            keymap_path: path.to_string_lossy().into_owned(),
+            read_only: true,
+            error,
+        };
+    }
+
+    let user_path = larp_keymap::default_keymap_path(state_root);
+    if user_path.is_file() {
+        let _ = larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings);
+        let (mode, error) = parse_mode_from_file(&user_path);
+        InputModeState {
+            mode,
+            keymap_path: user_path.to_string_lossy().into_owned(),
+            read_only: false,
+            error,
+        }
+    } else {
+        InputModeState {
+            mode: larp_keymap::InputMode::Auto.as_str().to_string(),
+            keymap_path: user_path.to_string_lossy().into_owned(),
+            read_only: false,
+            error: None,
+        }
+    }
+}
+
+/// Writes `mode` (`auto` | `controller` | `kbm`) to `<state_root>/bindings.ini` under the
+/// cross-process lock, seeding from `shipped_bindings` first when present. Refuses when
+/// `user_override` is set.
+pub fn write_input_mode_in(
+    state_root: &Path,
+    shipped_bindings: Option<&Path>,
+    user_override: Option<std::ffi::OsString>,
+    mode: &str,
+) -> Result<InputModeState, String> {
+    if let Some(ov) = user_override.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ov);
+        return Err(format!(
+            "Input Mode is read-only because LARP_MNK_BINDINGS is set ({}). Edit that file directly.",
+            path.display()
+        ));
+    }
+    let parsed = larp_keymap::InputMode::parse(mode).ok_or_else(|| {
+        format!("Unknown Input Mode '{mode}'. Expected auto, controller, or kbm.")
+    })?;
+    let user_path = larp_keymap::default_keymap_path(state_root);
+    let _ = larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings);
+    larp_keymap::patch_file_locked(
+        &user_path,
+        &[larp_keymap::Patch::Setting {
+            key: "InputMode".to_string(),
+            value: parsed.as_str().to_string(),
+        }],
+    )?;
+    Ok(read_input_mode_in(state_root, None, None))
+}
+
+fn shipped_bindings_path() -> Option<PathBuf> {
+    let deck_exe = std::env::current_exe().ok()?;
+    let runtime = launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR));
+    let candidate = runtime.parent()?.join(launcher::BINDINGS_FILE_NAME);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Tauri command: reads the active Input Mode from the per-user Keymap (or player override).
+#[tauri::command]
+fn read_input_mode() -> InputModeState {
+    let shipped = shipped_bindings_path();
+    read_input_mode_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+    )
+}
+
+/// Tauri command: updates `InputMode` in the per-user Keymap via the locked atomic writer.
+#[tauri::command]
+fn write_input_mode(mode: String) -> Result<InputModeState, String> {
+    let shipped = shipped_bindings_path();
+    write_input_mode_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+        &mode,
+    )
+}
+
 /// Resolves the active NoHitch state directory using `NOHITCH_STATE_DIR`,
 /// falling back to `%LOCALAPPDATA%\NoHitch` (the legacy `KEROSENE_STATE_DIR` is not read).
 pub fn resolve_state_dir() -> PathBuf {
@@ -1083,6 +1205,8 @@ pub fn run() {
             launch_runtime,
             runtime_status,
             stop_runtime,
+            read_input_mode,
+            write_input_mode,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
@@ -1418,6 +1542,49 @@ mod tests {
         assert_eq!(report.total_ram_mb, report.hardware.total_ram_mb);
         #[cfg(windows)]
         assert!(report.total_ram_mb > 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_and_write_input_mode_uses_shared_keymap_writer_and_respects_user_override() {
+        let root = unique_test_dir("input-mode");
+        let shipped = root.join("shipped").join("bindings.ini");
+        fs::create_dir_all(shipped.parent().unwrap()).unwrap();
+        fs::write(&shipped, "# shipped layout\nA = Enter, Space\n").unwrap();
+        let state = root.join("state");
+
+        // Before seeding, default mode is auto and writable.
+        let initial = read_input_mode_in(&state, Some(&shipped), None);
+        assert_eq!(initial.mode, "auto");
+        assert!(!initial.read_only);
+        assert_eq!(initial.error, None);
+
+        // Writing controller seeds from shipped and patches InputMode atomically.
+        let updated = write_input_mode_in(&state, Some(&shipped), None, "controller").unwrap();
+        assert_eq!(updated.mode, "controller");
+        assert!(!updated.read_only);
+        assert_eq!(updated.error, None);
+        let on_disk = fs::read_to_string(state.join("bindings.ini")).unwrap();
+        assert!(on_disk.contains("# shipped layout"), "{on_disk}");
+        assert!(on_disk.contains("A = Enter, Space"), "{on_disk}");
+        assert!(on_disk.contains("InputMode = controller"), "{on_disk}");
+
+        // Reading back sees controller.
+        let reread = read_input_mode_in(&state, Some(&shipped), None);
+        assert_eq!(reread.mode, "controller");
+
+        // Invalid mode is rejected.
+        assert!(write_input_mode_in(&state, Some(&shipped), None, "gamepad_priority").is_err());
+
+        // Player-set LARP_MNK_BINDINGS is read-only: reads its mode, refuses writes.
+        let custom = root.join("custom.ini");
+        fs::write(&custom, "InputMode = kbm\nA = Enter\n").unwrap();
+        let ro = read_input_mode_in(&state, Some(&shipped), Some(custom.as_os_str().to_os_string()));
+        assert_eq!(ro.mode, "kbm");
+        assert!(ro.read_only);
+        assert!(write_input_mode_in(&state, Some(&shipped), Some(custom.as_os_str().to_os_string()), "auto").is_err());
+        assert_eq!(fs::read_to_string(&custom).unwrap(), "InputMode = kbm\nA = Enter\n");
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -10,18 +10,24 @@ import {
 import {
   DRED_MODE_ALWAYS_ON,
   DRED_MODE_DEFAULT,
+  INPUT_MODE_DEFAULT,
+  INPUT_MODE_OPTIONS,
   LAUNCHER_EXTRAS,
   RUNTIME_WIRED_CATALOG_IDS,
   UPSCALER_QUALITY_DEFAULT,
+  inputModeLabel,
   launchSettingsFor,
   listUnwiredProfileFields,
+  parseInputModeLabel,
   parseTargetFps,
   planRuntimeEnv,
+  type InputModeValue,
 } from '../contracts/launch';
 
-/** The Runtime variable each wired catalog row reaches (see contracts/launch.ts). */
+/** The Runtime variable or Keymap line each wired catalog row reaches (see contracts/launch.ts). */
 const CATALOG_RUNTIME_VAR: Record<string, string> = {
   'upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
+  'input-mode': 'Live in Keymap: InputMode (bindings.ini)',
   'dred-mode': `Sent at launch: LARP_D3D12_DRED (${DRED_MODE_ALWAYS_ON} only)`,
 };
 
@@ -62,6 +68,11 @@ interface ProfilesPanelProps {
   hardwareTier: HardwareVendor;
   overrides: Record<string, string>;
   onChangeOverrides: (next: Record<string, string>) => void;
+  inputMode?: InputModeValue;
+  inputModeReadOnly?: boolean;
+  inputModePath?: string | null;
+  inputModeError?: string | null;
+  onChangeInputMode?: (mode: InputModeValue) => void;
   onSelectHardwareTier: (tier: HardwareVendor) => void;
   onChangeProfile: (profile: TuningProfile) => void;
   onRevertStock: () => void;
@@ -180,12 +191,12 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
   {
     id: 'input-mode',
     group: 'Audio & Input',
-    name: 'Input & 1:1 mouse/controller',
-    impact: 'Seamless switching between Xbox/DualSense controllers and raw 1:1 mouse look.',
-    safeDefault: 'Auto (KBM + Gamepad)',
-    value: 'Auto (KBM + Gamepad)',
+    name: 'Input Mode',
+    impact: 'Auto keeps controllers and keyboard & mouse live; Controller Only blocks KB+M; Keyboard & Mouse Only blocks pads. NoHitch hotkeys always work.',
+    safeDefault: inputModeLabel(INPUT_MODE_DEFAULT),
+    value: inputModeLabel(INPUT_MODE_DEFAULT),
     tag: 'All',
-    options: ['Auto (KBM + Gamepad)', 'Controller Priority', 'Raw Mouse Priority'],
+    options: INPUT_MODE_OPTIONS.map((o) => o.label),
   },
   {
     id: 'dred-mode',
@@ -214,6 +225,11 @@ export function ProfilesPanel({
   hardwareTier,
   overrides,
   onChangeOverrides,
+  inputMode = INPUT_MODE_DEFAULT,
+  inputModeReadOnly = false,
+  inputModePath = null,
+  inputModeError = null,
+  onChangeInputMode,
   onSelectHardwareTier,
   onChangeProfile,
   onRevertStock,
@@ -631,8 +647,8 @@ export function ProfilesPanel({
           <div>
             <h2 className="kd-panel-title">Complete All-Settings Catalog (6 groups, hardware-tagged)</h2>
             <div className="kd-subtitle">
-              Upscaler quality and DRED are sent to the Runtime at launch. Every other row is saved
-              but has no Runtime support yet.
+              Upscaler quality, Input Mode and DRED reach the Runtime (Input Mode updates live in
+              bindings.ini). Every other row is saved but has no Runtime support yet.
             </div>
           </div>
           <div className="kd-row-actions">
@@ -672,8 +688,10 @@ export function ProfilesPanel({
             </thead>
             <tbody>
               {visibleSettings.map((row) => {
-                const current = overrides[row.id] ?? row.value;
+                const isInputMode = row.id === 'input-mode';
+                const current = isInputMode ? inputModeLabel(inputMode) : (overrides[row.id] ?? row.value);
                 const modified = current !== row.safeDefault;
+                const readOnly = isInputMode && inputModeReadOnly;
                 return (
                   <tr key={row.id} className={modified ? 'is-selected' : ''}>
                     <td style={{ fontWeight: 600 }}>
@@ -688,6 +706,16 @@ export function ProfilesPanel({
                       >
                         {CATALOG_RUNTIME_VAR[row.id] ?? 'No Runtime support yet'}
                       </div>
+                      {readOnly && (
+                        <div style={{ fontSize: 11, color: 'var(--kd-kerosene)', marginTop: 2 }}>
+                          Read-only (LARP_MNK_BINDINGS set{inputModePath ? `: ${inputModePath}` : ''})
+                        </div>
+                      )}
+                      {isInputMode && inputModeError && (
+                        <div style={{ fontSize: 11, color: 'var(--kd-flag-red)', marginTop: 2 }}>
+                          {inputModeError}
+                        </div>
+                      )}
                     </td>
                     <td style={{ color: 'var(--kd-text-mid)' }}>
                       {getHardwareGroupLabel(row.group, hardwareTier)}
@@ -712,8 +740,15 @@ export function ProfilesPanel({
                         className="kd-input"
                         style={{ height: 30, fontSize: 13 }}
                         aria-label={row.name}
+                        disabled={readOnly}
                         value={current}
-                        onChange={(e) => onChangeOverrides({ ...overrides, [row.id]: e.target.value })}
+                        onChange={(e) => {
+                          if (isInputMode) {
+                            onChangeInputMode?.(parseInputModeLabel(e.target.value));
+                          } else {
+                            onChangeOverrides({ ...overrides, [row.id]: e.target.value });
+                          }
+                        }}
                       >
                         {row.options.map((opt) => (
                           <option key={opt} value={opt}>
@@ -727,11 +762,15 @@ export function ProfilesPanel({
                         type="button"
                         className="kd-key is-muted"
                         style={{ height: 30, padding: '0 10px' }}
-                        disabled={!modified}
+                        disabled={!modified || readOnly}
                         onClick={() => {
-                          const next = { ...overrides };
-                          delete next[row.id];
-                          onChangeOverrides(next);
+                          if (isInputMode) {
+                            onChangeInputMode?.(INPUT_MODE_DEFAULT);
+                          } else {
+                            const next = { ...overrides };
+                            delete next[row.id];
+                            onChangeOverrides(next);
+                          }
                         }}
                       >
                         Reset

@@ -12,8 +12,8 @@
 use nohitch_control_deck_lib::dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
 use nohitch_control_deck_lib::{
-    ClearCacheResult, HostProbeReport, SaveProfileResult, StallEnvelope, TelemetryEnvelope,
-    HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
+    ClearCacheResult, HostProbeReport, InputModeState, SaveProfileResult, StallEnvelope,
+    TelemetryEnvelope, HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use serde::Serialize;
 use std::fs;
@@ -137,6 +137,15 @@ fn save_profile_result() -> SaveProfileResult {
     }
 }
 
+fn input_mode_state() -> InputModeState {
+    InputModeState {
+        mode: "auto".into(),
+        keymap_path: format!(r"{STATE_DIR}\bindings.ini"),
+        read_only: false,
+        error: Some("sample error text".into()),
+    }
+}
+
 fn pretty<T: Serialize>(value: &T) -> String {
     let mut text = serde_json::to_string_pretty(value).expect("sample serializes");
     text.push('\n');
@@ -153,6 +162,7 @@ fn samples() -> Vec<(&'static str, String)> {
         ("LaunchOutcome", pretty(&launch_outcome())),
         ("ClearCacheResult", pretty(&clear_cache_result())),
         ("SaveProfileResult", pretty(&save_profile_result())),
+        ("InputModeState", pretty(&input_mode_state())),
     ]
 }
 

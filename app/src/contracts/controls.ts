@@ -58,7 +58,17 @@ const KEY_NAMES: Record<string, string> = {
   WHEELDOWN: 'Wheel down',
 };
 
-const SETTINGS = new Set(['sensitivity', 'aimsensitivity', 'nativeaim', 'menumouse', 'sprintmode', 'inverty']);
+const SETTINGS = new Set([
+  'sensitivity',
+  'aimsensitivity',
+  'nativeaim',
+  'menumouse',
+  'sprintmode',
+  'inverty',
+  'inputmode',
+  'promptprofile',
+  'profileindicator',
+]);
 
 /** Each input by its name in lower case: the Runtime matches names in any case. */
 const INPUT_BY_LOWER = new Map(Object.keys(LABELS).map((name) => [name.toLowerCase(), name]));

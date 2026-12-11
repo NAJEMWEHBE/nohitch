@@ -313,6 +313,32 @@ pub fn output_size_for(display: Option<(u32, u32)>, user_value: Option<OsString>
         .map(|&(w, h)| format!("{w}x{h}"))
 }
 
+/// Seeds or updates `<state_dir>/bindings.ini` from `<runtime_dir>/bindings.ini`
+/// unless the user already set `LARP_MNK_BINDINGS`, and returns the per-user Keymap path
+/// to send to the Runtime.
+pub fn mnk_bindings_in(
+    runtime_dir: &Path,
+    state_dir: &Path,
+    user_value: Option<OsString>,
+) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let user_keymap = larp_keymap::default_keymap_path(state_dir);
+    let shipped = runtime_dir.join(BINDINGS_FILE_NAME);
+    let shipped_opt = shipped.is_file().then_some(shipped.as_path());
+    if user_keymap.is_file() || shipped_opt.is_some() {
+        let _ = larp_keymap::seed_or_merge_user_keymap(&user_keymap, shipped_opt);
+        if user_keymap.is_file() {
+            return Some(user_keymap);
+        }
+        if shipped.is_file() {
+            return Some(shipped);
+        }
+    }
+    None
+}
+
 /// The layout to send as `LARP_MNK_BINDINGS`: `bindings.ini` next to the Runtime,
 /// unless the user already names a layout of his own in that variable (it reaches
 /// the Runtime through the inherited environment). Without it, mouse and keyboard
@@ -360,7 +386,7 @@ pub fn build_launch_plan(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    if let Some(layout) = mnk_bindings(&cwd, std::env::var_os("LARP_MNK_BINDINGS")) {
+    if let Some(layout) = mnk_bindings_in(&cwd, state_dir, std::env::var_os("LARP_MNK_BINDINGS")) {
         env.push(("LARP_MNK_BINDINGS".to_string(), layout.to_string_lossy().into_owned()));
     }
     if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
@@ -1000,6 +1026,64 @@ mod tests {
     }
 
     #[test]
+    fn mnk_bindings_seeds_per_user_keymap_from_shipped_and_merges_updates() {
+        let runtime_dir = temp_dir("mnk-shipped");
+        let state_dir = temp_dir("mnk-state");
+
+        // Neither shipped nor per-user exists -> nothing sent.
+        assert_eq!(mnk_bindings_in(&runtime_dir, &state_dir, None), None);
+        assert!(!state_dir.join(BINDINGS_FILE_NAME).exists());
+
+        // Shipped exists -> seeded into per-user state folder, and state folder path is returned.
+        fs::write(runtime_dir.join(BINDINGS_FILE_NAME), "A = Enter, Space\r\nB = Backspace\r\n").unwrap();
+        let seeded = mnk_bindings_in(&runtime_dir, &state_dir, None);
+        assert_eq!(seeded, Some(state_dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(
+            fs::read_to_string(state_dir.join(BINDINGS_FILE_NAME)).unwrap(),
+            "A = Enter, Space\r\nB = Backspace\r\n"
+        );
+
+        // Player rebinds A and clears B; shipped update adds X = R -> X is merged, A and cleared B stay.
+        larp_keymap::patch_file_locked(
+            &state_dir.join(BINDINGS_FILE_NAME),
+            &[
+                larp_keymap::Patch::ActionSlots {
+                    action: "A".into(),
+                    primary: Some("F".into()),
+                    secondary: None,
+                },
+                larp_keymap::Patch::ActionSlots {
+                    action: "B".into(),
+                    primary: None,
+                    secondary: None,
+                },
+            ],
+        )
+        .unwrap();
+        fs::write(
+            runtime_dir.join(BINDINGS_FILE_NAME),
+            "A = Enter, Space\r\nB = Backspace\r\nX = R\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mnk_bindings_in(&runtime_dir, &state_dir, Some(OsString::new())),
+            Some(state_dir.join(BINDINGS_FILE_NAME))
+        );
+        let parsed = larp_keymap::parse_keymap(&fs::read_to_string(state_dir.join(BINDINGS_FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(parsed.buttons[0], vec![b'F']);
+        assert!(parsed.buttons[1].is_empty());
+        assert_eq!(parsed.buttons[2], vec![b'R']);
+
+        // User-set LARP_MNK_BINDINGS wins: returns None and never touches state dir.
+        let other_state = temp_dir("mnk-user-override");
+        assert_eq!(
+            mnk_bindings_in(&runtime_dir, &other_state, Some(OsString::from("D:\\mine.ini"))),
+            None
+        );
+        assert!(!other_state.join(BINDINGS_FILE_NAME).exists());
+    }
+
+    #[test]
     fn mouse_and_keyboard_layout_next_to_the_runtime_is_sent() {
         let dir = temp_dir("mnk");
         // No layout file: nothing sent.
@@ -1017,15 +1101,19 @@ mod tests {
             return; // A layout of the user's own: the Deck sends nothing (the test above).
         }
         let dir = temp_dir("plan mnk \u{0644}\u{0639}\u{0628}\u{0629}");
-        let runtime = dir.join(RUNTIME_EXE_NAME);
+        let runtime_dir = dir.join("runtime");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let runtime = runtime_dir.join(RUNTIME_EXE_NAME);
         fs::copy(system32("where.exe"), &runtime).unwrap();
         let s = LaunchSettings { telemetry: true, ..Default::default() };
-        let without = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
+        let without = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &state_dir).unwrap();
         assert!(without.env.iter().all(|(k, _)| k != "LARP_MNK_BINDINGS"));
-        fs::write(dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
-        let plan = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
+        fs::write(runtime_dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
+        let plan = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &state_dir).unwrap();
         let sent = plan.env.iter().find(|(k, _)| k == "LARP_MNK_BINDINGS").map(|(_, v)| PathBuf::from(v));
-        assert_eq!(sent, Some(dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(sent, Some(state_dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(fs::read_to_string(state_dir.join(BINDINGS_FILE_NAME)).unwrap(), "A = Enter\n");
     }
 
     #[test]
