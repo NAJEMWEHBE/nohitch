@@ -295,6 +295,77 @@ describe('unticking a row releases the hand-set rows its links pulled in', () =>
   });
 });
 
+describe('a row the user ticked on purpose stays ticked', () => {
+  it('unticking an unrelated row keeps a picked frame generation and the partners it needs', () => {
+    const rec = recommendForHost(PROBES.rtx40, { vrr: 'yes' });
+    const start = current({ upscalerMode: 'dlss_sr', presentMode: 'vsync', targetFps: 50 });
+    const rows = buildSetupSheet(start, rec, ['target-fps'], 'nvidia-rtx');
+    const open = defaultTicks(rows);
+    const withFg = toggleTick(rows, open, 'frame-generation', []);
+    expect(withFg).toEqual(expect.arrayContaining(['frame-generation', 'target-fps']));
+    const after = toggleTick(rows, withFg, 'compile-workers', ['frame-generation']);
+    expect(after).toEqual(expect.arrayContaining(['frame-generation', 'target-fps']));
+    expect(after).not.toContain('compile-workers');
+  });
+
+  it('an All Settings edit that makes the pick match releases the hand-set partner it had pulled in', () => {
+    const rec = recommendForHost(PROBES.rtx20, { vrr: 'yes' });
+    const startState = current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 120 });
+    const rows = buildSetupSheet(startState, rec, ['target-fps'], 'nvidia-rtx');
+    const ticked = toggleTick(rows, defaultTicks(rows), 'frame-generation', []);
+    expect(ticked).toContain('target-fps');
+    // The user turns frame generation off in All Settings: that row now matches.
+    const edited = { ...startState, profile: { ...startState.profile, presentMode: 'vsync' as const } };
+    const after = buildSetupSheet(edited, rec, ['target-fps', 'frame-generation'], 'nvidia-rtx');
+    const next = reconcileTicks(after, ticked, ['target-fps'], ['target-fps', 'frame-generation'], rows, ['frame-generation']);
+    expect(next).not.toContain('target-fps');
+  });
+
+  it('random tick/untick sequences: picks outside the linked group survive, and every hand-set tick is a pick, forced, or a pick\'s partner', () => {
+    let seed = 12345;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const LINKED = new Set<LaunchSettingId>(['upscaler', 'frame-generation', 'target-fps']);
+    const starts = [current(), current({ upscalerMode: 'native', presentMode: 'vsync', targetFps: 50 }), current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g', targetFps: 120 })];
+    const handSets: LaunchSettingId[][] = [[], ['upscaler'], ['target-fps'], ['frame-generation', 'target-fps'], ['compile-workers', 'upscaler']];
+    for (let run = 0; run < 1500; run++) {
+      const p = Object.values(PROBES)[rand(6)];
+      const vrr = (['yes', 'no', 'unsure'] as const)[rand(3)];
+      const opts = { vrrAnswered: vrr !== 'unsure' };
+      const rows = buildSetupSheet(starts[rand(3)], recommendForHost(p, { vrr }), handSets[rand(5)], (['nvidia-rtx', 'amd-rdna'] as const)[rand(2)]);
+      let ticked = defaultTicks(rows, opts);
+      let picks: LaunchSettingId[] = [];
+      for (let step = 0; step < 8; step++) {
+        const changeable = rows.filter((r) => !r.same);
+        if (changeable.length === 0) break;
+        const id = changeable[rand(changeable.length)].id;
+        const turningOn = !ticked.includes(id);
+        const livePicks = picks.filter((x) => ticked.includes(x));
+        const before = ticked;
+        ticked = toggleTick(rows, ticked, id, livePicks, opts);
+        picks = turningOn ? [...livePicks, id] : livePicks.filter((x) => x !== id);
+        const tag = `run ${run} step ${step} ${turningOn ? '+' : '-'}${id}`;
+        if (!turningOn) {
+          for (const pk of livePicks) {
+            if (pk === id || !before.includes(pk)) continue;
+            if (LINKED.has(pk) && LINKED.has(id)) continue;
+            expect(ticked, `${tag}: pick ${pk} lost`).toContain(pk);
+          }
+        }
+        const allowed = normalizeTicks(rows, picks.filter((x) => ticked.includes(x)));
+        for (const r of rows) {
+          if (r.userSet && !r.forced && ticked.includes(r.id)) {
+            const detail = rows.map((x) => `${x.id}:${x.nowValue}->${x.recValue}${x.userSet ? ' hand' : ''}${x.forced ? ' forced' : ''}${x.same ? ' same' : ''}`).join('; ');
+            expect(allowed, `${tag}: hand-set ${r.id} ticked | before ${before} | picks ${livePicks} | ${JSON.stringify(opts)} | ${detail}`).toContain(r.id);
+          }
+        }
+      }
+    }
+  });
+});
+
 describe('a start with frame generation on and no upscaler (selectable in All Settings)', () => {
   it('unticking the upscaler leaves nothing ticked: an "Already set" row is never pulled in', () => {
     const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });

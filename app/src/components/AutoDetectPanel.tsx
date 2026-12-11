@@ -243,7 +243,10 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   useEffect(() => {
     if (phase !== 'sheet') return;
     const prevRows = seenRows.current ?? rows;
-    setTicked((t) => reconcileTicks(rows, t, seenTouched.current, props.touched, prevRows));
+    const opts = { vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(probe, bias) };
+    setTicked((t) =>
+      reconcileTicks(rows, t, seenTouched.current, props.touched, prevRows, picks.filter((p) => t.includes(p)), opts)
+    );
     seenTouched.current = props.touched;
     seenRows.current = rows;
   }, [rows, phase]);

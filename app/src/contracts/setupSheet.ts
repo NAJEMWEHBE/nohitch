@@ -171,7 +171,9 @@ export function reconcileTicks(
   ticked: readonly LaunchSettingId[],
   prevTouched: readonly LaunchSettingId[],
   touched: readonly LaunchSettingId[],
-  prevRows: readonly SheetRow[] = rows
+  prevRows: readonly SheetRow[] = rows,
+  picks?: readonly LaunchSettingId[],
+  options: { vrrAnswered?: boolean } = {}
 ): LaunchSettingId[] {
   // Fresh: newly hand-set, or a value that changed since the ticks were set (a re-edit of a
   // row already hand-set counts too).
@@ -181,6 +183,8 @@ export function reconcileTicks(
   };
   const fresh = LAUNCH_SETTING_IDS.filter((id) => (touched.includes(id) && !prevTouched.includes(id)) || changed(id));
   const kept = ticked.filter((id) => !fresh.includes(id) && rows.some((r) => r.id === id && !r.same));
+  // With the panel's picks: a row a pick had pulled in goes when that pick no longer needs it.
+  if (picks) return settleTicks(rows, kept, picks, options);
   return resolveLinks(rows, kept, 'drop');
 }
 
@@ -269,13 +273,53 @@ export function toggleTick(
 ): LaunchSettingId[] {
   if (!ticked.includes(id)) return resolveLinks(rows, [...ticked, id], 'add');
   if (rowOf(rows, id)?.forced) return resolveLinks(rows, ticked, 'add');
-  const opening = defaultTicks(rows, options);
-  const kept = (t: LaunchSettingId) => opening.includes(t) || picks.includes(t) || !!rowOf(rows, t)?.forced;
-  return resolveLinks(
+  return settleTicks(
     rows,
-    ticked.filter((t) => t !== id && kept(t)),
-    'drop'
+    ticked.filter((t) => t !== id),
+    picks.filter((p) => p !== id),
+    options
   );
+}
+
+/**
+ * Keeps only allowed rows, mends links by dropping, and repeats: a pick that had to drop no
+ * longer holds the partners it pulled in.
+ */
+function settleTicks(
+  rows: readonly SheetRow[],
+  ticked: readonly LaunchSettingId[],
+  picks: readonly LaunchSettingId[],
+  options: { vrrAnswered?: boolean }
+): LaunchSettingId[] {
+  let current = [...ticked];
+  for (let i = 0; i <= LAUNCH_SETTING_IDS.length; i++) {
+    const allowed = allowedTicks(
+      rows,
+      picks.filter((p) => current.includes(p)),
+      options
+    );
+    const next = resolveLinks(
+      rows,
+      current.filter((t) => allowed.includes(t)),
+      'drop'
+    );
+    if (next.length === current.length && next.every((t) => current.includes(t))) return next;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * The rows that may stay ticked: the opening ticks, the user's picks, the partners those
+ * picks need, and forced rows. Any other row was pulled in by a link that no longer holds.
+ */
+function allowedTicks(
+  rows: readonly SheetRow[],
+  picks: readonly LaunchSettingId[],
+  options: { vrrAnswered?: boolean }
+): LaunchSettingId[] {
+  const livePicks = picks.filter((p) => rows.some((r) => r.id === p && !r.same));
+  return resolveLinks(rows, [...defaultTicks(rows, options), ...livePicks], 'add');
 }
 
 export interface ApplyResult {
