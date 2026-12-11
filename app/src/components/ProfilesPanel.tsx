@@ -20,6 +20,10 @@ import {
   planRuntimeEnv,
 } from '../contracts/launch';
 
+import type { PrewarmStatus } from '../contracts/prewarm';
+import { isTauriDesktop } from '../services/tauriBridge';
+import { PrewarmControl } from './PrewarmControl';
+
 /** The Runtime variable each wired catalog row reaches (see contracts/launch.ts). */
 const CATALOG_RUNTIME_VAR: Record<string, string> = {
   'upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
@@ -69,6 +73,16 @@ interface ProfilesPanelProps {
   onRevertStock: () => void;
   onCacheReset: () => void;
   cacheResetMessage: string | null;
+  /** Shader pre-compile: all optional, so the panel still renders without a backend. */
+  prewarmStatus?: PrewarmStatus | null;
+  /** The game is running, so a pre-compile may not start. */
+  gameRunning?: boolean;
+  onStartPrewarm?: () => void;
+  onStopPrewarm?: () => void;
+  /** Re-reads the pre-compile status when All settings opens. */
+  onRefreshPrewarm?: () => void;
+  /** Why the last pre-compile start was refused. */
+  prewarmError?: string | null;
 }
 
 interface SettingCatalogRow {
@@ -222,6 +236,12 @@ export function ProfilesPanel({
   onRevertStock,
   onCacheReset,
   cacheResetMessage,
+  prewarmStatus = null,
+  gameRunning = false,
+  onStartPrewarm,
+  onStopPrewarm,
+  onRefreshPrewarm,
+  prewarmError = null,
 }: ProfilesPanelProps) {
   const [holdProgress, setHoldProgress] = useState(0);
   const [settingsSearch, setSettingsSearch] = useState('');
@@ -239,6 +259,12 @@ export function ProfilesPanel({
   ];
   const unwiredFields = listUnwiredProfileFields();
   const groups = ['All', ...Array.from(new Set(DEFAULT_SETTINGS_CATALOG.map((s) => s.group)))];
+
+  // Opening All settings re-reads the pre-compile status, so the count is current.
+  useEffect(() => {
+    // Once per open: a new callback identity must not re-fire it.
+    onRefreshPrewarm?.();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -598,36 +624,49 @@ export function ProfilesPanel({
 
             <div style={{ borderTop: 'var(--kd-rule)', paddingTop: 14 }}>
               <div className="kd-label" style={{ marginBottom: 8 }}>
-                Cache maintenance (hold 600 ms to confirm)
+                Shader cache (hold 600 ms to clear)
               </div>
-              <button
-                type="button"
-                className="kd-key is-danger"
-                onPointerDown={startHold}
-                onPointerUp={stopHold}
-                onPointerLeave={stopHold}
-                onPointerCancel={stopHold}
-                onKeyDown={(e) => {
-                  if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
-                    e.preventDefault();
-                    startHold();
-                  }
-                }}
-                onKeyUp={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    stopHold();
-                  }
-                }}
-                onBlur={stopHold}
-              >
-                <span className="kd-key-fill" style={{ height: `${holdProgress}%` }} />
-                <span>Hold to clear derived shader cache</span>
-              </button>
-              {cacheResetMessage && (
-                <div className="kd-subtitle" style={{ color: 'var(--kd-kerosene)', marginTop: 8 }}>
-                  {cacheResetMessage}
+              <div className="kd-cache-actions">
+                <div>
+                  <button
+                    type="button"
+                    className="kd-key is-danger"
+                    onPointerDown={startHold}
+                    onPointerUp={stopHold}
+                    onPointerLeave={stopHold}
+                    onPointerCancel={stopHold}
+                    onKeyDown={(e) => {
+                      if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
+                        e.preventDefault();
+                        startHold();
+                      }
+                    }}
+                    onKeyUp={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        stopHold();
+                      }
+                    }}
+                    onBlur={stopHold}
+                  >
+                    <span className="kd-key-fill" style={{ height: `${holdProgress}%` }} />
+                    <span>Hold to clear derived shader cache</span>
+                  </button>
+                  {cacheResetMessage && (
+                    <div className="kd-subtitle" style={{ color: 'var(--kd-kerosene)', marginTop: 8 }}>
+                      {cacheResetMessage}
+                    </div>
+                  )}
                 </div>
-              )}
+                <PrewarmControl
+                  variant="settings"
+                  status={prewarmStatus}
+                  gameRunning={gameRunning}
+                  desktop={isTauriDesktop()}
+                  onStart={() => onStartPrewarm?.()}
+                  onStop={() => onStopPrewarm?.()}
+                  error={prewarmError}
+                />
+              </div>
             </div>
           </div>
         </div>
