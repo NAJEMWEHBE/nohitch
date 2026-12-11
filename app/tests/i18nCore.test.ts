@@ -1,8 +1,10 @@
+/// <reference types="vite/client" />
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { translateBackendMessage } from '../src/i18n/backendMessages';
 import { I18nProvider, useI18n } from '../src/i18n/context';
+import i18nContextSource from '../src/i18n/context.tsx?raw';
 import {
   LOCALE_DICTIONARIES,
   LOCALE_STORAGE_KEY,
@@ -207,9 +209,17 @@ describe('backend message translation', () => {
       'Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent.',
       'Commit reserve 99 GiB: the Runtime takes 1 to 16 GiB, held to 16.',
       'Commit reserve 2.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent.',
+      'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.',
+      'NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\\Games\\NoHitch.',
+      'NoHitch is inside a protected Windows system folder. Move the folder to a plain local path like C:\\Games\\NoHitch.',
     ]) {
+      expect(translateBackendMessage('en', newWarning)).toBe(newWarning);
+      for (const meta of SUPPORTED_LOCALES) {
+        if (meta.code === 'en') continue;
+        const localized = translateBackendMessage(meta.code, newWarning);
+        expect(localized, `${meta.code} backend translation missing for ${newWarning}`).not.toBe(newWarning);
+      }
       const ar = translateBackendMessage('ar', newWarning);
-      expect(ar, `Arabic backend translation missing for ${newWarning}`).not.toBe(newWarning);
       expect(ar).toMatch(/[\u0600-\u06FF]/);
     }
   });
@@ -277,5 +287,11 @@ describe('I18nProvider & useI18n SSR safety', () => {
     expect(arabic).toContain('data-locale="ar"');
     expect(arabic).toContain('data-dir="rtl"');
     expect(arabic).toContain('data-native="العربية"');
+  });
+
+  it('throws when useI18n is called outside a React component render and avoids React private internals', () => {
+    expect(() => useI18n()).toThrow();
+    expect(i18nContextSource).not.toContain('__CLIENT_INTERNALS');
+    expect(i18nContextSource).not.toContain('__SERVER_INTERNALS');
   });
 });

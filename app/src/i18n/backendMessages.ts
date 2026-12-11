@@ -31,6 +31,12 @@ const EXACT_BACKEND_MESSAGES: Readonly<Record<string, TranslationKey>> = {
   "cache_dir and save_dir must not contain '..' path segments": 'backend.cacheIsolationParentTraversal',
   'cache_dir and save_dir must be absolute paths': 'backend.cacheIsolationNotAbsolute',
   "cannot find the Runtime's folders: set LARP_CACHE_DIR and LARP_DATA_DIR": 'backend.cacheRuntimeFoldersMissing',
+  'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.':
+    'backend.installDirOneDrive',
+  'NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\\Games\\NoHitch.':
+    'backend.installDirProgramFiles',
+  'NoHitch is inside a protected Windows system folder. Move the folder to a plain local path like C:\\Games\\NoHitch.':
+    'backend.installDirWindowsSystem',
 };
 
 interface BackendPattern {

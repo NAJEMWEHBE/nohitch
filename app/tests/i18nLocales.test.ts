@@ -7,6 +7,7 @@ import { recommendForHost, type AutoDetectProbe } from '../src/contracts/autoDet
 import { buildSetupSheet } from '../src/contracts/setupSheet';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 import { I18nProvider } from '../src/i18n/context';
+import { formatProfileDescription } from '../src/i18n/formatters';
 import { LOCALE_DICTIONARIES, SUPPORTED_LOCALES, translate } from '../src/i18n/index';
 import { en } from '../src/i18n/locales/en';
 import { OVERLAY_STRINGS } from '../src/strings/overlay';
@@ -208,5 +209,243 @@ describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', (
   it('flips external release arrow in RTL via .kd-arrow-ext', () => {
     expect(deckCss).toContain('[dir="rtl"] .kd-arrow-ext');
     expect(deckCss).toContain('scaleX(-1)');
+  });
+
+  it('Arabic dictionary has balanced bidi isolates, no unisolated Latin in mixed prose, and clean grammar', () => {
+    const arDict = LOCALE_DICTIONARIES.ar;
+    const unbalanced: string[] = [];
+    const unisolated: string[] = [];
+
+    for (const key of EN_KEYS) {
+      const value = arDict[key];
+      let depth = 0;
+      for (const ch of value) {
+        if (ch === '\u2066' || ch === '\u2067') depth++;
+        else if (ch === '\u2069') {
+          depth--;
+          if (depth < 0) break;
+        }
+      }
+      if (depth !== 0) {
+        unbalanced.push(`${key}: ${value}`);
+        continue;
+      }
+
+      // Skip pure-LTR command placeholders where Arabic sits inside RLI..PDI.
+      if (key === 'launch.commandPlaceholder' || key === 'launch.stateDirPlaceholder') {
+        if (/[\u0600-\u06FF]/.test(value) && !/<\u2067.*\u2069>/.test(value)) {
+          unisolated.push(`${key}: ${value}`);
+        }
+        continue;
+      }
+
+      // For mixed Arabic + Latin strings, strip placeholders and LRI..PDI segments, then ensure no raw Latin letters remain.
+      if (/[\u0600-\u06FF]/.test(value) && /[A-Za-z]/.test(value)) {
+        const stripped = value
+          .replace(/\u2066[^\u2066\u2069]*\u2069/g, '')
+          .replace(/\{[a-zA-Z0-9_.-]+\}/g, '');
+        if (/[A-Za-z]/.test(stripped)) {
+          unisolated.push(`${key}: ${value}`);
+        }
+      }
+    }
+
+    expect(unbalanced, 'unbalanced bidi isolates in ar').toEqual([]);
+    expect(unisolated, 'unisolated Latin tokens in mixed Arabic strings').toEqual([]);
+
+    // Grammar & native wording regressions from PR #7 review.
+    const arT = (k: TranslationKey, p?: Record<string, string | number>) => translate('ar', k, p);
+    const nullRec = recommendForHost(null, { t: arT });
+    expect(nullRec.settings['commit-reserve'].reason).not.toContain('لأن لم');
+    expect(arDict['autoDetect.reason.fpsFrameGen']).not.toContain('إطارًا');
+    expect(arDict['prewarm.summaryRemainingPlural']).not.toContain('مظلّلًا');
+    expect(arDict['deck.detectMyHardware']).toBe('فحص عتاد الجهاز');
+    expect(arDict['deck.persistenceOn']).toBe('بقاء الأثر: مفعّل');
+    expect(arDict['shaders.heroInterfacesLabel']).toBe('واجهات غير محوّلة');
+    expect(arDict['shaders.searchPlaceholder']).toBe('ابحث ببصمة المظلّل…');
+    expect(arDict['quickGuide.fixes.heading']).not.toContain('WINDOWS');
+  });
+
+  it('autoDetect and profile descriptions leak zero raw English values or ASCII list commas into non-en locales', () => {
+    const probes: Array<{ label: string; probe: AutoDetectProbe | null; opts?: { ramGb?: number; bias?: 'performance' | 'balanced' | 'quality'; vrr?: 'yes' | 'no' | 'unsure'; nvidiaFrameGenFiles?: boolean } }> = [
+      {
+        label: 'rtx40-quality',
+        probe: {
+          adapter_name: 'Example GeForce RTX 4070',
+          vendor_id: 0x10de,
+          vendor_profile: 'nvidia-rtx',
+          dedicated_vram_mb: 12 * 1024,
+          dxr_tier: '1.1',
+          cpu_logical_cores: 16,
+          display_refresh_hz: 144,
+          total_ram_mb: 32 * 1024,
+        },
+        opts: { bias: 'quality', vrr: 'yes', nvidiaFrameGenFiles: true },
+      },
+      {
+        label: 'rtx40-performance',
+        probe: {
+          adapter_name: 'Example GeForce RTX 4070',
+          vendor_id: 0x10de,
+          vendor_profile: 'nvidia-rtx',
+          dedicated_vram_mb: 12 * 1024,
+          dxr_tier: '1.1',
+          cpu_logical_cores: 16,
+          display_refresh_hz: 144,
+          total_ram_mb: 32 * 1024,
+        },
+        opts: { bias: 'performance', vrr: 'no', nvidiaFrameGenFiles: true },
+      },
+      {
+        label: 'amd-rdna3',
+        probe: SAMPLE_AMD_PROBE,
+        opts: { bias: 'balanced', vrr: 'yes' },
+      },
+      {
+        label: 'intel-arc',
+        probe: {
+          adapter_name: 'Example Intel Arc B580',
+          vendor_id: 0x8086,
+          vendor_profile: 'intel-arc',
+          dedicated_vram_mb: 12 * 1024,
+          dxr_tier: '1.1',
+          cpu_logical_cores: 12,
+          display_refresh_hz: 144,
+          total_ram_mb: 32 * 1024,
+        },
+        opts: { bias: 'balanced', vrr: 'yes' },
+      },
+      {
+        label: 'nvidia-unknown-gen',
+        probe: {
+          adapter_name: 'Example NVIDIA Graphics',
+          vendor_id: 0x10de,
+          vendor_profile: 'nvidia-rtx',
+          dedicated_vram_mb: 12 * 1024,
+          dxr_tier: '1.1',
+          cpu_logical_cores: 8,
+          display_refresh_hz: 144,
+          total_ram_mb: 16 * 1024,
+        },
+      },
+      {
+        label: 'fallback-unknown-vendor',
+        probe: {
+          adapter_name: 'Generic Render Device',
+          vendor_id: 0x1414,
+          vendor_profile: 'unknown',
+          dedicated_vram_mb: 0,
+          dxr_tier: 'None',
+          cpu_logical_cores: 8,
+          display_refresh_hz: 60,
+          total_ram_mb: 16 * 1024,
+        },
+      },
+      {
+        label: 'fallback-integrated-name',
+        probe: {
+          adapter_name: 'Intel(R) UHD Graphics 770',
+          vendor_id: 0x8086,
+          vendor_profile: 'intel-arc',
+          dedicated_vram_mb: 0,
+          dxr_tier: 'None',
+          cpu_logical_cores: 8,
+          display_refresh_hz: 60,
+          total_ram_mb: 16 * 1024,
+        },
+      },
+      {
+        label: 'fallback-low-vram',
+        probe: {
+          adapter_name: 'Example AMD Adapter',
+          vendor_id: 0x1002,
+          vendor_profile: 'amd-rdna',
+          dedicated_vram_mb: 512,
+          dxr_tier: 'None',
+          cpu_logical_cores: 8,
+          display_refresh_hz: 60,
+          total_ram_mb: 16 * 1024,
+        },
+      },
+      {
+        label: 'fallback-null',
+        probe: null,
+      },
+    ];
+
+    const rawEnglishLeaks = [
+      /\bstandard-1M\b/,
+      /\bunified-2M\b/,
+      /GPU vendor not recognised/,
+      /is an integrated chip by name/,
+      /VRAM not given, so it is treated as integrated/,
+      /looks integrated \(/,
+      /generation not given/,
+      /series not given/,
+      /no tensor cores/,
+      /\bthe GPU\b/,
+    ];
+
+    for (const meta of SUPPORTED_LOCALES) {
+      if (meta.code === 'en') continue;
+      const t = (k: TranslationKey, p?: Record<string, string | number>) => translate(meta.code, k, p);
+
+      for (const item of probes) {
+        const rec = recommendForHost(item.probe, { ...item.opts, t });
+        const allText = [rec.hardwareSummary, ...rec.reasons, ...rec.notWired].join('\n');
+        for (const leak of rawEnglishLeaks) {
+          expect(allText, `${meta.code} (${item.label}) leaked raw English ${leak}`).not.toMatch(leak);
+        }
+
+        // Upscaler quality reason must contain the localized quality word, never raw English when translated.
+        const localizedQuality = t(
+          (
+            {
+              'Native AA': 'settings.item.upscaler-quality.opt.nativeAa',
+              Quality: 'settings.item.upscaler-quality.opt.quality',
+              Balanced: 'settings.item.upscaler-quality.opt.balanced',
+              Performance: 'settings.item.upscaler-quality.opt.performance',
+            } as const
+          )[rec.overrides['upscaler-quality']]
+        );
+        expect(
+          rec.settings['upscaler-quality'].reason,
+          `${meta.code} (${item.label}) missing localized upscaler quality`
+        ).toContain(localizedQuality);
+
+        // Bias word must be localized when qualityBiasShifted fires.
+        if (item.opts?.bias && item.opts.bias !== 'balanced') {
+          const biasWord = t(
+            item.opts.bias === 'quality'
+              ? 'autoDetect.biasWord.quality'
+              : 'autoDetect.biasWord.performance'
+          );
+          expect(
+            rec.settings['upscaler-quality'].reason,
+            `${meta.code} (${item.label}) missing localized bias word`
+          ).toContain(biasWord);
+        }
+      }
+
+      if (meta.code === 'ar') {
+        const rec = recommendForHost(SAMPLE_AMD_PROBE, { t });
+        expect(rec.hardwareSummary, 'Arabic hardwareSummary leaked ASCII comma').not.toContain(', ');
+        const desc = formatProfileDescription(STOCK_PROFILES[1], t);
+        expect(desc, 'Arabic profile description leaked ASCII comma').not.toContain(', ');
+      }
+    }
+  });
+
+  it('fixes European locale mistranslations, ru FSR FG note, and de group labels', () => {
+    expect(LOCALE_DICTIONARIES.de['shaders.heroInterfacesLabel']).not.toMatch(/Unübersetzt/i);
+    expect(LOCALE_DICTIONARIES.es['shaders.heroInterfacesLabel']).not.toMatch(/sin traducir/i);
+    expect(LOCALE_DICTIONARIES.fr['shaders.heroInterfacesLabel']).not.toMatch(/non traduites/i);
+    expect(LOCALE_DICTIONARIES['pt-BR']['shaders.heroInterfacesLabel']).not.toMatch(/não traduzidas/i);
+    expect(LOCALE_DICTIONARIES.ru['shaders.heroInterfacesLabel']).not.toMatch(/Непереведённ/i);
+
+    expect(LOCALE_DICTIONARIES.ru['nvidiaFiles.missingFg']).toMatch(/FSR Frame Generation|генерац.*FSR/i);
+
+    expect(LOCALE_DICTIONARIES.de['settings.group.upscalingFg']).not.toBe(en['settings.group.upscalingFg']);
+    expect(LOCALE_DICTIONARIES.de['settings.group.upscalingPacing']).not.toBe(en['settings.group.upscalingPacing']);
   });
 });

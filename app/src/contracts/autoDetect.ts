@@ -6,6 +6,7 @@
 import profileData from '../../../tools/hardwareProfiles.json';
 import { createAutoTuner, type HardwareProfileRecommendation } from '../../../tools/autoTuneCore.mjs';
 import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
+import type { TranslationKey } from '../i18n/types';
 import type { HardwareVendor, TuningProfile } from './telemetry';
 
 const tuner = createAutoTuner(profileData);
@@ -134,6 +135,73 @@ const VENDOR_KEY: Record<string, HardwareVendor> = {
   intel: 'intel-arc',
 };
 
+const QUALITY_LABEL_KEYS: Readonly<Record<UpscalerQuality, TranslationKey>> = {
+  'Native AA': 'settings.item.upscaler-quality.opt.nativeAa',
+  Quality: 'settings.item.upscaler-quality.opt.quality',
+  Balanced: 'settings.item.upscaler-quality.opt.balanced',
+  Performance: 'settings.item.upscaler-quality.opt.performance',
+};
+
+const BIAS_WORD_KEYS: Readonly<Record<AutoDetectBias, TranslationKey>> = {
+  performance: 'autoDetect.biasWord.performance',
+  balanced: 'autoDetect.biasWord.balanced',
+  quality: 'autoDetect.biasWord.quality',
+};
+
+const DESCRIPTOR_HEAP_KEYS: Readonly<Record<string, TranslationKey>> = {
+  'standard-1M': 'autoDetect.descriptorHeap.standard1M',
+  'unified-2M': 'autoDetect.descriptorHeap.unified2M',
+};
+
+const ARCH_LABEL_KEYS: Readonly<Record<string, TranslationKey>> = {
+  'GeForce GTX (no tensor cores)': 'autoDetect.arch.gtx',
+  'GeForce RTX (generation not given)': 'autoDetect.arch.rtxUnknown',
+  'GeForce (no DXR 1.1, generation not given)': 'autoDetect.arch.nvidiaUnknown',
+  'Radeon RX (generation not given)': 'autoDetect.arch.rdnaUnknown',
+  'Arc (series not given)': 'autoDetect.arch.arcUnknown',
+  'Unknown or integrated GPU': 'autoDetect.arch.unknown',
+};
+
+function localizeFallbackFailure(rawFailure: string, tr: TranslateFn): string {
+  const trimmed = rawFailure.trim();
+  if (!trimmed) return tr('autoDetect.summary.gpuUnconfirmedFailure');
+  if (trimmed === 'GPU vendor not recognised as NVIDIA, AMD or Intel') {
+    return tr('autoDetect.failure.unknownVendor');
+  }
+  const byName = trimmed.match(
+    /^(NVIDIA|AMD|Intel) GPU "(.*)" is an integrated chip by name \(its (.+?) is shared system memory\)$/
+  );
+  if (byName) {
+    return tr('autoDetect.failure.integratedByName', {
+      vendor: byName[1],
+      gpu: byName[2],
+      vram: byName[3],
+    });
+  }
+  const noVram = trimmed.match(/^(NVIDIA|AMD|Intel) GPU with VRAM not given, so it is treated as integrated$/);
+  if (noVram) {
+    return tr('autoDetect.failure.vramNotGiven', { vendor: noVram[1] });
+  }
+  const lowVram = trimmed.match(
+    /^(NVIDIA|AMD|Intel) GPU looks integrated \((.+?) dedicated VRAM, under (.+?) GB\)$/
+  );
+  if (lowVram) {
+    return tr('autoDetect.failure.lowVramIntegrated', {
+      vendor: lowVram[1],
+      vram: lowVram[2],
+      minGb: lowVram[3],
+    });
+  }
+  return tr('autoDetect.summary.gpuUnconfirmedFailure');
+}
+
+function localizeArchLabel(rawArchLabel: string, tr: TranslateFn): string {
+  if (Object.hasOwn(ARCH_LABEL_KEYS, rawArchLabel)) {
+    return tr(ARCH_LABEL_KEYS[rawArchLabel]);
+  }
+  return tr('common.ltrIsolate', { value: rawArchLabel });
+}
+
 const T = tuner.PROFILE_DATA.thresholds as {
   upscalerQualityMinVramGb: number;
   upscalerQualityScalePercent: Record<UpscalerQuality, number>;
@@ -256,72 +324,78 @@ export function recommendForHost(
   const subrenderWorkers = clampInt(t.subrenderWorkers, RUNTIME_RANGES.subrenderWorkers.min, RUNTIME_RANGES.subrenderWorkers.max);
 
   // ---- Summary ----
+  const listSep = tr('common.listSeparator');
   const vramText = vramGb !== undefined ? tr('autoDetect.summary.vramDetected', { vram: fmtGb(vramGb) }) : tr('autoDetect.summary.vramUnknown');
   const hzText = rawHz !== undefined ? tr('autoDetect.summary.hzDetected', { hz }) : tr('autoDetect.summary.hzUnknown', { hz });
-  const rest = `${ramText}, ${tr('autoDetect.summary.cores', { cores: coresUsed })}, ${hzText}`;
+  const rest = [ramText, tr('autoDetect.summary.cores', { cores: coresUsed }), hzText].join(listSep);
+  const archText = localizeArchLabel(t.archLabel, tr);
+  const adapterDisplay = adapter ? tr('common.ltrIsolate', { value: adapter }) : '';
   let hardwareSummary: string;
   let failure = '';
   if (!probe) {
     failure = tr('autoDetect.summary.noProbeFailure');
     hardwareSummary = tr('autoDetect.summary.noProbe', { rest });
   } else if (fallback) {
-    failure = t.reason.split(': safe fallback profile.')[0] || tr('autoDetect.summary.gpuUnconfirmedFailure');
+    failure = localizeFallbackFailure(t.reason.split(': safe fallback profile.')[0] ?? '', tr);
     hardwareSummary = tr('autoDetect.summary.unconfirmedGpu', {
-      adapter: adapter || tr('autoDetect.summary.unnamedAdapter'),
+      adapter: adapterDisplay || tr('autoDetect.summary.unnamedAdapter'),
       vram: vramText,
       rest,
     });
   } else {
     hardwareSummary = tr('autoDetect.summary.confirmedGpu', {
-      adapter: adapter || t.archLabel,
-      arch: t.archLabel,
+      adapter: adapterDisplay || archText,
+      arch: archText,
       vram: vramText,
       rest,
     });
   }
 
   // ---- Reasons: one sentence per setting ----
-  const gpuName = adapter || 'the GPU';
+  const gpuName = adapterDisplay || tr('autoDetect.summary.genericGpu');
 
   let upscalerReason: string;
   if (fallback) {
     upscalerReason = tr('autoDetect.reason.upscalerFallback', { failure });
   } else if (dlssWithoutFiles) {
-    upscalerReason = tr('autoDetect.reason.upscalerDlssWithoutFiles', { gpu: gpuName, arch: t.archLabel });
+    upscalerReason = tr('autoDetect.reason.upscalerDlssWithoutFiles', { gpu: gpuName, arch: archText });
   } else if (upscalerMode === 'dlss_sr' && t.arch === 'rtx-unknown') {
     upscalerReason = tr('autoDetect.reason.upscalerRtxUnknown', { gpu: gpuName, dxrTier: T.dxrTierRtClass });
   } else if (upscalerMode === 'dlss_sr') {
-    upscalerReason = tr('autoDetect.reason.upscalerDlss', { gpu: gpuName, arch: t.archLabel });
+    upscalerReason = tr('autoDetect.reason.upscalerDlss', { gpu: gpuName, arch: archText });
   } else if (t.vendor === 'nvidia') {
-    upscalerReason = tr('autoDetect.reason.upscalerNvidiaNoTensor', { gpu: gpuName, arch: t.archLabel });
+    upscalerReason = tr('autoDetect.reason.upscalerNvidiaNoTensor', { gpu: gpuName, arch: archText });
   } else if (t.vendor === 'intel') {
     upscalerReason = tr('autoDetect.reason.upscalerIntel', { gpu: gpuName });
   } else {
-    upscalerReason = tr('autoDetect.reason.upscalerAmd', { gpu: gpuName, arch: t.archLabel });
+    upscalerReason = tr('autoDetect.reason.upscalerAmd', { gpu: gpuName, arch: archText });
   }
 
   const scalePct = T.upscalerQualityScalePercent[quality];
   const minVram = T.upscalerQualityMinVramGb;
+  const qualityLabel = tr(QUALITY_LABEL_KEYS[quality]);
+  const baseQualityLabel = tr(QUALITY_LABEL_KEYS[t.baseUpscalerQuality as UpscalerQuality]);
+  const biasWord = tr(BIAS_WORD_KEYS[t.bias as AutoDetectBias]);
   let qualityReason: string;
   if (upscalerMode === 'native') {
-    qualityReason = tr('autoDetect.reason.qualityNative', { quality, scale: scalePct });
+    qualityReason = tr('autoDetect.reason.qualityNative', { quality: qualityLabel, scale: scalePct });
   } else if (quality !== t.baseUpscalerQuality) {
     const kept = quality === 'Native AA' ? tr('autoDetect.reason.qualityKeptAa') : '';
     const step = t.bias === 'quality' ? tr('autoDetect.reason.qualityStepSharper') : tr('autoDetect.reason.qualityStepLighter');
     qualityReason = tr('autoDetect.reason.qualityBiasShifted', {
-      quality,
+      quality: qualityLabel,
       scale: scalePct,
       kept,
-      bias: t.bias,
+      bias: biasWord,
       step,
-      baseQuality: t.baseUpscalerQuality,
+      baseQuality: baseQualityLabel,
       vram: vramText,
       minVram,
     });
   } else if (quality === 'Quality') {
-    qualityReason = tr('autoDetect.reason.qualityHighVram', { quality, scale: scalePct, vram: vramText, minVram });
+    qualityReason = tr('autoDetect.reason.qualityHighVram', { quality: qualityLabel, scale: scalePct, vram: vramText, minVram });
   } else {
-    qualityReason = tr('autoDetect.reason.qualityLowVram', { quality, scale: scalePct, vram: vramText, minVram });
+    qualityReason = tr('autoDetect.reason.qualityLowVram', { quality: qualityLabel, scale: scalePct, vram: vramText, minVram });
   }
 
   const multiplier = generator === 'dlss' ? T.frameGenMultiplier : FSR_MULTIPLIER;
@@ -355,12 +429,12 @@ export function recommendForHost(
         notDlssWhy = tr('autoDetect.reason.fgWhyVendor');
         break;
       case 'no-dlss':
-        notDlssWhy = tr('autoDetect.reason.fgWhyNoDlss', { arch: t.archLabel });
+        notDlssWhy = tr('autoDetect.reason.fgWhyNoDlss', { arch: archText });
         break;
       case 'arch':
         notDlssWhy = t.arch === 'rtx-unknown'
           ? tr('autoDetect.reason.fgWhyArchUnknown')
-          : tr('autoDetect.reason.fgWhyArchOld', { arch: t.archLabel });
+          : tr('autoDetect.reason.fgWhyArchOld', { arch: archText });
         break;
       default:
         notDlssWhy = tr('autoDetect.reason.fgNotDlssRefresh', { multiplier: T.frameGenMultiplier });
@@ -368,7 +442,7 @@ export function recommendForHost(
   }
   let frameGenReason: string;
   if (generator === 'dlss') {
-    frameGenReason = tr('autoDetect.reason.fgOn', { multiplier, arch: t.archLabel, targetFps, minBase });
+    frameGenReason = tr('autoDetect.reason.fgOn', { multiplier, arch: archText, targetFps, minBase });
   } else if (generator === 'fsr') {
     frameGenReason = tr('autoDetect.reason.fgOnFsr', { multiplier, notDlssWhy, targetFps, minBase });
   } else {
@@ -508,14 +582,17 @@ export function recommendForHost(
   if (t.lowCommitSafeCompile || t.sparseUmaEnabled) {
     notWired.push(tr('autoDetect.notWired.lowCommitUma'));
   }
-  notWired.push(tr('autoDetect.notWired.descriptorHeap', { mode: t.descriptorHeapMode }));
+  const descriptorHeapLabel = Object.hasOwn(DESCRIPTOR_HEAP_KEYS, t.descriptorHeapMode)
+    ? tr(DESCRIPTOR_HEAP_KEYS[t.descriptorHeapMode])
+    : t.descriptorHeapMode;
+  notWired.push(tr('autoDetect.notWired.descriptorHeap', { mode: descriptorHeapLabel }));
   if (generator === 'dlss') {
     notWired.push(
       t.vrr === 'no' ? tr('autoDetect.notWired.reflex') : tr('autoDetect.notWired.reflexVrr')
     );
   }
   if (!fallback && t.vendor === 'intel') {
-    notWired.push(tr('autoDetect.notWired.xess', { quality }));
+    notWired.push(tr('autoDetect.notWired.xess', { quality: qualityLabel }));
   }
 
   const profile: TuningProfile = {

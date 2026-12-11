@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const ko: TranslationDictionary = {
+  'common.listSeparator': ', ',
+  'common.ltrIsolate': '{value}',
   'language.label': '언어',
   'language.ariaLabel': '표시 언어 선택',
   'language.switcherHint': 'Control Deck 화면 언어가 바로 바뀝니다.',
@@ -365,6 +367,9 @@ export const ko: TranslationDictionary = {
   'autoDetect.bias.performance': '성능',
   'autoDetect.bias.balanced': '균형',
   'autoDetect.bias.quality': '품질',
+  'autoDetect.biasWord.performance': '성능',
+  'autoDetect.biasWord.balanced': '균형',
+  'autoDetect.biasWord.quality': '품질',
   'autoDetect.vrrQuestion': '이 화면에서 G-SYNC 또는 FreeSync가 켜져 있나요?',
   'autoDetect.vrr.yes': '예',
   'autoDetect.vrr.no': '아니요',
@@ -423,6 +428,21 @@ export const ko: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': '이름 없는 어댑터',
   'autoDetect.summary.noProbeFailure': '하드웨어 조사 보고가 없음',
   'autoDetect.summary.gpuUnconfirmedFailure': 'GPU를 확인할 수 없음',
+  'autoDetect.summary.genericGpu': 'GPU',
+  'autoDetect.failure.unknownVendor': 'GPU 제조사가 NVIDIA, AMD 또는 Intel로 인식되지 않았습니다',
+  'autoDetect.failure.integratedByName':
+    '{vendor} GPU "{gpu}"는 이름상 내장 칩으로 판별됩니다({vram}은 공유 시스템 메모리)',
+  'autoDetect.failure.vramNotGiven': '{vendor} GPU의 VRAM 정보가 없어 내장 GPU로 간주합니다',
+  'autoDetect.failure.lowVramIntegrated':
+    '{vendor} GPU가 내장 GPU로 보입니다(전용 VRAM {vram}, {minGb} GB 미만)',
+  'autoDetect.arch.gtx': 'GeForce GTX (Tensor 코어 없음)',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX (세대 미확인)',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce (DXR 1.1 미지원, 세대 미확인)',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX (세대 미확인)',
+  'autoDetect.arch.arcUnknown': 'Arc (시리즈 미확인)',
+  'autoDetect.arch.unknown': '알 수 없거나 내장된 GPU',
+  'autoDetect.descriptorHeap.standard1M': '표준 1M',
+  'autoDetect.descriptorHeap.unified2M': '통합 2M',
   'autoDetect.reason.upscalerFallback': '업스케일러: Native(끔). GPU 감지에 실패해({failure}) 확인되지 않은 하드웨어에서는 제조사 업스케일러를 쓰지 않습니다.',
   'autoDetect.reason.upscalerRtxUnknown': '업스케일러: DLSS Super Resolution. {gpu}에서 레이 트레이싱 티어 {dxrTier} 이상이 보고되어, 이름에 세대는 없지만 GeForce RTX 카드로 판단됩니다.',
   'autoDetect.reason.upscalerDlss': '업스케일러: DLSS Super Resolution. {gpu}: 텐서 코어가 있는 NVIDIA {arch} 카드입니다.',
@@ -651,6 +671,12 @@ export const ko: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': '{reason} (런타임 데이터 폴더, LARP_DATA_DIR)',
   'backend.cacheIsolationDeckStateSuffix': '{reason} (Control Deck 상태 폴더)',
   'backend.cacheRuntimeFoldersMissing': '런타임 폴더를 찾을 수 없음: LARP_CACHE_DIR과 LARP_DATA_DIR을 설정하세요',
+  'backend.installDirOneDrive':
+    'NoHitch가 OneDrive 폴더 안에서 실행 중입니다. 클라우드 동기화가 셰이더 캐시 파일을 잠그고 쓰기를 중단시킬 수 있으니 C:\\Games\\NoHitch 같은 일반 로컬 경로로 옮기세요.',
+  'backend.installDirProgramFiles':
+    'NoHitch가 Windows에서 쓰기 권한을 제한하는 Program Files 안에 있습니다. C:\\Games\\NoHitch 같은 일반 로컬 경로로 옮기세요.',
+  'backend.installDirWindowsSystem':
+    'NoHitch가 보호된 Windows 시스템 폴더 안에 있습니다. C:\\Games\\NoHitch 같은 일반 로컬 경로로 옮기세요.',
   'backend.unitBytes': '{count}바이트',
   'controls.label': '조작',
   'controls.summaryIntro': 'nohitch-runtime.exe 옆에 bindings.ini가 있으면(릴리스 zip에 포함) 키보드와 마우스가 Xbox 컨트롤러처럼 작동합니다. 먼저 게임 창을 클릭한 다음 Enter를 눌러 확인하세요{menuMouse}. ',

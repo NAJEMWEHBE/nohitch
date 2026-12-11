@@ -17,7 +17,7 @@ import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
 import type { HostProbeReport } from '../services/tauriBridge';
 import { QuickGuideIllustration } from './QuickGuideIllustrations';
 import { useI18n } from '../i18n/context';
-import { formatVerdict } from '../i18n/formatters';
+import { defaultTranslate, formatVerdict, type TranslateFn } from '../i18n/formatters';
 
 export const PREFLIGHT_PREVIEW_MESSAGE =
   'Preview mode — desktop host checks run only in the NoHitch Control Deck desktop app.';
@@ -153,10 +153,11 @@ export interface QuickGuideViewProps {
   onToggleFixes: () => void;
   onCloseFixes: () => void;
   onDismiss?: () => void;
+  t?: TranslateFn;
 }
 
 export function QuickGuideView(p: QuickGuideViewProps) {
-  const { t } = useI18n();
+  const t = p.t ?? defaultTranslate;
   const steps = getQuickGuideSteps(t);
   const fixes = getQuickGuideFixes(t);
   const step = steps[p.stepIndex];
@@ -170,7 +171,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
     p.activeProbe && p.activeProbe.display_refresh_hz > 0 ? p.activeProbe.display_refresh_hz : null;
 
   const hasHardwareView = p.hwSnapshot !== null || p.gpuChecked;
-  const deferredLabels = p.recommendation.deferredRows.map((row) => row.label).join(', ');
+  const deferredLabels = p.recommendation.deferredRows.map((row) => row.label).join(t('common.listSeparator'));
   const deferredMentionsVrr =
     p.recommendation.vrrMatters && p.recommendation.deferredRows.some((row) => row.id === 'target-fps');
   const applyButtonLabel =
@@ -764,6 +765,7 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
       onToggleFixes={() => setFixesOpen((open) => !open)}
       onCloseFixes={() => setFixesOpen(false)}
       onDismiss={props.onDismiss}
+      t={t}
     />
   );
 }

@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const ja: TranslationDictionary = {
+  'common.listSeparator': '、',
+  'common.ltrIsolate': '{value}',
   'language.label': '言語',
   'language.ariaLabel': '表示言語を選択',
   'language.switcherHint': 'Control Deck の表示言語がすぐに切り替わります。',
@@ -365,6 +367,9 @@ export const ja: TranslationDictionary = {
   'autoDetect.bias.performance': 'パフォーマンス',
   'autoDetect.bias.balanced': 'バランス',
   'autoDetect.bias.quality': '品質',
+  'autoDetect.biasWord.performance': 'パフォーマンス',
+  'autoDetect.biasWord.balanced': 'バランス',
+  'autoDetect.biasWord.quality': '品質',
   'autoDetect.vrrQuestion': 'この画面で G-SYNC か FreeSync はオンですか?',
   'autoDetect.vrr.yes': 'はい',
   'autoDetect.vrr.no': 'いいえ',
@@ -423,6 +428,21 @@ export const ja: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': '名称不明のアダプター',
   'autoDetect.summary.noProbeFailure': 'ハードウェア調査の結果がない',
   'autoDetect.summary.gpuUnconfirmedFailure': 'GPU を確認できなかった',
+  'autoDetect.summary.genericGpu': 'GPU',
+  'autoDetect.failure.unknownVendor': 'GPU ベンダーが NVIDIA・AMD・Intel として認識されませんでした',
+  'autoDetect.failure.integratedByName':
+    '{vendor} GPU「{gpu}」は名称から内蔵チップと判定されました（{vram} は共有システムメモリです）',
+  'autoDetect.failure.vramNotGiven': '{vendor} GPU の VRAM が報告されていないため内蔵 GPU として扱います',
+  'autoDetect.failure.lowVramIntegrated':
+    '{vendor} GPU は内蔵 GPU とみられます（専用 VRAM {vram}、{minGb} GB 未満）',
+  'autoDetect.arch.gtx': 'GeForce GTX（Tensor コアなし）',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX（世代不明）',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce（DXR 1.1 非対応・世代不明）',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX（世代不明）',
+  'autoDetect.arch.arcUnknown': 'Arc（シリーズ不明）',
+  'autoDetect.arch.unknown': '不明または内蔵 GPU',
+  'autoDetect.descriptorHeap.standard1M': '標準 1M',
+  'autoDetect.descriptorHeap.unified2M': '統合 2M',
   'autoDetect.reason.upscalerFallback': 'アップスケーラー: Native(オフ)。GPU の検出に失敗したため({failure})、確認できないハードウェアではベンダー製アップスケーラーを使いません。',
   'autoDetect.reason.upscalerRtxUnknown': 'アップスケーラー: DLSS Super Resolution。{gpu} がレイトレーシング Tier {dxrTier} 以上を報告しており、名称に世代はありませんが GeForce RTX カードと考えられるためです。',
   'autoDetect.reason.upscalerDlss': 'アップスケーラー: DLSS Super Resolution。{gpu} はテンソルコアを持つ NVIDIA {arch} カードのためです。',
@@ -651,6 +671,12 @@ export const ja: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': '{reason}(ランタイムのデータフォルダー、LARP_DATA_DIR)',
   'backend.cacheIsolationDeckStateSuffix': '{reason}(Control Deck の状態フォルダー)',
   'backend.cacheRuntimeFoldersMissing': 'ランタイムのフォルダーが見つかりません。LARP_CACHE_DIR と LARP_DATA_DIR を設定してください',
+  'backend.installDirOneDrive':
+    'NoHitch が OneDrive フォルダー内で実行されています。クラウド同期がシェーダーキャッシュファイルをロックし書き込みを中断する場合があります — C:\\Games\\NoHitch のような通常のローカルパスへ移動してください。',
+  'backend.installDirProgramFiles':
+    'NoHitch が Program Files 内にあり、Windows が書き込みアクセスを制限しています。C:\\Games\\NoHitch のような通常のローカルパスへ移動してください。',
+  'backend.installDirWindowsSystem':
+    'NoHitch が保護された Windows システムフォルダー内にあります。C:\\Games\\NoHitch のような通常のローカルパスへ移動してください。',
   'backend.unitBytes': '{count} バイト',
   'controls.label': '操作',
   'controls.summaryIntro': 'nohitch-runtime.exe と同じフォルダーに bindings.ini があれば（リリースの zip に同梱）、キーボードとマウスが Xbox コントローラーとして動作します。まずゲームのウィンドウをクリックしてから、Enter を押して決定してください{menuMouse}。',

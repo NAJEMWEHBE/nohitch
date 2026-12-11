@@ -95,6 +95,7 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
           <input
             type="search"
             className="kd-input"
+            style={{ minWidth: 230 }}
             placeholder={t('shaders.searchPlaceholder')}
             value={query}
             onChange={(e) => setQuery(e.target.value)}

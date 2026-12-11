@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const ru: TranslationDictionary = {
+  'common.listSeparator': ', ',
+  'common.ltrIsolate': '{value}',
   'language.label': 'Язык',
   'language.ariaLabel': 'Выбрать язык интерфейса',
   'language.switcherHint': 'Сразу меняет язык интерфейса Control Deck.',
@@ -365,6 +367,9 @@ export const ru: TranslationDictionary = {
   'autoDetect.bias.performance': 'Скорость',
   'autoDetect.bias.balanced': 'Баланс',
   'autoDetect.bias.quality': 'Качество',
+  'autoDetect.biasWord.performance': 'производительность',
+  'autoDetect.biasWord.balanced': 'баланс',
+  'autoDetect.biasWord.quality': 'качество',
   'autoDetect.vrrQuestion': 'На этом экране включён G-SYNC или FreeSync?',
   'autoDetect.vrr.yes': 'Да',
   'autoDetect.vrr.no': 'Нет',
@@ -423,6 +428,21 @@ export const ru: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': 'адаптер без названия',
   'autoDetect.summary.noProbeFailure': 'нет отчёта об опросе железа',
   'autoDetect.summary.gpuUnconfirmedFailure': 'GPU не удалось подтвердить',
+  'autoDetect.summary.genericGpu': 'GPU',
+  'autoDetect.failure.unknownVendor': 'производитель GPU не распознан как NVIDIA, AMD или Intel',
+  'autoDetect.failure.integratedByName':
+    'GPU {vendor} «{gpu}» определяется по названию как встроенный чип ({vram} — общая системная память)',
+  'autoDetect.failure.vramNotGiven': 'GPU {vendor} без данных о VRAM, поэтому считается встроенным',
+  'autoDetect.failure.lowVramIntegrated':
+    'GPU {vendor} похож на встроенный ({vram} выделенной VRAM, меньше {minGb} GB)',
+  'autoDetect.arch.gtx': 'GeForce GTX (без тензорных ядер)',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX (поколение не указано)',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce (без DXR 1.1, поколение не указано)',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX (поколение не указано)',
+  'autoDetect.arch.arcUnknown': 'Arc (серия не указана)',
+  'autoDetect.arch.unknown': 'Неизвестный или встроенный GPU',
+  'autoDetect.descriptorHeap.standard1M': 'стандартный 1M',
+  'autoDetect.descriptorHeap.unified2M': 'унифицированный 2M',
   'autoDetect.reason.upscalerFallback': 'Апскейлер: Native (выкл.), так как определить GPU не удалось ({failure}), а на неподтверждённом железе апскейлеры производителей не используются.',
   'autoDetect.reason.upscalerRtxUnknown': 'Апскейлер: DLSS Super Resolution, так как {gpu} сообщает уровень трассировки лучей {dxrTier} или выше — это похоже на GeForce RTX, хотя поколения в названии нет.',
   'autoDetect.reason.upscalerDlss': 'Апскейлер: DLSS Super Resolution, так как {gpu} — карта NVIDIA {arch} с тензорными ядрами.',
@@ -514,7 +534,7 @@ export const ru: TranslationDictionary = {
   'shaders.heroFaultsFoot': 'Обнаружено сбоев RGB9E5: {count}',
   'shaders.heroViewsLabel': 'Представления структур трассировки (.views)',
   'shaders.heroRayQueryFoot': 'Шейдеров с inline TraceRayInline: {count}',
-  'shaders.heroInterfacesLabel': 'Непереведённые интерфейсы',
+  'shaders.heroInterfacesLabel': 'Неконвертированные интерфейсы',
   'shaders.heroInterfacesFoot': 'Явные контракты .interface',
   'shaders.filterAria': 'Фильтр шейдеров',
   'shaders.filterAll': 'Все ({count})',
@@ -651,6 +671,12 @@ export const ru: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': '{reason} (папка данных Runtime, LARP_DATA_DIR)',
   'backend.cacheIsolationDeckStateSuffix': '{reason} (папка состояния Control Deck)',
   'backend.cacheRuntimeFoldersMissing': 'не найдены папки Runtime: задайте LARP_CACHE_DIR и LARP_DATA_DIR',
+  'backend.installDirOneDrive':
+    'NoHitch запущен внутри папки OneDrive. Облачная синхронизация может блокировать файлы кэша шейдеров и прерывать запись — перенесите папку в обычный локальный путь, например C:\\Games\\NoHitch.',
+  'backend.installDirProgramFiles':
+    'NoHitch находится в Program Files, где Windows ограничивает запись. Перенесите папку в обычный локальный путь, например C:\\Games\\NoHitch.',
+  'backend.installDirWindowsSystem':
+    'NoHitch находится в защищённой системной папке Windows. Перенесите папку в обычный локальный путь, например C:\\Games\\NoHitch.',
   'backend.unitBytes': '{count} байт',
   'controls.label': 'Управление',
   'controls.summaryIntro': 'Если bindings.ini лежит рядом с nohitch-runtime.exe (он есть в zip-архиве релиза), клавиатура и мышь работают как контроллер Xbox: сначала щёлкните по окну игры, затем нажмите Enter для подтверждения{menuMouse}. ',
@@ -725,7 +751,8 @@ export const ru: TranslationDictionary = {
   'nvidiaFiles.buttonFg': 'Загрузить файлы генерации кадров NVIDIA',
   'nvidiaFiles.buttonUpscaler': 'Загрузить файлы апскейлера NVIDIA DLSS',
   'nvidiaFiles.readyFg': 'Файлы NVIDIA готовы (Streamline {version}): на этой карте доступны DLSS Frame Generation и апскейлер DLSS.',
-  'nvidiaFiles.missingFg': 'Для DLSS Frame Generation и апскейлера DLSS нужны файлы NVIDIA, которые NoHitch не может включать в сборку: Deck может скачать их из официального релиза NVIDIA (Streamline {version}, {size}, по лицензии NVIDIA). До тех пор используется FSR.',
+  'nvidiaFiles.missingFg':
+    'Для DLSS Frame Generation и апскейлера DLSS нужны файлы NVIDIA, которые NoHitch не может включать в сборку: Deck может скачать их из официального релиза NVIDIA (Streamline {version}, {size}, по лицензии NVIDIA). До тех пор для апскейлинга используется FSR, а для генерации кадров — FSR Frame Generation.',
   'nvidiaFiles.readyUpscalerOnly': 'Файлы NVIDIA готовы (Streamline {version}): на этой карте доступен апскейлер DLSS. Для DLSS Frame Generation нужна RTX 40 или 50, поэтому генерация кадров использует FSR.',
   'nvidiaFiles.missingUpscalerOnly': 'На этой карте файлы NVIDIA добавляют только апскейлер DLSS: DLSS Frame Generation требует RTX 40 или 50, поэтому генерация кадров остаётся на FSR. Deck может скачать их из официального релиза NVIDIA (Streamline {version}, {size}, по лицензии NVIDIA). Пока используется FSR.',
   'nvidiaFiles.confirmBeforeLink': 'Загрузить {size} из официального релиза NVIDIA на GitHub (Streamline {version})? Файлы распространяются по ',

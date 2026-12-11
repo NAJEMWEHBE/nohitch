@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const de: TranslationDictionary = {
+  'common.listSeparator': ', ',
+  'common.ltrIsolate': '{value}',
   'language.label': "Sprache",
   'language.ariaLabel': "Anzeigesprache auswählen",
   'language.switcherHint': "Ändert die Oberfläche des Control Decks sofort.",
@@ -283,8 +285,8 @@ export const de: TranslationDictionary = {
   'settings.wired.dred-mode': "Beim Start gesendet: LARP_D3D12_DRED (nur Immer an (Diag))",
   'settings.group.all': "Alle",
   'settings.group.display': 'Anzeige & Ultrawide/HDR',
-  'settings.group.upscalingFg': "Upscaling & Frame Generation",
-  'settings.group.upscalingPacing': "Upscaling & Pacing",
+  'settings.group.upscalingFg': 'Skalierung & Bildgenerierung',
+  'settings.group.upscalingPacing': 'Skalierung & Bildtaktung',
   'settings.group.graphics': "Grafik & Raytracing",
   'settings.group.performance': "Leistung & Commit-Budget",
   'settings.group.audioInput': "Audio & Eingabe",
@@ -365,6 +367,9 @@ export const de: TranslationDictionary = {
   'autoDetect.bias.performance': "Leistung",
   'autoDetect.bias.balanced': "Ausgewogen",
   'autoDetect.bias.quality': "Qualität",
+  'autoDetect.biasWord.performance': 'Leistung',
+  'autoDetect.biasWord.balanced': 'Ausgewogen',
+  'autoDetect.biasWord.quality': 'Qualität',
   'autoDetect.vrrQuestion': "Ist G-SYNC oder FreeSync für dieses Display aktiv?",
   'autoDetect.vrr.yes': "Ja",
   'autoDetect.vrr.no': "Nein",
@@ -423,6 +428,21 @@ export const de: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': "unbenannter Adapter",
   'autoDetect.summary.noProbeFailure': "kein Hardware-Prüfbericht verfügbar",
   'autoDetect.summary.gpuUnconfirmedFailure': "die GPU konnte nicht bestätigt werden",
+  'autoDetect.summary.genericGpu': 'die GPU',
+  'autoDetect.failure.unknownVendor': 'GPU-Hersteller wurde nicht als NVIDIA, AMD oder Intel erkannt',
+  'autoDetect.failure.integratedByName':
+    '{vendor}-GPU „{gpu}“ ist dem Namen nach ein integrierter Chip ({vram} sind geteilter Systemspeicher)',
+  'autoDetect.failure.vramNotGiven': '{vendor}-GPU ohne VRAM-Angabe, wird daher als integriert behandelt',
+  'autoDetect.failure.lowVramIntegrated':
+    '{vendor}-GPU wirkt integriert ({vram} dedizierter VRAM, unter {minGb} GB)',
+  'autoDetect.arch.gtx': 'GeForce GTX (keine Tensor-Kerne)',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX (Generation nicht angegeben)',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce (kein DXR 1.1, Generation nicht angegeben)',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX (Generation nicht angegeben)',
+  'autoDetect.arch.arcUnknown': 'Arc (Serie nicht angegeben)',
+  'autoDetect.arch.unknown': 'Unbekannte oder integrierte GPU',
+  'autoDetect.descriptorHeap.standard1M': 'Standard 1M',
+  'autoDetect.descriptorHeap.unified2M': 'Vereinheitlicht 2M',
   'autoDetect.reason.upscalerFallback': "Upscaler: Nativ (aus), weil die GPU-Erkennung fehlgeschlagen ist ({failure}); ohne bestätigte Hardware wird kein Hersteller-Upscaler gewählt.",
   'autoDetect.reason.upscalerRtxUnknown': "Upscaler: DLSS Super Resolution, weil {gpu} Raytracing-Stufe {dxrTier} oder höher meldet, was auf eine GeForce RTX hindeutet, auch wenn die Generation nicht im Namen steht.",
   'autoDetect.reason.upscalerDlss': "Upscaler: DLSS Super Resolution, weil {gpu} eine NVIDIA-{arch}-Karte mit Tensor-Kernen ist.",
@@ -514,7 +534,7 @@ export const de: TranslationDictionary = {
   'shaders.heroFaultsFoot': "{count} RGB9E5-Fehler erkannt",
   'shaders.heroViewsLabel': "Ray Structure Views (.views)",
   'shaders.heroRayQueryFoot': "{count} Inline-TraceRayInline-Shader",
-  'shaders.heroInterfacesLabel': "Unübersetzte Interfaces",
+  'shaders.heroInterfacesLabel': 'Nicht konvertierte Interfaces',
   'shaders.heroInterfacesFoot': "Explizite .interface-Verträge",
   'shaders.filterAria': "Shader-Filter",
   'shaders.filterAll': "Alle ({count})",
@@ -651,6 +671,12 @@ export const de: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': "{reason} (Datenordner der Runtime, LARP_DATA_DIR)",
   'backend.cacheIsolationDeckStateSuffix': "{reason} (Status-Ordner des Control Decks)",
   'backend.cacheRuntimeFoldersMissing': "Runtime-Ordner nicht gefunden: setze LARP_CACHE_DIR und LARP_DATA_DIR",
+  'backend.installDirOneDrive':
+    'NoHitch läuft in einem OneDrive-Ordner. Cloud-Synchronisation kann Shader-Cache-Dateien sperren und Schreibvorgänge unterbrechen — verschiebe den Ordner in einen normalen lokalen Pfad wie C:\\Games\\NoHitch.',
+  'backend.installDirProgramFiles':
+    'NoHitch liegt in Program Files, wo Windows Schreibzugriffe einschränkt. Verschiebe den Ordner in einen normalen lokalen Pfad wie C:\\Games\\NoHitch.',
+  'backend.installDirWindowsSystem':
+    'NoHitch liegt in einem geschützten Windows-Systemordner. Verschiebe den Ordner in einen normalen lokalen Pfad wie C:\\Games\\NoHitch.',
   'backend.unitBytes': "{count} Bytes",
   'controls.label': 'Steuerung',
   'controls.summaryIntro': 'Mit bindings.ini neben nohitch-runtime.exe (liegt dem Release-Zip bei) funktionieren Tastatur und Maus wie ein Xbox-Controller: Klicke zuerst ins Spielfenster und drücke dann Enter zum Bestätigen{menuMouse}. ',

@@ -1,6 +1,8 @@
 import type { TranslationDictionary } from '../types';
 
 export const ptBR: TranslationDictionary = {
+  'common.listSeparator': ', ',
+  'common.ltrIsolate': '{value}',
   'language.label': "Idioma",
   'language.ariaLabel': "Selecionar idioma da interface",
   'language.switcherHint': "Altera o idioma da interface do Control Deck imediatamente.",
@@ -365,6 +367,9 @@ export const ptBR: TranslationDictionary = {
   'autoDetect.bias.performance': "Desempenho",
   'autoDetect.bias.balanced': "Equilíbrio",
   'autoDetect.bias.quality': "Qualidade",
+  'autoDetect.biasWord.performance': 'desempenho',
+  'autoDetect.biasWord.balanced': 'equilibrado',
+  'autoDetect.biasWord.quality': 'qualidade',
   'autoDetect.vrrQuestion': "O G-SYNC ou FreeSync está ativado neste monitor?",
   'autoDetect.vrr.yes': "Sim",
   'autoDetect.vrr.no': "Não",
@@ -423,6 +428,21 @@ export const ptBR: TranslationDictionary = {
   'autoDetect.summary.unnamedAdapter': "adaptador sem nome",
   'autoDetect.summary.noProbeFailure': "nenhum relatório da sonda de hardware estava disponível",
   'autoDetect.summary.gpuUnconfirmedFailure': "não foi possível confirmar a GPU",
+  'autoDetect.summary.genericGpu': 'a GPU',
+  'autoDetect.failure.unknownVendor': 'fabricante da GPU não reconhecido como NVIDIA, AMD ou Intel',
+  'autoDetect.failure.integratedByName':
+    'a GPU {vendor} "{gpu}" é identificada pelo nome como integrada (seus {vram} são memória compartilhada do sistema)',
+  'autoDetect.failure.vramNotGiven': 'GPU {vendor} sem VRAM informada, tratada como integrada',
+  'autoDetect.failure.lowVramIntegrated':
+    'a GPU {vendor} parece integrada ({vram} de VRAM dedicada, abaixo de {minGb} GB)',
+  'autoDetect.arch.gtx': 'GeForce GTX (sem núcleos Tensor)',
+  'autoDetect.arch.rtxUnknown': 'GeForce RTX (geração não informada)',
+  'autoDetect.arch.nvidiaUnknown': 'GeForce (sem DXR 1.1, geração não informada)',
+  'autoDetect.arch.rdnaUnknown': 'Radeon RX (geração não informada)',
+  'autoDetect.arch.arcUnknown': 'Arc (série não informada)',
+  'autoDetect.arch.unknown': 'GPU desconhecida ou integrada',
+  'autoDetect.descriptorHeap.standard1M': 'padrão 1M',
+  'autoDetect.descriptorHeap.unified2M': 'unificado 2M',
   'autoDetect.reason.upscalerFallback': "Upscaler: Nativo (desligado), pois a detecção da GPU falhou ({failure}), então nenhum upscaler proprietário é ativado sem confirmar o hardware.",
   'autoDetect.reason.upscalerRtxUnknown': "Upscaler: DLSS Super Resolution, porque {gpu} reporta ray tracing nível {dxrTier} ou superior, o que aponta para uma GeForce RTX mesmo sem a geração no nome.",
   'autoDetect.reason.upscalerDlss': "Upscaler: DLSS Super Resolution, porque {gpu} é uma placa NVIDIA {arch} com núcleos Tensor.",
@@ -514,7 +534,7 @@ export const ptBR: TranslationDictionary = {
   'shaders.heroFaultsFoot': "{count} falhas RGB9E5 detectadas",
   'shaders.heroViewsLabel': "Ray Structure Views (.views)",
   'shaders.heroRayQueryFoot': "{count} shaders TraceRayInline embutidos",
-  'shaders.heroInterfacesLabel': "Interfaces não traduzidas",
+  'shaders.heroInterfacesLabel': 'Interfaces não convertidas',
   'shaders.heroInterfacesFoot': "Contratos explícitos .interface",
   'shaders.filterAria': "Filtro de shaders",
   'shaders.filterAll': "Todos ({count})",
@@ -651,6 +671,12 @@ export const ptBR: TranslationDictionary = {
   'backend.cacheIsolationRuntimeDataSuffix': "{reason} (pasta de dados do Runtime, LARP_DATA_DIR)",
   'backend.cacheIsolationDeckStateSuffix': "{reason} (pasta de estado do Control Deck)",
   'backend.cacheRuntimeFoldersMissing': "não foi possível encontrar as pastas do Runtime: defina LARP_CACHE_DIR e LARP_DATA_DIR",
+  'backend.installDirOneDrive':
+    'O NoHitch está rodando dentro de uma pasta do OneDrive. A sincronização na nuvem pode travar arquivos do cache de shaders e interromper gravações — mova a pasta para um caminho local simples como C:\\Games\\NoHitch.',
+  'backend.installDirProgramFiles':
+    'O NoHitch está dentro de Program Files, onde o Windows restringe o acesso de gravação. Mova a pasta para um caminho local simples como C:\\Games\\NoHitch.',
+  'backend.installDirWindowsSystem':
+    'O NoHitch está dentro de uma pasta protegida do sistema Windows. Mova a pasta para um caminho local simples como C:\\Games\\NoHitch.',
   'backend.unitBytes': "{count} bytes",
   'controls.label': 'Controles',
   'controls.summaryIntro': 'Com o bindings.ini ao lado do nohitch-runtime.exe (ele vem no zip da versão), o teclado e o mouse funcionam como um controle de Xbox: primeiro clique na janela do jogo e depois pressione Enter para confirmar{menuMouse}. ',
