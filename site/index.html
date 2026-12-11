@@ -659,6 +659,7 @@
           btn.dataset.origLabel = orig;
           btn.textContent = label;
           if (copied) btn.classList.add('btn-copied');
+          else btn.classList.remove('btn-copied');
           clearTimeout(btn._copyTimer);
           btn._copyTimer = setTimeout(function () { btn.textContent = orig; btn.classList.remove('btn-copied'); }, ms);
         }

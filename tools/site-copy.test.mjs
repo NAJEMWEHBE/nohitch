@@ -21,7 +21,7 @@ function extractFunction(name) {
 
 // Runs the page's copyText/fallbackCopy against a fake document whose copy command
 // returns `result` (or throws when `result` is an Error), with no async clipboard API.
-function runCopy(result) {
+function runCopy(result, { initialClasses = [] } = {}) {
   const attached = new Set();
   const timers = [];
   const document = {
@@ -32,7 +32,7 @@ function runCopy(result) {
       return result;
     },
   };
-  const classes = new Set();
+  const classes = new Set(initialClasses);
   const btn = {
     textContent: 'Copy',
     dataset: {},
@@ -56,10 +56,10 @@ test('site copy button: "Copied" only when the copy command succeeded', () => {
   assert.equal(ok.attached.size, 0, 'temporary textarea removed');
 
   for (const outcome of [false, new Error('blocked')]) {
-    const failed = runCopy(outcome);
+    const failed = runCopy(outcome, { initialClasses: ['btn-copied'] });
     assert.notEqual(failed.btn.textContent, 'Copied', String(outcome));
     assert.match(failed.btn.textContent, /copy failed/i);
-    assert.ok(!failed.classes.has('btn-copied'));
+    assert.ok(!failed.classes.has('btn-copied'), 'btn-copied must be removed when a copy fails');
     assert.equal(failed.attached.size, 0, 'temporary textarea removed on failure too');
     // The label comes back after a moment, so the button can be tried again.
     failed.timers.forEach((fn) => fn());

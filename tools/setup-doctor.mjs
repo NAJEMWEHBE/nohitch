@@ -339,6 +339,10 @@ export function createWindowsProbes({
     }
     try {
       cachedBatch = runBatch();
+      if (!cachedBatch || typeof cachedBatch !== 'object') {
+        cachedBatch = null;
+        batchFailed = true;
+      }
     } catch {
       cachedBatch = null;
       batchFailed = true;
