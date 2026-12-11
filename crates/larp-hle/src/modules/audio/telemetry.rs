@@ -309,6 +309,9 @@ fn reporter() -> std::sync::MutexGuard<'static, Reporter> {
     REPORTER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Length of each periodic audio telemetry window.
+pub(super) const WINDOW: Duration = Duration::from_secs(5);
+
 impl Reporter {
     /// The decoder's thread started at `now`: the first window runs from here.
     fn begin(&mut self, now: Instant) {
@@ -316,32 +319,47 @@ impl Reporter {
         self.last.get_or_insert(now);
     }
 
-    /// The window's line at `now`, when a window has passed and it has one.
-    fn tick<'a>(&mut self, now: Instant, contexts: impl Iterator<Item = (u32, &'a Counts)>) -> Option<String> {
+    /// The single 5 s gate: when [`WINDOW`] has passed since `last`, takes the
+    /// window, folds it into totals, advances `last` and returns the formatted
+    /// line (if non-quiet) along with [`WINDOW`] as the next sleep. Before
+    /// [`WINDOW`] elapses, returns `None` and the exact remaining wait without
+    /// advancing `last`, so an early wakeup never skips a window.
+    fn tick_or_wait<'a>(
+        &mut self,
+        now: Instant,
+        contexts: impl Iterator<Item = (u32, &'a Counts)>,
+    ) -> (Option<String>, Duration) {
         self.begin(now);
         let last = self.last.unwrap_or(now);
-        if now.saturating_duration_since(last) < Duration::from_secs(5) {
-            return None;
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < WINDOW {
+            return (None, WINDOW - elapsed);
         }
         self.last = Some(now);
         let window = Window::take(contexts);
         fold(&mut self.totals, &window);
-        window.line(now.saturating_duration_since(last).as_secs_f64().round() as u64)
+        (window.line(elapsed.as_secs_f64().round() as u64), WINDOW)
+    }
+
+    #[cfg(test)]
+    fn tick<'a>(&mut self, now: Instant, contexts: impl Iterator<Item = (u32, &'a Counts)>) -> Option<String> {
+        self.tick_or_wait(now, contexts).0
     }
 }
 
-/// From the decoder's thread as it starts, before its first [`tick`].
+/// From the audio log thread as it starts, before its first [`tick_or_wait`].
 pub(super) fn begin() {
     reporter().begin(Instant::now());
 }
 
-/// Lines a window up: every 5 s from the decoder's thread, `contexts`
-/// being every context's counts. Says the window's line when it has one.
-pub(super) fn tick<'a>(contexts: impl Iterator<Item = (u32, &'a Counts)>) {
-    let line = reporter().tick(Instant::now(), contexts);
-    if let Some(line) = line {
-        tracing::info!("{line}");
-    }
+/// Single 5 s gate called from the non-realtime audio log thread. Returns the
+/// line to log (if a non-quiet window just closed) and how long to sleep until
+/// the next window boundary; `REPORTER` is released before returning so logging
+/// never runs under any lock.
+pub(super) fn tick_or_wait<'a>(
+    contexts: impl Iterator<Item = (u32, &'a Counts)>,
+) -> (Option<String>, Duration) {
+    reporter().tick_or_wait(Instant::now(), contexts)
 }
 
 fn fold(totals: &mut Totals, window: &Window) {
@@ -463,6 +481,34 @@ mod tests {
         let line = line.expect("the first window's line");
         assert!(line.starts_with("audio: last 5 s: 1 late refills"), "{line}");
         assert_eq!(counts[0].peek(), (0, 0), "taken");
+    }
+
+    /// A single 5 s gate never skips a window even when woken up slightly
+    /// before the boundary (replaces the old dual-clock `lined` + `last` pair).
+    #[test]
+    fn single_five_second_gate_never_skips_windows_on_early_wakeup() {
+        let mut r = Reporter { started: None, last: None, totals: Totals::default() };
+        let t0 = Instant::now();
+        r.begin(t0);
+        let counts = [Counts::new()];
+        let mut now = t0;
+        for window in 1..=3u64 {
+            counts[0].underrun();
+            // Wake 1 ms early: must not consume counts, must ask for the 1 ms remainder.
+            let early = now + WINDOW - Duration::from_millis(1);
+            let (line, wait) = r.tick_or_wait(early, counts.iter().map(|c| (0, c)));
+            assert_eq!(line, None, "window {window} early wakeup must not emit");
+            assert_eq!(wait, Duration::from_millis(1), "window {window} must wait only the remainder");
+            assert_eq!(counts[0].peek(), (1, 0), "counts kept until the boundary");
+
+            // Wake right after the remainder: window emits cleanly without skipping 5 s.
+            now = early + wait;
+            let (line, wait) = r.tick_or_wait(now, counts.iter().map(|c| (0, c)));
+            let line = line.unwrap_or_else(|| panic!("window {window} must emit on time"));
+            assert!(line.starts_with("audio: last 5 s: 0 late refills (worst 0.00 ms), 1 underruns;"), "{line}");
+            assert_eq!(wait, WINDOW);
+            assert_eq!(counts[0].peek(), (0, 0), "counts taken");
+        }
     }
 
     #[test]
