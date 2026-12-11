@@ -14,7 +14,9 @@
 use std::cell::RefCell;
 use std::sync::Mutex;
 
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+};
 
 use crate::detour::{DetourError, call_site};
 
@@ -107,7 +109,12 @@ larp_after_thunk:
 /// it, no exception through it); no title code runs yet.
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
-    let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
+    // Another build's code keeps no site and gets no stub.
+    // SAFETY: mapped code, by contract.
+    if old[0] != 0xE8 || unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let callee =(target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
     let site = {
         let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
         sites.push(Site { callee, after, cookie });
@@ -130,6 +137,36 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
         let mut was = 0u32;
         VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
-        call_site(target, old, stub)
+        let placed = call_site(target, old, stub);
+        if placed.is_err() {
+            // The call is as it was: nothing reaches the stub.
+            VirtualFree(stub as *mut _, 0, MEM_RELEASE);
+        }
+        placed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detour::tests::Pages;
+
+    fn nothing(_: usize, _: usize) {}
+
+    /// Code that is not the call named is refused before a site is kept or
+    /// a stub made.
+    #[test]
+    fn a_refused_call_keeps_no_site() {
+        let pages = Pages::new(1);
+        // SAFETY: our page.
+        unsafe { std::ptr::copy_nonoverlapping([0x90u8; 5].as_ptr(), pages.0 as *mut u8, 5) };
+        let before = SITES.lock().unwrap_or_else(|e| e.into_inner()).len();
+        // SAFETY: our page, which nothing runs; refused.
+        let placed = unsafe { call_after(pages.0, &[0xE8, 0, 0, 0, 0], nothing, 0) };
+        assert!(matches!(placed, Err(DetourError::OtherCode(_))));
+        // SAFETY: as above; not a call at all.
+        let placed = unsafe { call_after(pages.0, &[0x90; 5], nothing, 0) };
+        assert!(matches!(placed, Err(DetourError::OtherCode(_))));
+        assert_eq!(SITES.lock().unwrap_or_else(|e| e.into_inner()).len(), before);
     }
 }
