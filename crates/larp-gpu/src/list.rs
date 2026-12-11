@@ -131,15 +131,16 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
-    /// Frame-timeline slot of the thread that opened this list via `reset`
-    /// (`crate::frametime::NO_SLOT` when closed).
-    opened_slot: std::sync::atomic::AtomicU16,
+    /// Frame-timeline open-list token (`crate::frametime::NO_OPEN_TOKEN` when closed).
+    open_token: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for List {
     fn drop(&mut self) {
-        let prev = self.opened_slot.swap(crate::frametime::NO_SLOT, std::sync::atomic::Ordering::Relaxed);
-        crate::frametime::list_closed(prev);
+        let prev = self.open_token.swap(crate::frametime::NO_OPEN_TOKEN, std::sync::atomic::Ordering::Relaxed);
+        if prev != crate::frametime::NO_OPEN_TOKEN {
+            crate::frametime::list_closed(prev);
+        }
     }
 }
 
@@ -825,7 +826,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
-        opened_slot: std::sync::atomic::AtomicU16::new(crate::frametime::NO_SLOT),
+        open_token: std::sync::atomic::AtomicU64::new(crate::frametime::NO_OPEN_TOKEN),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -854,20 +855,20 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    {
-        let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
-        if let Some(host) = host_list(this) {
-            host.close();
-        }
-    }
     if !this.is_null() {
         // SAFETY: `this` is one of our lists.
         let prev = unsafe {
             (*this.cast::<List>())
-                .opened_slot
-                .swap(crate::frametime::NO_SLOT, std::sync::atomic::Ordering::Relaxed)
+                .open_token
+                .swap(crate::frametime::NO_OPEN_TOKEN, std::sync::atomic::Ordering::Relaxed)
         };
-        crate::frametime::list_closed(prev);
+        if prev != crate::frametime::NO_OPEN_TOKEN {
+            crate::frametime::list_closed(prev);
+        }
+    }
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
+    if let Some(host) = host_list(this) {
+        host.close();
     }
     S_OK
 }
@@ -877,6 +878,18 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    if !this.is_null() {
+        // Close any prior open interval if reset is called on an unclosed list.
+        // SAFETY: `this` is one of our lists.
+        let prev = unsafe {
+            (*this.cast::<List>())
+                .open_token
+                .swap(crate::frametime::NO_OPEN_TOKEN, std::sync::atomic::Ordering::Relaxed)
+        };
+        if prev != crate::frametime::NO_OPEN_TOKEN {
+            crate::frametime::list_closed(prev);
+        }
+    }
     {
         let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
         // Every submission of the list has run (submissions are waited for).
@@ -901,11 +914,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             state.reset(pipeline);
         });
     }
-    // SAFETY: the title passes one of our lists; now open for title recording.
-    let slot_cell = unsafe { &(*this.cast::<List>()).opened_slot };
-    let prev = slot_cell.load(std::sync::atomic::Ordering::Relaxed);
-    let slot = crate::frametime::list_opened(prev);
-    slot_cell.store(slot, std::sync::atomic::Ordering::Relaxed);
+    if crate::frametime::enabled() {
+        // SAFETY: the title passes one of our lists; now open for title recording.
+        let tok = crate::frametime::list_opened();
+        unsafe { (*this.cast::<List>()).open_token.store(tok, std::sync::atomic::Ordering::Relaxed) };
+    }
     S_OK
 }
 

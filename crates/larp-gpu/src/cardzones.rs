@@ -688,18 +688,22 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Key for top GPU pass reporting: `(render_phase_or_none, pipeline_with_shader_hashes)`.
-type PassKey = (Option<&'static str>, String);
+/// Nested map for top GPU pass reporting: `render_phase -> shader_pipeline -> Sum`.
+/// Nested lookup avoids allocating a `String` on every stretch once a pass is seen.
+type PassMap = std::collections::HashMap<Option<&'static str>, std::collections::HashMap<String, Sum>>;
 
 /// Per-5s window GPU pass sums by `(phase, shader_pipeline)`, per host queue.
-static PASS_SUMS: [Mutex<Option<std::collections::HashMap<PassKey, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+static PASS_SUMS: [Mutex<Option<PassMap>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Session-cumulative GPU pass sums by `(phase, shader_pipeline)`, per host queue (for exit summary).
-static PASS_TOTAL: [Mutex<Option<std::collections::HashMap<PassKey, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+static PASS_TOTAL: [Mutex<Option<PassMap>>; 2] = [const { Mutex::new(None) }; 2];
 
-fn add_pass_sum(map: &mut std::collections::HashMap<PassKey, Sum>, scope: Option<&'static str>, name: &str, ticks: u64) {
-    let key = (scope, name.to_owned());
-    let s = map.entry(key).or_default();
+fn add_pass_sum(map: &mut PassMap, scope: Option<&'static str>, name: &str, ticks: u64) {
+    let by_name = map.entry(scope).or_default();
+    let s = match by_name.get_mut(name) {
+        Some(s) => s,
+        None => by_name.entry(name.to_owned()).or_default(),
+    };
     s.stretches += 1;
     s.ticks += ticks;
     s.longest = s.longest.max(ticks);
@@ -962,7 +966,7 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    let pass_maps: [Option<std::collections::HashMap<PassKey, Sum>>; 2] =
+    let pass_maps: [Option<PassMap>; 2] =
         std::array::from_fn(|q| PASS_SUMS[q].lock().unwrap_or_else(|e| e.into_inner()).take());
     if let Some((passes_line, phases_line)) = format_top_gpu_passes("5s", frames, hz_pair, &pass_maps, 20, 10) {
         tracing::info!("{passes_line}");
@@ -1025,7 +1029,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
     }
 }
 
-/// One ranked GPU pass entry (excluding `"between lists"` gaps and pre-draw `START` markers).
+/// One ranked GPU pass entry (excluding pre-draw `START` markers).
 #[derive(Clone, Debug, PartialEq)]
 struct RankedPass {
     queue: usize,
@@ -1042,7 +1046,7 @@ fn format_top_gpu_passes(
     kind: &str,
     frames: f64,
     hz_pair: [u64; 2],
-    maps: &[Option<std::collections::HashMap<PassKey, Sum>>; 2],
+    maps: &[Option<PassMap>; 2],
     top_passes: usize,
     top_phases: usize,
 ) -> Option<(String, Option<String>)> {
@@ -1057,21 +1061,23 @@ fn format_top_gpu_passes(
             continue;
         }
         let to_ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
-        for ((scope, name), s) in map {
-            let ms = to_ms(s.ticks) / frames;
-            total_gpu_ms += ms;
-            if name == START || name.starts_with(BETWEEN) {
-                continue;
+        for (scope, by_name) in map {
+            for (name, s) in by_name {
+                let ms = to_ms(s.ticks) / frames;
+                total_gpu_ms += ms;
+                if name == START {
+                    continue;
+                }
+                let phase = scope.unwrap_or_else(|| if name.starts_with("layer: ") { "layer" } else { "unscoped" });
+                ranked.push(RankedPass {
+                    queue,
+                    phase,
+                    shaders: name.clone(),
+                    ms_per_frame: ms,
+                    stretches_per_frame: s.stretches as f64 / frames,
+                    longest_ms: to_ms(s.longest),
+                });
             }
-            let phase = scope.unwrap_or_else(|| if name.starts_with("layer: ") { "layer" } else { "unscoped" });
-            ranked.push(RankedPass {
-                queue,
-                phase,
-                shaders: name.clone(),
-                ms_per_frame: ms,
-                stretches_per_frame: s.stretches as f64 / frames,
-                longest_ms: to_ms(s.longest),
-            });
         }
     }
 
@@ -1159,7 +1165,7 @@ pub(crate) fn report_exit() {
             crate::host::host().and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz)
         }
     });
-    let pass_maps: [Option<std::collections::HashMap<PassKey, Sum>>; 2] =
+    let pass_maps: [Option<PassMap>; 2] =
         std::array::from_fn(|q| PASS_TOTAL[q].lock().unwrap_or_else(|e| e.into_inner()).take());
     if let Some((passes_line, phases_line)) = format_top_gpu_passes("exit", frames as f64, hz_pair, &pass_maps, 25, 12) {
         tracing::info!("{passes_line}");
