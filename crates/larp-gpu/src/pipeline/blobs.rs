@@ -160,9 +160,15 @@ fn hw_key() -> String {
     })
 }
 
+/// Whether this process only reads the pack (the offline status): the cache cap is not
+/// applied and legacy blobs are not migrated into the pack.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
 /// This process only reads the pack (the offline status): the cache cap is not
-/// applied, so no pack of other hardware is deleted by looking.
+/// applied, so no pack of other hardware is deleted by looking, and legacy blobs
+/// are not migrated.
 pub(crate) fn read_only() {
+    READ_ONLY.store(true, Relaxed);
     PRUNE_ASKED.store(true, Relaxed);
 }
 
@@ -463,10 +469,21 @@ fn on_disk(name: &str) -> bool {
     on_disk_in(pack(), legacy(), name)
 }
 
+/// Where a cached blob returned by [`read`] / [`read_in`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobSource {
+    /// Still queued in memory waiting for the writer thread to flush to the pack.
+    Queued,
+    /// Already stored in the active hardware-keyed Pipeline Pack.
+    Pack,
+    /// Read from a legacy `blobs/<2>/<30>` file written by an earlier build.
+    Legacy,
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
-    /// The host's blob.
-    Blob(Arc<[u8]>),
+    /// The host's blob, and where it was read from.
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -477,7 +494,7 @@ enum Found {
 /// legacy entry.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let (pack, legacy) = (pack(), legacy());
     if pack.is_none() && legacy.is_none() {
@@ -504,7 +521,7 @@ fn on_disk_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) ->
 fn read_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) -> Found {
     if let Some(pack) = pack {
         match pack.read(&key_of(name)) {
-            PackRead::Blob(blob) => return Found::Blob(blob),
+            PackRead::Blob(blob) => return Found::Blob(blob, BlobSource::Pack),
             PackRead::Damaged => return Found::Damaged,
             PackRead::Absent => {}
         }
@@ -518,7 +535,7 @@ fn read_in(pack: Option<&PipelinePack>, legacy: Option<&Path>, name: &str) -> Fo
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole { Found::Blob(Arc::from(&bytes[HEADER..]), BlobSource::Legacy) } else { Found::Damaged }
         }
     }
 }
@@ -667,9 +684,18 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Verified legacy blobs queued once for migration into the active Pipeline Pack.
+static MIGRATED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a verified cached blob loaded from `source` should be copied once into
+/// the active Pipeline Pack (legacy files are kept untouched and never deleted).
+fn should_migrate_legacy_blob(source: BlobSource, has_pack: bool, read_only: bool) -> bool {
+    source == BlobSource::Legacy && has_pack && !read_only
+}
+
 /// Outcome of attempting to construct a host pipeline from an on-disk cached blob.
 enum CachedLoad<T, E> {
-    Loaded(T, Arc<[u8]>),
+    Loaded(T, Arc<[u8]>, BlobSource),
     /// Cached blob was absent, damaged, or refused by the host (`replace` indicates whether
     /// an existing on-disk entry should be overwritten after full compile).
     NeedCompile {
@@ -689,8 +715,8 @@ fn try_load_cached_blob<T, E: std::fmt::Display>(
     mut create_from_blob: impl FnMut(&[u8]) -> Result<T, E>,
 ) -> CachedLoad<T, E> {
     match found {
-        Found::Blob(blob) => match create_from_blob(&blob) {
-            Ok(pso) => CachedLoad::Loaded(pso, blob),
+        Found::Blob(blob, source) => match create_from_blob(&blob) {
+            Ok(pso) => CachedLoad::Loaded(pso, blob, source),
             Err(e) => CachedLoad::NeedCompile {
                 reason: format!("its blob refused: {e}"),
                 replace: true,
@@ -747,7 +773,7 @@ pub(crate) fn pipeline(
         load_elapsed = created.elapsed();
         made
     }) {
-        CachedLoad::Loaded(pso, blob) => {
+        CachedLoad::Loaded(pso, blob, source) => {
             COUNTS.with_blob[kind].add(load_elapsed);
             COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
             LOADED.fetch_add(1, Relaxed);
@@ -757,6 +783,18 @@ pub(crate) fn pipeline(
                 && on_disk_in(pack(), legacy(), name)
             {
                 note_warm_pair(pending_key, key_of(name), crate::shader_cache::build_stamp());
+            }
+            // Migrate a verified legacy blob once into the active Pipeline Pack so future
+            // runs read sequentially from the pack instead of opening individual legacy files.
+            // `store()` skips duplicates if already packed, and legacy files are never deleted.
+            if should_migrate_legacy_blob(source, pack().is_some(), READ_ONLY.load(Relaxed)) {
+                if MIGRATED.fetch_add(1, Relaxed) == 0 {
+                    tracing::info!(
+                        "pipeline packs: migrating verified legacy blobs into the active pack once (legacy files kept)"
+                    );
+                }
+                let warm_target = PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()));
+                queue(name, blob, false, warm_target);
             }
             crate::host::trail(|| {
                 format!(
@@ -1406,6 +1444,7 @@ fn say(at: &str) {
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
         refused = %refused,
+        migrated_from_legacy = MIGRATED.load(Relaxed),
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
@@ -1598,7 +1637,7 @@ mod tests {
 
     fn found(f: Found) -> Option<Vec<u8>> {
         match f {
-            Found::Blob(b) => Some(b.to_vec()),
+            Found::Blob(b, _) => Some(b.to_vec()),
             _ => None,
         }
     }
@@ -1720,7 +1759,7 @@ mod tests {
             pack_seen.extend_from_slice(blob);
             Ok::<&str, &str>("pso-from-pack")
         });
-        assert!(matches!(res, CachedLoad::Loaded("pso-from-pack", ref b) if b.as_ref() == pack_blob));
+        assert!(matches!(res, CachedLoad::Loaded("pso-from-pack", ref b, BlobSource::Pack) if b.as_ref() == pack_blob));
         assert_eq!(pack_seen, pack_blob);
 
         // Case 2: warm compute blob in legacy blobs/ loads directly via create(Some(&blob)).
@@ -1730,7 +1769,7 @@ mod tests {
             assert_eq!(blob, legacy_blob);
             Ok::<&str, &str>("pso-from-legacy")
         });
-        assert!(matches!(res, CachedLoad::Loaded("pso-from-legacy", ref b) if b.as_ref() == legacy_blob));
+        assert!(matches!(res, CachedLoad::Loaded("pso-from-legacy", ref b, BlobSource::Legacy) if b.as_ref() == legacy_blob));
 
         // Case 3: refused blob falls back to NeedCompile with replace=true; absent falls back with replace=false.
         let refused = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |_| {
@@ -1741,6 +1780,49 @@ mod tests {
             panic!("create(Some) must not run when blob is absent")
         });
         assert!(matches!(absent, CachedLoad::NeedCompile { replace: false, absent: true, .. }));
+
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_blob_migrates_once_into_pack_and_keeps_legacy_file() {
+        let root = scratch("blobs-legacy-migrate-once");
+        let legacy = root.join("blobs");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+        let legacy_blob = b"verified-legacy-pso-bytes";
+        legacy_entry(&legacy, A, legacy_blob);
+        let legacy_path = path_of(&legacy, A);
+        let original_file = std::fs::read(&legacy_path).unwrap();
+
+        // First read comes from Legacy and qualifies for one-time migration (unless read-only or no pack).
+        assert!(!should_migrate_legacy_blob(BlobSource::Legacy, false, false));
+        assert!(!should_migrate_legacy_blob(BlobSource::Legacy, true, true));
+        assert!(!should_migrate_legacy_blob(BlobSource::Pack, true, false));
+        assert!(!should_migrate_legacy_blob(BlobSource::Queued, true, false));
+        let first = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |blob| {
+            Ok::<usize, &str>(blob.len())
+        });
+        let CachedLoad::Loaded(len, blob, source) = first else {
+            panic!("expected legacy blob load");
+        };
+        assert_eq!(len, legacy_blob.len());
+        assert_eq!(source, BlobSource::Legacy);
+        assert!(should_migrate_legacy_blob(source, true, false));
+
+        // Migration appends once into the pack; legacy file stays completely untouched on disk.
+        let stored = store(Some(&pack), Some(&legacy), A, &blob, checksum(&blob), false);
+        assert!(matches!(stored, Stored::Appended(_)));
+        pack.flush().unwrap();
+        assert_eq!(std::fs::read(&legacy_path).unwrap(), original_file, "legacy file must be kept untouched");
+
+        // Second read now comes from the Pack -> no further migration, and duplicate store is skipped.
+        let second = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |b| {
+            Ok::<usize, &str>(b.len())
+        });
+        assert!(matches!(second, CachedLoad::Loaded(_, _, BlobSource::Pack)));
+        assert!(!should_migrate_legacy_blob(BlobSource::Pack, true, false));
+        assert_eq!(store(Some(&pack), Some(&legacy), A, &blob, checksum(&blob), false), Stored::Skipped);
 
         drop(pack);
         std::fs::remove_dir_all(&root).unwrap();
