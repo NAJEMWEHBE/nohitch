@@ -56,6 +56,24 @@ const GET_SETTING: u32 = 0x73BF_8338;
 /// The setting and the bit of its value that is set.
 const SETTING: u32 = 0x001A_BC0F;
 const BIT: u32 = 0x4000_0000;
+/// `PS_TEXFILTER_NO_NEG_LODBIAS_ID` (`NvApiDriverSettings.h`): 0 = Allow
+/// negative texture LOD bias, 1 = Clamp to 0.0.
+const NEG_LOD_BIAS_SETTING: u32 = 0x0019_BB68;
+const NEG_LOD_BIAS_ALLOW: u32 = 0;
+
+/// Decides whether [`NEG_LOD_BIAS_SETTING`] needs to be written to Allow (`0`)
+/// from an `NvAPI_DRS_GetSetting` result.
+fn needs_neg_lod_bias_write(status: i32, kind: u32, current: u32) -> Result<bool, Refused> {
+    match status {
+        0 if kind == 0 => Ok(current != NEG_LOD_BIAS_ALLOW),
+        0 => Err(format!("the negative LOD bias setting is of type {kind}, not a DWORD").into()),
+        SETTING_NOT_FOUND => Ok(true),
+        _ => Err(Refused {
+            why: format!("NvAPI_DRS_GetSetting({NEG_LOD_BIAS_SETTING:#010x}): status {status}"),
+            status,
+        }),
+    }
+}
 
 /// The profile a program with none is put into.
 const PROFILE: &str = "larp";
@@ -154,10 +172,13 @@ pub struct Done {
     /// The setting's value in the profile before, and now.
     pub before: u32,
     pub now: u32,
+    /// Whether `PS_TEXFILTER_NO_NEG_LODBIAS_ID` was written to Allow (`0`).
+    pub neg_lod_bias_written: bool,
 }
 
 /// Why [`write`] did not finish: the step, and NVAPI's status where a call
 /// refused (0 otherwise).
+#[derive(Debug)]
 struct Refused {
     why: String,
     status: i32,
@@ -321,11 +342,36 @@ fn write(api: &Api) -> Result<Done, Refused> {
         // SAFETY: the session, the profile and the setting.
         ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
     }
-    if added || now != before {
+
+    // Ensure negative texture LOD bias is allowed (not clamped to 0.0 by the driver),
+    // as required by NVIDIA DLSS Programming Guide §3.5.
+    let mut neg_setting = zeroed::<Setting>();
+    neg_setting.version = crate::reflex::version::<Setting>();
+    // SAFETY: the session, the profile and an out structure.
+    let neg_status = unsafe { (api.get_setting)(session.handle, profile, NEG_LOD_BIAS_SETTING, &mut *neg_setting) };
+    let neg_lod_bias_written = needs_neg_lod_bias_write(neg_status, neg_setting.kind, neg_setting.current.dword)?;
+    if neg_lod_bias_written {
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        setting.id = NEG_LOD_BIAS_SETTING;
+        setting.current.dword = NEG_LOD_BIAS_ALLOW;
+        // SAFETY: the session, the profile and the setting.
+        ok(
+            unsafe { (api.set_setting)(session.handle, profile, &mut *setting) },
+            "NvAPI_DRS_SetSetting(negative LOD bias)",
+        )?;
+    }
+
+    if added || now != before || neg_lod_bias_written {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
     }
-    Ok(Done { added, before, now })
+    Ok(Done {
+        added,
+        before,
+        now,
+        neg_lod_bias_written,
+    })
 }
 
 /// What [`ensure`] found or did.
@@ -352,7 +398,12 @@ pub fn ensure() -> Outcome {
         Err(why) => return Outcome::NotHere(why),
     };
     match write(&api) {
-        Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
+        Ok(Done {
+            added: false,
+            before,
+            now,
+            neg_lod_bias_written: false,
+        }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
     }
@@ -366,15 +417,26 @@ pub(crate) fn apply() {
     match ensure() {
         Outcome::NotHere(why) => tracing::debug!(why, "NVIDIA driver profile: nothing set, no NVAPI driver settings here"),
         Outcome::Set(now) => {
-            tracing::info!(%setting, value = format_args!("{now:#010x}"), "NVIDIA driver profile: the shader heap setting is set");
+            tracing::info!(
+                %setting,
+                value = format_args!("{now:#010x}"),
+                neg_lod_bias = "allow",
+                "NVIDIA driver profile: shader heap and negative LOD bias (Allow) settings are set"
+            );
         }
-        Outcome::Written(Done { added, before, now }) => tracing::info!(
+        Outcome::Written(Done {
+            added,
+            before,
+            now,
+            neg_lod_bias_written,
+        }) => tracing::info!(
             %setting,
             before = format_args!("{before:#010x}"),
             now = format_args!("{now:#010x}"),
+            neg_lod_bias_written,
             program_added_to_profile = added.then_some(PROFILE),
-            "NVIDIA driver profile: the shader heap setting was written for this program; the driver may have read \
-             the profile before this, the next start has it for certain"
+            "NVIDIA driver profile: driver settings were written for this program; the driver may have read \
+             the profile before this, the next start has them for certain"
         ),
         Outcome::Refused { why, needs_administrator: true } => tracing::warn!(
             %setting,
@@ -406,14 +468,26 @@ pub fn command() -> i32 {
             3
         }
         Outcome::Set(now) => {
-            println!("NVIDIA driver profile: the shader heap setting is set for {path} ({SETTING:#010x} = {now:#010x})");
+            println!(
+                "NVIDIA driver profile: shader heap ({SETTING:#010x} = {now:#010x}) and negative LOD bias ({NEG_LOD_BIAS_SETTING:#010x} = Allow) are set for {path}"
+            );
             0
         }
-        Outcome::Written(Done { added, before, now }) => {
+        Outcome::Written(Done {
+            added,
+            before,
+            now,
+            neg_lod_bias_written,
+        }) => {
             let profile = if added { format!(" in profile \"{PROFILE}\", the program added to it") } else { String::new() };
+            let neg = if neg_lod_bias_written {
+                format!(", negative LOD bias {NEG_LOD_BIAS_SETTING:#010x} -> Allow")
+            } else {
+                String::new()
+            };
             println!(
-                "NVIDIA driver profile: the shader heap setting written for {path}{profile} ({SETTING:#010x}: \
-                 {before:#010x} -> {now:#010x})"
+                "NVIDIA driver profile: driver settings written for {path}{profile} ({SETTING:#010x}: \
+                 {before:#010x} -> {now:#010x}{neg})"
             );
             0
         }
@@ -426,5 +500,25 @@ pub fn command() -> i32 {
                 1
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neg_lod_bias_setting_needs_write_when_missing_or_clamped() {
+        assert_eq!(NEG_LOD_BIAS_SETTING, 0x0019_BB68);
+        assert_eq!(NEG_LOD_BIAS_ALLOW, 0);
+        // Missing in application profile -> write Allow (0) so global Clamp cannot override.
+        assert!(needs_neg_lod_bias_write(SETTING_NOT_FOUND, 0, 0).unwrap());
+        // Explicitly set to Clamp (1) -> write Allow (0).
+        assert!(needs_neg_lod_bias_write(0, 0, 1).unwrap());
+        // Already Allow (0) -> no write needed.
+        assert!(!needs_neg_lod_bias_write(0, 0, 0).unwrap());
+        // Non-DWORD type or unexpected NVAPI error -> Err.
+        assert!(needs_neg_lod_bias_write(0, 1, 0).is_err());
+        assert!(needs_neg_lod_bias_write(-1, 0, 0).is_err());
     }
 }
