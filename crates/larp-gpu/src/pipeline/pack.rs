@@ -54,9 +54,9 @@ pub(crate) const TRAILER_LEN: u64 = 8;
 pub(crate) const IDX_ENTRY: usize = 32;
 /// The most bytes a shard holds before the next is begun.
 pub(crate) const SHARD_LIMIT: u64 = 256 << 20;
-/// The warm index's file and its entries: key, build stamp.
-pub(crate) const WARM_FILE: &str = "warm-index.bin";
-const WARM_ENTRY: usize = 48;
+/// The warm index's file and its entries: pending key (16), blob key (16), build stamp (32).
+pub(crate) const WARM_FILE: &str = "warm-index-v2.bin";
+const WARM_ENTRY: usize = 64;
 /// The cache cap without `LARP_PIPELINE_CACHE_CAP_GB`, and its range.
 const DEFAULT_CAP_GB: u64 = 10;
 
@@ -634,42 +634,52 @@ impl PipelinePack {
     }
 }
 
-/// The warm index: keys of title pipelines whose blob is kept, under one
-/// build stamp, in memory and appended to its file.
+/// Pending disk state for [`WarmIndex`]: never auto-flushes before [`WarmIndex::flush`].
+struct WarmDisk {
+    file: Option<File>,
+    pending: Vec<(Key, Key)>,
+}
+
+/// The warm index: keys of title pipelines whose blob is confirmed on disk,
+/// under one build stamp, in memory and flushed explicitly after pack flush.
 pub(crate) struct WarmIndex {
     stamp: [u8; 32],
     keys: RwLock<KeyTable>,
-    /// `None` when the file could not be opened: kept in memory only.
-    file: Mutex<Option<BufWriter<File>>>,
+    disk: Mutex<WarmDisk>,
 }
 
 impl WarmIndex {
-    /// Loads the keys of `stamp` from `path`. Entries of another stamp are
-    /// dropped from the file, and a torn last entry cut off.
-    pub(crate) fn open(path: &Path, stamp: [u8; 32]) -> WarmIndex {
+    /// Loads the keys of `stamp` from `path` whose blob is still present (`is_present`).
+    /// Entries of another stamp, entries whose blob is missing from the pack/legacy store,
+    /// and torn trailing records are dropped cleanly.
+    pub(crate) fn open_verified(path: &Path, stamp: [u8; 32], is_present: impl Fn(&Key) -> bool) -> WarmIndex {
         let bytes = std::fs::read(path).unwrap_or_default();
         let whole = bytes.len() / WARM_ENTRY * WARM_ENTRY;
         let mut keys = KeyTable::default();
         let mut kept = Vec::new();
-        let mut stale = false;
+        let mut stale = whole != bytes.len();
         for e in bytes[..whole].chunks_exact(WARM_ENTRY) {
-            if e[16..] == stamp {
-                let mut key = [0u8; 16];
-                key.copy_from_slice(&e[..16]);
-                if keys.insert(u128::from_be_bytes(key)) {
+            let mut pending_key = [0u8; 16];
+            let mut blob_key = [0u8; 16];
+            pending_key.copy_from_slice(&e[..16]);
+            blob_key.copy_from_slice(&e[16..32]);
+            if e[32..] == stamp && is_present(&blob_key) {
+                if keys.insert(u128::from_be_bytes(pending_key)) {
                     kept.extend_from_slice(e);
+                } else {
+                    stale = true;
                 }
             } else {
                 stale = true;
             }
         }
-        if stale {
-            // Rewritten with this stamp's entries only.
+        if stale && !bytes.is_empty() {
+            // Rewritten atomically with only verified entries of this stamp.
             let tmp = path.with_extension("tmp");
             let rewritten = std::fs::write(&tmp, &kept).and_then(|()| std::fs::rename(&tmp, path));
             if let Err(e) = rewritten {
                 let _ = std::fs::remove_file(&tmp);
-                tracing::warn!(error = %e, "warm index: entries of another build were not dropped");
+                tracing::warn!(error = %e, "warm index: stale entries were not pruned");
             }
         }
         let file = OpenOptions::new()
@@ -678,14 +688,24 @@ impl WarmIndex {
             .write(true)
             .open(path)
             .and_then(|mut file| {
-                let len = if stale { kept.len() as u64 } else { whole as u64 };
+                let len = if stale && !bytes.is_empty() { kept.len() as u64 } else { whole as u64 };
                 file.set_len(len)?;
                 file.seek(SeekFrom::End(0))?;
-                Ok(BufWriter::with_capacity(1 << 16, file))
+                Ok(file)
             })
             .map_err(|e| tracing::warn!(error = %e, "warm index: its file is not kept, this run's keys stay in memory"))
             .ok();
-        WarmIndex { stamp, keys: RwLock::new(keys), file: Mutex::new(file) }
+        WarmIndex {
+            stamp,
+            keys: RwLock::new(keys),
+            disk: Mutex::new(WarmDisk { file, pending: Vec::new() }),
+        }
+    }
+
+    /// Loads the keys of `stamp` from `path` without filtering by pack contents (tests).
+    #[cfg(test)]
+    pub(crate) fn open(path: &Path, stamp: [u8; 32]) -> WarmIndex {
+        Self::open_verified(path, stamp, |_| true)
     }
 
     /// The build stamp its keys are of.
@@ -698,33 +718,53 @@ impl WarmIndex {
         self.keys.read().unwrap_or_else(|e| e.into_inner()).contains(u128::from_be_bytes(*key))
     }
 
-    /// Notes `key` warm (appended to the file's buffer); whether it is new.
-    pub(crate) fn note(&self, key: Key) -> bool {
-        if self.has(&key) || !self.keys.write().unwrap_or_else(|e| e.into_inner()).insert(u128::from_be_bytes(key)) {
+    /// Notes `(pending_key, blob_key)` warm in memory; buffered until [`WarmIndex::flush`]
+    /// so entries never hit disk ahead of the pack flush. Returns whether `pending_key` is new.
+    pub(crate) fn note_pair(&self, pending_key: Key, blob_key: Key) -> bool {
+        if self.has(&pending_key)
+            || !self.keys.write().unwrap_or_else(|e| e.into_inner()).insert(u128::from_be_bytes(pending_key))
+        {
             return false;
         }
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = file.as_mut() {
-            let mut entry = [0u8; WARM_ENTRY];
-            entry[..16].copy_from_slice(&key);
-            entry[16..].copy_from_slice(&self.stamp);
-            if let Err(e) = f.write_all(&entry) {
-                tracing::warn!(error = %e, "warm index: no longer written, this run's keys stay in memory");
-                *file = None;
-            }
+        let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if disk.file.is_some() {
+            disk.pending.push((pending_key, blob_key));
         }
         true
     }
 
-    /// Writes what is buffered to the file.
+    #[cfg(test)]
+    pub(crate) fn note(&self, key: Key) -> bool {
+        self.note_pair(key, key)
+    }
+
+    /// Writes and flushes all buffered warm entries to disk. Must be called only after
+    /// the Pipeline Pack has flushed its corresponding blob records.
     pub(crate) fn flush(&self) -> io::Result<()> {
-        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        match file.as_mut().map(BufWriter::flush) {
-            Some(Err(e)) => {
-                *file = None;
+        let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if disk.pending.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::with_capacity(disk.pending.len() * WARM_ENTRY);
+        for (pending_key, blob_key) in &disk.pending {
+            buf.extend_from_slice(pending_key);
+            buf.extend_from_slice(blob_key);
+            buf.extend_from_slice(&self.stamp);
+        }
+        let res = match disk.file.as_mut() {
+            Some(f) => f.write_all(&buf).and_then(|()| f.flush()),
+            None => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                disk.pending.clear();
+                Ok(())
+            }
+            Err(e) => {
+                disk.file = None;
+                disk.pending.clear();
                 Err(e)
             }
-            _ => Ok(()),
         }
     }
 }
@@ -1307,6 +1347,47 @@ pub(crate) mod tests {
         eprintln!("60,000 warm lookups: best of 10 {best:?}");
         assert!(best < Duration::from_millis(50), "60,000 warm lookups took {best:?}");
         drop(warm);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn warm_keys_never_hit_disk_before_flush_and_unbacked_keys_are_dropped_on_reopen() {
+        let dir = scratch("warm-durability");
+        let stamp = [7u8; 32];
+        let pack_dir = dir.join("packs-test");
+        let pack = PipelinePack::open(&pack_dir, SHARD_LIMIT).unwrap();
+        let warm = WarmIndex::open_verified(&pack_dir.join(WARM_FILE), stamp, |k| pack.contains(k));
+        for i in 0..2000u32 {
+            warm.note_pair(key(i), key(i + 10_000));
+        }
+        // Before flush(), zero bytes reach disk so a process kill cannot leave stale keys.
+        let on_disk = std::fs::metadata(pack_dir.join(WARM_FILE)).unwrap().len();
+        assert_eq!(on_disk, 0, "warm index wrote {on_disk} bytes before flush");
+        std::mem::forget(warm);
+        drop(pack);
+
+        let pack = PipelinePack::open(&pack_dir, SHARD_LIMIT).unwrap();
+        let warm = WarmIndex::open_verified(&pack_dir.join(WARM_FILE), stamp, |k| pack.contains(k));
+        let stale = (0..2000u32).filter(|&i| warm.has(&key(i))).count();
+        assert_eq!(stale, 0, "{stale} warm keys survived a kill before flush");
+
+        // Even if warm-index-v2.bin was flushed with one backed key and one unbacked key,
+        // open_verified keeps only the key whose blob actually exists in the pack.
+        let b = blob(1, 256);
+        pack.append(key(101), &b, checksum(&b)).unwrap();
+        pack.flush().unwrap();
+        warm.note_pair(key(1), key(101)); // backed
+        warm.note_pair(key(2), key(202)); // unbacked (blob missing from pack)
+        warm.flush().unwrap();
+        drop(warm);
+        drop(pack);
+
+        let pack = PipelinePack::open(&pack_dir, SHARD_LIMIT).unwrap();
+        let warm = WarmIndex::open_verified(&pack_dir.join(WARM_FILE), stamp, |k| pack.contains(k));
+        assert!(warm.has(&key(1)), "backed key was dropped");
+        assert!(!warm.has(&key(2)), "unbacked warm key was not pruned on reopen");
+        drop(warm);
+        drop(pack);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

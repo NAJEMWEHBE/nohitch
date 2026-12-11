@@ -1052,8 +1052,8 @@ pub fn available_commit_bytes() -> Option<u64> {
 
 /// How many pipelines may compile at once with `avail_commit_bytes` of
 /// commit headroom and `max_workers` threads (`make::effective_compile_slots`):
-/// one per GiB over a 2 GiB reserve, 1 to `max_workers`. The offline
-/// `translate --pipelines` holds its threads to it too.
+/// one per 512 MiB over `LARP_COMMIT_RESERVE_GB` (default 2 GiB), 1 to `max_workers`.
+/// The offline `translate --pipelines` holds its threads to it too.
 pub fn effective_compile_slots(max_workers: usize, avail_commit_bytes: u64) -> usize {
     make::effective_compile_slots(max_workers, avail_commit_bytes)
 }
@@ -1074,6 +1074,12 @@ pub fn use_early_pipeline_seed(seed: &'static [&'static str]) {
 /// Records the latest frame pacing measurement for gentle Background Tail throttling.
 pub(crate) fn note_frame_pacing(frame_time_us: u32, target_interval_us: u32) {
     make::note_frame_pacing(frame_time_us, target_interval_us);
+}
+
+/// Records whether the swapchain is currently occluded (minimized/covered) so Background
+/// Tail can ramp to full normal-priority speed while the user is not viewing gameplay.
+pub(crate) fn note_present_occluded(occluded: bool) {
+    make::note_present_occluded(occluded);
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

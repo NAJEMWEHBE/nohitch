@@ -93,19 +93,24 @@ fn build() -> &'static [u8; 32] {
 }
 
 /// Combined build stamp for the pipeline warm index: BLAKE3 over the
-/// translator's [`build`] digest and the loaded shader replacements'
-/// [`crate::shader_replace::stamp`].
-#[allow(dead_code)]
+/// translator's [`build`] digest, the loaded shader replacements'
+/// [`crate::shader_replace::stamp`], and `pipeline/host.rs` (root-signature / PSO state).
 pub(crate) fn build_stamp() -> &'static [u8; 32] {
     static STAMP: OnceLock<[u8; 32]> = OnceLock::new();
-    STAMP.get_or_init(|| combine_build_stamp(build(), crate::shader_replace::stamp()))
+    STAMP.get_or_init(|| {
+        combine_build_stamp(
+            build(),
+            crate::shader_replace::stamp(),
+            include_str!("pipeline/host.rs").as_bytes(),
+        )
+    })
 }
 
-#[allow(dead_code)]
-fn combine_build_stamp(translator_build: &[u8; 32], replace_stamp: &[u8; 32]) -> [u8; 32] {
+fn combine_build_stamp(translator_build: &[u8; 32], replace_stamp: &[u8; 32], host_source: &[u8]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(translator_build);
     h.update(replace_stamp);
+    h.update(host_source);
     *h.finalize().as_bytes()
 }
 
@@ -529,15 +534,24 @@ pub(crate) mod tests {
 
     #[test]
     fn build_stamp_combines_translator_build_and_replacement_stamp() {
-        let a = combine_build_stamp(&[1u8; 32], &[2u8; 32]);
-        let b = combine_build_stamp(&[1u8; 32], &[2u8; 32]);
-        let diff_build = combine_build_stamp(&[3u8; 32], &[2u8; 32]);
-        let diff_replace = combine_build_stamp(&[1u8; 32], &[4u8; 32]);
+        let a = combine_build_stamp(&[1u8; 32], &[2u8; 32], b"host-v1");
+        let b = combine_build_stamp(&[1u8; 32], &[2u8; 32], b"host-v1");
+        let diff_build = combine_build_stamp(&[3u8; 32], &[2u8; 32], b"host-v1");
+        let diff_replace = combine_build_stamp(&[1u8; 32], &[4u8; 32], b"host-v1");
+        let diff_host = combine_build_stamp(&[1u8; 32], &[2u8; 32], b"host-v2");
         assert_eq!(a, b);
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, diff_build);
         assert_ne!(a, diff_replace);
-        assert_eq!(*build_stamp(), combine_build_stamp(build(), crate::shader_replace::stamp()));
+        assert_ne!(a, diff_host);
+        assert_eq!(
+            *build_stamp(),
+            combine_build_stamp(
+                build(),
+                crate::shader_replace::stamp(),
+                include_str!("pipeline/host.rs").as_bytes(),
+            )
+        );
     }
 
     #[test]

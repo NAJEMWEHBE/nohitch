@@ -214,8 +214,6 @@ fn sample(frame: u64, at: Duration, frame_time: Option<Duration>) -> TelemetrySa
     }
     let generated = crate::dlssfg::generated_each();
     let frame_time_us = frame_time.map_or(0, |t| t.as_micros().min(u128::from(u32::MAX)) as u32);
-    let target_us = crate::frame::interval_us().min(u64::from(u32::MAX)) as u32;
-    crate::pipeline::note_frame_pacing(frame_time_us, target_us);
     TelemetrySample {
         frame,
         timestamp_us: at.as_micros().min(u128::from(u64::MAX)) as u64,
