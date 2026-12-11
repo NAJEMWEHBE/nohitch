@@ -388,9 +388,23 @@ fn write(api: &Api) -> Result<Done, Refused> {
             }
         };
 
-    if added || now != before || neg_lod_bias_written {
+    let (mut neg_lod_bias_written, mut neg_lod_bias_allowed) = (neg_lod_bias_written, neg_lod_bias_allowed);
+    if added || now != before {
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
+    } else if neg_lod_bias_written {
+        // Only the best-effort LOD bias setting changed: a refused save must not
+        // turn an already-set shader heap profile into Refused.
+        // SAFETY: the session.
+        if let Err(e) = ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings") {
+            tracing::warn!(
+                setting = format_args!("{NEG_LOD_BIAS_SETTING:#010x}"),
+                why = %e.why,
+                "NVIDIA driver profile: negative LOD bias setting could not be saved; keeping shader heap setting"
+            );
+            neg_lod_bias_written = false;
+            neg_lod_bias_allowed = false;
+        }
     }
     Ok(Done {
         added,
@@ -580,6 +594,7 @@ mod tests {
     static FAKE_NEG_GET_VALUE: AtomicU32 = AtomicU32::new(0);
     static FAKE_NEG_SET_STATUS: AtomicI32 = AtomicI32::new(0);
     static FAKE_SAVE_COUNT: AtomicU32 = AtomicU32::new(0);
+    static FAKE_SAVE_STATUS: AtomicI32 = AtomicI32::new(0);
 
     unsafe extern "C" fn fake_create_session(out: *mut Handle) -> i32 {
         unsafe { *out = std::ptr::dangling_mut::<c_void>() };
@@ -593,7 +608,7 @@ mod tests {
     }
     unsafe extern "C" fn fake_save_settings(_h: Handle) -> i32 {
         FAKE_SAVE_COUNT.fetch_add(1, SeqCst);
-        0
+        FAKE_SAVE_STATUS.load(SeqCst)
     }
     unsafe extern "C" fn fake_create_profile(_h: Handle, _p: *mut Profile, out: *mut Handle) -> i32 {
         unsafe { *out = std::ptr::dangling_mut::<c_void>() };
@@ -711,5 +726,37 @@ mod tests {
         let outcome = outcome_from(detail_from(write(&api)));
         assert!(matches!(outcome, Outcome::Set(v) if v == BIT), "neg LOD bias read failure must keep Outcome::Set");
         assert_eq!(FAKE_SAVE_COUNT.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn save_failure_when_only_neg_lod_bias_changed_keeps_an_already_set_profile_set() {
+        let _guard = FAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let api = fake_api();
+
+        // The shader heap bit is already set; only the negative LOD bias setting is
+        // written, and SaveSettings is refused (no administrator rights).
+        FAKE_HEAP_STATUS.store(0, SeqCst);
+        FAKE_HEAP_VALUE.store(BIT, SeqCst);
+        FAKE_NEG_GET_STATUS.store(SETTING_NOT_FOUND, SeqCst);
+        FAKE_NEG_GET_VALUE.store(0, SeqCst);
+        FAKE_NEG_SET_STATUS.store(0, SeqCst);
+        FAKE_SAVE_STATUS.store(INVALID_USER_PRIVILEGE, SeqCst);
+        FAKE_SAVE_COUNT.store(0, SeqCst);
+
+        let outcome = outcome_from(detail_from(write(&api)));
+        FAKE_SAVE_STATUS.store(0, SeqCst);
+        assert_eq!(FAKE_SAVE_COUNT.load(SeqCst), 1, "SaveSettings is tried once");
+        assert!(
+            matches!(outcome, Outcome::Set(v) if v == BIT),
+            "a refused save of the best-effort LOD bias setting must keep Outcome::Set"
+        );
+
+        // When the shader heap bit itself changed, a refused save is still Refused.
+        FAKE_HEAP_STATUS.store(SETTING_NOT_FOUND, SeqCst);
+        FAKE_HEAP_VALUE.store(0, SeqCst);
+        FAKE_SAVE_STATUS.store(INVALID_USER_PRIVILEGE, SeqCst);
+        let outcome = outcome_from(detail_from(write(&api)));
+        FAKE_SAVE_STATUS.store(0, SeqCst);
+        assert!(matches!(outcome, Outcome::Refused { needs_administrator: true, .. }));
     }
 }
