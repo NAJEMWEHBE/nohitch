@@ -345,6 +345,22 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// The recording's own costs at a bind: slots of table entries read by
+    /// builds (`crate::draw`'s `State::stand`: one read of each entry's 32
+    /// bytes, its record, bytes' place and view all found from it);
+    /// transient builds at a root slot whose list before stood but with
+    /// another layout (not carried: what a carry from more lists than the
+    /// last one would find); holds of host copies by a list
+    /// (`crate::host::HostList::hold_copy`) found with no lock, and those
+    /// that took the list's lock, of the fed heap's copy and of others; and
+    /// the bytes of scratch memory taken for tables' lists, placed on 16
+    /// bytes (`crate::host::HostList::scratch_words`).
+    SlotReads,
+    CarryOtherLayout,
+    HoldsFree,
+    HoldsLocked,
+    HoldsFedLocked,
+    ListBytes,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -425,7 +441,10 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         per-draw costs: {:.0} table entries' slots read by builds (one read each), {:.0} transient builds whose list \
+         before had another layout (not carried), copy holds {:.0} with no lock, {:.0} under the list's lock and {:.0} \
+         of the fed heap's copy under it, {:.0} bytes of scratch for tables' lists{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -452,6 +471,12 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::SlotReads),
+        at(N::CarryOtherLayout),
+        at(N::HoldsFree),
+        at(N::HoldsLocked),
+        at(N::HoldsFedLocked),
+        at(N::ListBytes),
         carry_check_text(v),
     )
 }
