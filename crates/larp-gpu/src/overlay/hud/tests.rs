@@ -798,6 +798,19 @@ fn the_upscalers_sizes_are_written_with_the_times_sign() {
     assert_ne!(super::super::font::crisp('×', 2), super::super::font::crisp('?', 2), "the font draws ×, not the box");
 }
 
+#[test]
+fn detailed_panel_shows_top3_frame_timeline_buckets_under_cpu_without_breaking_item_contract() {
+    let f = Figures {
+        cpu_top3: Some("unk 16.3 · sub 8.6 · rec 6.2".to_owned()),
+        ..sample()
+    };
+    let (p, _) = panel(Level::Detailed, Items::NONE, &f).expect("a panel");
+    let text: Vec<&str> = p.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.as_str())).collect();
+    assert!(text.contains(&"unk 16.3 · sub 8.6 · rec 6.2"), "{text:?}");
+    assert!(p.columns <= DETAILED_COLUMNS, "columns {} > {}", p.columns, DETAILED_COLUMNS);
+    assert_fitted(&p, "detailed cpu_top3");
+}
+
 // ---- Fitted panels ----
 
 /// A span's width in columns: a head row's first span is drawn at twice
@@ -1119,6 +1132,17 @@ fn case_figures(line: &str) -> (Level, Items, Figures) {
                 let name: &'static str = Box::leak(parts[0].to_owned().into_boxed_str());
                 f.generation = Some((name, number(parts[1]), parts[2].parse().expect("multiple")));
             }
+            "cpu" => f.cpu = Some([number(parts[0]), number(parts[1])]),
+            "cputop" => {
+                let items: Vec<String> = value
+                    .split(',')
+                    .map(|entry| {
+                        let (label, ms) = entry.split_once('/').unwrap_or_else(|| panic!("`{entry}` is not label/ms"));
+                        format!("{label} {:.1}", number(ms))
+                    })
+                    .collect();
+                f.cpu_top3 = Some(items.join(" · "));
+            }
             "flash" => {
                 let levels = [Level::Fps, Level::Simple, Level::Detailed, Level::Custom];
                 f.flash = Some(*levels.iter().find(|l| l.name().eq_ignore_ascii_case(value)).expect("a level's name"));
@@ -1174,6 +1198,7 @@ fn sample() -> Figures {
         shaders: Some((312, 46.0)),
         generation: None,
         cpu: Some([3.1, 0.8]),
+        cpu_top3: None,
         gpu: Some((12.4, 73.0)),
         draws: Some(4812.0),
         pipelines: Some((1204, 3, 0.0)),
