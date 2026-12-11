@@ -18,6 +18,7 @@ pub mod input_probe;
 pub mod input_test;
 pub mod launcher;
 pub mod nvidia_files;
+pub mod prewarm;
 
 pub use input_probe::{InputDevices, InputPadInfo};
 pub use input_test::{InputTestPress, InputTestStatus};
@@ -1102,8 +1103,8 @@ async fn list_input_devices() -> InputDevices {
 /// "A Runtime is running" for the live button test (ADR 0007), never from telemetry: the
 /// Deck's own launched Runtime (also one an earlier Deck started), or any process a snapshot
 /// finds under a Runtime's name. A launcher busy with a start counts as running.
-fn runtime_running_now(launcher: &launcher::Launcher) -> bool {
-    if launcher.try_running().unwrap_or(true) {
+fn runtime_running_now(launcher: &launcher::Launcher, prewarm: &prewarm::PrewarmManager) -> bool {
+    if launcher.try_running_excluding(|| prewarm.active_pids()).unwrap_or(true) {
         return true;
     }
     input_test::runtime_process_found(&input_test::runtime_process_names(&deck_runtime_exe()))
@@ -1129,8 +1130,9 @@ fn deck_input_tester() -> input_test::InputTestManager {
 async fn start_input_test(
     tester: tauri::State<'_, std::sync::Arc<input_test::InputTestManager>>,
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
 ) -> Result<InputTestStatus, String> {
-    Ok(tester.start(|| runtime_running_now(&launcher)))
+    Ok(tester.start(|| runtime_running_now(&launcher, &prewarm)))
 }
 
 /// Tauri command: one read of the test strip (what is down, what went down, the hint).
@@ -1138,8 +1140,9 @@ async fn start_input_test(
 async fn poll_input_test(
     tester: tauri::State<'_, std::sync::Arc<input_test::InputTestManager>>,
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
 ) -> Result<InputTestStatus, String> {
-    Ok(tester.poll(|| runtime_running_now(&launcher)))
+    Ok(tester.poll(|| runtime_running_now(&launcher, &prewarm)))
 }
 
 /// Tauri command: the strip left the screen. Closes every pad and quits SDL's gamepads.
@@ -1353,14 +1356,18 @@ pub fn clear_runtime_shader_cache_in(
 }
 
 /// Tauri command: clears ONLY the Runtime's derived shader cache, refusing overlapping/nested
-/// dirs and refusing while the Runtime runs (it reads that cache).
+/// dirs and refusing while the Runtime or offline shader pre-compile runs (they use that cache).
 #[tauri::command]
 fn clear_derived_shader_cache(
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
     cache_dir: Option<String>,
     save_dir: Option<String>,
 ) -> Result<ClearCacheResult, String> {
-    if launcher.status().running {
+    if prewarm.is_running() {
+        return Err(prewarm::PREWARM_RUNNING_CLEAR.into());
+    }
+    if launcher.status_excluding(|| prewarm.active_pids()).running {
         return Err("stop the Runtime first: it reads the shader cache while it runs".into());
     }
     let runtime = resolve_runtime_dirs()?;
@@ -1942,26 +1949,36 @@ fn pick_title_exe() -> Option<String> {
 #[tauri::command]
 fn launch_runtime(
     launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
     title_exe: String,
     settings: launcher::LaunchSettings,
 ) -> Result<launcher::LaunchOutcome, String> {
+    if prewarm.is_running() {
+        return Err(prewarm::PREWARM_RUNNING_LAUNCH.into());
+    }
     let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
     let runtime = launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR));
     let plan = launcher::build_launch_plan(&runtime, Path::new(title_exe.trim()), &settings, &resolve_state_dir())?;
-    let status = launcher.start(&plan)?;
+    let status = launcher.start_excluding(&plan, || prewarm.active_pids())?;
     Ok(launcher::LaunchOutcome { status, warnings: plan.warnings, sent_env: plan.env })
 }
 
 /// Tauri command: the Runtime child's real state, exit code and last output lines.
 #[tauri::command]
-fn runtime_status(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::RuntimeProcessStatus {
-    launcher.status()
+fn runtime_status(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> launcher::RuntimeProcessStatus {
+    launcher.status_excluding(|| prewarm.active_pids())
 }
 
 /// Tauri command: ends the Runtime child if it is running.
 #[tauri::command]
-fn stop_runtime(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::RuntimeProcessStatus {
-    launcher.stop()
+fn stop_runtime(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> launcher::RuntimeProcessStatus {
+    launcher.stop_excluding(|| prewarm.active_pids())
 }
 
 /// Whether NVIDIA's frame generation files are where a launch would find them: the user's own
@@ -2005,6 +2022,71 @@ async fn get_nvidia_frame_gen_files() -> Result<nvidia_files::NvidiaFilesStatus,
         .map_err(|e| format!("The download stopped ({e})."))?
 }
 
+/// The Runtime exe beside the Deck (or `NOHITCH_RUNTIME_EXE`).
+fn runtime_exe_path() -> Result<PathBuf, String> {
+    let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
+    Ok(launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+}
+
+/// Tauri command: how many of the shader pipelines the Runtime makes are compiled and on
+/// disk, and how far a running pre-compile is. Runs `nohitch-runtime prewarm --status-only`
+/// unless a pre-compile or a game runs (then the last counts, with a note for a game).
+#[tauri::command]
+async fn get_prewarm_status(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> Result<prewarm::PrewarmStatus, String> {
+    let manager = prewarm.inner().clone();
+    if manager.is_running() {
+        return Ok(manager.snapshot());
+    }
+    if launcher.status_excluding(|| manager.active_pids()).running {
+        return Ok(manager.snapshot_with_note(prewarm::GAME_RUNNING_NOTE));
+    }
+    let state_dir = resolve_state_dir();
+    let runtime = match runtime_exe_path() {
+        Ok(runtime) => runtime,
+        Err(message) => return Ok(manager.check_status(|| Err(message))),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.check_status_command(
+            || prewarm::runtime_command(&runtime, &prewarm::status_args(), &state_dir),
+            prewarm::STATUS_TIMEOUT,
+        )
+    })
+    .await
+    .map_err(|e| format!("Counting shaders stopped ({e})."))
+}
+
+/// Tauri command: starts the offline shader pre-compile (`nohitch-runtime prewarm`), with
+/// `compile_workers_cap` workers (1 to 24) and `commit_reserve_gb` GiB of commit headroom
+/// kept free (1 to 32). Refused while a game runs. One already running is left running.
+#[tauri::command]
+fn start_prewarm(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+    compile_workers_cap: u32,
+    commit_reserve_gb: u32,
+) -> Result<prewarm::PrewarmStatus, String> {
+    // The pre-compile is the same exe a launch finds, so it is asked about first.
+    if prewarm.is_running() {
+        return Ok(prewarm.snapshot());
+    }
+    prewarm::refuse_while_game_runs(launcher.status_excluding(|| prewarm.active_pids()).running)?;
+    let cmd = prewarm::runtime_command(
+        &runtime_exe_path()?,
+        &prewarm::prewarm_args(compile_workers_cap, commit_reserve_gb),
+        &resolve_state_dir(),
+    )?;
+    prewarm.start(cmd)
+}
+
+/// Tauri command: ends the shader pre-compile if it runs; what it finished is kept.
+#[tauri::command]
+fn stop_prewarm(prewarm: tauri::State<'_, prewarm::PrewarmManager>) -> prewarm::PrewarmStatus {
+    prewarm.stop()
+}
+
 /// The Deck's launcher, able to find a Runtime an earlier Deck started (the Runtime keeps
 /// running when the Deck closes): the same exe and launch log `launch_runtime` uses.
 fn deck_launcher() -> launcher::Launcher {
@@ -2027,6 +2109,7 @@ pub fn run() {
     tauri::Builder::default()
         // ADR 0007: every pad closed, and SDL's gamepads quit, before the Runtime spawns.
         .manage(deck_launcher().with_before_spawn(move || before_spawn.close_for_launch()))
+        .manage(prewarm::PrewarmManager::default())
         .manage(tester)
         .setup(|app| {
             // The backend's own check once a second while pads are open: a Runtime started
@@ -2038,7 +2121,8 @@ pub fn run() {
                     std::thread::sleep(input_test::GUARD_PERIOD);
                     let tester = handle.state::<Arc<input_test::InputTestManager>>();
                     let launcher = handle.state::<launcher::Launcher>();
-                    tester.watchdog(|| runtime_running_now(&launcher));
+                    let prewarm = handle.state::<prewarm::PrewarmManager>();
+                    tester.watchdog(|| runtime_running_now(&launcher, &prewarm));
                 })?;
             Ok(())
         })
@@ -2078,6 +2162,9 @@ pub fn run() {
             stop_input_test,
             nvidia_frame_gen_status,
             get_nvidia_frame_gen_files,
+            get_prewarm_status,
+            start_prewarm,
+            stop_prewarm,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");

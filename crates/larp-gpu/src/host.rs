@@ -943,6 +943,13 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// The microseconds submissions waited for the GPU as they stand, not
+/// taken (the performance overlay's look at each frame; the frame line
+/// takes them to 0).
+pub(crate) fn card_wait_us_now() -> u64 {
+    SUBMISSION_US[1].load(Ordering::Relaxed)
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -11967,6 +11974,13 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
 }
 
 impl Host {
+    /// The graphics queue's timestamp frequency, ticks a second (the
+    /// performance overlay's timing of its pass).
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: a plain query.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
+    }
+
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need, counted in `pool`
     /// (`crate::hostmem`).
@@ -12562,6 +12576,7 @@ impl Meter {
         }
         self.plots.frame();
         crate::overlay::perf::frame();
+        crate::overlay::hud::frame();
         crate::cardzones::frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
@@ -12572,6 +12587,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        crate::pipeline::note_world_draws(draws as u64);
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -12669,7 +12685,9 @@ impl Meter {
         crate::skinstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
-        crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
+        let busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::hud::second(cpu, gpu, busy, ms, draws, dropped);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -13084,6 +13102,16 @@ impl Host {
                     }
                 })
                 .flatten();
+            // The performance overlay over the final picture, if it shows
+            // (`crate::overlay::hud`): blended, so drawn as a target.
+            let hud = if crate::overlay::hud::on() {
+                if state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
+                crate::overlay::hud::pass::record(self, list, &back, format, width, height)
+            } else {
+                None
+            };
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
             }
@@ -13115,6 +13143,10 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(hud) = hud {
+                // Until the list that reads its buffers has run.
+                retire(hud);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -13882,6 +13914,35 @@ pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lp
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
+/// For the procedure of a window (the title's, through `larp-hle`, or
+/// ours), before the title's own procedure (or the default one) sees
+/// `message`: `Some(result)` for the procedure to return at once, None to
+/// go on. In turn: Alt+Enter ([`alt_enter`]) and the performance overlay's
+/// keys (`crate::overlay::hud::key`) are the layer's and go no further
+/// (0); then the input side's result where it handled the message
+/// ([`window_input`]).
+pub fn before_title(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    before_title_with((hwnd, message, wparam, lparam), alt_enter, crate::overlay::hud::key, window_input)
+}
+
+type Message = (*mut std::ffi::c_void, u32, usize, isize);
+
+/// [`before_title`] with its three steps given.
+fn before_title_with(
+    (hwnd, message, wparam, lparam): Message,
+    alt_enter: impl FnOnce(*mut std::ffi::c_void, u32, usize, isize) -> bool,
+    overlay_key: impl FnOnce(*mut std::ffi::c_void, u32, usize, isize) -> bool,
+    input: impl FnOnce(*mut std::ffi::c_void, u32, usize, isize) -> Option<isize>,
+) -> Option<isize> {
+    if alt_enter(hwnd, message, wparam, lparam) {
+        return Some(0);
+    }
+    if overlay_key(hwnd, message, wparam, lparam) {
+        return Some(0);
+    }
+    input(hwnd, message, wparam, lparam)
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -13908,11 +13969,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
-    }
-    if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(handled);
+    // Alt+Enter and the performance overlay's keys go no further; the
+    // input side's messages go no further where it handled them.
+    if let Some(result) = before_title(hwnd.0, message, wparam.0, lparam.0) {
+        return LRESULT(result);
     }
     // SAFETY: our own window, on its own thread.
     unsafe {
@@ -14165,6 +14225,46 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_message_tests {
+    use super::*;
+
+    const KEY_UP: u32 = 0x0101;
+    const F12: usize = 0x7B;
+
+    /// A key the performance overlay took goes no further: the input side
+    /// never sees it, and the procedure returns 0 at once. One it did not
+    /// take goes on to the input side; Alt+Enter comes before both.
+    #[test]
+    fn the_overlays_keys_go_no_further() {
+        let message: Message = (std::ptr::null_mut(), KEY_UP, F12, 0);
+        let input_saw = std::cell::Cell::new(false);
+        let input = |_, _, _, _| {
+            input_saw.set(true);
+            Some(7)
+        };
+        let taken = before_title_with(message, |_, _, _, _| false, |_, _, _, _| true, input);
+        assert_eq!(taken, Some(0), "taken by the overlay");
+        assert!(!input_saw.get(), "the input side never saw it");
+        let passed = before_title_with(message, |_, _, _, _| false, |_, _, _, _| false, input);
+        assert_eq!(passed, Some(7), "the input side's result");
+        assert!(input_saw.get());
+        let overlay_saw = std::cell::Cell::new(false);
+        let alt = before_title_with(
+            message,
+            |_, _, _, _| true,
+            |_, _, _, _| {
+                overlay_saw.set(true);
+                true
+            },
+            |_, _, _, _| None,
+        );
+        assert_eq!(alt, Some(0));
+        assert!(!overlay_saw.get(), "Alt+Enter first");
+        assert_eq!(before_title_with(message, |_, _, _, _| false, |_, _, _, _| false, |_, _, _, _| None), None);
     }
 }
 
