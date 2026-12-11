@@ -142,9 +142,10 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
+        let (mut made, passed) = super::blobs::with_pending_key(&self.key, || {
+            super::blobs::unless_on_disk(warming, host)
+        });
         if passed {
-            super::blobs::note_warm_key(&self.key, crate::shader_cache::build_stamp());
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                 let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -158,12 +159,9 @@ impl Pending {
                 notify_done();
                 return;
             }
-            made = host();
+            made = super::blobs::with_pending_key(&self.key, host);
         }
         let compute = made.is_some() && self.computes();
-        if !compute && made.is_some() {
-            super::blobs::note_warm_key(&self.key, crate::shader_cache::build_stamp());
-        }
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -367,60 +365,113 @@ pub(crate) fn early_seed() -> &'static [&'static str] {
     EARLY_SEED.get().copied().unwrap_or(&[])
 }
 
-/// Most recent presented frame time and target interval in microseconds, for gentle
-/// Background Tail auto-pause during frame-pacing spikes.
+/// Most recent presented frame time, target interval, and monotonic ms timestamp of the
+/// last presented frame (for gentle Background Tail auto-pause on frame spikes and full-speed
+/// ramp on menus/loading/occluded states).
 static LAST_FRAME_TIME_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TARGET_FRAME_TIME_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(16_667);
+static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_OCCLUDED: AtomicBool = AtomicBool::new(false);
 
-/// Records the latest presented frame duration and target interval (lock-free, hot path).
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Records the latest presented frame duration and target interval unconditionally on every
+/// present (regardless of `NOHITCH_TELEMETRY`).
 pub(crate) fn note_frame_pacing(frame_time_us: u32, target_interval_us: u32) {
     LAST_FRAME_TIME_US.store(frame_time_us, Ordering::Relaxed);
     if target_interval_us > 0 {
         TARGET_FRAME_TIME_US.store(target_interval_us, Ordering::Relaxed);
     }
+    LAST_PRESENT_MS.store(monotonic_ms().max(1), Ordering::Relaxed);
+}
+
+/// Records whether the swapchain is occluded (minimized/covered) so Background Tail can
+/// ramp to full normal-priority speed while gameplay is not displayed.
+pub(crate) fn note_present_occluded(occluded: bool) {
+    PRESENT_OCCLUDED.store(occluded, Ordering::Relaxed);
 }
 
 /// Maximum concurrent workers compiling Background Tail pipelines during active gameplay.
 const TAIL_MAX_WORKERS: usize = 2;
-/// Active workers currently compiling a Background Tail pipeline.
+/// Active workers currently compiling a Background Tail pipeline (reserved atomically under `QUEUE.lock()`).
 static TAIL_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// If no frame has presented for this long (e.g. loading screen / pre-menu), treat the
+/// title as idle/loading and ramp Background Tail to full speed.
+const LOADING_IDLE_MS: u64 = 250;
 
-/// Pure policy deciding whether a worker may pop a Background Tail pipeline right now.
-/// Protects 1% and 0.1% lows by capping tail concurrency, pausing during bulk holds
-/// (so 100% of workers finish essential pipelines first), pausing on frame-time spikes
-/// (>115% of target interval), and pausing when commit headroom is within 2 GiB of reserve.
-pub(crate) fn tail_allowed(
+/// Active Background Tail policy: whether tail pops are allowed, max concurrent tail
+/// workers, and whether tail workers should run at normal priority (menus/loads/occluded)
+/// vs lowest priority (active gameplay).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TailPolicy {
+    pub allow: bool,
+    pub max_workers: usize,
+    pub normal_priority: bool,
+}
+
+/// Pure policy deciding Background Tail concurrency and priority:
+/// - On menus, loading screens, or occluded windows (`bulk_building || menu_or_load`):
+///   ramps Background Tail to full normal-priority speed (`max_workers`, `THREAD_PRIORITY_NORMAL`)
+///   whenever at least one compile slot of commit headroom is free (`reserve + COMMIT_PER_SLOT`).
+///   (`Queue::pop_with_tail` always drains Requested and Essential pipelines ahead of Tail.)
+/// - During active gameplay: caps concurrency at `TAIL_MAX_WORKERS` (2) at `THREAD_PRIORITY_LOWEST`,
+///   and auto-pauses immediately on frame-time spikes (>115% of target) or tight Commit Budget
+///   (`< reserve + 2 GiB`).
+pub(crate) fn tail_policy(
     bulk_building: bool,
-    tail_busy: usize,
-    tail_max: usize,
+    menu_or_load: bool,
+    max_workers: usize,
     last_frame_us: u32,
     target_frame_us: u32,
     avail_commit_bytes: u64,
     reserve_bytes: u64,
-) -> bool {
-    if bulk_building || tail_busy >= tail_max {
-        return false;
+) -> TailPolicy {
+    if bulk_building || menu_or_load {
+        if avail_commit_bytes >= reserve_bytes.saturating_add(COMMIT_PER_SLOT) && max_workers > 0 {
+            return TailPolicy { allow: true, max_workers, normal_priority: true };
+        }
+        return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
     }
     if target_frame_us > 0 && last_frame_us > 0 {
         let ceiling = u64::from(target_frame_us) * 115 / 100;
         if u64::from(last_frame_us) > ceiling {
-            return false;
+            return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
         }
     }
-    avail_commit_bytes >= reserve_bytes.saturating_add(2 * GIB)
+    if avail_commit_bytes < reserve_bytes.saturating_add(2 * GIB) {
+        return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
+    }
+    let cap = TAIL_MAX_WORKERS.min(max_workers);
+    TailPolicy { allow: cap > 0, max_workers: cap, normal_priority: false }
 }
 
-fn can_run_tail_now() -> bool {
+fn current_tail_policy() -> TailPolicy {
     let avail = available_commit_bytes_cached().unwrap_or(u64::MAX);
-    tail_allowed(
+    let max_workers = usize::try_from(WORKERS.load(Ordering::Relaxed)).unwrap_or(MOST_WORKERS).max(1);
+    let last_present = LAST_PRESENT_MS.load(Ordering::Relaxed);
+    let loading_idle = last_present == 0 || monotonic_ms().saturating_sub(last_present) >= LOADING_IDLE_MS;
+    let menu_or_load = PRESENT_OCCLUDED.load(Ordering::Relaxed) || loading_idle;
+    tail_policy(
         bulk_building(),
-        TAIL_BUSY.load(Ordering::Relaxed),
-        TAIL_MAX_WORKERS,
+        menu_or_load,
+        max_workers,
         LAST_FRAME_TIME_US.load(Ordering::Relaxed),
         TARGET_FRAME_TIME_US.load(Ordering::Relaxed),
         avail,
         commit_reserve_bytes(),
     )
+}
+
+/// RAII reservation of one Background Tail worker slot, acquired atomically under `QUEUE.lock()`.
+struct TailSlotGuard<'a>(&'a AtomicUsize);
+
+impl Drop for TailSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Waiting allowed per title frame, over all threads.
@@ -702,7 +753,7 @@ fn feeder() {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
+                    && (ESSENTIAL_WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
@@ -1418,6 +1469,7 @@ impl Queue {
 
     /// Whether [`Queue::pop_with_tail`] would give a pipeline now; takes nothing a
     /// title thread could still [`claim`].
+    #[cfg(test)]
     fn has_work_with_tail(&mut self, allow_tail: bool) -> bool {
         while self.requested.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED) {
             self.requested.pop_front();
@@ -1513,6 +1565,7 @@ fn take_work<'g>(
 }
 
 /// Waits until the queue has eligible work for a worker; pops nothing.
+#[cfg(test)]
 fn wait_for_work_with_tail(queue: &Mutex<Queue>, available: &Condvar, allow_tail: impl Fn() -> bool) {
     let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -1533,18 +1586,33 @@ fn wait_for_work(queue: &Mutex<Queue>, available: &Condvar) {
     wait_for_work_with_tail(queue, available, || true);
 }
 
-/// Pops the next eligible pipeline from `queue` without holding a compile slot yet
-/// (so warm-start index skips and shader pre-translation run outside [`CompileGate`]).
-fn pop_work_with_tail(
+/// Pops the next eligible pipeline from `queue` without holding a compile slot yet.
+/// For Background Tail items, checks `tail_busy < policy.max_workers` AND reserves a
+/// [`TailSlotGuard`] atomically under `queue.lock()` so concurrent woken workers can
+/// never exceed `policy.max_workers`.
+fn pop_work_with_tail<'b>(
     queue: &Mutex<Queue>,
     available: &Condvar,
-    allow_tail: impl Fn() -> bool,
-) -> (Arc<Pending>, bool) {
+    tail_busy: &'b AtomicUsize,
+    policy_fn: impl Fn() -> TailPolicy,
+) -> (Arc<Pending>, Option<TailSlotGuard<'b>>, bool) {
+    let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        wait_for_work_with_tail(queue, available, &allow_tail);
-        let tail_ok = allow_tail();
-        if let Some(got) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_with_tail(tail_ok) {
-            return got;
+        let policy = policy_fn();
+        let allow_tail = policy.allow && tail_busy.load(Ordering::Relaxed) < policy.max_workers;
+        if let Some((p, is_tail)) = held.pop_with_tail(allow_tail) {
+            let guard = if is_tail {
+                tail_busy.fetch_add(1, Ordering::Relaxed);
+                Some(TailSlotGuard(tail_busy))
+            } else {
+                None
+            };
+            return (p, guard, policy.normal_priority);
+        }
+        if !allow_tail && held.has_tail_work() {
+            held = available.wait_timeout(held, TAIL_RECHECK).unwrap_or_else(|e| e.into_inner()).0;
+        } else {
+            held = available.wait(held).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1816,16 +1884,22 @@ fn workers() -> bool {
                     };
                     loop {
                         let asked = Instant::now();
-                        let (p, is_tail) = pop_work_with_tail(&QUEUE, &AVAILABLE, can_run_tail_now);
+                        let (p, tail_guard, tail_normal_prio) =
+                            pop_work_with_tail(&QUEUE, &AVAILABLE, &TAIL_BUSY, current_tail_policy);
+                        let is_tail = tail_guard.is_some();
                         // Zero-work warm-start skip BEFORE shader pre-translation and BEFORE
                         // acquiring a Commit Budget slot.
                         if try_warm_skip(&p) {
+                            drop(tail_guard);
+                            if is_tail {
+                                AVAILABLE.notify_one();
+                            }
                             finished_pending(&p);
                             continue;
                         }
                         {
                             use windows::Win32::System::Threading::*;
-                            let want = if bulk_building() && !is_tail {
+                            let want = if (bulk_building() && !is_tail) || (is_tail && tail_normal_prio) {
                                 THREAD_PRIORITY_NORMAL.0
                             } else if is_tail {
                                 THREAD_PRIORITY_LOWEST.0
@@ -1833,9 +1907,6 @@ fn workers() -> bool {
                                 THREAD_PRIORITY_BELOW_NORMAL.0
                             };
                             set_prio(want);
-                        }
-                        if is_tail {
-                            TAIL_BUSY.fetch_add(1, Ordering::Relaxed);
                         }
                         // Pre-translate unique shaders OUTSIDE CompileGate so shared-shader
                         // OnceLock waits never starve scarce GPU driver compile slots.
@@ -1849,8 +1920,9 @@ fn workers() -> bool {
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         drop(_slot);
+                        drop(tail_guard);
                         if is_tail {
-                            TAIL_BUSY.fetch_sub(1, Ordering::Relaxed);
+                            AVAILABLE.notify_one();
                         }
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
@@ -2016,19 +2088,65 @@ mod tests {
     }
 
     #[test]
-    fn tail_throttle_protects_frame_pacing_bulk_holds_and_commit_headroom() {
+    fn tail_policy_ramps_on_menus_and_loads_and_protects_active_gameplay() {
         let reserve = 4 * GIB;
-        // Smooth 60 fps (16.0 ms vs 16.67 ms target), plenty of commit, not bulk building -> allowed.
-        assert!(tail_allowed(false, 0, 2, 16_000, 16_667, 10 * GIB, reserve));
-        assert!(tail_allowed(false, 1, 2, 16_000, 16_667, 10 * GIB, reserve));
-        // Capped at tail_max = 2.
-        assert!(!tail_allowed(false, 2, 2, 16_000, 16_667, 10 * GIB, reserve));
-        // Paused during bulk menu/world hold so essential compiles finish first.
-        assert!(!tail_allowed(true, 0, 2, 16_000, 16_667, 10 * GIB, reserve));
-        // Auto-paused on frame-time spike (> 115% of 16,667 us = 19,167 us).
-        assert!(!tail_allowed(false, 0, 2, 22_000, 16_667, 10 * GIB, reserve));
-        // Auto-paused when commit headroom is within 2 GiB of reserve.
-        assert!(!tail_allowed(false, 0, 2, 16_000, 16_667, 5 * GIB, reserve));
+        // Menu / world-load / occluded -> full normal-priority speed (all workers).
+        let menu_p = tail_policy(true, false, 16, 16_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(menu_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
+        let load_p = tail_policy(false, true, 16, 0, 16_667, 10 * GIB, reserve);
+        assert_eq!(load_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
+        // Menu/load still respects reserve + 1 slot floor.
+        let oom_menu = tail_policy(true, false, 16, 0, 16_667, reserve, reserve);
+        assert!(!oom_menu.allow);
+
+        // Smooth active gameplay (16.0 ms vs 16.67 ms target) -> gentle cap 2, lowest priority.
+        let play_p = tail_policy(false, false, 16, 16_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(play_p, TailPolicy { allow: true, max_workers: TAIL_MAX_WORKERS, normal_priority: false });
+        // Active gameplay frame-time spike (> 115% of 16,667 us) -> auto-paused.
+        let spike_p = tail_policy(false, false, 16, 22_000, 16_667, 10 * GIB, reserve);
+        assert!(!spike_p.allow);
+        // Active gameplay tight commit (< reserve + 2 GiB) -> auto-paused.
+        let tight_p = tail_policy(false, false, 16, 16_000, 16_667, 5 * GIB, reserve);
+        assert!(!tight_p.allow);
+    }
+
+    #[test]
+    fn tail_cap_holds_strictly_when_many_workers_pop_together() {
+        use std::sync::Barrier;
+        const THREADS: usize = 8;
+        for _round in 0..4 {
+            let q = Mutex::new(Queue::new());
+            let cv = Condvar::new();
+            let busy = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let items: Vec<Arc<Pending>> = (0..THREADS).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+            for p in &items {
+                q.lock().unwrap().push(p, TAIL);
+            }
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let policy = || tail_policy(false, false, THREADS, 16_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, normal_prio) = pop_work_with_tail(&q, &cv, &busy, policy);
+                        assert!(!normal_prio);
+                        assert!(guard.is_some());
+                        let now = busy.load(Ordering::Relaxed);
+                        peak.fetch_max(now, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(25));
+                        drop(guard);
+                        cv.notify_all();
+                    });
+                }
+            });
+            let peak = peak.load(Ordering::Relaxed);
+            assert!(
+                peak <= TAIL_MAX_WORKERS,
+                "{peak} Background Tail compiles ran at once (cap {TAIL_MAX_WORKERS})"
+            );
+            assert_eq!(busy.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]

@@ -12125,7 +12125,10 @@ impl Meter {
         let now = std::time::Instant::now();
         let before = self.presented.replace(now);
         if let Some(before) = before {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let frame_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(frame_us);
+            let target_us = crate::frame::interval_us().min(u64::from(u32::MAX)) as u32;
+            crate::pipeline::note_frame_pacing(frame_us, target_us);
         }
         // The frame's sample into the telemetry ring: no lock, no allocation.
         if let Some(live) = self.live.as_mut() {
@@ -12891,6 +12894,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
     let alive = shown_window_alive();
     let outcome = classify_present(result.0 as u32, alive);
     crate::livetelemetry::note_present(result.0 as u32, alive);
+    crate::pipeline::note_present_occluded(result.0 as u32 == larp_core::telemetry::DXGI_STATUS_OCCLUDED);
     if let Some((before, after)) = advance_state(&PRESENT_STATE, outcome) {
         state_changed(before, after, result);
     }

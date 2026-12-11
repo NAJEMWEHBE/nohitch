@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
-use super::pack::{PackRead, PipelinePack, SHARD_LIMIT, WARM_FILE, WarmIndex, key_of};
+use super::pack::{Key, PackRead, PipelinePack, SHARD_LIMIT, WARM_FILE, WarmIndex, key_of};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -397,6 +397,23 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The title pipeline's `Pending::key` currently being built on this thread, so
+    /// [`pipeline`] / the writer thread records a warm-index entry ONLY when the blob is
+    /// confirmed persisted on disk.
+    static PENDING_KEY: std::cell::Cell<Option<Key>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `pending_key` bound as the active title pipeline key on this thread.
+pub(crate) fn with_pending_key<T>(pending_key: &str, f: impl FnOnce() -> T) -> T {
+    let prev = PENDING_KEY.replace(Some(key_of(pending_key)));
+    struct Reset(Option<Key>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PENDING_KEY.set(self.0);
+        }
+    }
+    let _reset = Reset(prev);
+    f()
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -641,7 +658,15 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    let is_compute = kind == "compute";
+    if WARMING.get().0 && !is_compute && on_disk(name) {
+        // Only note warm immediately if the blob is already persisted on disk (not merely
+        // queued); queued entries will be noted by `settle()` once the pack flushes.
+        if let Some(pending_key) = PENDING_KEY.get()
+            && on_disk_in(pack(), legacy(), name)
+        {
+            note_warm_pair(pending_key, key_of(name), crate::shader_cache::build_stamp());
+        }
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -725,7 +750,14 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => {
+            let warm_target = if !is_compute {
+                PENDING_KEY.get().map(|pk| (pk, *crate::shader_cache::build_stamp()))
+            } else {
+                None
+            };
+            queue(name, blob, replace, warm_target);
+        }
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -747,6 +779,9 @@ struct Entry {
     /// The blob's checksum (`pack::checksum`), worked out by the thread
     /// that made the pipeline so the writer does no hashing.
     checksum: u64,
+    /// `(pending_key, build_stamp)` to record in `WarmIndex` ONLY after the blob is
+    /// flushed to disk (never if dropped, failed, or killed before pack flush).
+    warm_target: Option<(Key, [u8; 32])>,
 }
 
 /// What the writer takes next from a [`ByteGate`].
@@ -875,7 +910,7 @@ static GATE: ByteGate<Entry> = ByteGate::new();
 /// Hands `blob` to the writer. A pipeline worker waits for room in its
 /// queue; any other thread (a title thread making a pipeline it waits for)
 /// lets the blob go when there is none, counted, rather than stall.
-fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+fn queue(name: &str, blob: Arc<[u8]>, replace: bool, warm_target: Option<(Key, [u8; 32])>) {
     if !writer() {
         return;
     }
@@ -885,7 +920,12 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     let bytes = blob.len() as u64;
     let limit = blob_queue_limit_bytes(super::make::available_commit_bytes().unwrap_or(u64::MAX));
-    match GATE.push(Entry { name: name.to_owned(), blob, replace, checksum }, bytes, limit, super::make::on_worker()) {
+    match GATE.push(
+        Entry { name: name.to_owned(), blob, replace, checksum, warm_target },
+        bytes,
+        limit,
+        super::make::on_worker(),
+    ) {
         Ok(waited) => {
             if waited {
                 COUNTS.waited.fetch_add(1, Relaxed);
@@ -961,7 +1001,7 @@ fn writer() -> bool {
             let mut bulk = None;
             // Appended to the pack and not yet flushed: still found in the
             // queue ([`QUEUED`]) until they are.
-            let mut unflushed: Vec<(String, u64)> = Vec::new();
+            let mut unflushed: Vec<(String, u64, Option<(Key, [u8; 32])>)> = Vec::new();
             let mut unflushed_bytes = 0;
             loop {
                 let now = super::make::bulk_building();
@@ -982,7 +1022,7 @@ fn writer() -> bool {
                     }
                 };
                 match next {
-                    Next::Entry(Entry { name, blob, replace, checksum }, bytes) => {
+                    Next::Entry(Entry { name, blob, replace, checksum, warm_target }, bytes) => {
                         let _zone = larp_tracy::zone!("pipeline blob: write");
                         let began = Instant::now();
                         let stored = store(pack(), entries(), &name, &blob, checksum, replace);
@@ -992,7 +1032,7 @@ fn writer() -> bool {
                             Stored::Appended(record) => {
                                 COUNTS.written.fetch_add(1, Relaxed);
                                 COUNTS.written_bytes.fetch_add(record, Relaxed);
-                                unflushed.push((name, bytes));
+                                unflushed.push((name, bytes, warm_target));
                                 unflushed_bytes += record;
                                 if unflushed_bytes >= FLUSH_AT {
                                     settle(&mut unflushed);
@@ -1003,6 +1043,9 @@ fn writer() -> bool {
                                 if other == Stored::Legacy {
                                     COUNTS.written.fetch_add(1, Relaxed);
                                     COUNTS.written_bytes.fetch_add((HEADER as u64) + bytes, Relaxed);
+                                    if let Some((pk, stamp)) = warm_target {
+                                        note_warm_pair(pk, key_of(&name), &stamp);
+                                    }
                                 }
                                 forget(&name);
                                 GATE.done(bytes);
@@ -1028,18 +1071,26 @@ fn writer() -> bool {
 /// writer's queue does not run dry.
 const FLUSH_AT: u64 = 4 << 20;
 
-/// Flushes the pack, so the records appended are found in it, and only
-/// then lets them go from the queue ([`forget`]) and frees their room.
-fn settle(unflushed: &mut Vec<(String, u64)>) {
+/// Flushes the pack, so the records appended are found in it, records their warm
+/// entries ONLY if the pack flush succeeded, and then releases them from the queue.
+fn settle(unflushed: &mut Vec<(String, u64, Option<(Key, [u8; 32])>)>) {
     if unflushed.is_empty() {
         return;
     }
-    if let Some(Err(e)) = pack().map(PipelinePack::flush)
-        && COUNTS.write_failed.fetch_add(1, Relaxed) == 0
-    {
-        tracing::warn!(error = %e, "pipeline packs: records were not written, they are compiled again by the next run");
-    }
-    for (name, bytes) in unflushed.drain(..) {
+    let flushed_ok = match pack().map(PipelinePack::flush) {
+        Some(Ok(_)) => true,
+        Some(Err(e)) => {
+            if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(error = %e, "pipeline packs: records were not written, they are compiled again by the next run");
+            }
+            false
+        }
+        None => false,
+    };
+    for (name, bytes, warm_target) in unflushed.drain(..) {
+        if flushed_ok && let Some((pk, stamp)) = warm_target {
+            note_warm_pair(pk, key_of(&name), &stamp);
+        }
         forget(&name);
         GATE.done(bytes);
     }
@@ -1166,6 +1217,15 @@ static WARM: RwLock<Option<Arc<WarmIndex>>> = RwLock::new(None);
 /// Keys noted warm since the start, for [`save_soon`].
 static WARM_NOTED: AtomicU64 = AtomicU64::new(0);
 
+fn legacy_has_key(dir: &Path, key: &Key) -> bool {
+    let mut hex = String::with_capacity(32);
+    for b in key {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    std::fs::metadata(path_of(dir, &hex)).is_ok_and(|m| m.len() > HEADER as u64)
+}
+
 fn warm(stamp: &[u8; 32]) -> Option<Arc<WarmIndex>> {
     if let Some(warm) = WARM.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|w| w.stamp() == stamp) {
         return Some(warm.clone());
@@ -1178,17 +1238,18 @@ fn warm(stamp: &[u8; 32]) -> Option<Arc<WarmIndex>> {
         }
         let _ = warm.flush();
     }
-    let warm = Arc::new(WarmIndex::open(&pack.dir().join(WARM_FILE), *stamp));
+    let legacy_dir = legacy();
+    let warm = Arc::new(WarmIndex::open_verified(&pack.dir().join(WARM_FILE), *stamp, |blob_key| {
+        pack.contains(blob_key) || legacy_dir.is_some_and(|dir| legacy_has_key(dir, blob_key))
+    }));
     *slot = Some(warm.clone());
     Some(warm)
 }
 
 /// Whether the title pipeline with `pending_key` (`make::key_of`) has its
-/// blob kept under `build_stamp` (the translator's build and every Shader
-/// Replacement): a warm start then passes it over without a Commit Budget
-/// slot, a shader decoded or a root signature made. An in-memory lookup;
-/// `false` without a cache folder.
-#[allow(dead_code)] // Called by the warm-skip fast path (lane 3).
+/// blob confirmed on disk under `build_stamp` (the translator's build, every Shader
+/// Replacement, and `pipeline/host.rs`): a warm start then passes it over without a
+/// Commit Budget slot, a shader decoded or a root signature made.
 pub(crate) fn warm_has_key(pending_key: &str, build_stamp: &[u8; 32]) -> bool {
     let key = key_of(pending_key);
     if let Some(warm) = WARM.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|w| w.stamp() == build_stamp) {
@@ -1197,11 +1258,10 @@ pub(crate) fn warm_has_key(pending_key: &str, build_stamp: &[u8; 32]) -> bool {
     warm(build_stamp).is_some_and(|w| w.has(&key))
 }
 
-/// Notes the title pipeline with `pending_key` warm under `build_stamp`;
-/// written by the next [`flush_metadata`].
-#[allow(dead_code)] // Called by the warm-skip fast path (lane 3).
-pub(crate) fn note_warm_key(pending_key: &str, build_stamp: &[u8; 32]) {
-    if warm(build_stamp).is_some_and(|w| w.note(key_of(pending_key))) {
+/// Notes `(pending_key, blob_key)` warm under `build_stamp` after its blob is confirmed
+/// persisted on disk; flushed to `warm-index-v2.bin` strictly after `pack.flush()`.
+fn note_warm_pair(pending_key: Key, blob_key: Key, build_stamp: &[u8; 32]) {
+    if warm(build_stamp).is_some_and(|w| w.note_pair(pending_key, blob_key)) {
         WARM_NOTED.fetch_add(1, Relaxed);
     }
 }
