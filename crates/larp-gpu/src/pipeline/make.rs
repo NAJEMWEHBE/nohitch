@@ -327,7 +327,8 @@ fn notify_done() {
 /// Startup pre-warm policy (`LARP_PREWARM_MODE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrewarmMode {
-    /// Hold menu/world-load only for compute + Played Set; compile tail gently in background.
+    /// Hold menu/world-load only for Played Set (graphics and compute) plus drawn quad-mask variants;
+    /// compile unplayed compute first, then unplayed graphics gently in the background tail.
     Smart,
     /// Hold menu/world-load for all listed and created pipelines.
     Full,
