@@ -49,7 +49,7 @@ export const OVERLAY_STRINGS = {
   'overlay.size.auto': 'Auto',
   'overlay.size.percent': '{n}%',
   'overlay.sizeHint':
-    "Auto picks a size from the game's output height. 125% is drawn as 150%: the Runtime draws its text in whole pixels only.",
+    'Auto picks a size from the height the game is shown at on your screen, so a 4K game in a 1440p window gets the 1440p size. 125% is drawn as 150%: the Runtime draws its text in whole pixels only.',
   'overlay.keys': "Hotkeys (the Runtime's own)",
   'overlay.keysText': 'Right Shift + F12: show or hide · Right Shift + F11: next level',
   'overlay.keysClash': "Steam's screenshot key is F12 by default, so Steam may save a screenshot as well.",

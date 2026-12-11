@@ -54,8 +54,13 @@
  *
  * LARP_OVERLAY_POS: the screen corner the panel sits in.
  * LARP_OVERLAY_SCALE: the panel size in percent of its base size; "auto" means the Runtime
- * picks the size from the output height (the Runtime owns that table). The Runtime draws its
- * font in whole pixels only, so 125 is drawn the same size as 150.
+ * picks the size from the height the game is shown at: the window's height on the screen, or the
+ * game's own output height where that is less (100 up to 1080 lines, 150 up to 1440, 200 above;
+ * the Runtime owns that table, `auto_scale` in its hud.rs). A 4K game shown in a 1440p window is
+ * drawn at 150, not 200. The Runtime draws its font in whole pixels only, so 125 is drawn the
+ * same size as 150.
+ * Every panel is as wide as its widest row, with the same margin all round; the FPS level is the
+ * number and "fps" only, never narrower than "00 fps".
  *
  * Defaults (what an unset, empty or spaces only variable means):
  *   LARP_OVERLAY default: fps
@@ -148,7 +153,7 @@ export const OVERLAY_LEVEL_ITEMS: Readonly<Record<'off' | 'fps' | 'simple' | 'de
 export const OVERLAY_POSITIONS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
 export type OverlayPosition = (typeof OVERLAY_POSITIONS)[number];
 
-/** Panel size in percent; `auto` lets the Runtime pick by output height. */
+/** Panel size in percent; `auto` lets the Runtime pick by the height the game is shown at. */
 export const OVERLAY_SCALES = ['auto', '100', '125', '150', '200'] as const;
 export type OverlayScale = (typeof OVERLAY_SCALES)[number];
 
@@ -304,6 +309,186 @@ export interface OverlayLine {
 /** Sample frame times (ms) for the preview's graph, relative to the target frame time. */
 export const OVERLAY_SAMPLE_GRAPH = [1, 0.97, 1.02, 0.99, 1.04, 0.98, 1.01, 1.36, 1.05, 0.98, 1, 0.97, 1.03, 0.99, 1, 1.02];
 
+/*
+ * The panel as the Runtime lays it out (`panel` and `fit` in its hud.rs), for the preview: rows of
+ * text on a grid of characters. The head row draws the rate at twice the size (two columns a
+ * digit), at least OVERLAY_RATE_DIGITS wide with a lone digit at the right of them, "fps" a column
+ * after it, and the frame time at the right. A label sits at the left and its value at the right;
+ * where the two do not fit on one row of the level's widest (OVERLAY_SIMPLE_COLUMNS or
+ * OVERLAY_DETAILED_COLUMNS), the value goes on a row of its own under the label. Then the panel
+ * is made as wide as its widest row and no wider (a graph row needs OVERLAY_GRAPH_COLUMNS), and
+ * the values set at the right move to the new edge. Shared cases with the Runtime's tests:
+ * tests/fixtures/overlay-panel-cases.txt.
+ */
+
+/** The widest the Simple level is laid out, in characters (hud.rs `SIMPLE_COLUMNS`). */
+export const OVERLAY_SIMPLE_COLUMNS = 21;
+/** The widest Detailed and Custom are laid out (hud.rs `DETAILED_COLUMNS`). */
+export const OVERLAY_DETAILED_COLUMNS = 32;
+/** The frame-time graph's width where no row of text is wider (hud.rs `GRAPH_COLUMNS`). */
+export const OVERLAY_GRAPH_COLUMNS = 20;
+/** The least digits the rate is drawn as wide as, "00 fps" (hud.rs `RATE_DIGITS`). */
+export const OVERLAY_RATE_DIGITS = 2;
+
+/** A span's colour: the FPS rule's, a value's, or the Runtime's label, dim, heading, frame generation and text tones. */
+export type OverlaySpanTone = OverlayTone | 'label' | 'dim' | 'heading' | 'generated' | 'text';
+
+export interface OverlaySpan {
+  /** Its first column on the grid. */
+  column: number;
+  text: string;
+  tone: OverlaySpanTone;
+}
+
+export interface OverlayPanelRow {
+  /** title: the level's name for a second; head: the rate, large; graph: the frame-time graph. */
+  band: 'title' | 'head' | 'plain' | 'graph';
+  spans: OverlaySpan[];
+  /** The item the row draws (its label's row, where the value wraps), for the preview's notes. */
+  item?: OverlayItemId;
+}
+
+export interface OverlayPanel {
+  /** Its width in characters: its widest row's. */
+  columns: number;
+  rows: OverlayPanelRow[];
+}
+
+/** What the panel shows: the Runtime's figures (hud.rs `Figures`). */
+export interface OverlayPanelFigures {
+  /** The title's own frames a second. */
+  fps?: number;
+  /** Frame time, milliseconds. */
+  frameMs?: number;
+  /** The frame-rate target the colours are against. */
+  target: number;
+  /** 1% low, frames a second. */
+  low?: number;
+  /** Pipelines left to make and made a second, while shaders build. */
+  shaders?: readonly [left: number, perSecond: number];
+  /** Frame generation: the generator's name, the rate shown and the multiple. */
+  generation?: readonly [name: string, shown: number, multiple: number];
+  /** The level whose name shows (a change in the last second). */
+  flash?: OverlayLevel;
+  /** The other items' values as the Runtime writes them (CPU, GPU, ...), and a row under one (the upscaler's sizes). */
+  values?: Partial<Record<OverlayItemId, { value: string; tone: OverlaySpanTone; sub?: string }>>;
+}
+
+/** A rate as the Runtime writes it: whole, 0 to 999. */
+const rateText = (fps: number) => Math.min(999, Math.max(0, fps)).toFixed(0);
+
+const LEVEL_NAMES: Record<OverlayLevel, string> = { off: 'Off', fps: 'FPS', simple: 'Simple', detailed: 'Detailed', custom: 'Custom' };
+
+const spanWidth = (row: OverlayPanelRow, n: number) => row.spans[n].text.length * (row.band === 'head' && n === 0 ? 2 : 1);
+
+/** A span set against the right edge of a grid `columns` wide. */
+const rightSpan = (columns: number, text: string, tone: OverlaySpanTone): OverlaySpan => ({
+  column: Math.max(0, columns - text.length),
+  text,
+  tone,
+});
+
+/** An item's rows: label at the left, value at the right, or the value on a row of its own (hud.rs `item`). */
+function pushItem(rows: OverlayPanelRow[], columns: number, id: OverlayItemId, value: string, tone: OverlaySpanTone) {
+  const label = OVERLAY_ITEMS.find((i) => i.id === id)!.label;
+  const labelTone: OverlaySpanTone = tone === 'warn' ? 'warn' : 'label';
+  if (label.length + 1 + value.length <= columns) {
+    rows.push({ band: 'plain', item: id, spans: [{ column: 0, text: label, tone: labelTone }, rightSpan(columns, value, tone)] });
+  } else {
+    rows.push({ band: 'plain', item: id, spans: [{ column: 0, text: label, tone: labelTone }] });
+    rows.push({ band: 'plain', spans: [rightSpan(columns, value, tone)] });
+  }
+}
+
+/** The head row (hud.rs `head`). */
+function headRow(columns: number, f: OverlayPanelFigures, frameTime: boolean): OverlayPanelRow {
+  const shown = f.generation ? f.generation[1] : f.fps;
+  const text = shown === undefined ? '-' : rateText(shown);
+  const tone: OverlaySpanTone = shown === undefined ? 'dim' : f.fps === undefined ? 'plain' : fpsTone(f.fps, f.target);
+  const wide = Math.max(text.length, OVERLAY_RATE_DIGITS);
+  const spans: OverlaySpan[] = [
+    { column: (wide - text.length) * 2, text, tone },
+    { column: wide * 2 + 1, text: 'fps', tone: shown === undefined ? 'dim' : 'label' },
+  ];
+  if (frameTime && f.frameMs !== undefined) spans.push(rightSpan(columns, `${f.frameMs.toFixed(1)} ms`, 'plain'));
+  return { band: 'head', item: 'fps', spans };
+}
+
+/** With frame generation: the title's own rate and the multiple ("72 base ×2 FG"). */
+function baseText(f: OverlayPanelFigures): string | undefined {
+  return f.generation && f.fps !== undefined ? `${rateText(f.fps)} base ×${f.generation[2]} FG` : undefined;
+}
+
+/** Of a row laid out `laid` wide, the index of its span set at the right edge (hud.rs `right_span`). */
+function rightIndex(row: OverlayPanelRow, laid: number): number | undefined {
+  const n = row.spans.length - 1;
+  if (n < 0) return undefined;
+  const atEdge = row.spans[n].column + spanWidth(row, n) === laid;
+  return atEdge && (n > 0 || row.spans[n].column > 0) ? n : undefined;
+}
+
+/** The columns a row needs (hud.rs `row_needs`). */
+function rowNeeds(row: OverlayPanelRow, laid: number): number {
+  if (row.band === 'graph') return OVERLAY_GRAPH_COLUMNS;
+  const right = rightIndex(row, laid);
+  const lefts = row.spans.map((s, n) => (n === right ? -1 : s.column + spanWidth(row, n))).filter((e) => e >= 0);
+  if (right === undefined) return Math.max(0, ...lefts);
+  return lefts.length > 0 ? Math.max(...lefts) + 1 + spanWidth(row, right) : spanWidth(row, right);
+}
+
+/** The panel of `rows` laid out `laid` wide, made as wide as its widest row (hud.rs `fit`). */
+function fitPanel(rows: OverlayPanelRow[], laid: number): OverlayPanel {
+  const columns = Math.max(1, ...rows.map((r) => rowNeeds(r, laid)));
+  return {
+    columns,
+    rows: rows.map((row) => {
+      const n = rightIndex(row, laid);
+      if (n === undefined) return row;
+      const spans = row.spans.map((s, i) => (i === n ? { ...s, column: columns - spanWidth(row, i) } : s));
+      return { ...row, spans };
+    }),
+  };
+}
+
+/**
+ * The panel the Runtime draws for `level` (Custom's items `custom`) from the figures `f`, laid out
+ * as its hud.rs `panel` does; null when off.
+ */
+export function overlayPanel(level: OverlayLevel, custom: readonly OverlayItemId[], f: OverlayPanelFigures): OverlayPanel | null {
+  if (level === 'off') return null;
+  const rows: OverlayPanelRow[] = [];
+  if (f.flash) rows.push({ band: 'title', spans: [{ column: 0, text: LEVEL_NAMES[f.flash], tone: 'heading' }] });
+  const base = baseText(f);
+  if (level === 'fps') {
+    rows.push(headRow(OVERLAY_DETAILED_COLUMNS, f, false));
+    if (base) rows.push({ band: 'plain', spans: [{ column: 0, text: base, tone: 'generated' }] });
+    return fitPanel(rows, OVERLAY_DETAILED_COLUMNS);
+  }
+  const items: readonly OverlayItemId[] = level === 'custom' ? orderItems(custom) : OVERLAY_LEVEL_ITEMS[level];
+  const has = (id: OverlayItemId) => items.includes(id);
+  const columns = level === 'simple' ? OVERLAY_SIMPLE_COLUMNS : OVERLAY_DETAILED_COLUMNS;
+  for (const id of items) {
+    if (id === 'fps') {
+      rows.push(headRow(columns, f, has('frametime')));
+      if (!has('framegen') && base) rows.push({ band: 'plain', spans: [rightSpan(columns, base, 'generated')] });
+    } else if (id === 'frametime') {
+      if (!has('fps')) pushItem(rows, columns, id, f.frameMs === undefined ? '-' : `${f.frameMs.toFixed(1)} ms`, 'plain');
+    } else if (id === 'low1') {
+      if (f.low === undefined) pushItem(rows, columns, id, '- · 10 s', 'dim');
+      else pushItem(rows, columns, id, `${rateText(f.low)} fps · 10 s`, fpsTone(f.low, f.target));
+    } else if (id === 'shaders') {
+      if (f.shaders) pushItem(rows, columns, id, `${f.shaders[0]} left · ${f.shaders[1].toFixed(0)}/s`, 'warn');
+    } else if (id === 'graph') {
+      rows.push({ band: 'graph', item: id, spans: [] });
+    } else {
+      const v = f.values?.[id] ?? { value: '-', tone: 'dim' as const };
+      pushItem(rows, columns, id, v.value, v.tone);
+      if (v.sub) rows.push({ band: 'plain', spans: [rightSpan(columns, v.sub, 'text')] });
+    }
+  }
+  return fitPanel(rows, columns);
+}
+
 /** The FPS line's text: with `base`, the shown FPS and the base FPS (the Runtime's "72 base ×2 FG"). */
 export function fpsLineValue(shownFps: number, base: boolean): string {
   return base ? `${shownFps} · ${Math.round(shownFps / 2)} base ×2 FG` : String(shownFps);
@@ -411,6 +596,34 @@ export function overlayPreviewLines(
       ...(id === 'upscaler' && upscaling ? { sub: upscaling.sub } : {}),
       ...(item.onlyWhile ? { onlyWhile: true as const } : {}),
     };
+  });
+}
+
+/**
+ * The preview's panel: the sample figures of `overlayPreviewLines` laid out as the Runtime lays
+ * out its panel (`overlayPanel`), in the Runtime's colours. With frame generation the title's own
+ * rate is half the rate shown, as in the sample lines.
+ */
+export function overlayPreviewPanel(
+  choice: OverlayChoice,
+  targetFps: number,
+  options: OverlayPreviewOptions = {}
+): OverlayPanel | null {
+  const frameGen = options.frameGen ?? false;
+  const values: NonNullable<OverlayPanelFigures['values']> = {};
+  for (const line of overlayPreviewLines(choice, targetFps, options)) {
+    const quiet = (line.id === 'upscaler' && !line.sub) || (line.id === 'framegen' && !frameGen) || line.id === 'cost';
+    const tone: OverlaySpanTone = quiet ? 'dim' : line.id === 'framegen' ? 'generated' : line.tone;
+    values[line.id] = { value: line.value, tone, ...(line.sub ? { sub: line.sub } : {}) };
+  }
+  return overlayPanel(choice.level, choice.items, {
+    fps: frameGen ? Math.round(targetFps / 2) : targetFps,
+    frameMs: 1000 / targetFps,
+    target: targetFps,
+    low: Math.round(targetFps * 0.88),
+    shaders: [312, 46],
+    ...(frameGen ? { generation: [frameGen === 'fsr' ? 'FSR' : 'DLSS', targetFps, 2] as const } : {}),
+    values,
   });
 }
 

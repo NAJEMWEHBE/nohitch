@@ -427,11 +427,71 @@ thread_local! {
     /// Serialized blob length of the last pipeline loaded or compiled on this thread,
     /// used by `make.rs` to account for exact bytes released by the commit safety valve.
     static LAST_BLOB_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Cache lookup / compile outcome of the most recent [`pipeline`] call on this thread,
+    /// used by `make.rs` to classify slow title-thread `PipelineMake` calls.
+    static LAST_BLOB_OUTCOME: std::cell::Cell<BlobOutcome> = const { std::cell::Cell::new(BlobOutcome::None) };
+}
+
+/// Outcome of the most recent [`pipeline`] cache lookup or compile on the current thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlobOutcome {
+    None,
+    Pack,
+    Legacy,
+    Queued,
+    CompiledAbsent,
+    CompiledRefused,
+    CompiledDamaged,
+}
+
+impl BlobOutcome {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Pack => "pack",
+            Self::Legacy => "legacy",
+            Self::Queued => "queued",
+            Self::CompiledAbsent => "compiled_absent",
+            Self::CompiledRefused => "compiled_refused",
+            Self::CompiledDamaged => "compiled_damaged",
+        }
+    }
+}
+
+fn outcome_from_source(source: BlobSource) -> BlobOutcome {
+    match source {
+        BlobSource::Pack => BlobOutcome::Pack,
+        BlobSource::Legacy => BlobOutcome::Legacy,
+        BlobSource::Queued => BlobOutcome::Queued,
+    }
+}
+
+fn outcome_from_need_compile(refused: bool, damaged: bool, absent: bool) -> BlobOutcome {
+    if refused {
+        BlobOutcome::CompiledRefused
+    } else if damaged {
+        BlobOutcome::CompiledDamaged
+    } else if absent {
+        BlobOutcome::CompiledAbsent
+    } else {
+        BlobOutcome::None
+    }
+}
+
+/// Clears the per-thread blob byte count and outcome before a timed `make_here` call.
+pub(crate) fn reset_last_blob_info() {
+    LAST_BLOB_BYTES.set(0);
+    LAST_BLOB_OUTCOME.set(BlobOutcome::None);
 }
 
 /// Returns the cached blob byte length of the most recent [`pipeline`] call on this thread.
 pub(crate) fn last_blob_bytes() -> u64 {
     LAST_BLOB_BYTES.get()
+}
+
+/// Returns the cache lookup / compile outcome of the most recent [`pipeline`] call on this thread.
+pub(crate) fn last_blob_outcome() -> BlobOutcome {
+    LAST_BLOB_OUTCOME.get()
 }
 
 /// Runs `f` with `pending_key` bound as the active title pipeline key on this thread.
@@ -779,6 +839,7 @@ pub(crate) fn pipeline(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     LAST_BLOB_BYTES.set(0);
+    LAST_BLOB_OUTCOME.set(BlobOutcome::None);
     if WARMING.get().0 && on_disk(name) {
         // Only note warm immediately if the blob is already persisted on disk (not merely
         // queued); queued entries will be noted by `settle()` once the pack flushes.
@@ -804,6 +865,7 @@ pub(crate) fn pipeline(
         CachedLoad::Loaded(pso, blob, source) => {
             let blob_len = blob.len() as u64;
             LAST_BLOB_BYTES.set(blob_len);
+            LAST_BLOB_OUTCOME.set(outcome_from_source(source));
             COUNTS.with_blob[kind].add(load_elapsed);
             COUNTS.blob_bytes[kind].fetch_add(blob_len, Relaxed);
             LOADED.fetch_add(1, Relaxed);
@@ -837,6 +899,7 @@ pub(crate) fn pipeline(
             return Ok(pso);
         }
         CachedLoad::NeedCompile { reason, replace, absent, damaged, refused } => {
+            LAST_BLOB_OUTCOME.set(outcome_from_need_compile(refused.is_some(), damaged, absent));
             if absent {
                 COUNTS.absent.fetch_add(1, Relaxed);
             }
@@ -851,7 +914,7 @@ pub(crate) fn pipeline(
                     first
                 };
                 if first {
-                    tracing::debug!(
+                    tracing::warn!(
                         error = %e,
                         "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
                          build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
@@ -2001,5 +2064,32 @@ mod tests {
         drop(verified);
         drop(pack);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn blob_outcome_classifies_all_sources_and_compile_reasons_and_resets_cleanly() {
+        assert_eq!(outcome_from_source(BlobSource::Pack), BlobOutcome::Pack);
+        assert_eq!(outcome_from_source(BlobSource::Pack).as_str(), "pack");
+        assert_eq!(outcome_from_source(BlobSource::Legacy), BlobOutcome::Legacy);
+        assert_eq!(outcome_from_source(BlobSource::Legacy).as_str(), "legacy");
+        assert_eq!(outcome_from_source(BlobSource::Queued), BlobOutcome::Queued);
+        assert_eq!(outcome_from_source(BlobSource::Queued).as_str(), "queued");
+
+        assert_eq!(outcome_from_need_compile(true, false, false), BlobOutcome::CompiledRefused);
+        assert_eq!(BlobOutcome::CompiledRefused.as_str(), "compiled_refused");
+        assert_eq!(outcome_from_need_compile(false, true, false), BlobOutcome::CompiledDamaged);
+        assert_eq!(BlobOutcome::CompiledDamaged.as_str(), "compiled_damaged");
+        assert_eq!(outcome_from_need_compile(false, false, true), BlobOutcome::CompiledAbsent);
+        assert_eq!(BlobOutcome::CompiledAbsent.as_str(), "compiled_absent");
+        assert_eq!(outcome_from_need_compile(false, false, false), BlobOutcome::None);
+        assert_eq!(BlobOutcome::None.as_str(), "none");
+
+        LAST_BLOB_BYTES.set(4096);
+        LAST_BLOB_OUTCOME.set(BlobOutcome::CompiledRefused);
+        assert_eq!(last_blob_bytes(), 4096);
+        assert_eq!(last_blob_outcome(), BlobOutcome::CompiledRefused);
+        reset_last_blob_info();
+        assert_eq!(last_blob_bytes(), 0);
+        assert_eq!(last_blob_outcome(), BlobOutcome::None);
     }
 }
