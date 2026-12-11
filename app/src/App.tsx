@@ -1153,6 +1153,7 @@ export function App() {
               </div>
             </div>
             <QuickGuidePanel
+              nvidiaStatus={getNvidiaFrameGenStatus}
               variant="page"
               isLiveDesktop={isLiveDesktop}
               paused={hiddenPaused || launchState === 'hidden-gaming'}
@@ -1302,6 +1303,7 @@ export function App() {
 
       {showWelcomeGuide && (
         <QuickGuidePanel
+          nvidiaStatus={getNvidiaFrameGenStatus}
           variant="modal"
           isLiveDesktop={isLiveDesktop}
           paused={hiddenPaused || launchState === 'hidden-gaming'}
