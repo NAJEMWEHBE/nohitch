@@ -7251,7 +7251,16 @@ impl Host {
         unsafe impl Send for Own {}
         static OWN: Mutex<Option<Own>> = Mutex::new(None);
         let _zone = larp_tracy::zone!("mips: a level read back");
-        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        // One read at a time: a thread behind another's read waits for the
+        // card as well, and is noted so.
+        let mut own = match OWN.try_lock() {
+            Ok(own) => own,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _noted = crate::stall::doing(crate::stall::Doing::CardWait, total);
+                OWN.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
         if own.is_none() {
             let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
@@ -7292,6 +7301,10 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
+                // Behind everything sent to the graphics queue so far, on a
+                // title thread: said by a stall's report (argument: the
+                // bytes read back), which counted no such wait before.
+                let _noted = crate::stall::doing(crate::stall::Doing::CardWait, total);
                 WaitForSingleObject(event, INFINITE);
                 Ok(())
             })()
