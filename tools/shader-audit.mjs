@@ -20,41 +20,69 @@ const DEFAULT_SHADERS_DIR = path.resolve(__dirname, '..', 'shaders', 'replace');
  * (`<< 18u`, `<< 9u`, `511u`/`0x1ff`, or `<< 27u`) — never compiler-generated variable names —
  * and verifies that every float bias-addition feeding the pack line carries `precise`.
  */
+// Splits code into statements at `;`, `{` and `}`, so an expression written over several
+// lines is judged whole.
+function splitStatements(codeOnly) {
+  const statements = [];
+  let start = 0;
+  for (let i = 0; i <= codeOnly.length; i += 1) {
+    const ch = codeOnly[i];
+    if (i === codeOnly.length || ch === ';' || ch === '{' || ch === '}') {
+      const text = codeOnly.slice(start, i);
+      if (text.trim()) statements.push(text);
+      start = i + 1;
+    }
+  }
+  return statements;
+}
+
+const FLOAT_TYPE = /^(?:float|half|min16float|double)(?:[1-4](?:x[1-4])?)?$/;
+
+function isRgb9e5Pack(text) {
+  return (
+    (/<<\s*18u?\b/.test(text) && /<<\s*9u?\b/.test(text) && /\b(510u?|511u?|0x1fe|0x1ff)\b/i.test(text)) ||
+    (/<<\s*27u?\b/.test(text) && /\b(510u?|511u?|0x1fe|0x1ff)\b/i.test(text)) ||
+    /rgb9e5|r9g9b9e5/i.test(text)
+  );
+}
+
 function inspectRgb9e5Precision(codeOnly) {
-  const lines = codeOnly.split(/\r?\n/);
+  const statements = splitStatements(codeOnly);
   let hasRgb9e5 = false;
   let unguardedLines = 0;
+  let unresolvedInputs = 0;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const isRgb9e5Pack =
-      (/<<\s*18u?\b/.test(line) && /<<\s*9u?\b/.test(line) && /\b(510u?|511u?|0x1fe|0x1ff)\b/i.test(line)) ||
-      (/<<\s*27u?\b/.test(line) && /\b(510u?|511u?|0x1fe|0x1ff)\b/i.test(line)) ||
-      /rgb9e5|r9g9b9e5/i.test(line);
-
-    if (!isRgb9e5Pack) continue;
+  for (let i = 0; i < statements.length; i += 1) {
+    const statement = statements[i];
+    if (!isRgb9e5Pack(statement)) continue;
     hasRgb9e5 = true;
 
-    // Extract every variable passed into `asuint(<var>)` on the pack line.
-    const packedVars = new Set([...line.matchAll(/asuint\(\s*([A-Za-z_]\w*)\s*\)/g)].map((m) => m[1]));
-    const windowStart = Math.max(0, i - 10);
+    // Every variable passed into `asuint(<var>)` by the pack expression.
+    const packedVars = new Set([...statement.matchAll(/asuint\(\s*([A-Za-z_]\w*)\s*\)/g)].map((m) => m[1]));
 
     for (const varName of packedVars) {
-      const declRegex = new RegExp(`^(precise\\s+)?float\\s+${varName}\\s*=`);
-      for (let j = i - 1; j >= windowStart; j -= 1) {
-        const trimmed = lines[j].trim();
-        const m = trimmed.match(declRegex);
-        if (m) {
-          if (!m[1]) {
-            unguardedLines += 1;
-          }
-          break;
+      // The nearest earlier declaration: a local (`[precise] float x = ...` or `float x`) or a
+      // parameter. `precise` on the declaration covers every later assignment.
+      const declRegex = new RegExp(
+        `(?:^|[(,])\\s*(precise\\s+)?(?:(?:in|const|static)\\s+)*([A-Za-z_]\\w*)\\s+${varName}\\s*(?:=|,|\\)|$)`
+      );
+      let resolved = false;
+      for (let j = i - 1; j >= 0; j -= 1) {
+        const m = statements[j].trim().match(declRegex);
+        if (!m || m[2] === 'return') continue;
+        resolved = true;
+        if (FLOAT_TYPE.test(m[2]) && !m[1]) {
+          unguardedLines += 1;
         }
+        break;
+      }
+      if (!resolved) {
+        unresolvedInputs += 1;
       }
     }
   }
 
-  return { hasRgb9e5, unguardedLines };
+  return { hasRgb9e5, unguardedLines, unresolvedInputs };
 }
 
 export function auditShadersDir(dir) {
@@ -83,7 +111,7 @@ export function auditShadersDir(dir) {
     const rayQueries = (codeOnly.match(/\bTraceRayInline\b/g) || []).length;
     const hasPositions = /\bpositions\b/.test(viewsText);
     const hasHeap = /^\s*heap\b/m.test(viewsText);
-    const { hasRgb9e5, unguardedLines } = inspectRgb9e5Precision(codeOnly);
+    const { hasRgb9e5, unguardedLines, unresolvedInputs } = inspectRgb9e5Precision(codeOnly);
     const hasEmbeddedRootSig = /\[\s*RootSignature\s*\(/i.test(codeOnly);
     const hardcodedNvHeapSlot = /\b606783u?\b/.test(codeOnly);
     const hardcodedNvNullSlot = /\b999999u?\b/.test(codeOnly);
@@ -91,7 +119,9 @@ export function auditShadersDir(dir) {
 
     let precisionGuardStatus = 'standard';
     if (hasRgb9e5) {
-      precisionGuardStatus = preciseCount > 0 && unguardedLines === 0 ? 'verified' : 'fault';
+      // An input whose declaration was not found cannot be shown to be precise.
+      precisionGuardStatus =
+        preciseCount > 0 && unguardedLines === 0 && unresolvedInputs === 0 ? 'verified' : 'fault';
     } else if (preciseCount > 0) {
       precisionGuardStatus = 'guarded';
     }
@@ -109,6 +139,7 @@ export function auditShadersDir(dir) {
       hasHeap,
       hasRgb9e5,
       unguardedRgb9e5Lines: unguardedLines,
+      unresolvedRgb9e5Inputs: unresolvedInputs,
       hasEmbeddedRootSig,
       hardcodedNvHeapSlot,
       hardcodedNvNullSlot,
