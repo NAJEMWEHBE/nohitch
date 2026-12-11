@@ -978,6 +978,18 @@ pub fn pipeline_workers_override(value: Option<&str>) -> Option<usize> {
     make::workers_override(value)
 }
 
+pub use make::{PrewarmMode, commit_reserve_override, effective_compile_slots_with_reserve};
+
+/// Supplies the clean-room early-pipeline seed keys used on first-run Smart Pre-warm.
+pub fn use_early_pipeline_seed(seed: &'static [&'static str]) {
+    make::set_early_seed(seed);
+}
+
+/// Records the latest frame pacing measurement for gentle Background Tail throttling.
+pub(crate) fn note_frame_pacing(frame_time_us: u32, target_interval_us: u32) {
+    make::note_frame_pacing(frame_time_us, target_interval_us);
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

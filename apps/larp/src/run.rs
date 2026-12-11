@@ -30,6 +30,7 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    larp_hle::modules::d3d12x::use_early_pipeline_seed(larp_game::early_pipelines::default_seed());
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
