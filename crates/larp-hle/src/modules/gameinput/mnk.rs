@@ -279,7 +279,7 @@ pub(crate) fn prompt_profile() -> PromptProfile {
 
 /// Whether the bottom-right Prompt Profile switch notice is enabled.
 pub(crate) fn profile_indicator() -> bool {
-    global_store().map_or(true, |s| s.profile_indicator())
+    global_store().is_none_or(|s| s.profile_indicator())
 }
 
 pub(crate) fn enabled() -> bool {

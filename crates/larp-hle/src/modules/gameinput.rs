@@ -621,6 +621,9 @@ pub struct Hub {
     report: Mutex<tracker::Report>,
     /// 2-second bottom-right Prompt Profile switch notice timer (`Place::Notice`).
     notice: Mutex<controls_overlay::ProfileNotice>,
+    /// HUD chord modifier VKs suppressed while a HUD chord was stripped and held
+    /// until released so releasing F12/F11 before RShift never creates a spurious PC edge.
+    suppressed_hud_mods: Mutex<[u8; 2]>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -660,6 +663,7 @@ impl Hub {
             returned: Condvar::new(),
             report: Mutex::new(tracker::Report::new()),
             notice: Mutex::new(controls_overlay::ProfileNotice::new()),
+            suppressed_hud_mods: Mutex::new([0, 0]),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -740,18 +744,39 @@ impl Hub {
         let (overlay_stripped, keys) = overlay_keys(keys);
         let (f1_held, keys) = extract_f1_key(perf_key(keys));
         // Build the tracker's key list into a stack buffer (no per-poll Vec) omitting F10
-        // and any active HUD chord modifier.
+        // and any active HUD chord modifier (kept suppressed until that modifier is released,
+        // so releasing F12/F11 while RShift remains held never causes a spurious PC key-edge).
         let hud_mods = if overlay_stripped {
             let hk = larp_gpu::overlay::hud::keys();
             [hk.toggle.modifier.vk(), hk.cycle.modifier.vk()]
         } else {
             [0, 0]
         };
+        let suppressed_now = {
+            let mut suppressed = lock(&self.suppressed_hud_mods);
+            for slot in suppressed.iter_mut() {
+                if *slot != 0 && !keys.iter().any(|k| k.virtual_key == *slot) {
+                    *slot = 0;
+                }
+            }
+            if overlay_stripped {
+                for &m in &hud_mods {
+                    if m != 0
+                        && keys.iter().any(|k| k.virtual_key == m)
+                        && !suppressed.contains(&m)
+                        && let Some(empty) = suppressed.iter_mut().find(|s| **s == 0)
+                    {
+                        *empty = m;
+                    }
+                }
+            }
+            *suppressed
+        };
         let mut held_buf = [0u8; 256];
         let mut held_len = 0usize;
         for k in &keys {
             let vk = k.virtual_key;
-            if vk == 0x79 || (overlay_stripped && vk != 0 && hud_mods.contains(&vk)) {
+            if vk == 0x79 || (vk != 0 && suppressed_now.contains(&vk)) {
                 continue;
             }
             if held_len < held_buf.len() {
@@ -1957,6 +1982,77 @@ mod tests {
         // Toggle F9 back off if it was toggled.
         let _ = perf_key(vec![key(0x78)]);
         let _ = perf_key(vec![]);
+        larp_gpu::overlay::hide();
+        controls_overlay::reset_quick_card_for_test();
+    }
+
+    #[test]
+    fn releasing_f12_while_rshift_remains_held_does_not_flip_active_family_to_pc() {
+        use std::sync::{Arc, Mutex};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        struct FakeSource {
+            pads: Arc<Mutex<[Option<(tracker::PadFamily, PadState)>; PADS]>>,
+            keys: Arc<Mutex<Vec<KeyState>>>,
+        }
+        impl Source for FakeSource {
+            fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
+                self.pads.lock().unwrap()[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.keys.lock().unwrap().clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+
+        let pads = Arc::new(Mutex::new([
+            Some((tracker::PadFamily::PlayStation, PadState::default())),
+            None,
+            None,
+            None,
+        ]));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(Box::new(FakeSource {
+            pads: Arc::clone(&pads),
+            keys: Arc::clone(&keys),
+        }));
+
+        // Initial poll establishes PlayStation.
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // Press RShift + F12 chord.
+        *keys.lock().unwrap() = vec![key(0xA1), key(0x7B)];
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // Release F12 while RShift is still held: must NOT produce a spurious PC key-edge.
+        *keys.lock().unwrap() = vec![key(0xA1)];
+        hub.poll();
+        assert_eq!(
+            controls_overlay::active_family(),
+            InputFamily::PlayStation,
+            "releasing F12 while RShift stays held must not flip active_family to PC"
+        );
+
+        // Release RShift completely.
+        *keys.lock().unwrap() = Vec::new();
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // A later fresh standalone RShift press DOES flip to PC.
+        *keys.lock().unwrap() = vec![key(0xA1)];
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::Pc);
+
         larp_gpu::overlay::hide();
         controls_overlay::reset_quick_card_for_test();
     }

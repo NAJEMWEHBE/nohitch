@@ -200,6 +200,26 @@ describe('Live test strip: paused, hints, and Arabic', () => {
     expect(strip(missing)).toContain(CONTROLS_STRINGS.ar['controls.testStrip.title']);
   });
 
+  it('renders localized Arabic labels for PlayStation chips without hard dir="ltr"', () => {
+    const view = viewFrom(
+      status({
+        held: [
+          { family: 'playstation', input: 'A' },
+          { family: 'playstation', input: 'B' },
+        ],
+      })
+    );
+    const html = renderTab(view, { locale: 'ar' }, { promptProfile: 'playstation' });
+    const s = strip(html);
+    expect(s).toContain('aria-label="بلايستيشن علامة X"');
+    expect(s).toContain('aria-label="بلايستيشن الدائرة"');
+    expect(s).toContain('<span class="kd-controls-test-name">علامة X</span>');
+    expect(s).toContain('<span class="kd-controls-test-name">الدائرة</span>');
+    expect(s).not.toContain('>Cross<');
+    expect(s).not.toContain('>Circle<');
+    expect(s).not.toMatch(/class="kd-controls-test-name"[^>]*dir="ltr"/);
+  });
+
   it('every new strip string exists in English and Arabic', () => {
     const keys = Object.keys(CONTROLS_STRINGS.en).filter((k) => k.startsWith('controls.testStrip.'));
     expect(keys.length).toBeGreaterThanOrEqual(10);

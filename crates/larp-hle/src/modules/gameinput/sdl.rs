@@ -637,6 +637,19 @@ impl Thread<'_> {
     }
 }
 
+/// The messages of this thread's windows: any window SDL made on it gets
+/// them here, as an app's event loop would give them.
+fn pump() {
+    // SAFETY: room for a message; a message taken is handed on as is.
+    unsafe {
+        let mut message: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,18 +703,5 @@ mod tests {
         assert!(Api::bind(new).is_ok());
         assert!(real_type(new).is_some());
         assert_eq!(types_status(real_type(new).is_some()), SdlTypes::Ok);
-    }
-}
-
-/// The messages of this thread's windows: any window SDL made on it gets
-/// them here, as an app's event loop would give them.
-fn pump() {
-    // SAFETY: room for a message; a message taken is handed on as is.
-    unsafe {
-        let mut message: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
     }
 }

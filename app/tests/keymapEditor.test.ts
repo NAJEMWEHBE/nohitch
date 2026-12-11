@@ -7,7 +7,10 @@ import {
   DEFAULT_AIM_SENSITIVITY,
   DEFAULT_WHEEL_SENSITIVITY,
   SPRINT_MODE_OPTIONS,
+  WHEEL_SENSITIVITY_MAX_PERCENT,
+  WHEEL_SENSITIVITY_MIN_PERCENT,
   aimSensitivityToPercent,
+  applyPatchesToKeymapView,
   bindActionSlot,
   buildSettingPatch,
   captureKeyEvent,
@@ -415,7 +418,7 @@ describe('keymapEditor: sensitivity, Sprint Mode, and Tauri IPC bridge', () => {
     expect(buildSettingPatch('Sensitivity', 0.06)).toEqual({
       kind: 'setting',
       key: 'Sensitivity',
-      value: '0.060',
+      value: '0.06',
     });
     expect(buildSettingPatch('InvertY', true)).toEqual({
       kind: 'setting',
@@ -451,6 +454,65 @@ describe('keymapEditor: sensitivity, Sprint Mode, and Tauri IPC bridge', () => {
     }
     const unique = new Set(values);
     expect(unique.size).toBe(values.length);
+  });
+
+  it('round-trips all 57 Sensitivity slider steps (20%..300% by 5%) and preserves SENSITIVITY_MIN 0.0001', () => {
+    const base = createResetKeymapState();
+    const values: string[] = [];
+    let steps = 0;
+    for (let pct = WHEEL_SENSITIVITY_MIN_PERCENT; pct <= WHEEL_SENSITIVITY_MAX_PERCENT; pct += 5) {
+      steps += 1;
+      const raw = percentToWheelSensitivity(pct);
+      const patch = buildSettingPatch('Sensitivity', raw);
+      expect(patch.kind).toBe('setting');
+      if (patch.kind !== 'setting') continue;
+      expect(patch.value, `${pct}% should not have trailing zero`).not.toMatch(/\.\d*0$/);
+      const applied = applyPatchesToKeymapView(base, [patch]);
+      expect(wheelSensitivityToPercent(applied.sensitivity), `${pct}% (${patch.value})`).toBe(pct);
+      values.push(patch.value);
+    }
+    expect(steps).toBe(57);
+    expect(new Set(values).size).toBe(57);
+
+    // Rust SENSITIVITY_MIN (0.0001) must serialize as "0.0001", never "0.000".
+    const minPatch = buildSettingPatch('Sensitivity', 0.0001);
+    expect(minPatch).toEqual({ kind: 'setting', key: 'Sensitivity', value: '0.0001' });
+  });
+
+  it('enforces Rust bounds for Sensitivity [0.0001, 1.0] and AimSensitivity [0.00005, 0.05] in applyPatchesToKeymapView', () => {
+    const base = createResetKeymapState();
+
+    // Valid Sensitivity boundaries apply cleanly.
+    expect(
+      applyPatchesToKeymapView(base, [{ kind: 'setting', key: 'Sensitivity', value: '0.0001' }]).sensitivity
+    ).toBe(0.0001);
+    expect(
+      applyPatchesToKeymapView(base, [{ kind: 'setting', key: 'Sensitivity', value: '1' }]).sensitivity
+    ).toBe(1.0);
+
+    // Out-of-bounds or malformed Sensitivity patches are ignored (previous value preserved).
+    for (const bad of ['0', '-0.01', '0.00009', '1.0001', 'NaN', 'Infinity', '', '0.05abc']) {
+      expect(
+        applyPatchesToKeymapView(base, [{ kind: 'setting', key: 'Sensitivity', value: bad }]).sensitivity,
+        `Sensitivity=${bad}`
+      ).toBe(base.sensitivity);
+    }
+
+    // Valid AimSensitivity boundaries apply cleanly.
+    expect(
+      applyPatchesToKeymapView(base, [{ kind: 'setting', key: 'AimSensitivity', value: '0.00005' }]).aimSensitivity
+    ).toBe(0.00005);
+    expect(
+      applyPatchesToKeymapView(base, [{ kind: 'setting', key: 'AimSensitivity', value: '0.05' }]).aimSensitivity
+    ).toBe(0.05);
+
+    // Out-of-bounds or malformed AimSensitivity patches are ignored (previous value preserved).
+    for (const bad of ['0', '-0.001', '0.00004', '0.0501', 'NaN', 'Infinity', '', '0.002abc']) {
+      expect(
+        applyPatchesToKeymapView(base, [{ kind: 'setting', key: 'AimSensitivity', value: bad }]).aimSensitivity,
+        `AimSensitivity=${bad}`
+      ).toBe(base.aimSensitivity);
+    }
   });
 
   it('maps Sprint Mode strictly to the 4 real engine modes and never emits toggle', () => {

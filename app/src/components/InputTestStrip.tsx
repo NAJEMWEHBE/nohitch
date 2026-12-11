@@ -1,4 +1,9 @@
-import { formatKeyDisplay, type EffectivePromptProfile } from '../contracts/controls';
+import {
+  formatKeyDisplay,
+  psLabelKey,
+  psVisibleLabel,
+  type EffectivePromptProfile,
+} from '../contracts/controls';
 import { tControls, type ControlsLocale, type ControlsStringKey } from '../contracts/controlsStrings';
 import {
   EXTRA_PAD_INPUT_KEYS,
@@ -40,12 +45,12 @@ function Chip({ lit, locale }: { lit: LitInput; locale: ControlsLocale }) {
     content = <span className="kd-controls-test-name">{spoken}</span>;
   } else if (lit.family === 'playstation') {
     const prompt = playStationPromptFor(lit.input);
-    spoken = prompt ? tControls(locale, `controls.ps.${prompt.shape}` as ControlsStringKey) : lit.input;
+    spoken = prompt ? tControls(locale, psLabelKey(prompt.shape)) : lit.input;
     content = prompt ? (
       <>
         <PlayStationGlyph shape={prompt.shape} label={spoken} size={20} />
-        <span className="kd-controls-test-name" dir="ltr">
-          {prompt.ascii}
+        <span className="kd-controls-test-name" dir={locale === 'en' ? 'ltr' : undefined}>
+          {psVisibleLabel(locale, { psShape: prompt.shape, psAscii: prompt.ascii })}
         </span>
       </>
     ) : (
