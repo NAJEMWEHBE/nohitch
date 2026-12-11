@@ -398,13 +398,11 @@ pub(crate) fn note_present_occluded(occluded: bool) {
 const TAIL_MAX_WORKERS: usize = 2;
 /// Active workers currently compiling a Background Tail pipeline (reserved atomically under `QUEUE.lock()`).
 static TAIL_BUSY: AtomicUsize = AtomicUsize::new(0);
-/// If no frame has presented for this long (e.g. loading screen / pre-menu), treat the
-/// title as idle/loading and ramp Background Tail to full speed.
-const LOADING_IDLE_MS: u64 = 250;
 
 /// Active Background Tail policy: whether tail pops are allowed, max concurrent tail
-/// workers, and whether tail workers should run at normal priority (menus/loads/occluded)
-/// vs lowest priority (active gameplay).
+/// workers, and whether tail workers should run at normal priority (startup menu hold,
+/// world-load phase build, pre-first-frame startup, or occluded window) vs lowest
+/// priority (active rendered frames).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TailPolicy {
     pub allow: bool,
@@ -413,31 +411,43 @@ pub(crate) struct TailPolicy {
 }
 
 /// Pure policy deciding Background Tail concurrency and priority:
-/// - On menus, loading screens, or occluded windows (`bulk_building || menu_or_load`):
-///   ramps Background Tail to full normal-priority speed (`max_workers`, `THREAD_PRIORITY_NORMAL`)
-///   whenever at least one compile slot of commit headroom is free (`reserve + COMMIT_PER_SLOT`).
+/// - While any title thread is blocked waiting on a missed pipeline (`in_wait > 0`):
+///   pauses Background Tail immediately so 100% of CPU and GPU compiler slots serve the
+///   live `REQUESTED` pipeline.
+/// - During startup menu hold, world-load phase build, pre-first-frame startup, or an
+///   occluded/minimized window (`bulk_building || non_gameplay_ramp`): ramps Background
+///   Tail to full normal-priority speed (`max_workers`, `THREAD_PRIORITY_NORMAL`) whenever
+///   at least one compile slot of commit headroom is free (`reserve + COMMIT_PER_SLOT`).
 ///   (`Queue::pop_with_tail` always drains Requested and Essential pipelines ahead of Tail.)
-/// - During active gameplay: caps concurrency at `TAIL_MAX_WORKERS` (2) at `THREAD_PRIORITY_LOWEST`,
-///   and auto-pauses immediately on frame-time spikes (>115% of target) or tight Commit Budget
-///   (`< reserve + 2 GiB`).
+/// - During active rendered frames (gameplay and animated in-game menus): caps concurrency
+///   at `TAIL_MAX_WORKERS` (2) at `THREAD_PRIORITY_LOWEST`, and auto-pauses immediately on
+///   frame-time spikes, in-progress stalls (`since_present_us > ceiling`), or tight Commit
+///   Budget (`< reserve + 2 GiB`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn tail_policy(
     bulk_building: bool,
-    menu_or_load: bool,
+    non_gameplay_ramp: bool,
+    in_wait: u64,
     max_workers: usize,
     last_frame_us: u32,
+    since_present_us: u64,
     target_frame_us: u32,
     avail_commit_bytes: u64,
     reserve_bytes: u64,
 ) -> TailPolicy {
-    if bulk_building || menu_or_load {
+    if in_wait > 0 {
+        return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
+    }
+    if bulk_building || non_gameplay_ramp {
         if avail_commit_bytes >= reserve_bytes.saturating_add(COMMIT_PER_SLOT) && max_workers > 0 {
             return TailPolicy { allow: true, max_workers, normal_priority: true };
         }
         return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
     }
-    if target_frame_us > 0 && last_frame_us > 0 {
+    if target_frame_us > 0 {
         let ceiling = u64::from(target_frame_us) * 115 / 100;
-        if u64::from(last_frame_us) > ceiling {
+        let worst_us = u64::from(last_frame_us).max(since_present_us);
+        if worst_us > ceiling {
             return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
         }
     }
@@ -452,13 +462,20 @@ fn current_tail_policy() -> TailPolicy {
     let avail = available_commit_bytes_cached().unwrap_or(u64::MAX);
     let max_workers = usize::try_from(WORKERS.load(Ordering::Relaxed)).unwrap_or(MOST_WORKERS).max(1);
     let last_present = LAST_PRESENT_MS.load(Ordering::Relaxed);
-    let loading_idle = last_present == 0 || monotonic_ms().saturating_sub(last_present) >= LOADING_IDLE_MS;
-    let menu_or_load = PRESENT_OCCLUDED.load(Ordering::Relaxed) || loading_idle;
+    let pre_first_frame = last_present == 0;
+    let non_gameplay_ramp = PRESENT_OCCLUDED.load(Ordering::Relaxed) || pre_first_frame;
+    let since_present_us = if pre_first_frame {
+        0
+    } else {
+        monotonic_ms().saturating_sub(last_present).saturating_mul(1_000)
+    };
     tail_policy(
         bulk_building(),
-        menu_or_load,
+        non_gameplay_ramp,
+        IN_WAIT.load(Ordering::Relaxed),
         max_workers,
         LAST_FRAME_TIME_US.load(Ordering::Relaxed),
+        since_present_us,
         TARGET_FRAME_TIME_US.load(Ordering::Relaxed),
         avail,
         commit_reserve_bytes(),
@@ -737,13 +754,11 @@ fn tell_episode() {
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
-/// While the queue is not empty, and not only while a title thread waits
-/// in here: at its start the title maps its memory pool for some hundred
-/// frames' worth of time without ending a frame, in no call of ours, and
-/// that stretch grows with what the workers compile beside it (2.3 s with
-/// every pipeline loaded from its blob in one run; with the blobs refused
-/// and compiled anew, 88 s in another, and three more were ended by
-/// the watchdog 30 s into it with no wait of ours under way).
+/// While essential pipelines are queued ([`ESSENTIAL_WAITING`]), during the
+/// startup menu hold ([`HOLD`]) or render-phase load ([`AT_PHASES`]), or while
+/// a title thread waits on a missed pipeline ([`IN_WAIT`]), keep the title's
+/// watchdog alive. Smart Pre-warm's Background Tail alone never feeds the
+/// watchdog during normal gameplay so genuine gameplay hangs are never masked.
 fn feeder() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
@@ -755,6 +770,7 @@ fn feeder() {
                 if at != 0
                     && (ESSENTIAL_WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
+                        || HOLD.load(Ordering::Relaxed)
                         || AT_PHASES.load(Ordering::Relaxed)
                         || feeds_always())
                 {
@@ -2086,25 +2102,33 @@ mod tests {
     }
 
     #[test]
-    fn tail_policy_ramps_on_menus_and_loads_and_protects_active_gameplay() {
+    fn tail_policy_ramps_on_holds_and_occluded_and_pauses_on_gameplay_hitches() {
         let reserve = 4 * GIB;
-        // Menu / world-load / occluded -> full normal-priority speed (all workers).
-        let menu_p = tail_policy(true, false, 16, 16_000, 16_667, 10 * GIB, reserve);
-        assert_eq!(menu_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
-        let load_p = tail_policy(false, true, 16, 0, 16_667, 10 * GIB, reserve);
-        assert_eq!(load_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
-        // Menu/load still respects reserve + 1 slot floor.
-        let oom_menu = tail_policy(true, false, 16, 0, 16_667, reserve, reserve);
+        // Startup menu hold / world-load / pre-first-frame / occluded -> full normal-priority speed.
+        let hold_p = tail_policy(true, false, 0, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
+        assert_eq!(hold_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
+        let occ_p = tail_policy(false, true, 0, 16, 0, 0, 16_667, 10 * GIB, reserve);
+        assert_eq!(occ_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
+        // Still respects reserve + 1 slot floor.
+        let oom_menu = tail_policy(true, false, 0, 16, 0, 0, 16_667, reserve, reserve);
         assert!(!oom_menu.allow);
 
-        // Smooth active gameplay (16.0 ms vs 16.67 ms target) -> gentle cap 2, lowest priority.
-        let play_p = tail_policy(false, false, 16, 16_000, 16_667, 10 * GIB, reserve);
+        // Any active title thread waiting on a missed pipeline (in_wait > 0) -> paused immediately,
+        // even if bulk_building/occluded were set, so live REQUESTED work gets 100% of resources.
+        let wait_p = tail_policy(false, false, 1, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
+        assert!(!wait_p.allow);
+
+        // Smooth active gameplay (16.0 ms vs 16.67 ms target, 8 ms since present) -> gentle cap 2, lowest priority.
+        let play_p = tail_policy(false, false, 0, 16, 16_000, 8_000, 16_667, 10 * GIB, reserve);
         assert_eq!(play_p, TailPolicy { allow: true, max_workers: TAIL_MAX_WORKERS, normal_priority: false });
-        // Active gameplay frame-time spike (> 115% of 16,667 us) -> auto-paused.
-        let spike_p = tail_policy(false, false, 16, 22_000, 16_667, 10 * GIB, reserve);
+        // Completed frame-time spike (> 115% of 16,667 us) -> auto-paused.
+        let spike_p = tail_policy(false, false, 0, 16, 22_000, 5_000, 16_667, 10 * GIB, reserve);
         assert!(!spike_p.allow);
-        // Active gameplay tight commit (< reserve + 2 GiB) -> auto-paused.
-        let tight_p = tail_policy(false, false, 16, 16_000, 16_667, 5 * GIB, reserve);
+        // In-progress 300 ms gameplay hitch (no present for 300 ms after frames started) -> auto-paused, NEVER ramped!
+        let hitch_p = tail_policy(false, false, 0, 16, 16_000, 300_000, 16_667, 10 * GIB, reserve);
+        assert!(!hitch_p.allow && !hitch_p.normal_priority);
+        // Tight commit (< reserve + 2 GiB) -> auto-paused.
+        let tight_p = tail_policy(false, false, 0, 16, 16_000, 8_000, 16_667, 5 * GIB, reserve);
         assert!(!tight_p.allow);
     }
 
@@ -2126,7 +2150,7 @@ mod tests {
                 for _ in 0..THREADS {
                     s.spawn(|| {
                         barrier.wait();
-                        let policy = || tail_policy(false, false, THREADS, 16_000, 16_667, u64::MAX, 0);
+                        let policy = || tail_policy(false, false, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
                         let (_p, guard, normal_prio) = pop_work_with_tail(&q, &cv, &busy, policy);
                         assert!(!normal_prio);
                         assert!(guard.is_some());
@@ -2145,6 +2169,41 @@ mod tests {
             );
             assert_eq!(busy.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn gameplay_hitch_never_ramps_background_tail() {
+        // Reproduces the Round 2 break test: once frames are presenting, a 300 ms stall
+        // (with or without IN_WAIT) must pause Background Tail, never ramp it to full speed.
+        let prev_workers = WORKERS.swap(16, Ordering::Relaxed);
+        let prev_wait = IN_WAIT.load(Ordering::Relaxed);
+        let prev_occ = PRESENT_OCCLUDED.swap(false, Ordering::Relaxed);
+        let prev_hold = HOLD.swap(false, Ordering::Relaxed);
+        let prev_phases = AT_PHASES.swap(false, Ordering::Relaxed);
+        note_frame_pacing(16_667, 16_667);
+        let smooth = current_tail_policy();
+        assert!(smooth.max_workers <= TAIL_MAX_WORKERS && !smooth.normal_priority);
+
+        // Simulate a 300 ms in-game hitch without presenting.
+        std::thread::sleep(Duration::from_millis(300));
+        let hitch = current_tail_policy();
+        assert!(
+            !hitch.allow && !hitch.normal_priority,
+            "Background Tail must pause during an in-game hitch, got: {hitch:?}"
+        );
+
+        // Simulate active pipeline wait (IN_WAIT > 0).
+        IN_WAIT.store(1, Ordering::Relaxed);
+        note_frame_pacing(16_667, 16_667);
+        let during_wait = current_tail_policy();
+        assert!(!during_wait.allow, "Background Tail must pause while a title thread waits on a pipeline");
+
+        // Restore process-wide atomics cleanly.
+        IN_WAIT.store(prev_wait, Ordering::Relaxed);
+        PRESENT_OCCLUDED.store(prev_occ, Ordering::Relaxed);
+        HOLD.store(prev_hold, Ordering::Relaxed);
+        AT_PHASES.store(prev_phases, Ordering::Relaxed);
+        WORKERS.store(prev_workers, Ordering::Relaxed);
     }
 
     #[test]
