@@ -31,7 +31,7 @@ export const DECK_RUNTIME_VARS = [
  */
 export const LAUNCHER_EXTRAS = [
   'LARP_MNK_BINDINGS=<bindings.ini next to nohitch-runtime.exe, when it is there>',
-  'LARP_RESOLUTION_MAX=<largest output size that fits your main display>',
+  'LARP_RESOLUTION_MAX=<largest output size that fits your main display, unless you set LARP_RESOLUTION yourself>',
   "LARP_FSR_PATH=<fidelityfx\\ next to nohitch-runtime.exe: AMD's FSR runtime, shipped in the zip>",
   "LARP_STREAMLINE_DIR=<NVIDIA's frame generation files, once Auto-Detect has fetched them>",
   "LARP_DLSS_PATH=<the same folder, for NVIDIA's DLSS model (nvngx_dlss.dll)>",
