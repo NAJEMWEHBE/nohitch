@@ -36,6 +36,16 @@ export interface HostProbeReport {
   cache_save_isolated: boolean;
   /** Why they are not isolated, when they are not. */
   cache_save_isolation_reason: string | null;
+  /** The graphics card and display Auto-Detect reads (DXGI). */
+  adapter_name: string;
+  vendor_id: number;
+  vendor_profile: string;
+  dedicated_vram_mb: number;
+  /** "None" | "1.0" | "1.1" */
+  dxr_tier: string;
+  display_refresh_hz: number;
+  /** Physical system RAM in MB; 0 when unknown. */
+  total_ram_mb: number;
 }
 
 export type { ClearCacheResult } from '../contracts/cacheClear';

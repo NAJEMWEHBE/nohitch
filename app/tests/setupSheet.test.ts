@@ -1,0 +1,192 @@
+import { describe, expect, it } from 'vitest';
+import { recommendForHost, type AutoDetectProbe, type AutoDetectResult } from '../src/contracts/autoDetect';
+import { launchSettingsFor, planRuntimeEnv } from '../src/contracts/launch';
+import { LAUNCH_SETTING_IDS, hardwareFingerprint, type LaunchSettingId, type SettingsState } from '../src/contracts/settingOrigins';
+import {
+  applyTicked,
+  buildSetupSheet,
+  defaultTicks,
+  hardwareChanged,
+  normalizeTicks,
+  toggleTick,
+} from '../src/contracts/setupSheet';
+import { STOCK_PROFILES, clampProfileForHardware, type HardwareVendor } from '../src/contracts/telemetry';
+
+function probe(over: Partial<AutoDetectProbe> = {}): AutoDetectProbe {
+  return {
+    adapter_name: 'Example GeForce RTX 4070',
+    vendor_id: 0x10de,
+    vendor_profile: 'nvidia-rtx',
+    dedicated_vram_mb: 12 * 1024,
+    dxr_tier: '1.1',
+    cpu_logical_cores: 16,
+    display_refresh_hz: 144,
+    total_ram_mb: 32 * 1024,
+    ...over,
+  };
+}
+
+const PROBES: Record<string, AutoDetectProbe | null> = {
+  rtx40: probe(),
+  rtx20: probe({ adapter_name: 'Example GeForce RTX 2060', dedicated_vram_mb: 6 * 1024, display_refresh_hz: 60, cpu_logical_cores: 8 }),
+  amd: probe({ adapter_name: 'Example Radeon RX 7800 XT', vendor_id: 0x1002, vendor_profile: 'amd-rdna', dedicated_vram_mb: 16 * 1024 }),
+  intel: probe({ adapter_name: 'Example Arc B580', vendor_id: 0x8086, vendor_profile: 'intel-arc', dxr_tier: '1.1' }),
+  integrated: probe({ adapter_name: 'Example UHD Graphics', vendor_id: 0x8086, dedicated_vram_mb: 128 }),
+  none: null,
+};
+
+/** A hand-made recommendation so the sheet logic is tested apart from the tuning rules. */
+function fakeRec(over: Partial<AutoDetectResult['profile']> = {}, vendor: AutoDetectResult['vendor'] = 'nvidia-rtx'): AutoDetectResult {
+  const base = recommendForHost(PROBES.rtx40);
+  const profile = { ...base.profile, ...over };
+  return { ...base, vendor, profile };
+}
+
+const current = (over: Partial<SettingsState['profile']> = {}, overrides: Record<string, string> = {}): SettingsState => ({
+  profile: { ...STOCK_PROFILES[1], ...over },
+  overrides,
+});
+
+describe('the setup sheet: one row per launch setting, now against recommended', () => {
+  it('lists the seven launch settings in order, each with a reason and a Certain or Estimate tag', () => {
+    for (const [name, p] of Object.entries(PROBES)) {
+      const rows = buildSetupSheet(current(), recommendForHost(p), []);
+      expect(rows.map((r) => r.id), name).toEqual(LAUNCH_SETTING_IDS);
+      for (const r of rows) {
+        expect(r.label.length, `${name} ${r.id}`).toBeGreaterThan(0);
+        expect(r.now.length, `${name} ${r.id}`).toBeGreaterThan(0);
+        expect(r.recommended.length, `${name} ${r.id}`).toBeGreaterThan(0);
+        expect(r.reason.length, `${name} ${r.id}`).toBeGreaterThan(10);
+        expect(['certain', 'estimate'], `${name} ${r.id}`).toContain(r.certainty);
+      }
+    }
+  });
+
+  it('marks a row the same when the value already matches, and shows values in words', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', targetFps: 141, targetFrameMs: 7.09, presentMode: 'frame_gen_dlss_g' });
+    const rows = buildSetupSheet(current({ upscalerMode: 'dlss_sr', targetFps: 60, presentMode: 'vsync' }), rec, []);
+    const by = Object.fromEntries(rows.map((r) => [r.id, r]));
+    expect(by.upscaler.same).toBe(true);
+    expect(by.upscaler.now).toBe('DLSS');
+    expect(by['target-fps'].same).toBe(false);
+    expect(by['target-fps'].now).toBe('60 FPS');
+    expect(by['target-fps'].recommended).toBe('141 FPS');
+    expect(by['frame-generation'].now).toBe('Off');
+    expect(by['frame-generation'].recommended).toBe('On (DLSS 2x)');
+  });
+
+  it('starts changed rows ticked, but a value the user set by hand starts unticked and says so', () => {
+    const rec = fakeRec({ targetFps: 141, compileWorkersCap: 9 });
+    const rows = buildSetupSheet(current({ targetFps: 60, compileWorkersCap: 4 }), rec, ['target-fps']);
+    const fps = rows.find((r) => r.id === 'target-fps')!;
+    expect(fps.userSet).toBe(true);
+    const ticks = defaultTicks(rows);
+    expect(ticks).toContain('compile-workers');
+    expect(ticks).not.toContain('target-fps');
+    for (const r of rows) if (r.same) expect(ticks).not.toContain(r.id);
+  });
+});
+
+describe('Apply changes only the ticked rows', () => {
+  const rec = fakeRec({ targetFps: 141, targetFrameMs: 7.09, compileWorkersCap: 9, subrenderWorkers: 7, upscalerMode: 'dlss_sr' });
+  const before = current({ targetFps: 60, targetFrameMs: 16.67, compileWorkersCap: 4, subrenderWorkers: 5, upscalerMode: 'fsr' });
+
+  it('leaves every unticked value as it was and moves the frame budget with the FPS', () => {
+    const out = applyTicked(before, rec, ['target-fps'], ['target-fps', 'compile-workers'], 'nvidia-rtx');
+    expect(out.state.profile.targetFps).toBe(141);
+    expect(out.state.profile.targetFrameMs).toBeCloseTo(1000 / 141, 1);
+    expect(out.state.profile.compileWorkersCap).toBe(4);
+    expect(out.state.profile.subrenderWorkers).toBe(5);
+    expect(out.state.profile.upscalerMode).toBe('fsr');
+    expect(out.applied).toEqual(['target-fps']);
+  });
+
+  it('applied rows stop counting as hand-set; the others stay hand-set', () => {
+    const out = applyTicked(before, rec, ['target-fps'], ['target-fps', 'compile-workers'], 'nvidia-rtx');
+    expect(out.touched).toEqual(['compile-workers']);
+  });
+
+  it('names the profile Auto-Detected once anything is applied, and keeps it when nothing is', () => {
+    expect(applyTicked(before, rec, ['compile-workers'], [], 'nvidia-rtx').state.profile.id).toBe('auto-detected');
+    expect(applyTicked(before, rec, [], [], 'nvidia-rtx').state.profile.id).toBe(before.profile.id);
+  });
+
+  it('says how many were applied and which LARP_ values the next launch sends', () => {
+    const out = applyTicked(before, rec, ['target-fps', 'compile-workers'], [], 'nvidia-rtx');
+    expect(out.summary).toBe('Applied 2 of 7. Sent at the next launch: LARP_FRAME_RATE=141, LARP_PIPELINE_WORKERS=9.');
+    expect(applyTicked(before, rec, [], [], 'nvidia-rtx').summary).toBe('Nothing applied. Your settings are unchanged.');
+  });
+
+  it('a value turned off shows as not sent', () => {
+    const on = current({}, { 'dred-mode': 'Always On (Diag)' });
+    const out = applyTicked(on, rec, ['dred'], [], 'nvidia-rtx');
+    expect(out.state.overrides['dred-mode']).toBe('Off');
+    expect(out.summary).toBe('Applied 1 of 7. Not sent at the next launch: LARP_D3D12_DRED.');
+  });
+
+  it('takes the detected GPU vendor, and keeps the current one when detection failed', () => {
+    expect(applyTicked(before, fakeRec({}, 'amd-rdna'), [], [], 'nvidia-rtx').vendor).toBe('amd-rdna');
+    expect(applyTicked(before, fakeRec({}, 'unknown'), [], [], 'intel-arc').vendor).toBe('intel-arc');
+  });
+});
+
+describe('frame generation and the upscaler tick together', () => {
+  const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
+  const native = current({ upscalerMode: 'native', presentMode: 'vsync' });
+
+  it('ticking frame generation while the upscaler is off ticks the upscaler too', () => {
+    const rows = buildSetupSheet(native, rec, ['upscaler', 'frame-generation']);
+    expect(toggleTick(rows, [], 'frame-generation').sort()).toEqual(['frame-generation', 'upscaler']);
+  });
+
+  it('unticking the upscaler then unticks frame generation', () => {
+    const rows = buildSetupSheet(native, rec, []);
+    expect(toggleTick(rows, ['frame-generation', 'upscaler'], 'upscaler')).toEqual([]);
+  });
+
+  it('turning the upscaler off while frame generation is on also turns frame generation off', () => {
+    const safe = recommendForHost(PROBES.none);
+    const fg = current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
+    const rows = buildSetupSheet(fg, safe, []);
+    expect(toggleTick(rows, [], 'upscaler').sort()).toEqual(['frame-generation', 'upscaler']);
+  });
+});
+
+describe('every tick combination gives a setup the Runtime takes whole', () => {
+  const ids = LAUNCH_SETTING_IDS;
+  const starts: Array<[string, SettingsState, HardwareVendor]> = [
+    ['stock baseline', current({ ...STOCK_PROFILES[0] }), 'nvidia-rtx'],
+    ['native vsync', current({ upscalerMode: 'native', presentMode: 'vsync' }), 'amd-rdna'],
+    ['dlss fg', current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' }, { 'dred-mode': 'Always On (Diag)' }), 'nvidia-rtx'],
+  ];
+  for (const [probeName, p] of Object.entries(PROBES)) {
+    for (const [startName, start, vendor] of starts) {
+      it(`${probeName} from ${startName}`, () => {
+        const rec = recommendForHost(p);
+        const rows = buildSetupSheet(start, rec, []);
+        for (let mask = 0; mask < 1 << ids.length; mask++) {
+          const picked: LaunchSettingId[] = ids.filter((_, i) => mask & (1 << i));
+          const ticked = normalizeTicks(rows, picked);
+          const out = applyTicked(start, rec, ticked, [], vendor);
+          const tag = `${probeName}/${startName}/${picked.join(',')}`;
+          expect(clampProfileForHardware(out.state.profile, out.vendor), tag).toEqual(out.state.profile);
+          const plan = planRuntimeEnv(launchSettingsFor(out.state.profile, true, out.state.overrides));
+          expect(plan.warnings, tag).toEqual([]);
+          const sent = Object.fromEntries(plan.set);
+          if (sent.LARP_FRAME_GENERATION) expect(['dlss', 'fsr'], tag).toContain(sent.LARP_UPSCALER);
+          expect(sent.LARP_UPSCALER ?? 'off', tag).not.toMatch(/xess|rr/i);
+        }
+      });
+    }
+  }
+});
+
+describe('hardware change since the last Auto-Detect', () => {
+  const p = probe();
+  it('is only flagged when a saved fingerprint differs from this PC', () => {
+    expect(hardwareChanged(null, p)).toBe(false);
+    expect(hardwareChanged(hardwareFingerprint(p), p)).toBe(false);
+    expect(hardwareChanged(hardwareFingerprint(p), probe({ dedicated_vram_mb: 16 * 1024 }))).toBe(true);
+    expect(hardwareChanged(hardwareFingerprint(p), null)).toBe(false);
+  });
+});
