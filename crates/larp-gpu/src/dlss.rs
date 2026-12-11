@@ -264,6 +264,26 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Whether DLSS or FSR is actively configured for sampler mip-LOD biasing.
+pub(crate) fn active_for_samplers() -> bool {
+    wanted() && NOT_USED.get().is_none() && on()
+}
+
+/// Name of the active upscaler for start-up logging.
+pub(crate) fn upscaler_name() -> &'static str {
+    name(upscaler())
+}
+
+/// The render scale (render side / output side) currently taken by the
+/// upscaler, or as asked before the title first queries it.
+pub(crate) fn render_scale() -> f32 {
+    let bits = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => ASKED_SCALE.load(Relaxed),
+        taken => taken as u32,
+    };
+    f32::from_bits(bits)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
@@ -276,6 +296,7 @@ pub fn resetting() {
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
+        crate::descriptor::remirror_samplers();
     }
 }
 
@@ -1629,6 +1650,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
         *j = [j[0].min(jitter[0]), j[1].max(jitter[0]), j[2].min(jitter[1]), j[3].max(jitter[1])];
     }
+    crate::edges::jitter(jitter, ctx.fsr.is_some());
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
