@@ -1,11 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import profileData from '../../tools/hardwareProfiles.json';
 import { recommendHardwareProfile } from '../../tools/autoTune.mjs';
 import type { HardwareProfileRecommendation } from '../../tools/autoTuneCore.mjs';
 import {
   AUTO_DETECT_REASON_LABELS,
   UPSCALER_QUALITY_OPTIONS,
   recommendForHost,
+  type AutoDetectBias,
+  type AutoDetectOptions,
   type AutoDetectProbe,
+  type AutoDetectSettingId,
+  type VrrAnswer,
 } from '../src/contracts/autoDetect';
 
 // ---------- HostProbeReport-shaped fixtures (generic GPU model names only) ----------
@@ -130,7 +135,7 @@ function expectedUpscaler(t: HardwareProfileRecommendation): string {
   throw new Error(`unmapped tuner upscaler ${t.upscalerMode}`);
 }
 function expectedQuality(t: HardwareProfileRecommendation): string {
-  if (/^Native/.test(t.upscalerMode)) return 'Native AA';
+  if (/^Native|\bNative AA\b/.test(t.upscalerMode)) return 'Native AA';
   if (/\bQuality\b/.test(t.upscalerMode)) return 'Quality';
   if (/\bBalanced\b/.test(t.upscalerMode)) return 'Balanced';
   if (/\bPerformance\b/.test(t.upscalerMode)) return 'Performance';
@@ -159,8 +164,8 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       expect(app.profile.subrenderWorkers, tag).toBe(t.subrenderWorkers);
       expect(app.profile.commitReserveGb, tag).toBe(t.commitReserveGb);
       expect(app.profile.vramShieldEnabled, tag).toBe(t.vramShieldEnabled);
-      // The safe profile deliberately runs at 60 fps (or the display rate if lower), not the tuner's 30.
-      expect(app.profile.targetFps, tag).toBe(fallback ? Math.min(60, c.hz) : t.targetFps);
+      // One rule for both: the Deck has no frame-rate override of its own, the safe fallback included.
+      expect(app.profile.targetFps, tag).toBe(t.targetFps);
       expect(app.vendor, tag).toBe(fallback ? 'unknown' : c.gpu.vendorProfile);
     }
   });
@@ -240,6 +245,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       'Target FPS',
       'Compile workers',
       'Sub-render workers',
+      'DRED',
     ]);
     for (const c of MATRIX.filter((_, i) => i % 7 === 0)) {
       const r = runCase(c);
@@ -251,6 +257,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       expect(r.reasons[3]).toContain(`${r.profile.targetFps} FPS`);
       expect(r.reasons[4]).toContain(`${r.profile.compileWorkersCap}`);
       expect(r.reasons[5]).toContain(`${r.profile.subrenderWorkers}`);
+      expect(r.reasons[6]).toMatch(/^DRED: off/);
     }
   });
 
@@ -266,7 +273,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
   it('reads system RAM from total_ram_mb when no ramGb is passed, and says so when it is missing', () => {
     const p32 = probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16, totalRamMb: 32 * 1024 - 300 });
     const withRam = recommendForHost(p32);
-    expect(withRam.profile.compileWorkersCap).toBe(8); // not the low-RAM cap of 4
+    expect(withRam.profile.compileWorkersCap).toBe(12); // not the low-RAM cap of 4
     expect(withRam.hardwareSummary).toMatch(/32 GB RAM/);
 
     const noRam = recommendForHost(probe({ gpu: GPUS.rtx30, vramGb: 8, hz: 144, cores: 16 }));
@@ -301,5 +308,198 @@ describe('Auto-Detect engine (recommendForHost)', () => {
     const copy = structuredClone(p);
     expect(recommendForHost(p, 32)).toEqual(recommendForHost(p, 32));
     expect(p).toEqual(copy);
+  });
+});
+
+// ---------- Bias, VRR answer, certainty tags ----------
+
+const EXAMPLE_4070: Gpu = { adapter: 'Example RTX 4070', vendorId: 0x10de, vendorProfile: 'nvidia-rtx' };
+const example = (hz: number, options?: number | AutoDetectOptions, gpu = EXAMPLE_4070) =>
+  recommendForHost(probe({ gpu, vramGb: 12, hz, cores: 16 }), options);
+
+const BIASES: AutoDetectBias[] = ['performance', 'balanced', 'quality'];
+const VRRS: VrrAnswer[] = ['yes', 'no', 'unsure'];
+const SETTING_IDS: AutoDetectSettingId[] = [
+  'upscaler',
+  'upscaler-quality',
+  'frame-generation',
+  'target-fps',
+  'compile-workers',
+  'subrender-workers',
+  'dred',
+];
+
+interface Choice {
+  c: Case;
+  bias: AutoDetectBias;
+  vrr: VrrAnswer;
+}
+
+const CHOICES: Choice[] = [];
+for (const [key, gpu] of Object.entries(GPUS))
+  for (const vramGb of [8, 12])
+    for (const ramGb of [16, 32])
+      for (const hz of [59, 60, 120, 144, 240])
+        for (const cores of [8, 16])
+          for (const bias of BIASES)
+            for (const vrr of VRRS) CHOICES.push({ c: { key, gpu, vramGb, ramGb, hz, cores }, bias, vrr });
+
+const runChoice = ({ c, bias, vrr }: Choice) =>
+  recommendForHost(probe({ gpu: c.gpu, vramGb: c.vramGb, hz: c.hz, cores: c.cores }), { ramGb: c.ramGb, bias, vrr });
+
+describe('Auto-Detect choices (bias and VRR)', () => {
+  it('parity: Deck and core agree on every wired value for probes x bias x VRR', () => {
+    expect(CHOICES.length).toBe(10 * 2 * 2 * 5 * 2 * 3 * 3);
+    for (const choice of CHOICES) {
+      const { c, bias, vrr } = choice;
+      const app = runChoice(choice);
+      const t = recommendHardwareProfile({
+        vendor: c.gpu.vendorId, gpuName: c.gpu.adapter, vramGb: c.vramGb, ramGb: c.ramGb,
+        logicalCores: c.cores, displayHz: c.hz, dxrTier: 1.1, bias, vrr,
+      });
+      const tag = JSON.stringify({ ...c, gpu: c.gpu.adapter, bias, vrr });
+      expect(app.profile.presentMode === 'frame_gen_dlss_g', tag).toBe(t.frameGenEnabled);
+      expect(app.profile.presentMode, tag).toBe(expectedPresent(t));
+      expect(app.profile.targetFps, tag).toBe(t.targetFps);
+      expect(app.profile.compileWorkersCap, tag).toBe(t.compileWorkersCap);
+      expect(app.profile.subrenderWorkers, tag).toBe(t.subrenderWorkers);
+      expect(app.profile.upscalerMode, tag).toBe(expectedUpscaler(t));
+      expect(app.overrides['upscaler-quality'], tag).toBe(expectedQuality(t));
+      expect(Object.fromEntries(SETTING_IDS.map((id) => [id, app.settings[id].certainty])), tag).toEqual({
+        upscaler: t.certainty.upscaler,
+        'upscaler-quality': t.certainty.upscalerQuality,
+        'frame-generation': t.certainty.frameGeneration,
+        'target-fps': t.certainty.targetFps,
+        'compile-workers': t.certainty.compileWorkers,
+        'subrender-workers': t.certainty.subrenderWorkers,
+        dred: t.certainty.dred,
+      });
+      // Runtime limits hold for every choice.
+      expect(app.profile.targetFps, tag).toBeGreaterThanOrEqual(1);
+      expect(app.profile.targetFps, tag).toBeLessThanOrEqual(1000);
+      expect(['native', 'dlss_sr', 'fsr'], tag).toContain(app.profile.upscalerMode);
+      if (app.profile.presentMode === 'frame_gen_dlss_g') {
+        expect(app.vendor, tag).toBe('nvidia-rtx');
+        expect(app.profile.upscalerMode, tag).not.toBe('native');
+      }
+    }
+  });
+
+  it('every setting has one plain sentence starting "<label>: <value>", listed in label order', () => {
+    for (const choice of CHOICES.filter((_, i) => i % 11 === 0)) {
+      const r = runChoice(choice);
+      const tag = JSON.stringify({ ...choice.c, gpu: choice.c.gpu.adapter, bias: choice.bias, vrr: choice.vrr });
+      expect(Object.keys(r.settings).sort(), tag).toEqual([...SETTING_IDS].sort());
+      expect(r.reasons, tag).toEqual(SETTING_IDS.map((id) => r.settings[id].reason));
+      r.reasons.forEach((line, i) => {
+        expect(line.startsWith(`${AUTO_DETECT_REASON_LABELS[i]}: `), line).toBe(true);
+        expect(line, tag).toMatch(/\.$/);
+        expect(line, tag).not.toMatch(/[.!?]\s+[A-Z]/); // one sentence
+        expect(line, tag).not.toMatch(/\bcertain|\bestimate/i); // the UI shows the tag
+      });
+      const fg = r.profile.presentMode === 'frame_gen_dlss_g';
+      const upscaler = { dlss_sr: 'DLSS Super Resolution', fsr: 'FSR', native: 'Native' }[
+        r.profile.upscalerMode as 'dlss_sr' | 'fsr' | 'native'
+      ];
+      const starts: Record<AutoDetectSettingId, string> = {
+        upscaler: `Upscaler: ${upscaler}`,
+        'upscaler-quality': `Upscaler quality: ${r.overrides['upscaler-quality']} (`,
+        'frame-generation': fg ? 'Frame generation: DLSS Frame Generation 2x on' : 'Frame generation: off',
+        'target-fps': `Target FPS: ${r.profile.targetFps} FPS (`,
+        'compile-workers': `Compile workers: ${r.profile.compileWorkersCap},`,
+        'subrender-workers': `Sub-render workers: ${r.profile.subrenderWorkers},`,
+        dred: 'DRED: off',
+      };
+      for (const id of SETTING_IDS) expect(r.settings[id].reason.startsWith(starts[id]), `${r.settings[id].reason} :: ${tag}`).toBe(true);
+    }
+  });
+
+  it('120 Hz with VRR yes or unsure: no Frame Generation, target 117', () => {
+    for (const vrr of ['yes', 'unsure'] as const) {
+      const r = example(120, { ramGb: 32, vrr });
+      expect(r.profile.presentMode).not.toBe('frame_gen_dlss_g');
+      expect(r.profile.targetFps).toBe(117);
+      expect(r.settings['frame-generation'].reason).toMatch(/58 FPS before generation, under the 60/);
+      expect(r.settings['frame-generation'].certainty).toBe('estimate');
+    }
+  });
+
+  it('120 Hz with VRR off: Frame Generation on, the game targets 60', () => {
+    const r = example(120, { ramGb: 32, vrr: 'no' });
+    expect(r.profile.presentMode).toBe('frame_gen_dlss_g');
+    expect(r.profile.targetFps).toBe(60);
+    expect(r.settings['target-fps'].reason).toContain('the game runs at 60 and Frame Generation shows about 120 on the 120 Hz display');
+    expect(r.settings['target-fps'].certainty).toBe('estimate');
+    expect(r.notWired.join(' ')).toMatch(/Reflex/);
+    expect(r.notWired.join(' ')).not.toMatch(/VRR/);
+  });
+
+  it('144 Hz with VRR unsure: Frame Generation on, the game targets 70', () => {
+    const r = example(144, 32);
+    expect(r.profile.presentMode).toBe('frame_gen_dlss_g');
+    expect(r.profile.targetFps).toBe(70);
+    expect(r.profile.targetFrameMs).toBe(14.29);
+    expect(r.settings['target-fps'].reason).toContain('the game runs at 70 and Frame Generation shows about 140 on the 144 Hz display');
+  });
+
+  it('bias moves the upscaler quality and quality turns Frame Generation off', () => {
+    const sharp = example(144, { ramGb: 32, bias: 'quality' });
+    expect(sharp.overrides['upscaler-quality']).toBe('Native AA');
+    expect(sharp.profile.upscalerMode).toBe('dlss_sr'); // still on: anti-aliasing at full resolution
+    expect(sharp.profile.presentMode).not.toBe('frame_gen_dlss_g');
+    expect(sharp.profile.targetFps).toBe(141);
+    expect(sharp.settings['upscaler-quality'].reason).toMatch(/you asked for quality/);
+    expect(sharp.settings['frame-generation'].reason).toMatch(/you asked for quality/);
+    const fast = example(144, { ramGb: 32, bias: 'performance' });
+    expect(fast.overrides['upscaler-quality']).toBe('Balanced');
+    expect(fast.settings['upscaler-quality'].reason).toMatch(/you asked for performance/);
+  });
+
+  it('a bare number still means RAM; unknown bias or VRR values fall back to the defaults', () => {
+    expect(example(144, 8)).toEqual(example(144, { ramGb: 8 }));
+    expect(example(144, 8).profile.compileWorkersCap).toBe(4);
+    expect(example(144, 32).profile.compileWorkersCap).toBe(12);
+    const junk = { ramGb: 32, bias: 'ultra', vrr: 'maybe' } as unknown as AutoDetectOptions;
+    expect(example(144, junk)).toEqual(example(144, { ramGb: 32, bias: 'balanced', vrr: 'unsure' }));
+    expect(recommendForHost(null, { bias: 'quality', vrr: 'no' }).profile.targetFps).toBe(60);
+  });
+
+  it('always turns DRED off', () => {
+    for (const r of [example(144), recommendForHost(null)]) {
+      expect(r.overrides['dred-mode']).toBe('Off');
+      expect(r.settings.dred).toEqual({
+        certainty: 'certain',
+        reason: expect.stringMatching(/^DRED: off, .*few percent.*diagnosing GPU crashes\.$/),
+      });
+    }
+  });
+
+  it('builds its reasons from the numbers in hardwareProfiles.json', async () => {
+    const data = structuredClone(profileData) as typeof profileData;
+    Object.assign(data.thresholds, {
+      upscalerQualityMinVramGb: 14,
+      vrrCapHeadroomFps: 7,
+      frameGenMultiplier: 3,
+      frameGenMinBaseFps: 40,
+      compileWorkers: { coreFraction: 0.5, coresKeptFree: 4, min: 1, max: 20 },
+      subrenderWorkers: [{ maxLogicalCores: 10, workers: 6 }, { workers: 7 }],
+      upscalerQualityScalePercent: { 'Native AA': 100, Quality: 71, Balanced: 61, Performance: 51 },
+    });
+    Object.assign(data.dred, { costPercentMin: 7, costPercentMax: 9 });
+    vi.resetModules();
+    vi.doMock('../../tools/hardwareProfiles.json', () => ({ default: data }));
+    try {
+      const mocked = await import('../src/contracts/autoDetect');
+      const r = mocked.recommendForHost(probe({ gpu: EXAMPLE_4070, vramGb: 12, hz: 144, cores: 16 }), 32);
+      expect(r.settings['upscaler-quality'].reason).toMatch(/61% scale.*under 14 GB/);
+      expect(r.settings['frame-generation'].reason).toMatch(/3x on.*45 FPS.*at least 40/);
+      expect(r.settings['target-fps'].reason).toContain('the game runs at 45 and Frame Generation shows about 135');
+      expect(r.settings['compile-workers'].reason).toMatch(/^Compile workers: 8, .*50% of the 16 logical cores.*all but 4.*between 1 and 20/);
+      expect(r.settings['subrender-workers'].reason).toMatch(/^Sub-render workers: 7, .*more than 10 logical cores/);
+      expect(r.settings.dred.reason).toMatch(/7 to 9%/);
+    } finally {
+      vi.doUnmock('../../tools/hardwareProfiles.json');
+      vi.resetModules();
+    }
   });
 });
