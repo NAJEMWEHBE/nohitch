@@ -462,6 +462,17 @@ pub fn clear_derived_shader_cache_in(
     cache_dir: &Path,
     save_dir: &Path,
 ) -> Result<ClearCacheResult, String> {
+    clear_derived_shader_cache_with(cache_dir, save_dir, |path| fs::remove_file(path))
+}
+
+fn clear_derived_shader_cache_with<F>(
+    cache_dir: &Path,
+    save_dir: &Path,
+    mut remove_file: F,
+) -> Result<ClearCacheResult, String>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     validate_cache_save_isolation(cache_dir, save_dir)?;
     ensure_not_dangerous_root(cache_dir)?;
 
@@ -497,13 +508,16 @@ pub fn clear_derived_shader_cache_in(
         &mut removed_files,
         &mut skipped_files,
         &mut reclaimed_bytes,
+        &mut remove_file,
     )
     .map_err(|e| {
         if removed_files == 0 {
             e
         } else {
             let files = if removed_files == 1 { "file" } else { "files" };
-            format!("{e} (stopped after it removed {removed_files} {files} ({reclaimed_bytes} bytes))")
+            format!(
+                "{e} (stopped after it removed {removed_files} {files} ({reclaimed_bytes} bytes))"
+            )
         }
     })?;
 
@@ -800,13 +814,17 @@ fn is_runtime_shader_cache_entry(path: &Path) -> bool {
     matches!((parent, name), (Some(p), Some(n)) if is_lower_hex(p, 2) && is_lower_hex(n, 62))
 }
 
-fn clear_cache_dir_recursive(
+fn clear_cache_dir_recursive<F>(
     dir: &Path,
     depth: usize,
     removed_files: &mut u64,
     skipped_files: &mut u64,
     reclaimed_bytes: &mut u64,
-) -> Result<(), String> {
+    remove_file: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     if depth > MAX_CACHE_WALK_DEPTH {
         return Ok(());
     }
@@ -836,6 +854,7 @@ fn clear_cache_dir_recursive(
                 removed_files,
                 skipped_files,
                 reclaimed_bytes,
+                remove_file,
             )?;
             continue;
         }
@@ -844,8 +863,9 @@ fn clear_cache_dir_recursive(
             || (depth == 1 && is_runtime_shader_cache_entry(&path));
         if meta.is_file() && derived {
             let file_len = meta.len();
-            fs::remove_file(&path)
-                .map_err(|e| format!("failed to remove derived cache file {}: {e}", path.display()))?;
+            remove_file(&path).map_err(|e| {
+                format!("failed to remove derived cache file {}: {e}", path.display())
+            })?;
             *removed_files = removed_files.saturating_add(1);
             *reclaimed_bytes = reclaimed_bytes.saturating_add(file_len);
         } else {
@@ -1377,24 +1397,86 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// A removal that fails after another file was removed reports what was removed.
-    #[cfg(windows)]
+    /// A removal that fails after another file was removed reports what was removed,
+    /// regardless of `read_dir` iteration order.
     #[test]
     fn a_clear_that_stops_part_way_reports_what_it_removed() {
-        use std::os::windows::fs::OpenOptionsExt;
         let root = unique_test_dir("partial-clear");
         let cache = root.join("shader-cache");
         let save = root.join("saves");
         fs::create_dir_all(&cache).unwrap();
-        fs::write(cache.join("a.pso"), b"12345").unwrap();
-        fs::write(cache.join("b.pso"), b"67").unwrap();
-        // Held open with no sharing, so it cannot be deleted.
-        let held = OpenOptions::new().read(true).share_mode(0).open(cache.join("b.pso")).unwrap();
+        let a = cache.join("a.pso");
+        let b = cache.join("b.pso");
+        fs::write(&a, b"12345").unwrap();
+        fs::write(&b, b"67").unwrap();
 
-        let err = clear_derived_shader_cache_in(&cache, &save).expect_err("b.pso cannot be removed");
-        drop(held);
-        assert!(!cache.join("a.pso").exists());
-        assert!(err.contains("removed 1 file (5 bytes)"), "{err}");
+        // Remove whichever file `read_dir` yields first, then inject a failure on the second,
+        // so the test does not depend on filesystem directory iteration order.
+        let mut attempts = 0usize;
+        let mut removed: Option<(PathBuf, u64)> = None;
+        let mut failed: Option<PathBuf> = None;
+        let err = clear_derived_shader_cache_with(&cache, &save, |path| {
+            attempts += 1;
+            if attempts == 1 {
+                let len = fs::metadata(path)?.len();
+                fs::remove_file(path)?;
+                removed = Some((path.to_path_buf(), len));
+                Ok(())
+            } else {
+                failed = Some(path.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated locked cache file",
+                ))
+            }
+        })
+        .expect_err("second removal must fail");
+
+        let (removed_path, removed_len) =
+            removed.expect("one file must be removed before the failure");
+        let failed_path = failed.expect("second file must trigger the failure");
+        assert_ne!(removed_path, failed_path);
+        assert!(!removed_path.exists());
+        assert!(failed_path.exists());
+        assert!(
+            err.contains(&format!(
+                "stopped after it removed 1 file ({removed_len} bytes)"
+            )),
+            "{err}"
+        );
+        assert!(err.contains(&failed_path.display().to_string()), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A removal that fails on the first file leaves the rest untouched and reports no
+    /// partial removal count, regardless of `read_dir` iteration order.
+    #[test]
+    fn a_clear_that_fails_on_the_first_file_reports_no_partial_removals() {
+        let root = unique_test_dir("first-fail-clear");
+        let cache = root.join("shader-cache");
+        let save = root.join("saves");
+        fs::create_dir_all(&cache).unwrap();
+        let a = cache.join("a.pso");
+        let b = cache.join("b.pso");
+        fs::write(&a, b"12345").unwrap();
+        fs::write(&b, b"67").unwrap();
+
+        let mut failed: Option<PathBuf> = None;
+        let err = clear_derived_shader_cache_with(&cache, &save, |path| {
+            failed = Some(path.to_path_buf());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated locked cache file",
+            ))
+        })
+        .expect_err("first removal must fail");
+
+        let failed_path = failed.expect("first file must trigger the failure");
+        assert!(a.exists());
+        assert!(b.exists());
+        assert!(err.contains(&failed_path.display().to_string()), "{err}");
+        assert!(!err.contains("stopped after it removed"), "{err}");
 
         let _ = fs::remove_dir_all(&root);
     }
