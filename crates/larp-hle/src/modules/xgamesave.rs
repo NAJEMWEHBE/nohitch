@@ -527,6 +527,7 @@ pub(crate) fn waiting_lines() -> Vec<String> {
         Err(std::sync::TryLockError::Poisoned(_)) => "free (poisoned)",
         Err(std::sync::TryLockError::WouldBlock) => "held by a save operation",
     };
+    // Held only while one read's summary is written.
     let last = LAST_READ.lock().unwrap_or_else(|e| e.into_inner());
     let read = match &*last {
         None => "no save was read".to_owned(),

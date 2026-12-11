@@ -488,10 +488,22 @@ struct Call {
 
 /// What a load that lasts too long says of async calls
 /// (`larp_gpu::loading`): those begun and not complete, and those
-/// complete whose result the title has not taken.
+/// complete whose result the title has not taken. Never waits: a lock held
+/// is said as such (a call whose own lock is held counts as not complete).
 pub(crate) fn waiting_lines() -> Vec<String> {
-    let calls: Vec<Arc<Call>> = lock(&CALLS).values().cloned().collect();
-    vec![calls_line(calls.iter().map(|c| (*lock(&c.done), c.begun.elapsed())))]
+    let calls: Vec<Arc<Call>> = match CALLS.try_lock() {
+        Ok(calls) => calls.values().cloned().collect(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().values().cloned().collect(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return vec!["async calls: their lock is held by another thread; not looked at (that would wait)".to_owned()];
+        }
+    };
+    let done = |c: &Call| match c.done.try_lock() {
+        Ok(d) => *d,
+        Err(std::sync::TryLockError::Poisoned(e)) => *e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    };
+    vec![calls_line(calls.iter().map(|c| (done(c), c.begun.elapsed())))]
 }
 
 fn calls_line(calls: impl Iterator<Item = (bool, Duration)>) -> String {
