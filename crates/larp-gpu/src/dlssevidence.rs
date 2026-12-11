@@ -125,13 +125,6 @@ pub(crate) struct Fed {
     pub(crate) mip_bias: Option<f32>,
 }
 
-/// The mip bias NVIDIA recommends for a render width and an output width,
-/// with no native bias: `log2(render / display) - 1.0` (DLSS Programming
-/// Guide 3.5; AMD's FSR documents give the same).
-pub(crate) fn recommended_mip_bias(render: u32, output: u32) -> f32 {
-    (render as f32 / output.max(1) as f32).log2() - 1.0
-}
-
 fn on(flags: i32, bit: i32) -> &'static str {
     if flags & bit != 0 { "on" } else { "off" }
 }
@@ -182,7 +175,7 @@ impl Fed {
         let mip = match self.mip_bias {
             Some(b) => format!(
                 "the title's mip bias {b:.2} (NVIDIA recommends {:.2} for this ratio)",
-                recommended_mip_bias(rw, ow)
+                crate::sampler::recommended_mip_bias(rw as f32 / ow.max(1) as f32)
             ),
             None => "the title's mip bias not read".to_owned(),
         };
@@ -1031,9 +1024,9 @@ mod tests {
     #[test]
     fn the_recommended_mip_bias_is_nvidias() {
         // Guide 3.5: Performance (ratio 0.5) is -2.0.
-        assert!((recommended_mip_bias(1280, 2560) + 2.0).abs() < 1e-6);
-        assert!((recommended_mip_bias(1712, 2560) + 1.5807).abs() < 1e-3);
-        assert!((recommended_mip_bias(2560, 2560) + 1.0).abs() < 1e-6);
+        assert!((crate::sampler::recommended_mip_bias(1280.0 / 2560.0) + 2.0).abs() < 1e-6);
+        assert!((crate::sampler::recommended_mip_bias(1712.0 / 2560.0) + 1.5807).abs() < 1e-3);
+        assert!((crate::sampler::recommended_mip_bias(2560.0 / 2560.0) + 1.0).abs() < 1e-6);
     }
 
     #[test]

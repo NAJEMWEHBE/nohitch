@@ -221,7 +221,11 @@ fn serialize_and_create(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, Arc::<[u8]>::from(bytes)))
+        let rs = device.CreateRootSignature(0, bytes)?;
+        for s in samplers {
+            crate::sampler::record_created(s.Filter, true);
+        }
+        Ok((rs, Arc::<[u8]>::from(bytes)))
     }
 }
 
