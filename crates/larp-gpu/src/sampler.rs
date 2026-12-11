@@ -4,6 +4,7 @@
 //! translation.)
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -171,20 +172,32 @@ pub fn current_policy() -> Policy {
     })
 }
 
-/// Recommended negative mip LOD bias for upscaling at `render_scale`
-/// (`render_width / output_width`), per NVIDIA DLSS Programming Guide §3.5
-/// (`log2(render / output) - 1.0`). Returns `None` when not upscaling.
-pub fn recommended_mip_bias(render_scale: f32) -> Option<f32> {
+/// The mip bias NVIDIA recommends for a render-to-output ratio, with no
+/// native bias: `log2(render_scale) - 1.0` (DLSS Programming Guide §3.5;
+/// AMD's FSR documents give the same).
+pub fn recommended_mip_bias(render_scale: f32) -> f32 {
+    render_scale.log2() - 1.0
+}
+
+/// Upscaler negative mip LOD bias target for `render_scale`
+/// (`render_width / output_width`), clamped to D3D12's legal range.
+/// Returns `None` when not upscaling (`>= 1.0`) or when `render_scale` is invalid.
+pub fn upscaler_mip_bias(render_scale: f32) -> Option<f32> {
     if !render_scale.is_finite() || render_scale <= 0.0 || render_scale >= 1.0 {
         return None;
     }
-    Some((render_scale.log2() - 1.0).clamp(BIAS_MIN, BIAS_MAX))
+    Some(recommended_mip_bias(render_scale).clamp(BIAS_MIN, BIAS_MAX))
 }
 
-/// Whether `desc` is a standard mipmapped linear or anisotropic texture
-/// sampler eligible for upscaler negative mip-LOD bias and anisotropy policy.
-/// Excludes comparison (shadow), min/max (Hi-Z), pure point (LUT/UI/G-buffer),
-/// and single-mip samplers (`MaxLOD <= MinLOD` or `MaxLOD <= 0`).
+fn is_wrap_or_mirror(mode: D3D12_TEXTURE_ADDRESS_MODE) -> bool {
+    mode == D3D12_TEXTURE_ADDRESS_MODE_WRAP || mode == D3D12_TEXTURE_ADDRESS_MODE_MIRROR
+}
+
+/// Whether `desc` is a standard mipmapped linear or anisotropic tiled world
+/// texture sampler eligible for upscaler negative mip-LOD bias and anisotropy
+/// policy. Excludes comparison (shadow), min/max (Hi-Z), pure point, single-mip
+/// (`MaxLOD <= MinLOD` or `MaxLOD <= 0`), and non-tiling (`CLAMP`, `BORDER`,
+/// `MIRROR_ONCE`) samplers used by UI, post-processing, LUTs, and cubemaps.
 fn eligible_world_sampler(desc: &D3D12_SAMPLER_DESC) -> bool {
     let f = desc.Filter.0 as u32;
     let reduction = (f >> 7) & 0x3;
@@ -194,6 +207,9 @@ fn eligible_world_sampler(desc: &D3D12_SAMPLER_DESC) -> bool {
     // Standard filters: anisotropic (0x55), trilinear (0x15), or bilinear + mip point (0x14).
     let linear_or_aniso = matches!(f, 0x55 | 0x15 | 0x14);
     if !linear_or_aniso {
+        return false;
+    }
+    if !is_wrap_or_mirror(desc.AddressU) || !is_wrap_or_mirror(desc.AddressV) {
         return false;
     }
     desc.MaxLOD.is_finite() && desc.MinLOD.is_finite() && desc.MaxLOD > desc.MinLOD && desc.MaxLOD > 0.0
@@ -218,7 +234,7 @@ pub(crate) fn apply_policy(
         match policy.mip_bias {
             MipBiasMode::Auto => {
                 if upscaler_on
-                    && let Some(target) = recommended_mip_bias(render_scale)
+                    && let Some(target) = upscaler_mip_bias(render_scale)
                     && target < desc.MipLODBias
                 {
                     desc.MipLODBias = target;
@@ -248,13 +264,65 @@ pub(crate) fn apply_policy(
     changed
 }
 
+static HOST_SAMPLERS_BIASED: AtomicU64 = AtomicU64::new(0);
+static HOST_SAMPLERS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static STATIC_SAMPLERS_SEEN: AtomicU64 = AtomicU64::new(0);
+static TOTAL_SAMPLERS_SEEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when advancing the total sampler count from `prev` to `now`
+/// crosses a reporting milestone (1, 64, 256, or any multiple of 1024).
+fn crossed_log_milestone(prev: u64, now: u64) -> bool {
+    if now <= prev {
+        return false;
+    }
+    (prev < 1 && now >= 1)
+        || (prev < 64 && now >= 64)
+        || (prev < 256 && now >= 256)
+        || (now / 1024 > prev / 1024)
+}
+
+fn maybe_log_counts(delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let prev = TOTAL_SAMPLERS_SEEN.fetch_add(delta, Relaxed);
+    let now = prev.saturating_add(delta);
+    if crossed_log_milestone(prev, now) {
+        tracing::info!(
+            host_samplers_biased = HOST_SAMPLERS_BIASED.load(Relaxed),
+            host_samplers_skipped = HOST_SAMPLERS_SKIPPED.load(Relaxed),
+            static_samplers_seen = STATIC_SAMPLERS_SEEN.load(Relaxed),
+            "sampler bias counts (shader-embedded static samplers are not biased by host policy)"
+        );
+    }
+}
+
+/// Records shader-embedded static samplers seen while building a pipeline's
+/// root signature; these are not modified by the host sampler bias policy.
+pub(crate) fn note_static_samplers(count: usize) {
+    let n = count as u64;
+    if n == 0 {
+        return;
+    }
+    STATIC_SAMPLERS_SEEN.fetch_add(n, Relaxed);
+    maybe_log_counts(n);
+}
+
 /// Applies the process sampler policy using the current upscaler state.
 pub(crate) fn apply(desc: &mut D3D12_SAMPLER_DESC) {
     let policy = current_policy();
     let upscaler_on = crate::dlss::active_for_samplers();
     let scale = crate::dlss::render_scale();
     let before = desc.MipLODBias;
-    if apply_policy(desc, upscaler_on, scale, &policy) {
+    let changed = apply_policy(desc, upscaler_on, scale, &policy);
+    let biased = (desc.MipLODBias - before).abs() > 1e-6;
+    if biased {
+        HOST_SAMPLERS_BIASED.fetch_add(1, Relaxed);
+    } else {
+        HOST_SAMPLERS_SKIPPED.fetch_add(1, Relaxed);
+    }
+    maybe_log_counts(1);
+    if changed {
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::debug!(
@@ -278,12 +346,12 @@ pub fn log_startup_policy() {
     let upscaler = crate::dlss::upscaler_name();
     let scale = crate::dlss::render_scale();
     let mip_policy = match policy.mip_bias {
-        MipBiasMode::Auto => "auto (log2(render/output)-1.0 floor)".to_owned(),
+        MipBiasMode::Auto => "auto (log2(render/output)-1.0 floor, wrap/mirror only)".to_owned(),
         MipBiasMode::Off => "off (title bias untouched)".to_owned(),
         MipBiasMode::Force(v) => format!("force({v:.2})"),
     };
     let effective_target = match policy.mip_bias {
-        MipBiasMode::Auto if upscaler_on => recommended_mip_bias(scale)
+        MipBiasMode::Auto if upscaler_on => upscaler_mip_bias(scale)
             .map_or_else(|| "none (native scale)".to_owned(), |b| format!("{b:.2}")),
         MipBiasMode::Auto => "none (upscaler off)".to_owned(),
         MipBiasMode::Off => "none (off)".to_owned(),
@@ -357,19 +425,32 @@ mod tests {
     #[test]
     fn recommended_mip_bias_matches_dlss_guide() {
         // Quality (0.6667): log2(0.6667) - 1.0 ~= -1.585
-        let q = recommended_mip_bias(1712.0 / 2560.0).expect("quality bias");
+        let q = upscaler_mip_bias(1712.0 / 2560.0).expect("quality bias");
         assert!((q - (-1.5807)).abs() < 1e-3, "got {q}");
         // Balanced (0.58): ~= -1.786
-        let b = recommended_mip_bias(0.58).expect("balanced bias");
+        let b = upscaler_mip_bias(0.58).expect("balanced bias");
         assert!((b - (-1.7859)).abs() < 1e-3, "got {b}");
         // Performance (0.5): exactly -2.0
-        let p = recommended_mip_bias(0.5).expect("performance bias");
+        let p = upscaler_mip_bias(0.5).expect("performance bias");
         assert!((p - (-2.0)).abs() < 1e-5, "got {p}");
-        // Native / DLAA (1.0) or invalid scales: None
-        assert_eq!(recommended_mip_bias(1.0), None);
-        assert_eq!(recommended_mip_bias(1.25), None);
-        assert_eq!(recommended_mip_bias(0.0), None);
-        assert_eq!(recommended_mip_bias(f32::NAN), None);
+        // Raw guide formula at native 1.0 is -1.0; upscaler_mip_bias returns None when not upscaling.
+        assert!((recommended_mip_bias(1.0) - (-1.0)).abs() < 1e-6);
+        assert_eq!(upscaler_mip_bias(1.0), None);
+        assert_eq!(upscaler_mip_bias(1.25), None);
+        assert_eq!(upscaler_mip_bias(0.0), None);
+        assert_eq!(upscaler_mip_bias(f32::NAN), None);
+    }
+
+    #[test]
+    fn sampler_count_milestones_trigger_on_startup_and_periodically() {
+        assert!(crossed_log_milestone(0, 1));
+        assert!(!crossed_log_milestone(1, 2));
+        assert!(crossed_log_milestone(62, 66));
+        assert!(crossed_log_milestone(255, 256));
+        assert!(!crossed_log_milestone(256, 500));
+        assert!(crossed_log_milestone(1020, 1028));
+        assert!(!crossed_log_milestone(1028, 2000));
+        assert!(crossed_log_milestone(2040, 2048));
     }
 
     #[test]
@@ -457,5 +538,76 @@ mod tests {
         let mut point = world_sampler(D3D12_FILTER_MIN_MAG_MIP_POINT, 1, 0.0, 0.0, f32::MAX);
         assert!(!apply_policy(&mut point, false, 1.0, &floor));
         assert_eq!(point.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+    }
+
+    #[test]
+    fn apply_policy_auto_biases_only_wrap_and_mirror_samplers() {
+        let auto = Policy {
+            mip_bias: MipBiasMode::Auto,
+            anisotropy: AnisoMode::Auto,
+        };
+        let scale = 1712.0 / 2560.0;
+
+        // Clamp-addressed linear sampler (UI, post-process, LUT, cubemap) -> NO bias.
+        let mut clamp = world_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, 0.0, 0.0, f32::MAX);
+        clamp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        clamp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        clamp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        assert!(!apply_policy(&mut clamp, true, scale, &auto), "clamp sampler must not be biased");
+        assert_eq!(clamp.MipLODBias, 0.0);
+
+        // CreateSamplerX clamp sampler with MaxLOD = 15.0 -> NO bias.
+        let mut w_clamp = console_words(1, 1, 2, 0.0, 0.0, 1);
+        w_clamp[6] = D3D12_TEXTURE_ADDRESS_MODE_CLAMP.0 as u32;
+        w_clamp[7] = D3D12_TEXTURE_ADDRESS_MODE_CLAMP.0 as u32;
+        w_clamp[8] = D3D12_TEXTURE_ADDRESS_MODE_CLAMP.0 as u32;
+        w_clamp[10] = 15.0f32.to_bits();
+        let mut console_clamp = console(&w_clamp);
+        assert!(!apply_policy(&mut console_clamp, true, scale, &auto), "CreateSamplerX clamp sampler must not be biased");
+        assert_eq!(console_clamp.MipLODBias, 0.0);
+
+        // Border and MirrorOnce samplers -> NO bias.
+        let mut border = world_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, 0.0, 0.0, f32::MAX);
+        border.AddressU = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        border.AddressV = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        assert!(!apply_policy(&mut border, true, scale, &auto));
+        assert_eq!(border.MipLODBias, 0.0);
+
+        let mut mirror_once = world_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, 0.0, 0.0, f32::MAX);
+        mirror_once.AddressU = D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE;
+        mirror_once.AddressV = D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE;
+        assert!(!apply_policy(&mut mirror_once, true, scale, &auto));
+        assert_eq!(mirror_once.MipLODBias, 0.0);
+
+        // Wrap-addressed sampler (even with W=CLAMP for 2D textures) -> biased.
+        let mut wrap = world_sampler(D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1, 0.0, 0.0, f32::MAX);
+        wrap.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        assert!(apply_policy(&mut wrap, true, scale, &auto));
+        assert!((wrap.MipLODBias - (-1.5807)).abs() < 1e-3, "got {}", wrap.MipLODBias);
+
+        // CreateSamplerX wrap sampler -> biased.
+        let mut w_wrap = console_words(3, 3, 2, 0.0, 0.0, 16);
+        w_wrap[10] = 15.0f32.to_bits();
+        let mut console_wrap = console(&w_wrap);
+        assert!(apply_policy(&mut console_wrap, true, scale, &auto));
+        assert!((console_wrap.MipLODBias - (-1.5807)).abs() < 1e-3, "got {}", console_wrap.MipLODBias);
+
+        // Mirror-addressed sampler -> biased.
+        let mut mirror = world_sampler(D3D12_FILTER_ANISOTROPIC, 16, 0.0, 0.0, f32::MAX);
+        mirror.AddressU = D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+        mirror.AddressV = D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+        mirror.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        assert!(apply_policy(&mut mirror, true, scale, &auto));
+        assert!((mirror.MipLODBias - (-1.5807)).abs() < 1e-3, "got {}", mirror.MipLODBias);
+
+        // CreateSamplerX mirror sampler -> biased.
+        let mut w_mirror = console_words(1, 1, 2, 0.0, 0.0, 1);
+        w_mirror[6] = D3D12_TEXTURE_ADDRESS_MODE_MIRROR.0 as u32;
+        w_mirror[7] = D3D12_TEXTURE_ADDRESS_MODE_MIRROR.0 as u32;
+        w_mirror[8] = D3D12_TEXTURE_ADDRESS_MODE_MIRROR.0 as u32;
+        w_mirror[10] = 15.0f32.to_bits();
+        let mut console_mirror = console(&w_mirror);
+        assert!(apply_policy(&mut console_mirror, true, scale, &auto));
+        assert!((console_mirror.MipLODBias - (-1.5807)).abs() < 1e-3, "got {}", console_mirror.MipLODBias);
     }
 }
