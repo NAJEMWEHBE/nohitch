@@ -336,6 +336,240 @@ fn write_input_mode(mode: String) -> Result<InputModeState, String> {
     )
 }
 
+/// Primary + Secondary binding slots for one canonical Keymap action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionBindingSlots {
+    /// Canonical Keymap output name (e.g. `"A"`, `"MoveUp"`, `"Sprint"`).
+    pub output: String,
+    /// Primary key/mouse token (`None` when unbound).
+    pub primary: Option<String>,
+    /// Secondary key/mouse token (`None` when unbound).
+    pub secondary: Option<String>,
+    /// Count of extra tokens past slot 2 preserved from hand-edited Keymap files.
+    pub extra_count: usize,
+}
+
+/// Full read-only snapshot of the active Keymap (`bindings.ini`) for the Controls tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeymapState {
+    /// Active Keymap path (player override when `read_only`, else per-user state-folder `bindings.ini`).
+    pub keymap_path: String,
+    /// True when either the active Keymap file or shipped defaults exist on disk.
+    pub exists: bool,
+    /// True when the player set `LARP_MNK_BINDINGS` themselves (the Deck treats it as read-only).
+    pub read_only: bool,
+    /// Canonical Runtime Input Mode (`"auto"`, `"controller"`, or `"kbm"`).
+    pub input_mode: String,
+    /// Canonical Prompt Profile (`"auto"`, `"playstation"`, `"xbox"`, or `"pc"`).
+    pub prompt_profile: String,
+    /// Whether the in-game 2-second profile switch notice is enabled.
+    pub profile_indicator: bool,
+    /// Whether menu mouse pointing & clicking is enabled (`MenuMouse`).
+    pub menu_mouse: bool,
+    /// Stick/wheel mouse sensitivity (`Sensitivity`).
+    pub sensitivity: f32,
+    /// Native mouse look sensitivity (`AimSensitivity`), if explicitly set.
+    pub aim_sensitivity: Option<f32>,
+    /// Native mouse look enabled flag (`NativeAim`).
+    pub native_aim: bool,
+    /// Invert Y axis flag (`InvertY`).
+    pub invert_y: bool,
+    /// Sprint mode (`"click"`, `"hold"`, `"tap"`, or `"holda"`).
+    pub sprint_mode: String,
+    /// Binding slots in canonical `CANONICAL_ACTIONS` order (empty when parsing failed).
+    pub bindings: Vec<ActionBindingSlots>,
+    /// 1-based line number of a broken/invalid line when parsing failed.
+    pub error_line: Option<usize>,
+    /// Trimmed offending text of the broken line when parsing failed.
+    pub error_line_text: Option<String>,
+    /// Human-readable diagnostic error message when parsing or I/O failed.
+    pub error: Option<String>,
+}
+
+fn bindings_from_parsed(km: &larp_keymap::ParsedKeymap) -> Vec<ActionBindingSlots> {
+    larp_keymap::CANONICAL_ACTIONS
+        .iter()
+        .map(|spec| {
+            let vks = larp_keymap::slots_for_action(km, spec.output);
+            let tokens: Vec<String> = vks
+                .iter()
+                .filter_map(|&vk| larp_keymap::format_key_token(vk))
+                .collect();
+            ActionBindingSlots {
+                output: spec.output.to_string(),
+                primary: tokens.first().cloned(),
+                secondary: tokens.get(1).cloned(),
+                extra_count: tokens.len().saturating_sub(2),
+            }
+        })
+        .collect()
+}
+
+fn keymap_state_from_parsed(
+    km: &larp_keymap::ParsedKeymap,
+    keymap_path: String,
+    exists: bool,
+    read_only: bool,
+) -> KeymapState {
+    KeymapState {
+        keymap_path,
+        exists,
+        read_only,
+        input_mode: km.input_mode.as_str().to_string(),
+        prompt_profile: km.prompt_profile.as_str().to_string(),
+        profile_indicator: km.profile_indicator,
+        menu_mouse: km.aim.menus,
+        sensitivity: km.sensitivity,
+        aim_sensitivity: km.aim.sensitivity,
+        native_aim: km.aim.native,
+        invert_y: km.aim.invert_y,
+        sprint_mode: km.sprint_mode.as_str().to_string(),
+        bindings: bindings_from_parsed(km),
+        error_line: None,
+        error_line_text: None,
+        error: None,
+    }
+}
+
+fn parse_keymap_state_from_file(
+    read_path: &Path,
+    display_path: String,
+    read_only: bool,
+) -> KeymapState {
+    match fs::read_to_string(read_path) {
+        Ok(text) => match larp_keymap::parse_keymap(&text) {
+            Ok(km) => keymap_state_from_parsed(&km, display_path, true, read_only),
+            Err(e) => {
+                let defaults = larp_keymap::ParsedKeymap::default();
+                KeymapState {
+                    keymap_path: display_path,
+                    exists: true,
+                    read_only,
+                    input_mode: defaults.input_mode.as_str().to_string(),
+                    prompt_profile: defaults.prompt_profile.as_str().to_string(),
+                    profile_indicator: defaults.profile_indicator,
+                    menu_mouse: defaults.aim.menus,
+                    sensitivity: defaults.sensitivity,
+                    aim_sensitivity: defaults.aim.sensitivity,
+                    native_aim: defaults.aim.native,
+                    invert_y: defaults.aim.invert_y,
+                    sprint_mode: defaults.sprint_mode.as_str().to_string(),
+                    bindings: Vec::new(),
+                    error_line: Some(e.line),
+                    error_line_text: Some(e.text.clone()),
+                    error: Some(format!("Keymap line {} is invalid: {}", e.line, e.text)),
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let defaults = larp_keymap::ParsedKeymap::default();
+            keymap_state_from_parsed(&defaults, display_path, false, read_only)
+        }
+        Err(e) => {
+            let defaults = larp_keymap::ParsedKeymap::default();
+            KeymapState {
+                keymap_path: display_path,
+                exists: false,
+                read_only,
+                input_mode: defaults.input_mode.as_str().to_string(),
+                prompt_profile: defaults.prompt_profile.as_str().to_string(),
+                profile_indicator: defaults.profile_indicator,
+                menu_mouse: defaults.aim.menus,
+                sensitivity: defaults.sensitivity,
+                aim_sensitivity: defaults.aim.sensitivity,
+                native_aim: defaults.aim.native,
+                invert_y: defaults.aim.invert_y,
+                sprint_mode: defaults.sprint_mode.as_str().to_string(),
+                bindings: Vec::new(),
+                error_line: None,
+                error_line_text: None,
+                error: Some(format!("Cannot read Keymap: {e}")),
+            }
+        }
+    }
+}
+
+/// Reads the full Keymap state from `user_override` (read-only), `<state_root>/bindings.ini`,
+/// or `shipped_bindings` as a non-writing fallback before the player's first edit.
+pub fn read_keymap_state_in(
+    state_root: &Path,
+    shipped_bindings: Option<&Path>,
+    user_override: Option<std::ffi::OsString>,
+) -> KeymapState {
+    if let Some(ov) = user_override.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ov);
+        let display = path.to_string_lossy().into_owned();
+        return parse_keymap_state_from_file(&path, display, true);
+    }
+
+    let user_path = larp_keymap::default_keymap_path(state_root);
+    let display = user_path.to_string_lossy().into_owned();
+    if user_path.is_file() {
+        let _ = larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings);
+        return parse_keymap_state_from_file(&user_path, display, false);
+    }
+
+    if let Some(shipped) = shipped_bindings.filter(|p| p.is_file()) {
+        return parse_keymap_state_from_file(shipped, display, false);
+    }
+
+    let defaults = larp_keymap::ParsedKeymap::default();
+    keymap_state_from_parsed(&defaults, display, false, false)
+}
+
+/// Writes `PromptProfile` (`auto` | `playstation` | `xbox` | `pc`) to `<state_root>/bindings.ini`
+/// under the cross-process lock, seeding from `shipped_bindings` first when needed.
+pub fn write_prompt_profile_in(
+    state_root: &Path,
+    shipped_bindings: Option<&Path>,
+    user_override: Option<std::ffi::OsString>,
+    profile: &str,
+) -> Result<KeymapState, String> {
+    if let Some(ov) = user_override.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ov);
+        return Err(format!(
+            "Prompt Profile is read-only because LARP_MNK_BINDINGS is set ({}). Edit that file directly.",
+            path.display()
+        ));
+    }
+    let parsed = larp_keymap::PromptProfile::parse(profile).ok_or_else(|| {
+        format!("Unknown Prompt Profile '{profile}'. Expected auto, playstation, xbox, or pc.")
+    })?;
+    let user_path = larp_keymap::default_keymap_path(state_root);
+    let _ = larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings);
+    larp_keymap::patch_file_locked(
+        &user_path,
+        &[larp_keymap::Patch::Setting {
+            key: "PromptProfile".to_string(),
+            value: parsed.as_str().to_string(),
+        }],
+    )?;
+    Ok(read_keymap_state_in(state_root, None, None))
+}
+
+/// Tauri command: reads the active Keymap bindings, settings, and any line-level parse error.
+#[tauri::command]
+fn read_keymap_state() -> KeymapState {
+    let shipped = shipped_bindings_path();
+    read_keymap_state_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+    )
+}
+
+/// Tauri command: updates `PromptProfile` in the per-user Keymap via the locked atomic writer.
+#[tauri::command]
+fn write_prompt_profile(profile: String) -> Result<KeymapState, String> {
+    let shipped = shipped_bindings_path();
+    write_prompt_profile_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+        &profile,
+    )
+}
+
 /// Resolves the active NoHitch state directory using `NOHITCH_STATE_DIR`,
 /// falling back to `%LOCALAPPDATA%\NoHitch` (the legacy `KEROSENE_STATE_DIR` is not read).
 pub fn resolve_state_dir() -> PathBuf {
@@ -1207,6 +1441,8 @@ pub fn run() {
             stop_runtime,
             read_input_mode,
             write_input_mode,
+            read_keymap_state,
+            write_prompt_profile,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
@@ -1585,6 +1821,86 @@ mod tests {
         assert!(ro.read_only);
         assert!(write_input_mode_in(&state, Some(&shipped), Some(custom.as_os_str().to_os_string()), "auto").is_err());
         assert_eq!(fs::read_to_string(&custom).unwrap(), "InputMode = kbm\nA = Enter\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_keymap_state_and_write_prompt_profile_cover_shipped_extra_tokens_errors_and_override() {
+        let root = unique_test_dir("keymap-state");
+        let shipped = root.join("shipped").join("bindings.ini");
+        fs::create_dir_all(shipped.parent().unwrap()).unwrap();
+        fs::write(
+            &shipped,
+            "# shipped layout\nMenuMouse = on\nSensitivity = 0.045\nMoveUp = W\nA = Enter, Space\nRT = Mouse1\nSprint = Shift\n",
+        )
+        .unwrap();
+        let state = root.join("state");
+
+        // 1. Before user file exists, reads shipped defaults without creating user file on disk.
+        let initial = read_keymap_state_in(&state, Some(&shipped), None);
+        assert!(initial.exists);
+        assert!(!initial.read_only);
+        assert_eq!(initial.prompt_profile, "auto");
+        assert_eq!(initial.error, None);
+        assert_eq!(initial.error_line, None);
+        assert_eq!(initial.bindings.len(), larp_keymap::CANONICAL_ACTIONS.len());
+        assert!(!state.join("bindings.ini").exists());
+        let a_slot = initial.bindings.iter().find(|b| b.output == "A").unwrap();
+        assert_eq!(a_slot.primary.as_deref(), Some("Enter"));
+        assert_eq!(a_slot.secondary.as_deref(), Some("Space"));
+        assert_eq!(a_slot.extra_count, 0);
+        let look_up = initial.bindings.iter().find(|b| b.output == "LookUp").unwrap();
+        assert_eq!(look_up.primary, None);
+        assert_eq!(look_up.secondary, None);
+
+        // 2. Writing PromptProfile seeds per-user file and persists PlayStation lock, then Auto.
+        let ps = write_prompt_profile_in(&state, Some(&shipped), None, "playstation").unwrap();
+        assert_eq!(ps.prompt_profile, "playstation");
+        assert!(state.join("bindings.ini").exists());
+        let on_disk = fs::read_to_string(state.join("bindings.ini")).unwrap();
+        assert!(on_disk.contains("# shipped layout"));
+        assert!(on_disk.contains("PromptProfile = playstation"));
+
+        let back_auto = write_prompt_profile_in(&state, Some(&shipped), None, "auto").unwrap();
+        assert_eq!(back_auto.prompt_profile, "auto");
+
+        // Invalid profile is rejected.
+        assert!(write_prompt_profile_in(&state, Some(&shipped), None, "switch").is_err());
+
+        // 3. Hand-edited file with 3+ tokens reports extra_count cleanly.
+        fs::write(
+            state.join("bindings.ini"),
+            "PromptProfile = pc\nA = Enter, Space, G, H\n",
+        )
+        .unwrap();
+        let extra = read_keymap_state_in(&state, Some(&shipped), None);
+        assert_eq!(extra.prompt_profile, "pc");
+        let a_extra = extra.bindings.iter().find(|b| b.output == "A").unwrap();
+        assert_eq!(a_extra.primary.as_deref(), Some("Enter"));
+        assert_eq!(a_extra.secondary.as_deref(), Some("Space"));
+        assert_eq!(a_extra.extra_count, 2);
+
+        // 4. Broken line reports exact 1-based line number and text, with empty bindings.
+        fs::write(
+            state.join("bindings.ini"),
+            "A = Enter\nNotAnAction = FooBar\nB = Esc\n",
+        )
+        .unwrap();
+        let broken = read_keymap_state_in(&state, Some(&shipped), None);
+        assert_eq!(broken.error_line, Some(2));
+        assert_eq!(broken.error_line_text.as_deref(), Some("NotAnAction = FooBar"));
+        assert!(broken.error.as_deref().unwrap_or("").contains("line 2"));
+        assert!(broken.bindings.is_empty());
+
+        // 5. Player-set LARP_MNK_BINDINGS is read-only and refuses PromptProfile writes.
+        let custom = root.join("custom.ini");
+        fs::write(&custom, "PromptProfile = xbox\nA = F\n").unwrap();
+        let ro = read_keymap_state_in(&state, Some(&shipped), Some(custom.as_os_str().to_os_string()));
+        assert!(ro.read_only);
+        assert_eq!(ro.prompt_profile, "xbox");
+        assert!(write_prompt_profile_in(&state, Some(&shipped), Some(custom.as_os_str().to_os_string()), "pc").is_err());
+        assert_eq!(fs::read_to_string(&custom).unwrap(), "PromptProfile = xbox\nA = F\n");
 
         let _ = fs::remove_dir_all(&root);
     }

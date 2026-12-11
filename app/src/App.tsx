@@ -20,6 +20,7 @@ import {
   persistTuningProfile,
   probeHostEnvironment,
   readInputMode,
+  readKeymapState,
   readLiveStallSnapshot,
   readLiveTelemetrySnapshot,
   pickTitleExe,
@@ -27,6 +28,7 @@ import {
   getRuntimeStatus,
   stopRuntime,
   writeInputMode,
+  writePromptProfile,
   type HostProbeReport,
   type InputModeState,
 } from './services/tauriBridge';
@@ -61,13 +63,20 @@ import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId
 import { hardwareChanged } from './contracts/setupSheet';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
 import { ControlsList } from './components/ControlsList';
+import { ControlsTab } from './components/ControlsTab';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
-import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
+import { IconControls, IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
+import {
+  createDefaultKeymapViewState,
+  mergeKeymapUpdate,
+  type KeymapViewState,
+  type PromptProfileValue,
+} from './contracts/controls';
 import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
 
-type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
+type NavTab = 'deck' | 'controls' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
 type DeckMode = 'compact' | 'pitwall';
 
 const shaderInventory = rawShaderInventory as ShaderInventory;
@@ -101,6 +110,7 @@ export function App() {
   const [inputModeReadOnly, setInputModeReadOnly] = useState(false);
   const [inputModePath, setInputModePath] = useState<string | null>(null);
   const [inputModeError, setInputModeError] = useState<string | null>(null);
+  const [keymapView, setKeymapView] = useState<KeymapViewState>(createDefaultKeymapViewState);
 
   const applyInputModeState = (state: InputModeState | null) => {
     if (!state) return;
@@ -108,6 +118,56 @@ export function App() {
     setInputModeReadOnly(state.read_only);
     setInputModePath(state.keymap_path || null);
     setInputModeError(state.error);
+  };
+
+  useEffect(() => {
+    if (!isLiveDesktop) return;
+    let cancelled = false;
+    const syncKeymap = () => {
+      if (document.hidden) return;
+      void readKeymapState().then((state) => {
+        if (!cancelled && state) {
+          setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        }
+      });
+    };
+    syncKeymap();
+    document.addEventListener('visibilitychange', syncKeymap);
+    window.addEventListener('focus', syncKeymap);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', syncKeymap);
+      window.removeEventListener('focus', syncKeymap);
+    };
+  }, [isLiveDesktop]);
+
+  useEffect(() => {
+    if (!isLiveDesktop || activeTab !== 'controls') return;
+    let cancelled = false;
+    void readKeymapState().then((state) => {
+      if (!cancelled && state) {
+        setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLiveDesktop, activeTab]);
+
+  const handleSelectPromptProfile = (nextProfile: PromptProfileValue) => {
+    setKeymapView((prev) => ({ ...prev, promptProfile: nextProfile, error: null, errorLine: null, errorLineText: null }));
+    if (!isLiveDesktop) return;
+    void writePromptProfile(nextProfile)
+      .then((state) => {
+        if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setKeymapView((prev) => ({ ...prev, error: message }));
+        void readKeymapState().then((state) => {
+          if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        });
+      });
   };
 
   // One-time migration of legacy input-mode values in Deck storage -> Keymap `auto`,
@@ -708,6 +768,7 @@ export function App() {
           {(
             [
               ['deck', 'Control Deck', <IconDeck key="i" />],
+              ['controls', 'Controls', <IconControls key="i" />],
               ['setup', 'Guided Setup', <IconSetup key="i" />],
               ['preflight', 'Preflight Health', <IconPreflight key="i" />],
               ['profiles', 'All Settings', <IconProfiles key="i" />],
@@ -1198,6 +1259,13 @@ export function App() {
               </div>
             </div>
           </section>
+        )}
+
+        {activeTab === 'controls' && (
+          <ControlsTab
+            keymapState={keymapView}
+            onSelectPromptProfile={handleSelectPromptProfile}
+          />
         )}
 
         {activeTab === 'setup' && (

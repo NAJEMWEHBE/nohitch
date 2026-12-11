@@ -74,3 +74,15 @@ export function IconStall({ size = 18 }: IconProps) {
     </svg>
   );
 }
+
+export function IconControls({ size = 18 }: IconProps) {
+  return (
+    <svg {...baseProps(size)}>
+      <rect x="2.5" y="6.5" width="19" height="11" />
+      <line x1="6" y1="12" x2="10" y2="12" />
+      <line x1="8" y1="10" x2="8" y2="14" />
+      <rect x="15.25" y="9.75" width="1.5" height="1.5" />
+      <rect x="17.25" y="12.25" width="1.5" height="1.5" />
+    </svg>
+  );
+}
