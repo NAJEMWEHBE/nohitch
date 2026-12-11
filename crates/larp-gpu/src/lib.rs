@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+pub mod frametime;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -52,6 +53,7 @@ pub mod bvh;
 pub mod dlss;
 /// What DLSS is fed, said in the log as evidence (`LARP_DLSS_CAPTURE_MV`).
 mod dlssevidence;
+pub mod edges;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;
