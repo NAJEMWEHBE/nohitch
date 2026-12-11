@@ -26,7 +26,8 @@
   --kd-flag-blue-wash: rgba(61, 139, 255, 0.12);
 
   /* Typography */
-  --kd-font-display: 'Archivo', 'Segoe UI', sans-serif;
+  /* Bundled locally in fonts.css; @fontsource-variable names the family 'Archivo Variable'. */
+  --kd-font-display: 'Archivo Variable', 'Archivo', 'Segoe UI', sans-serif;
   --kd-font-body: 'Barlow Semi Condensed', 'Segoe UI', sans-serif;
 
   /* Type scale (matches 04-direction-sheet.md: 96/80 hero, 32/28 titles, 44/36 metrics) */
