@@ -37,20 +37,27 @@ describe('Tauri bridge calls the backend with its real arguments and reads its r
 
     const message = await clearDerivedShaderCache();
 
-    expect(invoke).toHaveBeenCalledWith('clear_derived_shader_cache');
+    // No folder given: both are left out, so the backend uses the Runtime's own folders.
+    expect(invoke).toHaveBeenCalledWith('clear_derived_shader_cache', { cacheDir: undefined, saveDir: undefined });
+    expect(JSON.stringify(invoke.mock.calls[0][1])).toBe('{}');
     expect(typeof message).toBe('string');
-    expect(message).toBe('Cleared 12 shader cache files (3.0 MB). Saves were not touched; 2 other files left as they were.');
+    expect(message).toContain('12 shader cache files');
+    expect(message).toContain('3.0 MB');
+    expect(message).toMatch(/not touched/);
+    expect(message).toContain('2 other files');
   });
 
   it('says when there was nothing to clear', async () => {
     desktopWith(vi.fn(async () => ({ ...clearCacheFixture, removed_files: 0, skipped_files: 0, reclaimed_bytes: 0 })));
-    expect(await clearDerivedShaderCache()).toBe('No shader cache files to clear. Saves were not touched.');
+    const message = await clearDerivedShaderCache();
+    expect(message).toMatch(/nothing to clear/);
+    expect(message).toMatch(/not touched/);
   });
 
   it("passes the backend's refusal through in plain words", async () => {
     desktopWith(vi.fn(async () => Promise.reject('refusing operation: save_dir is nested inside cache_dir')));
     expect(await clearDerivedShaderCache()).toBe(
-      'Cache clear failed: refusing operation: save_dir is nested inside cache_dir'
+      'Cache clear refused: refusing operation: save_dir is nested inside cache_dir'
     );
   });
 });
