@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
+import { ControlsList } from '../src/components/ControlsList';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
 import { TelemetryOscilloscope } from '../src/components/TelemetryOscilloscope';
 import { I18nProvider } from '../src/i18n/context';
@@ -121,6 +122,18 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
     );
     expect(html).toMatch(/<canvas[^>]*dir="ltr"/);
     expect(oscilloscopeSrc).toContain("ctx.direction = 'ltr'");
+  });
+
+  it('renders ControlsList with localized Arabic labels, mouse keys, and logical RTL spacing', () => {
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, { initialLocale: 'ar', storage: null }, createElement(ControlsList))
+    );
+    expect(html).toContain('أزرار التحكم');
+    expect(html).toContain('عرض كل المفاتيح');
+    expect(html).toContain('الزناد الأيمن (إطلاق النار)');
+    expect(html).toContain('النقر الأيسر');
+    expect(html).toContain('margin-inline-end:8px');
+    expect(html).not.toContain('margin-right:');
   });
 
   it('defines locale font stacks in tokens.css and RTL/overflow rules in deck.css', () => {

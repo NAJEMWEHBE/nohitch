@@ -1097,7 +1097,7 @@ export function App() {
                 <span className="kd-label">{t('deck.vramBudgetLabel')}</span>
                 <div className="kd-metric-num" style={{ direction: dir }}>
                   <bdi dir="ltr">{(latest.vram_used_mb / 1024).toFixed(1)}</bdi>
-                  <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
+                  <span className="kd-metric-unit" style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
                     {' '}
                     {t('deck.vramBudgetUnit', { budget: (latest.vram_budget_mb / 1024).toFixed(1) })}
                   </span>
@@ -1114,7 +1114,7 @@ export function App() {
                 <span className="kd-label">{t('deck.windowsCommitBudgetLabel')}</span>
                 <div className={`kd-metric-num ${commitInfo.red ? 'is-red' : ''}`} style={{ direction: dir }}>
                   <bdi dir="ltr">{commitInfo.value}</bdi>
-                  <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
+                  <span className="kd-metric-unit" style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
                     {' '}
                     {commitInfo.foot}
                   </span>
