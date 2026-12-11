@@ -71,7 +71,10 @@ const REMEDIATION: Record<StallCategory, string> = {
 
 const UNCLASSIFIED_SUMMARY = 'Long frame with no single cause named by the Runtime.';
 
-export function adaptRuntimeTelemetry(raw: unknown): TelemetryFrame | null {
+const positivePid = (v: unknown): number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.trunc(v) : 0;
+
+export function adaptRuntimeTelemetry(raw: unknown, runtimePid?: number | null): TelemetryFrame | null {
   if (!raw || typeof raw !== 'object') return null;
   const snap = raw as Json;
   if (snap.schema !== 'nohitch.telemetry.v1') return null;
@@ -87,9 +90,11 @@ export function adaptRuntimeTelemetry(raw: unknown): TelemetryFrame | null {
   }
   const targetMs = num(snap.target_ms, 16.667);
 
+  const commitAvail = num(last.commit_avail_mib);
+  const pid = positivePid(snap.pid) || positivePid(last.pid) || positivePid(runtimePid);
   return {
     schema: 'nohitch.telemetry.v1',
-    pid: 0,
+    pid,
     timestamp_qpc_us: num(last.timestamp_us),
     cadence_hz: targetMs > 0 ? Math.round(1000 / targetMs) : 60,
     frame_index: num(last.frame),
@@ -106,7 +111,7 @@ export function adaptRuntimeTelemetry(raw: unknown): TelemetryFrame | null {
     vram_budget_mb: num(last.vram_budget_mib),
     commit_used_mb: 0,
     commit_budget_mb: 0,
-    commit_available_mb: num(last.commit_avail_mib),
+    commit_available_mb: commitAvail > 0 ? commitAvail : undefined,
     upscaler_mode: UPSCALER[String(last.upscaler)] ?? 'unknown',
     present_mode: PRESENT[String(last.present)] ?? 'unknown',
     watchdog_state: WATCHDOG[String(last.watchdog)] ?? 'healthy',
@@ -127,6 +132,7 @@ export function adaptRuntimeStall(raw: unknown): StallDiagnostic | null {
   // Only a failing HRESULT (high bit set) is a graphics error; S_OK and status codes are not.
   const hr = typeof s.hresult === 'string' ? Number.parseInt(s.hresult, 16) : Number.NaN;
   const hasGraphicsError = Number.isFinite(hr) && hr >= 0x80000000;
+  const commitAvailMb = Math.floor(num(s.commit_avail_bytes) / (1024 * 1024));
   return {
     schema: 'nohitch.stall.v1',
     incident_id: `${takenUs}-${frame}`,
@@ -141,7 +147,7 @@ export function adaptRuntimeStall(raw: unknown): StallDiagnostic | null {
     shader_queue_depth: num(s.compiles_queued) + num(s.compiles_in_flight),
     commit_used_mb: 0,
     commit_budget_mb: 0,
-    commit_available_mb: Math.floor(num(s.commit_avail_bytes) / (1024 * 1024)),
+    commit_available_mb: commitAvailMb > 0 ? commitAvailMb : undefined,
     summary: typeof s.reason === 'string' ? s.reason : UNCLASSIFIED_SUMMARY,
     remediation: REMEDIATION[kind],
   };
@@ -151,6 +157,10 @@ export function adaptRuntimeStall(raw: unknown): StallDiagnostic | null {
 export interface TelemetryEnvelope {
   connected: boolean;
   fresh: boolean;
+  stale: boolean;
+  age_ms: number | null;
+  runtime_pid?: number | null;
+  error: string | null;
   /** The Runtime's `telemetry.v1.json`, when it could be read. */
   payload: unknown;
 }
@@ -159,8 +169,131 @@ export interface TelemetryEnvelope {
 export interface StallEnvelope {
   present: boolean;
   fresh: boolean;
+  age_ms: number | null;
+  runtime_pid?: number | null;
+  error: string | null;
   /** The Runtime's `stall.v1.json`, when it could be read. */
   payload: unknown;
+}
+
+export interface TelemetryFeedRead {
+  status: 'live' | 'idle-last' | 'empty' | 'error';
+  frame: TelemetryFrame | null;
+  ageMs: number | null;
+  error: string | null;
+}
+
+export interface StallFeedRead {
+  status: 'live' | 'idle-last' | 'empty' | 'error';
+  stall: StallDiagnostic | null;
+  ageMs: number | null;
+  runtimePid?: number | null;
+  error: string | null;
+}
+
+/** Interprets a backend telemetry envelope, distinguishing live, stale last-run, empty, and error states. */
+export function interpretTelemetryEnvelope(env: unknown): TelemetryFeedRead {
+  if (!env || typeof env !== 'object') {
+    return { status: 'empty', frame: null, ageMs: null, error: null };
+  }
+  const e = env as Json;
+  const ageMs = typeof e.age_ms === 'number' && Number.isFinite(e.age_ms) ? e.age_ms : null;
+  const err = typeof e.error === 'string' && e.error.trim() ? e.error : null;
+  if (err && e.payload == null) {
+    return { status: 'error', frame: null, ageMs, error: err };
+  }
+  const runtimePid = typeof e.runtime_pid === 'number' && Number.isFinite(e.runtime_pid) ? e.runtime_pid : null;
+  const frame = adaptRuntimeTelemetry(e.payload, runtimePid);
+  if (e.connected === true && e.fresh === true && frame) {
+    return { status: 'live', frame, ageMs, error: null };
+  }
+  if (frame) {
+    return { status: 'idle-last', frame, ageMs, error: err };
+  }
+  return { status: err ? 'error' : 'empty', frame: null, ageMs, error: err };
+}
+
+/** Interprets a backend stall envelope, distinguishing live, stale last-run, empty, and error states. */
+export function interpretStallEnvelope(env: unknown): StallFeedRead {
+  if (!env || typeof env !== 'object') {
+    return { status: 'empty', stall: null, ageMs: null, runtimePid: null, error: null };
+  }
+  const e = env as Json;
+  const ageMs = typeof e.age_ms === 'number' && Number.isFinite(e.age_ms) ? e.age_ms : null;
+  const runtimePid =
+    typeof e.runtime_pid === 'number' && Number.isFinite(e.runtime_pid) && e.runtime_pid > 0
+      ? Math.trunc(e.runtime_pid)
+      : null;
+  const err = typeof e.error === 'string' && e.error.trim() ? e.error : null;
+  if (e.present !== true) {
+    return { status: err ? 'error' : 'empty', stall: null, ageMs, runtimePid: null, error: err };
+  }
+  const stall = adaptRuntimeStall(e.payload);
+  if (e.fresh === true && stall) {
+    return { status: 'live', stall, ageMs, runtimePid, error: null };
+  }
+  if (stall) {
+    return { status: 'idle-last', stall, ageMs, runtimePid, error: err };
+  }
+  return { status: err ? 'error' : 'empty', stall: null, ageMs, runtimePid: null, error: err };
+}
+
+/** Honest CPU/GPU split string: shows "—" for unreported (0) values instead of "0 ms / 0 ms". */
+export function formatCpuGpuSplit(cpuMs: number, gpuMs: number): string {
+  const cpu = Number.isFinite(cpuMs) && cpuMs > 0 ? `${cpuMs} ms` : '—';
+  const gpu = Number.isFinite(gpuMs) && gpuMs > 0 ? `${gpuMs} ms` : '—';
+  return `${cpu} / ${gpu}`;
+}
+
+/** Honest ms readout for a single metric: shows "—" when 0 or unreported. */
+export function formatMetricMs(ms: number | null | undefined, digits = 1): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return '—';
+  return `${ms.toFixed(digits)} ms`;
+}
+
+/** Honest FPS readout: shows "—" when 0 or unreported. */
+export function formatMetricFps(fps: number | null | undefined, digits = 1): string {
+  if (fps === null || fps === undefined || !Number.isFinite(fps) || fps <= 0) return '—';
+  return fps.toFixed(digits);
+}
+
+export interface VramReadout {
+  primary: string;
+  unit: string;
+  foot: string;
+  barPercent: number;
+  overTarget: boolean;
+}
+
+/** Honest VRAM readout: shows "N/A" when the Runtime reports 0 / 0 instead of "0.0 / 0.0 GiB". */
+export function formatVramReadout(
+  frame: Pick<TelemetryFrame, 'vram_used_mb' | 'vram_budget_mb'> | null | undefined
+): VramReadout {
+  if (!frame) {
+    return { primary: 'N/A', unit: '', foot: 'Waiting for Runtime telemetry', barPercent: 0, overTarget: false };
+  }
+  const used = Number.isFinite(frame.vram_used_mb) ? frame.vram_used_mb : 0;
+  const budget = Number.isFinite(frame.vram_budget_mb) ? frame.vram_budget_mb : 0;
+  if (used <= 0 && budget <= 0) {
+    return { primary: 'N/A', unit: '', foot: 'Not reported by Runtime', barPercent: 0, overTarget: false };
+  }
+  if (budget <= 0) {
+    return {
+      primary: (used / 1024).toFixed(1),
+      unit: 'GiB used',
+      foot: 'VRAM budget not reported',
+      barPercent: 0,
+      overTarget: false,
+    };
+  }
+  const pct = Math.max(0, Math.min(100, (used / budget) * 100));
+  return {
+    primary: (used / 1024).toFixed(1),
+    unit: `/ ${(budget / 1024).toFixed(1)} GiB`,
+    foot: '',
+    barPercent: pct,
+    overTarget: pct > 85,
+  };
 }
 
 /** Backend `read_live_telemetry` envelope -> frame, only when connected and fresh. */
@@ -168,7 +301,8 @@ export function unwrapTelemetryEnvelope(env: unknown): TelemetryFrame | null {
   if (!env || typeof env !== 'object') return null;
   const e = env as Json;
   if (e.connected !== true || e.fresh !== true) return null;
-  return adaptRuntimeTelemetry(e.payload);
+  const runtimePid = typeof e.runtime_pid === 'number' && Number.isFinite(e.runtime_pid) ? e.runtime_pid : null;
+  return adaptRuntimeTelemetry(e.payload, runtimePid);
 }
 
 /**

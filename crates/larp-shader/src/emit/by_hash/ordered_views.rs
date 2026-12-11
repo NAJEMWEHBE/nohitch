@@ -2,6 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // A pixel program in ten builds: the console's rasterizer-ordered views
     // (primitive-ordered pixel shading; the entries of `by_hash::CODE` for the same ten say
     // how the program enters its ordered section, and that their replacement leaves it
     // unordered). The section loads three image descriptors from the table, at 0x1e60,
