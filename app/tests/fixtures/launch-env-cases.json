@@ -13,12 +13,14 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": []
     },
     {
-      "name": "full DLSS profile with frame generation and DRED always on",
+      "name": "full DLSS profile with frame generation, DRED always on, smart pre-warm and commit reserve",
       "settings": {
         "telemetry": true,
         "pipelineWorkers": 8,
@@ -27,7 +29,9 @@
         "upscalerQuality": "quality",
         "presentMode": "frame_gen_dlss_g",
         "subrenderWorkers": 6,
-        "dredAlwaysOn": true
+        "dredAlwaysOn": true,
+        "prewarmMode": "smart",
+        "commitReserveGb": 4
       },
       "env": [
         ["NOHITCH_TELEMETRY", "1"],
@@ -38,7 +42,9 @@
         ["LARP_FRAME_GENERATION", "2x"],
         ["LARP_FRAME_GENERATOR", "dlss"],
         ["LARP_SUBRENDER_WORKERS", "6"],
-        ["LARP_D3D12_DRED", "1"]
+        ["LARP_D3D12_DRED", "1"],
+        ["LARP_PREWARM_MODE", "smart"],
+        ["LARP_COMMIT_RESERVE_GB", "4"]
       ],
       "unset": [],
       "warnings": []
@@ -62,7 +68,14 @@
         ["LARP_UPSCALER", "off"],
         ["LARP_SUBRENDER_WORKERS", "5"]
       ],
-      "unset": ["LARP_UPSCALER_SCALE", "LARP_FRAME_GENERATION", "LARP_FRAME_GENERATOR", "LARP_D3D12_DRED"],
+      "unset": [
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
+      ],
       "warnings": []
     },
     {
@@ -79,7 +92,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": []
     },
@@ -97,7 +112,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": []
     },
@@ -115,7 +132,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": []
     },
@@ -136,7 +155,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["XeSS", "Frame Generation needs DLSS or FSR"]
     },
@@ -152,7 +173,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["Ray Reconstruction"]
     },
@@ -170,7 +193,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["Frame Generation needs DLSS or FSR"]
     },
@@ -188,7 +213,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["held to 24"]
     },
@@ -206,7 +233,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["held to 1"]
     },
@@ -231,7 +260,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["Compile workers 2.5", "Target FPS 0", "Sub-render workers 4", "Upscaler quality ultra"]
     },
@@ -247,7 +278,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["Target FPS 1001", "Sub-render workers 9"]
     },
@@ -263,7 +296,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["Upscaler mode unknown", "Present mode triple_buffer"]
     },
@@ -279,7 +314,9 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["is not a whole number; LARP_PIPELINE_WORKERS not sent."]
     },
@@ -294,9 +331,147 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
       ],
       "warnings": ["Upscaler quality constructor has no Runtime scale; LARP_UPSCALER_SCALE not sent."]
+    },
+    {
+      "name": "prewarm mode smart and valid commit reserve pass through",
+      "settings": { "telemetry": true, "prewarmMode": "smart", "commitReserveGb": 6 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PREWARM_MODE", "smart"],
+        ["LARP_COMMIT_RESERVE_GB", "6"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "prewarm mode full and minimum commit reserve 1 GiB",
+      "settings": { "telemetry": true, "prewarmMode": "full", "commitReserveGb": 1 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PREWARM_MODE", "full"],
+        ["LARP_COMMIT_RESERVE_GB", "1"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "prewarm mode on_demand and maximum commit reserve 32 GiB",
+      "settings": { "telemetry": true, "prewarmMode": "on_demand", "commitReserveGb": 32 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_PREWARM_MODE", "on_demand"],
+        ["LARP_COMMIT_RESERVE_GB", "32"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED"
+      ],
+      "warnings": []
+    },
+    {
+      "name": "unknown prewarm mode is refused and unset",
+      "settings": { "telemetry": true, "prewarmMode": "turbo" },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
+      ],
+      "warnings": ["Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent."]
+    },
+    {
+      "name": "commit reserve below 1 is held to 1 GiB",
+      "settings": { "telemetry": true, "commitReserveGb": 0 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_COMMIT_RESERVE_GB", "1"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE"
+      ],
+      "warnings": ["Commit reserve 0 GiB: the Runtime takes 1 to 32 GiB, held to 1."]
+    },
+    {
+      "name": "commit reserve above 32 is held to 32 GiB",
+      "settings": { "telemetry": true, "commitReserveGb": 64 },
+      "env": [
+        ["NOHITCH_TELEMETRY", "1"],
+        ["LARP_COMMIT_RESERVE_GB", "32"]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE"
+      ],
+      "warnings": ["Commit reserve 64 GiB: the Runtime takes 1 to 32 GiB, held to 32."]
+    },
+    {
+      "name": "fractional commit reserve is not a whole number and is omitted",
+      "settings": { "telemetry": true, "commitReserveGb": 4.5 },
+      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB"
+      ],
+      "warnings": ["Commit reserve 4.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent."]
     }
   ]
 }
