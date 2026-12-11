@@ -45,7 +45,9 @@ import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
-import { markTouched, type LaunchSettingId } from './contracts/settingOrigins';
+import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
+import { hardwareChanged } from './contracts/setupSheet';
+import { AutoDetectPanel } from './components/AutoDetectPanel';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
@@ -106,6 +108,39 @@ export function App() {
       // No storage (browser preview without it): the choices still apply to this session.
     }
   }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint]);
+  // Auto-Detect: the Compact Play Detect key opens All Settings and starts a detect there.
+  const [autoDetectStart, setAutoDetectStart] = useState(false);
+  // This PC's hardware differs from the last Auto-Detect: a banner offers a review, applies nothing.
+  const [hardwareChangedNotice, setHardwareChangedNotice] = useState(false);
+  useEffect(() => {
+    if (!isTauriDesktop() || !savedChoices?.hardwareFingerprint) return;
+    let cancelled = false;
+    void probeHostEnvironment().then((report) => {
+      if (!cancelled && hardwareChanged(savedChoices.hardwareFingerprint, report)) setHardwareChangedNotice(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [savedChoices]);
+  const openAutoDetect = () => {
+    setActiveTab('profiles');
+    setAutoDetectStart(true);
+  };
+  const hardwareChangedBanner = hardwareChangedNotice ? (
+    <div className="kd-panel" role="status">
+      <div className="kd-panel-head">
+        <div>
+          <h2 className="kd-panel-title">Your hardware changed since the last Auto-Detect</h2>
+          <div className="kd-subtitle">
+            Review the recommendations for this PC. Nothing changes until you apply them.
+          </div>
+        </div>
+        <button type="button" className="kd-key" onClick={openAutoDetect}>
+          Review
+        </button>
+      </div>
+    </div>
+  ) : null;
   const [manualPaused, setManualPaused] = useState(false);
   const [hiddenPaused, setHiddenPaused] = useState(false);
   const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);
@@ -774,6 +809,8 @@ export function App() {
               </button>
             </div>
 
+            {hardwareChangedBanner}
+
             <div className="kd-hero-strip">
               <div className="kd-hero-cell">
                 <span className="kd-label">Preflight Health</span>
@@ -816,9 +853,14 @@ export function App() {
                     which the Runtime does not read.
                   </div>
                 </div>
-                <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('profiles')}>
-                  All settings
-                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="kd-key" onClick={openAutoDetect}>
+                    Detect my hardware
+                  </button>
+                  <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('profiles')}>
+                    All settings
+                  </button>
+                </div>
               </div>
               <div className="kd-panel-body" style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 16, alignItems: 'center' }}>
                 <div className="kd-detent-group">
@@ -1126,6 +1168,28 @@ export function App() {
                 </p>
               </div>
             </div>
+            {hardwareChangedBanner}
+            <AutoDetectPanel
+              current={{ profile: activeProfile, overrides: settingsOverrides }}
+              touched={touchedSettings}
+              vendor={hardwareTier}
+              autoStart={autoDetectStart}
+              detectProbe={probeHostEnvironment}
+              onDetected={(probe) => {
+                setAutoDetectStart(false);
+                if (probe) {
+                  setHardwareFingerprint(fingerprintOf(probe));
+                  setHardwareChangedNotice(false);
+                }
+              }}
+              onApply={(result) => {
+                setHardwareTier(result.vendor);
+                setActiveProfile(result.state.profile);
+                void persistTuningProfile(result.state.profile);
+                setSettingsOverrides(result.state.overrides);
+                setTouchedSettings(result.touched);
+              }}
+            />
             <ProfilesPanel
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
@@ -1145,6 +1209,7 @@ export function App() {
               }}
               onRevertStock={() => {
                 setSettingsOverrides({});
+                setTouchedSettings([]);
                 applyProfileSafely(STOCK_PROFILES[0]);
               }}
               onCacheReset={() => {
