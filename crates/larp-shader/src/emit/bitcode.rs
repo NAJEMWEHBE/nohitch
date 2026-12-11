@@ -711,6 +711,25 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    #[cfg(test)]
+    pub(crate) fn func_names(&self) -> Vec<String> {
+        self.funcs.iter().map(|f| f.name.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extracts_of_func(&self, func_name: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        for inst in &self.insts {
+            if let Op::Extract(V::Inst(src), idx) = inst.op
+                && let Op::Call(f, _) = &self.insts[src as usize].op
+                && self.funcs[*f as usize].name == func_name
+            {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
