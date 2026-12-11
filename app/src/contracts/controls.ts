@@ -58,7 +58,10 @@ const KEY_NAMES: Record<string, string> = {
   WHEELDOWN: 'Wheel down',
 };
 
-const SETTINGS = new Set(['sensitivity', 'aimsensitivity', 'nativeaim', 'menumouse', 'sprintmode']);
+const SETTINGS = new Set(['sensitivity', 'aimsensitivity', 'nativeaim', 'menumouse', 'sprintmode', 'inverty']);
+
+/** Each input by its name in lower case: the Runtime matches names in any case. */
+const INPUT_BY_LOWER = new Map(Object.keys(LABELS).map((name) => [name.toLowerCase(), name]));
 
 function onOff(value: string): boolean | null {
   const v = value.trim().toLowerCase();
@@ -74,7 +77,8 @@ export function parseLayout(text: string): Layout {
     const line = raw.split('#')[0].trim();
     const eq = line.indexOf('=');
     if (!line || eq < 0) continue;
-    const input = line.slice(0, eq).trim();
+    const named = line.slice(0, eq).trim();
+    const input = INPUT_BY_LOWER.get(named.toLowerCase()) ?? named;
     const value = line.slice(eq + 1);
     if (input.toLowerCase() === 'menumouse') {
       layout.menuMouse = onOff(value) ?? layout.menuMouse;
@@ -86,7 +90,10 @@ export function parseLayout(text: string): Layout {
       .map((k) => k.trim())
       .filter(Boolean)
       .map((k) => KEY_NAMES[k.toUpperCase()] ?? k);
-    layout.rows.push({ input, label: LABELS[input] ?? input, keys });
+    // An input given twice gets the keys of both lines (the Runtime binds them all).
+    const row = layout.rows.find((r) => r.input === input);
+    if (row) row.keys.push(...keys);
+    else layout.rows.push({ input, label: LABELS[input] ?? input, keys });
   }
   return layout;
 }

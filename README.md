@@ -43,9 +43,9 @@ Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.c
 
 ### Controls
 
-Console titles read a controller. An Xbox controller works as it is; a PlayStation controller works through `SDL3.dll` in the package. With no controller, the keyboard and mouse play as one: click the game window first, then press **Enter** to confirm (or click a menu item).
+Console titles read a controller. An Xbox controller works as it is; a PlayStation controller needs `SDL3.dll` next to `nohitch-runtime.exe` (release zips after 1.1.0 ship it; the standalone exe downloads do not). With no controller, the keyboard and mouse play as one: click the game window first, then press **Enter** to confirm (or click a menu item).
 
-The layout is `bindings.ini` next to `nohitch-runtime.exe`; the Control Deck sends it at launch (`LARP_MNK_BINDINGS`) and lists it under **Controls**. Edit the file to change a key, or delete it to turn mouse and keyboard off.
+The layout is `bindings.ini` next to `nohitch-runtime.exe` (in release zips after 1.1.0); the Control Deck sends it at launch (`LARP_MNK_BINDINGS`) and lists it under **Controls**. Edit the file to change a key, or delete it to turn mouse and keyboard off.
 
 | Controller | Keyboard and mouse |
 |---|---|

@@ -10,7 +10,8 @@ export function ControlsList() {
         <span className="kd-label" style={{ marginRight: 8 }}>
           Controls
         </span>
-        Keyboard and mouse play as an Xbox controller: click the game window first, then press Enter to confirm
+        With bindings.ini next to nohitch-runtime.exe (the release zip has it), keyboard and mouse play as an Xbox
+        controller: click the game window first, then press Enter to confirm
         {layout.menuMouse ? ' or click menu items' : ''}. Show all keys
       </summary>
       <div style={{ marginTop: 8, display: 'grid', gridTemplateColumns: 'minmax(160px, max-content) 1fr', gap: '4px 16px' }}>
@@ -22,8 +23,9 @@ export function ControlsList() {
         ))}
       </div>
       <div className="kd-subtitle" style={{ marginTop: 8 }}>
-        The mouse turns the camera in the world. An Xbox controller or a PlayStation controller works too. To change a
-        key, edit bindings.ini next to nohitch-runtime.exe.
+        The mouse turns the camera in the world. An Xbox controller works as it is; a PlayStation controller needs
+        SDL3.dll next to nohitch-runtime.exe (the release zip has it too). This list is the release's layout: edit
+        bindings.ini to change a key.
       </div>
     </details>
   );

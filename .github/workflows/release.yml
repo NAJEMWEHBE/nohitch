@@ -310,7 +310,7 @@ jobs:
             '',
             '| File | What it is |',
             '| --- | --- |',
-            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, ``SDL3.dll`` (SDL $($env:SDL3_VERSION), zlib licence in ``licenses\``; DualShock 4 and DualSense pads), DirectX 12 Agility SDK 1.620.2 (`D3D12\\`), compiled `.dxil` shader replacements, LICENSE, README, SHA256SUMS.txt |",
+            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, ``SDL3.dll`` (SDL $($env:SDL3_VERSION), zlib licence in ``licenses\``; DualShock 4 and DualSense pads), DirectX 12 Agility SDK 1.620.2 (``D3D12\``), compiled ``.dxil`` shader replacements, LICENSE, README, SHA256SUMS.txt |",
             '| `NoHitch-Control-Deck.exe` | Control Deck on its own |',
             '| `nohitch-runtime.exe` | Runtime on its own |',
             "| ``NoHitch-$v-win64.sha256.txt`` | SHA-256 of every file above |",

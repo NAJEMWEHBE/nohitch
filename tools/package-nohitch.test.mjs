@@ -78,7 +78,7 @@ function readZip(zipPath) {
 /** Temp inputs for one packager run. `sdl`: 'x64' | 'x86' | null; `sdlLicense`: 'beside' | 'explicit' | null. */
 const BINDINGS_STUB = '# test layout\nA = Enter\n';
 
-function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true } = {}) {
+function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true, bindingsText = BINDINGS_STUB } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-pkg-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const inDir = path.join(root, 'in');
@@ -99,7 +99,7 @@ function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true }
   fs.writeFileSync(path.join(shaders, 'a.dxil'), Buffer.from('DXBC fake shader', 'latin1'));
   if (bindings) {
     fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'assets', 'bindings.ini'), BINDINGS_STUB);
+    fs.writeFileSync(path.join(root, 'assets', 'bindings.ini'), bindingsText);
   }
 
   const args = [
@@ -174,6 +174,16 @@ test('packaging fails, and writes no zip, without assets/bindings.ini', { skip: 
   assert.notEqual(res.status, 0, res.all);
   assert.match(res.all, /bindings\.ini/, res.all);
   assert.ok(!fs.existsSync(inputs.zipPath), 'no zip may be written without bindings.ini');
+});
+
+test('a user profile path in the staged bindings.ini fails the hygiene check, and no zip is written', { skip: !IS_WINDOWS }, (t) => {
+  // Built here so the repo's own privacy scan does not see a profile path in this file.
+  const leak = `# notes in ${['C:', 'Users', 'someone', 'Documents', 'keys.txt'].join('/')}\n`;
+  const inputs = makeInputs(t, { bindingsText: `${leak}A = Enter\n` });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /Hygiene check failed[^\n]*bindings\.ini/, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath), 'no zip may be written with a leak in bindings.ini');
 });
 
 test('packaging fails, and writes no zip, when SDL3.dll is not given', { skip: !IS_WINDOWS }, (t) => {

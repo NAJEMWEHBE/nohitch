@@ -242,6 +242,8 @@ fn key(name: &str) -> Option<u8> {
 
 fn parse(file: &str) -> Result<Bindings, String> {
     let mut b = Bindings { buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(), sprint_mode: SprintMode::default(), aim: AimSettings::default() };
+    // A byte-order mark (Notepad's "UTF-8 with BOM") is not part of the first line.
+    let file = file.strip_prefix('\u{feff}').unwrap_or(file);
     for (i, line) in file.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -633,6 +635,15 @@ mod tests {
 
     /// The layout the release ships next to the Runtime (`assets/bindings.ini`).
     const SHIPPED: &str = include_str!("../../../../../assets/bindings.ini");
+
+    #[test]
+    fn a_layout_saved_with_a_utf8_bom_reads() {
+        // Notepad's "UTF-8 with BOM" puts U+FEFF before the first line.
+        let b = parse("\u{feff}# my layout\nA = Enter\n").unwrap();
+        assert_eq!(b.buttons.len(), 1);
+        let b = parse("\u{feff}A = Enter\n").unwrap();
+        assert_eq!(b.buttons.len(), 1);
+    }
 
     #[test]
     fn the_shipped_layout_reads() {
