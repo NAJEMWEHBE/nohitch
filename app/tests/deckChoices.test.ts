@@ -120,6 +120,10 @@ describe('the user\'s own settings survive a restart', () => {
     const html = renderToStaticMarkup(createElement(App)).replace(/<[^>]+>/g, ' ');
     expect(html).toMatch(/75\s+FPS/);
     expect(html).toContain('AMD');
+    // Compact Play's overlay picker opens on the saved overlay (detailed, bottom right, 125%).
+    expect(html).toContain('LARP_OVERLAY=detailed');
+    expect(html).toContain('LARP_OVERLAY_POS=bottom-right');
+    expect(html).toContain('LARP_OVERLAY_SCALE=125');
   });
 
   it('a saved DLSS profile restored on an AMD card is switched to FSR, like any other change', async () => {

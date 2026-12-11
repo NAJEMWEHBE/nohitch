@@ -211,6 +211,17 @@ export function buildRuntimeLaunchRequest(
   return { titleExe: titleExe.trim(), settings: launchSettingsFor(profile, telemetry, overrides, overlay) };
 }
 
+/**
+ * The Deck's launch request: the active profile, the catalog choices and the overlay, with
+ * telemetry on. App's Launch key sends exactly this.
+ */
+export function deckLaunchRequest(
+  own: { profile: TuningProfile; overrides: Record<string, string>; overlay: OverlayChoice },
+  titleExe: string
+): RuntimeLaunchRequest {
+  return buildRuntimeLaunchRequest(own.profile, titleExe, true, own.overrides, own.overlay);
+}
+
 const UPSCALER_SCALES: Record<string, string> = {
   native_aa: '1.0',
   quality: '0.6667',
