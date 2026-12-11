@@ -16,6 +16,7 @@
 pub mod dxgi_probe;
 pub mod launcher;
 pub mod nvidia_files;
+pub mod prewarm;
 
 use dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use serde::{Deserialize, Serialize};
@@ -1171,6 +1172,71 @@ async fn get_nvidia_frame_gen_files() -> Result<nvidia_files::NvidiaFilesStatus,
         .map_err(|e| format!("The download stopped ({e})."))?
 }
 
+/// The Runtime exe beside the Deck (or `NOHITCH_RUNTIME_EXE`).
+fn runtime_exe_path() -> Result<PathBuf, String> {
+    let deck_exe = std::env::current_exe().map_err(|e| format!("Cannot find the Control Deck exe: {e}"))?;
+    Ok(launcher::resolve_runtime_exe(&deck_exe, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+}
+
+/// Tauri command: how many of the shader pipelines the Runtime makes are compiled and on
+/// disk, and how far a running pre-compile is. Runs `nohitch-runtime prewarm --status-only`
+/// unless a pre-compile or a game runs (then the last counts, with a note for a game).
+#[tauri::command]
+async fn get_prewarm_status(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+) -> Result<prewarm::PrewarmStatus, String> {
+    let manager = prewarm.inner().clone();
+    if manager.is_running() {
+        return Ok(manager.snapshot());
+    }
+    if launcher.status().running {
+        return Ok(manager.snapshot_with_note(prewarm::GAME_RUNNING_NOTE));
+    }
+    let state_dir = resolve_state_dir();
+    let runtime = match runtime_exe_path() {
+        Ok(runtime) => runtime,
+        Err(message) => return Ok(manager.check_status(|| Err(message))),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.check_status(|| {
+            let cmd = prewarm::runtime_command(&runtime, &prewarm::status_args(), &state_dir)?;
+            prewarm::run_status_command(cmd, prewarm::STATUS_TIMEOUT)
+        })
+    })
+    .await
+    .map_err(|e| format!("Counting shaders stopped ({e})."))
+}
+
+/// Tauri command: starts the offline shader pre-compile (`nohitch-runtime prewarm`), with
+/// `compile_workers_cap` workers (1 to 24) and `commit_reserve_gb` GiB of commit headroom
+/// kept free (1 to 32). Refused while a game runs. One already running is left running.
+#[tauri::command]
+fn start_prewarm(
+    launcher: tauri::State<'_, launcher::Launcher>,
+    prewarm: tauri::State<'_, prewarm::PrewarmManager>,
+    compile_workers_cap: u32,
+    commit_reserve_gb: u32,
+) -> Result<prewarm::PrewarmStatus, String> {
+    // The pre-compile is the same exe a launch finds, so it is asked about first.
+    if prewarm.is_running() {
+        return Ok(prewarm.snapshot());
+    }
+    prewarm::refuse_while_game_runs(launcher.status().running)?;
+    let cmd = prewarm::runtime_command(
+        &runtime_exe_path()?,
+        &prewarm::prewarm_args(compile_workers_cap, commit_reserve_gb),
+        &resolve_state_dir(),
+    )?;
+    prewarm.start(cmd)
+}
+
+/// Tauri command: ends the shader pre-compile if it runs; what it finished is kept.
+#[tauri::command]
+fn stop_prewarm(prewarm: tauri::State<'_, prewarm::PrewarmManager>) -> prewarm::PrewarmStatus {
+    prewarm.stop()
+}
+
 /// The Deck's launcher, able to find a Runtime an earlier Deck started (the Runtime keeps
 /// running when the Deck closes): the same exe and launch log `launch_runtime` uses.
 fn deck_launcher() -> launcher::Launcher {
@@ -1187,6 +1253,7 @@ fn deck_launcher() -> launcher::Launcher {
 pub fn run() {
     tauri::Builder::default()
         .manage(deck_launcher())
+        .manage(prewarm::PrewarmManager::default())
         .invoke_handler(tauri::generate_handler![
             probe_host_environment,
             get_hardware_probe,
@@ -1201,6 +1268,9 @@ pub fn run() {
             stop_runtime,
             nvidia_frame_gen_status,
             get_nvidia_frame_gen_files,
+            get_prewarm_status,
+            start_prewarm,
+            stop_prewarm,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
