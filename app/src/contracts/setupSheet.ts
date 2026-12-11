@@ -94,7 +94,8 @@ function words(id: LaunchSettingId, value: string): string {
     case 'upscaler':
       return Object.hasOwn(UPSCALER_WORDS, value) ? UPSCALER_WORDS[value] : value;
     case 'frame-generation':
-      return value === 'on' ? 'On (DLSS 2x)' : 'Off';
+      if (value === 'dlss') return 'On (DLSS 2x)';
+      return value === 'fsr' ? 'On (FSR 2x)' : 'Off';
     case 'target-fps':
       return `${value} FPS`;
     case 'commit-reserve':
@@ -225,7 +226,7 @@ function brokenLink(rows: readonly SheetRow[], set: ReadonlySet<LaunchSettingId>
     if (!row) return '';
     return set.has(id) ? row.recValue : row.nowValue;
   };
-  if (value('frame-generation') === 'on' && !UPSCALING.has(value('upscaler'))) {
+  if (['dlss', 'fsr'].includes(value('frame-generation')) && !UPSCALING.has(value('upscaler'))) {
     if (set.has('frame-generation')) return { ticked: 'frame-generation', partner: 'upscaler' };
     if (set.has('upscaler')) return { ticked: 'upscaler', partner: 'frame-generation' };
   }
