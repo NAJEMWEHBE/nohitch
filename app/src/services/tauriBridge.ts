@@ -37,6 +37,12 @@ export interface HostProbeReport {
   cache_save_isolated: boolean;
   /** Why they are not isolated, when they are not. */
   cache_save_isolation_reason: string | null;
+  /** Parent folder of the Control Deck executable (empty if unavailable). */
+  install_dir: string;
+  /** True when the install folder is outside OneDrive, Program Files, and Windows system folders. */
+  install_dir_safe: boolean;
+  /** Plain-English warning when `install_dir_safe` is false. */
+  install_dir_warning: string | null;
   /** The graphics card and display Auto-Detect reads (DXGI). */
   adapter_name: string;
   vendor_id: number;

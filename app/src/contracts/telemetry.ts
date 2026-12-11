@@ -113,7 +113,7 @@ export interface TuningProfile {
 export interface PreflightCheck {
   id: string;
   label: string;
-  status: 'pass' | 'check' | 'blocked';
+  status: 'pass' | 'check' | 'blocked' | 'unchecked';
   detail: string;
   action?: string;
 }
