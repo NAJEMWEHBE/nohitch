@@ -709,7 +709,9 @@ impl State {
         }
         let s = self.small[&page];
         let mask = (((1u32 << n) - 1) as u16) << slot;
-        if s.used & mask != mask {
+        // Slots of the page that rest: given back already.
+        let rest = self.resting_slots.iter().filter(|&&(p, _)| p == page).fold(0, |m, &(_, r)| m | r);
+        if s.used & mask != mask || rest & mask != 0 {
             breach(format_args!(
                 "{what}: {n} slots from {address:#x}, of which some were not handed out (page {:#06x}); nothing is \
                  given back",
@@ -721,6 +723,13 @@ impl State {
         // released, and the ray-tracing structures named in them end.
         crate::pieces::released(address, (n as usize) << 12);
         crate::rt::released(address, (n as usize) << 12);
+        // Nothing live is left on the page: it goes back whole and its 64 KiB
+        // leave the count now; [`State::give`] rests it while a read writes it.
+        if s.used & !mask & !rest == 0 {
+            self.resting_slots.retain(|&(p, _)| p != page);
+            self.free_slots(t, page, s.used);
+            return;
+        }
         // Slots a storage read still writes stay handed out until it does
         // not, as a block does ([`State::give`]): the next chunk put there
         // would get the late read's bytes.
@@ -1085,12 +1094,21 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    /// The range a storage read is told to still write (start, length).
-    static BUSY: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    /// The ranges storage reads are told to still write (start, length);
+    /// each test's in its own arena, so tests running together do not meet.
+    static BUSY: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
     fn busy(at: usize, len: usize) -> bool {
-        let (b, n) = (BUSY[0].load(Relaxed), BUSY[1].load(Relaxed));
-        n != 0 && at < b + n && b < at + len
+        BUSY.lock().unwrap().iter().any(|&(b, n)| at < b + n && b < at + len)
+    }
+
+    /// A read writes `len` bytes at `at` until [`read_done`].
+    fn read_at(at: usize, len: usize) {
+        BUSY.lock().unwrap().push((at, len));
+    }
+
+    fn read_done(at: usize) {
+        BUSY.lock().unwrap().retain(|&(b, _)| b != at);
     }
 
     extern "system" fn no_lock(_: usize) {}
@@ -1129,25 +1147,60 @@ mod tests {
         let second = s.slots(&t, 1, false).unwrap();
         assert_eq!(second, first + SLOT);
         // The first chunk is let go while a read still writes into it.
-        BUSY[1].store(SLOT, Relaxed);
-        BUSY[0].store(first, Relaxed);
+        read_at(first, SLOT);
         s.unslot(&t, first, 1, "test");
         let third = s.slots(&t, 1, false).unwrap();
         assert_ne!(third, first, "a slot a read still writes was handed out");
         // Once the read is done the slot is free again.
-        BUSY[1].store(0, Relaxed);
+        read_done(first);
         assert_eq!(s.slots(&t, 1, false), Some(first));
-        // The page empties once every slot is given back: a slot that rests
-        // and is then settled takes the page back with it.
-        BUSY[0].store(second, Relaxed);
-        BUSY[1].store(SLOT, Relaxed);
+        // The page empties once every live slot is given back, a slot that
+        // rests too: the page goes back whole, its 64 KiB leave the count at
+        // that release, and it rests as a block while the read writes it.
+        read_at(second, SLOT);
         for at in [first, second, third] {
             s.unslot(&t, at, 1, "test");
         }
-        assert!(s.small.contains_key(&s.page_of(first).unwrap()));
-        BUSY[1].store(0, Relaxed);
-        s.settle_slots(&t);
-        assert!(!s.small.contains_key(&s.page_of(first).unwrap()));
+        let page = s.page_of(first).unwrap();
+        assert!(!s.small.contains_key(&page));
+        assert!(s.resting_slots.is_empty());
         assert_eq!(t.used(), 0);
+        assert_eq!(s.resting, vec![(page, 0, 1)]);
+        read_done(second);
+    }
+
+    /// A small page whose last live slot goes while a read still writes it
+    /// takes its 64 KiB from the title's count at the release, as the
+    /// title's pager does: at the budget the next map is not refused.
+    #[test]
+    fn a_page_emptied_under_a_read_leaves_the_count_at_the_release() {
+        let _ = IN_FLIGHT.set(busy);
+        let mut s = State::new(arena(16), 16);
+        let t = Locked(title());
+        let only = s.slots(&t, 1, false).unwrap();
+        assert_eq!(t.used(), PAGE as u64);
+        read_at(only, SLOT);
+        s.unslot(&t, only, 1, "test");
+        assert_eq!(t.used(), 0, "the released page is still counted");
+        // While the read writes it the page is not handed out again.
+        let next = s.slots(&t, 1, false).unwrap();
+        assert_ne!(s.page_of(next), s.page_of(only));
+        read_done(only);
+    }
+
+    /// A release of slots that already rest is refused, as one of slots
+    /// not handed out is: they are not queued twice.
+    #[test]
+    fn a_resting_slot_released_again_is_refused() {
+        let _ = IN_FLIGHT.set(busy);
+        let mut s = State::new(arena(16), 16);
+        let t = Locked(title());
+        let first = s.slots(&t, 1, false).unwrap();
+        let _second = s.slots(&t, 1, false).unwrap();
+        read_at(first, SLOT);
+        s.unslot(&t, first, 1, "test");
+        s.unslot(&t, first, 1, "test");
+        assert_eq!(s.resting_slots.len(), 1, "the second release was taken");
+        read_done(first);
     }
 }
