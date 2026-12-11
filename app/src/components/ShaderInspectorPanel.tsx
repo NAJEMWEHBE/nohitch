@@ -21,16 +21,31 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
     });
   }, [inventory.items, filter, query]);
 
+  const verifiedCount = useMemo(
+    () => inventory.items.filter((i) => i.precisionGuardStatus === 'verified').length,
+    [inventory.items]
+  );
+  const guardedCount = useMemo(
+    () => inventory.items.filter((i) => i.precisionGuardStatus === 'guarded').length,
+    [inventory.items]
+  );
+  const standardCount = useMemo(
+    () => inventory.items.filter((i) => i.precisionGuardStatus === 'standard').length,
+    [inventory.items]
+  );
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className="kd-hero-strip">
         <div className="kd-hero-cell">
-          <span className="kd-label">Replacement shaders (real base inventory)</span>
+          <span className="kd-label">Bundled shader manifest (static snapshot)</span>
           <div className="kd-hero-num-row">
             <span className="kd-hero-num">{inventory.totalShaders}</span>
             <span className="kd-hero-unit">HLSL</span>
           </div>
-          <span className="kd-metric-foot">Source base: {inventory.sourceBase}</span>
+          <span className="kd-metric-foot">
+            {verifiedCount} RGB9E5-verified · {guardedCount} guarded · {standardCount} standard · base {inventory.sourceBase}
+          </span>
         </div>
         <div className="kd-hero-cell">
           <span className="kd-label">Precision Guard qualifiers</span>
