@@ -5455,6 +5455,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         crate::queues::settled();
     }
     let was_working = working(false);
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::FenceWait);
     let zone = crate::submitzones::within(crate::submitzones::Kind::Landings);
     let waiting = std::time::Instant::now();
     let noted = crate::stall::doing(crate::stall::Doing::LineWait, why as u64);
@@ -8852,6 +8853,7 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        let _ft = crate::frametime::enter(crate::frametime::Bucket::Submission);
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -9297,6 +9299,7 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
+                        let _ft_wait = crate::frametime::enter(crate::frametime::Bucket::FenceWait);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                         // A submission the card has not finished in 5 s is
@@ -12130,6 +12133,13 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// Swap-chain buffer count: Streamline's DLSS-G proxy needs triple buffering
+/// (matching NVIDIA Streamline_Sample) so presents sent ahead do not stall
+/// behind interpolated frames.
+pub(crate) const fn swap_chain_buffer_count(streamline_active: bool) -> u32 {
+    if streamline_active { 3 } else { BUFFERS }
+}
+
 /// Whether the swap chain was made to present without waiting for the
 /// screen's refresh and with tearing allowed (the system says it can:
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
@@ -12575,6 +12585,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         self.plots.frame();
+        crate::frametime::frame_presented();
         crate::overlay::perf::frame();
         crate::overlay::hud::frame();
         crate::cardzones::frame();
@@ -12687,6 +12698,7 @@ impl Meter {
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
         crate::overlay::perf::second(busy, copy_mb);
+        crate::frametime::update_overlay_1s();
         crate::overlay::hud::second(cpu, gpu, busy, ms, draws, dropped);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
@@ -12858,6 +12870,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {heavy}",
                 making = crate::pipeline::making(),
             );
+            crate::frametime::report_5s();
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -13004,7 +13017,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(swap_chain_buffer_count(crate::streamline::active()), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -13164,6 +13177,9 @@ impl Host {
                     // gate above: nothing shown, no frame counted.
                     return None;
                 }
+                // Poll DLSS-G state after `Present` on the present thread
+                // (NVIDIA DLSS-G programming guide §13.0).
+                crate::dlssfg::after_present();
             }
             p.meter.frame(p.hwnd);
             crate::edges::present((p.width, p.height));
@@ -13215,6 +13231,7 @@ impl Host {
                 sync_interval = crate::dxgi::pick_sync_interval(host_hz, guest_hz, TEARING.load(Ordering::Relaxed)),
                 "display: the sync interval the rates call for (presents at 0, paced by the frame clock)"
             );
+            let buffers = swap_chain_buffer_count(crate::streamline::active());
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -13224,7 +13241,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -13256,6 +13273,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers,
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
@@ -14778,6 +14796,12 @@ mod present_tests {
         assert_eq!(advance_state(&state, classify_present(0, true)), Some((STATE_OCCLUDED, STATE_SHOWN)));
         assert_eq!(occluded_backoff(state.load(Ordering::Relaxed)), None);
         assert_eq!(gate_checked(&state, true, |_| unreachable!()), PresentGate::Present);
+    }
+
+    #[test]
+    fn swap_chain_uses_three_buffers_with_streamline_and_two_without() {
+        assert_eq!(swap_chain_buffer_count(true), 3);
+        assert_eq!(swap_chain_buffer_count(false), 2);
     }
 
     #[test]

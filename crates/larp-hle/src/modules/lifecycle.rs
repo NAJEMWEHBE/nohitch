@@ -354,6 +354,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Session-wide frame timeline breakdown and GPU pass summary at exit.
+    larp_gpu::frametime::log_exit_summary();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // The live telemetry's last samples written, its thread joined.

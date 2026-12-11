@@ -156,3 +156,5 @@ secrets are not matched, so read the bundle before you share it.
 | Descriptor heap | 1M (NVIDIA) / 2M (AMD, Intel) |
 | Host descriptor window | `[606783, 1000000)` |
 | `LARP_PIPELINE_WORKERS` | Three quarters of the CPU's logical threads (2 to 24); concurrent compiles: 1 per free GiB of commit above a 2 GiB reserve |
+| `LARP_SAMPLER_MIP_BIAS` | `auto` (`log2(render/output) - 1.0` floor on wrap/mirror mipmapped linear/anisotropic host samplers when DLSS/FSR upscales); accepts `auto`, `off`, or a float (`-16.0`..`15.99`) |
+| `LARP_ANISOTROPY` | `auto` (preserve title filter and anisotropy); accepts `auto` or an integer floor `2`..`16` |

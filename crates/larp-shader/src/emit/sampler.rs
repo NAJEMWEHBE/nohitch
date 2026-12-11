@@ -6,10 +6,10 @@
 //! coordinates (15, `FORCE_UNNORMALIZED`: [`unnormalized`]), reduction
 //! (29-30: 0 filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
-//! magnification and minification filters (20-21, 22-23: point, linear,
-//! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
-//! linear). Word 3: border colour (30-31: transparent black, opaque black,
-//! opaque white, custom).
+//! secondary LOD bias (14-19, signed 1.4), magnification and minification
+//! filters (20-21, 22-23: point, linear, anisotropic point, anisotropic
+//! linear), mip filter (26-27: none, point, linear). Word 3: border colour
+//! (30-31: transparent black, opaque black, opaque white, custom).
 //!
 //! Comparison is the sampling instruction's, not the sampler's: the console
 //! encodes a comparison function in every sampler (D3D's default, less or
@@ -59,10 +59,13 @@ impl StaticSampler {
         } else {
             (lod(bits(w[1], 0, 12)), lod(bits(w[1], 12, 12)))
         };
+        let primary_bias = ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0;
+        // RDNA2 SQ_IMG_SAMP_WORD2[19:14]: LOD_BIAS_SEC, 6-bit signed S1.4 fixed-point.
+        let secondary_bias = ((bits(w[2], 14, 6) << 26) as i32 >> 26) as f32 / 16.0;
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias: (primary_bias + secondary_bias).clamp(-16.0, 15.99),
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
@@ -94,6 +97,25 @@ pub fn unnormalized(w: [u32; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secondary_lod_bias_is_decoded_and_added_to_primary() {
+        // Word 2: primary LOD_BIAS = -0.5 (-128 in signed 6.8 = 0x3F80),
+        // secondary LOD_BIAS_SEC (bits 14..19, signed 1.4 / 16.0) = -1.0 (-16 = 0x30).
+        // Combined expected MipLODBias = -1.5.
+        let primary = ((-128i32) as u32) & 0x3FFF;
+        let secondary = ((-16i32) as u32) & 0x3F;
+        let w2 = primary | (secondary << 14) | (3 << 20) | (3 << 22) | (2 << 26);
+        let s = StaticSampler::from_words([4 << 9, 0x00C0_0000, w2, 0]);
+        assert!((s.mip_lod_bias - (-1.5)).abs() < 1e-4, "expected -1.5, got {}", s.mip_lod_bias);
+        assert_eq!(s.filter, 0x55);
+        assert_eq!(s.max_anisotropy, 16);
+
+        // Positive secondary bias: +0.5 (+8 in signed 1.4 = 0x08) with primary 0.0 -> +0.5.
+        let w2_pos = (8u32 << 14) | (1 << 20) | (1 << 22) | (2 << 26);
+        let s_pos = StaticSampler::from_words([0, 0x00C0_0000, w2_pos, 0]);
+        assert!((s_pos.mip_lod_bias - 0.5).abs() < 1e-4, "expected 0.5, got {}", s_pos.mip_lod_bias);
+    }
 
     #[test]
     fn word_0_bit_15_asks_for_unnormalized_coordinates() {
