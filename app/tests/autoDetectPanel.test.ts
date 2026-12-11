@@ -116,6 +116,16 @@ describe('the setup sheet', () => {
     expect(rowHtml(view({ rows, vrr: 'yes' }), 'Target FPS')).not.toContain('question first');
   });
 
+  it('a value the detected card cannot run shows why, ticked and locked', () => {
+    const amd = recommendForHost({ ...probe, adapter_name: 'Example Radeon RX 7800 XT', vendor_id: 0x1002, vendor_profile: 'amd-rdna' });
+    const current = { profile: { ...STOCK_PROFILES[1], upscalerMode: 'dlss_sr' as const }, overrides: {} };
+    const rows = buildSetupSheet(current, amd, ['upscaler'], 'nvidia-rtx');
+    const row = rowHtml(view({ rows, ticked: defaultTicks(rows) }), 'Upscaler');
+    expect(row).toContain('cannot run DLSS');
+    expect(row).toContain('aria-checked="true"');
+    expect(row).toMatch(/role="switch"[^>]*disabled=""/);
+  });
+
   it('lists the advice the Runtime cannot take yet, apart from the sheet', () => {
     const html = view();
     expect(html).toContain('Not sent yet');

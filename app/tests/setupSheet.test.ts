@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { recommendForHost, type AutoDetectProbe, type AutoDetectResult } from '../src/contracts/autoDetect';
 import { launchSettingsFor, planRuntimeEnv } from '../src/contracts/launch';
-import { LAUNCH_SETTING_IDS, hardwareFingerprint, type LaunchSettingId, type SettingsState } from '../src/contracts/settingOrigins';
+import { LAUNCH_SETTING_IDS, hardwareFingerprint, launchValue, type LaunchSettingId, type SettingsState } from '../src/contracts/settingOrigins';
 import {
   applyTicked,
   buildSetupSheet,
   defaultTicks,
   hardwareChanged,
   normalizeTicks,
+  reconcileTicks,
   toggleTick,
 } from '../src/contracts/setupSheet';
 import { STOCK_PROFILES, clampProfileForHardware, type HardwareVendor } from '../src/contracts/telemetry';
@@ -160,6 +161,63 @@ describe('frame generation and the upscaler tick together', () => {
   });
 });
 
+describe('a hand-set value is never pulled in, and a value the detected GPU cannot run is shown, not hidden', () => {
+  it('frame generation does not tick a hand-set upscaler: it stays off instead', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
+    const rows = buildSetupSheet(current({ upscalerMode: 'native', presentMode: 'vsync' }), rec, ['upscaler']);
+    const ticks = defaultTicks(rows);
+    expect(ticks).not.toContain('upscaler');
+    expect(ticks).not.toContain('frame-generation');
+  });
+
+  it('a DLSS value on a detected AMD card is a forced row: ticked, locked, counted and no longer hand-set', () => {
+    const amd = recommendForHost(PROBES.amd);
+    const start = current({ upscalerMode: 'dlss_sr', presentMode: 'vsync' });
+    const rows = buildSetupSheet(start, amd, ['upscaler'], 'nvidia-rtx');
+    const up = rows.find((r) => r.id === 'upscaler')!;
+    expect(up.forced).toMatch(/AMD/);
+    expect(defaultTicks(rows)).toContain('upscaler');
+    expect(toggleTick(rows, defaultTicks(rows), 'upscaler')).toContain('upscaler');
+    const out = applyTicked(start, amd, ['target-fps'], ['upscaler'], 'nvidia-rtx');
+    expect(out.state.profile.upscalerMode).toBe('fsr');
+    expect(out.applied).toContain('upscaler');
+    expect(out.touched).not.toContain('upscaler');
+    expect(out.summary).toMatch(new RegExp(`Applied ${out.applied.length} of 7`));
+  });
+
+  it('the same vendor, or a vendor detection could not confirm, forces nothing', () => {
+    const start = current({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
+    for (const r of buildSetupSheet(start, recommendForHost(PROBES.rtx40), [], 'nvidia-rtx')) expect(r.forced).toBeNull();
+    for (const r of buildSetupSheet(start, recommendForHost(PROBES.none), [], 'nvidia-rtx')) expect(r.forced).toBeNull();
+  });
+});
+
+describe('ticks stay true while settings change under an open sheet', () => {
+  it('a row the user sets by hand while the sheet is open is unticked; a row that now matches drops out', () => {
+    const rec = fakeRec({ targetFps: 141, compileWorkersCap: 12, upscalerMode: 'native', presentMode: 'vsync' });
+    const before = buildSetupSheet(current({ targetFps: 60, compileWorkersCap: 2, upscalerMode: 'native', presentMode: 'vsync' }), rec, []);
+    const ticked = defaultTicks(before);
+    expect(ticked).toEqual(expect.arrayContaining(['target-fps', 'compile-workers']));
+    // In All Settings the user types 90 FPS (hand-set) and sets compile workers to 12 (now matches).
+    const after = buildSetupSheet(current({ targetFps: 90, compileWorkersCap: 12, upscalerMode: 'native', presentMode: 'vsync' }), rec, ['target-fps', 'compile-workers']);
+    const next = reconcileTicks(after, ticked, [], ['target-fps', 'compile-workers']);
+    expect(next).not.toContain('target-fps');
+    expect(next).not.toContain('compile-workers');
+  });
+
+  it('keeps frame generation and the upscaler whole after reconciling', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
+    const start = current({ upscalerMode: 'native', presentMode: 'vsync' });
+    const ticked = defaultTicks(buildSetupSheet(start, rec, []));
+    expect(ticked).toEqual(expect.arrayContaining(['upscaler', 'frame-generation']));
+    // The user hand-sets the upscaler while the sheet is open: frame generation cannot go on alone.
+    const after = buildSetupSheet(start, rec, ['upscaler']);
+    const next = reconcileTicks(after, ticked, [], ['upscaler']);
+    expect(next).not.toContain('upscaler');
+    expect(next).not.toContain('frame-generation');
+  });
+});
+
 describe('every tick combination gives a setup the Runtime takes whole', () => {
   const ids = LAUNCH_SETTING_IDS;
   const starts: Array<[string, SettingsState, HardwareVendor]> = [
@@ -171,12 +229,19 @@ describe('every tick combination gives a setup the Runtime takes whole', () => {
     for (const [startName, start, vendor] of starts) {
       it(`${probeName} from ${startName}`, () => {
         const rec = recommendForHost(p);
-        const rows = buildSetupSheet(start, rec, []);
+        const rows = buildSetupSheet(start, rec, [], vendor);
         for (let mask = 0; mask < 1 << ids.length; mask++) {
           const picked: LaunchSettingId[] = ids.filter((_, i) => mask & (1 << i));
           const ticked = normalizeTicks(rows, picked);
           const out = applyTicked(start, rec, ticked, [], vendor);
           const tag = `${probeName}/${startName}/${picked.join(',')}`;
+          // Nothing changes that the sheet did not show as ticked (by the user, or forced).
+          for (const id of ids) {
+            if (launchValue(id, start) !== launchValue(id, out.state)) {
+              expect(ticked, `${tag}: ${id} changed unticked`).toContain(id);
+              expect(out.applied, `${tag}: ${id} changed but not counted`).toContain(id);
+            }
+          }
           expect(clampProfileForHardware(out.state.profile, out.vendor), tag).toEqual(out.state.profile);
           const plan = planRuntimeEnv(launchSettingsFor(out.state.profile, true, out.state.overrides));
           expect(plan.warnings, tag).toEqual([]);

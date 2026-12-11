@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   recommendForHost,
   type AutoDetectBias,
@@ -10,6 +10,7 @@ import {
   applyTicked,
   buildSetupSheet,
   defaultTicks,
+  reconcileTicks,
   toggleTick,
   type ApplyResult,
   type SheetRow,
@@ -113,6 +114,11 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                         You set this
                       </div>
                     )}
+                    {row.forced && (
+                      <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--kd-text-hi)', marginTop: 2 }}>
+                        {row.forced}
+                      </div>
+                    )}
                   </td>
                   <td style={{ fontWeight: 600 }}>
                     {row.recommended}
@@ -152,6 +158,8 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                         aria-checked={on}
                         aria-label={`Use the recommended ${row.label}`}
                         className={`kd-rocker ${on ? 'is-on' : ''}`}
+                        disabled={row.forced !== null}
+                        title={row.forced ?? undefined}
                         onClick={() => p.onToggle(row.id)}
                       >
                         <span className="kd-rocker-block" />
@@ -217,9 +225,17 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
 
   const rec = useMemo(() => recommendForHost(probe, { bias, vrr }), [probe, bias, vrr]);
   const rows = useMemo(
-    () => buildSetupSheet(props.current, rec, props.touched),
-    [props.current, rec, props.touched]
+    () => buildSetupSheet(props.current, rec, props.touched, props.vendor),
+    [props.current, rec, props.touched, props.vendor]
   );
+
+  // Settings changed in All Settings while the sheet is open: untick what the user just set by
+  // hand and what now matches, so the ticks never apply over a fresh hand-set value.
+  const seenTouched = useRef<readonly LaunchSettingId[]>(props.touched);
+  useEffect(() => {
+    if (phase === 'sheet') setTicked((t) => reconcileTicks(rows, t, seenTouched.current, props.touched));
+    seenTouched.current = props.touched;
+  }, [rows, phase]);
 
   const detect = async () => {
     setPhase('detecting');
@@ -228,7 +244,11 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     setProbe(found);
     props.onDetected(found);
     const next = recommendForHost(found, { bias, vrr });
-    setTicked(defaultTicks(buildSetupSheet(props.current, next, props.touched), { vrrAnswered: vrr !== 'unsure' }));
+    setTicked(
+      defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+        vrrAnswered: vrr !== 'unsure',
+      })
+    );
     setPhase('sheet');
   };
 
@@ -244,7 +264,9 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     setVrr(nextVrr);
     const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr });
     setTicked(
-      defaultTicks(buildSetupSheet(props.current, next, props.touched), { vrrAnswered: nextVrr !== 'unsure' })
+      defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+        vrrAnswered: nextVrr !== 'unsure',
+      })
     );
   };
 
@@ -278,7 +300,13 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
               onBias={(b) => reaim(b, vrr)}
               onVrr={(v) => reaim(bias, v)}
               onApply={() => {
-                const result = applyTicked(props.current, rec, ticked, props.touched, props.vendor);
+                const result = applyTicked(
+                  props.current,
+                  rec,
+                  reconcileTicks(rows, ticked, props.touched, props.touched),
+                  props.touched,
+                  props.vendor
+                );
                 props.onApply(result);
                 setResultLine(result.summary);
                 setPhase('idle');

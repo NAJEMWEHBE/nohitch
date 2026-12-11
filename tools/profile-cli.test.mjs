@@ -683,6 +683,13 @@ test("Deck schema: hardware clamps on a Deck profile use Deck values (AMD -> fsr
   const nvidia = clampDeckProfileForHardware({ ...DECK_FIXTURE_120 }, { vendor: "nvidia", vramGb: 24 });
   assert.equal(nvidia.clamped, false);
   assert.deepEqual(nvidia.profile, { ...DECK_FIXTURE_120 });
+
+  // The Deck and the Runtime take a target of 1-1000 FPS: a low cap the user chose stays.
+  const low = clampDeckProfileForHardware({ ...DECK_FIXTURE_120, targetFps: 24, targetFrameMs: 41.67 }, { vendor: "nvidia", vramGb: 24 });
+  assert.equal(low.profile.targetFps, 24);
+  assert.equal(low.clamped, false);
+  const zero = clampDeckProfileForHardware({ ...DECK_FIXTURE_120, targetFps: 0.4 }, { vendor: "nvidia", vramGb: 24 });
+  assert.equal(zero.profile.targetFps, 1);
 });
 
 test("Deck schema: profile-cli field list and allowed values match TuningProfile in app/src/contracts/telemetry.ts", async () => {

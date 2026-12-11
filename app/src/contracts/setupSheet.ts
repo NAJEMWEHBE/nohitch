@@ -55,9 +55,34 @@ export interface SheetRow {
   same: boolean;
   /** The user set this value by hand: it starts unticked. */
   userSet: boolean;
+  /**
+   * Why this row must change: the current value cannot run on the detected graphics card, so
+   * Apply replaces it whether ticked or not. The row is shown ticked and locked. Null otherwise.
+   */
+  forced: string | null;
   /** Comparable values (launchValue), used to keep dependent ticks together. */
   nowValue: string;
   recValue: string;
+}
+
+const VENDOR_WORDS: Record<HardwareVendor, string> = {
+  'nvidia-rtx': 'NVIDIA RTX',
+  'amd-rdna': 'AMD',
+  'intel-arc': 'Intel',
+};
+
+/** The vendor Apply clamps to: the detected one, or the current one when detection could not tell. */
+function applyVendorFor(rec: AutoDetectResult, currentVendor: HardwareVendor): HardwareVendor {
+  return rec.vendor === 'unknown' ? currentVendor : rec.vendor;
+}
+
+/** The rows whose current value the detected graphics card cannot run (Apply would change them anyway). */
+function forcedIds(current: SettingsState, rec: AutoDetectResult, currentVendor: HardwareVendor): LaunchSettingId[] {
+  const clamped: SettingsState = {
+    profile: clampProfileForHardware(current.profile, applyVendorFor(rec, currentVendor)),
+    overrides: current.overrides,
+  };
+  return LAUNCH_SETTING_IDS.filter((id) => launchValue(id, clamped) !== launchValue(id, current));
 }
 
 function words(id: LaunchSettingId, value: string): string {
@@ -80,16 +105,26 @@ export function recommendedState(rec: AutoDetectResult): SettingsState {
   return { profile: rec.profile, overrides: { ...rec.overrides } };
 }
 
+/**
+ * One row per launch setting. Pass the vendor the Deck is set to (`currentVendor`) so rows the
+ * detected card cannot run are marked forced; without it no row is forced.
+ */
 export function buildSetupSheet(
   current: SettingsState,
   rec: AutoDetectResult,
-  touched: readonly LaunchSettingId[]
+  touched: readonly LaunchSettingId[],
+  currentVendor?: HardwareVendor
 ): SheetRow[] {
   const target = recommendedState(rec);
+  const forced = currentVendor ? forcedIds(current, rec, currentVendor) : [];
+  const vendorWords = currentVendor ? VENDOR_WORDS[applyVendorFor(rec, currentVendor)] : '';
   return LAUNCH_SETTING_IDS.map((id) => {
     const nowValue = launchValue(id, current);
     const recValue = launchValue(id, target);
     return {
+      forced: forced.includes(id)
+        ? `This ${vendorWords} card cannot run ${words(id, nowValue)}, so Apply changes it either way.`
+        : null,
       id,
       label: SETTING_LABELS[id],
       now: words(id, nowValue),
@@ -113,10 +148,51 @@ export function defaultTicks(
   rows: readonly SheetRow[],
   { vrrAnswered = true }: { vrrAnswered?: boolean } = {}
 ): LaunchSettingId[] {
-  return normalizeTicks(
-    rows,
+  const set = new Set(
     rows.filter((r) => !r.same && !r.userSet && (vrrAnswered || r.id !== 'target-fps')).map((r) => r.id)
   );
+  return normalizeTicks(rows, [...dropLonePairMember(rows, set)]);
+}
+
+/**
+ * Frame generation and the upscaler must change together. When the ticks hold one of the pair
+ * but not the other (the other was set by hand), the ticked one is dropped, rather than ticking
+ * the hand-set value. A forced row is never dropped.
+ */
+function dropLonePairMember(rows: readonly SheetRow[], ticked: Iterable<LaunchSettingId>): Set<LaunchSettingId> {
+  const set = new Set(ticked);
+  if (!frameGenWithoutUpscaler(rows, withForced(rows, set))) return set;
+  const pair: Array<[LaunchSettingId, LaunchSettingId]> = [
+    ['frame-generation', 'upscaler'],
+    ['upscaler', 'frame-generation'],
+  ];
+  for (const [id, partner] of pair) {
+    const forced = rows.some((r) => r.id === id && r.forced);
+    if (set.has(id) && !set.has(partner) && !forced) set.delete(id);
+  }
+  return set;
+}
+
+/**
+ * Keeps the ticks true when settings change while the sheet is open: a row the user has just
+ * set by hand is unticked, a row that now matches drops out, and the pair stays whole.
+ */
+export function reconcileTicks(
+  rows: readonly SheetRow[],
+  ticked: readonly LaunchSettingId[],
+  prevTouched: readonly LaunchSettingId[],
+  touched: readonly LaunchSettingId[]
+): LaunchSettingId[] {
+  const fresh = touched.filter((id) => !prevTouched.includes(id));
+  const kept = ticked.filter((id) => !fresh.includes(id) && rows.some((r) => r.id === id && !r.same));
+  return normalizeTicks(rows, [...dropLonePairMember(rows, kept)]);
+}
+
+/** The ticks plus every forced row: a forced row is always ticked. */
+function withForced(rows: readonly SheetRow[], ticked: Iterable<LaunchSettingId>): Set<LaunchSettingId> {
+  const set = new Set(ticked);
+  for (const r of rows) if (r.forced) set.add(r.id);
+  return set;
 }
 
 const UPSCALING = new Set(['dlss_sr', 'fsr']);
@@ -137,25 +213,27 @@ function frameGenWithoutUpscaler(rows: readonly SheetRow[], ticked: ReadonlySet<
  * frame generation off).
  */
 export function normalizeTicks(rows: readonly SheetRow[], ticked: readonly LaunchSettingId[]): LaunchSettingId[] {
-  const set = new Set(ticked);
+  const set = withForced(rows, ticked);
   if (frameGenWithoutUpscaler(rows, set)) {
     set.add(set.has('frame-generation') ? 'upscaler' : 'frame-generation');
   }
   return LAUNCH_SETTING_IDS.filter((id) => set.has(id));
 }
 
-/** Ticks or unticks one row, keeping frame generation and the upscaler together. */
+/** Ticks or unticks one row, keeping frame generation and the upscaler together. A forced row stays ticked. */
 export function toggleTick(
   rows: readonly SheetRow[],
   ticked: readonly LaunchSettingId[],
   id: LaunchSettingId
 ): LaunchSettingId[] {
   if (!ticked.includes(id)) return normalizeTicks(rows, [...ticked, id]);
+  if (rows.find((r) => r.id === id)?.forced) return normalizeTicks(rows, ticked);
   const set = new Set(ticked.filter((t) => t !== id));
   if (frameGenWithoutUpscaler(rows, set)) {
     set.delete(id === 'upscaler' ? 'frame-generation' : 'upscaler');
   }
-  return LAUNCH_SETTING_IDS.filter((t) => set.has(t));
+  // A partner that is forced cannot go: normalizing then puts this row back.
+  return normalizeTicks(rows, [...set]);
 }
 
 export interface ApplyResult {
@@ -177,13 +255,12 @@ export function applyTicked(
   touched: readonly LaunchSettingId[],
   currentVendor: HardwareVendor
 ): ApplyResult {
-  const target = recommendedState(rec);
-  const applied = LAUNCH_SETTING_IDS.filter(
-    (id) => ticked.includes(id) && launchValue(id, current) !== launchValue(id, target)
-  );
+  // A row the detected card cannot run changes whether ticked or not, so it takes the
+  // recommended value (the one the sheet showed) rather than whatever the clamp leaves.
+  const take = new Set([...ticked, ...forcedIds(current, rec, currentVendor)]);
   let profile = { ...current.profile };
   const overrides = { ...current.overrides };
-  for (const id of applied) {
+  for (const id of LAUNCH_SETTING_IDS.filter((t) => take.has(t))) {
     switch (id) {
       case 'upscaler':
         profile.upscalerMode = rec.profile.upscalerMode;
@@ -209,11 +286,16 @@ export function applyTicked(
         break;
     }
   }
-  if (applied.length > 0) {
-    profile = { ...profile, id: rec.profile.id, name: rec.profile.name };
-  }
-  const vendor: HardwareVendor = rec.vendor === 'unknown' ? currentVendor : rec.vendor;
+  const vendor = applyVendorFor(rec, currentVendor);
   profile = clampProfileForHardware(profile, vendor);
+  // Every value that differs from before counts as applied, ticked or forced.
+  const applied = LAUNCH_SETTING_IDS.filter(
+    (id) => launchValue(id, current) !== launchValue(id, { profile, overrides })
+  );
+  if (applied.length > 0) {
+    // Clamped again so the description matches the new name.
+    profile = clampProfileForHardware({ ...profile, id: rec.profile.id, name: rec.profile.name }, vendor);
+  }
   const state = { profile, overrides };
 
   let summary = 'Nothing applied. Your settings are unchanged.';

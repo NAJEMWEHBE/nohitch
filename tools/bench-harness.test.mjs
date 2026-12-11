@@ -701,6 +701,14 @@ test('15. Comparing two Runtime snapshots gates on the Runtime\'s own 1% and 0.1
     assert.match(low1.detail, /Runtime/);
     assert.equal(badRep.gates.find((g) => g.id === 'low01Fps').passed, false);
 
+    // The scorecard shows the same lows the gate judged, next to the delta it computed.
+    const md = formatMarkdownScorecard(badRep);
+    const row1 = md.split('\n').find((l) => l.startsWith('| 1% Low FPS'));
+    const row01 = md.split('\n').find((l) => l.startsWith('| 0.1% Low FPS'));
+    assert.match(row1, /Runtime/);
+    assert.match(row1, /\| 58(\.0+)? FPS \| 19(\.0+)? FPS \|/);
+    assert.match(row01, /\| 55(\.0+)? FPS \| 6(\.0+)? FPS \|/);
+
     const ok = runHarnessCli(['--baseline', base, '--candidate', same]);
     assert.equal(ok.status, 0, ok.stderr);
   } finally {
