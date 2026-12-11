@@ -2295,11 +2295,11 @@ mod tests {
         let cs = super::super::shader("compute", b"pre-skip-cs");
 
         let gfx = Pending::new(vec![vs.clone()], None);
-        let before = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+        let before = super::super::blobs::PASSED_OVER.load(Ordering::Relaxed);
         assert!(pre_skip_warm_pending(&gfx, |_| true));
         assert!(gfx.warmed.load(Ordering::Relaxed));
         assert_eq!(gfx.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
-        let after_first = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+        let after_first = super::super::blobs::PASSED_OVER.load(Ordering::Relaxed);
         assert!(after_first > before);
         // Second call on already-warmed pipeline returns true without calling has_warm or double-counting.
         assert!(pre_skip_warm_pending(&gfx, |_| panic!("must not re-query warm index once warmed")));
