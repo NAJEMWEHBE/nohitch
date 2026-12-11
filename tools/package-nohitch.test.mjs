@@ -168,6 +168,17 @@ test('bindings.ini (mouse and keyboard layout) ships beside nohitch-runtime.exe,
   assert.match(sums, new RegExp(`^${sha256(Buffer.from(BINDINGS_STUB))}  bindings\\.ini$`, 'm'), sums);
 });
 
+// CI's steps run in PowerShell 7, and Windows PowerShell 5.1 started from it
+// inherits its module path, so 5.1 cannot load the commands its Utility
+// module defines in script (CI failed: "The term 'Get-FileHash' is not
+// recognized"). The packager uses .NET for those jobs instead.
+test('the packager calls no command Windows PowerShell loads from a script module', () => {
+  const text = fs.readFileSync(SCRIPT_PATH, 'utf8');
+  for (const cmd of ['Get-FileHash', 'New-TemporaryFile', 'New-Guid', 'Format-Hex', 'Import-PowerShellDataFile', 'Compress-Archive', 'Expand-Archive']) {
+    assert.ok(!new RegExp(`\\b${cmd}\\b`, 'i').test(text), `package-nohitch.ps1 calls ${cmd}`);
+  }
+});
+
 test('packaging fails, and writes no zip, without assets/bindings.ini', { skip: !IS_WINDOWS }, (t) => {
   const inputs = makeInputs(t, { bindings: false });
   const res = runPackager(inputs.args);
