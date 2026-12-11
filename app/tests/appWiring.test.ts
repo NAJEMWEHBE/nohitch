@@ -31,6 +31,7 @@ const hooks = vi.hoisted(() => ({
 
 vi.mock('react', async (importOriginal) => {
   const React = await importOriginal<typeof import('react')>();
+  const contextDefaults = new WeakMap<object, unknown>();
   const slot = (init: () => unknown) => {
     const k = hooks.next++;
     if (!hooks.slots[k]) hooks.slots[k] = { v: init() };
@@ -38,6 +39,13 @@ vi.mock('react', async (importOriginal) => {
   };
   return {
     ...React,
+    createContext: <T,>(defaultValue: T) => {
+      const ctx = React.createContext(defaultValue);
+      contextDefaults.set(ctx as unknown as object, defaultValue);
+      return ctx;
+    },
+    useContext: <T,>(ctx: import('react').Context<T>): T =>
+      contextDefaults.get(ctx as unknown as object) as T,
     useState: (init: unknown) => {
       const s = slot(() => (typeof init === 'function' ? (init as () => unknown)() : init));
       const set = (next: unknown) => {

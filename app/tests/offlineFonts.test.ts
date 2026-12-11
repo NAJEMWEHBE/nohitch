@@ -32,10 +32,12 @@ describe('offline fonts', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('bundles both font families locally', () => {
+  it('bundles all four font families locally with OFL-1.1 notices', () => {
     expect(mainTsx).toMatch(/import\s+'\.\/styles\/fonts\.css'/);
     expect(fontsCss).toMatch(/@fontsource-variable\/archivo/);
     expect(fontsCss).toMatch(/@fontsource\/barlow-semi-condensed/);
+    expect(fontsCss).toMatch(/@fontsource\/ibm-plex-sans-arabic/);
+    expect(fontsCss).toMatch(/@fontsource\/ibm-plex-sans\/cyrillic-/);
     expect(fontsCss).toMatch(/OFL-1\.1/);
   });
 });

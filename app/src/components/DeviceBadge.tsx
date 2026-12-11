@@ -1,18 +1,21 @@
-import { DEVICE_BADGE_TEXT, type DeviceBadgeView } from '../contracts/inputDevice';
+import type { DeviceBadgeView } from '../contracts/inputDevice';
+import { defaultTranslate } from '../i18n/formatters';
 
 /**
  * The compact live device badge on the main Deck (in place of the old read-only Controls
  * list). With `onOpenControls` it is a button that opens the Controls tab.
  */
 export function DeviceBadge({ badge, onOpenControls }: { badge: DeviceBadgeView; onOpenControls?: () => void }) {
+  const prefixLabel = badge.label ?? defaultTranslate('deviceBadge.label');
+  const ariaLabel = badge.openControlsAria ?? defaultTranslate('deviceBadge.openControlsAria', { device: badge.text });
   const face = (
     <>
-      <span className="kd-label" style={{ marginRight: 8 }}>
-        Input device
+      <span className="kd-label" style={{ marginInlineEnd: 8 }}>
+        {prefixLabel}
       </span>
       <span style={{ color: 'var(--kd-text-hi)', fontWeight: 600 }}>{badge.text}</span>
       {badge.detail ? (
-        <span className="kd-subtitle" style={{ marginLeft: 8 }}>
+        <span className="kd-subtitle" style={{ marginInlineStart: 8 }}>
           {badge.detail}
         </span>
       ) : null}
@@ -24,8 +27,8 @@ export function DeviceBadge({ badge, onOpenControls }: { badge: DeviceBadgeView;
         <button
           type="button"
           className="kd-key is-muted"
-          style={{ alignSelf: 'flex-start', textAlign: 'left' }}
-          aria-label={`Input device: ${badge.text}. ${DEVICE_BADGE_TEXT.openControls}`}
+          style={{ alignSelf: 'flex-start', textAlign: 'start' }}
+          aria-label={ariaLabel}
           onClick={onOpenControls}
         >
           {face}

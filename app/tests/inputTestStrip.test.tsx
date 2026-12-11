@@ -211,9 +211,9 @@ describe('Live test strip: paused, hints, and Arabic', () => {
     );
     const html = renderTab(view, { locale: 'ar' }, { promptProfile: 'playstation' });
     const s = strip(html);
-    expect(s).toContain('aria-label="بلايستيشن علامة X"');
+    expect(s).toContain('aria-label="بلايستيشن علامة \u2066X\u2069"');
     expect(s).toContain('aria-label="بلايستيشن الدائرة"');
-    expect(s).toContain('<span class="kd-controls-test-name">علامة X</span>');
+    expect(s).toContain('<span class="kd-controls-test-name">علامة \u2066X\u2069</span>');
     expect(s).toContain('<span class="kd-controls-test-name">الدائرة</span>');
     expect(s).not.toContain('>Cross<');
     expect(s).not.toContain('>Circle<');
