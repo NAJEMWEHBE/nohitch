@@ -24,6 +24,8 @@ const custom: DeckChoices = {
     subrenderWorkers: 7,
   },
   overrides: { 'upscaler-quality': 'Balanced', 'dred-mode': 'Always On (Diag)' },
+  touched: ['target-fps'],
+  hardwareFingerprint: 'example-gpu|4318|24|16|144|32',
 };
 
 function memoryStorage(seed: Record<string, string> = {}) {
