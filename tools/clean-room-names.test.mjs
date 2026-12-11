@@ -84,8 +84,10 @@ export const PROGRAM_SHAPE =
 // The title executable's addresses (image base 0x140000000): 0x14..., zero-padded 0x000000014...,
 // underscored hex forms, bare 9-hex-digit 14... containing a hex letter, and sub_14....
 // Shorter offsets (0x14c, 0x1400), 16-hex-digit shader/FNV hashes, and 9-digit decimals do not.
+// The default x64 image base itself (0x140000000, any padding or underscores) is a generic PE
+// constant every 64-bit Windows program shares, not one of the title's addresses.
 export const ADDRESS_SHAPE =
-  /(?<![A-Za-z0-9_])(?:0[xX](?:0+_?)*1_?4(?:_?[0-9A-Fa-f]){7}|sub_14[0-9A-Fa-f]{7}|(?=[0-9A-Fa-f]{9}(?![0-9A-Fa-f_]))14(?=[0-9]*[A-Fa-f])[0-9A-Fa-f]{7})(?![0-9A-Fa-f_])/;
+  /(?<![A-Za-z0-9_])(?:0[xX](?!(?:0+_?)*1_?4(?:_?0){7}(?![0-9A-Fa-f_]))(?:0+_?)*1_?4(?:_?[0-9A-Fa-f]){7}|sub_14[0-9A-Fa-f]{7}|(?=[0-9A-Fa-f]{9}(?![0-9A-Fa-f_]))14(?=[0-9]*[A-Fa-f])[0-9A-Fa-f]{7})(?![0-9A-Fa-f_])/;
 
 // Reconstructed render-pass function names ending in `_q`. Removed non-`_q` pass names are
 // covered by `DENIED` (case-insensitive), so ordinary snake_case (`pass_state_left`,
@@ -280,6 +282,12 @@ test('known-bad and must-pass controls: case-insensitive deny list, narrowed sha
   assert.ok(!ADDRESS_SHAPE.test('0x140000000000abcd'));
   assert.ok(!ADDRESS_SHAPE.test('0x0a0b_c0d0_e014_f00d'));
   assert.ok(!ADDRESS_SHAPE.test('140000000'));
+  // The default x64 image base is a generic PE constant, not a title address.
+  assert.ok(!ADDRESS_SHAPE.test('image_base: 0x1_4000_0000,'));
+  assert.ok(!ADDRESS_SHAPE.test('const BASE: u64 = 0x140000000;'));
+  assert.ok(!ADDRESS_SHAPE.test('0x0000000140000000'));
+  assert.ok(ADDRESS_SHAPE.test('0x140000010'));
+  assert.ok(ADDRESS_SHAPE.test('0x1_4000_0001'));
 
   // PASS_SHAPE: matches reconstructed `pass_*_q`, ignores ordinary snake_case.
   assert.ok(PASS_SHAPE.test('// (pass_made_up_q dispatches it)'));

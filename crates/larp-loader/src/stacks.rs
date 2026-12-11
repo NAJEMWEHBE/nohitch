@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
@@ -27,19 +27,33 @@ pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("LARP_STACKS") else {
         return;
     };
-    let mut times: Vec<f64> = list
-        .split(',')
-        .filter_map(|t| t.trim().parse().ok())
-        .collect();
-    times.sort_by(f64::total_cmp);
+    let times = delays(&list);
     let start = std::time::Instant::now();
     std::thread::spawn(move || {
-        for t in times {
-            let at = std::time::Duration::from_secs_f64(t.max(0.0));
+        for at in times {
             std::thread::sleep(at.saturating_sub(start.elapsed()));
             dump_stacks();
         }
     });
+}
+
+/// The times of a `LARP_STACKS` list, sorted; a negative one is now. One
+/// that is no number, or too large for a `Duration` (`inf`, `1e300`), is
+/// said and left out.
+fn delays(list: &str) -> Vec<std::time::Duration> {
+    let mut times: Vec<_> = list
+        .split(',')
+        .filter_map(|t| {
+            let at = t.trim().parse::<f64>().ok().filter(|s| !s.is_nan());
+            let at = at.and_then(|s| std::time::Duration::try_from_secs_f64(s.max(0.0)).ok());
+            if at.is_none() {
+                tracing::warn!(time = t.trim(), "LARP_STACKS: not a time in seconds, left out");
+            }
+            at
+        })
+        .collect();
+    times.sort();
+    times
 }
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
@@ -89,17 +103,14 @@ pub fn dump_stacks() {
     unsafe { CloseHandle(snapshot) };
     eprintln!("larp: stacks of {} threads", ids.len());
     for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
-        if thread.is_null() {
+        // Still a thread of this process: the id may have ended and gone to
+        // another process's thread since the snapshot.
+        let Some(thread) = crate::threads::open_own_thread(
+            id,
+            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+        ) else {
             continue;
-        }
+        };
         let (frames, (priority, base)) = frames_of(thread);
         eprintln!(
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
@@ -185,5 +196,21 @@ fn name_of(thread: HANDLE) -> String {
         let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
         LocalFree(name.cast::<c_void>());
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Times no `Duration` holds are left out (and said), not panicked on
+    /// in the dumping thread; the rest are kept, in order.
+    #[test]
+    fn delays_skip_what_no_duration_holds() {
+        assert_eq!(
+            delays("2, inf, 1e300, x, -1, NaN, 0.5"),
+            [Duration::ZERO, Duration::from_millis(500), Duration::from_secs(2)]
+        );
     }
 }
