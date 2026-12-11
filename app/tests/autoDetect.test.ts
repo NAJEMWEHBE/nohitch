@@ -398,7 +398,7 @@ describe('Auto-Detect choices (bias and VRR)', () => {
         expect(line, tag).not.toMatch(/\bcertain|\bestimate/i); // the UI shows the tag
       });
       const fg = r.profile.presentMode === 'frame_gen_dlss_g';
-      const upscaler = { dlss_sr: 'DLSS Super Resolution', fsr: 'FSR', native: 'Native' }[
+      const upscaler = { dlss_sr: 'DLSS Super Resolution', fsr: 'FSR', native: "Off (the title's own)" }[
         r.profile.upscalerMode as 'dlss_sr' | 'fsr' | 'native'
       ];
       const starts: Record<AutoDetectSettingId, string> = {

@@ -321,7 +321,9 @@ export function describeCommit(f: CommitFields): CommitReadout {
 
 export function describeRuntimeStatus(status: RuntimeProcessStatus | null): string {
   if (!status || status.pid === null) return 'Runtime not started.';
-  if (status.running) return `Runtime running (process ${status.pid}).`;
+  // After a relaunch the original process exits and its successor runs on, so the PID is
+  // only the one the Runtime started as.
+  if (status.running) return `Runtime running (started as process ${status.pid}).`;
   const code = status.exit_code;
   const last = [...status.log_tail].reverse().find((l) => l.trim().length > 0);
   const lastText = last ? ` Last output: ${last.trim()}` : '';

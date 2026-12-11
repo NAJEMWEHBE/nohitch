@@ -279,7 +279,8 @@ export function ProfilesPanel({
 
   // DLSS RR and XeSS have no Runtime support: the Deck never sends them (LARP_UPSCALER takes off, dlss, fsr).
   const upscalers: { id: UpscalerMode; label: string; supported: boolean }[] = [
-    { id: 'native', label: 'Native', supported: true },
+    // LARP_UPSCALER=off: the title keeps its own upscaler (it renders at two thirds of the output).
+    { id: 'native', label: "Off (title's own upscaler)", supported: true },
     { id: 'dlss_sr', label: 'DLSS SR', supported: hardwareTier === 'nvidia-rtx' },
     { id: 'dlss_rr', label: 'DLSS RR (no Runtime support yet)', supported: hardwareTier === 'nvidia-rtx' },
     { id: 'fsr', label: 'FSR', supported: true },
@@ -364,7 +365,7 @@ export function ProfilesPanel({
           </div>
           <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--kd-kerosene)' }}>
-              Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS Frame Gen,
+              Sent to the Runtime at launch: upscaler (off for the title&apos;s own, DLSS SR or FSR), DLSS Frame Gen,
               target FPS, sub-render workers and the compile-worker cap. No Runtime support yet:
               DLSS RR, XeSS, the other present modes, commit reserve, Precision Guard and VRAM shield
               (saved, not sent).
