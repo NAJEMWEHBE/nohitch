@@ -1,0 +1,44 @@
+name: Hardware & Performance Report
+description: Share measured build, DXGI probe, or frame-pacing results on your GPU/PC
+title: "[Hardware]: "
+labels: ["hardware-report", "performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help expand NoHitch's verified hardware matrix across NVIDIA RTX, AMD Radeon, and Intel Arc systems.
+
+  - type: dropdown
+    id: vendor
+    attributes:
+      label: GPU Vendor
+      options:
+        - NVIDIA RTX
+        - AMD Radeon (RDNA 2 / 3 / 4)
+        - Intel Arc (Alchemist / Battlemage)
+        - Dual-GPU / Integrated (e.g. Intel UHD + Discrete)
+    validations:
+      required: true
+
+  - type: input
+    id: specs
+    attributes:
+      label: Full Specs (GPU, VRAM, CPU, RAM, Driver, OS Build)
+      placeholder: "e.g. AMD RX 7800 XT 16 GB, Ryzen 7 7800X3D, 32 GB DDR5, Adrenalin 25.x, Win 11 24H2"
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup_doctor
+    attributes:
+      label: Setup Doctor & DXGI Probe Results
+      description: Paste `node tools/setup-doctor.mjs` output (and `cargo test --manifest-path app/src-tauri/Cargo.toml -- --nocapture` if Rust is installed).
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: perf_notes
+    attributes:
+      label: Measured Performance & Observations
+      description: Share build times, startup latency, memory footprint, or frametime notes (1% low, 0.1% low, stalls).

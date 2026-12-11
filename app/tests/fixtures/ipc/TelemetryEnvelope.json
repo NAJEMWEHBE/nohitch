@@ -1,0 +1,12 @@
+{
+  "connected": true,
+  "fresh": true,
+  "stale": false,
+  "age_ms": 1200,
+  "source_path": "D:\\NoHitchState\\telemetry.v1.json",
+  "error": "sample error text",
+  "payload": {
+    "frames": 300,
+    "schema": "nohitch.telemetry.v1"
+  }
+}

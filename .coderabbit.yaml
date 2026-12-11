@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Owner-only setup: CodeRabbit never reviews on its own. A review starts only
+# when the "coderabbit" label is added (only people with write access can add
+# labels), or when the owner comments "@coderabbitai review".
+language: en-US
+tone_instructions: "Plain words, short. Report real bugs: memory safety, races, lock-free ordering, GPU sync, resource leaks, silent failures, unsafe file, shell or path handling, and tests that prove nothing. Leave out style, naming taste and praise."
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  auto_review:
+    enabled: false
+    drafts: false
+    labels:
+      - "coderabbit"
+    base_branches:
+      - "review-base/.*"
+  path_filters:
+    - "!Cargo.lock"
+    - "!assets/**"
+    - "!**/*.png"
+    - "!**/*.ico"
+    - "!**/*.icns"
+  finishing_touches:
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+    unit_tests:
+      enabled: false
+    docstrings:
+      enabled: false
+    simplify:
+      enabled: false
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: "Check every unsafe block, atomic ordering, lock-free structure and generation counter for use-after-free, ABA, torn reads and data races. Check integer overflow in index and size maths, and every error that is swallowed instead of returned."
+    - path: "crates/larp-gpu/**"
+      instructions: "D3D12 work: look for missing or wrong barriers, fence waits that can hang or skip, descriptor heap slots that can collide or be reused while the GPU still reads them, and resources freed before the GPU is done."
+    - path: "shaders/**"
+      instructions: "HLSL: look for descriptor slot macros that point at the wrong heap range, out-of-bounds reads, and precision or NaN problems that would show as visual faults."
+    - path: "app/**"
+      instructions: "Tauri and React Control Deck: apply REVIEW.md rules 1, 2 and 4. Flag any button or setting that claims to act but does not reach the Runtime, and any Tauri command that takes a path or string from the UI without checking it."
+    - path: "{tools,scripts}/**"
+      instructions: "CLI and PowerShell tools: look for shell injection, unquoted paths, files written outside the intended folder, and any path where a personal path, hostname or secret could leak into a bundle or log."
+    - path: "**/*.md"
+      instructions: "Apply REVIEW.md rule 3: every number or claim needs a named measurement. Flag claims with none."
+  tools:
+    gitleaks:
+      enabled: true
+chat:
+  auto_reply: false
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - files: "REVIEW.md,CONTRIBUTING.md,GLOSSARY.md,SECURITY.md"
+        applyTo: "**"
