@@ -207,24 +207,6 @@ fn game_license() -> GameLicense {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::mem::{offset_of, size_of};
-
-    #[test]
-    fn game_license_has_no_implicit_padding() {
-        // The public layout's offsets, unchanged.
-        assert_eq!(offset_of!(GameLicense, trial_seconds_remaining), 24);
-        assert_eq!(offset_of!(GameLicense, trial_unique_id), 28);
-        assert_eq!(offset_of!(GameLicense, expiration), 96);
-        assert_eq!(size_of::<GameLicense>(), 104);
-        // Every byte is a field's, so `xasync::bytes` reads initialised bytes.
-        let fields = 18 + 4 + 2 + 4 + 64 + 4 + 8;
-        assert_eq!(size_of::<GameLicense>(), fields);
-    }
-}
-
 extern "system" fn game_license_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
     let license = xasync::bytes(game_license());
     xasync::finished_with(block, (&raw const GAME_LICENSE).cast(), Ok(license))
@@ -441,3 +423,21 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn game_license_has_no_implicit_padding() {
+        // The public layout's offsets, unchanged.
+        assert_eq!(offset_of!(GameLicense, trial_seconds_remaining), 24);
+        assert_eq!(offset_of!(GameLicense, trial_unique_id), 28);
+        assert_eq!(offset_of!(GameLicense, expiration), 96);
+        assert_eq!(size_of::<GameLicense>(), 104);
+        // Every byte is a field's, so `xasync::bytes` reads initialised bytes.
+        let fields = 18 + 4 + 2 + 4 + 64 + 4 + 8;
+        assert_eq!(size_of::<GameLicense>(), fields);
+    }
+}
