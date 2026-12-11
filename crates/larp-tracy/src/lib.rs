@@ -261,7 +261,10 @@ macro_rules! zone {
     };
     ($name:literal, $($text:tt)+) => {{
         let zone = $crate::zone!($name);
-        zone.text(format_args!($($text)+));
+        // The arguments too are only evaluated for a recorded zone.
+        if zone.on() {
+            zone.text(format_args!($($text)+));
+        }
         zone
     }};
 }
@@ -512,5 +515,23 @@ impl CardRow {
         }
         #[cfg(not(feature = "tracy"))]
         let _ = at;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A zone's text arguments are not even evaluated while it is not
+    /// recorded (no profiler connected), as without the feature.
+    #[test]
+    fn text_of_an_unrecorded_zone_is_not_evaluated() {
+        let mut evaluated = 0;
+        let mut text = || {
+            evaluated += 1;
+            "text"
+        };
+        let zone = crate::zone!("test", "{}", text());
+        assert!(!zone.on());
+        drop(zone);
+        assert_eq!(evaluated, 0);
     }
 }
