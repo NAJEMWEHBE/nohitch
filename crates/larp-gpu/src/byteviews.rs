@@ -121,18 +121,36 @@ fn refused_legacy_null(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, element: u64) -> 
     if element == 0 || legacy_view_fits(view.FirstElement, view.NumElements, element) {
         return None;
     }
+    Some(null_of_kind(desc))
+}
+
+/// For a view by byte offset that the runtime answered with `made`: the
+/// null view of its kind (as above) that takes its slot when it was
+/// refused, so the slot never keeps an earlier buffer's view. None for a
+/// view the runtime made.
+fn refused_offset_null(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, made: HRESULT) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
+    made.is_err().then(|| null_of_kind(desc))
+}
+
+/// The null view of `desc`'s kind, by element: same format, stride and
+/// flags, one element from the start, which reads zeros and ends within any
+/// buffer's first 4 GiB.
+fn null_of_kind(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
     let mut null = *desc;
+    null.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     null.Anonymous.Buffer = D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1, ..view };
-    Some(null)
+    null
 }
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
 /// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was; one by element ending
-/// past the buffer's first 4 GiB (which the runtime answers by removing the
-/// device) is made a null view that reads zeros. Each is said once.
+/// refuses by byte offset, and one by element ending past the buffer's
+/// first 4 GiB (which the runtime answers by removing the device), are made
+/// a null view that reads zeros. Each is said once.
 pub(crate) fn srv(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
@@ -177,30 +195,33 @@ pub(crate) fn srv(
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
+    let Some(null) = refused_offset_null(desc, made) else {
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-    }
-    if made.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %windows::core::Error::from(made),
-                format = desc.Format.0,
-                offset = format_args!("{:#x}", by_bytes.offset),
-                size = format_args!("{:#x}", by_bytes.size),
-                stride = by_bytes.stride,
-                flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
-            );
-        });
-    }
+        return;
+    };
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            error = %windows::core::Error::from(made),
+            format = desc.Format.0,
+            offset = format_args!("{:#x}", by_bytes.offset),
+            size = format_args!("{:#x}", by_bytes.size),
+            stride = by_bytes.stride,
+            flags = by_bytes.flags.0,
+            "buffer view by byte offset: refused, its slot reads zeros instead (said once)"
+        );
+    });
+    // SAFETY: a slot of a heap of ours; a null resource is allowed with a desc.
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), at) };
+    crate::shows::wrote(at, None, "null");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{legacy_view_fits, refused_legacy_null};
+    use super::{legacy_view_fits, refused_legacy_null, refused_offset_null};
+    use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
     use windows::Win32::Graphics::Direct3D12::*;
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_UNKNOWN};
 
     #[test]
     fn a_refused_legacy_view_is_replaced_by_a_null_view_that_fits() {
@@ -227,6 +248,31 @@ mod tests {
         let mut fits = desc;
         fits.Anonymous.Buffer.FirstElement = 0;
         assert!(refused_legacy_null(&fits, 4).is_none(), "a view ending at 4 GiB is made as asked");
+    }
+
+    #[test]
+    fn a_refused_byte_offset_view_is_replaced_by_a_null_view_that_fits() {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 1 << 30,
+                    NumElements: 1 << 20,
+                    StructureByteStride: 16,
+                    Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                },
+            },
+        };
+        let null = refused_offset_null(&desc, E_INVALIDARG).expect("a refused view does not leave its slot as it was");
+        // SAFETY: a buffer view's description.
+        let buffer = unsafe { null.Anonymous.Buffer };
+        assert!(legacy_view_fits(buffer.FirstElement, buffer.NumElements, 16));
+        assert_eq!((null.Format, null.ViewDimension), (desc.Format, D3D12_SRV_DIMENSION_BUFFER));
+        assert_eq!((buffer.StructureByteStride, buffer.Flags), (16, D3D12_BUFFER_SRV_FLAG_NONE));
+
+        assert!(refused_offset_null(&desc, S_OK).is_none(), "a view the runtime made keeps its slot");
     }
 
     #[test]
