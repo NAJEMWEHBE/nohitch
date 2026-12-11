@@ -1,6 +1,6 @@
-# Kerosene
+# NoHitch
 
-Kerosene is an independent open-source Windows/RTX compatibility runtime and desktop control deck that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
+NoHitch is an independent open-source Windows compatibility **Runtime** and desktop **Control Deck** that runs console titles smoothly on Windows hardware while exposing live telemetry, safe tuning, and diagnostics.
 
 ## Language
 
@@ -11,15 +11,15 @@ The core Windows execution and graphics translation engine built from the origin
 _Avoid_: Emulator, wrapper, Vodka, binary
 
 **Control Deck**:
-Kerosene's pro-grade desktop application that launches the **Runtime**, displays live **Telemetry Frames**, manages **Tuning Profiles**, validates **Preflight Health**, and surfaces **Stall Diagnostics**.
+NoHitch's pro-grade desktop application that launches the **Runtime**, displays live **Telemetry Frames**, manages **Tuning Profiles**, validates **Preflight Health**, and surfaces **Stall Diagnostics**.
 _Avoid_: Launcher, frontend, GUI, dashboard
 
 **Upstream Base**:
-The clean GPL-3.0 original source snapshot (`cnf src_3 / 67a25de`) that serves as Kerosene's independent root commit, free of third-party fork history.
+The clean GPL-3.0 original source snapshot (`cnf src_3 / 67a25de`) that serves as NoHitch's independent root commit, free of third-party fork history.
 _Avoid_: Vodka base, fork parent, legacy branch
 
 **Clean-Room Win**:
-A performance, shader, graphics, or stability improvement designed from first principles or verified open-source lessons and accepted into Kerosene only after passing a reproducing test, a real measurement, and an independent code review.
+A performance, shader, graphics, or stability improvement designed from first principles or verified open-source lessons and accepted into NoHitch only after passing a reproducing test, a real measurement, and an independent code review.
 _Avoid_: Cherry-pick, port, hack, tweak
 
 ### Shaders & Graphics
@@ -27,6 +27,22 @@ _Avoid_: Cherry-pick, port, hack, tweak
 **Shader Translation**:
 The automated conversion of a console shader program into validated Windows DXIL (Shader Model 6.6) with a matching host **Binding Interface**.
 _Avoid_: Decompilation, shader hack, transpiler
+
+**Pipeline Compilation**:
+The host GPU driver step that turns translated shaders, a **Binding Interface**, and fixed-function graphics or compute state into a native D3D12 Pipeline State Object (PSO).
+_Avoid_: Shader compilation (when referring to PSOs), PSO building, shader warmup
+
+**Smart Pre-warm**:
+The **Runtime** startup policy that holds the menu and world load only for essential compute pipelines and the **Played Set** while compiling the remaining tail in the background, paired with optional **Full Pre-warm** and **On-Demand** modes.
+_Avoid_: Lazy compile only, partial cache, fast boot hack
+
+**Played Set**:
+The recorded set of graphics and mesh pipeline keys actually drawn in prior sessions (seeded on a first run by a clean-room early-pipeline hash list) that **Smart Pre-warm** prioritizes ahead of unused permutations.
+_Avoid_: Hot list, shader whitelist, menu cache
+
+**Pipeline Pack**:
+An append-only shard file paired with an in-memory index that stores compiled **Pipeline Compilation** blobs on disk without creating one file per pipeline.
+_Avoid_: Blob folder, PSO dump, pipeline archive
 
 **Shader Replacement**:
 A hand-authored or repaired HLSL program compiled to DXIL that substitutes for a specific **Shader Translation** by hash without altering its **Binding Interface** (except declared **Ray Structure Views**).
