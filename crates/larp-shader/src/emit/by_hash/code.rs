@@ -89,7 +89,7 @@
     //
     // A mesh dispatch of the console has one dimension. Its indirect signature is a single
     // mesh argument of 12 bytes (the title's command signature), its direct call is
-    // always (x, 1, 1) (`gctx_dispatch_mesh`), and the console's mesh programs
+    // always (x, 1, 1) (in its direct mesh dispatch), and the console's mesh programs
     // read the group's x alone: a record means x groups whatever its second and third
     // dwords hold. On the host the same 12 bytes are the three counts of `DispatchMesh`, and
     // the dispatch runs x * y * z groups. The host reads the record itself, so the rule

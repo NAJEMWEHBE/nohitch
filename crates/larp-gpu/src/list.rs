@@ -1499,7 +1499,7 @@ fn read_back(
 }
 
 /// The title's copy of a readback item's level, where it states it
-/// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
+/// (its texture-memory readback copy, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.

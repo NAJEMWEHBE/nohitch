@@ -3,10 +3,9 @@
 //! directly.
 //!
 //! **By address**: the water's CPU reads go through the texture's memory on
-//! the console: the ocean region maps (`tex_rtgt_cpu_view_init_q`, the
-//! query setup's fallbacks), the water query targets
-//! (`tex_water_query_readback_step_q`, state 3) and the water sets A and B
-//! (`tex_water_uav_target_create_cpu_view_q`). Every one of them is one
+//! the console: the ocean region maps (the query setup's fallbacks), the
+//! water query targets (state 3) and the water sets A and B. Every one of
+//! them is one
 //! level in the console's plain layout, whose rows are aligned to 256 bytes
 //! as a copy's rows into a buffer are, so the title's readers find each
 //! texel in a copy of the level into a buffer where they looked for it in
@@ -52,14 +51,14 @@
 //! getter (+0x38). Such an item gets a buffer of the item's size, rows in
 //! order at the item's row pitch (+0x58), as its copy destination (+0x50)
 //! and source; its copy of the item's level is recorded in the title's
-//! list at the title's `gctx_copy_from_texture_memory_q` ([`item_copy`],
+//! list at the title's texture-memory readback copy ([`item_copy`],
 //! `crate::list::copy_into_block`), the texture's content at that place in
 //! the list, where the console's read in place found its content at the
 //! read.
 //!
 //! **Released** with its texture (the title's release of the resource
-//! object, [`forget`]) or with its item (the title's
-//! `tex_readback_item_free_copy_dest_q`, [`item_free`]), once no submission
+//! object, [`forget`]) or with its item (when the title frees the item's
+//! copy destination, [`item_free`]), once no submission
 //! in flight copies into it ([`release`]). Nothing is kept mapped for a
 //! pointer the title may have kept: the approach keeps no mapping for old
 //! code, and a reader of a released texture's address faults where it
@@ -93,12 +92,11 @@ macro_rules! once_by {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Case {
-    /// An ocean region map's CPU view (`tex_rtgt_cpu_view_init_q`, the
-    /// query setup's fallbacks).
+    /// An ocean region map's CPU view (the query setup's fallbacks).
     RegionMap = 0,
-    /// A water query target (`tex_water_query_readback_step_q`).
+    /// A water query target.
     QueryTarget = 1,
-    /// A water set A or B target (`tex_water_uav_target_create_cpu_view_q`).
+    /// A water set A or B target.
     WaterTarget = 2,
     /// A readback item's block.
     Item = 3,

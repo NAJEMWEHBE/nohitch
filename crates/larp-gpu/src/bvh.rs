@@ -173,15 +173,15 @@ pub fn now_hooked(console_prebuild: usize) {
     );
 }
 
-/// The title's global that holds its ray-tracing structure arena (`g_mem_bvh_arena_q`, an
+/// The title's global that holds its ray-tracing structure arena (an
 /// allocator object or null), in the image (0: not known for this build).
 static ARENA: AtomicUsize = AtomicUsize::new(0);
 
-/// The title's allocation-failure counts of structure memory (`g_mem_bvh_alloc_fail_count_q`,
-/// two qwords), in the image (0: not known for this build).
+/// The title's allocation-failure counts of structure memory (two qwords),
+/// in the image (0: not known for this build).
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
-/// The addresses of the title's `g_mem_bvh_arena_q` and `g_mem_bvh_alloc_fail_count_q`.
+/// The addresses of the title's structure arena global and allocation-failure counts.
 pub fn arena_at(global: usize, failures: Option<usize>) {
     ARENA.store(global, Ordering::Release);
     FAILURES.store(failures.unwrap_or(0), Ordering::Release);

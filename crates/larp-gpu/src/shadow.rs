@@ -3958,9 +3958,8 @@ fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), 
 ///
 /// The title describes the placed views of its vertex and index buffers
 /// with the buffer's count x stride rounded up to 16 B
-/// (`desc_create_buffer_srv_r16_q`, `desc_create_buffer_srv_raw_q`;
-/// `gbuf_create_resource` sizes their API resource
-/// so too), while their memory is count x stride, allocated on 16 B, and
+/// (in its 16-bit and raw buffer SRV helpers; its buffer resource creation
+/// sizes their API resource so too), while their memory is count x stride, allocated on 16 B, and
 /// such a buffer with no API resource is registered with count x stride
 /// (`crate::bufobj`). The view's elements end inside count x stride; the 4
 /// to 12 bytes past it are the allocation's alignment. Found by the padded
