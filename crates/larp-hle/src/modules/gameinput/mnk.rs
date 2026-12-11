@@ -54,6 +54,62 @@ pub(crate) fn forget_buttons() {
     LATCHED.store(0, Relaxed);
 }
 
+/// Mouse activity accumulated since the last poll across native mouse look,
+/// menu/map mouse, and stick-emulated mouse (`mnk`).
+///
+/// Consumed by the last-input device tracker (Ticket 03) via [`take_mouse_activity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseActivity {
+    /// Accumulated absolute motion magnitude (raw counts or client pixels).
+    pub motion_counts: u32,
+    /// Number of mouse button presses.
+    pub clicks: u32,
+    /// Accumulated absolute wheel delta (`120` per standard notch).
+    pub wheel_delta: u32,
+}
+
+impl MouseActivity {
+    /// Returns `true` if any mouse motion, click, or wheel activity occurred.
+    pub fn any(&self) -> bool {
+        self.motion_counts > 0 || self.clicks > 0 || self.wheel_delta > 0
+    }
+}
+
+static MOUSE_MOTION_COUNTS: AtomicU32 = AtomicU32::new(0);
+static MOUSE_CLICKS: AtomicU32 = AtomicU32::new(0);
+static MOUSE_WHEEL_DELTA: AtomicU32 = AtomicU32::new(0);
+
+/// Records mouse movement counts/pixels into the lock-free activity counter.
+pub(crate) fn record_mouse_motion(dx: i32, dy: i32) {
+    let mag = dx.unsigned_abs().saturating_add(dy.unsigned_abs()).min(100_000);
+    if mag > 0 {
+        MOUSE_MOTION_COUNTS.fetch_add(mag, Relaxed);
+    }
+}
+
+/// Records a mouse button press into the lock-free activity counter.
+pub(crate) fn record_mouse_click() {
+    MOUSE_CLICKS.fetch_add(1, Relaxed);
+}
+
+/// Records mouse wheel scroll delta into the lock-free activity counter.
+pub(crate) fn record_mouse_wheel(delta: i32) {
+    let mag = delta.unsigned_abs().min(100_000);
+    if mag > 0 {
+        MOUSE_WHEEL_DELTA.fetch_add(mag, Relaxed);
+    }
+}
+
+/// Atomically drains and returns mouse activity recorded since the previous call.
+pub fn take_mouse_activity() -> MouseActivity {
+    use std::sync::atomic::Ordering::AcqRel;
+    MouseActivity {
+        motion_counts: MOUSE_MOTION_COUNTS.swap(0, AcqRel),
+        clicks: MOUSE_CLICKS.swap(0, AcqRel),
+        wheel_delta: MOUSE_WHEEL_DELTA.swap(0, AcqRel),
+    }
+}
+
 /// A mouse message from the window's loop. Returns whether it was a button's.
 pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
     let (vk, held) = match message {
@@ -72,6 +128,7 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
     };
     if held {
         LATCHED.fetch_or(1 << vk, Relaxed);
+        record_mouse_click();
     } else {
         LATCHED.fetch_and(!(1 << vk), Relaxed);
     }
@@ -151,6 +208,7 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 /// and keyboard is on and allowed by Input Mode, the window has focus, and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     if kbm_allowed() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+        record_mouse_wheel(delta);
         wheel().scroll(delta);
     }
 }
@@ -202,7 +260,7 @@ fn global_store() -> Option<&'static Arc<KeymapStore>> {
                 larp_keymap::state_dir_from_env(),
             )?;
             let path = source.path().to_path_buf();
-            let store = Arc::new(KeymapStore::new(path.clone()));
+            let store = Arc::new(KeymapStore::new(path.clone()).with_runtime_publish());
             match store.reload_now() {
                 ReloadStatus::Loaded => {
                     if let Some(b) = store.snapshot() {
@@ -274,6 +332,16 @@ pub(crate) fn kbm_allowed() -> bool {
     enabled() && input_mode() != InputMode::Controller
 }
 
+/// Live stick/wheel mouse sensitivity (`Sensitivity`), read from an atomic.
+pub(crate) fn sensitivity() -> f32 {
+    global_store().map_or(0.045, |s| s.sensitivity())
+}
+
+/// Live `InvertY` setting, read from an atomic.
+pub(crate) fn invert_y() -> bool {
+    global_store().is_some_and(|s| s.invert_y())
+}
+
 /// Releases mouse look capture and clears buffered mouse/wheel state (used when
 /// switching into `Controller Only` mode so the cursor is never left trapped).
 pub(super) fn release_mouse_capture() {
@@ -282,6 +350,7 @@ pub(super) fn release_mouse_capture() {
         let hwnd = unsafe { wm::GetForegroundWindow() };
         crate::mouselook::set_captured(hwnd, false);
     }
+    super::menumouse::clear_all();
     let mut m = mouse();
     if m.centered || m.stick != [0.0; 2] || m.velocity != [0.0; 2] {
         *m = Mouse::default();
@@ -350,7 +419,7 @@ fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
 }
 
 impl Mouse {
-    fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32) {
+    fn update_look(&mut self, delta: [i32; 2], now: Instant, elapsed: Duration, sensitivity: f32, invert_y: bool) {
         if delta != [0, 0] {
             self.last_motion = Some(now);
         }
@@ -363,7 +432,8 @@ impl Mouse {
         let weight = 1.0 - (-seconds / 0.020).exp();
         // Velocity filtered before it is limited: clamping bursts first
         // loses motion at low frame rates.
-        for (v, d) in self.velocity.iter_mut().zip([delta[0] as f32, -(delta[1] as f32)]) {
+        let dy = if invert_y { delta[1] as f32 } else { -(delta[1] as f32) };
+        for (v, d) in self.velocity.iter_mut().zip([delta[0] as f32, dy]) {
             let target = d * sensitivity * 0.008 / seconds;
             *v += weight * (target - *v);
         }
@@ -379,8 +449,12 @@ impl Mouse {
 }
 
 /// The pad mouse and keyboard make now, `keys` the keyboard's held keys as
-/// the poll has them; `None` while off.
+/// the poll has them; `None` while off or blocked by `InputMode`.
 pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
+    if !kbm_allowed() {
+        release_mouse_capture();
+        return None;
+    }
     let b = config()?;
     let mut m = mouse();
     // SAFETY: plain Win32 queries.
@@ -398,9 +472,14 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
     }
     // The title's look takes the mouse 1:1 in the world; on its menus the
     // cursor is free, and on the weapon wheel the mouse is the stick.
-    let native = crate::mouselook::installed() && crate::mouselook::menu_or_paused().is_none();
-    crate::mouselook::set_captured(hwnd, native);
-    let native = native && !crate::mouselook::radial_wheel_active();
+    let native_world = crate::mouselook::should_capture(
+        crate::mouselook::installed(),
+        kbm_allowed(),
+        crate::mouselook::menu_or_paused().is_some(),
+    );
+    crate::mouselook::set_captured(hwnd, native_world);
+    let wheel_active = native_world && crate::mouselook::radial_wheel_active();
+    let native = native_world && !wheel_active;
     let now = Instant::now();
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
     if native {
@@ -415,7 +494,11 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         let displacement = recenter(hwnd, m.centered);
         let delta = if m.centered { displacement.unwrap_or_default() } else { [0, 0] };
         m.centered = displacement.is_some();
-        m.update_look(delta, now, elapsed, b.sensitivity);
+        if delta != [0, 0] {
+            record_mouse_motion(delta[0], delta[1]);
+        }
+        let stick_invert_y = !wheel_active && invert_y();
+        m.update_look(delta, now, elapsed, sensitivity(), stick_invert_y);
         m.last = Some(now);
     }
     // The mouse buttons held now, a bit per virtual key.
@@ -654,7 +737,12 @@ pub(crate) struct KeymapStore {
     input_mode: AtomicU8,
     prompt_profile: AtomicU8,
     profile_indicator: AtomicBool,
+    sensitivity_bits: AtomicU32,
+    aim_sensitivity_bits: AtomicU32,
+    invert_y: AtomicBool,
+    menu_mouse: AtomicBool,
     loaded: AtomicBool,
+    publish_runtime: bool,
     last_bytes: Mutex<Option<Vec<u8>>>,
 }
 
@@ -666,22 +754,44 @@ impl KeymapStore {
             input_mode: AtomicU8::new(InputMode::Auto.to_u8()),
             prompt_profile: AtomicU8::new(PromptProfile::Auto.to_u8()),
             profile_indicator: AtomicBool::new(true),
+            sensitivity_bits: AtomicU32::new(0.045_f32.to_bits()),
+            aim_sensitivity_bits: AtomicU32::new(crate::mouselook::DEFAULT_SENS.to_bits()),
+            invert_y: AtomicBool::new(false),
+            menu_mouse: AtomicBool::new(true),
             loaded: AtomicBool::new(false),
+            publish_runtime: false,
             last_bytes: Mutex::new(None),
         }
+    }
+
+    /// Enables live publishing of aim settings and `InputMode` gating into
+    /// `mouselook` and `menumouse` atomics on every successful reload.
+    pub(crate) fn with_runtime_publish(mut self) -> Self {
+        self.publish_runtime = true;
+        self
     }
 
     pub(crate) fn reload_now(&self) -> ReloadStatus {
         match read_with_retry(&self.path) {
             ReadOutcome::Ok(bytes, text) => match parse(&text) {
                 Ok(b) => {
+                    let norm_aim_sens = crate::mouselook::normalize_aim_sensitivity(b.aim.sensitivity);
+                    let aim = b.aim;
+                    let kbm_ok = b.input_mode != InputMode::Controller;
                     self.input_mode.store(b.input_mode.to_u8(), Relaxed);
                     self.prompt_profile.store(b.prompt_profile.to_u8(), Relaxed);
                     self.profile_indicator.store(b.profile_indicator, Relaxed);
+                    self.sensitivity_bits.store(b.sensitivity.to_bits(), Relaxed);
+                    self.aim_sensitivity_bits.store(norm_aim_sens.to_bits(), Relaxed);
+                    self.invert_y.store(aim.invert_y, Relaxed);
+                    self.menu_mouse.store(aim.menus, Relaxed);
                     let next = Arc::new(b);
                     *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
                     self.loaded.store(true, Relaxed);
                     *self.last_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    if self.publish_runtime {
+                        crate::mouselook::apply_keymap_state(aim, kbm_ok);
+                    }
                     ReloadStatus::Loaded
                 }
                 Err(msg) => {
@@ -725,6 +835,24 @@ impl KeymapStore {
 
     pub(crate) fn profile_indicator(&self) -> bool {
         self.profile_indicator.load(Relaxed)
+    }
+
+    pub(crate) fn sensitivity(&self) -> f32 {
+        f32::from_bits(self.sensitivity_bits.load(Relaxed))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn aim_sensitivity(&self) -> f32 {
+        f32::from_bits(self.aim_sensitivity_bits.load(Relaxed))
+    }
+
+    pub(crate) fn invert_y(&self) -> bool {
+        self.invert_y.load(Relaxed)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn menu_mouse(&self) -> bool {
+        self.menu_mouse.load(Relaxed)
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -1006,5 +1134,122 @@ mod tests {
         assert!(store.enabled(), "transient sharing violation must never turn KB+M off");
         assert_eq!(store.snapshot().unwrap().buttons, vec![(13, A)]);
         drop(held);
+    }
+
+    #[test]
+    fn keymap_store_live_reload_publishes_aim_and_sensitivity_atomics_to_runtime() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = TempDir::new("live-aim");
+        let path = dir.join("bindings.ini");
+        fs::write(
+            &path,
+            "InputMode = auto\nSensitivity = 0.045\nAimSensitivity = 0.0015\nInvertY = off\nMenuMouse = off\nA = Enter\n",
+        )
+        .unwrap();
+
+        let store = Arc::new(KeymapStore::new(path.clone()).with_runtime_publish());
+        assert_eq!(store.reload_now(), ReloadStatus::Loaded);
+        assert!((store.sensitivity() - 0.045).abs() < 1e-6);
+        assert!((store.aim_sensitivity() - 0.0015).abs() < 1e-7);
+        assert!(!store.invert_y());
+        assert!(!store.menu_mouse());
+        assert!((crate::mouselook::aim_sensitivity() - 0.0015).abs() < 1e-7);
+        assert!(!crate::mouselook::invert_y());
+        assert!(!crate::mouselook::menu_mouse_enabled());
+        assert!(crate::mouselook::kbm_allowed());
+        assert!(!super::super::menumouse::allowed());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = store.spawn_watcher(stop.clone());
+
+        larp_keymap::patch_file_locked(
+            &path,
+            &[
+                larp_keymap::Patch::Setting { key: "Sensitivity".into(), value: "0.09".into() },
+                larp_keymap::Patch::Setting { key: "AimSensitivity".into(), value: "0.004".into() },
+                larp_keymap::Patch::Setting { key: "InvertY".into(), value: "on".into() },
+                larp_keymap::Patch::Setting { key: "MenuMouse".into(), value: "on".into() },
+            ],
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !crate::mouselook::invert_y() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!((store.sensitivity() - 0.09).abs() < 1e-6);
+        assert!((store.aim_sensitivity() - 0.004).abs() < 1e-7);
+        assert!(store.invert_y());
+        assert!(store.menu_mouse());
+        assert!((crate::mouselook::aim_sensitivity() - 0.004).abs() < 1e-7);
+        assert!(crate::mouselook::invert_y());
+        assert!(crate::mouselook::menu_mouse_enabled());
+        assert!(super::super::menumouse::allowed());
+
+        // Switching to Controller Only live disables both mouselook and menumouse atomics.
+        larp_keymap::patch_file_locked(
+            &path,
+            &[larp_keymap::Patch::Setting { key: "InputMode".into(), value: "controller".into() }],
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while crate::mouselook::kbm_allowed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!crate::mouselook::kbm_allowed());
+        assert!(!super::super::menumouse::allowed());
+
+        stop.store(true, Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn invert_y_flips_stick_emulated_mouse_look_matching_native_look() {
+        let now = Instant::now();
+        let dt = Duration::from_millis(8);
+
+        let mut normal = Mouse::default();
+        normal.update_look([10, -20], now, dt, 0.045, false);
+        assert!(normal.stick[0] > 0.0, "mouse right -> positive right_x");
+        assert!(normal.stick[1] > 0.0, "mouse up with InvertY off -> positive right_y");
+
+        let mut inverted = Mouse::default();
+        inverted.update_look([10, -20], now, dt, 0.045, true);
+        assert!((inverted.stick[0] - normal.stick[0]).abs() < 1e-6, "InvertY must not alter X axis");
+        assert!((inverted.stick[1] + normal.stick[1]).abs() < 1e-6, "InvertY must negate Y axis cleanly");
+        assert!(inverted.stick[1] < 0.0, "mouse up with InvertY on -> negative right_y");
+
+        // Downward movement also mirrors cleanly.
+        let mut down_normal = Mouse::default();
+        down_normal.update_look([0, 20], now, dt, 0.045, false);
+        let mut down_inverted = Mouse::default();
+        down_inverted.update_look([0, 20], now, dt, 0.045, true);
+        assert!(down_normal.stick[1] < 0.0);
+        assert!(down_inverted.stick[1] > 0.0);
+        assert!((down_inverted.stick[1] + down_normal.stick[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mouse_activity_accumulates_and_drains_cleanly() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_mouse_activity();
+
+        record_mouse_motion(12, -8);
+        record_mouse_motion(-3, 4);
+        assert!(note_button(wm::WM_LBUTTONDOWN, 0));
+        assert!(note_button(wm::WM_LBUTTONUP, 0));
+        record_mouse_wheel(-120);
+
+        let taken = take_mouse_activity();
+        assert!(taken.any());
+        assert_eq!(taken.motion_counts, 27);
+        assert_eq!(taken.clicks, 1);
+        assert_eq!(taken.wheel_delta, 120);
+
+        // Second drain is empty.
+        let empty = take_mouse_activity();
+        assert!(!empty.any());
+        assert_eq!(empty, MouseActivity::default());
+        forget_buttons();
     }
 }
