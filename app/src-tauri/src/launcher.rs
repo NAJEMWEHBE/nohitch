@@ -84,6 +84,136 @@ pub struct LaunchSettings {
     /// Catalog DRED "Always On": `LARP_D3D12_DRED=1`; otherwise the variable is removed.
     #[serde(default)]
     pub dred_always_on: bool,
+    /// The in-game performance overlay: `LARP_OVERLAY*`, sent by [`build_launch_plan`]
+    /// through [`overlay_env`].
+    #[serde(default)]
+    pub overlay: Option<OverlayChoice>,
+}
+
+/// The in-game performance overlay as the Deck has it (camelCase over IPC). Mirrors
+/// `OverlayChoice` in the UI's contracts/overlay.ts. A missing field means the
+/// Runtime's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayChoice {
+    /// `off`, `fps`, `simple`, `detailed` or `custom`.
+    #[serde(default)]
+    pub level: Option<String>,
+    /// The custom level's items (ids from [`OVERLAY_ITEM_IDS`]).
+    #[serde(default)]
+    pub items: Vec<String>,
+    /// One of [`OVERLAY_POSITIONS`].
+    #[serde(default)]
+    pub position: Option<String>,
+    /// One of [`OVERLAY_SCALES`] (`auto`: the Runtime picks by output height).
+    #[serde(default)]
+    pub scale: Option<String>,
+}
+
+/// Every item the overlay draws, in the Runtime's order (stable ids, shared with
+/// contracts/overlay.ts and the Runtime's overlay).
+pub const OVERLAY_ITEM_IDS: [&str; 14] = [
+    "fps",
+    "frametime",
+    "low1",
+    "shaders",
+    "graph",
+    "cpu",
+    "gpu",
+    "draws",
+    "pipelines",
+    "stall",
+    "vram",
+    "upscaler",
+    "framegen",
+    "cost",
+];
+const OVERLAY_LEVELS: [&str; 5] = ["off", "fps", "simple", "detailed", "custom"];
+pub const OVERLAY_POSITIONS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
+pub const OVERLAY_SCALES: [&str; 5] = ["auto", "100", "125", "150", "200"];
+/// The Runtime's own defaults, which the Deck never sends.
+const OVERLAY_DEFAULT_LEVEL: &str = "fps";
+const OVERLAY_DEFAULT_POSITION: &str = "top-left";
+const OVERLAY_DEFAULT_SCALE: &str = "auto";
+
+/// The overlay variables a launch sets, and a plain-English line for every value left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverlayEnv {
+    pub set: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+/// The `LARP_OVERLAY*` variables for the overlay choice. Only values that differ from
+/// the Runtime's defaults are sent, and none over a value the user set himself
+/// (`user_value` reads the Deck's environment; an empty value counts as not set), as
+/// with `LARP_RESOLUTION_MAX`. `LARP_OVERLAY_KEYS` is never sent. Mirrored by
+/// `planOverlayEnv` in contracts/overlay.ts; both are checked against
+/// tests/fixtures/overlay-env-cases.json.
+pub fn overlay_env(
+    choice: Option<&OverlayChoice>,
+    user_value: impl Fn(&'static str) -> Option<OsString>,
+) -> OverlayEnv {
+    let mut out = OverlayEnv::default();
+    let Some(c) = choice else {
+        return out;
+    };
+    let mut want: Vec<(&'static str, String)> = Vec::new();
+
+    let level = c.level.as_deref().unwrap_or(OVERLAY_DEFAULT_LEVEL);
+    if !OVERLAY_LEVELS.contains(&level) {
+        out.warnings.push(format!(
+            "Overlay level {level} is not one the Runtime takes (off, fps, simple, detailed or custom); LARP_OVERLAY not sent."
+        ));
+    } else if level == "custom" {
+        for item in &c.items {
+            if !OVERLAY_ITEM_IDS.contains(&item.as_str()) {
+                out.warnings
+                    .push(format!("Overlay item {item} is not one the Runtime draws; left out of LARP_OVERLAY."));
+            }
+        }
+        let items: Vec<&str> = OVERLAY_ITEM_IDS
+            .iter()
+            .copied()
+            .filter(|id| c.items.iter().any(|i| i.as_str() == *id))
+            .collect();
+        if items.is_empty() {
+            out.warnings
+                .push("A custom overlay needs at least one item; LARP_OVERLAY not sent.".to_string());
+        } else {
+            want.push(("LARP_OVERLAY", format!("custom:{}", items.join(","))));
+        }
+    } else if level != OVERLAY_DEFAULT_LEVEL {
+        want.push(("LARP_OVERLAY", level.to_string()));
+    }
+
+    let position = c.position.as_deref().unwrap_or(OVERLAY_DEFAULT_POSITION);
+    if !OVERLAY_POSITIONS.contains(&position) {
+        out.warnings.push(format!(
+            "Overlay corner {position} is not one the Runtime takes; LARP_OVERLAY_POS not sent."
+        ));
+    } else if position != OVERLAY_DEFAULT_POSITION {
+        want.push(("LARP_OVERLAY_POS", position.to_string()));
+    }
+
+    let scale = c.scale.as_deref().unwrap_or(OVERLAY_DEFAULT_SCALE);
+    if !OVERLAY_SCALES.contains(&scale) {
+        out.warnings.push(format!(
+            "Overlay size {scale} is not one the Runtime takes (100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent."
+        ));
+    } else if scale != OVERLAY_DEFAULT_SCALE {
+        want.push(("LARP_OVERLAY_SCALE", scale.to_string()));
+    }
+
+    for (k, v) in want {
+        if user_value(k).is_some_and(|own| !own.is_empty()) {
+            out.warnings.push(format!(
+                "{k} is already set on this PC, so the Runtime uses that value; the Deck's choice ({v}) is not sent."
+            ));
+        } else {
+            out.set.push((k.to_string(), v));
+        }
+    }
+    out
 }
 
 /// What the settings give the Runtime: variables to set (in order), Deck-owned
@@ -352,7 +482,7 @@ pub fn build_launch_plan(
         ));
     }
 
-    let SettingsEnv { set, unset, warnings } = settings_env(settings);
+    let SettingsEnv { set, unset, mut warnings } = settings_env(settings);
     let mut env = vec![("NOHITCH_STATE_DIR".to_string(), state_dir.to_string_lossy().into_owned())];
     env.extend(set);
 
@@ -366,6 +496,10 @@ pub fn build_launch_plan(
     if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
         env.push(("LARP_RESOLUTION_MAX".to_string(), size));
     }
+    // The overlay: only what differs from the Runtime's defaults, never over the user's own value.
+    let overlay = overlay_env(settings.overlay.as_ref(), std::env::var_os);
+    env.extend(overlay.set);
+    warnings.extend(overlay.warnings);
 
     Ok(LaunchPlan {
         program: runtime_exe.to_path_buf(),
@@ -1187,6 +1321,87 @@ mod tests {
         assert!(s.dred_always_on);
         let bare: LaunchSettings = serde_json::from_value(serde_json::json!({ "telemetry": false })).unwrap();
         assert_eq!(bare, LaunchSettings::default());
+        // The overlay choice in the shape contracts/overlay.ts sends.
+        let o: LaunchSettings = serde_json::from_value(serde_json::json!({
+            "telemetry": true,
+            "overlay": { "level": "custom", "items": ["fps", "vram"], "position": "bottom-left", "scale": "150" }
+        }))
+        .unwrap();
+        let overlay = o.overlay.unwrap();
+        assert_eq!(overlay.level.as_deref(), Some("custom"));
+        assert_eq!(overlay.items, vec!["fps".to_string(), "vram".to_string()]);
+        assert_eq!(overlay.position.as_deref(), Some("bottom-left"));
+        assert_eq!(overlay.scale.as_deref(), Some("150"));
+    }
+
+    #[test]
+    fn overlay_matches_the_cases_shared_with_the_ui() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/overlay-env-cases.json")).unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let choice: Option<OverlayChoice> = serde_json::from_value(c["overlay"].clone()).unwrap();
+            let user = c["userSet"].as_object().unwrap().clone();
+            let out = overlay_env(choice.as_ref(), |k| user.get(k).and_then(|v| v.as_str()).map(OsString::from));
+            let want_env: Vec<(String, String)> = serde_json::from_value(c["env"].clone()).unwrap();
+            assert_eq!(out.set, want_env, "{name}");
+            let want_warnings: Vec<String> = serde_json::from_value(c["warnings"].clone()).unwrap();
+            assert_eq!(out.warnings.len(), want_warnings.len(), "{name}: {:?}", out.warnings);
+            for w in &want_warnings {
+                let hits = out.warnings.iter().filter(|x| x.contains(w.as_str())).count();
+                assert_eq!(hits, 1, "{name}: {w} in {:?}", out.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn the_plan_carries_the_overlay_lines() {
+        let own = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        if own("LARP_OVERLAY") || own("LARP_OVERLAY_POS") || own("LARP_OVERLAY_SCALE") {
+            return; // The user's own values win: the Deck sends nothing over them (the cases above).
+        }
+        let state = temp_dir("plan overlay");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+        let overlay_vars = |plan: &LaunchPlan| -> Vec<(String, String)> {
+            plan.env.iter().filter(|(k, _)| k.starts_with("LARP_OVERLAY")).cloned().collect()
+        };
+        let detailed = LaunchSettings {
+            telemetry: true,
+            overlay: Some(OverlayChoice {
+                level: Some("detailed".into()),
+                items: vec![],
+                position: Some("top-right".into()),
+                scale: Some("auto".into()),
+            }),
+            ..Default::default()
+        };
+        let plan = build_launch_plan(&runtime, &title, &detailed, &state).unwrap();
+        assert_eq!(
+            overlay_vars(&plan),
+            vec![
+                ("LARP_OVERLAY".to_string(), "detailed".to_string()),
+                ("LARP_OVERLAY_POS".to_string(), "top-right".to_string())
+            ]
+        );
+        // Overlay variables are the Runtime's to default: never removed from the child's environment.
+        assert!(plan.env_remove.iter().all(|k| !k.starts_with("LARP_OVERLAY")));
+        // The Runtime's defaults, or no choice at all, send nothing.
+        let defaults = LaunchSettings {
+            telemetry: true,
+            overlay: Some(OverlayChoice {
+                level: Some("fps".into()),
+                items: vec!["fps".into()],
+                position: Some("top-left".into()),
+                scale: Some("auto".into()),
+            }),
+            ..Default::default()
+        };
+        assert!(overlay_vars(&build_launch_plan(&runtime, &title, &defaults, &state).unwrap()).is_empty());
+        let none = LaunchSettings { telemetry: true, ..Default::default() };
+        assert!(overlay_vars(&build_launch_plan(&runtime, &title, &none, &state).unwrap()).is_empty());
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { NOT_WIRED_LABEL } from '../src/contracts/launch';
 import { STOCK_PROFILES, clampProfileForHardware, classifyStall, type HardwareVendor } from '../src/contracts/telemetry';
 import { evaluatePreflightChecks } from '../src/services/telemetryFeed';
@@ -167,6 +168,8 @@ describe('presets only describe what is sent at launch', () => {
         activeProfile: { ...STOCK_PROFILES[1] },
         hardwareTier: 'nvidia-rtx',
         overrides: {},
+        overlay: OVERLAY_DEFAULTS,
+        onChangeOverlay: () => {},
         onChangeOverrides: () => {},
         onSelectHardwareTier: () => {},
         onChangeProfile: () => {},

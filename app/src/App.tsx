@@ -45,6 +45,8 @@ import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
+import { OVERLAY_DEFAULTS, type OverlayChoice } from './contracts/overlay';
+import { OverlayQuickPicker } from './components/OverlaySection';
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
 import { hardwareChanged, type ApplyResult } from './contracts/setupSheet';
 import { markQuickGuideSeen, shouldAutoOpenQuickGuide } from './contracts/quickGuide';
@@ -100,6 +102,8 @@ export function App() {
   const [hardwareFingerprint, setHardwareFingerprint] = useState<string | null>(
     savedChoices?.hardwareFingerprint ?? null
   );
+  // The in-game performance overlay (sent as LARP_OVERLAY* only where it differs from the Runtime defaults).
+  const [overlayChoice, setOverlayChoice] = useState<OverlayChoice>(() => savedChoices?.overlay ?? { ...OVERLAY_DEFAULTS });
   // Every change to the user's own settings is kept for the next start.
   useEffect(() => {
     try {
@@ -111,13 +115,14 @@ export function App() {
           overrides: settingsOverrides,
           touched: touchedSettings,
           hardwareFingerprint,
+          overlay: overlayChoice,
         },
         window.localStorage
       );
     } catch {
       // No storage (browser preview without it): the choices still apply to this session.
     }
-  }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint]);
+  }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint, overlayChoice]);
   // Auto-Detect: the Compact Play Detect key opens All Settings and starts a detect there.
   const [autoDetectStart, setAutoDetectStart] = useState(false);
   // This PC's hardware differs from the last Auto-Detect: a banner offers a review, applies nothing.
@@ -511,7 +516,7 @@ export function App() {
     setLaunchState('launching');
     setLaunchWarnings([]);
     try {
-      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true, settingsOverrides));
+      const st = await launchRuntime(buildRuntimeLaunchRequest(activeProfile, target, true, settingsOverrides, overlayChoice));
       setLaunchWarnings(st.warnings);
       setRuntimeStatus(st);
       setLaunchState(st.running ? 'hidden-gaming' : 'standby');
@@ -923,6 +928,12 @@ export function App() {
               </div>
             </div>
 
+            <OverlayQuickPicker
+              choice={overlayChoice}
+              onChange={setOverlayChoice}
+              onOpenAll={() => setActiveTab('profiles')}
+            />
+
             <div className="kd-bay">
               <div className="kd-panel">
                 <div className="kd-panel-head">
@@ -1230,6 +1241,8 @@ export function App() {
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
+              overlay={overlayChoice}
+              onChangeOverlay={setOverlayChoice}
               onChangeOverrides={(next) => {
                 setTouchedSettings((t) =>
                   markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: activeProfile, overrides: next })
@@ -1249,6 +1262,7 @@ export function App() {
               onRevertStock={() => {
                 setSettingsOverrides({});
                 setTouchedSettings([]);
+                setOverlayChoice({ ...OVERLAY_DEFAULTS, items: [...OVERLAY_DEFAULTS.items] });
                 applyProfileSafely(STOCK_PROFILES[0]);
               }}
               onCacheReset={() => {

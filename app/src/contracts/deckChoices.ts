@@ -1,4 +1,5 @@
 import { WIRED_OVERRIDE_VALUES } from './launch';
+import { restoreOverlayChoice, type OverlayChoice } from './overlay';
 import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
 import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
 
@@ -16,6 +17,8 @@ export interface DeckChoices {
   touched: LaunchSettingId[];
   /** This PC's hardware at the last Auto-Detect (null before the first). */
   hardwareFingerprint: string | null;
+  /** The in-game performance overlay (a save from before it loads with the Runtime defaults). */
+  overlay: OverlayChoice;
 }
 
 export const DECK_CHOICES_STORAGE_KEY = 'nohitch.deck-choices.v1';
@@ -115,6 +118,7 @@ export function restoreDeckChoices(raw: unknown): DeckChoices | null {
     overrides,
     touched,
     hardwareFingerprint: typeof fp === 'string' && fp.length > 0 && fp.length <= 300 ? fp : null,
+    overlay: restoreOverlayChoice(raw.overlay),
   };
 }
 

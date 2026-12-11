@@ -9,6 +9,7 @@ import {
   saveDeckChoices,
   type DeckChoices,
 } from '../src/contracts/deckChoices';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 
 const custom: DeckChoices = {
@@ -26,6 +27,7 @@ const custom: DeckChoices = {
   overrides: { 'upscaler-quality': 'Balanced', 'dred-mode': 'Always On (Diag)' },
   touched: ['target-fps'],
   hardwareFingerprint: 'example-gpu|4318|24|16|144|32',
+  overlay: { level: 'detailed', items: ['fps', 'gpu'], position: 'bottom-right', scale: '125' },
 };
 
 function memoryStorage(seed: Record<string, string> = {}) {
@@ -130,6 +132,8 @@ describe('All Settings has an editor for every setting sent at launch', () => {
       activeProfile: { ...custom.profile },
       hardwareTier: 'nvidia-rtx',
       overrides: {},
+      overlay: OVERLAY_DEFAULTS,
+      onChangeOverlay: () => {},
       onChangeOverrides: () => {},
       onSelectHardwareTier: () => {},
       onChangeProfile: () => {},
