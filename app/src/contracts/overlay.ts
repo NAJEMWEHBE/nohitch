@@ -10,6 +10,68 @@
  * Deck is left alone, as LARP_RESOLUTION_MAX is.
  */
 
+/*
+ * LARP_OVERLAY* ENV CONTRACT (Control Deck -> Runtime)
+ *
+ * The Runtime's in-game overlay copies this block word for word. Change it only on both sides
+ * together, with tests/fixtures/overlay-env-cases.json and overlay_env in launcher.rs.
+ *
+ * Grammar (ABNF style). Every literal is exact and case-sensitive:
+ *
+ *   LARP_OVERLAY       = "off" | "fps" | "simple" | "detailed" | "custom:" ITEMS
+ *   ITEMS              = ITEM *( "," ITEM )
+ *   ITEM               = "fps" | "frametime" | "low1" | "shaders" | "graph" | "cpu" | "gpu" | "draws" | "pipelines" | "stall" | "vram" | "upscaler" | "framegen" | "cost"
+ *   LARP_OVERLAY_POS   = "top-left" | "top-right" | "bottom-left" | "bottom-right"
+ *   LARP_OVERLAY_SCALE = "auto" | "100" | "125" | "150" | "200"
+ *
+ * ITEMS: comma-separated, no spaces, lower case, each id at most once, in the order of ITEM
+ * above (the Runtime's draw order, top to bottom). At least one id. Example:
+ * LARP_OVERLAY=custom:fps,low1,vram
+ *
+ * Levels and the lines they draw (ids in ITEM order):
+ *   off      nothing (the panel is hidden at start)
+ *   fps      fps
+ *   simple   fps, frametime, low1, shaders
+ *   detailed every ITEM
+ *   custom   exactly the ids listed after "custom:"
+ * The shaders line is drawn only while shaders build.
+ *
+ * LARP_OVERLAY_POS: the screen corner the panel sits in.
+ * LARP_OVERLAY_SCALE: the panel size in percent of its base size; "auto" means the Runtime
+ * picks the size from the output height (the Runtime owns that table).
+ *
+ * Defaults (what an unset or empty variable means):
+ *   LARP_OVERLAY default: fps
+ *   LARP_OVERLAY_POS default: top-left
+ *   LARP_OVERLAY_SCALE default: auto
+ *
+ * What the Deck sends:
+ * - Only a value that differs from the default. A default is never sent, so the variable is
+ *   then absent.
+ * - Never over a value the user set (non-empty) in the Deck's own environment: that value
+ *   reaches the Runtime unchanged, and the Deck shows a warning.
+ * - Never removes a LARP_OVERLAY* variable from the Runtime's environment.
+ * - Only values from the grammar above; an invalid choice is dropped with a warning, not sent.
+ *
+ * LARP_OVERLAY_KEYS: format to be set by the Runtime. The Deck never sends it and never removes
+ * it; the Runtime documents its format when it adds it.
+ *
+ * Proposed for the Runtime (not yet decided; the Deck does not depend on it): a value outside the
+ * grammar falls back to that variable's default, with one line in the Runtime log; in ITEMS an
+ * unknown id is skipped, and a list with no known id falls back to the default level.
+ *
+ * Hotkeys (the Runtime's own; "Right Shift" is the right Shift key only):
+ * - Right Shift+F12: hide the panel, or show it again at the level it had. At Off it shows FPS
+ *   (proposed).
+ * - Right Shift+F11: the next level in the cycle Off -> FPS -> Simple -> Detailed -> Off.
+ * - Custom is a start level only and is not in the cycle (proposed; nothing in the Deck says
+ *   otherwise): from Custom, Right Shift+F11 goes to Off, and Custom comes back at the next
+ *   launch.
+ * - A level picked in game lasts for that session only; the next launch starts on LARP_OVERLAY.
+ *
+ * END OF LARP_OVERLAY* ENV CONTRACT
+ */
+
 /** Every item the overlay can draw, in the order the Runtime draws them. Stable ids. */
 export const OVERLAY_ITEM_IDS = [
   'fps',
@@ -170,7 +232,7 @@ export function planOverlayEnv(
   }
 
   if (!OVERLAY_SCALES.includes(scale)) {
-    warnings.push(`Overlay size ${scale} is not one the Runtime takes (100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent.`);
+    warnings.push(`Overlay size ${scale} is not one the Runtime takes (auto, 100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent.`);
   } else if (scale !== OVERLAY_DEFAULTS.scale) {
     want.push(['LARP_OVERLAY_SCALE', scale]);
   }

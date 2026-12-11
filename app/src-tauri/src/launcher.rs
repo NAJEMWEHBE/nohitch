@@ -208,7 +208,7 @@ pub fn overlay_env(
     let scale = c.scale.as_deref().unwrap_or(OVERLAY_DEFAULT_SCALE);
     if !OVERLAY_SCALES.contains(&scale) {
         out.warnings.push(format!(
-            "Overlay size {scale} is not one the Runtime takes (100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent."
+            "Overlay size {scale} is not one the Runtime takes (auto, 100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent."
         ));
     } else if scale != OVERLAY_DEFAULT_SCALE {
         want.push(("LARP_OVERLAY_SCALE", scale.to_string()));
