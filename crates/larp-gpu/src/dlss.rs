@@ -1345,13 +1345,6 @@ impl ResetStreak {
     }
 }
 
-/// The preset hinted for a PerfQualityValue ([`perf_quality`]): the one
-/// the run asks (`LARP_DLSS_PRESET`), else NVIDIA's default for that mode:
-/// "Preset K: Default preset for DLAA/Balanced/Quality modes", "Preset L:
-/// Default preset for UltraPerformance mode", "Preset M: Default preset for
-/// Performance mode" (Guide 3.12; `nvsdk_ngx_defs.h`). The layer hinted M
-/// for every mode before, so Quality, where it renders by default, ran
-/// Performance's model.
 /// Each mode's preset hint, by its PerfQualityValue (`nvsdk_ngx_defs.h`
 /// `NVSDK_NGX_PerfQuality_Value`: MaxPerf 0, Balanced 1, MaxQuality 2,
 /// UltraPerformance 3, UltraQuality 4, DLAA 5).
@@ -1364,6 +1357,13 @@ const PRESET_HINTS: [(&std::ffi::CStr, i32); 6] = [
     (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
 ];
 
+/// The preset hinted for a PerfQualityValue ([`perf_quality`]): the one
+/// the run asks (`LARP_DLSS_PRESET`), else NVIDIA's default for that mode:
+/// "Preset K: Default preset for DLAA/Balanced/Quality modes", "Preset L:
+/// Default preset for UltraPerformance mode", "Preset M: Default preset for
+/// Performance mode" (Guide 3.12; `nvsdk_ngx_defs.h`). The layer hinted M
+/// for every mode before, so Quality, where it renders by default, ran
+/// Performance's model.
 pub(crate) fn preset_for(quality: i32, asked: Option<u32>) -> u32 {
     asked.unwrap_or(match quality {
         0 => PRESET_M,
