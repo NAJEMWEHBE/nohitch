@@ -1,4 +1,20 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  InputTestLoop,
+  LIT_HOLD_MS,
+  applyInputTestStatus,
+  applyPcPress,
+  emptyInputTestView,
+  litActionOutputs,
+  pcTokenFromKeyEvent,
+  pcTokenFromMouseButton,
+  pcTokenFromWheel,
+  pruneLit,
+  shouldRunInputTest,
+  type InputTestView,
+} from '../contracts/inputTest';
+import { pollInputTest, startInputTest, stopInputTest } from '../services/tauriBridge';
+import { InputTestStrip } from './InputTestStrip';
 import {
   ACTION_GROUPS,
   CANONICAL_ACTIONS,
@@ -76,6 +92,10 @@ export interface ControlsTabProps {
   initialFeedback?: KeymapEditorFeedback | null;
   /** Slot at the top of the Controls tab reserved for Ticket 06's live input test strip. */
   testStripSlot?: ReactNode;
+  /** The desktop backend's live pad test runs (start/poll/stop_input_test). */
+  liveInputTest?: boolean;
+  /** Optional initial test-strip state (used by tests to render fed presses and notices). */
+  initialInputTestView?: InputTestView;
   /** Optional binding-slot renderer seam override. */
   renderPcBindingSlots?: (
     action: CanonicalActionSpec,
@@ -137,11 +157,93 @@ export function ControlsTab({
   initialCapture = null,
   initialFeedback = null,
   testStripSlot,
+  liveInputTest = false,
+  initialInputTestView,
   renderPcBindingSlots,
 }: ControlsTabProps) {
   const [showOptionalLook, setShowOptionalLook] = useState(initialShowOptionalLook);
   const [capturing, setCapturing] = useState<ActiveCaptureTarget | null>(initialCapture);
   const [feedback, setFeedback] = useState<KeymapEditorFeedback | null>(initialFeedback);
+
+  // Live test strip (ADR 0007): pads are read only while this tab shows, the Deck is visible
+  // and in front, and no key is being picked; leaving the tab unmounts this and stops it.
+  const [testView, setTestView] = useState<InputTestView>(() => initialInputTestView ?? emptyInputTestView());
+  const [documentHidden, setDocumentHidden] = useState(() => typeof document !== 'undefined' && document.hidden);
+  const [windowFocused, setWindowFocused] = useState(
+    () => typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onVisibility = () => setDocumentHidden(document.hidden);
+    const onFocus = () => setWindowFocused(true);
+    const onBlur = () => setWindowFocused(false);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+  const testRuns = shouldRunInputTest({
+    enabled: liveInputTest,
+    documentHidden,
+    windowFocused,
+    capturing: capturing !== null,
+  });
+  const testLoopRef = useRef<InputTestLoop | null>(null);
+  useEffect(() => {
+    if (!liveInputTest) return;
+    const loop = new InputTestLoop({
+      start: startInputTest,
+      poll: pollInputTest,
+      stop: stopInputTest,
+      onStatus: (status) => setTestView((prev) => applyInputTestStatus(prev, status, Date.now())),
+    });
+    testLoopRef.current = loop;
+    return () => {
+      loop.dispose();
+      testLoopRef.current = null;
+    };
+  }, [liveInputTest]);
+  useEffect(() => {
+    testLoopRef.current?.setActive(testRuns);
+    if (!testRuns) {
+      setTestView((prev) => ({ ...prev, lit: prev.lit.filter((l) => l.family === 'pc') }));
+    }
+  }, [testRuns, liveInputTest]);
+
+  // Live test strip: keyboard and mouse presses in the Deck's own window (never a game's).
+  // Passive listeners: they only look, and are off while a key is being picked.
+  useEffect(() => {
+    if (capturing !== null || documentHidden || typeof window === 'undefined') return;
+    const light = (token: string | null) => {
+      if (token) setTestView((prev) => applyPcPress(prev, token, Date.now()));
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.repeat) light(pcTokenFromKeyEvent(event));
+    };
+    const onMouseDown = (event: MouseEvent) => light(pcTokenFromMouseButton(event.button));
+    const onWheel = (event: WheelEvent) => light(pcTokenFromWheel(event.deltaY));
+    window.addEventListener('keydown', onKeyDown, { passive: true });
+    window.addEventListener('mousedown', onMouseDown, { passive: true });
+    window.addEventListener('wheel', onWheel, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('wheel', onWheel);
+    };
+  }, [capturing, documentHidden]);
+
+  // A tap stays lit for a moment, then fades.
+  useEffect(() => {
+    if (testView.lit.length === 0) return;
+    const oldest = Math.min(...testView.lit.map((l) => l.at));
+    const wait = Math.max(16, oldest + LIT_HOLD_MS - Date.now());
+    const timer = setTimeout(() => setTestView((prev) => pruneLit(prev, Date.now())), wait);
+    return () => clearTimeout(timer);
+  }, [testView.lit]);
   const rtl = isRtlLocale(locale);
   const effectiveProfile = resolveEffectiveProfile(keymapState.promptProfile, detectedFamily);
   const isLocked = keymapState.promptProfile !== 'auto';
@@ -277,6 +379,11 @@ export function ControlsTab({
     if (readOnly) return;
     onPatchKeymap?.([patch]);
   };
+
+  const litOutputs = useMemo(
+    () => litActionOutputs(testView.lit, keymapState.bindings),
+    [testView.lit, keymapState.bindings]
+  );
 
   const bindingByOutput = useMemo(() => {
     const map = new Map<string, ActionBindingSlots>();
@@ -473,12 +580,12 @@ export function ControlsTab({
         aria-label={tControls(locale, 'controls.testStrip.label')}
       >
         {testStripSlot ?? (
-          <div className="kd-controls-test-standby">
-            <span className="kd-lamp" aria-hidden="true" />
-            <span className="kd-subtitle" style={{ margin: 0 }}>
-              {tControls(locale, 'controls.testStrip.standby')}
-            </span>
-          </div>
+          <InputTestStrip
+            view={testView}
+            locale={locale}
+            activeFamily={detectedFamily}
+            capturing={capturing !== null}
+          />
         )}
       </div>
 
@@ -892,8 +999,10 @@ export function ControlsTab({
                       return (
                         <tr
                           key={action.output}
+                          className={litOutputs.has(action.output.toLowerCase()) ? 'is-test-lit' : undefined}
                           data-action={action.output}
                           data-optional={action.optional ? 'true' : undefined}
+                          data-test-lit={litOutputs.has(action.output.toLowerCase()) ? 'true' : undefined}
                           aria-label={rowAria}
                         >
                           <th scope="row" className="kd-controls-action-cell">
