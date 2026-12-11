@@ -249,22 +249,44 @@ fn every_value_the_control_deck_sends_is_taken() {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     if let Some(cases) = deck_file("app/tests/fixtures/overlay-env-cases.json") {
-        sent.extend(sent_pairs(&cases));
+        let pairs = sent_pairs(&cases);
+        assert!(!pairs.is_empty(), "app/tests/fixtures/overlay-env-cases.json: no pair read from the Deck's cases");
+        sent.extend(pairs);
     }
     for (name, value) in &sent {
-        let taken = match name.as_str() {
-            "LARP_OVERLAY" => parse_level(value).err(),
-            "LARP_OVERLAY_POS" => parse_corner(value).err(),
-            "LARP_OVERLAY_SCALE" => parse_scale(value).err(),
-            other => Some(format!("{other} is not a variable the Runtime reads")),
-        };
-        assert_eq!(taken, None, "{name}={value}");
+        assert_eq!(taken(name, value), Ok(()), "{name}={value}");
     }
     if let Some(contract) = deck_file("app/src/contracts/overlay.ts") {
         let list = contract.split("OVERLAY_ITEM_IDS = [").nth(1).and_then(|s| s.split(']').next()).expect("the ids");
         let ids: Vec<&str> = list.split(',').map(|s| s.trim().trim_matches('\'')).filter(|s| !s.is_empty()).collect();
         assert_eq!(ids, ITEMS.iter().map(|i| i.1).collect::<Vec<_>>());
     }
+}
+
+/// Whether the Runtime takes `value` for the variable `name`, by the parser
+/// it reads that variable with ([`config`]).
+fn taken(name: &str, value: &str) -> Result<(), String> {
+    match name {
+        "LARP_OVERLAY" => parse_level(value).map(drop),
+        "LARP_OVERLAY_POS" => parse_corner(value).map(drop),
+        "LARP_OVERLAY_SCALE" => parse_scale(value).map(drop),
+        "LARP_OVERLAY_KEYS" => parse_keys(value).map(drop),
+        other => Err(format!("{other} is not a variable the Runtime reads")),
+    }
+}
+
+/// Every variable the Runtime reads is checked by its own parser; the keys
+/// too, which the Deck may send.
+#[test]
+fn each_variable_is_checked_by_the_runtimes_parser() {
+    assert_eq!(taken("LARP_OVERLAY_KEYS", "rshift+f12,rshift+f11"), Ok(()));
+    assert_eq!(taken("LARP_OVERLAY_KEYS", "rctrl+home, f9"), Ok(()));
+    assert!(taken("LARP_OVERLAY_KEYS", "rshift+f12").is_err(), "one key is not two");
+    assert!(taken("LARP_OVERLAY_KEYS", "shift+f12,rshift+f11").is_err(), "a modifier with no side");
+    assert_eq!(taken("LARP_OVERLAY", "custom:fps"), Ok(()));
+    assert!(taken("LARP_OVERLAY_POS", "middle").is_err());
+    assert!(taken("LARP_OVERLAY_SCALE", "300").is_err());
+    assert!(taken("LARP_OVERLAY_COLOUR", "red").unwrap_err().contains("not a variable"));
 }
 
 /// The pairs the Deck's shared cases say are sent, each written
