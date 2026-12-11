@@ -201,13 +201,17 @@ export const CONTROLS_STRINGS = {
       'Shows a 2-second in-game corner notice when your active Prompt Profile switches.',
 
     // Quick Guide Controls card contract (`quickGuide.controls.*`)
-    'quickGuide.controls.title': 'Controls & Controller Prompts',
+    'quickGuide.controls.title': 'Controls',
+    'quickGuide.controls.headline': 'Your Controls: PS5, Xbox & PC',
     'quickGuide.controls.summary':
-      'View side-by-side PlayStation, Xbox, and PC Keyboard & Mouse controls, and lock your preferred Prompt Profile in one click.',
-    'quickGuide.controls.cta': 'Open Controls Guide',
-    'quickGuide.controls.highlight1': 'Xbox in-game prompts shown beside PlayStation symbols or PC keys',
-    'quickGuide.controls.highlight2': 'Switch between Auto, PlayStation, Xbox, or PC Keyboard & Mouse anytime',
-    'quickGuide.controls.highlight3': 'Optional keyboard camera keys stay hidden until you need them',
+      'Switch smoothly between Auto, PlayStation, Xbox, and PC Keyboard & Mouse prompts, press F1 in-game for a quick controls peek, and verify every button live in the Controls tab.',
+    'quickGuide.controls.cta': 'Open Controls',
+    'quickGuide.controls.highlight1':
+      'Auto follows the last controller or keyboard & mouse you used; lock PlayStation, Xbox, or PC anytime.',
+    'quickGuide.controls.highlight2':
+      'Press F1 while playing for an in-game controls peek, or F10 for the full Controls page.',
+    'quickGuide.controls.highlight3':
+      'Use the live button tester in the Controls tab to confirm your pad, keys, and mouse respond before play.',
   },
   ar: {
     // Rail & tab header
@@ -401,13 +405,17 @@ export const CONTROLS_STRINGS = {
       'يعرض إشعاراً هادئاً لمدة ثانيتين في الزاوية داخل اللعبة عند تبديل ملف الأيقونات.',
 
     // Quick Guide Controls card contract (`quickGuide.controls.*`)
-    'quickGuide.controls.title': 'التحكم وأيقونات اليد',
+    'quickGuide.controls.title': 'التحكم',
+    'quickGuide.controls.headline': 'أدوات التحكم: PS5 وإكس بوكس والحاسب',
     'quickGuide.controls.summary':
-      'استعرض أزرار بلايستيشن وإكس بوكس ولوحة المفاتيح والفأرة جنباً إلى جنب، وثبّت ملف الأيقونات المفضّل بضغطة واحدة.',
-    'quickGuide.controls.cta': 'افتح دليل التحكم',
-    'quickGuide.controls.highlight1': 'أيقونات Xbox الأصلية بجانب رموز بلايستيشن أو مفاتيح الحاسب',
-    'quickGuide.controls.highlight2': 'بدّل بين التلقائي وبلايستيشن وإكس بوكس ولوحة المفاتيح في أي وقت',
-    'quickGuide.controls.highlight3': 'أزرار تحريك الكاميرا بلوحة المفاتيح مخفية افتراضياً حتى تحتاجها',
+      'بدّل بسلاسة بين التلقائي وبلايستيشن وإكس بوكس ولوحة المفاتيح والفأرة، واضغط F1 داخل اللعبة لمعاينة سريعة للأزرار، واختبر كل زر مباشرة في تبويب التحكم.',
+    'quickGuide.controls.cta': 'افتح التحكم',
+    'quickGuide.controls.highlight1':
+      'الوضع التلقائي يتبع آخر يد تحكم أو لوحة مفاتيح وفأرة استخدمتها، ويمكنك تثبيت بلايستيشن أو إكس بوكس أو الحاسب في أي وقت.',
+    'quickGuide.controls.highlight2':
+      'اضغط F1 أثناء اللعب لمعاينة سريعة للأزرار، أو F10 لفتح صفحة التحكم الكاملة.',
+    'quickGuide.controls.highlight3':
+      'استخدم أداة الاختبار المباشر للأزرار في تبويب التحكم للتأكد من استجابة اليد والمفاتيح والفأرة قبل اللعب.',
   },
 } as const;
 
@@ -441,6 +449,7 @@ export interface QuickGuideCardDescriptor {
   readonly id: 'controls';
   readonly tab: 'controls';
   readonly titleKey: ControlsStringKey;
+  readonly headlineKey: ControlsStringKey;
   readonly summaryKey: ControlsStringKey;
   readonly ctaKey: ControlsStringKey;
   readonly highlightKeys: readonly ControlsStringKey[];
@@ -450,6 +459,7 @@ export const QUICK_GUIDE_CONTROLS_CARD: QuickGuideCardDescriptor = {
   id: 'controls',
   tab: 'controls',
   titleKey: 'quickGuide.controls.title',
+  headlineKey: 'quickGuide.controls.headline',
   summaryKey: 'quickGuide.controls.summary',
   ctaKey: 'quickGuide.controls.cta',
   highlightKeys: [
@@ -464,6 +474,7 @@ export interface LocalizedQuickGuideCard {
   tab: 'controls';
   dir: 'ltr' | 'rtl';
   title: string;
+  headline: string;
   summary: string;
   cta: string;
   highlights: string[];
@@ -475,6 +486,7 @@ export function getQuickGuideControlsCard(locale: ControlsLocale = 'en'): Locali
     tab: QUICK_GUIDE_CONTROLS_CARD.tab,
     dir: isRtlLocale(locale) ? 'rtl' : 'ltr',
     title: tControls(locale, QUICK_GUIDE_CONTROLS_CARD.titleKey),
+    headline: tControls(locale, QUICK_GUIDE_CONTROLS_CARD.headlineKey),
     summary: tControls(locale, QUICK_GUIDE_CONTROLS_CARD.summaryKey),
     cta: tControls(locale, QUICK_GUIDE_CONTROLS_CARD.ctaKey),
     highlights: QUICK_GUIDE_CONTROLS_CARD.highlightKeys.map((k) => tControls(locale, k)),

@@ -1429,7 +1429,7 @@ export function App(props: AppProps) {
               <div>
                 <h1 className="kd-title">Quick Guide</h1>
                 <p className="kd-subtitle">
-                  Five-step setup covering folder safety, live GPU Auto-Detect, clean-room title selection, Preflight lights, and deck modes.
+                  Six-step setup covering folder safety, live GPU Auto-Detect, clean-room title selection, Preflight lights, deck modes, and your controls.
                 </p>
               </div>
             </div>
@@ -1451,6 +1451,7 @@ export function App(props: AppProps) {
               onRunPreflight={runRealHostProbe}
               onOpenPreflightTab={() => setActiveTab('preflight')}
               onOpenAllSettingsTab={() => setActiveTab('profiles')}
+              onOpenControlsTab={() => setActiveTab('controls')}
               onOpenCompactPlay={() => {
                 setDeckMode('compact');
                 setActiveTab('deck');
@@ -1606,6 +1607,7 @@ export function App(props: AppProps) {
           onRunPreflight={runRealHostProbe}
           onOpenPreflightTab={() => setActiveTab('preflight')}
           onOpenAllSettingsTab={() => setActiveTab('profiles')}
+          onOpenControlsTab={() => setActiveTab('controls')}
           onOpenCompactPlay={() => {
             setDeckMode('compact');
             setActiveTab('deck');

@@ -748,7 +748,7 @@ select {
 
 .qg-rail {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   background-color: var(--kd-asphalt-900);
   border-bottom: var(--kd-rule);
 }
@@ -1186,6 +1186,21 @@ select {
   }
 }
 
+@keyframes qgControlsRailShift {
+  0%, 26% {
+    transform: translateX(0);
+  }
+  33%, 59% {
+    transform: translateX(132px);
+  }
+  66%, 92% {
+    transform: translateX(264px);
+  }
+  100% {
+    transform: translateX(0);
+  }
+}
+
 .qg-anim-folder-glide {
   animation: qgFolderGlide 4.2s var(--kd-ease) infinite;
 }
@@ -1212,6 +1227,10 @@ select {
 
 .qg-anim-bracket {
   animation: qgBracketShift 5.2s var(--kd-ease) infinite;
+}
+
+.qg-anim-controls-rail {
+  animation: qgControlsRailShift 6.6s var(--kd-ease) infinite;
 }
 
 .qg-schematic.is-paused * {
