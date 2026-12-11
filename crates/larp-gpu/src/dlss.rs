@@ -1050,12 +1050,12 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
 /// Performance 32, Ultra Performance 72), and AMD's FSR document's table
 /// rounds it up too (`ceil(8 * n^2)`); FSR's own code
 /// (`ffxFsr3UpscalerGetJitterPhaseCount`) cuts it down, which at the seen
-/// 1712 for 2560 gave 17, below NVIDIA's 17.89. The ratio is taken in
-/// doubles and a hair under a whole number is that number, so an exact
-/// ratio (2560 for 1280: 32) is not rounded past it.
+/// 1712 for 2560 gave 17, below NVIDIA's 17.89. In whole numbers,
+/// `ceil(8 * display^2 / render^2)`, so an exact ratio (2560 for 1280: 32)
+/// is not rounded past and one a hair over a whole number is rounded up.
 fn jitter_phase_count(render: u32, display: u32) -> i32 {
-    let ratio = f64::from(display) / f64::from(render.max(1));
-    (8.0 * ratio * ratio - 1e-6).ceil().max(1.0) as i32
+    let (r, d) = (u64::from(render.max(1)), u64::from(display));
+    (8 * d * d).div_ceil(r * r).clamp(1, i32::MAX as u64) as i32
 }
 
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
@@ -1670,17 +1670,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let capture = crate::dlssevidence::capture_now();
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        if capture {
-            // Before DLSS reads them (`input` takes them to its layout).
-            crate::dlssevidence::capture_vectors(
-                list,
-                vectors,
-                render,
-                mv_scale(scale, &ngx.feed),
-                (jitter_before, title_jitter),
-                feature_flags(ctx.flags, false, &ngx.feed) & DLSS_MV_JITTERED != 0,
-            );
-        }
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -1697,6 +1686,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        if capture {
+            // After `input` brought them up to date, before DLSS reads them.
+            let at_output = ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0;
+            crate::dlssevidence::capture_vectors(
+                list,
+                title_vectors,
+                if at_output { upscale } else { render },
+                mv_scale(scale, &ngx.feed),
+                (jitter_before, title_jitter),
+                feature_flags(ctx.flags, false, &ngx.feed) & DLSS_MV_JITTERED != 0,
+            );
+        }
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
@@ -2052,10 +2053,17 @@ mod mapping_tests {
         assert_eq!(jitter_phase_count(1280, 2560), 32, "Performance");
         assert_eq!(jitter_phase_count(1280, 3840), 72, "Ultra Performance");
         assert_eq!(jitter_phase_count(1920, 2880), 18, "Quality, exactly 1.5");
-        // Never below the area ratio's 8 times.
-        for render in (640..=2560).step_by(16) {
-            let ratio = 2560.0 / render as f64;
-            assert!(f64::from(jitter_phase_count(render, 2560)) >= 8.0 * ratio * ratio - 1e-3, "{render}");
+        // Exactly the area ratio's 8 times rounded up, in whole numbers:
+        // ratios a hair over a whole number (3920 for 4801: 12.0000005)
+        // round up too.
+        assert_eq!(jitter_phase_count(3920, 4801), 13);
+        assert_eq!(jitter_phase_count(2911, 5042), 25);
+        assert_eq!(jitter_phase_count(4080, 5201), 14);
+        for display in [1280u64, 1920, 2560, 3440, 3840, 4801, 5042] {
+            for render in (640..=display).step_by(7) {
+                let least = (8 * display * display).div_ceil(render * render);
+                assert_eq!(jitter_phase_count(render as u32, display as u32) as u64, least, "{render} for {display}");
+            }
         }
     }
 
