@@ -158,6 +158,8 @@ pub struct HostProbeReport {
     pub free_disk_gb: f64,
     pub disk_space_status: DiskSpaceStatus,
     pub probe_mode: String,
+    /// Total physical system RAM in MiB (`GlobalMemoryStatusEx`); 0 when unknown.
+    pub total_ram_mb: u64,
     pub hardware: HardwareProbe,
 }
 
@@ -268,6 +270,7 @@ pub fn probe_host_environment_in(
         free_disk_gb: hardware.free_disk_gb,
         disk_space_status: hardware.disk_space_status,
         probe_mode: hardware.probe_mode.clone(),
+        total_ram_mb: hardware.total_ram_mb,
         hardware,
     }
 }
@@ -1412,6 +1415,9 @@ mod tests {
         assert!(report.cache_save_isolated);
         assert!(report.probe_mode == "real_dxgi" || report.probe_mode == "fallback");
         assert_eq!(report.vendor_tier, report.hardware.vendor_profile);
+        assert_eq!(report.total_ram_mb, report.hardware.total_ram_mb);
+        #[cfg(windows)]
+        assert!(report.total_ram_mb > 0);
 
         let _ = fs::remove_dir_all(&root);
     }
