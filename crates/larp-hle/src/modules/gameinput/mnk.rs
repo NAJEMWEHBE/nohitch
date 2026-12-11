@@ -625,3 +625,29 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The layout the release ships next to the Runtime (`assets/bindings.ini`).
+    const SHIPPED: &str = include_str!("../../../../../assets/bindings.ini");
+
+    #[test]
+    fn the_shipped_layout_reads() {
+        let b = parse(SHIPPED).expect("assets/bindings.ini must parse");
+        assert!(b.aim.menus, "the mouse points and clicks on menus");
+        let presses = |bit: u32| b.buttons.iter().filter(|(_, x)| *x == bit).map(|(k, _)| *k).collect::<Vec<_>>();
+        assert!(presses(A).contains(&13), "Enter is A");
+        assert!(presses(MENU).contains(&27), "Esc is Menu");
+        assert_eq!(b.axes[AXES.iter().position(|a| *a == "RT").unwrap()], vec![1], "left click fires");
+        assert_eq!(b.axes[AXES.iter().position(|a| *a == "MoveUp").unwrap()], vec![b'W']);
+        assert_eq!(b.sprint, vec![16]);
+    }
+
+    #[test]
+    fn a_bad_line_names_its_number() {
+        let e = parse("A = Enter\nNotAButton = Q\n").err().unwrap();
+        assert!(e.starts_with("line 2:"), "{e}");
+    }
+}

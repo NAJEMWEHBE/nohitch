@@ -6,6 +6,10 @@ import react from '@vitejs/plugin-react';
 // The Auto-Detect engine imports the shared tuner core and its data from ../tools
 // (one source of truth with the Node CLI), so the dev server must be allowed to serve it.
 const sharedToolsDir = fileURLToPath(new URL('../tools', import.meta.url));
+// The Controls list reads the shipped mouse and keyboard layout (assets/bindings.ini).
+const sharedAssetsDir = fileURLToPath(new URL('../assets', import.meta.url));
+// tests/controls.test.ts checks that layout against the Runtime's own input names.
+const runtimeInputDir = fileURLToPath(new URL('../crates/larp-hle/src/modules/gameinput', import.meta.url));
 
 export default defineConfig({
   plugins: [react()],
@@ -14,7 +18,7 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     fs: {
-      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir],
+      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir, sharedAssetsDir, runtimeInputDir],
     },
   },
   test: {

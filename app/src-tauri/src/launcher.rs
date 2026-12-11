@@ -281,6 +281,21 @@ pub fn resolve_runtime_exe(deck_exe: &Path, override_var: Option<OsString>) -> P
 }
 
 /// Checks the inputs and builds the plan. Nothing is started here.
+/// The mouse and keyboard layout the release ships next to the Runtime.
+pub const BINDINGS_FILE_NAME: &str = "bindings.ini";
+
+/// The layout to send as `LARP_MNK_BINDINGS`: `bindings.ini` next to the Runtime,
+/// unless the user already names a layout of his own in that variable (it reaches
+/// the Runtime through the inherited environment). Without it, mouse and keyboard
+/// stay off in the Runtime and menus ignore clicks.
+pub fn mnk_bindings(runtime_dir: &Path, user_value: Option<OsString>) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let file = runtime_dir.join(BINDINGS_FILE_NAME);
+    file.is_file().then_some(file)
+}
+
 pub fn build_launch_plan(
     runtime_exe: &Path,
     title_exe: &Path,
@@ -315,6 +330,9 @@ pub fn build_launch_plan(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    if let Some(layout) = mnk_bindings(&cwd, std::env::var_os("LARP_MNK_BINDINGS")) {
+        env.push(("LARP_MNK_BINDINGS".to_string(), layout.to_string_lossy().into_owned()));
+    }
 
     Ok(LaunchPlan {
         program: runtime_exe.to_path_buf(),
@@ -939,6 +957,18 @@ mod tests {
             .collect();
         others.sort();
         assert_eq!(removed, others);
+    }
+
+    #[test]
+    fn mouse_and_keyboard_layout_next_to_the_runtime_is_sent() {
+        let dir = temp_dir("mnk");
+        // No layout file: nothing sent.
+        assert_eq!(mnk_bindings(&dir, None), None);
+        fs::write(dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
+        assert_eq!(mnk_bindings(&dir, None), Some(dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(mnk_bindings(&dir, Some(OsString::new())), Some(dir.join(BINDINGS_FILE_NAME)));
+        // A layout the user named himself wins: the Deck sends nothing over it.
+        assert_eq!(mnk_bindings(&dir, Some(OsString::from("D:\\mine.ini"))), None);
     }
 
     #[test]
