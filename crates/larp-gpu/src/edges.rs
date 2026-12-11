@@ -89,9 +89,6 @@ fn on_off(value: &str) -> Option<bool> {
 /// on). Anything else is refused, with the text to log.
 pub fn parse_linear(value: Option<&str>) -> Result<Linear, String> {
     let Some(value) = value else { return Ok(Linear::Off) };
-    if !value.is_empty() {
-        return Ok(Linear::Off); // stub: the test comes first
-    }
     match value.trim().to_ascii_lowercase().as_str() {
         "null" => Ok(Linear::Null),
         "all" => Ok(Linear::All),
@@ -107,9 +104,6 @@ pub fn parse_linear(value: Option<&str>) -> Result<Linear, String> {
 /// `stretch` or off keeps DXGI's stretch. Anything else is refused.
 pub fn parse_scaling(value: Option<&str>) -> Result<bool, String> {
     let Some(value) = value else { return Ok(false) };
-    if !value.is_empty() {
-        return Ok(false); // stub: the test comes first
-    }
     match value.trim().to_ascii_lowercase().as_str() {
         "none" => Ok(true),
         "stretch" => Ok(false),
@@ -123,9 +117,6 @@ pub fn parse_scaling(value: Option<&str>) -> Result<bool, String> {
 /// A switch that is on or off (`name` for the refusal's text).
 pub fn parse_on(name: &str, value: Option<&str>) -> Result<bool, String> {
     let Some(value) = value else { return Ok(false) };
-    if !value.is_empty() {
-        return Ok(false); // stub: the test comes first
-    }
     on_off(value).ok_or_else(|| format!("{name}={value} is not on or off"))
 }
 
@@ -181,16 +172,14 @@ const LINEAR_MIN_MAG: u32 = 0x14;
 /// its mip filter and reduction (comparison, minimum, maximum) kept; an
 /// anisotropic filter as it is.
 pub const fn linear_filter(filter: u32) -> u32 {
-    // stub: the test comes first
-    let _ = (ANISOTROPIC, LINEAR_MIN_MAG);
-    filter
+    if filter & ANISOTROPIC != 0 { filter } else { filter | LINEAR_MIN_MAG }
 }
 
 /// The filter a sampler gets under `linear`: `null_slot` for the layer's
 /// sampler of slots the title gave nothing.
 pub const fn filter_for(linear: Linear, null_slot: bool, filter: u32) -> u32 {
     match (linear, null_slot) {
-        // stub: the test comes first
+        (Linear::All, _) | (Linear::Null, true) => linear_filter(filter),
         _ => filter,
     }
 }
@@ -313,8 +302,8 @@ impl JitterWatch {
     /// Takes a dispatch's jitter (x, y in render pixels); a finding at the
     /// dispatch that makes it, once.
     pub fn see(&mut self, jitter: [f32; 2]) -> Option<Jitter> {
-        if !self.found {
-            return None; // stub: the test comes first
+        if self.found {
+            return None;
         }
         let bits = jitter.map(f32::to_bits);
         if self.last == Some(bits) {
@@ -392,7 +381,7 @@ impl Shown {
     /// size than the client area are stretched to it, and an unaware
     /// process's window is stretched by the monitor's scale.
     pub fn scaled(&self) -> bool {
-        false // stub: the test comes first
+        self.buffers != self.client || (self.awareness == 0 && self.dpi != 96)
     }
 }
 

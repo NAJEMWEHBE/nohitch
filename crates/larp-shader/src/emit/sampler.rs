@@ -2,8 +2,9 @@
 //! `SQ_IMG_SAMP_WORD0-3` layout) as a D3D12 static sampler.
 //!
 //! Word 0: address modes x, y, z (bits 0-8, 3 each), log2 of the maximum
-//! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
-//! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
+//! anisotropy (9-11), comparison function (12-14), unnormalized
+//! coordinates (15, `FORCE_UNNORMALIZED`: [`unnormalized`]), reduction
+//! (29-30: 0 filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
 //! magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
@@ -70,5 +71,41 @@ impl StaticSampler {
             min_lod,
             max_lod,
         }
+    }
+}
+
+/// Whether the four sampler words ask for unnormalized coordinates (word 0
+/// bit 15, `FORCE_UNNORMALIZED`): the sampling instruction's coordinates are
+/// then in texels of the base level, as with the instruction's own `unorm`
+/// bit. A D3D12 sampler has no such mode, so the translation divides them by
+/// the size of level 0 (`crate::emit::lower`, the sample's coordinates).
+pub fn unnormalized(w: [u32; 4]) -> bool {
+    let _ = w;
+    false // stub: the test comes first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_0_bit_15_asks_for_unnormalized_coordinates() {
+        assert!(unnormalized([0x8000, 0, 0, 0]));
+        assert!(unnormalized([0x8092, 0x00c0_0000, 0x1850_0000, 0]));
+    }
+
+    #[test]
+    fn other_sampler_words_keep_normalized_coordinates() {
+        // Clamp to the last texel on x, y and z, bilinear, a mip range.
+        assert!(!unnormalized([0x92, 0x00c0_0000, 0x1850_0000, 0]));
+        // Every other bit of every word set.
+        assert!(!unnormalized([!0x8000, !0, !0, !0]));
+    }
+
+    #[test]
+    fn the_bit_changes_nothing_else_of_the_host_sampler() {
+        let plain = StaticSampler::from_words([0x92, 0x00c0_0000, 0x1850_0000, 0]);
+        let unnormalized = StaticSampler::from_words([0x8092, 0x00c0_0000, 0x1850_0000, 0]);
+        assert_eq!(plain, unnormalized);
     }
 }
