@@ -2171,8 +2171,12 @@ mod tests {
         }
     }
 
+    /// Serializes unit tests that touch the process-wide `HOLD` / `AT_PHASES` atomics.
+    static PROCESS_FLAGS_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn gameplay_hitch_never_ramps_background_tail() {
+        let _lock = PROCESS_FLAGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Reproduces the Round 2 break test: once frames are presenting, a 300 ms stall
         // (with or without IN_WAIT) must pause Background Tail, never ramp it to full speed.
         let prev_workers = WORKERS.swap(16, Ordering::Relaxed);
@@ -2270,7 +2274,7 @@ mod tests {
 
     #[test]
     fn bulk_building_is_hold_or_phases() {
-        // The two flags are process-wide: this is the only test that sets them.
+        let _lock = PROCESS_FLAGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (hold, phases) = (HOLD.load(Ordering::Relaxed), AT_PHASES.load(Ordering::Relaxed));
         for (h, a, bulk) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
             HOLD.store(h, Ordering::Relaxed);
