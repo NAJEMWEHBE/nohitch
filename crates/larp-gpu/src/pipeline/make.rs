@@ -162,7 +162,9 @@ impl Pending {
             }
             made = super::blobs::with_pending_key(&self.key, host);
         }
-        let compute = made.is_some() && self.computes();
+        // A compute pipeline is kept for the title's dispatches; the offline
+        // pre-compile ([`super::prewarm`]) has none, and keeps nothing.
+        let compute = made.is_some() && self.computes() && !OFFLINE.load(Ordering::Relaxed);
         let keep = made.is_none() || compute || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
@@ -1021,7 +1023,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(crate) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1154,6 +1156,47 @@ pub(crate) fn sort_tail_by_compute_then_shader_group(batch: &mut [Arc<Pending>])
     });
 }
 
+/// Whether this process is the offline pre-compile ([`super::prewarm`]): no
+/// title draws or dispatches, so no pipeline is kept alive once made.
+static OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// This process pre-compiles pipelines offline: none is kept once made, its
+/// blob on disk is what the run is for.
+pub(crate) fn set_offline() {
+    OFFLINE.store(true, Ordering::Relaxed);
+}
+
+/// Hands `p` to the workers for the offline pre-compile, ahead of nothing but
+/// what was handed before it (one tier, in order); whether it was taken (one
+/// with a shader skipped by `LARP_SKIP_PIPELINES` is not, and never settles).
+pub(crate) fn queue_offline(p: &Arc<Pending>) -> bool {
+    if p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+        return false;
+    }
+    start(p, QUEUED);
+    true
+}
+
+/// How a pipeline handed to [`queue_offline`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offline {
+    Waiting,
+    Made,
+    /// The host refused it or its shaders do not translate.
+    Failed,
+}
+
+/// Where `p` stands: made and released (its blob is on disk), kept as made
+/// with no pipeline, or still queued or being made.
+pub(crate) fn offline_state(p: &Pending) -> Offline {
+    match p.made.get() {
+        Some(None) => Offline::Failed,
+        Some(Some(_)) => Offline::Made,
+        None if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED => Offline::Made,
+        None => Offline::Waiting,
+    }
+}
+
 /// Hands `p` to the workers according to the active [`PrewarmMode`].
 fn queue(p: &Arc<Pending>, in_played_set: bool) {
     if let Some(prio) = initial_priority(prewarm_mode(), p.computes(), in_played_set) {
@@ -1180,7 +1223,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 
 /// Loads the Played Set once from `<cache>/pipelines/played-pipelines.txt` (seeding
 /// from the clean-room early-pipeline list on first run when no saved file exists).
-fn ensure_played_loaded() {
+pub(crate) fn ensure_played_loaded() {
     static LOADED: std::sync::Once = std::sync::Once::new();
     LOADED.call_once(|| {
         let dir = super::blobs::dir().map(|d| d.as_path());
@@ -1254,7 +1297,9 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(move || {
         let began = Instant::now();
         let list = super::created::list();
-        let containers = super::created::containers();
+        // Only the index of the stored containers is read here; a container is
+        // read from the file when a pipeline needs compiling, none for a warm one.
+        let store = super::created::ShaderStore::open();
         let with_variant = super::created::quads();
         let stamp = crate::shader_cache::build_stamp();
         ensure_played_loaded();
@@ -1270,7 +1315,7 @@ fn listed() {
         let mut essential_batch: Vec<Arc<Pending>> = Vec::new();
         let mut tail_batch: Vec<Arc<Pending>> = Vec::new();
         for listed in &list {
-            if !listed.shaders.iter().all(|(_, hash)| containers.contains_key(hash)) {
+            if !listed.shaders.iter().all(|(_, hash)| store.contains(hash)) {
                 without_shader += 1;
                 continue;
             }
@@ -1303,11 +1348,17 @@ fn listed() {
                 continue;
             }
 
-            let shaders: Vec<Arc<Shader>> = listed
+            // The containers are read only now: a warm pipeline, which needs
+            // neither its base nor its quad variant made, read none of them.
+            let Some(shaders) = listed
                 .shaders
                 .iter()
-                .map(|(stage, hash)| super::shader(stage, &containers[hash]))
-                .collect();
+                .map(|(stage, hash)| store.read(hash).map(|container| super::shader(stage, &container)))
+                .collect::<Option<Vec<Arc<Shader>>>>()
+            else {
+                without_shader += 1;
+                continue;
+            };
             let p = shared(Pending::new(shaders, graphics));
             if need_base {
                 let in_played = super::played::is_played(&p.key);
@@ -1360,6 +1411,8 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued (grouped by shader)"
         );
+        LISTED_HAD_ENTRIES.store(!list.is_empty(), Ordering::Relaxed);
+        LISTED_ESSENTIAL_QUEUED.store(essential_batch.len() as u64, Ordering::Relaxed);
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1398,6 +1451,24 @@ pub(crate) fn bulk_building() -> bool {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// The shorter empty hold of a warm start: the list of earlier runs was
+/// there and queued no essential pipeline (all of them have their blobs), so
+/// the menu has nothing to wait for but the title's own first creations.
+const HOLD_EMPTY_WARM: Duration = Duration::from_millis(500);
+
+/// How long the essential queue stays empty before the title gets its input
+/// ([`HOLD_EMPTY`], or [`HOLD_EMPTY_WARM`] on a warm start): `had_saved_list`
+/// is whether the list of earlier runs had creations, `essential_queued`
+/// how many essential pipelines [`listed`] queued from it.
+pub(crate) fn hold_empty_duration(had_saved_list: bool, essential_queued: u64) -> Duration {
+    if had_saved_list && essential_queued == 0 { HOLD_EMPTY_WARM } else { HOLD_EMPTY }
+}
+
+/// Whether the list [`listed`] read had creations, and how many essential
+/// pipelines it queued; set before [`LISTED_QUEUED`].
+static LISTED_HAD_ENTRIES: AtomicBool = AtomicBool::new(false);
+static LISTED_ESSENTIAL_QUEUED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1492,7 +1563,14 @@ fn progress() {
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold
+                    && LISTED_QUEUED.load(Ordering::Relaxed)
+                    && since.elapsed()
+                        >= hold_empty_duration(
+                            LISTED_HAD_ENTRIES.load(Ordering::Relaxed),
+                            LISTED_ESSENTIAL_QUEUED.load(Ordering::Relaxed),
+                        )
+                {
                     HOLD.store(false, Ordering::Relaxed);
                     // Wake workers so Background Tail can begin gently after menu hold ends.
                     AVAILABLE.notify_all();
@@ -2611,6 +2689,28 @@ mod tests {
         assert_eq!(workers_override(Some(" 8 ")), Some(8));
         assert_eq!(workers_override(Some("24")), Some(24));
         assert_eq!(workers_override(Some("200")), Some(24));
+    }
+
+    #[test]
+    fn warm_start_with_nothing_essential_releases_the_menu_in_half_a_second() {
+        assert_eq!(hold_empty_duration(true, 0), HOLD_EMPTY_WARM);
+        assert_eq!(HOLD_EMPTY_WARM, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn a_first_run_or_queued_essentials_keep_the_full_empty_hold() {
+        // No saved list: the title's menu creates its first batch within seconds.
+        assert_eq!(hold_empty_duration(false, 0), HOLD_EMPTY);
+        // A saved list that queued essentials is not a warm start.
+        assert_eq!(hold_empty_duration(true, 1), HOLD_EMPTY);
+        assert_eq!(hold_empty_duration(true, 21_984), HOLD_EMPTY);
+        assert_eq!(hold_empty_duration(false, 5), HOLD_EMPTY);
+        assert_eq!(HOLD_EMPTY, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_warm_hold_is_shorter_than_the_full_one() {
+        assert!(HOLD_EMPTY_WARM < HOLD_EMPTY);
     }
 
     #[test]

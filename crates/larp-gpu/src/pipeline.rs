@@ -1024,6 +1024,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+pub mod prewarm;
 mod rootsig_cache;
 
 /// Has the blobs' writer append to the lists of the title's creations
