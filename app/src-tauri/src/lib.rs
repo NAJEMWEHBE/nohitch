@@ -570,6 +570,408 @@ fn write_prompt_profile(profile: String) -> Result<KeymapState, String> {
     )
 }
 
+/// Line-level Keymap patch payload sent by the Controls tab editor (`write_keymap_lines`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeymapPatchInput {
+    /// Updates a single-value setting line (e.g. `AimSensitivity`, `Sensitivity`, `InvertY`, `SprintMode`, `MenuMouse`, `NativeAim`, `ProfileIndicator`).
+    Setting { key: String, value: String },
+    /// Updates Primary and Secondary slots for a canonical action while preserving any extra tokens past slot 2.
+    ActionSlots {
+        action: String,
+        primary: Option<String>,
+        secondary: Option<String>,
+    },
+}
+
+fn parse_keymap_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn reserved_hotkey_vk_by_name(trimmed: &str) -> Option<(u8, &'static str)> {
+    if trimmed.eq_ignore_ascii_case("F1") {
+        Some((0x70, "F1"))
+    } else if trimmed.eq_ignore_ascii_case("F7") {
+        Some((0x76, "F7"))
+    } else if trimmed.eq_ignore_ascii_case("F8") {
+        Some((0x77, "F8"))
+    } else if trimmed.eq_ignore_ascii_case("F9") {
+        Some((0x78, "F9"))
+    } else if trimmed.eq_ignore_ascii_case("F10") {
+        Some((0x79, "F10"))
+    } else {
+        None
+    }
+}
+
+fn reserved_vk_label(vk: u8) -> &'static str {
+    match vk {
+        0x70 => "F1",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        _ => "reserved hotkey",
+    }
+}
+
+fn validate_action_key_token(raw: &str, diagnostics_build: bool) -> Result<(String, u8), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Key token cannot be empty.".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("Alt+Enter") || trimmed.contains('+') {
+        return Err(
+            "Alt+Enter toggles fullscreen and is reserved by NoHitch. Alt and Enter alone stay bindable."
+                .to_string(),
+        );
+    }
+    let vk = if let Some((reserved_vk, _)) = reserved_hotkey_vk_by_name(trimmed) {
+        reserved_vk
+    } else {
+        larp_keymap::parse_key_token(trimmed)
+            .ok_or_else(|| format!("Unsupported key token '{trimmed}'."))?
+    };
+    if larp_keymap::is_reserved_vk(vk, diagnostics_build) {
+        return Err(format!(
+            "{} is reserved for NoHitch hotkeys and cannot be bound.",
+            reserved_vk_label(vk)
+        ));
+    }
+    let canonical = larp_keymap::format_key_token(vk)
+        .ok_or_else(|| format!("Unsupported virtual-key code 0x{vk:02X}."))?;
+    Ok((canonical, vk))
+}
+
+fn validate_keymap_setting_patch(key: &str, value: &str) -> Result<larp_keymap::Patch, String> {
+    let k = key.trim();
+    let v = value.trim();
+    if k.eq_ignore_ascii_case("Sensitivity") {
+        let parsed: f32 = v
+            .parse()
+            .ok()
+            .filter(|s: &f32| s.is_finite() && *s > 0.0)
+            .ok_or_else(|| format!("Invalid Sensitivity '{v}'. Expected a positive number."))?;
+        return Ok(larp_keymap::Patch::Setting {
+            key: "Sensitivity".to_string(),
+            value: format!("{parsed:.4}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string(),
+        });
+    }
+    if k.eq_ignore_ascii_case("AimSensitivity") {
+        let parsed: f32 = v
+            .parse()
+            .ok()
+            .filter(|s: &f32| s.is_finite() && *s > 0.0)
+            .ok_or_else(|| format!("Invalid AimSensitivity '{v}'. Expected a positive number."))?;
+        return Ok(larp_keymap::Patch::Setting {
+            key: "AimSensitivity".to_string(),
+            value: format!("{parsed:.5}")
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string(),
+        });
+    }
+    if k.eq_ignore_ascii_case("InvertY")
+        || k.eq_ignore_ascii_case("MenuMouse")
+        || k.eq_ignore_ascii_case("NativeAim")
+        || k.eq_ignore_ascii_case("ProfileIndicator")
+    {
+        let flag = parse_keymap_bool_flag(v)
+            .ok_or_else(|| format!("Invalid boolean value '{v}' for {k}. Expected on or off."))?;
+        let canonical_key = if k.eq_ignore_ascii_case("InvertY") {
+            "InvertY"
+        } else if k.eq_ignore_ascii_case("MenuMouse") {
+            "MenuMouse"
+        } else if k.eq_ignore_ascii_case("NativeAim") {
+            "NativeAim"
+        } else {
+            "ProfileIndicator"
+        };
+        return Ok(larp_keymap::Patch::Setting {
+            key: canonical_key.to_string(),
+            value: if flag { "on" } else { "off" }.to_string(),
+        });
+    }
+    if k.eq_ignore_ascii_case("SprintMode") {
+        let mode = larp_keymap::SprintMode::parse(v).ok_or_else(|| {
+            format!("Invalid SprintMode '{v}'. Expected click, hold, tap, or holda.")
+        })?;
+        return Ok(larp_keymap::Patch::Setting {
+            key: "SprintMode".to_string(),
+            value: mode.as_str().to_string(),
+        });
+    }
+    if k.eq_ignore_ascii_case("InputMode") {
+        let mode = larp_keymap::InputMode::parse(v)
+            .ok_or_else(|| format!("Invalid InputMode '{v}'. Expected auto, controller, or kbm."))?;
+        return Ok(larp_keymap::Patch::Setting {
+            key: "InputMode".to_string(),
+            value: mode.as_str().to_string(),
+        });
+    }
+    if k.eq_ignore_ascii_case("PromptProfile") {
+        let prof = larp_keymap::PromptProfile::parse(v).ok_or_else(|| {
+            format!("Invalid PromptProfile '{v}'. Expected auto, playstation, xbox, or pc.")
+        })?;
+        return Ok(larp_keymap::Patch::Setting {
+            key: "PromptProfile".to_string(),
+            value: prof.as_str().to_string(),
+        });
+    }
+    Err(format!("Unknown Keymap setting '{k}'."))
+}
+
+struct ValidatedActionPatch {
+    spec: &'static larp_keymap::ActionSpec,
+    primary: Option<(String, u8)>,
+    secondary: Option<(String, u8)>,
+}
+
+enum ValidatedPatch {
+    Setting(larp_keymap::Patch),
+    Action(ValidatedActionPatch),
+}
+
+fn validate_keymap_patches(
+    patches: &[KeymapPatchInput],
+    diagnostics_build: bool,
+) -> Result<Vec<ValidatedPatch>, String> {
+    let mut out = Vec::with_capacity(patches.len());
+    for patch in patches {
+        match patch {
+            KeymapPatchInput::Setting { key, value } => {
+                out.push(ValidatedPatch::Setting(validate_keymap_setting_patch(key, value)?));
+            }
+            KeymapPatchInput::ActionSlots {
+                action,
+                primary,
+                secondary,
+            } => {
+                let spec = larp_keymap::canonical_action(action)
+                    .ok_or_else(|| format!("Unknown Keymap action '{action}'."))?;
+                let pri = match primary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(tok) => Some(validate_action_key_token(tok, diagnostics_build)?),
+                    None => None,
+                };
+                let mut sec = match secondary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(tok) => Some(validate_action_key_token(tok, diagnostics_build)?),
+                    None => None,
+                };
+                if let (Some((_, pvk)), Some((_, svk))) = (&pri, &sec) {
+                    if pvk == svk {
+                        sec = None;
+                    }
+                }
+                out.push(ValidatedPatch::Action(ValidatedActionPatch {
+                    spec,
+                    primary: pri,
+                    secondary: sec,
+                }));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn expand_patches_with_optional_swap(
+    existing_text: &str,
+    validated: &[ValidatedPatch],
+    auto_swap: bool,
+) -> Vec<larp_keymap::Patch> {
+    let mut result = Vec::with_capacity(validated.len());
+    let mut explicit_actions: Vec<&'static str> = Vec::new();
+    for item in validated {
+        if let ValidatedPatch::Action(act) = item {
+            explicit_actions.push(act.spec.output);
+        }
+    }
+
+    let parsed_existing = if auto_swap {
+        larp_keymap::parse_keymap(existing_text).ok()
+    } else {
+        None
+    };
+
+    for item in validated {
+        match item {
+            ValidatedPatch::Setting(p) => result.push(p.clone()),
+            ValidatedPatch::Action(act) => {
+                result.push(larp_keymap::Patch::ActionSlots {
+                    action: act.spec.output.to_string(),
+                    primary: act.primary.as_ref().map(|(tok, _)| tok.clone()),
+                    secondary: act.secondary.as_ref().map(|(tok, _)| tok.clone()),
+                });
+
+                if let Some(km) = parsed_existing.as_ref() {
+                    let old_vks = larp_keymap::slots_for_action(km, act.spec.output);
+                    let old_primary = old_vks.first().copied();
+                    let old_secondary = old_vks.get(1).copied();
+
+                    let slot_changes: [(Option<u8>, Option<u8>); 2] = [
+                        (act.primary.as_ref().map(|(_, vk)| *vk), old_primary),
+                        (act.secondary.as_ref().map(|(_, vk)| *vk), old_secondary),
+                    ];
+
+                    for (new_vk_opt, replaced_vk_opt) in slot_changes {
+                        let Some(new_vk) = new_vk_opt else { continue };
+                        if Some(new_vk) == replaced_vk_opt {
+                            continue;
+                        }
+                        for other in larp_keymap::CANONICAL_ACTIONS {
+                            if other.output.eq_ignore_ascii_case(act.spec.output) {
+                                continue;
+                            }
+                            if explicit_actions
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(other.output))
+                            {
+                                continue;
+                            }
+                            // Intentional linked pairs (Sprint / LS) share a key by design.
+                            if act.spec.linked && other.linked {
+                                continue;
+                            }
+                            let other_vks = larp_keymap::slots_for_action(km, other.output);
+                            let mut other_pri = other_vks.first().copied();
+                            let mut other_sec = other_vks.get(1).copied();
+                            let mut touched = false;
+                            if other_pri == Some(new_vk) {
+                                other_pri = replaced_vk_opt;
+                                touched = true;
+                            } else if other_sec == Some(new_vk) {
+                                other_sec = replaced_vk_opt;
+                                touched = true;
+                            }
+                            if touched {
+                                if other_pri.is_some() && other_pri == other_sec {
+                                    other_sec = None;
+                                }
+                                explicit_actions.push(other.output);
+                                result.push(larp_keymap::Patch::ActionSlots {
+                                    action: other.output.to_string(),
+                                    primary: other_pri.and_then(larp_keymap::format_key_token),
+                                    secondary: other_sec.and_then(larp_keymap::format_key_token),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+/// Applies validated line patches to `<state_root>/bindings.ini` under `LockFileEx`,
+/// preserving comments/BOM/line-endings/extra tokens past slot 2 and refusing writes
+/// when a player-set `LARP_MNK_BINDINGS` override is active.
+pub fn write_keymap_lines_in(
+    state_root: &Path,
+    shipped_bindings: Option<&Path>,
+    user_override: Option<std::ffi::OsString>,
+    patches: &[KeymapPatchInput],
+    diagnostics_build: bool,
+    auto_swap: bool,
+) -> Result<KeymapState, String> {
+    if let Some(ov) = user_override.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ov);
+        return Err(format!(
+            "Keymap is read-only because LARP_MNK_BINDINGS is set ({}). Edit that file directly.",
+            path.display()
+        ));
+    }
+
+    let validated = validate_keymap_patches(patches, diagnostics_build)?;
+    if validated.is_empty() {
+        return Ok(read_keymap_state_in(state_root, shipped_bindings, None));
+    }
+
+    let user_path = larp_keymap::default_keymap_path(state_root);
+    match larp_keymap::seed_or_merge_user_keymap(&user_path, shipped_bindings)? {
+        larp_keymap::SeedOutcome::NoSource if !user_path.exists() => {
+            larp_keymap::reset_file_locked(&user_path, None)?;
+        }
+        _ => {}
+    }
+
+    larp_keymap::patch_file_locked_with(&user_path, |existing| {
+        Ok(expand_patches_with_optional_swap(
+            existing,
+            &validated,
+            auto_swap,
+        ))
+    })?;
+
+    Ok(read_keymap_state_in(state_root, None, None))
+}
+
+/// Restores `<state_root>/bindings.ini` to the shipped defaults atomically under lock.
+/// Refuses when a player-set `LARP_MNK_BINDINGS` override is active.
+pub fn reset_keymap_in(
+    state_root: &Path,
+    shipped_bindings: Option<&Path>,
+    user_override: Option<std::ffi::OsString>,
+) -> Result<KeymapState, String> {
+    if let Some(ov) = user_override.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(ov);
+        return Err(format!(
+            "Keymap is read-only because LARP_MNK_BINDINGS is set ({}). Edit that file directly.",
+            path.display()
+        ));
+    }
+    let user_path = larp_keymap::default_keymap_path(state_root);
+    larp_keymap::reset_file_locked(&user_path, shipped_bindings)?;
+    Ok(read_keymap_state_in(state_root, None, None))
+}
+
+/// Tauri command: reads the active Keymap bindings, settings, and any broken-line diagnostic.
+#[tauri::command]
+fn read_keymap() -> KeymapState {
+    let shipped = shipped_bindings_path();
+    read_keymap_state_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+    )
+}
+
+/// Tauri command: writes validated Keymap action-slot and setting patches atomically under lock.
+#[tauri::command]
+fn write_keymap_lines(
+    patches: Vec<KeymapPatchInput>,
+    diagnostics_build: Option<bool>,
+    auto_swap: Option<bool>,
+) -> Result<KeymapState, String> {
+    let shipped = shipped_bindings_path();
+    write_keymap_lines_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+        &patches,
+        diagnostics_build.unwrap_or(false),
+        auto_swap.unwrap_or(false),
+    )
+}
+
+/// Tauri command: restores the per-user Keymap to shipped defaults atomically under lock.
+#[tauri::command]
+fn reset_keymap() -> Result<KeymapState, String> {
+    let shipped = shipped_bindings_path();
+    reset_keymap_in(
+        &resolve_state_dir(),
+        shipped.as_deref(),
+        std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+    )
+}
+
 /// Resolves the active NoHitch state directory using `NOHITCH_STATE_DIR`,
 /// falling back to `%LOCALAPPDATA%\NoHitch` (the legacy `KEROSENE_STATE_DIR` is not read).
 pub fn resolve_state_dir() -> PathBuf {
@@ -1443,6 +1845,9 @@ pub fn run() {
             write_input_mode,
             read_keymap_state,
             write_prompt_profile,
+            read_keymap,
+            write_keymap_lines,
+            reset_keymap,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
@@ -1901,6 +2306,204 @@ mod tests {
         assert_eq!(ro.prompt_profile, "xbox");
         assert!(write_prompt_profile_in(&state, Some(&shipped), Some(custom.as_os_str().to_os_string()), "pc").is_err());
         assert_eq!(fs::read_to_string(&custom).unwrap(), "PromptProfile = xbox\nA = F\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_keymap_lines_and_reset_keymap_handle_slots_settings_reserved_swap_and_readonly() {
+        let root = unique_test_dir("keymap-editor");
+        let shipped = root.join("shipped").join("bindings.ini");
+        fs::create_dir_all(shipped.parent().unwrap()).unwrap();
+        fs::write(
+            &shipped,
+            "# shipped defaults\nMenuMouse = on\nSensitivity = 0.045\nSprint = Shift\nLS = Shift\nA = Enter, Space, G\nX = R\nY = F\n",
+        )
+        .unwrap();
+        let state = root.join("state");
+
+        // 1. Write Primary/Secondary slots preserving extra token G past slot 2.
+        let after_bind = write_keymap_lines_in(
+            &state,
+            Some(&shipped),
+            None,
+            &[KeymapPatchInput::ActionSlots {
+                action: "A".into(),
+                primary: Some("V".into()),
+                secondary: Some("Space".into()),
+            }],
+            false,
+            false,
+        )
+        .expect("bind A primary to V");
+        let a_slot = after_bind.bindings.iter().find(|b| b.output == "A").unwrap();
+        assert_eq!(a_slot.primary.as_deref(), Some("V"));
+        assert_eq!(a_slot.secondary.as_deref(), Some("Space"));
+        assert_eq!(a_slot.extra_count, 1);
+
+        // 2. Server-side reserved-key rejection (F1, F9, F10, Alt+Enter, and F7/F8 in diagnostics).
+        for bad in ["F1", "0x70", "F9", "0x78", "F10", "0x79", "Alt+Enter"] {
+            assert!(
+                write_keymap_lines_in(
+                    &state,
+                    Some(&shipped),
+                    None,
+                    &[KeymapPatchInput::ActionSlots {
+                        action: "X".into(),
+                        primary: Some(bad.into()),
+                        secondary: None,
+                    }],
+                    false,
+                    false,
+                )
+                .is_err(),
+                "reserved {bad} must be rejected"
+            );
+        }
+        assert!(
+            write_keymap_lines_in(
+                &state,
+                Some(&shipped),
+                None,
+                &[KeymapPatchInput::ActionSlots {
+                    action: "X".into(),
+                    primary: Some("0x76".into()),
+                    secondary: None,
+                }],
+                true,
+                false,
+            )
+            .is_err(),
+            "F7 rejected in diagnostics build"
+        );
+
+        // 3. Optional server-side auto-swap swaps conflicting non-linked action, skips linked Sprint/LS.
+        let swapped = write_keymap_lines_in(
+            &state,
+            Some(&shipped),
+            None,
+            &[KeymapPatchInput::ActionSlots {
+                action: "X".into(),
+                primary: Some("F".into()),
+                secondary: None,
+            }],
+            false,
+            true,
+        )
+        .expect("auto-swap X=F with Y=F");
+        assert_eq!(
+            swapped.bindings.iter().find(|b| b.output == "X").unwrap().primary.as_deref(),
+            Some("F")
+        );
+        assert_eq!(
+            swapped.bindings.iter().find(|b| b.output == "Y").unwrap().primary.as_deref(),
+            Some("R")
+        );
+
+        // Linked Sprint/LS share a key without swapping each other.
+        let linked = write_keymap_lines_in(
+            &state,
+            Some(&shipped),
+            None,
+            &[KeymapPatchInput::ActionSlots {
+                action: "Sprint".into(),
+                primary: Some("Shift".into()),
+                secondary: None,
+            }],
+            false,
+            true,
+        )
+        .expect("linked pair stays shared");
+        assert_eq!(
+            linked.bindings.iter().find(|b| b.output == "Sprint").unwrap().primary.as_deref(),
+            Some("Shift")
+        );
+        assert_eq!(
+            linked.bindings.iter().find(|b| b.output == "LS").unwrap().primary.as_deref(),
+            Some("Shift")
+        );
+
+        // 4. Clearing a binding leaves `X =` so update merge never re-adds it.
+        let cleared = write_keymap_lines_in(
+            &state,
+            Some(&shipped),
+            None,
+            &[KeymapPatchInput::ActionSlots {
+                action: "X".into(),
+                primary: None,
+                secondary: None,
+            }],
+            false,
+            false,
+        )
+        .expect("clear X");
+        assert_eq!(cleared.bindings.iter().find(|b| b.output == "X").unwrap().primary, None);
+        assert!(fs::read_to_string(state.join("bindings.ini")).unwrap().contains("X ="));
+
+        // 5. AimSensitivity, Sensitivity, InvertY, SprintMode (rejecting invalid `toggle`), MenuMouse, NativeAim, ProfileIndicator.
+        let tuned = write_keymap_lines_in(
+            &state,
+            Some(&shipped),
+            None,
+            &[
+                KeymapPatchInput::Setting { key: "AimSensitivity".into(), value: "0.0024".into() },
+                KeymapPatchInput::Setting { key: "Sensitivity".into(), value: "0.075".into() },
+                KeymapPatchInput::Setting { key: "InvertY".into(), value: "on".into() },
+                KeymapPatchInput::Setting { key: "SprintMode".into(), value: "holda".into() },
+                KeymapPatchInput::Setting { key: "MenuMouse".into(), value: "off".into() },
+                KeymapPatchInput::Setting { key: "NativeAim".into(), value: "off".into() },
+                KeymapPatchInput::Setting { key: "ProfileIndicator".into(), value: "off".into() },
+            ],
+            false,
+            false,
+        )
+        .expect("persist aim & feel settings");
+        assert!((tuned.aim_sensitivity.unwrap() - 0.0024).abs() < 1e-6);
+        assert!((tuned.sensitivity - 0.075).abs() < 1e-6);
+        assert!(tuned.invert_y);
+        assert_eq!(tuned.sprint_mode, "holda");
+        assert!(!tuned.menu_mouse);
+        assert!(!tuned.native_aim);
+        assert!(!tuned.profile_indicator);
+
+        assert!(
+            write_keymap_lines_in(
+                &state,
+                Some(&shipped),
+                None,
+                &[KeymapPatchInput::Setting { key: "SprintMode".into(), value: "toggle".into() }],
+                false,
+                false,
+            )
+            .is_err(),
+            "invalid SprintMode `toggle` must be rejected"
+        );
+
+        // 6. Reset to Defaults restores shipped bindings & defaults atomically.
+        let reset = reset_keymap_in(&state, Some(&shipped), None).expect("reset to defaults");
+        assert_eq!(reset.bindings.iter().find(|b| b.output == "A").unwrap().primary.as_deref(), Some("Enter"));
+        assert_eq!(reset.bindings.iter().find(|b| b.output == "X").unwrap().primary.as_deref(), Some("R"));
+        assert!(!reset.invert_y);
+        assert_eq!(reset.sprint_mode, "click");
+        assert!(reset.menu_mouse);
+
+        // 7. Read-only LARP_MNK_BINDINGS override blocks both write_keymap_lines and reset_keymap.
+        let custom = root.join("custom.ini");
+        fs::write(&custom, "A = Enter\nInvertY = off\n").unwrap();
+        let ov = Some(custom.as_os_str().to_os_string());
+        assert!(
+            write_keymap_lines_in(
+                &state,
+                Some(&shipped),
+                ov.clone(),
+                &[KeymapPatchInput::Setting { key: "InvertY".into(), value: "on".into() }],
+                false,
+                false,
+            )
+            .is_err()
+        );
+        assert!(reset_keymap_in(&state, Some(&shipped), ov).is_err());
+        assert_eq!(fs::read_to_string(&custom).unwrap(), "A = Enter\nInvertY = off\n");
 
         let _ = fs::remove_dir_all(&root);
     }

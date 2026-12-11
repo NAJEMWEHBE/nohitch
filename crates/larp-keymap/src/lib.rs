@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 /// File name of the Keymap in both the shipped folder and the per-user state folder.
 pub const BINDINGS_FILE_NAME: &str = "bindings.ini";
+/// Embedded copy of the shipped default `assets/bindings.ini` layout used as Reset fallback.
+pub const SHIPPED_DEFAULT_KEYMAP: &str = include_str!("../../../assets/bindings.ini");
 /// Environment variable holding a player-set Keymap override path.
 pub const BINDINGS_ENV_VAR: &str = "LARP_MNK_BINDINGS";
 /// Environment variable overriding the NoHitch per-user state folder.
@@ -96,6 +98,13 @@ pub const RESERVED_KEY_VKS: [u8; 3] = [0x70, 0x78, 0x79];
 
 /// Virtual-key codes additionally reserved in diagnostics builds (F7, F8).
 pub const DIAGNOSTICS_RESERVED_KEY_VKS: [u8; 2] = [0x76, 0x77];
+
+/// Returns `true` when `vk` is reserved for NoHitch's own hotkeys (F1, F9, F10 always;
+/// F7 and F8 additionally in diagnostics builds). Alt (0x12) and Enter (0x0D) alone are not reserved.
+pub fn is_reserved_vk(vk: u8, diagnostics_build: bool) -> bool {
+    RESERVED_KEY_VKS.contains(&vk)
+        || (diagnostics_build && DIAGNOSTICS_RESERVED_KEY_VKS.contains(&vk))
+}
 
 /// Logical group in the Controls Guide and Quick Controls Overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1277,19 +1286,45 @@ fn atomic_replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Takes an exclusive cross-process lock on `{target}.lock`, reads `target` from disk,
-/// applies `patches` preserving comments/formatting, writes a unique temp file + `sync_all()`,
+/// runs `build_patches` against the current file text, applies the returned patches
+/// preserving comments/formatting, writes a unique temp file + `sync_all()`,
 /// atomically replaces `target`, and returns the new file text.
-pub fn patch_file_locked(target: &Path, patches: &[Patch]) -> Result<String, String> {
+pub fn patch_file_locked_with<F>(target: &Path, build_patches: F) -> Result<String, String>
+where
+    F: FnOnce(&str) -> Result<Vec<Patch>, String>,
+{
     let _lock = FileLock::acquire(target, LOCK_TIMEOUT)?;
     let existing = match fs::read_to_string(target) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("cannot read {}: {e}", target.display())),
     };
-    let updated = patch_text(&existing, patches);
+    let patches = build_patches(&existing)?;
+    let updated = patch_text(&existing, &patches);
     atomic_write_bytes(target, updated.as_bytes())
         .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
     Ok(updated)
+}
+
+/// Takes an exclusive cross-process lock on `{target}.lock`, reads `target` from disk,
+/// applies `patches` preserving comments/formatting, writes a unique temp file + `sync_all()`,
+/// atomically replaces `target`, and returns the new file text.
+pub fn patch_file_locked(target: &Path, patches: &[Patch]) -> Result<String, String> {
+    patch_file_locked_with(target, |_| Ok(patches.to_vec()))
+}
+
+/// Atomically restores `user_path` to the shipped default `bindings.ini` under the
+/// cross-process lock. Uses `shipped_path` when it exists on disk, otherwise falls back
+/// to the embedded [`SHIPPED_DEFAULT_KEYMAP`].
+pub fn reset_file_locked(user_path: &Path, shipped_path: Option<&Path>) -> Result<(), String> {
+    let _lock = FileLock::acquire(user_path, LOCK_TIMEOUT)?;
+    let bytes = if let Some(src) = shipped_path.filter(|p| p.is_file()) {
+        fs::read(src).map_err(|e| format!("cannot read shipped keymap {}: {e}", src.display()))?
+    } else {
+        SHIPPED_DEFAULT_KEYMAP.as_bytes().to_vec()
+    };
+    atomic_write_bytes(user_path, &bytes)
+        .map_err(|e| format!("cannot reset keymap {}: {e}", user_path.display()))
 }
 
 /// Under the cross-process lock on `user_path`:
@@ -1744,5 +1779,36 @@ mod tests {
         assert_eq!(slots_for_action(&km, "Sprint"), &[0x10]);
         assert_eq!(slots_for_action(&km, "LookUp"), &[] as &[u8]);
         assert_eq!(slots_for_action(&km, "NoSuchAction"), &[] as &[u8]);
+    }
+
+    #[test]
+    fn reserved_vk_check_and_reset_file_locked_restore_shipped_defaults_atomically() {
+        assert!(is_reserved_vk(0x70, false)); // F1
+        assert!(is_reserved_vk(0x78, false)); // F9
+        assert!(is_reserved_vk(0x79, false)); // F10
+        assert!(!is_reserved_vk(0x76, false)); // F7 allowed in release
+        assert!(is_reserved_vk(0x76, true)); // F7 reserved in diagnostics
+        assert!(is_reserved_vk(0x77, true)); // F8 reserved in diagnostics
+        assert!(!is_reserved_vk(0x12, true)); // Alt alone bindable
+        assert!(!is_reserved_vk(0x0D, true)); // Enter alone bindable
+
+        let dir = TempDir::new("reset");
+        let shipped = dir.join("shipped.ini");
+        let user = dir.join("state").join("bindings.ini");
+        fs::write(&shipped, "# custom shipped\nA = Enter, Space\n").unwrap();
+        fs::create_dir_all(user.parent().unwrap()).unwrap();
+        fs::write(&user, "A = G\nInvertY = on\n").unwrap();
+
+        reset_file_locked(&user, Some(&shipped)).expect("reset from shipped file");
+        assert_eq!(
+            fs::read_to_string(&user).unwrap(),
+            "# custom shipped\nA = Enter, Space\n"
+        );
+
+        // Falls back to embedded SHIPPED_DEFAULT_KEYMAP when shipped file is missing.
+        reset_file_locked(&user, None).expect("reset from embedded defaults");
+        assert_eq!(fs::read_to_string(&user).unwrap(), SHIPPED_DEFAULT_KEYMAP);
+        let parsed = parse_keymap(&fs::read_to_string(&user).unwrap()).unwrap();
+        assert_eq!(parsed.buttons[0], vec![13, 32]);
     }
 }

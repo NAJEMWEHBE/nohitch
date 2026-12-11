@@ -127,6 +127,60 @@ export const CONTROLS_STRINGS = {
     // Screen-reader row summary template
     'controls.row.aria': '{action}. Game prompt: Xbox {xbox}. Active control: {active}.',
 
+    // PC Keymap editor (Ticket 05)
+    'controls.editor.resetDefaults': 'Reset to Defaults',
+    'controls.editor.resetDone': 'Keymap reset to shipped defaults.',
+    'controls.editor.clickToBind': 'Click to bind {slot} key for {action}',
+    'controls.editor.clearSlot': 'Clear {slot} binding for {action}',
+    'controls.editor.capturingShort': 'Press key…',
+    'controls.editor.capturingBanner':
+      'Listening for {action} ({slot}): Press key or mouse button… Esc to cancel.',
+    'controls.editor.cancelCapture': 'Cancel',
+    'controls.editor.swapped':
+      'Swapped: {action} is now {key}; {otherAction} moved to {replacedWith}.',
+    'controls.editor.swappedCleared':
+      'Swapped: {action} is now {key}; {otherAction} was cleared.',
+    'controls.editor.refusedHotkey':
+      '{key} is reserved for NoHitch hotkeys (F1 / F9 / F10) and cannot be bound.',
+    'controls.editor.refusedChord':
+      'Alt+Enter toggles fullscreen and cannot be bound. Alt and Enter alone stay bindable.',
+    'controls.editor.refusedDiagnostics':
+      '{key} is reserved for diagnostics builds (F7 / F8) and cannot be bound.',
+    'controls.editor.refusedInvalid':
+      'That key cannot be bound in NoHitch.',
+
+    // Mouse & Movement Feel panel (Ticket 05)
+    'controls.feel.heading': 'Mouse & Movement Feel',
+    'controls.feel.subtitle':
+      'Changes reload live in the running Runtime within a second (except Native Aim, which applies after restart).',
+    'controls.feel.aimSensitivity': 'Mouse Look Sensitivity',
+    'controls.feel.aimSensitivityHint':
+      'Native 1:1 camera look speed (AimSensitivity in radians per mouse count).',
+    'controls.feel.aimSensitivityRaw': '{raw} rad/count',
+    'controls.feel.wheelSensitivity': 'Wheel / Stick Mouse Sensitivity',
+    'controls.feel.wheelSensitivityHint':
+      'Mouse speed on the weapon wheel and on builds without native mouse look (Sensitivity).',
+    'controls.feel.wheelSensitivityRaw': 'Raw {raw}',
+    'controls.feel.invertY': 'Invert Y',
+    'controls.feel.invertYHint':
+      'Flips vertical mouse look on both native camera look and stick-emulated look.',
+    'controls.feel.sprintMode': 'Sprint Mode',
+    'controls.feel.sprintModeHint':
+      'Choose how your Sprint key triggers sprinting in game.',
+    'controls.feel.sprint.click': 'Click to sprint',
+    'controls.feel.sprint.hold': 'Hold to sprint',
+    'controls.feel.sprint.tap': 'Tap to sprint',
+    'controls.feel.sprint.holda': 'Hold A to sprint',
+    'controls.feel.menuMouse': 'Menu Mouse',
+    'controls.feel.menuMouseHint':
+      'Point, click, and scroll on game menus and the map (separate from world bindings).',
+    'controls.feel.nativeAim': 'Native Aim',
+    'controls.feel.nativeAimHint':
+      'Uses direct 1:1 mouse camera look. Requires restarting the Runtime to take effect.',
+    'controls.feel.profileIndicator': 'Profile Indicator',
+    'controls.feel.profileIndicatorHint':
+      'Shows a 2-second in-game corner notice when your active Prompt Profile switches.',
+
     // Quick Guide Controls card contract (`quickGuide.controls.*`)
     'quickGuide.controls.title': 'Controls & Controller Prompts',
     'quickGuide.controls.summary':
@@ -253,6 +307,60 @@ export const CONTROLS_STRINGS = {
 
     // Screen-reader row summary template
     'controls.row.aria': '{action}. زر اللعبة: Xbox {xbox}. التحكم الفعّال: {active}.',
+
+    // PC Keymap editor (Ticket 05 — Arabic copy ready for native speaker review)
+    'controls.editor.resetDefaults': 'استعادة الافتراضي',
+    'controls.editor.resetDone': 'تمت استعادة ملف الأزرار إلى الإعدادات الافتراضية.',
+    'controls.editor.clickToBind': 'اضغط لتعيين مفتاح {slot} لأمر {action}',
+    'controls.editor.clearSlot': 'مسح تعيين {slot} لأمر {action}',
+    'controls.editor.capturingShort': 'اضغط مفتاحاً…',
+    'controls.editor.capturingBanner':
+      'بانتظار تعيين {action} ({slot}): اضغط مفتاحاً أو زر فأرة… اضغط Esc للإلغاء.',
+    'controls.editor.cancelCapture': 'إلغاء',
+    'controls.editor.swapped':
+      'تم التبديل: {action} أصبح {key}؛ وانتقل {otherAction} إلى {replacedWith}.',
+    'controls.editor.swappedCleared':
+      'تم التبديل: {action} أصبح {key}؛ وتم تفريغ {otherAction}.',
+    'controls.editor.refusedHotkey':
+      'المفتاح {key} محجوز لاختصارات NoHitch (F1 / F9 / F10) ولا يمكن تعيينه.',
+    'controls.editor.refusedChord':
+      'اختصار Alt+Enter محجوز لتبديل ملء الشاشة ولا يمكن تعيينه. يمكنك تعيين Alt أو Enter كلٌّ على حدة.',
+    'controls.editor.refusedDiagnostics':
+      'المفتاح {key} محجوز لإصدارات التشخيص (F7 / F8) ولا يمكن تعيينه.',
+    'controls.editor.refusedInvalid':
+      'لا يمكن تعيين هذا المفتاح داخل NoHitch.',
+
+    // Mouse & Movement Feel panel (Ticket 05 — Arabic copy ready for native speaker review)
+    'controls.feel.heading': 'إحساس الفأرة والحركة',
+    'controls.feel.subtitle':
+      'تُطبَّق التعديلات مباشرة داخل اللعبة خلال ثانية (ما عدا التصويب الأصلي الذي يتطلب إعادة تشغيل اللعبة).',
+    'controls.feel.aimSensitivity': 'حساسية تحريك الكاميرا بالفأرة',
+    'controls.feel.aimSensitivityHint':
+      'سرعة الكاميرا المباشرة 1:1 (AimSensitivity بوحدة راديان لكل حركة فأرة).',
+    'controls.feel.aimSensitivityRaw': '{raw} rad/count',
+    'controls.feel.wheelSensitivity': 'حساسية الفأرة للعجلة والعصا',
+    'controls.feel.wheelSensitivityHint':
+      'سرعة الفأرة في عجلة الأسلحة أو في الإصدارات دون التصويب الأصلي (Sensitivity).',
+    'controls.feel.wheelSensitivityRaw': 'القيمة {raw}',
+    'controls.feel.invertY': 'عكس المحور العمودي (Invert Y)',
+    'controls.feel.invertYHint':
+      'يعكس حركة الفأرة للأعلى والأسفل في التصويب الأصلي ومحاكاة العصا معاً.',
+    'controls.feel.sprintMode': 'نمط الركض السريع',
+    'controls.feel.sprintModeHint':
+      'اختر الطريقة التي يفعّل بها مفتاح الركض السريع داخل اللعبة.',
+    'controls.feel.sprint.click': 'ضغطة للركض',
+    'controls.feel.sprint.hold': 'الضغط المستمر للركض',
+    'controls.feel.sprint.tap': 'النقر للركض',
+    'controls.feel.sprint.holda': 'الضغط المستمر على A للركض',
+    'controls.feel.menuMouse': 'فأرة القوائم',
+    'controls.feel.menuMouseHint':
+      'تتيح التأشير والنقر والتمرير داخل القوائم والخريطة (منفصلة عن أزرار اللعب).',
+    'controls.feel.nativeAim': 'التصويب الأصلي بالفأرة (Native Aim)',
+    'controls.feel.nativeAimHint':
+      'يستخدم تحريك كاميرا مباشر 1:1. يتطلب إعادة تشغيل الـ Runtime لتفعيل التغيير.',
+    'controls.feel.profileIndicator': 'إشعار تبديل ملف الأيقونات',
+    'controls.feel.profileIndicatorHint':
+      'يعرض إشعاراً هادئاً لمدة ثانيتين في الزاوية داخل اللعبة عند تبديل ملف الأيقونات.',
 
     // Quick Guide Controls card contract (`quickGuide.controls.*`)
     'quickGuide.controls.title': 'التحكم وأيقونات اليد',
