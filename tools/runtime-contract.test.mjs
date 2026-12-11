@@ -5,10 +5,12 @@ import path from 'node:path';
 import {
   STATE_DIR_VAR,
   CACHE_DIR_VAR,
+  DATA_DIR_VAR,
   DISK_BLOCK_GIB,
   DISK_WARN_GIB,
   resolveStateDir,
   resolveCacheDir,
+  resolveDataDir,
   shaderCacheLayout,
 } from './runtime-contract.mjs';
 import { checkDiskSpace } from './preflight-cli.mjs';
@@ -46,6 +48,28 @@ test('shader cache dir follows config.rs: LARP_CACHE_DIR, else %LOCALAPPDATA%\\l
   const home = ['X:', 'home'].join(path.sep);
   assert.equal(resolveCacheDir({ HOME: home }), path.join(home, '.cache', 'larp', 'cache'));
   assert.equal(resolveCacheDir({}), null);
+});
+
+test('cache base follows config.rs default_dir presence checks: a set-but-empty variable is still chosen', () => {
+  const xdg = ['X:', 'xdg-cache'].join(path.sep);
+  const home = ['X:', 'home'].join(path.sep);
+  // std::env::var_os("LOCALAPPDATA") is Some("") when set empty, so the Runtime
+  // uses the relative larp/cache and never looks at XDG_CACHE_HOME or HOME.
+  assert.equal(resolveCacheDir({ LOCALAPPDATA: '', XDG_CACHE_HOME: xdg, HOME: home }), path.join('larp', 'cache'));
+  assert.equal(resolveCacheDir({ XDG_CACHE_HOME: '', HOME: home }), path.join('larp', 'cache'));
+  assert.equal(resolveCacheDir({ HOME: '' }), path.join('.cache', 'larp', 'cache'));
+  // The explicit override still treats empty as unset (env_path filters empty).
+  assert.equal(resolveCacheDir({ LARP_CACHE_DIR: '', LOCALAPPDATA: LAD }), path.join(LAD, 'larp', 'cache'));
+});
+
+test('data dir (where saves live, <data>\\<title>\\storage) follows config.rs: LARP_DATA_DIR, else %LOCALAPPDATA%\\larp\\data', () => {
+  assert.equal(DATA_DIR_VAR, 'LARP_DATA_DIR');
+  const custom = ['X:', 'Saves', 'larp-data'].join(path.sep);
+  assert.equal(resolveDataDir({ LARP_DATA_DIR: custom, LOCALAPPDATA: LAD }), custom);
+  assert.equal(resolveDataDir({ LARP_DATA_DIR: '', LOCALAPPDATA: LAD }), path.join(LAD, 'larp', 'data'));
+  const home = ['X:', 'home'].join(path.sep);
+  assert.equal(resolveDataDir({ HOME: home }), path.join(home, '.cache', 'larp', 'data'));
+  assert.equal(resolveDataDir({}), null);
 });
 
 test('shader cache layout names the folders the Runtime writes', () => {
