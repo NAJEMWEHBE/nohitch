@@ -674,11 +674,7 @@ pub fn assess_install_dir(path: &Path) -> (bool, Option<String>) {
         .collect();
 
     for seg in &segments {
-        if seg == "onedrive"
-            || seg.starts_with("onedrive ")
-            || seg.starts_with("onedrive-")
-            || seg.starts_with("onedrive_")
-        {
+        if seg == "onedrive" || seg.starts_with("onedrive - ") || seg == "onedrivetemp" {
             return (
                 false,
                 Some(
@@ -687,7 +683,11 @@ pub fn assess_install_dir(path: &Path) -> (bool, Option<String>) {
                 ),
             );
         }
-        if seg == "program files" || seg == "program files (x86)" {
+        if seg == "program files"
+            || seg == "program files (x86)"
+            || seg == "progra~1"
+            || seg == "progra~2"
+        {
             return (
                 false,
                 Some(
@@ -1528,10 +1528,24 @@ mod tests {
         assert!(!ok);
         assert!(warn.expect("OneDrive org warning").contains("OneDrive"));
 
+        let safe_onedrive_backup = Path::new(r"D:\OneDrive Backup\NoHitch");
+        assert_eq!(assess_install_dir(safe_onedrive_backup), (true, None));
+
+        let onedrive_temp = PathBuf::from(r"C:\")
+            .join("Users")
+            .join("Player")
+            .join("OneDriveTemp")
+            .join("NoHitch");
+        let (ok, warn) = assess_install_dir(&onedrive_temp);
+        assert!(!ok, "expected unsafe for OneDriveTemp");
+        assert!(warn.expect("OneDriveTemp warning").contains("OneDrive"));
+
         for pf in [
             r"C:\Program Files\NoHitch",
             r"C:\Program Files (x86)\NoHitch",
             r"\\?\C:\Program Files\NoHitch",
+            r"C:\PROGRA~1\NoHitch",
+            r"C:\PROGRA~2\NoHitch",
         ] {
             let (ok, warn) = assess_install_dir(Path::new(pf));
             assert!(!ok, "expected unsafe for {pf}");

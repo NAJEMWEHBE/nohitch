@@ -221,10 +221,13 @@ export function evaluatePreflightChecks(
   profile: TuningProfile,
   vendor: HardwareVendor = 'nvidia-rtx',
   simulateFault = false,
-  hostProbe: Pick<
-    HostProbeReport,
-    'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
-  > | null = null
+  hostProbe:
+    | (Pick<
+        HostProbeReport,
+        'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
+      > &
+        Partial<Pick<HostProbeReport, 'install_dir' | 'install_dir_safe' | 'install_dir_warning'>>)
+    | null = null
 ): { verdict: 'READY' | 'CHECK' | 'BLOCKED'; checks: PreflightCheck[] } {
   const upscalerInvalidForVendor =
     vendor !== 'nvidia-rtx' &&
@@ -256,6 +259,24 @@ export function evaluatePreflightChecks(
       action:
         hostProbe && !hostProbe.state_dir_writable
           ? 'Choose a writable state folder (NOHITCH_STATE_DIR)'
+          : undefined,
+    },
+    {
+      id: 'install-folder',
+      label: 'Install Folder Safety',
+      status: hostProbe && hostProbe.install_dir_safe === false ? 'check' : 'pass',
+      detail:
+        hostProbe && hostProbe.install_dir_safe === false
+          ? hostProbe.install_dir_warning?.trim() ||
+            'NoHitch is inside a cloud-synced or protected folder. Move it to a plain local path like C:\\Games\\NoHitch.'
+          : hostProbe && hostProbe.install_dir_safe === true
+            ? hostProbe.install_dir?.trim()
+              ? `Install folder verified: ${hostProbe.install_dir.trim()} (outside OneDrive and Program Files).`
+              : 'Local install folder verified outside OneDrive and Program Files.'
+            : 'Not checked yet — run the desktop host probe to verify the install folder.',
+      action:
+        hostProbe && hostProbe.install_dir_safe === false
+          ? 'Move NoHitch to C:\\Games\\NoHitch'
           : undefined,
     },
     {

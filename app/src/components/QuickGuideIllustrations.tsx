@@ -7,6 +7,7 @@ export interface QuickGuideIllustrationProps {
   gpuDetected: boolean;
   gpuLabel?: string;
   gpuMeta?: string;
+  detectedHz?: number | null;
   titlePicked: boolean;
   preflightVerdict: 'READY' | 'CHECK' | 'BLOCKED';
 }
@@ -181,17 +182,50 @@ function FolderSchematic({ folderState }: { folderState: 'preview' | 'safe' | 'w
   );
 }
 
+function buildRefreshRateRows(detectedHz?: number | null): Array<{ y: number; hz: string; barWidth: number; active: boolean }> {
+  const baseTiers = [60, 120, 144, 240];
+  const ys = [84, 102, 120, 138];
+  const validHz = typeof detectedHz === 'number' && Number.isFinite(detectedHz) && detectedHz > 0
+    ? Math.round(detectedHz)
+    : null;
+
+  let displayTiers = [...baseTiers];
+  if (validHz !== null && !displayTiers.includes(validHz)) {
+    let closestIdx = 0;
+    let bestDist = Math.abs(displayTiers[0] - validHz);
+    for (let i = 1; i < displayTiers.length; i += 1) {
+      const dist = Math.abs(displayTiers[i] - validHz);
+      if (dist < bestDist) {
+        bestDist = dist;
+        closestIdx = i;
+      }
+    }
+    displayTiers[closestIdx] = validHz;
+    displayTiers.sort((a, b) => a - b);
+  }
+
+  return displayTiers.map((hz, idx) => ({
+    y: ys[idx],
+    hz: `${hz} HZ`,
+    barWidth: Math.max(12, Math.min(54, Math.round((hz / 240) * 54))),
+    active: validHz !== null && hz === validHz,
+  }));
+}
+
 function GpuSchematic({
   gpuDetected,
   gpuLabel,
   gpuMeta,
+  detectedHz,
 }: {
   gpuDetected: boolean;
   gpuLabel?: string;
   gpuMeta?: string;
+  detectedHz?: number | null;
 }) {
   const statusColor = gpuDetected ? '#2BD67B' : '#FF9E1B';
   const statusText = gpuDetected ? 'HARDWARE DETECTED' : 'DXGI RADAR STANDBY';
+  const refreshRows = buildRefreshRateRows(gpuDetected ? detectedHz : null);
 
   return (
     <>
@@ -257,12 +291,7 @@ function GpuSchematic({
         <text x="298" y="66" fill="#9AA0A6" fontSize="9" fontWeight="700" letterSpacing="0.8" fontFamily="var(--kd-font-body)">
           DISPLAY RATE
         </text>
-        {[
-          { y: 84, hz: '60 HZ', w: 32, active: false },
-          { y: 102, hz: '120 HZ', w: 54, active: false },
-          { y: 120, hz: '144 HZ', w: 72, active: true },
-          { y: 138, hz: '240 HZ', w: 88, active: false },
-        ].map((row) => (
+        {refreshRows.map((row) => (
           <g key={row.hz}>
             <text x="298" y={row.y} fill={row.active ? '#FF9E1B' : '#686F77'} fontSize="8.5" fontWeight="700" fontFamily="var(--kd-font-body)">
               {row.hz}
@@ -271,7 +300,7 @@ function GpuSchematic({
             <rect
               x="336"
               y={row.y - 7}
-              width={Math.min(54, Math.round(row.w * 0.6))}
+              width={row.barWidth}
               height="6"
               fill={row.active ? '#FF9E1B' : '#2C3035'}
             />
@@ -578,6 +607,7 @@ export function QuickGuideIllustration({
   gpuDetected,
   gpuLabel,
   gpuMeta,
+  detectedHz,
   titlePicked,
   preflightVerdict,
 }: QuickGuideIllustrationProps) {
@@ -599,7 +629,12 @@ export function QuickGuideIllustration({
         </defs>
         {stepId === 'folder' && <FolderSchematic folderState={folderState} />}
         {stepId === 'gpu' && (
-          <GpuSchematic gpuDetected={gpuDetected} gpuLabel={gpuLabel} gpuMeta={gpuMeta} />
+          <GpuSchematic
+            gpuDetected={gpuDetected}
+            gpuLabel={gpuLabel}
+            gpuMeta={gpuMeta}
+            detectedHz={detectedHz}
+          />
         )}
         {stepId === 'title' && <TitleSchematic titlePicked={titlePicked} />}
         {stepId === 'preflight' && <PreflightSchematic verdict={preflightVerdict} />}

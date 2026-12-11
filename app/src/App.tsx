@@ -366,9 +366,7 @@ export function App() {
     return report;
   };
 
-  const runRealHostProbe = () => {
-    void runProbeAndRecord();
-  };
+  const runRealHostProbe = (): Promise<HostProbeReport | null> => runProbeAndRecord();
 
   const sim = simRef.current;
   const latest = sim.samples[sim.samples.length - 1]?.frame;

@@ -11,7 +11,7 @@
   "cache_save_isolation_reason": "refusing operation: cache_dir and save_dir point to the same directory",
   "install_dir": "C:\\Games\\NoHitch",
   "install_dir_safe": true,
-  "install_dir_warning": "NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\\Games\\NoHitch.",
+  "install_dir_warning": null,
   "adapter_name": "Example GPU",
   "vendor_id": 4318,
   "vendor_tier": "nvidia-rtx",

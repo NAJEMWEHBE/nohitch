@@ -9,7 +9,7 @@ import {
   type ApplyResult,
   type SheetRow,
 } from './setupSheet';
-import type { HardwareVendor } from './telemetry';
+import type { HardwareVendor, UpscalerMode } from './telemetry';
 import type { HostProbeReport } from '../services/tauriBridge';
 
 export const QUICK_GUIDE_SEEN_KEY = 'nohitch.quick-guide.seen.v1';
@@ -38,11 +38,6 @@ export interface QuickGuideFix {
   fix: string;
 }
 
-export interface FolderSafetyAssessment {
-  safe: boolean;
-  warning: string | null;
-}
-
 export interface FolderStatusView {
   state: 'preview' | 'safe' | 'warning';
   path: string | null;
@@ -54,7 +49,33 @@ export interface QuickGuideRecommendationBundle {
   rec: AutoDetectResult;
   rows: SheetRow[];
   ticked: LaunchSettingId[];
+  tickedRows: SheetRow[];
+  vrrMatters: boolean;
+  targetFpsWaitingOnVrr: boolean;
+  allRowsMatch: boolean;
   apply: () => ApplyResult;
+}
+
+const UPSCALER_LABELS: Record<UpscalerMode, string> = {
+  dlss_sr: 'DLSS Super Resolution',
+  dlss_rr: 'DLSS Ray Reconstruction',
+  fsr: 'AMD FSR',
+  native: 'Native',
+  xess: 'XeSS',
+  unknown: 'Unknown',
+};
+
+/** Maps internal upscaler ids (`dlss_sr`, `fsr`, etc.) to plain human-readable labels. */
+export function formatUpscalerLabel(mode: UpscalerMode | string): string {
+  return Object.hasOwn(UPSCALER_LABELS, mode) ? UPSCALER_LABELS[mode as UpscalerMode] : mode;
+}
+
+/** Formats a setup-sheet row value for Card 2 without ever showing raw internal ids. */
+export function formatQuickGuideRowValue(row: SheetRow, which: 'now' | 'recommended'): string {
+  if (row.id === 'upscaler') {
+    return formatUpscalerLabel(which === 'now' ? row.nowValue : row.recValue);
+  }
+  return which === 'now' ? row.now : row.recommended;
 }
 
 /**
@@ -181,57 +202,6 @@ export const QUICK_GUIDE_FIXES: readonly QuickGuideFix[] = [
   },
 ];
 
-function stripWindowsVerbatimPrefix(rawPath: string): string {
-  if (rawPath.startsWith('\\\\?\\UNC\\')) return `\\\\${rawPath.slice(8)}`;
-  if (rawPath.startsWith('\\\\?\\')) return rawPath.slice(4);
-  return rawPath;
-}
-
-/** Client-side mirror of the Rust `assess_install_dir` check for fallback/testing. */
-export function classifyFolderSafetyClientFallback(rawPath: string): FolderSafetyAssessment {
-  const trimmed = rawPath.trim();
-  if (!trimmed) return { safe: true, warning: null };
-  const stripped = stripWindowsVerbatimPrefix(trimmed);
-  const segments = stripped
-    .split(/[\\/]+/)
-    .map((s) => s.trim().toLowerCase())
-    .filter((s) => s.length > 0 && s !== '.');
-
-  for (const seg of segments) {
-    if (
-      seg === 'onedrive' ||
-      seg.startsWith('onedrive ') ||
-      seg.startsWith('onedrive-') ||
-      seg.startsWith('onedrive_')
-    ) {
-      return {
-        safe: false,
-        warning:
-          'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.',
-      };
-    }
-    if (seg === 'program files' || seg === 'program files (x86)') {
-      return {
-        safe: false,
-        warning:
-          'NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\\Games\\NoHitch.',
-      };
-    }
-  }
-
-  for (let i = 0; i + 1 < segments.length; i += 1) {
-    if (segments[i] === 'windows' && (segments[i + 1] === 'system32' || segments[i + 1] === 'syswow64')) {
-      return {
-        safe: false,
-        warning:
-          'NoHitch is inside a protected Windows system folder. Move the folder to a plain local path like C:\\Games\\NoHitch.',
-      };
-    }
-  }
-
-  return { safe: true, warning: null };
-}
-
 export function assessFolderStatus(
   probe: Pick<HostProbeReport, 'install_dir' | 'install_dir_safe' | 'install_dir_warning'> | null
 ): FolderStatusView {
@@ -295,12 +265,22 @@ export function computeQuickGuideRecommendation(
 ): QuickGuideRecommendationBundle {
   const rec = recommendForHost(probe, { bias: 'balanced', vrr: 'unsure' });
   const rows = buildSetupSheet(current, rec, touched, vendor);
-  const vrrAnswered = !vrrChangesTarget(probe, 'balanced');
+  const vrrMatters = vrrChangesTarget(probe, 'balanced');
+  const vrrAnswered = !vrrMatters;
   const ticked = defaultTicks(rows, { vrrAnswered });
+  const tickedRows = rows.filter((r) => ticked.includes(r.id));
+  const targetFpsRow = rows.find((r) => r.id === 'target-fps');
+  const targetFpsWaitingOnVrr =
+    vrrMatters && !ticked.includes('target-fps') && targetFpsRow !== undefined && !targetFpsRow.userSet;
+  const allRowsMatch = rows.every((r) => r.same) && !targetFpsWaitingOnVrr;
   return {
     rec,
     rows,
     ticked,
+    tickedRows,
+    vrrMatters,
+    targetFpsWaitingOnVrr,
+    allRowsMatch,
     apply: () => applyTicked(current, rec, ticked, touched, vendor),
   };
 }

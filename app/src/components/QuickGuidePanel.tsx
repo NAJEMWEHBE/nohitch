@@ -1,16 +1,25 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   QUICK_GUIDE_FIXES,
   QUICK_GUIDE_STEPS,
   assessFolderStatus,
   computeQuickGuideRecommendation,
   formatHardwareSnapshot,
+  formatQuickGuideRowValue,
+  type FolderStatusView,
+  type QuickGuideRecommendationBundle,
 } from '../contracts/quickGuide';
 import type { LaunchSettingId, SettingsState } from '../contracts/settingOrigins';
 import type { ApplyResult } from '../contracts/setupSheet';
 import type { HardwareVendor, PreflightCheck } from '../contracts/telemetry';
 import type { HostProbeReport } from '../services/tauriBridge';
 import { QuickGuideIllustration } from './QuickGuideIllustrations';
+
+export const PREFLIGHT_PREVIEW_MESSAGE =
+  'Preview mode — desktop host checks run only in the NoHitch Control Deck desktop app.';
+
+export const TARGET_FPS_VRR_NOTE =
+  'Target FPS stays untouched until you answer G-SYNC / FreeSync in All Settings.';
 
 export interface QuickGuidePanelProps {
   variant: 'modal' | 'page';
@@ -27,12 +36,529 @@ export interface QuickGuidePanelProps {
   onRunProbe: () => Promise<HostProbeReport | null>;
   onApplyAutoDetect: (result: ApplyResult, probe: HostProbeReport | null) => void;
   onPickTitle: () => Promise<string | null>;
-  onRunPreflight: () => void;
+  onRunPreflight: () => Promise<HostProbeReport | null>;
   onOpenPreflightTab: () => void;
   onOpenAllSettingsTab: () => void;
   onOpenCompactPlay: () => void;
   onOpenPitWall: () => void;
   onDismiss?: () => void;
+}
+
+export type PreflightFeedbackState = 'none' | 'checked' | 'preview';
+
+export interface ModalKeyEvent {
+  key: string;
+  preventDefault(): void;
+}
+
+export interface ModalEventTarget {
+  addEventListener(type: 'keydown', listener: (e: ModalKeyEvent) => void): void;
+  removeEventListener(type: 'keydown', listener: (e: ModalKeyEvent) => void): void;
+}
+
+export interface FocusableElement {
+  focus(): void;
+}
+
+/**
+ * Moves keyboard focus into the modal dialog container on open and closes the modal on Escape.
+ * Returns a cleanup callback that detaches the keydown listener.
+ */
+export function attachQuickGuideModalBehavior(
+  dialogEl: FocusableElement | null,
+  targetWindow: ModalEventTarget | null,
+  onDismiss?: () => void
+): () => void {
+  dialogEl?.focus();
+  if (!targetWindow || !onDismiss) return () => {};
+  const onKeyDown = (e: ModalKeyEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onDismiss();
+    }
+  };
+  targetWindow.addEventListener('keydown', onKeyDown);
+  return () => targetWindow.removeEventListener('keydown', onKeyDown);
+}
+
+/**
+ * Awaits the real host probe behind Card 4's "Run Preflight check" button before returning
+ * whether desktop checks ran (`checked`) or the app is in web preview (`preview`).
+ */
+export async function executeQuickGuidePreflightCheck(
+  onRunPreflight: () => Promise<HostProbeReport | null>
+): Promise<{ report: HostProbeReport | null; feedback: 'checked' | 'preview' }> {
+  const report = await onRunPreflight();
+  return {
+    report,
+    feedback: report ? 'checked' : 'preview',
+  };
+}
+
+export interface QuickGuideViewProps {
+  variant: 'modal' | 'page';
+  stepIndex: number;
+  paused: boolean;
+  activeProbe: HostProbeReport | null;
+  folderStatus: FolderStatusView;
+  hwSnapshot: ReturnType<typeof formatHardwareSnapshot> | null;
+  recommendation: QuickGuideRecommendationBundle;
+  probing: boolean;
+  folderChecked: boolean;
+  gpuChecked: boolean;
+  applyFeedback: string | null;
+  titleExe: string;
+  titleFeedback: string | null;
+  preflightVerdict: 'READY' | 'CHECK' | 'BLOCKED';
+  preflightChecks: readonly PreflightCheck[];
+  preflightRunning: boolean;
+  preflightFeedback: PreflightFeedbackState;
+  fixesOpen: boolean;
+  dialogRef?: RefObject<HTMLDivElement | null>;
+  onSelectStep: (idx: number) => void;
+  onBack: () => void;
+  onNext: () => void;
+  onCheckFolder: () => void;
+  onDetectHardware: () => void;
+  onApplyRecommended: () => void;
+  onPickTitle: () => void;
+  onRunPreflight: () => void;
+  onOpenPreflightTab: () => void;
+  onOpenAllSettingsTab: () => void;
+  onOpenCompactPlay: () => void;
+  onOpenPitWall: () => void;
+  onToggleFixes: () => void;
+  onCloseFixes: () => void;
+  onDismiss?: () => void;
+}
+
+export function QuickGuideView(p: QuickGuideViewProps) {
+  const step = QUICK_GUIDE_STEPS[p.stepIndex];
+  const isFirst = p.stepIndex === 0;
+  const isLast = p.stepIndex === QUICK_GUIDE_STEPS.length - 1;
+  const passCount = p.preflightChecks.filter((c) => c.status === 'pass').length;
+  const checkCount = p.preflightChecks.filter((c) => c.status === 'check').length;
+  const blockedCount = p.preflightChecks.filter((c) => c.status === 'blocked').length;
+
+  const detectedHz =
+    p.activeProbe && p.activeProbe.display_refresh_hz > 0 ? p.activeProbe.display_refresh_hz : null;
+
+  const hasHardwareView = p.hwSnapshot !== null || p.gpuChecked;
+  const applyButtonLabel =
+    hasHardwareView && p.recommendation.ticked.length === 0
+      ? p.recommendation.targetFpsWaitingOnVrr
+        ? 'Target FPS waits on All Settings'
+        : p.recommendation.allRowsMatch
+          ? 'Settings already match'
+          : 'Remaining settings are hand-set'
+      : 'Apply recommended settings';
+
+  const content = (
+    <div
+      ref={p.variant === 'modal' ? p.dialogRef : undefined}
+      tabIndex={p.variant === 'modal' ? -1 : undefined}
+      className={`qg-card ${p.variant === 'modal' ? 'is-modal' : 'is-page'}`}
+      role={p.variant === 'modal' ? 'dialog' : undefined}
+      aria-modal={p.variant === 'modal' ? true : undefined}
+      aria-labelledby="qg-step-heading"
+    >
+      <div className="qg-header">
+        <div>
+          <div className="qg-eyebrow">
+            <span className="kd-lamp is-live" />
+            <span>NOHITCH QUICK GUIDE</span>
+            <span className="qg-eyebrow-sep">·</span>
+            <span>{`Step ${step.stepNumber} of ${QUICK_GUIDE_STEPS.length}`}</span>
+          </div>
+          <h2 id="qg-step-heading" className="qg-title">
+            {step.title} — {step.headline}
+          </h2>
+        </div>
+        {p.variant === 'modal' && p.onDismiss && (
+          <button
+            type="button"
+            className="qg-close-btn"
+            aria-label="Close Quick Guide"
+            onClick={p.onDismiss}
+          >
+            ×
+          </button>
+        )}
+      </div>
+
+      <div className="qg-rail" role="tablist" aria-label="Quick Guide steps">
+        {QUICK_GUIDE_STEPS.map((item, idx) => (
+          <button
+            key={item.id}
+            type="button"
+            role="tab"
+            aria-selected={idx === p.stepIndex}
+            className={`qg-rail-step ${idx === p.stepIndex ? 'is-active' : ''} ${idx < p.stepIndex ? 'is-visited' : ''}`}
+            onClick={() => p.onSelectStep(idx)}
+          >
+            <span className="qg-rail-num">{item.stepNumber}</span>
+            <span className="qg-rail-name">{item.title}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="qg-body">
+        <div className="qg-visual-col">
+          <QuickGuideIllustration
+            stepId={step.id}
+            paused={p.paused}
+            folderState={p.folderStatus.state}
+            gpuDetected={p.activeProbe !== null}
+            gpuLabel={p.hwSnapshot?.gpu}
+            gpuMeta={p.hwSnapshot ? `${p.hwSnapshot.vram} · ${p.hwSnapshot.display}` : undefined}
+            detectedHz={detectedHz}
+            titlePicked={p.titleExe.trim().length > 0}
+            preflightVerdict={p.preflightVerdict}
+          />
+        </div>
+
+        <div className="qg-copy-col">
+          <p className="qg-summary">{step.summary}</p>
+          <ul className="qg-bullets">
+            {step.bullets.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+
+          {/* Card 1: Live Folder Check */}
+          {step.id === 'folder' && (
+            <div className="qg-action-box">
+              <div className="qg-status-row">
+                <span
+                  className={`qg-badge ${
+                    p.folderStatus.state === 'safe'
+                      ? 'is-green'
+                      : p.folderStatus.state === 'warning'
+                        ? 'is-red'
+                        : 'is-amber'
+                  }`}
+                >
+                  {p.folderStatus.state === 'safe'
+                    ? 'SAFE FOLDER'
+                    : p.folderStatus.state === 'warning'
+                      ? 'ACTION NEEDED'
+                      : 'DESKTOP CHECK'}
+                </span>
+                <span className="qg-status-head">{p.folderStatus.headline}</span>
+              </div>
+              {p.folderStatus.path && <div className="qg-path-line">{p.folderStatus.path}</div>}
+              <div className="kd-subtitle" style={{ marginTop: 0 }}>
+                {p.folderChecked && !p.activeProbe
+                  ? 'Preview mode — live folder inspection runs inside the Windows desktop app.'
+                  : p.folderStatus.detail}
+              </div>
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  disabled={p.probing}
+                  onClick={p.onCheckFolder}
+                >
+                  {p.probing ? 'Checking folder…' : 'Check my folder'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Card 2: Detect GPU + Real Balanced Apply */}
+          {step.id === 'gpu' && (
+            <div className="qg-action-box">
+              {p.hwSnapshot ? (
+                <div className="qg-hw-grid">
+                  <div className="qg-hw-cell">
+                    <span className="kd-label">GPU</span>
+                    <strong>{p.hwSnapshot.gpu}</strong>
+                  </div>
+                  <div className="qg-hw-cell">
+                    <span className="kd-label">VRAM</span>
+                    <strong>{p.hwSnapshot.vram}</strong>
+                  </div>
+                  <div className="qg-hw-cell">
+                    <span className="kd-label">System RAM</span>
+                    <strong>{p.hwSnapshot.ram}</strong>
+                  </div>
+                  <div className="qg-hw-cell">
+                    <span className="kd-label">Display</span>
+                    <strong>{p.hwSnapshot.display}</strong>
+                  </div>
+                </div>
+              ) : (
+                <div className="kd-subtitle" style={{ marginTop: 0 }}>
+                  {p.gpuChecked
+                    ? 'Preview mode — live DXGI hardware probing runs in the Windows desktop app. Safe fallback values are shown below.'
+                    : 'Click Detect my hardware to read your GPU, VRAM, RAM, and display refresh rate.'}
+                </div>
+              )}
+
+              {hasHardwareView && (
+                <div className="qg-rec-line">
+                  {p.recommendation.tickedRows.length > 0 ? (
+                    <>
+                      <span className="kd-label">Apply will update these balanced settings:</span>
+                      <ul className="qg-rec-list">
+                        {p.recommendation.tickedRows.map((row) => (
+                          <li key={row.id}>
+                            <strong>{row.label}:</strong> {formatQuickGuideRowValue(row, 'now')} →{' '}
+                            <strong>{formatQuickGuideRowValue(row, 'recommended')}</strong>
+                          </li>
+                        ))}
+                      </ul>
+                    </>
+                  ) : p.recommendation.targetFpsWaitingOnVrr ? (
+                    <span>
+                      Other balanced settings already match — open All Settings to set your G-SYNC / FreeSync preference.
+                    </span>
+                  ) : p.recommendation.allRowsMatch ? (
+                    <span>Your current settings already match the balanced recommendation.</span>
+                  ) : (
+                    <span>No automatic changes queued — remaining differences were set by hand in All Settings.</span>
+                  )}
+                  {p.recommendation.targetFpsWaitingOnVrr && (
+                    <div className="qg-rec-note">{TARGET_FPS_VRR_NOTE}</div>
+                  )}
+                </div>
+              )}
+
+              {p.applyFeedback && (
+                <div role="status" className="qg-feedback is-green">
+                  {p.applyFeedback}
+                </div>
+              )}
+
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  disabled={p.probing}
+                  onClick={p.onDetectHardware}
+                >
+                  {p.probing ? 'Detecting…' : p.hwSnapshot ? 'Detect again' : 'Detect my hardware'}
+                </button>
+                <button
+                  type="button"
+                  className="kd-key"
+                  disabled={!hasHardwareView || p.recommendation.ticked.length === 0}
+                  onClick={p.onApplyRecommended}
+                >
+                  {applyButtonLabel}
+                </button>
+                <button
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={p.onOpenAllSettingsTab}
+                >
+                  Open All Settings
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Card 3: Pick Title .exe */}
+          {step.id === 'title' && (
+            <div className="qg-action-box">
+              <div className="qg-status-row">
+                <span className={`qg-badge ${p.titleExe ? 'is-green' : 'is-amber'}`}>
+                  {p.titleExe ? 'TITLE SET' : 'CLEAN-ROOM'}
+                </span>
+                <span className="qg-status-head">
+                  {p.titleExe ? 'Ready to launch your selected title' : 'No title .exe selected yet'}
+                </span>
+              </div>
+              <div className="qg-path-line">
+                {p.titleExe || 'Example: C:\\Games\\MyTitle\\title.exe'}
+              </div>
+              {p.titleFeedback && (
+                <div role="status" className="qg-feedback">
+                  {p.titleFeedback}
+                </div>
+              )}
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  onClick={p.onPickTitle}
+                >
+                  {p.titleExe ? 'Change title .exe…' : 'Pick title .exe…'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Card 4: Live Preflight Lights */}
+          {step.id === 'preflight' && (
+            <div className="qg-action-box">
+              <div className="qg-lights-row">
+                <div className={`qg-light-pill ${p.preflightVerdict === 'READY' ? 'is-green' : ''}`}>
+                  <span className="qg-light-dot is-green" />
+                  <strong>READY</strong>
+                  <span>{passCount} clear</span>
+                </div>
+                <div className={`qg-light-pill ${p.preflightVerdict === 'CHECK' ? 'is-amber' : ''}`}>
+                  <span className="qg-light-dot is-amber" />
+                  <strong>CHECK</strong>
+                  <span>{checkCount} check</span>
+                </div>
+                <div className={`qg-light-pill ${p.preflightVerdict === 'BLOCKED' ? 'is-red' : ''}`}>
+                  <span className="qg-light-dot is-red" />
+                  <strong>BLOCKED</strong>
+                  <span>{blockedCount} blocked</span>
+                </div>
+              </div>
+              {p.preflightFeedback === 'checked' && (
+                <div role="status" className="qg-feedback">
+                  {`Preflight checked — verdict ${p.preflightVerdict} (${passCount} clear, ${checkCount} check, ${blockedCount} blocked).`}
+                </div>
+              )}
+              {p.preflightFeedback === 'preview' && (
+                <div role="status" className="qg-feedback">
+                  {PREFLIGHT_PREVIEW_MESSAGE}
+                </div>
+              )}
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  disabled={p.preflightRunning}
+                  onClick={p.onRunPreflight}
+                >
+                  {p.preflightRunning ? 'Checking Preflight…' : 'Run Preflight check'}
+                </button>
+                <button
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={p.onOpenPreflightTab}
+                >
+                  Inspect Preflight Health
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Card 5: Play vs Tune + Quick Fixes Drawer */}
+          {step.id === 'modes' && (
+            <div className="qg-action-box">
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  onClick={p.onOpenCompactPlay}
+                >
+                  Open Compact Play
+                </button>
+                <button
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={p.onOpenPitWall}
+                >
+                  Open Pit-Wall Bay
+                </button>
+                <button
+                  type="button"
+                  className="kd-key is-muted"
+                  aria-expanded={p.fixesOpen}
+                  aria-controls="qg-quick-fixes-drawer"
+                  onClick={p.onToggleFixes}
+                >
+                  {p.fixesOpen ? 'Hide Quick fixes' : 'Stuck? Quick fixes'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Expandable Stuck? Quick fixes drawer */}
+      {p.fixesOpen && (
+        <div id="qg-quick-fixes-drawer" className="qg-fixes-drawer">
+          <div className="qg-fixes-head">
+            <span className="kd-label">COMMON WINDOWS FIXES</span>
+            <button
+              type="button"
+              className="qg-link-btn"
+              onClick={p.onCloseFixes}
+            >
+              Close fixes
+            </button>
+          </div>
+          <div className="qg-fixes-grid">
+            {QUICK_GUIDE_FIXES.map((item) => (
+              <div key={item.id} className="qg-fix-item">
+                <div className="qg-fix-title">{item.title}</div>
+                <div className="qg-fix-symptom">{item.symptom}</div>
+                <div className="qg-fix-answer">{item.fix}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="qg-footer">
+        <div className="kd-row-actions">
+          <button
+            type="button"
+            className="kd-key is-muted"
+            disabled={isFirst}
+            onClick={p.onBack}
+          >
+            Back
+          </button>
+          {step.id !== 'modes' && (
+            <button
+              type="button"
+              className="qg-link-btn"
+              aria-expanded={p.fixesOpen}
+              aria-controls="qg-quick-fixes-drawer"
+              onClick={p.onToggleFixes}
+            >
+              {p.fixesOpen ? 'Hide Quick fixes' : 'Stuck? Quick fixes'}
+            </button>
+          )}
+        </div>
+
+        <div className="kd-row-actions">
+          {p.variant === 'modal' && p.onDismiss ? (
+            <button type="button" className="kd-key is-muted" onClick={p.onDismiss}>
+              Skip
+            </button>
+          ) : (
+            !isLast && (
+              <button
+                type="button"
+                className="kd-key is-muted"
+                onClick={p.onOpenCompactPlay}
+              >
+                Skip to Compact Play
+              </button>
+            )
+          )}
+          {!isLast ? (
+            <button type="button" className="kd-key" onClick={p.onNext}>
+              Next
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="kd-key"
+              onClick={p.onOpenCompactPlay}
+            >
+              Start in Compact Play
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  if (p.variant === 'modal') {
+    return <div className="qg-modal-backdrop">{content}</div>;
+  }
+
+  return content;
 }
 
 export function QuickGuidePanel(props: QuickGuidePanelProps) {
@@ -44,25 +570,21 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
   const [gpuChecked, setGpuChecked] = useState(false);
   const [applyFeedback, setApplyFeedback] = useState<string | null>(null);
   const [titleFeedback, setTitleFeedback] = useState<string | null>(null);
-  const [preflightRefreshed, setPreflightRefreshed] = useState(false);
+  const [preflightRunning, setPreflightRunning] = useState(false);
+  const [preflightFeedback, setPreflightFeedback] = useState<PreflightFeedbackState>('none');
   const [fixesOpen, setFixesOpen] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   const activeProbe = props.hostProbe ?? localProbe;
-  const step = QUICK_GUIDE_STEPS[stepIndex];
-  const isFirst = stepIndex === 0;
-  const isLast = stepIndex === QUICK_GUIDE_STEPS.length - 1;
 
-  // Escape closes the first-run modal cleanly.
+  // Move focus into the modal dialog on open and allow Escape to dismiss cleanly.
   useEffect(() => {
-    if (props.variant !== 'modal' || !props.onDismiss) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        props.onDismiss?.();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    if (props.variant !== 'modal') return;
+    return attachQuickGuideModalBehavior(
+      dialogRef.current,
+      typeof window !== 'undefined' ? window : null,
+      props.onDismiss
+    );
   }, [props.variant, props.onDismiss]);
 
   const folderStatus = useMemo(() => assessFolderStatus(activeProbe), [activeProbe]);
@@ -80,10 +602,6 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
       ),
     [activeProbe, props.currentSettings, props.touchedSettings, props.hardwareTier]
   );
-
-  const passCount = props.preflightChecks.filter((c) => c.status === 'pass').length;
-  const checkCount = props.preflightChecks.filter((c) => c.status === 'check').length;
-  const blockedCount = props.preflightChecks.filter((c) => c.status === 'blocked').length;
 
   const runLiveProbe = async (origin: 'folder' | 'gpu') => {
     if (probing) return;
@@ -117,9 +635,17 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
     }
   };
 
-  const handleRunPreflightClick = () => {
-    props.onRunPreflight();
-    setPreflightRefreshed(true);
+  const handleRunPreflightClick = async () => {
+    if (preflightRunning) return;
+    setPreflightRunning(true);
+    setPreflightFeedback('none');
+    try {
+      const { report, feedback } = await executeQuickGuidePreflightCheck(props.onRunPreflight);
+      if (report) setLocalProbe(report);
+      setPreflightFeedback(feedback);
+    } finally {
+      setPreflightRunning(false);
+    }
   };
 
   const handleJump = (action: () => void) => {
@@ -127,378 +653,42 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
     if (props.variant === 'modal') props.onDismiss?.();
   };
 
-  const content = (
-    <div
-      className={`qg-card ${props.variant === 'modal' ? 'is-modal' : 'is-page'}`}
-      role={props.variant === 'modal' ? 'dialog' : undefined}
-      aria-modal={props.variant === 'modal' ? true : undefined}
-      aria-labelledby="qg-step-heading"
-    >
-      <div className="qg-header">
-        <div>
-          <div className="qg-eyebrow">
-            <span className="kd-lamp is-live" />
-            <span>NOHITCH QUICK GUIDE</span>
-            <span className="qg-eyebrow-sep">·</span>
-            <span>{`Step ${step.stepNumber} of ${QUICK_GUIDE_STEPS.length}`}</span>
-          </div>
-          <h2 id="qg-step-heading" className="qg-title">
-            {step.title} — {step.headline}
-          </h2>
-        </div>
-        {props.variant === 'modal' && props.onDismiss && (
-          <button
-            type="button"
-            className="qg-close-btn"
-            aria-label="Close Quick Guide"
-            onClick={props.onDismiss}
-          >
-            ×
-          </button>
-        )}
-      </div>
-
-      <div className="qg-rail" role="tablist" aria-label="Quick Guide steps">
-        {QUICK_GUIDE_STEPS.map((item, idx) => (
-          <button
-            key={item.id}
-            type="button"
-            role="tab"
-            aria-selected={idx === stepIndex}
-            className={`qg-rail-step ${idx === stepIndex ? 'is-active' : ''} ${idx < stepIndex ? 'is-visited' : ''}`}
-            onClick={() => setStepIndex(idx)}
-          >
-            <span className="qg-rail-num">{item.stepNumber}</span>
-            <span className="qg-rail-name">{item.title}</span>
-          </button>
-        ))}
-      </div>
-
-      <div className="qg-body">
-        <div className="qg-visual-col">
-          <QuickGuideIllustration
-            stepId={step.id}
-            paused={props.paused}
-            folderState={folderStatus.state}
-            gpuDetected={activeProbe !== null}
-            gpuLabel={hwSnapshot?.gpu}
-            gpuMeta={hwSnapshot ? `${hwSnapshot.vram} · ${hwSnapshot.display}` : undefined}
-            titlePicked={props.titleExe.trim().length > 0}
-            preflightVerdict={props.preflightVerdict}
-          />
-        </div>
-
-        <div className="qg-copy-col">
-          <p className="qg-summary">{step.summary}</p>
-          <ul className="qg-bullets">
-            {step.bullets.map((line) => (
-              <li key={line}>{line}</li>
-            ))}
-          </ul>
-
-          {/* Card 1: Live Folder Check */}
-          {step.id === 'folder' && (
-            <div className="qg-action-box">
-              <div className="qg-status-row">
-                <span
-                  className={`qg-badge ${
-                    folderStatus.state === 'safe'
-                      ? 'is-green'
-                      : folderStatus.state === 'warning'
-                        ? 'is-red'
-                        : 'is-amber'
-                  }`}
-                >
-                  {folderStatus.state === 'safe'
-                    ? 'SAFE FOLDER'
-                    : folderStatus.state === 'warning'
-                      ? 'ACTION NEEDED'
-                      : 'DESKTOP CHECK'}
-                </span>
-                <span className="qg-status-head">{folderStatus.headline}</span>
-              </div>
-              {folderStatus.path && <div className="qg-path-line">{folderStatus.path}</div>}
-              <div className="kd-subtitle" style={{ marginTop: 0 }}>
-                {folderChecked && !activeProbe
-                  ? 'Preview mode — live folder inspection runs inside the Windows desktop app.'
-                  : folderStatus.detail}
-              </div>
-              <div className="kd-row-actions">
-                <button
-                  type="button"
-                  className="kd-key"
-                  disabled={probing}
-                  onClick={() => void runLiveProbe('folder')}
-                >
-                  {probing ? 'Checking folder…' : 'Check my folder'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Card 2: Detect GPU + Real Balanced Apply */}
-          {step.id === 'gpu' && (
-            <div className="qg-action-box">
-              {hwSnapshot ? (
-                <div className="qg-hw-grid">
-                  <div className="qg-hw-cell">
-                    <span className="kd-label">GPU</span>
-                    <strong>{hwSnapshot.gpu}</strong>
-                  </div>
-                  <div className="qg-hw-cell">
-                    <span className="kd-label">VRAM</span>
-                    <strong>{hwSnapshot.vram}</strong>
-                  </div>
-                  <div className="qg-hw-cell">
-                    <span className="kd-label">System RAM</span>
-                    <strong>{hwSnapshot.ram}</strong>
-                  </div>
-                  <div className="qg-hw-cell">
-                    <span className="kd-label">Display</span>
-                    <strong>{hwSnapshot.display}</strong>
-                  </div>
-                </div>
-              ) : (
-                <div className="kd-subtitle" style={{ marginTop: 0 }}>
-                  {gpuChecked
-                    ? 'Preview mode — live DXGI hardware probing runs in the Windows desktop app. Safe fallback values are shown below.'
-                    : 'Click Detect my hardware to read your GPU, VRAM, RAM, and display refresh rate.'}
-                </div>
-              )}
-
-              {(hwSnapshot || gpuChecked) && (
-                <div className="qg-rec-line">
-                  <span className="kd-label">Balanced recommendation:</span>{' '}
-                  <strong>
-                    {recommendation.rec.profile.upscalerMode} · {recommendation.rec.profile.targetFps} FPS ·{' '}
-                    {recommendation.rec.profile.compileWorkersCap} compile workers
-                  </strong>
-                </div>
-              )}
-
-              {applyFeedback && (
-                <div role="status" className="qg-feedback is-green">
-                  {applyFeedback}
-                </div>
-              )}
-
-              <div className="kd-row-actions">
-                <button
-                  type="button"
-                  className="kd-key"
-                  disabled={probing}
-                  onClick={() => void runLiveProbe('gpu')}
-                >
-                  {probing ? 'Detecting…' : hwSnapshot ? 'Detect again' : 'Detect my hardware'}
-                </button>
-                <button
-                  type="button"
-                  className="kd-key"
-                  disabled={(!hwSnapshot && !gpuChecked) || recommendation.ticked.length === 0}
-                  onClick={handleApplyRecommended}
-                >
-                  {recommendation.ticked.length === 0 && (hwSnapshot || gpuChecked)
-                    ? 'Settings already match'
-                    : 'Apply recommended settings'}
-                </button>
-                <button
-                  type="button"
-                  className="kd-key is-muted"
-                  onClick={() => handleJump(props.onOpenAllSettingsTab)}
-                >
-                  Open All Settings
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Card 3: Pick Title .exe */}
-          {step.id === 'title' && (
-            <div className="qg-action-box">
-              <div className="qg-status-row">
-                <span className={`qg-badge ${props.titleExe ? 'is-green' : 'is-amber'}`}>
-                  {props.titleExe ? 'TITLE SET' : 'CLEAN-ROOM'}
-                </span>
-                <span className="qg-status-head">
-                  {props.titleExe ? 'Ready to launch your selected title' : 'No title .exe selected yet'}
-                </span>
-              </div>
-              <div className="qg-path-line">
-                {props.titleExe || 'Example: C:\\Games\\MyTitle\\title.exe'}
-              </div>
-              {titleFeedback && (
-                <div role="status" className="qg-feedback">
-                  {titleFeedback}
-                </div>
-              )}
-              <div className="kd-row-actions">
-                <button
-                  type="button"
-                  className="kd-key"
-                  onClick={() => void handlePickTitleClick()}
-                >
-                  {props.titleExe ? 'Change title .exe…' : 'Pick title .exe…'}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Card 4: Live Preflight Lights */}
-          {step.id === 'preflight' && (
-            <div className="qg-action-box">
-              <div className="qg-lights-row">
-                <div className={`qg-light-pill ${props.preflightVerdict === 'READY' ? 'is-green' : ''}`}>
-                  <span className="qg-light-dot is-green" />
-                  <strong>READY</strong>
-                  <span>{passCount} clear</span>
-                </div>
-                <div className={`qg-light-pill ${props.preflightVerdict === 'CHECK' ? 'is-amber' : ''}`}>
-                  <span className="qg-light-dot is-amber" />
-                  <strong>CHECK</strong>
-                  <span>{checkCount} check</span>
-                </div>
-                <div className={`qg-light-pill ${props.preflightVerdict === 'BLOCKED' ? 'is-red' : ''}`}>
-                  <span className="qg-light-dot is-red" />
-                  <strong>BLOCKED</strong>
-                  <span>{blockedCount} blocked</span>
-                </div>
-              </div>
-              {preflightRefreshed && (
-                <div role="status" className="qg-feedback">
-                  {`Preflight checked — verdict ${props.preflightVerdict} (${passCount} clear, ${checkCount} check, ${blockedCount} blocked).`}
-                </div>
-              )}
-              <div className="kd-row-actions">
-                <button type="button" className="kd-key" onClick={handleRunPreflightClick}>
-                  Run Preflight check
-                </button>
-                <button
-                  type="button"
-                  className="kd-key is-muted"
-                  onClick={() => handleJump(props.onOpenPreflightTab)}
-                >
-                  Inspect Preflight Health
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Card 5: Play vs Tune + Quick Fixes Drawer */}
-          {step.id === 'modes' && (
-            <div className="qg-action-box">
-              <div className="kd-row-actions">
-                <button
-                  type="button"
-                  className="kd-key"
-                  onClick={() => handleJump(props.onOpenCompactPlay)}
-                >
-                  Open Compact Play
-                </button>
-                <button
-                  type="button"
-                  className="kd-key is-muted"
-                  onClick={() => handleJump(props.onOpenPitWall)}
-                >
-                  Open Pit-Wall Bay
-                </button>
-                <button
-                  type="button"
-                  className="kd-key is-muted"
-                  aria-expanded={fixesOpen}
-                  aria-controls="qg-quick-fixes-drawer"
-                  onClick={() => setFixesOpen((open) => !open)}
-                >
-                  {fixesOpen ? 'Hide Quick fixes' : 'Stuck? Quick fixes'}
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Expandable Stuck? Quick fixes drawer */}
-      {fixesOpen && (
-        <div id="qg-quick-fixes-drawer" className="qg-fixes-drawer">
-          <div className="qg-fixes-head">
-            <span className="kd-label">COMMON WINDOWS FIXES</span>
-            <button
-              type="button"
-              className="qg-link-btn"
-              onClick={() => setFixesOpen(false)}
-            >
-              Close fixes
-            </button>
-          </div>
-          <div className="qg-fixes-grid">
-            {QUICK_GUIDE_FIXES.map((item) => (
-              <div key={item.id} className="qg-fix-item">
-                <div className="qg-fix-title">{item.title}</div>
-                <div className="qg-fix-symptom">{item.symptom}</div>
-                <div className="qg-fix-answer">{item.fix}</div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="qg-footer">
-        <div className="kd-row-actions">
-          <button
-            type="button"
-            className="kd-key is-muted"
-            disabled={isFirst}
-            onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
-          >
-            Back
-          </button>
-          {step.id !== 'modes' && (
-            <button
-              type="button"
-              className="qg-link-btn"
-              aria-expanded={fixesOpen}
-              aria-controls="qg-quick-fixes-drawer"
-              onClick={() => setFixesOpen((open) => !open)}
-            >
-              {fixesOpen ? 'Hide Quick fixes' : 'Stuck? Quick fixes'}
-            </button>
-          )}
-        </div>
-
-        <div className="kd-row-actions">
-          {props.variant === 'modal' && props.onDismiss && (
-            <button type="button" className="kd-key is-muted" onClick={props.onDismiss}>
-              Skip
-            </button>
-          )}
-          {!isLast ? (
-            <button
-              type="button"
-              className="kd-key"
-              onClick={() => setStepIndex((i) => Math.min(QUICK_GUIDE_STEPS.length - 1, i + 1))}
-            >
-              Next
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="kd-key"
-              onClick={() => handleJump(props.onOpenCompactPlay)}
-            >
-              Start in Compact Play
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
+  return (
+    <QuickGuideView
+      variant={props.variant}
+      stepIndex={stepIndex}
+      paused={props.paused}
+      activeProbe={activeProbe}
+      folderStatus={folderStatus}
+      hwSnapshot={hwSnapshot}
+      recommendation={recommendation}
+      probing={probing}
+      folderChecked={folderChecked}
+      gpuChecked={gpuChecked}
+      applyFeedback={applyFeedback}
+      titleExe={props.titleExe}
+      titleFeedback={titleFeedback}
+      preflightVerdict={props.preflightVerdict}
+      preflightChecks={props.preflightChecks}
+      preflightRunning={preflightRunning}
+      preflightFeedback={preflightFeedback}
+      fixesOpen={fixesOpen}
+      dialogRef={dialogRef}
+      onSelectStep={setStepIndex}
+      onBack={() => setStepIndex((i) => Math.max(0, i - 1))}
+      onNext={() => setStepIndex((i) => Math.min(QUICK_GUIDE_STEPS.length - 1, i + 1))}
+      onCheckFolder={() => void runLiveProbe('folder')}
+      onDetectHardware={() => void runLiveProbe('gpu')}
+      onApplyRecommended={handleApplyRecommended}
+      onPickTitle={() => void handlePickTitleClick()}
+      onRunPreflight={() => void handleRunPreflightClick()}
+      onOpenPreflightTab={() => handleJump(props.onOpenPreflightTab)}
+      onOpenAllSettingsTab={() => handleJump(props.onOpenAllSettingsTab)}
+      onOpenCompactPlay={() => handleJump(props.onOpenCompactPlay)}
+      onOpenPitWall={() => handleJump(props.onOpenPitWall)}
+      onToggleFixes={() => setFixesOpen((open) => !open)}
+      onCloseFixes={() => setFixesOpen(false)}
+      onDismiss={props.onDismiss}
+    />
   );
-
-  if (props.variant === 'modal') {
-    return (
-      <div className="qg-modal-backdrop">
-        {content}
-      </div>
-    );
-  }
-
-  return content;
 }

@@ -61,10 +61,7 @@ fn host_probe_report() -> HostProbeReport {
         ),
         install_dir: r"C:\Games\NoHitch".into(),
         install_dir_safe: true,
-        install_dir_warning: Some(
-            r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
-                .into(),
-        ),
+        install_dir_warning: None,
         adapter_name: hardware.adapter_name.clone(),
         vendor_id: hardware.vendor_id,
         vendor_tier: hardware.vendor_profile.clone(),
@@ -217,4 +214,27 @@ fn no_stale_ipc_fixtures() {
         stale.is_empty(),
         "fixtures with no backend sample (delete them or add a sample): {stale:?}"
     );
+}
+
+#[test]
+fn host_probe_fixture_install_dir_state_is_consistent_and_unsafe_round_trips() {
+    let sample = host_probe_report();
+    assert!(sample.install_dir_safe);
+    assert!(
+        sample.install_dir_warning.is_none(),
+        "safe install_dir fixture must pair with null warning"
+    );
+
+    let mut unsafe_sample = sample;
+    unsafe_sample.install_dir = r"C:\Program Files\NoHitch".into();
+    unsafe_sample.install_dir_safe = false;
+    unsafe_sample.install_dir_warning = Some(
+        r"NoHitch is inside Program Files, where Windows restricts write access. Move the folder to a plain local path like C:\Games\NoHitch."
+            .into(),
+    );
+    let json = serde_json::to_string(&unsafe_sample).expect("unsafe report serializes");
+    let round_tripped: HostProbeReport =
+        serde_json::from_str(&json).expect("unsafe report deserializes");
+    assert!(!round_tripped.install_dir_safe);
+    assert_eq!(round_tripped.install_dir_warning, unsafe_sample.install_dir_warning);
 }
