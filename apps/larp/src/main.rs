@@ -37,6 +37,9 @@ struct Cli {
     command: Command,
 }
 
+/// The most MB a budget flag takes: its bytes (`mb << 20`) fit in a u64.
+const MOST_MB: u64 = u64::MAX >> 20;
+
 #[derive(Subcommand)]
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
@@ -116,12 +119,12 @@ enum Command {
         /// geometry) in MB, in place of the one it sets for the console it
         /// sees: for a card with less memory than that console. Lower
         /// only; the title drops levels to fit.
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(..=MOST_MB))]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
         /// place of the system's where it is lower: for a card other
         /// programs share, or to run as a smaller card.
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u64).range(..=MOST_MB))]
         card_budget: Option<u64>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
@@ -216,6 +219,22 @@ fn show_config() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgets_are_refused_past_what_bytes_can_hold() {
+        let most = (u64::MAX >> 20).to_string();
+        let past = ((u64::MAX >> 20) + 1).to_string();
+        for flag in ["--stream-budget", "--card-budget"] {
+            assert!(Cli::try_parse_from(["larp", "run", "t.exe", flag, &most]).is_ok(), "{flag} {most}");
+            // `mb << 20` would drop its high bits: 2^44 MB became 0 bytes.
+            assert!(Cli::try_parse_from(["larp", "run", "t.exe", flag, &past]).is_err(), "{flag} {past}");
+        }
+    }
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).
