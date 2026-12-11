@@ -1,0 +1,243 @@
+// Tests for tools/package-nohitch.ps1 and the release workflow that calls it:
+// SDL3.dll (PlayStation pads through SDL's gamepad API) must ship beside
+// nohitch-runtime.exe, with SDL's zlib licence, both listed in SHA256SUMS.txt.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const SCRIPT_PATH = path.join(__dirname, 'package-nohitch.ps1');
+const WORKFLOW_PATH = path.join(REPO_ROOT, '.github', 'workflows', 'release.yml');
+const README_PATH = path.join(REPO_ROOT, 'README.md');
+const PS_EXE = 'powershell.exe';
+const IS_WINDOWS = process.platform === 'win32';
+const VERSION = '9.8.7';
+const PACKAGE = `NoHitch-${VERSION}-win64`;
+
+// Enough of the GPL-3.0 header for the packager's licence gate.
+const GPL3_STUB = 'GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n';
+// zlib licence shape, with no address in it (the privacy scan forbids one).
+const ZLIB_STUB = [
+  'Copyright (C) 1997-2026 Test Author',
+  '',
+  "This software is provided 'as-is', without any express or implied",
+  'warranty.  In no event will the authors be held liable for any damages',
+  'arising from the use of this software.',
+  '',
+  'Permission is granted to anyone to use this software for any purpose,',
+  'including commercial applications, and to alter it and redistribute it',
+  'freely, subject to the following restrictions:',
+  '',
+].join('\n');
+
+const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+
+/** A minimal PE image: MZ header, e_lfanew, "PE\0\0" and the machine field. */
+function fakePe(machine) {
+  const buf = Buffer.alloc(0x100);
+  buf.write('MZ', 0, 'latin1');
+  buf.writeUInt32LE(0x80, 0x3c);
+  buf.write('PE\0\0', 0x80, 'latin1');
+  buf.writeUInt16LE(machine, 0x84);
+  return buf;
+}
+
+/** Entry name -> bytes for every file in a zip (central directory walk). */
+function readZip(zipPath) {
+  const buf = fs.readFileSync(zipPath);
+  let eocd = buf.length - 22;
+  while (eocd >= 0 && buf.readUInt32LE(eocd) !== 0x06054b50) eocd -= 1;
+  assert.ok(eocd >= 0, 'zip has no end-of-central-directory record');
+  const count = buf.readUInt16LE(eocd + 10);
+  let p = buf.readUInt32LE(eocd + 16);
+  const out = new Map();
+  for (let i = 0; i < count; i += 1) {
+    assert.equal(buf.readUInt32LE(p), 0x02014b50, 'bad central directory entry');
+    const method = buf.readUInt16LE(p + 10);
+    const compSize = buf.readUInt32LE(p + 20);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const local = buf.readUInt32LE(p + 42);
+    const name = buf.subarray(p + 46, p + 46 + nameLen).toString('utf8');
+    const dataStart = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+    const raw = buf.subarray(dataStart, dataStart + compSize);
+    out.set(name, method === 8 ? zlib.inflateRawSync(raw) : Buffer.from(raw));
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+/** Temp inputs for one packager run. `sdl`: 'x64' | 'x86' | null; `sdlLicense`: 'beside' | 'explicit' | null. */
+const BINDINGS_STUB = '# test layout\nA = Enter\n';
+
+function makeInputs(t, { sdl = 'x64', sdlLicense = 'explicit', bindings = true, bindingsText = BINDINGS_STUB } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-pkg-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const inDir = path.join(root, 'in');
+  const shaders = path.join(inDir, 'shader-replace');
+  const sdlDir = path.join(inDir, 'sdl');
+  fs.mkdirSync(shaders, { recursive: true });
+  fs.mkdirSync(sdlDir, { recursive: true });
+  const files = {
+    deck: path.join(inDir, 'deck.exe'),
+    runtime: path.join(inDir, 'larp.exe'),
+    license: path.join(inDir, 'LICENSE'),
+    readme: path.join(inDir, 'README.md'),
+  };
+  fs.writeFileSync(files.deck, Buffer.from('MZ fake control deck', 'latin1'));
+  fs.writeFileSync(files.runtime, Buffer.from('MZ fake runtime', 'latin1'));
+  fs.writeFileSync(files.license, GPL3_STUB);
+  fs.writeFileSync(files.readme, '# NoHitch test readme\n');
+  fs.writeFileSync(path.join(shaders, 'a.dxil'), Buffer.from('DXBC fake shader', 'latin1'));
+  if (bindings) {
+    fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'assets', 'bindings.ini'), bindingsText);
+  }
+
+  const args = [
+    '-Version', VERSION,
+    '-RepoRoot', root,
+    '-OutputDir', path.join(root, 'out'),
+    '-ControlDeckExe', files.deck,
+    '-RuntimeExe', files.runtime,
+    '-ShaderReplaceDir', shaders,
+    '-LicensePath', files.license,
+    '-ReadmePath', files.readme,
+  ];
+  let sdlBytes = null;
+  if (sdl) {
+    sdlBytes = fakePe(sdl === 'x64' ? 0x8664 : 0x014c);
+    const dll = path.join(sdlDir, 'SDL3.dll');
+    fs.writeFileSync(dll, sdlBytes);
+    args.push('-SdlDll', dll);
+  }
+  if (sdlLicense === 'beside') {
+    fs.writeFileSync(path.join(sdlDir, 'LICENSE.txt'), ZLIB_STUB);
+  } else if (sdlLicense === 'explicit') {
+    const lic = path.join(inDir, 'sdl-licence.txt');
+    fs.writeFileSync(lic, ZLIB_STUB);
+    args.push('-SdlLicense', lic);
+  }
+  return { root, args, sdlBytes, zipPath: path.join(root, 'out', `${PACKAGE}.zip`) };
+}
+
+function runPackager(args) {
+  const res = spawnSync(
+    PS_EXE,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_PATH, ...args],
+    { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir() }
+  );
+  if (res.error) throw res.error;
+  return { status: res.status, all: `${res.stdout || ''}\n${res.stderr || ''}` };
+}
+
+test('SDL3.dll ships beside nohitch-runtime.exe with its zlib licence, both in SHA256SUMS.txt', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t);
+  const res = runPackager(inputs.args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  const runtime = `${PACKAGE}/nohitch-runtime.exe`;
+  const dll = `${PACKAGE}/SDL3.dll`;
+  const lic = `${PACKAGE}/licenses/SDL3-LICENSE.txt`;
+  assert.ok(zip.has(runtime), [...zip.keys()].join('\n'));
+  assert.ok(zip.has(dll), `SDL3.dll must sit beside nohitch-runtime.exe:\n${[...zip.keys()].join('\n')}`);
+  assert.ok(zip.has(lic), `SDL's licence must ship:\n${[...zip.keys()].join('\n')}`);
+  assert.deepEqual(zip.get(dll), inputs.sdlBytes, 'SDL3.dll must be copied byte for byte');
+  assert.equal(zip.get(lic).toString('utf8'), ZLIB_STUB);
+
+  const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
+  assert.match(sums, new RegExp(`^${sha256(inputs.sdlBytes)}  SDL3\\.dll$`, 'm'), sums);
+  assert.match(sums, new RegExp(`^${sha256(Buffer.from(ZLIB_STUB))}  licenses/SDL3-LICENSE\\.txt$`, 'm'), sums);
+});
+
+test('bindings.ini (mouse and keyboard layout) ships beside nohitch-runtime.exe, in SHA256SUMS.txt', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t);
+  const res = runPackager(inputs.args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  assert.equal(zip.get(`${PACKAGE}/bindings.ini`)?.toString('utf8'), BINDINGS_STUB, [...zip.keys()].join('\n'));
+  const sums = zip.get(`${PACKAGE}/SHA256SUMS.txt`).toString('utf8');
+  assert.match(sums, new RegExp(`^${sha256(Buffer.from(BINDINGS_STUB))}  bindings\\.ini$`, 'm'), sums);
+});
+
+test('packaging fails, and writes no zip, without assets/bindings.ini', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t, { bindings: false });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /bindings\.ini/, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath), 'no zip may be written without bindings.ini');
+});
+
+test('a user profile path in the staged bindings.ini fails the hygiene check, and no zip is written', { skip: !IS_WINDOWS }, (t) => {
+  // Built here so the repo's own privacy scan does not see a profile path in this file.
+  const leak = `# notes in ${['C:', 'Users', 'someone', 'Documents', 'keys.txt'].join('/')}\n`;
+  const inputs = makeInputs(t, { bindingsText: `${leak}A = Enter\n` });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /Hygiene check failed[^\n]*bindings\.ini/, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath), 'no zip may be written with a leak in bindings.ini');
+});
+
+test('packaging fails, and writes no zip, when SDL3.dll is not given', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t, { sdl: null, sdlLicense: null });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /SDL3\.dll/, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath), 'no zip may be written without SDL3.dll');
+});
+
+test('packaging refuses an SDL3.dll that is not x64', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t, { sdl: 'x86' });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /SDL3\.dll.*x64/i, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath));
+});
+
+test('packaging fails when SDL3.dll has no licence beside it or given', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t, { sdlLicense: null });
+  const res = runPackager(inputs.args);
+  assert.notEqual(res.status, 0, res.all);
+  assert.match(res.all, /SDL3 licen[cs]e/i, res.all);
+  assert.ok(!fs.existsSync(inputs.zipPath));
+});
+
+test('the SDL licence defaults to LICENSE.txt beside SDL3.dll (the layout of SDL\'s own zip)', { skip: !IS_WINDOWS }, (t) => {
+  const inputs = makeInputs(t, { sdlLicense: 'beside' });
+  const res = runPackager(inputs.args);
+  assert.equal(res.status, 0, res.all);
+  const zip = readZip(inputs.zipPath);
+  assert.equal(zip.get(`${PACKAGE}/licenses/SDL3-LICENSE.txt`)?.toString('utf8'), ZLIB_STUB);
+});
+
+test('release.yml pins SDL3 by version and SHA-256, checks the hash, and hands SDL3.dll to the packager', () => {
+  const yml = fs.readFileSync(WORKFLOW_PATH, 'utf8');
+  const ver = /^\s*SDL3_VERSION:\s*"?(3\.\d+\.\d+)"?\s*$/m.exec(yml);
+  assert.ok(ver, 'env SDL3_VERSION must pin an exact 3.x.y release');
+  assert.match(yml, /^\s*SDL3_ZIP_SHA256:\s*"?[0-9a-f]{64}"?\s*$/m, 'env SDL3_ZIP_SHA256 must pin a lowercase SHA-256');
+  assert.match(
+    yml,
+    /https:\/\/github\.com\/libsdl-org\/SDL\/releases\/download\/release-\$\(\$env:SDL3_VERSION\)\/SDL3-\$\(\$env:SDL3_VERSION\)-win32-x64\.zip/,
+    'the SDL3 zip must come from libsdl-org/SDL releases, named from SDL3_VERSION'
+  );
+  assert.match(yml, /Get-FileHash[^\n]*-Algorithm SHA256/, 'the download must be hashed');
+  assert.match(yml, /-ne\s+\$env:SDL3_ZIP_SHA256/, 'the hash must be compared with SDL3_ZIP_SHA256');
+  // The packager call itself (the header comment names the script too).
+  const pkgStep = /& \.\/tools\/package-nohitch\.ps1[\s\S]*?\r?\n\r?\n/.exec(yml)?.[0] || '';
+  assert.match(pkgStep, /-SdlDll\s/, 'the packager must get -SdlDll');
+  assert.match(pkgStep, /-SdlLicense\s/, 'the packager must get -SdlLicense');
+  assert.match(yml, /SDL3\.dll/, 'release notes must name SDL3.dll in the zip');
+});
+
+test('README credits SDL under its zlib licence', () => {
+  const readme = fs.readFileSync(README_PATH, 'utf8');
+  assert.match(readme, /\[SDL\]\(https:\/\/(?:www\.)?libsdl\.org\/?\)[^\n]*zlib/i, 'README must credit SDL (zlib licence)');
+});
