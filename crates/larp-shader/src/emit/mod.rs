@@ -986,11 +986,8 @@ fn emit_program(
             .iter()
             .enumerate()
             .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
+                let s = StaticSampler::from_words(w);
+                if l.cmp_samplers >> n & 1 != 0 { s.compared() } else { s }
             })
             .collect(),
         samplers: l.samplers,
@@ -1063,6 +1060,14 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
+    // Rows must fit in the part before the count sizes anything.
+    if count
+        .checked_mul(32)
+        .and_then(|rows| rows.checked_add(base))
+        .is_none_or(|end| end > part.len())
+    {
+        return Err(ShaderError::Malformed("signature rows out of bounds"));
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let at = base + 32 * i;
@@ -1148,4 +1153,17 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn huge_signature_count_is_malformed() {
+        // A row count of u32::MAX in an eight-byte part: no rows fit.
+        let mut part = u32::MAX.to_le_bytes().to_vec();
+        part.extend_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(signature(&part), Err(ShaderError::Malformed(_))));
+    }
 }

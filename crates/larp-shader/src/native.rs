@@ -543,7 +543,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             bytes(payload, u64_at(record, at)?, len)
                 .ok_or(Malformed("FSSM root table out of bounds"))
         };
-        let layout = table(RECORD_LAYOUT, RECORD_COUNTS)?
+        let layout: Vec<RootParam> = table(RECORD_LAYOUT, RECORD_COUNTS)?
             .as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
             .iter()
@@ -556,6 +556,16 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 slot: e[17],
             })
             .collect();
+        // A parameter's SGPRs (all `sgprs` of them), and a root
+        // descriptor's high half after its first, must be SGPR numbers:
+        // past 255 they would wrap onto others.
+        let last = |p: &RootParam| {
+            let first = u64::from(stage.user_sgpr(0)) + u64::from(p.user_data);
+            (first + 1).max(first + u64::from(p.sgprs).saturating_sub(1))
+        };
+        if layout.iter().any(|p| last(p) > 255) {
+            return Err(Malformed("root parameter past the SGPRs"));
+        }
         let used = table(RECORD_USED, RECORD_COUNTS + 4)?
             .as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
@@ -675,7 +685,12 @@ fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
             mask: e[2] & 0xf,
             vgpr: e[3],
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // Channel k lands in v(vgpr + k): all of them inside the 256 VGPRs.
+    let top = |i: &VsInput| u32::from(i.vgpr) + 7 - i.mask.leading_zeros();
+    if inputs.iter().any(|i| i.mask != 0 && top(i) > 255) {
+        return Err(Malformed("vertex input past the VGPRs"));
+    }
     let outputs = semantics(data, VS_OUTPUTS, 6, VS_OUTPUT_COUNT)?
         .as_chunks::<6>()
         .0
@@ -719,4 +734,69 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    fn put32(v: &mut [u8], at: usize, x: u32) {
+        v[at..at + 4].copy_from_slice(&x.to_le_bytes());
+    }
+
+    fn put64(v: &mut [u8], at: usize, x: u64) {
+        v[at..at + 8].copy_from_slice(&x.to_le_bytes());
+    }
+
+    /// An FSSM blob with one geometry-stage program whose single root
+    /// parameter arrives at user-data dword `user_data`.
+    fn geometry_program(user_data: u8) -> Vec<u8> {
+        spanning_program(user_data, 1)
+    }
+
+    /// [`geometry_program`] with a parameter of `sgprs` dwords.
+    fn spanning_program(user_data: u8, sgprs: u32) -> Vec<u8> {
+        let record = 0x68;
+        let table = record + RECORD_SIZE as usize;
+        let mut payload = vec![0u8; table + ENTRY_SIZE as usize];
+        put64(&mut payload, 0, GRAPHICS_SLOT_COUNT);
+        for (_, at) in SLOTS {
+            put64(&mut payload, at, ABSENT);
+        }
+        put64(&mut payload, 0x20, record as u64);
+        put64(&mut payload, record + RECORD_LAYOUT, table as u64);
+        put32(&mut payload, record + RECORD_COUNTS, 1);
+        put32(&mut payload, table + 8, sgprs);
+        payload[table + 16] = user_data;
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+        fssm.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        fssm.extend_from_slice(&payload);
+        fssm
+    }
+
+    #[test]
+    fn user_data_past_the_sgprs_is_malformed() {
+        assert!(programs(&geometry_program(4)).is_ok());
+        assert!(matches!(programs(&geometry_program(250)), Err(Malformed(_))));
+    }
+
+    #[test]
+    fn a_parameter_spanning_past_the_sgprs_is_malformed() {
+        // A geometry stage's user data starts at s8: from s254, four
+        // dwords would be s254..s257; two end at s255.
+        assert!(matches!(programs(&spanning_program(246, 4)), Err(Malformed(_))));
+        assert!(programs(&spanning_program(246, 2)).is_ok());
+    }
+
+    #[test]
+    fn vs_input_past_the_register_file_is_an_error() {
+        let mut data = vec![0u8; VS_OUTPUT_COUNT + 4];
+        put32(&mut data, VS_INPUT_COUNT, 1);
+        // Channels 0 and 1 from v255: channel 1 would be v256.
+        data[VS_INPUTS..VS_INPUTS + 5].copy_from_slice(&[0, 0, 0b11, 255, 0]);
+        assert!(matches!(vs_io(&data), Err(Malformed(_))));
+        data[VS_INPUTS + 2] = 0b1;
+        assert!(vs_io(&data).is_ok());
+    }
 }
