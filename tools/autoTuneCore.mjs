@@ -150,7 +150,7 @@ export function createAutoTuner(profileData) {
 
   // "certain": the hardware or the user's answer settles it. "estimate": a sensible starting
   // point that was not measured on this PC.
-  function certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, vrr }) {
+  function certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, ramDetected, vrr }) {
     const sure = (yes) => (yes ? 'certain' : 'estimate');
     const frameGenHardwareCertain = frameGenBlock === 'fallback'
       || frameGenBlock === 'vendor'
@@ -161,6 +161,8 @@ export function createAutoTuner(profileData) {
       frameGeneration: sure(frameGenHardwareCertain),
       targetFps: sure(vrr === 'no' && frameGenBlock !== null && displayDetected && targetFps === displayHz),
       compileWorkers: 'estimate',
+      commitReserve: sure(ramDetected),
+      prewarmMode: 'certain',
       subrenderWorkers: 'estimate',
       dred: 'certain',
     };
@@ -174,7 +176,8 @@ export function createAutoTuner(profileData) {
     const vendor = normalizeVendor(input.vendor, gpuName);
     const vramGiven = typeof input.vramGb === 'number' && Number.isFinite(input.vramGb) && input.vramGb >= 0;
     const vramGb = vramGiven ? snapVram(input.vramGb) : D.vramGb;
-    const ramGb = posNum(input.ramGb, D.ramGb);
+    const ramDetected = typeof input.ramGb === 'number' && Number.isFinite(input.ramGb) && input.ramGb > 0;
+    const ramGb = ramDetected ? input.ramGb : D.ramGb;
     const logicalCores = Math.floor(posNum(input.logicalCores, D.logicalCores)) || D.logicalCores;
     const rawHz = posNum(input.displayHz, D.displayHz);
     const rawHzNominal = snapDisplayHz(rawHz);
@@ -191,6 +194,7 @@ export function createAutoTuner(profileData) {
     const integratedByName = new RegExp(T.integratedNamePattern, 'i').test(gpuName);
     const discrete = vendor !== 'unknown' && vramGb >= T.discreteMinVramGb && !integratedByName;
     const dred = PROFILE_DATA.dred.mode;
+    const prewarmMode = 'smart';
     const dredReason = `DRED ${dred}: its GPU crash breadcrumbs cost about ${PROFILE_DATA.dred.costPercentMin} to ${PROFILE_DATA.dred.costPercentMax}% of performance, so they are only worth it while diagnosing GPU crashes.`;
 
     if (!discrete) {
@@ -236,8 +240,9 @@ export function createAutoTuner(profileData) {
         baseUpscalerQuality: 'Native AA',
         compileWorkersByCores: cm.compileWorkersByCores,
         subrenderCoresText: cm.subrenderCoresText,
+        prewarmMode,
         dred,
-        certainty: certaintyOf({ upscalerKnown: true, gpuGenConfirmed: false, frameGenBlock: 'fallback', targetFps, displayHz, displayDetected, vrr }),
+        certainty: certaintyOf({ upscalerKnown: true, gpuGenConfirmed: false, frameGenBlock: 'fallback', targetFps, displayHz, displayDetected, ramDetected, vrr }),
       };
     }
 
@@ -369,8 +374,9 @@ export function createAutoTuner(profileData) {
       baseUpscalerQuality: baseTier,
       compileWorkersByCores: cm.compileWorkersByCores,
       subrenderCoresText: cm.subrenderCoresText,
+      prewarmMode,
       dred,
-      certainty: certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, vrr }),
+      certainty: certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, ramDetected, vrr }),
     };
   }
 

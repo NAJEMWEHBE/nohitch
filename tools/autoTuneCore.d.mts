@@ -13,6 +13,8 @@ export interface TunerCertaintyBySetting {
   frameGeneration: TunerCertainty;
   targetFps: TunerCertainty;
   compileWorkers: TunerCertainty;
+  commitReserve: TunerCertainty;
+  prewarmMode: TunerCertainty;
   subrenderWorkers: TunerCertainty;
   dred: TunerCertainty;
 }
@@ -71,6 +73,7 @@ export interface HardwareProfileRecommendation {
   compileWorkersByCores: number;
   /** The core range of the sub-render table row used, e.g. "13 to 16". */
   subrenderCoresText: string;
+  prewarmMode: 'smart';
   dred: 'off';
   certainty: TunerCertaintyBySetting;
 }
