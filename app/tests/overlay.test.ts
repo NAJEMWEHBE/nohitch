@@ -3,12 +3,15 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import cases from './fixtures/overlay-env-cases.json';
 import launcher from '../src-tauri/src/launcher.rs?raw';
+import overlaySource from '../src/contracts/overlay.ts?raw';
 import { OverlayPreview, OverlayQuickPicker, OverlaySection } from '../src/components/OverlaySection';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
 import {
   OVERLAY_DEFAULTS,
   OVERLAY_ITEMS,
   OVERLAY_ITEM_IDS,
+  OVERLAY_POSITIONS,
+  OVERLAY_SCALES,
   OVERLAY_VARS,
   fpsTone,
   overlayLaunchLines,
@@ -393,5 +396,51 @@ describe('the overlay section reads well with a screen reader', () => {
     expect(note).toContain(overlayText('overlay.item.shaders.onlyWhile'));
     // The note is not hidden from sight.
     expect(new RegExp(`<[^>]*id="${describedBy}"[^>]*>`).exec(out)![0]).not.toMatch(/hidden|sr-only/);
+  });
+});
+
+describe('the LARP_OVERLAY* contract block (the Runtime copies it)', () => {
+  const start = overlaySource.indexOf('LARP_OVERLAY* ENV CONTRACT');
+  const end = overlaySource.indexOf('END OF LARP_OVERLAY* ENV CONTRACT');
+  const block = start >= 0 && end > start ? overlaySource.slice(start, end).replace(/\r\n/g, '\n') : '';
+
+  it('exists in contracts/overlay.ts', () => {
+    expect(block.length).toBeGreaterThan(0);
+  });
+
+  it('gives the LARP_OVERLAY grammar with every item id, in the Runtime order', () => {
+    expect(block).toContain('LARP_OVERLAY       = "off" | "fps" | "simple" | "detailed" | "custom:" ITEMS');
+    expect(block).toContain('ITEMS              = ITEM *( "," ITEM )');
+    const ids = /ITEM\s+= (.+)/.exec(block)![1].match(/"([a-z0-9]+)"/g)!.map((q) => q.slice(1, -1));
+    expect(ids).toEqual([...OVERLAY_ITEM_IDS]);
+    for (const rule of ['no spaces', 'lower case', 'each id at most once', 'in the order of ITEM']) expect(block).toContain(rule);
+  });
+
+  it('lists the corners and sizes the launch sends, and says LARP_OVERLAY_KEYS is never sent', () => {
+    expect(block).toContain(`LARP_OVERLAY_POS   = ${OVERLAY_POSITIONS.map((p) => `"${p}"`).join(' | ')}`);
+    expect(block).toContain(`LARP_OVERLAY_SCALE = ${OVERLAY_SCALES.map((s) => `"${s}"`).join(' | ')}`);
+    expect(block).toMatch(/LARP_OVERLAY_KEYS: format to be set by the Runtime\. The Deck never sends it/);
+  });
+
+  it('states the defaults, which the Deck never sends', () => {
+    expect(block).toContain(`LARP_OVERLAY default: ${OVERLAY_DEFAULTS.level}`);
+    expect(block).toContain(`LARP_OVERLAY_POS default: ${OVERLAY_DEFAULTS.position}`);
+    expect(block).toContain(`LARP_OVERLAY_SCALE default: ${OVERLAY_DEFAULTS.scale}`);
+  });
+
+  it('names the hotkeys, the F11 cycle and where Custom sits', () => {
+    expect(block).toContain('Right Shift+F12');
+    expect(block).toContain('Right Shift+F11');
+    expect(block).toContain('Off -> FPS -> Simple -> Detailed -> Off');
+    expect(block).toMatch(/Custom is a start level only/);
+  });
+});
+
+describe('a size the Runtime does not take', () => {
+  it('the warning lists every size, auto included (Deck and launcher.rs)', () => {
+    const w = planOverlayEnv(choice({ scale: '300' as never })).warnings;
+    expect(w).toHaveLength(1);
+    expect(w[0]).toContain('(auto, 100, 125, 150 or 200)');
+    expect(launcher).toContain('Overlay size {scale} is not one the Runtime takes (auto, 100, 125, 150 or 200)');
   });
 });
