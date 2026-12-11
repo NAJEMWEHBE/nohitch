@@ -32,6 +32,9 @@ export const DECK_RUNTIME_VARS = [
 export const LAUNCHER_EXTRAS = [
   'LARP_MNK_BINDINGS=<bindings.ini next to nohitch-runtime.exe, when it is there>',
   'LARP_RESOLUTION_MAX=<largest output size that fits your main display>',
+  "LARP_FSR_PATH=<fidelityfx\\ next to nohitch-runtime.exe: AMD's FSR runtime, shipped in the zip>",
+  "LARP_STREAMLINE_DIR=<NVIDIA's frame generation files, once Auto-Detect has fetched them>",
+  "LARP_DLSS_PATH=<the same folder, for NVIDIA's DLSS model (nvngx_dlss.dll)>",
 ] as const;
 
 /** The Runtime's limits for the values the Deck sends. */
@@ -111,6 +114,7 @@ export interface RuntimeLaunchSettings {
   targetFps?: number;
   upscalerMode?: string;
   upscalerQuality?: string;
+  /** `frame_gen_dlss_g` and `frame_gen_fsr` turn frame generation on (DLSS or FSR); the rest send nothing. */
   presentMode?: string;
   subrenderWorkers?: number;
   dredAlwaysOn?: boolean;
@@ -193,6 +197,12 @@ const UPSCALER_SCALES: Record<string, string> = {
 
 const PRESENT_MODES_WITHOUT_KNOB = new Set(['vsync', 'tearing_vrr', 'mailbox', 'immediate', 'unknown']);
 
+/** The present modes that turn frame generation on, and the generator each sends (`LARP_FRAME_GENERATOR`). */
+const FRAME_GENERATORS: Record<string, { value: 'dlss' | 'fsr'; name: string }> = {
+  frame_gen_dlss_g: { value: 'dlss', name: 'DLSS' },
+  frame_gen_fsr: { value: 'fsr', name: 'FSR' },
+};
+
 /**
  * The Runtime variables a launch sets and removes, and every refused value.
  * Same rules, order and warnings as `settings_env` in launcher.rs.
@@ -263,12 +273,13 @@ export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
     }
   }
 
-  if (s.presentMode === 'frame_gen_dlss_g') {
+  const generator = Object.hasOwn(FRAME_GENERATORS, s.presentMode ?? '') ? FRAME_GENERATORS[s.presentMode!] : null;
+  if (generator) {
     if (upscaling) {
-      set.push(['LARP_FRAME_GENERATION', '2x'], ['LARP_FRAME_GENERATOR', 'dlss']);
+      set.push(['LARP_FRAME_GENERATION', '2x'], ['LARP_FRAME_GENERATOR', generator.value]);
     } else {
       warnings.push(
-        'DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.'
+        `${generator.name} Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.`
       );
     }
   } else if (s.presentMode !== undefined && !PRESENT_MODES_WITHOUT_KNOB.has(s.presentMode)) {

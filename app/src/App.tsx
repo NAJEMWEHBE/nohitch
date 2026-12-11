@@ -25,6 +25,8 @@ import {
   launchRuntime,
   getRuntimeStatus,
   stopRuntime,
+  getNvidiaFrameGenStatus,
+  getNvidiaFrameGenFiles,
   type HostProbeReport,
 } from './services/tauriBridge';
 import {
@@ -1177,6 +1179,8 @@ export function App() {
               vendor={hardwareTier}
               autoStart={autoDetectStart}
               detectProbe={probeHostEnvironment}
+              nvidiaStatus={getNvidiaFrameGenStatus}
+              getNvidiaFiles={isTauriDesktop() ? getNvidiaFrameGenFiles : undefined}
               onDetected={(probe) => {
                 setAutoDetectStart(false);
                 if (probe) {

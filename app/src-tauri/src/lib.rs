@@ -15,6 +15,7 @@
 
 pub mod dxgi_probe;
 pub mod launcher;
+pub mod nvidia_files;
 
 use dxgi_probe::{DiskSpaceStatus, HardwareProbe, VramTier};
 use serde::{Deserialize, Serialize};
@@ -1055,6 +1056,47 @@ fn stop_runtime(launcher: tauri::State<'_, launcher::Launcher>) -> launcher::Run
     launcher.stop()
 }
 
+/// Whether NVIDIA's frame generation files are where a launch would find them: the user's own
+/// `LARP_STREAMLINE_DIR`, the folder the Deck fetched them into, or `streamline` beside the
+/// Runtime (`launcher::nvidia_folder`). Not ready: the Deck's folder and what it lacks.
+pub fn nvidia_frame_gen_status_in(state_dir: &Path, runtime_dir: &Path) -> nvidia_files::NvidiaFilesStatus {
+    match launcher::nvidia_folder(state_dir, runtime_dir, process_env("LARP_STREAMLINE_DIR")) {
+        Some(found) => nvidia_files::NvidiaFilesStatus {
+            ready: true,
+            ..nvidia_files::status_of(&found.path)
+        },
+        None => nvidia_files::status_of(&nvidia_files::folder_in(state_dir)),
+    }
+}
+
+/// The folder the Runtime binary is in.
+fn runtime_dir() -> PathBuf {
+    std::env::current_exe()
+        .map(|deck| launcher::resolve_runtime_exe(&deck, std::env::var_os(launcher::RUNTIME_EXE_VAR)))
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+/// Tauri command: whether NVIDIA's frame generation files are in place (DLSS frame
+/// generation needs them; Auto-Detect picks FSR's without them).
+#[tauri::command]
+fn nvidia_frame_gen_status() -> nvidia_files::NvidiaFilesStatus {
+    nvidia_frame_gen_status_in(&resolve_state_dir(), &runtime_dir())
+}
+
+/// Tauri command: downloads NVIDIA's frame generation files from NVIDIA's own release,
+/// checks the pinned size and SHA-256, and places them in the Deck's state folder. The UI
+/// calls it only on the user's click, after showing the size; nothing of NVIDIA's ships
+/// in NoHitch (docs/adr/0006-frame-generation-runtimes.md).
+#[tauri::command]
+async fn get_nvidia_frame_gen_files() -> Result<nvidia_files::NvidiaFilesStatus, String> {
+    let state = resolve_state_dir();
+    tauri::async_runtime::spawn_blocking(move || nvidia_files::fetch(&state))
+        .await
+        .map_err(|e| format!("The download stopped ({e})."))?
+}
+
 /// The Deck's launcher, able to find a Runtime an earlier Deck started (the Runtime keeps
 /// running when the Deck closes): the same exe and launch log `launch_runtime` uses.
 fn deck_launcher() -> launcher::Launcher {
@@ -1083,6 +1125,8 @@ pub fn run() {
             launch_runtime,
             runtime_status,
             stop_runtime,
+            nvidia_frame_gen_status,
+            get_nvidia_frame_gen_files,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoHitch Control Deck");
