@@ -59,6 +59,11 @@ export const CONTENT_RULES = [
     re: /(?<![\w.])\/Users\/(?!Shared\/|[%$<{])[A-Za-z0-9._-]+\//g,
   },
   {
+    // Linux home folders; placeholders such as <user>, $USER, %USERNAME% and {user} are not names.
+    id: 'linux-user-path',
+    re: /(?<![\w.])\/home\/(?![%$<{])[A-Za-z0-9._-]+\//g,
+  },
+  {
     id: 'private-lan-ip',
     re: /(?<![A-Za-z0-9.])(?:10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?!\.?\d)(?![A-Za-z0-9])/g,
     validate: (m, line, idx) => {
@@ -602,9 +607,28 @@ function gatePrivacy(ctx) {
     }
     const blobs = ctx.git.blobs(specs.map((s) => s.spec));
     const seen = new Set();
+    const bigSeen = [];
     for (const s of specs) {
       const buf = blobs.get(s.spec);
-      if (!buf || buf.length > ctx.maxFileBytes) continue;
+      if (!buf) continue;
+      if (buf.length > ctx.maxFileBytes) {
+        // Too big to scan, like a working file over the limit: report it so a
+        // size limit never turns unscanned published content into a pass.
+        // Skipped when the working copy is the same bytes (reported above) or
+        // an identical copy of this path was already reported.
+        if (decodeText(buf.subarray(0, 8000)) === null) continue;
+        let workBuf = null;
+        try {
+          workBuf = fs.readFileSync(path.join(ctx.root, s.p));
+        } catch {
+          /* deleted in the working tree */
+        }
+        if (workBuf && workBuf.equals(buf)) continue;
+        if (bigSeen.some((b) => b.p === s.p && b.buf.equals(buf))) continue;
+        bigSeen.push({ p: s.p, buf });
+        addFinding(g, `${s.label}:${s.p}`, 'unscanned-large-file', `${s.label} copy over ${ctx.maxFileBytes} bytes was not scanned; untrack it or raise --max-file-bytes`);
+        continue;
+      }
       const text = decodeText(buf);
       if (text === null) continue;
       let work = null;

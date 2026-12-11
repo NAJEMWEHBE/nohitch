@@ -650,4 +650,32 @@ test('32. a LAN IP after a hyphen in a host or file name is caught; SVG path dat
   assert.deepEqual(scanText('offset -' + ['10', '0', '0', '1'].join('.') + ' in a list'), []);
 });
 
+test('33. a Linux user-home path is caught; generic placeholders are not', () => {
+  const linuxHome = '/' + ['home', 'jdoe', 'build', 'crash.log'].join('/');
+  assert.deepEqual(scanText(`log at ${linuxHome}`).map((h) => h.rule), ['linux-user-path']);
+  for (const placeholder of ['<user>', '$USER', '${USER}', '%USERNAME%', '{user}']) {
+    const sample = '/' + ['home', placeholder, 'x'].join('/');
+    assert.deepEqual(scanText(sample), [], sample);
+  }
+  assert.deepEqual(scanText('see ' + 'docs' + '/' + ['home', 'page.md'].join('/')), [], 'a relative docs/home/ path is not a home folder');
+});
+
+test('34. a HEAD or index copy over --max-file-bytes is reported, not silently skipped', (t) => {
+  const dir = baseline(t);
+  const big = `token ${FX.ghToken()}\n` + 'x'.repeat(50_000) + '\n';
+  commit(dir, { 'logs/run.log': big }, 'chore: add a log');
+  fs.writeFileSync(path.join(dir, 'logs/run.log'), 'clean\n');
+  const r = audit(dir, '--max-file-bytes', '40000');
+  assert.equal(r.code, 1, r.stdout);
+  const g2 = gateOf(r.report, 2).findings.map((f) => `${f.where} ${f.rule}`);
+  assert.ok(g2.includes('HEAD:logs/run.log unscanned-large-file'), g2.join('\n'));
+
+  // A copy within the limit is still scanned as before.
+  const small = baseline(t);
+  commit(small, { 'logs/run.log': `token ${FX.ghToken()}\n` }, 'chore: add a log');
+  fs.writeFileSync(path.join(small, 'logs/run.log'), 'clean\n');
+  const s = audit(small, '--max-file-bytes', '40000');
+  assert.ok(gateOf(s.report, 2).findings.some((f) => f.where === 'HEAD:logs/run.log:1' && f.rule === 'github-token'));
+});
+
 process.on('exit', () => fs.rmSync(CFG_DIR, { recursive: true, force: true }));
