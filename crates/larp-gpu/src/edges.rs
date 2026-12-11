@@ -21,8 +21,10 @@
 //! - `LARP_EDGE_SCALING=none`: the swap chain shows its buffers unscaled
 //!   from the window's top left (`DXGI_SCALING_NONE`) instead of stretched
 //!   to the window (`DXGI_SCALING_STRETCH`, DXGI's default). If DXGI
-//!   refuses a swap chain without scaling, it is made with the stretch,
-//!   said once, and the stretch is kept for the rest of the run.
+//!   refuses a swap chain without scaling, it is asked for with the
+//!   stretch; once that is made, it is said once and the stretch is kept
+//!   for the rest of the run. If the stretch is refused too, that is said
+//!   once and the next swap chain asks without scaling again.
 //! - `LARP_EDGE_DPI_AWARE=on`: the process declares itself per-monitor DPI
 //!   aware at its start (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`),
 //!   before the title makes its window. A process that declares nothing
@@ -35,8 +37,10 @@
 //!   `dispatch`, for DLSS and FSR alike): one value for [`SAME`] dispatches
 //!   in a row, or a spread under [`NARROW`] pixels on an axis across
 //!   [`WINDOW`] dispatches, is said; said again only after a whole
-//!   [`WINDOW`] of moving jitter (a loading screen's still jitter does not
-//!   use the warning up), at most [`JITTER_SAID`] times. A temporal upscaler given no
+//!   [`WINDOW`] of moving jitter, one that changed at at least half of the
+//!   window's dispatches, not one jump between two still values (a loading
+//!   screen's still jitter does not use the warning up), at most
+//!   [`JITTER_SAID`] times. A temporal upscaler given no
 //!   moving jitter has nothing to smooth an edge with: the edge keeps the
 //!   steps of the render size, stretched to the output size.
 //! - the window against the swap chain's buffers ([`present`]): when the
@@ -250,36 +254,75 @@ pub enum Fallback {
     BothRefused,
 }
 
-/// Stub: tests first.
-pub fn fallback(_tried: &[DXGI_SCALING], _made: bool, _refusals: usize) -> Fallback {
-    Fallback::Quiet
+/// What there is to say after asking for a swap chain with the scalings
+/// `tried` ([`scalings_for`]): whether one was `made`, after how many
+/// `refusals`. Only a swap chain made with the stretch after none was
+/// refused shows DXGI refuses none; when every scaling is refused, the
+/// fault is not the scaling's.
+pub fn fallback(tried: &[DXGI_SCALING], made: bool, refusals: usize) -> Fallback {
+    if tried.first() != Some(&DXGI_SCALING_NONE) {
+        return Fallback::Quiet;
+    }
+    match (made, refusals) {
+        (true, 0) => Fallback::Unscaled,
+        (true, _) => Fallback::StretchInstead,
+        (false, _) => Fallback::BothRefused,
+    }
 }
 
-/// Stub: tests first.
-pub fn made_with<T, E>(_tried: &[DXGI_SCALING], _make: impl FnMut(DXGI_SCALING) -> Result<T, E>) -> (Option<T>, Vec<E>) {
-    (None, Vec::new())
+/// Asks `make` for a swap chain with each of `tried` in order until one is
+/// made: that one, if any, and the refusals before it, in order.
+pub fn made_with<T, E>(tried: &[DXGI_SCALING], mut make: impl FnMut(DXGI_SCALING) -> Result<T, E>) -> (Option<T>, Vec<E>) {
+    let mut refused = Vec::new();
+    for &scaling in tried {
+        match make(scaling) {
+            Ok(made) => return (Some(made), refused),
+            Err(e) => refused.push(e),
+        }
+    }
+    (None, refused)
 }
 
-/// DXGI refused a swap chain without scaling in this run ([`scaling_refused`]).
+/// DXGI refused a swap chain without scaling and made it with the stretch
+/// in this run ([`make_swap_chain`]): none is not asked again.
 static NONE_REFUSED: AtomicBool = AtomicBool::new(false);
 
-/// The scalings to make the swap chain with, in order ([`scalings_for`]).
-pub(crate) fn scalings() -> &'static [DXGI_SCALING] {
+/// Makes the swap chain (`make` with a scaling) with the scalings of this
+/// run ([`scalings_for`], [`made_with`]), and says what came of the
+/// scaling switch only once the outcome is known ([`fallback`]). The
+/// error, when none was made, is the last refusal.
+pub(crate) fn make_swap_chain<T>(make: impl FnMut(DXGI_SCALING) -> windows::core::Result<T>) -> windows::core::Result<T> {
+    static BOTH_SAID: AtomicBool = AtomicBool::new(false);
     let tried = scalings_for(switches().unscaled, NONE_REFUSED.load(Relaxed));
-    if tried[0] == DXGI_SCALING_NONE {
-        tracing::info!("edges: LARP_EDGE_SCALING=none: the swap chain shows its buffers unscaled from the window's top left");
+    let (made, mut refused) = made_with(tried, make);
+    match fallback(tried, made.is_some(), refused.len()) {
+        Fallback::Quiet => {}
+        Fallback::Unscaled => {
+            tracing::info!("edges: LARP_EDGE_SCALING=none: the swap chain shows its buffers unscaled from the window's top left");
+        }
+        Fallback::StretchInstead => {
+            if !NONE_REFUSED.swap(true, Relaxed) {
+                tracing::warn!(
+                    error = %refused[0],
+                    "edges: LARP_EDGE_SCALING=none: DXGI refused a swap chain without scaling; made with the stretch \
+                     instead, kept for the rest of the run (said once)"
+                );
+            }
+        }
+        Fallback::BothRefused => {
+            if !BOTH_SAID.swap(true, Relaxed) {
+                tracing::warn!(
+                    unscaled = %refused[0],
+                    stretched = %refused[refused.len() - 1],
+                    "edges: LARP_EDGE_SCALING=none: DXGI refused the swap chain without scaling and with the stretch; \
+                     no swap chain was made, and the next one asks without scaling again (said once)"
+                );
+            }
+        }
     }
-    tried
-}
-
-/// DXGI refused the swap chain with `scaling` (`error`): one without
-/// scaling is not asked again in this run, and that is said once.
-pub(crate) fn scaling_refused(scaling: DXGI_SCALING, error: &windows::core::Error) {
-    if scaling == DXGI_SCALING_NONE && !NONE_REFUSED.swap(true, Relaxed) {
-        tracing::warn!(
-            %error,
-            "edges: LARP_EDGE_SCALING=none: DXGI refused a swap chain without scaling; made with the stretch instead (said once)"
-        );
+    match made {
+        Some(made) => Ok(made),
+        None => Err(refused.pop().unwrap_or_else(windows::core::Error::empty)),
     }
 }
 
@@ -327,13 +370,17 @@ pub const JITTER_SAID: u32 = 8;
 
 /// The title's jitter across its upscaler dispatches. After a finding it
 /// finds nothing more until a whole [`WINDOW`] of dispatches has a jitter
-/// that moves (a spread of at least [`NARROW`] on both axes), then watches
-/// again.
+/// that moves: one that changed at at least half of the window's
+/// dispatches (a title may hand one frame's jitter to two) and spread at
+/// least [`NARROW`] on both axes. A single jump from one still jitter to
+/// another is not moving. Then it watches again.
 #[derive(Debug, Clone)]
 pub struct JitterWatch {
     last: Option<[u32; 2]>,
     same: u32,
     seen: u32,
+    /// Dispatches in the current window whose jitter is not the one before.
+    changed: u32,
     /// Least and most x, least and most y in the current window.
     range: [f32; 4],
     /// A finding was made, and the jitter has not been seen moving since.
@@ -350,7 +397,7 @@ impl JitterWatch {
     const EMPTY: [f32; 4] = [f32::MAX, f32::MIN, f32::MAX, f32::MIN];
 
     pub const fn new() -> Self {
-        JitterWatch { last: None, same: 0, seen: 0, range: Self::EMPTY, found: false }
+        JitterWatch { last: None, same: 0, seen: 0, changed: 0, range: Self::EMPTY, found: false }
     }
 
     /// Takes a dispatch's jitter (x, y in render pixels); a finding at the
@@ -362,6 +409,7 @@ impl JitterWatch {
         } else {
             self.last = Some(bits);
             self.same = 1;
+            self.changed += 1;
         }
         let [x, y] = jitter;
         let r = self.range;
@@ -377,7 +425,9 @@ impl JitterWatch {
         if self.seen >= WINDOW {
             let r = self.range;
             let spread = [r[1] - r[0], r[3] - r[2]];
+            let changed = self.changed;
             self.seen = 0;
+            self.changed = 0;
             self.range = Self::EMPTY;
             if spread[0] < NARROW || spread[1] < NARROW {
                 if self.found {
@@ -386,8 +436,11 @@ impl JitterWatch {
                 self.found = true;
                 return Some(Jitter::Narrow(spread));
             }
-            // A whole window of moving jitter: watched again.
-            self.found = false;
+            // A whole window of moving jitter (not one jump between two
+            // still ones): watched again.
+            if changed * 2 >= WINDOW {
+                self.found = false;
+            }
         }
         None
     }
@@ -711,7 +764,7 @@ mod tests {
         assert_eq!(asked, [DXGI_SCALING_NONE]);
         assert_eq!((made, refused), (Some("unscaled"), vec![]));
 
-        let (made, refused) = made_with(both, |s| Err::<(), _>(s));
+        let (made, refused) = made_with(both, Err::<(), _>);
         assert_eq!((made, refused), (None, vec![DXGI_SCALING_NONE, DXGI_SCALING_STRETCH]));
     }
 
