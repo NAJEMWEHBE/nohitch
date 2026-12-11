@@ -49,7 +49,8 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// records after it, then a dword per triangle (the second header dword
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
-/// The end is taken from the block records (at most 4096 read); 0 if the
+/// The end is taken from the block records (with more than 4096, none are
+/// read and the end is the format's furthest); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
@@ -64,7 +65,9 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
     let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    // With blocks left unread, any of them may place its indices furthest:
+    // the format's most.
+    if blocks <= 4096 && !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
@@ -317,14 +320,46 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
     );
 }
 
-#[cfg(all(test, feature = "diagnostics"))]
+#[cfg(test)]
 mod tests {
-    use super::WALKERS;
+    use super::packed_indices;
+
+    /// A packed index buffer of `blocks` block records, no triangle dwords,
+    /// with block `far` placing its indices at the format's highest base.
+    fn packed(blocks: u32, far: usize) -> Vec<u8> {
+        let mut b = vec![0u8; 12 + 16 * blocks as usize];
+        b[..4].copy_from_slice(&blocks.to_le_bytes());
+        let r = 12 + 16 * far;
+        // x bit 14 gives base bit 16, y the low 16 bits: base 0x1FFFF.
+        b[r..r + 4].copy_from_slice(&(1u32 << 14).to_le_bytes());
+        b[r + 4..r + 8].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_block_past_the_scanned_ones_is_inside_the_range() {
+        let blocks = 5000;
+        let b = packed(blocks, 4096);
+        let end = packed_indices(b.as_ptr() as u64);
+        let least = 12 + 16 * u64::from(blocks) + 2 * 0x1FFFF;
+        assert!(end >= least, "end {end:#x} cuts off block 4096's indices (needs at least {least:#x})");
+    }
+
+    #[test]
+    fn a_fully_scanned_buffer_keeps_its_exact_bound() {
+        let b = packed(4, 0);
+        let mut c = b.clone();
+        c[12..28].fill(0);
+        assert_eq!(packed_indices(b.as_ptr() as u64), 12 + 16 * 4 + 2 * 0x1FFFF + 256 + 4);
+        assert_eq!(packed_indices(c.as_ptr() as u64), 12 + 16 * 4 + 256 + 4);
+    }
 
     /// [`timing_line`] sums by label, so each program keeps a line of its own only while the
     /// labels are distinct; the hashes are the 16 hex digits the layer prints.
+    #[cfg(feature = "diagnostics")]
     #[test]
     fn walker_labels_are_distinct_and_keyed_by_hash() {
+        use super::WALKERS;
         let mut labels: Vec<&str> = WALKERS.iter().map(|w| w.1).collect();
         labels.sort_unstable();
         labels.dedup();

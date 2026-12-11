@@ -1699,13 +1699,11 @@ pub(crate) mod stats {
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
         objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        // By address only: the object may have been released since the
+        // barriers named it, so it is not read here.
         let most = objects.first().map_or_else(
             || "none".to_owned(),
-            |&(object, n)| {
-                let size = crate::resource::buffer_bytes(object as crate::object::This)
-                    .map_or_else(|| "not a title buffer now".to_owned(), |(_, size)| format!("{size:#x} bytes"));
-                format!("{:.1} name the most-named object {object:#x} ({size})", n as f64 / frames)
-            },
+            |&(object, n)| format!("{:.1} name the most-named object {object:#x}", n as f64 / frames),
         );
         let others: u64 = objects.iter().skip(1).map(|&(_, n)| n).sum();
         tracing::debug!(
