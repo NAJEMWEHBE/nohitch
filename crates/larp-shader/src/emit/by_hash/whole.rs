@@ -48,8 +48,8 @@
     (0x20b78ee12ecdb57d, Rule::LanePairs),
     (0xce79e9eba7ae0348, Rule::LanePairs),
     (0xfa0bd10a35bfef3c, Rule::LanePairs),
-    // The same family without the PPPC paths: CascadesAlphaCB (922e1d0ee1e19a85) and CascadesCB
-    // (be6ce5d849d51127). Like the four above: 8 x 16 threads (two console waves), each lane
+    // Two more of the same family: 922e1d0ee1e19a85 and
+    // be6ce5d849d51127. Like the four above: 8 x 16 threads (two console waves), each lane
     // two pixels of the tile ([v1,v0] and [v20,v0] in 922e), no LDS, no `s_barrier`, the
     // waves' only shared store the first lane's tile word. Their wave-wide values are the same
     // kinds, at the first cascade's copy (922e; be6c):
@@ -172,7 +172,7 @@
     (0xa53a_7977_fe76_2268, Rule::WaveWide),
     // The next program: the same code at other offsets (volume ORs at 0x8c20,
     // 0x99b0, 0xc478, 0xd1a8, 0xffd8, 0x10cd8; light ORs at 0x5a34, 0xa94c, 0xe0f0; loops
-    // bounded as in Shade: `s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 41
+    // bounded as in the program above:`s_cmp_eq_u32 ..., 2` and `..., 8`, bit walks of 32-bit ORs), 41
     // branches taken by the wave. Its only end is at 0x13164.
     (0xbe14_e72d_8636_2031, Rule::WaveWide),
     // The program (64 x 1 x 1: one 8 x 8 half-resolution tile per console wave).
