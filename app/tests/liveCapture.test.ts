@@ -6,7 +6,12 @@ import {
   liveTransition,
   resetsSelection,
 } from '../src/services/liveCapture';
-import type { TelemetryStreamSample } from '../src/services/telemetryFeed';
+import {
+  applyLiveTelemetryPoll,
+  createEmptyTelemetryState,
+  createInitialLiveCursor,
+  type TelemetryStreamSample,
+} from '../src/services/telemetryFeed';
 
 function frame(index: number): TelemetryFrame {
   return {
@@ -74,6 +79,43 @@ describe('live Stall Diagnostics reach the oscilloscope samples', () => {
   it('a Stall Diagnostic for a frame no longer retained changes nothing', () => {
     const before = samples(10, 11);
     expect(attachStallToSamples(before, stall(3))).toBe(before);
+  });
+
+  it('applyLiveTelemetryPoll attaches live and late-arriving Stall Diagnostics to oscilloscope samples', () => {
+    const state = createEmptyTelemetryState();
+    let cursor = createInitialLiveCursor();
+    const noStall = { status: 'empty' as const, stall: null, ageMs: null, runtimePid: null, error: null };
+
+    // Frame 10 arrives before its stall diagnostic.
+    let res = applyLiveTelemetryPoll(
+      state,
+      { status: 'live', frame: { ...frame(10), pid: 700 }, ageMs: 5, error: null },
+      noStall,
+      cursor
+    );
+    cursor = res.cursor;
+    expect(state.samples[0].stallFlag).toBeNull();
+
+    // Stall for frame 10 arrives on a later poll with frame 11: marks retained sample 10.
+    const lateStall = stall(10);
+    res = applyLiveTelemetryPoll(
+      state,
+      { status: 'live', frame: { ...frame(11), pid: 700 }, ageMs: 5, error: null },
+      { status: 'live', stall: lateStall, ageMs: 5, runtimePid: 700, error: null },
+      cursor
+    );
+    cursor = res.cursor;
+    expect(state.samples.map((x) => x.stallFlag)).toEqual([lateStall, null]);
+
+    // Frame 12 arrives on the same poll as its stall diagnostic: marked immediately.
+    const samePollStall = stall(12);
+    applyLiveTelemetryPoll(
+      state,
+      { status: 'live', frame: { ...frame(12), pid: 700 }, ageMs: 5, error: null },
+      { status: 'live', stall: samePollStall, ageMs: 5, runtimePid: 700, error: null },
+      cursor
+    );
+    expect(state.samples.map((x) => x.stallFlag)).toEqual([lateStall, null, samePollStall]);
   });
 });
 

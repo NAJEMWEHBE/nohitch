@@ -58,7 +58,7 @@ describe('the Deck only claims what it checked or sent', () => {
   });
 
   it('Preflight does not pass cache and save isolation before the host probe ran', () => {
-    const out = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, null);
+    const out = evaluatePreflightChecks(12, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, null);
     const c = out.checks.find((x) => x.id === 'clean-paths')!;
     expect(c.status).toBe('check');
     expect(c.detail).toMatch(/not checked/i);
