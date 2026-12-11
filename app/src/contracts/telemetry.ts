@@ -48,6 +48,8 @@ export interface TelemetryFrame {
   vram_budget_mb: number;
   commit_used_mb: number;
   commit_budget_mb: number;
+  /** Free commit memory as the Runtime reports it; set when use and cap are not reported. */
+  commit_available_mb?: number;
   upscaler_mode: UpscalerMode;
   present_mode: PresentMode;
   watchdog_state: WatchdogState;
@@ -79,6 +81,8 @@ export interface StallDiagnostic {
   shader_queue_depth: number;
   commit_used_mb: number;
   commit_budget_mb: number;
+  /** Free commit memory as the Runtime reports it; set when use and cap are not reported. */
+  commit_available_mb?: number;
   summary: string;
   remediation: string;
 }

@@ -71,6 +71,32 @@ export function barWidthPercent(used: number, budget: number): number {
   return Math.max(0, Math.min(100, (used / budget) * 100));
 }
 
+export interface CommitFields {
+  commit_used_mb: number;
+  commit_budget_mb: number;
+  commit_available_mb?: number;
+}
+
+export interface CommitReadout {
+  value: string;
+  foot: string;
+  barPercent: number;
+  red: boolean;
+}
+
+/** One honest commit-memory readout: use against a cap when known, else the free memory the Runtime reports. */
+export function describeCommit(f: CommitFields): CommitReadout {
+  const gib = (mb: number) => (mb / 1024).toFixed(1);
+  if (f.commit_budget_mb > 0 && Number.isFinite(f.commit_used_mb)) {
+    const barPercent = barWidthPercent(f.commit_used_mb, f.commit_budget_mb);
+    return { value: `${gib(f.commit_used_mb)} GiB`, foot: `Cap ${gib(f.commit_budget_mb)} GiB`, barPercent, red: barPercent >= 88 };
+  }
+  if (typeof f.commit_available_mb === 'number' && Number.isFinite(f.commit_available_mb)) {
+    return { value: `${gib(f.commit_available_mb)} GiB free`, foot: 'Free commit memory reported by the Runtime', barPercent: 0, red: false };
+  }
+  return { value: 'Not reported', foot: 'The Runtime did not report commit memory', barPercent: 0, red: false };
+}
+
 export function describeRuntimeStatus(status: RuntimeProcessStatus | null): string {
   if (!status || status.pid === null) return 'Runtime not started.';
   if (status.running) return `Runtime running (process ${status.pid}).`;

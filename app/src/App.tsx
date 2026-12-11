@@ -29,6 +29,7 @@ import {
 } from './services/tauriBridge';
 import {
   barWidthPercent,
+  describeCommit,
   buildRuntimeLaunchRequest,
   describeRuntimeStatus,
   validateTitleExePath,
@@ -737,12 +738,8 @@ export function App() {
               </div>
               <div className="kd-hero-cell">
                 <span className="kd-label">Commit Budget</span>
-                <div className="kd-metric-num">
-                  {(latest.commit_used_mb / 1024).toFixed(1)} GiB
-                </div>
-                <span className="kd-metric-foot">
-                  Cap {(latest.commit_budget_mb / 1024).toFixed(1)} GiB
-                </span>
+                <div className="kd-metric-num">{describeCommit(latest).value}</div>
+                <span className="kd-metric-foot">{describeCommit(latest).foot}</span>
               </div>
             </div>
 
@@ -897,16 +894,16 @@ export function App() {
 
               <div className="kd-hero-cell">
                 <span className="kd-label">Windows Commit Budget</span>
-                <div className={`kd-metric-num ${latest.commit_used_mb / latest.commit_budget_mb >= 0.88 ? 'is-red' : ''}`}>
-                  {(latest.commit_used_mb / 1024).toFixed(1)}
+                <div className={`kd-metric-num ${describeCommit(latest).red ? 'is-red' : ''}`}>
+                  {describeCommit(latest).value}
                   <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
-                    {' '}/ {(latest.commit_budget_mb / 1024).toFixed(1)} GiB
+                    {' '}{describeCommit(latest).foot}
                   </span>
                 </div>
                 <div className="kd-bar-track" style={{ marginTop: 10 }}>
                   <div
-                    className={`kd-bar-fill ${barWidthPercent(latest.commit_used_mb, latest.commit_budget_mb) >= 88 ? 'is-red' : ''}`}
-                    style={{ width: `${barWidthPercent(latest.commit_used_mb, latest.commit_budget_mb)}%` }}
+                    className={`kd-bar-fill ${describeCommit(latest).red ? 'is-red' : ''}`}
+                    style={{ width: `${describeCommit(latest).barPercent}%` }}
                   />
                 </div>
               </div>
