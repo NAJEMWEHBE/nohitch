@@ -1484,13 +1484,16 @@ mod tests {
             timer_step: Duration::from_micros(100),
         };
         let t0 = Instant::now();
-        let outcome = wait_until(cfg, Some(Duration::from_millis(3)), || false);
+        // 50 ms against 80 us of spinning and yielding: a thread put off for
+        // the whole timeout inside those tiers (a loaded machine) would
+        // return with no sleep; at 3 ms that happened.
+        let outcome = wait_until(cfg, Some(Duration::from_millis(50)), || false);
         let elapsed = t0.elapsed();
 
         assert!(!outcome.ready);
         assert!(outcome.sleeps >= 1, "long wait should enter high-res timer tier: {outcome:?}");
         assert!(
-            elapsed >= Duration::from_millis(2),
+            elapsed >= Duration::from_millis(45),
             "timeout returned too early: {elapsed:?}"
         );
         assert!(
