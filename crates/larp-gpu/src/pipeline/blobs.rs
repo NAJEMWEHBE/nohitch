@@ -667,6 +667,55 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Outcome of attempting to construct a host pipeline from an on-disk cached blob.
+enum CachedLoad<T, E> {
+    Loaded(T, Arc<[u8]>),
+    /// Cached blob was absent, damaged, or refused by the host (`replace` indicates whether
+    /// an existing on-disk entry should be overwritten after full compile).
+    NeedCompile {
+        reason: String,
+        replace: bool,
+        absent: bool,
+        damaged: bool,
+        refused: Option<E>,
+    },
+}
+
+/// Attempts to create a host pipeline from `found` via `create_from_blob` (`create(Some(&blob))`).
+/// When a valid cached blob is present and accepted by the host, returns `CachedLoad::Loaded`
+/// directly so the caller never invokes a full compile (`create(None)`).
+fn try_load_cached_blob<T, E: std::fmt::Display>(
+    found: Found,
+    mut create_from_blob: impl FnMut(&[u8]) -> Result<T, E>,
+) -> CachedLoad<T, E> {
+    match found {
+        Found::Blob(blob) => match create_from_blob(&blob) {
+            Ok(pso) => CachedLoad::Loaded(pso, blob),
+            Err(e) => CachedLoad::NeedCompile {
+                reason: format!("its blob refused: {e}"),
+                replace: true,
+                absent: false,
+                damaged: false,
+                refused: Some(e),
+            },
+        },
+        Found::Absent => CachedLoad::NeedCompile {
+            reason: "no blob".to_owned(),
+            replace: false,
+            absent: true,
+            damaged: false,
+            refused: None,
+        },
+        Found::Damaged => CachedLoad::NeedCompile {
+            reason: "its blob damaged".to_owned(),
+            replace: true,
+            absent: false,
+            damaged: true,
+            refused: None,
+        },
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -690,60 +739,58 @@ pub(crate) fn pipeline(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let created = Instant::now();
-            let made = {
-                let _call = call("load", name);
-                create(Some(&blob))
-            };
-            match made {
-                Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
-                    COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
-                    LOADED.fetch_add(1, Relaxed);
-                    // A compute pipeline made from its blob, which is on disk: warm for the status.
-                    if is_compute
-                        && let Some(pending_key) = PENDING_KEY.get()
-                        && on_disk_in(pack(), legacy(), name)
-                    {
-                        note_warm_pair(pending_key, key_of(name), crate::shader_cache::build_stamp());
-                    }
-                    crate::host::trail(|| {
-                        format!(
-                            "pipeline blobs: created {} from its blob in {:.1} ms",
-                            label_now(),
-                            began.elapsed().as_secs_f64() * 1e3
-                        )
-                    });
-                    return Ok(pso);
-                }
-                Err(e) => {
-                    let first = {
-                        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
-                        let first = refused.is_empty();
-                        *refused.entry(e.code().0).or_default() += 1;
-                        first
-                    };
-                    if first {
-                        tracing::debug!(
-                            error = %e,
-                            "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
-                             build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
-                             counts line has them by code"
-                        );
-                    }
-                    (format!("its blob refused: {e}"), true)
+    let mut load_elapsed = Duration::ZERO;
+    let (found, replace) = match try_load_cached_blob(read(name), |blob| {
+        let created = Instant::now();
+        let _call = call("load", name);
+        let made = create(Some(blob));
+        load_elapsed = created.elapsed();
+        made
+    }) {
+        CachedLoad::Loaded(pso, blob) => {
+            COUNTS.with_blob[kind].add(load_elapsed);
+            COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            // A compute pipeline made from its blob, which is on disk: warm for the status.
+            if is_compute
+                && let Some(pending_key) = PENDING_KEY.get()
+                && on_disk_in(pack(), legacy(), name)
+            {
+                note_warm_pair(pending_key, key_of(name), crate::shader_cache::build_stamp());
+            }
+            crate::host::trail(|| {
+                format!(
+                    "pipeline blobs: created {} from its blob in {:.1} ms",
+                    label_now(),
+                    began.elapsed().as_secs_f64() * 1e3
+                )
+            });
+            return Ok(pso);
+        }
+        CachedLoad::NeedCompile { reason, replace, absent, damaged, refused } => {
+            if absent {
+                COUNTS.absent.fetch_add(1, Relaxed);
+            }
+            if damaged {
+                COUNTS.damaged.fetch_add(1, Relaxed);
+            }
+            if let Some(e) = refused {
+                let first = {
+                    let mut refused_map = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    let first = refused_map.is_empty();
+                    *refused_map.entry(e.code().0).or_default() += 1;
+                    first
+                };
+                if first {
+                    tracing::debug!(
+                        error = %e,
+                        "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
+                         build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
+                         counts line has them by code"
+                    );
                 }
             }
-        }
-        Found::Absent => {
-            COUNTS.absent.fetch_add(1, Relaxed);
-            ("no blob".to_owned(), false)
-        }
-        Found::Damaged => {
-            COUNTS.damaged.fetch_add(1, Relaxed);
-            ("its blob damaged".to_owned(), true)
+            (reason, replace)
         }
     };
     let created = Instant::now();
@@ -1656,5 +1703,46 @@ mod tests {
         use windows::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
         assert_eq!(writer_priority(true), THREAD_PRIORITY_NORMAL);
         assert_eq!(writer_priority(false), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    #[test]
+    fn warm_compute_blob_load_never_falls_back_to_full_compile() {
+        let root = scratch("blobs-warm-compute-load");
+        let legacy = root.join("blobs");
+        let pack = PipelinePack::open(&root.join("packs-test"), SHARD_LIMIT).unwrap();
+
+        // Case 1: warm compute blob in the active Pipeline Pack loads directly via create(Some(&blob)).
+        let pack_blob = b"cached-compute-pso-pack";
+        pack.append(key_of(A), pack_blob, checksum(pack_blob)).unwrap();
+        pack.flush().unwrap();
+        let mut pack_seen = Vec::new();
+        let res = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |blob| {
+            pack_seen.extend_from_slice(blob);
+            Ok::<&str, &str>("pso-from-pack")
+        });
+        assert!(matches!(res, CachedLoad::Loaded("pso-from-pack", ref b) if b.as_ref() == pack_blob));
+        assert_eq!(pack_seen, pack_blob);
+
+        // Case 2: warm compute blob in legacy blobs/ loads directly via create(Some(&blob)).
+        let legacy_blob = b"cached-compute-pso-legacy";
+        legacy_entry(&legacy, B, legacy_blob);
+        let res = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), B), |blob| {
+            assert_eq!(blob, legacy_blob);
+            Ok::<&str, &str>("pso-from-legacy")
+        });
+        assert!(matches!(res, CachedLoad::Loaded("pso-from-legacy", ref b) if b.as_ref() == legacy_blob));
+
+        // Case 3: refused blob falls back to NeedCompile with replace=true; absent falls back with replace=false.
+        let refused = try_load_cached_blob(read_in(Some(&pack), Some(&legacy), A), |_| {
+            Err::<&str, &str>("driver mismatch")
+        });
+        assert!(matches!(refused, CachedLoad::NeedCompile { replace: true, refused: Some("driver mismatch"), .. }));
+        let absent = try_load_cached_blob(read_in(None, None, B), |_| -> Result<&str, &str> {
+            panic!("create(Some) must not run when blob is absent")
+        });
+        assert!(matches!(absent, CachedLoad::NeedCompile { replace: false, absent: true, .. }));
+
+        drop(pack);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
