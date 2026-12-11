@@ -1,0 +1,122 @@
+{
+  "schema": "nohitch.compatibility.v1",
+  "project": "NoHitch",
+  "repository": "https://github.com/NAJEMWEHBE/nohitch",
+  "reportIssueUrl": "https://github.com/NAJEMWEHBE/nohitch/issues/new?template=hardware_report.yml",
+  "reportTemplatePath": ".github/ISSUE_TEMPLATE/hardware_report.yml",
+  "honestyPolicy": "NoHitch is a clean-room repository containing zero copyrighted game files, encryption keys, or assets. Subsystem and DXGI hardware-probe results are tracked separately from game title reports. Zero copyrighted titles have been tested in this repository yet; every title entry will require a verified community or clean-room runtime report.",
+  "statusDefinitions": {
+    "Playable": {
+      "order": 1,
+      "badge": "Playable",
+      "summary": "Completes start to finish with stable frame pacing and working audio.",
+      "criteria": "No game-breaking crashes, softlocks, or severe visual regressions; frame pacing stays smooth on the reported hardware tier."
+    },
+    "Ingame": {
+      "order": 2,
+      "badge": "Ingame",
+      "summary": "Enters active gameplay, but hits issues that prevent a clean playthrough.",
+      "criteria": "Gameplay is reachable and controllable, with remaining shader, rendering, audio, performance, or stability faults."
+    },
+    "Intro": {
+      "order": 3,
+      "badge": "Intro",
+      "summary": "Reaches title screens, menus, or opening cutscenes only.",
+      "criteria": "Fails, crashes, or hangs when loading into active gameplay."
+    },
+    "Boots": {
+      "order": 4,
+      "badge": "Boots",
+      "summary": "Starts the runtime and initializes graphics or audio subsystems.",
+      "criteria": "Reaches initialization or splash output, then stalls or exits before menus appear."
+    },
+    "Nothing": {
+      "order": 5,
+      "badge": "Nothing",
+      "summary": "Fails to boot, exits immediately, or produces no output.",
+      "criteria": "Immediate crash, unsupported call, or blank window with zero forward progress."
+    },
+    "Untested": {
+      "order": 6,
+      "badge": "Untested",
+      "summary": "No verified runtime report has been submitted yet.",
+      "criteria": "Default state prior to community or clean-room runtime validation."
+    }
+  },
+  "hardwareMatrix": [
+    {
+      "id": "nvidia-rtx-40-50",
+      "tier": "NVIDIA RTX 40 / 50 (Ada / Blackwell)",
+      "vendor": "NVIDIA",
+      "profile": "nvidia-rtx-balanced / nvidia-rtx-max",
+      "descriptorHeap": "1M Unified (D3D12 Tier 3)",
+      "upscaler": "DLSS SR + optional Frame Generation (FSR 3.1 fallback)",
+      "automatedTests": "verified",
+      "automatedSummary": "196/196 Rust engine tests + 13/13 live DXGI probe tests",
+      "physicalSilicon": "verified-probe",
+      "notes": "Verified via live native DXGI probe (D3D12 Resource Binding Tier 3, DXR 1.1, Shader Model 6.8, VRAM budget, display refresh) and 196 Rust engine tests. Live in-game FPS is untested pending community title reports."
+    },
+    {
+      "id": "nvidia-rtx-20-30",
+      "tier": "NVIDIA RTX 20 / 30 (Turing / Ampere)",
+      "vendor": "NVIDIA",
+      "profile": "nvidia-rtx-balanced",
+      "descriptorHeap": "1M Unified (D3D12 Tier 3)",
+      "upscaler": "DLSS SR (512 MiB VRAM shield <= 10 GB; Frame Gen off)",
+      "automatedTests": "verified",
+      "automatedSummary": "196/196 Rust engine tests + Setup Doctor dual-GPU checks",
+      "physicalSilicon": "verified-probe",
+      "notes": "Verified via live native DXGI Tier 3 / DXR 1.1 probe, Setup Doctor discrete-over-integrated GPU selection, and automated VRAM-shield tests. Live in-game runs pending community reports."
+    },
+    {
+      "id": "amd-radeon-rdna-2-3-4",
+      "tier": "AMD Radeon RDNA 2 / 3 / 4 (RX 6000 / 7000 / 9000)",
+      "vendor": "AMD",
+      "profile": "amd-radeon-parity",
+      "descriptorHeap": "2M Unified (D3D12 Tier 3, nohitch_slots.hlsli)",
+      "upscaler": "FSR 3.1 (NVIDIA DLSS stripped cleanly)",
+      "automatedTests": "verified",
+      "automatedSummary": "2M heap unit tests + 15,247 slot-literal sweep + 85-shader DXC audit",
+      "physicalSilicon": "pending-hardware",
+      "notes": "2M unified descriptor heap, cross-vendor shader slot macros, and FSR 3.1 auto-tuning are verified by automated unit and shader tests. Physical AMD Radeon silicon validation is explicitly pending community hardware reports."
+    },
+    {
+      "id": "intel-arc-a-b",
+      "tier": "Intel Arc A / B Series (Alchemist / Battlemage)",
+      "vendor": "Intel",
+      "profile": "intel-arc-parity",
+      "descriptorHeap": "2M Unified / 1M Safe Parity (D3D12 Tier 3, nohitch_slots.hlsli)",
+      "upscaler": "XeSS (DLSS stripped; 768 MiB conservative VRAM shield <= 8 GB)",
+      "automatedTests": "verified",
+      "automatedSummary": "2M/1M heap unit tests + 85-shader DXC audit + conservative shield tests",
+      "physicalSilicon": "pending-hardware",
+      "notes": "Descriptor heap layout, shader precision guard, and XeSS / conservative VRAM shield tuning pass automated unit and shader tests. Physical Intel Arc silicon validation is explicitly pending community hardware reports."
+    },
+    {
+      "id": "ram-16gb-safe",
+      "tier": "16 GB RAM Safe Tier (All GPU Vendors)",
+      "vendor": "All Vendors",
+      "profile": "low-ram-16gb-safe",
+      "descriptorHeap": "Vendor-matched (1M NVIDIA / 2M AMD & Intel) + clamped PSO workers",
+      "upscaler": "Vendor-matched + 6 GiB OS commit reserve & 64 KiB CleanOnly sparse UMA",
+      "automatedTests": "verified",
+      "automatedSummary": "16 GB RAM clamping, sparse UMA, and worker-cap unit/stress tests",
+      "physicalSilicon": "verified-unit-stress",
+      "notes": "Shader/PSO compile worker caps, 6 GiB OS commit headroom reserve, and 64 KiB sparse UMA page clamping are verified via Rust engine and auto-tuner unit/stress tests. Extended live-title RAM traces pending community reports."
+    }
+  ],
+  "schemaExample": {
+    "titleId": "EXAMPLE-0000",
+    "title": "Example Community Title Report (Template Only)",
+    "status": "Untested",
+    "hardwareTier": "amd-radeon-rdna-2-3-4",
+    "gpuFamily": "AMD Radeon RX 7800 XT (16 GB)",
+    "driver": "Adrenalin 25.x",
+    "os": "Windows 11 24H2 x64",
+    "nohitchVersion": "0.1.0",
+    "testedDate": "2026-12-11",
+    "issueNumber": null,
+    "notes": "Template example only. Submit real measurements via .github/ISSUE_TEMPLATE/hardware_report.yml with Setup Doctor output."
+  },
+  "entries": []
+}

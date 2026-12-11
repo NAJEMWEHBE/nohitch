@@ -1,0 +1,137 @@
+# NoHitch CI: the same gates as `node tools/verify-all.mjs` plus the Rust
+# Runtime and Control Deck, on a clean Windows runner for every change.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  NODE_VERSION: "22"
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  web-and-tools:
+    name: Web and tools
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Privacy and secret scan
+        run: node tools/privacy-check.mjs
+
+      - name: Shader Precision Guard audit
+        run: node tools/shader-audit.mjs
+
+      - name: Install Control Deck dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify all (tools, Control Deck tests, production build)
+        run: node tools/verify-all.mjs
+
+      # verify-all runs a fixed list of tool suites. This step runs every
+      # tools/*.test.mjs and scripts/*.test.mjs, so a new suite is picked up
+      # without editing this file. Node expands the quoted globs itself.
+      - name: Every Node test suite (tools and scripts)
+        run: node --test "tools/*.test.mjs" "scripts/*.test.mjs"
+
+  rust-engine-and-deck:
+    name: Rust Runtime and Control Deck
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Read the pinned Rust channel
+        id: toolchain
+        run: |
+          $match = Select-String -LiteralPath rust-toolchain.toml -Pattern '^\s*channel\s*=\s*"([^"]+)"'
+          if (-not $match) { throw 'rust-toolchain.toml has no channel line.' }
+          $channel = $match.Matches[0].Groups[1].Value
+          Write-Host "Pinned Rust channel: $channel"
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust ${{ steps.toolchain.outputs.channel }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+
+      # apps/larp/build.rs compiles shaders/replace/*.hlsl with dxc. It looks at
+      # DXC first, then the Windows Kits; naming it here makes a missing SDK
+      # fail with one clear line instead of deep inside the build script.
+      - name: Locate dxc.exe from the Windows SDK
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $dxc = Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue |
+            Sort-Object { try { [version]$_.Name } catch { [version]'0.0' } } -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+          if (-not $dxc) { throw "dxc.exe not found under $kits\<version>\x64. Install the Windows SDK or set DXC." }
+          Write-Host "Using $dxc"
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Split-Path -Parent $dxc) | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      # Tauri's generate_context! needs frontendDist (app/dist) to exist at
+      # compile time, so the web build comes before any cargo step on the deck.
+      - name: Install Control Deck dependencies
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - name: Build Control Deck front end (app/dist)
+        working-directory: app
+        run: npm run build
+
+      - name: Runtime workspace check (all targets)
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Runtime workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Control Deck clippy (deny warnings)
+        run: cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Control Deck tests
+        run: cargo test --manifest-path app/src-tauri/Cargo.toml --locked

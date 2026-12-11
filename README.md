@@ -3,20 +3,20 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-F59E0B?style=flat-square&labelColor=121417" alt="License: GPL-3.0-or-later" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-22C55E?style=flat-square&labelColor=121417" alt="Platform: Windows x64" />
+  <a href="https://github.com/NAJEMWEHBE/nohitch/actions/workflows/ci.yml"><img src="https://github.com/NAJEMWEHBE/nohitch/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest"><img src="https://img.shields.io/badge/Download-v1.0.0%20(.exe%20%2F%20ZIP)-F59E0B?style=flat-square&labelColor=121417" alt="Download v1.0.0" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-22C55E?style=flat-square&labelColor=121417" alt="License: GPL-3.0-or-later" /></a>
   <img src="https://img.shields.io/badge/Engine-Rust%202024%20%2B%20D3D12%20SM%206.6-60A5FA?style=flat-square&labelColor=121417" alt="Rust + D3D12 SM 6.6" />
   <img src="https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD%20%7C%20Intel%20Arc-A78BFA?style=flat-square&labelColor=121417" alt="NVIDIA, AMD, Intel Arc" />
-  <img src="https://img.shields.io/badge/Automated%20Tests-390%2F390%20Passing-22C55E?style=flat-square&labelColor=121417" alt="390/390 Automated Tests Passing" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Local%20%C2%B7%200%20Telemetry-14B8A6?style=flat-square&labelColor=121417" alt="100% Local Zero Telemetry" />
 </p>
 
 <p align="center">
-  <strong><a href="#60-second-quick-start">Quick Start</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://github.com/NAJEMWEHBE/nohitch/releases/latest">Download v1.0.0 (.exe)</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://najemwehbe.github.io/nohitch/">Interactive Auto-Tuner</a></strong> &nbsp;·&nbsp;
+  <strong><a href="COMPATIBILITY.md">Compatibility</a></strong> &nbsp;·&nbsp;
   <strong><a href="#measured-performance-report">Performance Report</a></strong> &nbsp;·&nbsp;
-  <strong><a href="#hardware-support-matrix">GPU Support</a></strong> &nbsp;·&nbsp;
-  <strong><a href="#key-engineering-upgrades">Architecture</a></strong> &nbsp;·&nbsp;
-  <strong><a href="docs/EASY-INSTALL-AND-PLAY-GUIDE.md">Install Guide</a></strong> &nbsp;·&nbsp;
+  <strong><a href="#60-second-quick-start">Quick Start</a></strong> &nbsp;·&nbsp;
   <strong><a href="CONTRIBUTING.md">Contributing</a></strong>
 </p>
 
@@ -27,6 +27,19 @@
 **NoHitch** is an independent, clean-room open-source Windows compatibility **Runtime** (Rust + D3D12 / DXIL SM 6.6 / DXR) and native desktop **Control Deck** (Tauri v2 + React). It is built to eliminate shader stutters, vendor-locked GPU assumptions, frame-pacing drift, and memory spikes across **NVIDIA RTX**, **AMD Radeon**, and **Intel Arc**.
 
 > **Clean-Room & Legal Notice:** Forked cleanly from the original upstream `cnf src_3 (67a25de)` base (descended from [VIctory](https://github.com/Marvisak/VIctory), GPL-3.0-or-later) and completely independent of downstream forks. **This repository contains no game files, encryption keys, DRM handling, decryption code, or copyrighted assets.** You must provide your own legal title copy.
+
+---
+
+## Download Ready-to-Run Windows x64 Binaries
+
+Skip compiling — grab the prebuilt, SHA-256 verified **[NoHitch v1.0.0 Release](https://github.com/NAJEMWEHBE/nohitch/releases/latest)**:
+
+| Download | Size | Best For |
+| :--- | :---: | :--- |
+| **[`NoHitch-1.0.0-win64.zip`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.0/NoHitch-1.0.0-win64.zip)** | `12.2 MB` | **Most users** — complete portable bundle (Control Deck `.exe`, Runtime `.exe`, 156 shaders, checksums) |
+| **[`NoHitch-Control-Deck.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.0/NoHitch-Control-Deck.exe)** | `3.1 MB` | Standalone native Windows desktop Control Deck |
+| **[`nohitch-runtime.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.0/nohitch-runtime.exe)** | `14.0 MB` | Standalone Windows x64 compatibility runtime CLI |
+| **[`NoHitch-1.0.0-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.0.0/NoHitch-1.0.0-win64.sha256.txt)** | `267 B` | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
 
 ---
 
@@ -65,8 +78,8 @@ Every number below was measured directly on fresh GitHub clones and compiled rel
 
 | Verification Check | Result Across Windows 11 x64 Test Runs | Notes |
 | :--- | :--- | :--- |
-| **Setup Doctor (`setup-doctor.mjs`)** | **7/7 PASS** (`0.49 – 1.64 s`) | Picks the discrete GPU over an integrated GPU on hybrid-graphics PCs |
-| **Privacy & Secret Scan (`privacy-check.mjs`)** | **0 leaks** (`522` files scanned) | Runs in under 1 second on fresh clones |
+| **Setup Doctor (`setup-doctor.mjs`)** | **7/7 PASS** (`0.49 – 1.64 s`) | Verified single-GPU and dual-GPU selection (discrete GPU chosen over integrated GPU) |
+| **Privacy & Secret Scan (`privacy-check.mjs`)** | **0 leaks** (`540` files scanned) | Runs in under 1 second on fresh clones |
 | **Full Gate (`verify-all.mjs` post `npm ci`)** | **5/5 PASS** (`48 – 82 s`) | Privacy, shader precision audit, CLI test suites, Control Deck tests, and production build |
 
 > **Honesty Note — What Is Not Yet Measured:** Because this clean-room repository contains no game files, live in-game FPS, real gameplay shader rendering, and physical **AMD Radeon** / **Intel Arc** hardware runs have not been measured here yet. AMD and Intel descriptor heap layouts, shader macros, and upscaler clamping are verified through automated unit and shader tests. Community hardware reports are welcome via our [Hardware Report form](.github/ISSUE_TEMPLATE/hardware_report.yml).
@@ -87,8 +100,10 @@ Every number below was measured directly on fresh GitHub clones and compiled rel
 
 ## 60-Second Quick Start
 
-### Option A — Interactive Hardware Auto-Tuner (No Terminal Needed)
-Open [`site/index.html`](site/index.html) in any browser to pick your GPU, VRAM, RAM, and refresh rate — it generates your exact safe NoHitch command in 5 seconds.
+### Option A — Interactive Hardware Auto-Tuner (Live in Browser, No Terminal Needed)
+Open the live **[NoHitch Interactive Auto-Tuner](https://najemwehbe.github.io/nohitch/)** (or local [`site/index.html`](site/index.html)) to pick your GPU, VRAM, RAM, and refresh rate — it generates your exact safe NoHitch command in 5 seconds.
+
+See **[COMPATIBILITY.md](COMPATIBILITY.md)** for verified subsystem status and how to submit a hardware report.
 
 ### Option B — Fresh Clone & Verification (PowerShell)
 
@@ -125,9 +140,9 @@ For full walkthroughs, see the **[Easy Install & Play Guide](docs/EASY-INSTALL-A
 | `shaders/replace/` | Validated HLSL SM 6.6 replacement shaders + unified `nohitch_slots.hlsli` |
 | `app/` | Pit-Wall desktop Control Deck (React 19 + TypeScript + Tauri v2 native DXGI backend) |
 | `site/index.html` | Zero-CDN interactive quick-start portal & 5-second Hardware Auto-Tuner |
-| `tools/` & `scripts/` | `setup-doctor`, `profile-cli`, `diag-bundle`, `shader-audit`, `privacy-check`, `package-nohitch.ps1`, `Start-NoHitch.ps1` |
+| `tools/` & `scripts/` | `setup-doctor`, `profile-cli`, `diag-bundle`, `shader-audit`, `cross-vendor-audit`, `compat-tracker`, `privacy-check`, `package-nohitch.ps1`, `Verify-NoHitchRelease.ps1` |
 | `assets/` | Custom Pit-Wall vector identity (`nohitch-logo.svg`, `nohitch-banner.svg`, `nohitch-perf-chart.svg`) |
-| `docs/` | Install and tuning guides plus architecture decision records (`docs/adr/`); see also `GLOSSARY.md` and `CHANGELOG.md` |
+| `docs/` & `COMPATIBILITY.md` | Install & tuning guides, code-signing guide, compatibility registry (`docs/compatibility.json`), ADRs (`docs/adr/`), `GLOSSARY.md`, `CHANGELOG.md` |
 
 ---
 
@@ -146,7 +161,7 @@ NoHitch studied five leading open-source graphics and compatibility repositories
 ### 5-Point Checklist to Review This Repo Professionally
 
 1. **Privacy & Clean-Room Hygiene:** Run `node tools/privacy-check.mjs` (`0` personal paths, secrets, or keys across all tracked files) and verify `LICENSE` is unmodified GNU GPL-3.0.
-2. **Shader & GPU Parity:** Run `node tools/shader-audit.mjs` (`0` RGB9E5 precision faults, `0` hardcoded NVIDIA slot literals).
+2. **Shader & Cross-Vendor Parity:** Run `node tools/shader-audit.mjs` and `node tools/cross-vendor-audit.mjs` (`0` RGB9E5 precision faults, `0` hardcoded NVIDIA slot literals, full AMD/Intel upscaler clamping).
 3. **Full Verification Gate:** Run `npm ci` inside `app/`, then `node tools/verify-all.mjs` (`5/5` pass across privacy, shader audit, CLI tools, Control Deck tests, and production build).
 4. **Rust Engine & Live DXGI Probe:** Run `cargo test --workspace --all-features` and `cargo test --manifest-path app/src-tauri/Cargo.toml` (`0` warnings, `0` failures).
 5. **Measured Claims Only:** Check that every performance figure in `README.md` matches real timed output and clearly separates tested hardware from untested hardware.
