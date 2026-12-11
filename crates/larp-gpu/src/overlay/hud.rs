@@ -662,6 +662,9 @@ pub struct Figures {
     /// The submitting thread's preparing and waiting for the card,
     /// milliseconds a frame.
     pub cpu: Option<[f32; 2]>,
+    /// Top-3 end-to-end frame-timeline buckets (ms/frame), drawn as a
+    /// compact sub-row under CPU when populated in live Detailed/Custom runs.
+    pub cpu_top3: Option<String>,
     /// The card's time a frame (milliseconds) and busy share (percent).
     pub gpu: Option<(f32, f32)>,
     pub draws: Option<f32>,
@@ -798,6 +801,9 @@ pub fn panel(level: Level, custom: Items, f: &Figures) -> Option<(Panel, Option<
     if items.has(Item::Cpu) {
         let value = f.cpu.map_or("-".to_owned(), |[prep, wait]| format!("prep {prep:.1} · wait {wait:.1} ms"));
         item(&mut rows, columns, label(Item::Cpu), value, Tone::Value);
+        if let Some(top3) = &f.cpu_top3 {
+            rows.push(Row { band: Band::Plain, spans: vec![right(columns, top3.clone(), Tone::Text)] });
+        }
     }
     if items.has(Item::Gpu) {
         let value = f.gpu.map_or("-".to_owned(), |(ms, busy)| format!("{ms:.1} ms · {busy:.0}%"));
@@ -1724,6 +1730,9 @@ impl Maker {
         let ms = second_figure(3);
         if let (Some(prep), Some(wait)) = (second_figure(0), second_figure(1)) {
             f.cpu = Some([prep, wait]);
+        }
+        if items.has(Item::Cpu) {
+            f.cpu_top3 = crate::frametime::overlay_top3();
         }
         if let (Some(busy), Some(ms)) = (second_figure(2), ms) {
             f.gpu = Some((busy / 100.0 * ms, busy));

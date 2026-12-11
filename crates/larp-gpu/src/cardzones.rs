@@ -134,12 +134,17 @@ static FULL: AtomicU64 = AtomicU64::new(0);
 /// (The frame line's own count is of its last second only, and the line
 /// and the report come every five.)
 static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Total frames presented during the session while `LARP_CARD_TIMES=1`.
+static TOTAL_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Last observed timestamp clock frequency (Hz) per host queue, for exit reporting.
+static LAST_HZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
+        TOTAL_FRAMES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -683,19 +688,49 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// Key for top GPU pass reporting: `(render_phase_or_none, pipeline_with_shader_hashes)`.
+type PassKey = (Option<&'static str>, String);
+
+/// Per-5s window GPU pass sums by `(phase, shader_pipeline)`, per host queue.
+static PASS_SUMS: [Mutex<Option<std::collections::HashMap<PassKey, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// Session-cumulative GPU pass sums by `(phase, shader_pipeline)`, per host queue (for exit summary).
+static PASS_TOTAL: [Mutex<Option<std::collections::HashMap<PassKey, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+
+fn add_pass_sum(map: &mut std::collections::HashMap<PassKey, Sum>, scope: Option<&'static str>, name: &str, ticks: u64) {
+    let key = (scope, name.to_owned());
+    let s = map.entry(key).or_default();
+    s.stretches += 1;
+    s.ticks += ticks;
+    s.longest = s.longest.max(ticks);
+}
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
-        };
-        s.stretches += 1;
-        s.ticks += ticks;
-        s.longest = s.longest.max(ticks);
+    {
+        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let sums = sums.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            let s = match sums.get_mut(mark.name.as_ref()) {
+                Some(s) => s,
+                None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            };
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+        }
+    }
+    {
+        let mut pass_5s = PASS_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let pass_5s = pass_5s.get_or_insert_with(Default::default);
+        let mut pass_tot = PASS_TOTAL[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let pass_tot = pass_tot.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            add_pass_sum(pass_5s, mark.scope, mark.name.as_ref(), ticks);
+            add_pass_sum(pass_tot, mark.scope, mark.name.as_ref(), ticks);
+        }
     }
 }
 
@@ -839,8 +874,13 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut hz_pair = [0u64; 2];
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        if let Some(hz) = hz {
+            hz_pair[queue] = hz;
+            LAST_HZ[queue].store(hz, Ordering::Relaxed);
+        }
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
@@ -922,6 +962,14 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let pass_maps: [Option<std::collections::HashMap<PassKey, Sum>>; 2] =
+        std::array::from_fn(|q| PASS_SUMS[q].lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some((passes_line, phases_line)) = format_top_gpu_passes("5s", frames, hz_pair, &pass_maps, 20, 10) {
+        tracing::info!("{passes_line}");
+        if let Some(phases) = phases_line {
+            tracing::info!("{phases}");
+        }
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -974,5 +1022,188 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+/// One ranked GPU pass entry (excluding `"between lists"` gaps and pre-draw `START` markers).
+#[derive(Clone, Debug, PartialEq)]
+struct RankedPass {
+    queue: usize,
+    phase: &'static str,
+    shaders: String,
+    ms_per_frame: f64,
+    stretches_per_frame: f64,
+    longest_ms: f64,
+}
+
+/// Formats the top GPU passes by ms (with their shader hashes and render phase)
+/// and the top render phases (with their slowest shader hashes) for `LARP_CARD_TIMES=1`.
+fn format_top_gpu_passes(
+    kind: &str,
+    frames: f64,
+    hz_pair: [u64; 2],
+    maps: &[Option<std::collections::HashMap<PassKey, Sum>>; 2],
+    top_passes: usize,
+    top_phases: usize,
+) -> Option<(String, Option<String>)> {
+    let frames = frames.max(1.0);
+    let mut ranked: Vec<RankedPass> = Vec::new();
+    let mut total_gpu_ms = 0.0f64;
+
+    for (queue, map) in maps.iter().enumerate() {
+        let hz = hz_pair[queue];
+        let Some(map) = map else { continue };
+        if hz == 0 {
+            continue;
+        }
+        let to_ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        for ((scope, name), s) in map {
+            let ms = to_ms(s.ticks) / frames;
+            total_gpu_ms += ms;
+            if name == START || name.starts_with(BETWEEN) {
+                continue;
+            }
+            let phase = scope.unwrap_or_else(|| if name.starts_with("layer: ") { "layer" } else { "unscoped" });
+            ranked.push(RankedPass {
+                queue,
+                phase,
+                shaders: name.clone(),
+                ms_per_frame: ms,
+                stretches_per_frame: s.stretches as f64 / frames,
+                longest_ms: to_ms(s.longest),
+            });
+        }
+    }
+
+    if ranked.is_empty() {
+        return None;
+    }
+
+    ranked.sort_by(|a, b| b.ms_per_frame.total_cmp(&a.ms_per_frame));
+    let denom = total_gpu_ms.max(1e-6);
+    let pass_items: Vec<String> = ranked
+        .iter()
+        .take(top_passes)
+        .enumerate()
+        .map(|(i, p)| {
+            let q = ["gfx", "cmp"][p.queue];
+            let pct = p.ms_per_frame * 100.0 / denom;
+            format!(
+                "#{} {:.3} ms ({:.1}%) [{q} | {}] {} ({:.1}/f, max {:.2} ms)",
+                i + 1,
+                p.ms_per_frame,
+                pct,
+                p.phase,
+                p.shaders,
+                p.stretches_per_frame,
+                p.longest_ms,
+            )
+        })
+        .collect();
+
+    let passes_line = format!(
+        "top GPU passes (LARP_CARD_TIMES, {kind}, {frames:.0} frames, {total_gpu_ms:.2} ms GPU busy): {}",
+        pass_items.join("; ")
+    );
+
+    // Group by render phase so we also see total ms per pass/phase + its top shader hashes.
+    let mut by_phase: std::collections::HashMap<&'static str, (f64, Vec<(&str, f64)>)> = Default::default();
+    for p in &ranked {
+        let entry = by_phase.entry(p.phase).or_insert_with(|| (0.0, Vec::new()));
+        entry.0 += p.ms_per_frame;
+        entry.1.push((p.shaders.as_str(), p.ms_per_frame));
+    }
+    let mut phases: Vec<(&'static str, f64, Vec<(&str, f64)>)> = by_phase
+        .into_iter()
+        .map(|(phase, (ms, mut shaders))| {
+            shaders.sort_by(|a, b| b.1.total_cmp(&a.1));
+            (phase, ms, shaders)
+        })
+        .collect();
+    phases.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let phase_items: Vec<String> = phases
+        .iter()
+        .take(top_phases)
+        .map(|(phase, ms, shaders)| {
+            let top_s: Vec<String> = shaders.iter().take(3).map(|(s, sm)| format!("{s} {sm:.2} ms")).collect();
+            format!("{phase} {ms:.2} ms ({:.1}%, top: {})", ms * 100.0 / denom, top_s.join(", "))
+        })
+        .collect();
+
+    let phases_line = (!phase_items.is_empty()).then(|| {
+        format!(
+            "top GPU phases (LARP_CARD_TIMES, {kind}, {frames:.0} frames): {}",
+            phase_items.join("; ")
+        )
+    });
+
+    Some((passes_line, phases_line))
+}
+
+/// Logs the session-wide top GPU passes and phases at exit when
+/// `LARP_CARD_TIMES=1`.
+pub(crate) fn report_exit() {
+    if !times() {
+        return;
+    }
+    let frames = TOTAL_FRAMES.load(Ordering::Relaxed);
+    if frames == 0 {
+        return;
+    }
+    let hz_pair = [0, 1].map(|q| {
+        let stored = LAST_HZ[q].load(Ordering::Relaxed);
+        if stored != 0 {
+            stored
+        } else {
+            crate::host::host().and_then(|h| h.queue_clock(q)).map_or(0, |(_, hz)| hz)
+        }
+    });
+    let pass_maps: [Option<std::collections::HashMap<PassKey, Sum>>; 2] =
+        std::array::from_fn(|q| PASS_TOTAL[q].lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some((passes_line, phases_line)) = format_top_gpu_passes("exit", frames as f64, hz_pair, &pass_maps, 25, 12) {
+        tracing::info!("{passes_line}");
+        if let Some(phases) = phases_line {
+            tracing::info!("{phases}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_gpu_passes_ranks_by_ms_with_shader_hashes_and_phases() {
+        let mut gfx = std::collections::HashMap::new();
+        // 1 GHz GPU clock: 1_000_000 ticks = 1 ms. Over 10 frames:
+        let hz = [1_000_000_000u64, 1_000_000_000u64];
+        // Post-fx shader pass: 4.5 ms/frame
+        add_pass_sum(&mut gfx, Some("scene, post effects"), "draws: vertex aaaa1111bbbb2222 + pixel cccc3333dddd4444", 45_000_000);
+        // Shadow pass: 2.0 ms/frame
+        add_pass_sum(&mut gfx, Some("shadows"), "draws: mesh 1111222233334444 + pixel 5555666677778888", 20_000_000);
+        // Pre-draw START marker should be excluded from ranked shader passes (still in GPU busy total).
+        add_pass_sum(&mut gfx, None, START, 5_000_000);
+
+        let mut cmp = std::collections::HashMap::new();
+        // Compute pass: 3.0 ms/frame
+        add_pass_sum(&mut cmp, Some("lighting"), "compute 9999aaaabbbbcccc", 30_000_000);
+
+        let maps = [Some(gfx), Some(cmp)];
+        let (passes, phases) = format_top_gpu_passes("5s", 10.0, hz, &maps, 20, 10).expect("formatted");
+
+        // Total GPU busy = (45 + 20 + 5 + 30) / 10 = 10.00 ms.
+        assert!(passes.contains("10.00 ms GPU busy"), "{passes}");
+        // Rank order: #1 post effects (4.5 ms), #2 compute lighting (3.0 ms), #3 shadows (2.0 ms).
+        let pos1 = passes.find("#1 4.500 ms (45.0%) [gfx | scene, post effects] draws: vertex aaaa1111bbbb2222 + pixel cccc3333dddd4444").expect(&passes);
+        let pos2 = passes.find("#2 3.000 ms (30.0%) [cmp | lighting] compute 9999aaaabbbbcccc").expect(&passes);
+        let pos3 = passes.find("#3 2.000 ms (20.0%) [gfx | shadows] draws: mesh 1111222233334444 + pixel 5555666677778888").expect(&passes);
+        assert!(pos1 < pos2 && pos2 < pos3, "wrong rank order: {passes}");
+        assert!(!passes.contains(START), "START should not appear in ranked passes: {passes}");
+
+        let phases = phases.expect("phases line");
+        assert!(phases.contains("scene, post effects 4.50 ms"), "{phases}");
+        assert!(phases.contains("lighting 3.00 ms"), "{phases}");
+        assert!(phases.contains("shadows 2.00 ms"), "{phases}");
     }
 }

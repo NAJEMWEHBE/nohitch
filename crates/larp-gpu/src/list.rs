@@ -131,6 +131,16 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Frame-timeline slot of the thread that opened this list via `reset`
+    /// (`crate::frametime::NO_SLOT` when closed).
+    opened_slot: std::sync::atomic::AtomicU16,
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        let prev = self.opened_slot.swap(crate::frametime::NO_SLOT, std::sync::atomic::Ordering::Relaxed);
+        crate::frametime::list_closed(prev);
+    }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -815,6 +825,7 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        opened_slot: std::sync::atomic::AtomicU16::new(crate::frametime::NO_SLOT),
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -843,8 +854,20 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
+    }
+    if !this.is_null() {
+        // SAFETY: `this` is one of our lists.
+        let prev = unsafe {
+            (*this.cast::<List>())
+                .opened_slot
+                .swap(crate::frametime::NO_SLOT, std::sync::atomic::Ordering::Relaxed)
+        };
+        crate::frametime::list_closed(prev);
     }
     S_OK
 }
@@ -854,27 +877,35 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
-    // Every submission of the list has run (submissions are waited for).
-    // SAFETY: the title passes one of our lists.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    // The parts of a recording that was cut and never submitted go with it
-    // (a submission takes the parts it runs).
     {
-        // SAFETY: the title passes one of our lists, and neither records
-        // into it nor submits it during its reset.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
-        list.gate.clear();
-        list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
-        list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
-        list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
+        // Every submission of the list has run (submissions are waited for).
+        // SAFETY: the title passes one of our lists.
+        let uploads = unsafe { &(*this.cast::<List>()).uploads };
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // The parts of a recording that was cut and never submitted go with it
+        // (a submission takes the parts it runs).
+        {
+            // SAFETY: the title passes one of our lists, and neither records
+            // into it nor submits it during its reset.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            list.earlier.clear();
+            list.gate.clear();
+            list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+            list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
+            list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        with_state(this, |host, state| {
+            host.reset();
+            crate::cardzones::own(host, crate::cardzones::START);
+            state.reset(pipeline);
+        });
     }
-    with_state(this, |host, state| {
-        host.reset();
-        crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
-    });
+    // SAFETY: the title passes one of our lists; now open for title recording.
+    let slot_cell = unsafe { &(*this.cast::<List>()).opened_slot };
+    let prev = slot_cell.load(std::sync::atomic::Ordering::Relaxed);
+    let slot = crate::frametime::list_opened(prev);
+    slot_cell.store(slot, std::sync::atomic::Ordering::Relaxed);
     S_OK
 }
 
@@ -961,6 +992,7 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1129,6 +1161,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1155,6 +1188,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1214,6 +1248,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1563,6 +1598,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1632,6 +1668,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -1682,6 +1719,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1727,6 +1765,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Translation);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2017,17 +2056,21 @@ mod state {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        let _ft = crate::frametime::enter_descriptors();
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        let _ft = crate::frametime::enter_descriptors();
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2036,6 +2079,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        let _ft = crate::frametime::enter_descriptors();
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
@@ -2045,6 +2089,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
@@ -2057,6 +2102,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: constants");
         with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
@@ -2064,12 +2110,14 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
@@ -2094,26 +2142,31 @@ mod state {
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        let _ft = crate::frametime::enter_translation_sampled();
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
@@ -2124,6 +2177,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
+        let _ft = crate::frametime::enter_translation_sampled();
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
         with_state(this, |_, s| {
             if views.is_null() {
@@ -2142,6 +2196,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {
+        let _ft = crate::frametime::enter_translation_sampled();
         let _zone = larp_tracy::zone_fine!("list: targets");
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
@@ -2186,6 +2241,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        let _ft = crate::frametime::enter_draw();
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2193,18 +2249,21 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        let _ft = crate::frametime::enter_draw();
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
+        let _ft = crate::frametime::enter_draw();
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        let _ft = crate::frametime::enter_draw();
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2223,6 +2282,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        let _ft = crate::frametime::enter_draw();
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2240,6 +2300,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        let _ft = crate::frametime::enter_draw();
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2271,6 +2332,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    let _ft = crate::frametime::enter_draw();
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2468,6 +2530,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    let _ft = crate::frametime::enter(crate::frametime::Bucket::Barriers);
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
