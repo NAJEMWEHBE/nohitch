@@ -75,3 +75,25 @@ _Avoid_: Preset, config file, ini
 **Preflight Health**:
 The automated pre-launch check run by the **Control Deck** verifying GPU driver, D3D12 Agility SDK, upscaler runtimes, DXC/shader replacement integrity, disk/pagefile headroom, and writable cache/save directories before launching the **Runtime**.
 _Avoid_: Sanity check, startup scan, validator
+
+### Input & Controls
+
+**Input Mode**:
+The player's choice of which input families drive gameplay in the **Runtime**: Auto (controller and keyboard & mouse both live), Controller Only, or Keyboard & Mouse Only.
+_Avoid_: Control scheme, input priority
+
+**Prompt Profile**:
+The button-name and glyph family (PlayStation, Xbox, or PC Keyboard & Mouse) that the **Control Deck** and the **Quick Controls Overlay** use to show controls, chosen by the last device touched or locked by the player.
+_Avoid_: Icon pack, glyph theme, controller UI
+
+**Controls Guide**:
+The **Control Deck** reference that lists every game action by group and shows the title's original Xbox prompt beside the player's active **Prompt Profile** binding.
+_Avoid_: Keybind sheet, controls list, cheat sheet
+
+**Keymap**:
+The player's saved input preferences: keyboard & mouse slots per action, aim feel (sensitivities, Invert Y, Sprint Mode), and their **Input Mode** and **Prompt Profile** choices, which the **Runtime** reads live.
+_Avoid_: Bindings file, config ini
+
+**Quick Controls Overlay**:
+The **Runtime**'s own in-game card that shows the **Controls Guide** for the active **Prompt Profile** on demand, plus a brief corner notice when the **Prompt Profile** changes.
+_Avoid_: Controls HUD, button popup
