@@ -13449,6 +13449,7 @@ impl Meter {
             );
             crate::frametime::report_5s();
             crate::cardzones::report();
+            crate::sampler::log_comparison_samplers_if_changed();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
