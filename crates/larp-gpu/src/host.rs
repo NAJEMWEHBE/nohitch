@@ -13200,14 +13200,9 @@ impl Host {
             // Stretched to the window unless `LARP_EDGE_SCALING=none`, which
             // falls back to the stretch if DXGI refuses it.
             let queue = &self.queues[crate::queues::GRAPHICS];
-            let mut made = Err(windows::core::Error::empty());
-            for &scaling in crate::edges::scalings() {
-                made = factory.CreateSwapChainForHwnd(queue, hwnd, &DXGI_SWAP_CHAIN_DESC1 { Scaling: scaling, ..desc }, None, None);
-                match &made {
-                    Ok(_) => break,
-                    Err(e) => crate::edges::scaling_refused(scaling, e),
-                }
-            }
+            let made = crate::edges::make_swap_chain(|scaling| {
+                factory.CreateSwapChainForHwnd(queue, hwnd, &DXGI_SWAP_CHAIN_DESC1 { Scaling: scaling, ..desc }, None, None)
+            });
             let swap_chain = made?.cast::<IDXGISwapChain3>()?;
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
