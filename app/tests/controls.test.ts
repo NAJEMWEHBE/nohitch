@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseLayout, SHIPPED_LAYOUT } from '../src/contracts/controls';
-import mnk from '../../crates/larp-hle/src/modules/gameinput/mnk.rs?raw';
+import keymap from '../../crates/larp-keymap/src/lib.rs?raw';
 import shippedFile from '../../assets/bindings.ini?raw';
 
 describe('controls: the shipped mouse and keyboard layout', () => {
@@ -20,11 +20,13 @@ describe('controls: the shipped mouse and keyboard layout', () => {
     expect(layout.rows[0].input).toBe('MoveUp');
   });
 
-  it('names only pad inputs the Runtime reads (mnk.rs BUTTONS, AXES, Sprint)', () => {
-    const buttons = [...mnk.matchAll(/\("(\w+)", [A-Z_]+\)/g)].map((m) => m[1]);
-    const axes = [...(/const AXES: \[&str; 10\] =\s*\[([^\]]+)\]/.exec(mnk)?.[1] ?? '').matchAll(/"(\w+)"/g)].map(
-      (m) => m[1],
-    );
+  it('names only pad inputs the Runtime reads (larp-keymap BUTTON_NAMES, AXIS_NAMES, Sprint)', () => {
+    const buttons = [
+      ...(/const BUTTON_NAMES: \[&str; 14\] =\s*\[([^\]]+)\]/.exec(keymap)?.[1] ?? '').matchAll(/"(\w+)"/g),
+    ].map((m) => m[1]);
+    const axes = [
+      ...(/const AXIS_NAMES: \[&str; 10\] =\s*\[([^\]]+)\]/.exec(keymap)?.[1] ?? '').matchAll(/"(\w+)"/g),
+    ].map((m) => m[1]);
     expect(buttons.length).toBeGreaterThan(10);
     expect(axes).toHaveLength(10);
     const known = new Set([...buttons, ...axes, 'Sprint']);
@@ -38,12 +40,15 @@ describe('controls: the shipped mouse and keyboard layout', () => {
   });
 
   it('skips every setting the Runtime reads, not only the ones known today', () => {
-    // Each `out.eq_ignore_ascii_case("Name")` in mnk.rs's parse() except Sprint is a setting line.
-    const parse = mnk.slice(mnk.indexOf('fn parse('), mnk.indexOf('fn config('));
+    // Each `out.eq_ignore_ascii_case("Name")` in larp-keymap's parse_keymap() except Sprint is a setting line.
+    const parse = keymap.slice(keymap.indexOf('pub fn parse_keymap('), keymap.indexOf('struct SplitLine'));
     const settings = [...parse.matchAll(/out\.eq_ignore_ascii_case\("([A-Za-z]+)"\)/g)]
       .map((m) => m[1])
       .filter((name) => name !== 'Sprint');
     expect(settings).toContain('InvertY');
+    expect(settings).toContain('InputMode');
+    expect(settings).toContain('PromptProfile');
+    expect(settings).toContain('ProfileIndicator');
     for (const name of settings) {
       expect(parseLayout(`${name} = 1\nB = Esc\n`).rows.map((r) => r.input), name).toEqual(['B']);
     }

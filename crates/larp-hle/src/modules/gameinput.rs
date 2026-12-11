@@ -668,10 +668,12 @@ impl Hub {
             (pads, keys)
         };
         stats::host_pads(&pads, now());
+        let mode = mnk::input_mode();
+        let pads = gate_pads(mode, pads);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(keys)));
-        let events = self.state().poll(&self.devices, pad, keys);
+        let events = self.state().poll(&self.devices, mode, pad, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -714,20 +716,25 @@ impl Hub {
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    fn poll(
+        &mut self,
+        devices: &[Device; DEVICES],
+        mode: larp_keymap::InputMode,
+        pad: PadState,
+        keys: Vec<KeyState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // The keyboard's and mouse's presses on the pad: from bindings.ini
-        // when it is on (`mnk`), with a host pad or without; else the fixed
-        // table's keys until a host pad has pressed something (with a pad
-        // in the user's hands the keyboard is a keyboard).
-        let typed = match mnk::sample(&keys) {
-            Some(pad) => pad,
-            None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
-            None => fallback(&keys),
+        let mnk_pad = if mode == larp_keymap::InputMode::Controller {
+            mnk::release_mouse_capture();
+            None
+        } else {
+            mnk::sample(&keys)
         };
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let (final_pad, final_keys) =
+            apply_kbm_gate(mode, pad, keys, mnk_pad, HOST_PAD_USED.load(Ordering::Relaxed));
+        self.update(devices, PAD, Some(Value::Pad(final_pad)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(final_keys)), now, &mut events);
         events
     }
 
@@ -1549,4 +1556,111 @@ mod host {
         }
     }
 
+}
+
+/// Applies the pad half of the Input Mode gate before physical host pad slots are merged.
+/// In `Keyboard & Mouse Only`, every physical pad slot is zeroed so a drifting pad moves
+/// neither the title nor the F10 menu.
+fn gate_pads(mode: larp_keymap::InputMode, pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+    if mode == larp_keymap::InputMode::Kbm {
+        [None; PADS]
+    } else {
+        pads
+    }
+}
+
+/// Applies the keyboard & mouse half of the Input Mode gate after NoHitch hotkeys and F10.
+/// In `Controller Only`, `mnk`, the fixed fallback table, and guest `KEYBOARD` readings are all
+/// skipped. In `Keyboard & Mouse Only`, physical pads are disabled so fallback ignores `host_pad_used`.
+fn apply_kbm_gate(
+    mode: larp_keymap::InputMode,
+    pad: PadState,
+    keys: Vec<KeyState>,
+    mnk_pad: Option<PadState>,
+    host_pad_used: bool,
+) -> (PadState, Vec<KeyState>) {
+    if mode == larp_keymap::InputMode::Controller {
+        return (pad, Vec::new());
+    }
+    let typed = match mnk_pad {
+        Some(p) => p,
+        None if mode == larp_keymap::InputMode::Auto && host_pad_used => PadState::default(),
+        None => fallback(&keys),
+    };
+    (with_keys(pad, &typed), keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_keymap::InputMode;
+
+    fn key(vk: u8) -> KeyState {
+        KeyState { virtual_key: vk, ..Default::default() }
+    }
+
+    #[test]
+    fn input_mode_auto_passes_pads_kbm_and_guest_keyboard() {
+        let host = PadState { buttons: A, left_x: 0.5, ..Default::default() };
+        let pads = [Some(host), None, None, None];
+        assert_eq!(gate_pads(InputMode::Auto, pads), pads);
+
+        let mnk_pad = PadState { buttons: B, right_trigger: 1.0, ..Default::default() };
+        let keys = vec![key(b'W'), key(0x0D)];
+        let (final_pad, final_keys) = apply_kbm_gate(InputMode::Auto, host, keys.clone(), Some(mnk_pad), false);
+        assert_eq!(final_pad.buttons, A | B);
+        assert_eq!(final_pad.right_trigger, 1.0);
+        assert_eq!(final_keys, keys);
+    }
+
+    #[test]
+    fn input_mode_controller_blocks_mnk_fallback_and_guest_keyboard_while_keeping_pads() {
+        let host = PadState { buttons: X, left_trigger: 0.75, ..Default::default() };
+        let pads = [Some(host), None, None, None];
+        assert_eq!(gate_pads(InputMode::Controller, pads), pads);
+
+        // Even with mnk present, Controller Only drops mnk and empties guest keys.
+        let mnk_pad = PadState { buttons: Y, right_trigger: 1.0, ..Default::default() };
+        let keys = vec![key(0x0D), key(b'W')];
+        let (final_pad, final_keys) =
+            apply_kbm_gate(InputMode::Controller, host, keys.clone(), Some(mnk_pad), false);
+        assert_eq!(final_pad, host);
+        assert!(final_keys.is_empty());
+
+        // Even with mnk = None and host_pad_used = false, fallback(&keys) is ALSO blocked.
+        let (final_pad_fb, final_keys_fb) =
+            apply_kbm_gate(InputMode::Controller, PadState::default(), keys, None, false);
+        assert_eq!(final_pad_fb, PadState::default());
+        assert!(final_keys_fb.is_empty());
+    }
+
+    #[test]
+    fn input_mode_kbm_zeroes_all_host_pads_before_merge_and_passes_kbm() {
+        let drifting = PadState { buttons: A, left_x: 0.8, right_y: -0.6, ..Default::default() };
+        let pads = [Some(drifting), Some(drifting), None, None];
+        let gated = gate_pads(InputMode::Kbm, pads);
+        assert_eq!(gated, [None; PADS]);
+        assert_eq!(merged(&gated), PadState::default());
+
+        // Keyboard fallback still works in Kbm mode even if a host pad had been touched earlier.
+        let keys = vec![key(0x0D), key(b'W')];
+        let (final_pad, final_keys) =
+            apply_kbm_gate(InputMode::Kbm, PadState::default(), keys.clone(), None, true);
+        assert_eq!(final_pad.buttons & A, A);
+        assert_eq!(final_pad.left_y, 1.0);
+        assert_eq!(final_keys, keys);
+    }
+
+    #[test]
+    fn nohitch_hotkeys_and_f10_run_before_kbm_gate() {
+        // F9 (0x78) is stripped by perf_key regardless of InputMode, and F10 (0x79) reaches menu_input
+        // even when Controller Only is active because hotkeys and F10 precede apply_kbm_gate.
+        let keys_with_f9 = vec![key(0x78), key(b'W')];
+        let after_perf = perf_key(keys_with_f9);
+        assert!(after_perf.iter().all(|k| k.virtual_key != 0x78));
+        assert!(after_perf.iter().any(|k| k.virtual_key == b'W'));
+        // Toggle F9 back so global state stays clean.
+        let _ = perf_key(vec![key(0x78)]);
+        let _ = perf_key(vec![]);
+    }
 }

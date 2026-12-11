@@ -1,5 +1,10 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
-import type { RuntimeLaunchRequest, RuntimeLaunchResult, RuntimeProcessStatus } from '../contracts/launch';
+import type {
+  InputModeValue,
+  RuntimeLaunchRequest,
+  RuntimeLaunchResult,
+  RuntimeProcessStatus,
+} from '../contracts/launch';
 import {
   unwrapStallEnvelope,
   unwrapTelemetryEnvelope,
@@ -160,6 +165,30 @@ export async function clearDerivedShaderCache(dirs: ClearCacheDirs = {}): Promis
   } catch (err) {
     return `Cache clear refused: ${String(err)}`;
   }
+}
+
+/** What `read_input_mode` / `write_input_mode` return (Rust `InputModeState`). */
+export interface InputModeState {
+  mode: string;
+  keymap_path: string;
+  read_only: boolean;
+  error: string | null;
+}
+
+/** Reads the active Input Mode from the per-user Keymap (or player-set LARP_MNK_BINDINGS). */
+export async function readInputMode(): Promise<InputModeState | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputModeState>('read_input_mode');
+  } catch {
+    return null;
+  }
+}
+
+/** Writes `mode` (`auto` | `controller` | `kbm`) into the per-user Keymap via the locked atomic writer. */
+export async function writeInputMode(mode: InputModeValue): Promise<InputModeState | null> {
+  if (!isTauriDesktop()) return null;
+  return await window.__TAURI_INTERNALS__!.invoke<InputModeState>('write_input_mode', { mode });
 }
 
 /** Saves the profile to `<state folder>/profiles/<id>.json`; returns that path, or null on failure. */

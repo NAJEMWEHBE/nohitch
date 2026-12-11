@@ -11,9 +11,14 @@
 //! rests while it is open.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+pub(crate) use larp_keymap::{AimSettings, InputMode, PromptProfile, SprintMode};
+use larp_keymap::{WHEEL_DOWN_VK, WHEEL_UP_VK};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
@@ -73,30 +78,13 @@ pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
     true
 }
 
-const BUTTONS: &[(&str, u32)] = &[
-    ("A", A),
-    ("B", B),
-    ("X", X),
-    ("Y", Y),
-    ("LB", LEFT_SHOULDER),
-    ("RB", RIGHT_SHOULDER),
-    ("LS", LEFT_STICK),
-    ("RS", RIGHT_STICK),
-    ("Menu", MENU),
-    ("View", VIEW),
-    ("DpadUp", UP),
-    ("DpadDown", DOWN),
-    ("DpadLeft", LEFT),
-    ("DpadRight", RIGHT),
+/// Button bit order matching `larp_keymap::BUTTON_NAMES`.
+const BUTTON_BITS: [u32; 14] = [
+    A, B, X, Y, LEFT_SHOULDER, RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK, MENU, VIEW, UP, DOWN, LEFT, RIGHT,
 ];
-/// The triggers, the left stick's four ways and the right stick's (look,
-/// beside the mouse).
-const AXES: [&str; 10] =
-    ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp", "LookLeft", "LookRight", "LookDown", "LookUp"];
-
-/// The wheel as two pseudo virtual keys (0x0E and 0x0F are unassigned).
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
+/// The wheel as two pseudo virtual keys (`0x0E` and `0x0F`, shared with `larp_keymap`).
+const WHEEL_UP: u8 = WHEEL_UP_VK;
+const WHEEL_DOWN: u8 = WHEEL_DOWN_VK;
 /// One notch, as `WM_MOUSEWHEEL` counts.
 const WHEEL_DELTA: i32 = 120;
 /// A notch presses its key this long, then lets go this long.
@@ -160,28 +148,10 @@ fn wheel() -> MutexGuard<'static, Wheel> {
 }
 
 /// A `WM_MOUSEWHEEL` delta from the window procedure: counted while mouse
-/// and keyboard is on, the window has the focus and F10 is closed.
+/// and keyboard is on and allowed by Input Mode, the window has focus, and F10 is closed.
 pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
-    if enabled() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
+    if kbm_allowed() && !MENU_OPEN.load(Relaxed) && unsafe { wm::GetForegroundWindow() } == hwnd {
         wheel().scroll(delta);
-    }
-}
-
-/// The native look's settings (`crate::mouselook`): `NativeAim` (1, or 0
-/// for the right stick only), `AimSensitivity` (radians per mouse count,
-/// unset: 0.0015), `InvertY` (0 or 1) and `MenuMouse` (1, or 0 for the
-/// pad's way on menus and the map).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AimSettings {
-    pub native: bool,
-    pub sensitivity: Option<f32>,
-    pub invert_y: bool,
-    pub menus: bool,
-}
-
-impl Default for AimSettings {
-    fn default() -> Self {
-        Self { native: true, sensitivity: None, invert_y: false, menus: true }
     }
 }
 
@@ -190,15 +160,7 @@ pub(crate) fn aim_settings() -> Option<AimSettings> {
     config().map(|b| b.aim)
 }
 
-fn flag(input: &str) -> Option<bool> {
-    match input.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-struct Bindings {
+pub(super) struct Bindings {
     buttons: Vec<(u8, u32)>,
     axes: [Vec<u8>; 10],
     sensitivity: f32,
@@ -206,126 +168,132 @@ struct Bindings {
     sprint: Vec<u8>,
     sprint_mode: SprintMode,
     aim: AimSettings,
-}
-
-fn key(name: &str) -> Option<u8> {
-    let name = name.trim().to_ascii_uppercase();
-    if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
-        return Some(name.as_bytes()[0]);
-    }
-    if let Some(hex) = name.strip_prefix("0X") {
-        return u8::from_str_radix(hex, 16).ok().filter(|v| *v > 0 && *v < 255);
-    }
-    Some(match name.as_str() {
-        "MOUSE1" => 1,
-        "MOUSE2" => 2,
-        "MOUSE3" => 4,
-        "MOUSE4" => 5,
-        "MOUSE5" => 6,
-        "WHEELUP" => WHEEL_UP,
-        "WHEELDOWN" => WHEEL_DOWN,
-        "BACKSPACE" => 8,
-        "TAB" => 9,
-        "ENTER" => 13,
-        "SHIFT" => 16,
-        "CTRL" => 17,
-        "ALT" => 18,
-        "ESC" => 27,
-        "SPACE" => 32,
-        "LEFT" => 37,
-        "UP" => 38,
-        "RIGHT" => 39,
-        "DOWN" => 40,
-        _ => return None,
-    })
+    input_mode: InputMode,
+    prompt_profile: PromptProfile,
+    profile_indicator: bool,
 }
 
 fn parse(file: &str) -> Result<Bindings, String> {
-    let mut b = Bindings { buttons: Vec::new(), axes: Default::default(), sensitivity: 0.045, sprint: Vec::new(), sprint_mode: SprintMode::default(), aim: AimSettings::default() };
-    // A byte-order mark (Notepad's "UTF-8 with BOM") is not part of the first line.
-    let file = file.strip_prefix('\u{feff}').unwrap_or(file);
-    for (i, line) in file.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let err = || format!("line {}: {}", i + 1, line);
-        let (out, input) = line.split_once('=').ok_or_else(err)?;
-        let out = out.trim();
-        if out.eq_ignore_ascii_case("Sensitivity") {
-            b.sensitivity =
-                input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?;
-            continue;
-        }
-        if out.eq_ignore_ascii_case("AimSensitivity") {
-            b.aim.sensitivity = Some(
-                input.trim().parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0).ok_or_else(err)?,
-            );
-            continue;
-        }
-        if out.eq_ignore_ascii_case("NativeAim") {
-            b.aim.native = flag(input).ok_or_else(err)?;
-            continue;
-        }
-        if out.eq_ignore_ascii_case("MenuMouse") {
-            b.aim.menus = flag(input).ok_or_else(err)?;
-            continue;
-        }
-        if out.eq_ignore_ascii_case("SprintMode") {
-            b.sprint_mode = SprintMode::parse(input).ok_or_else(err)?;
-            continue;
-        }
-        if out.eq_ignore_ascii_case("InvertY") {
-            b.aim.invert_y = flag(input).ok_or_else(err)?;
-            continue;
-        }
-        let keys = input.split(',').map(|k| key(k).ok_or_else(err)).collect::<Result<Vec<_>, _>>()?;
-        if out.eq_ignore_ascii_case("Sprint") {
-            b.sprint.extend(keys);
-        } else if let Some((_, bit)) = BUTTONS.iter().find(|(name, _)| name.eq_ignore_ascii_case(out)) {
-            b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
-        } else {
-            let index = AXES.iter().position(|s| s.eq_ignore_ascii_case(out)).ok_or_else(err)?;
-            b.axes[index].extend(keys);
-        }
+    let km = larp_keymap::parse_keymap(file).map_err(|e| e.to_string())?;
+    let mut buttons = Vec::new();
+    for (keys, bit) in km.buttons.into_iter().zip(BUTTON_BITS) {
+        buttons.extend(keys.into_iter().map(|vk| (vk, bit)));
     }
-    Ok(b)
+    Ok(Bindings {
+        buttons,
+        axes: km.axes,
+        sensitivity: km.sensitivity,
+        sprint: km.sprint,
+        sprint_mode: km.sprint_mode,
+        aim: km.aim,
+        input_mode: km.input_mode,
+        prompt_profile: km.prompt_profile,
+        profile_indicator: km.profile_indicator,
+    })
 }
 
-/// The bindings, read once (`LARP_MNK_BINDINGS`); `None`: off.
-fn config() -> Option<&'static Bindings> {
-    static CONFIG: OnceLock<Option<Bindings>> = OnceLock::new();
-    CONFIG
+/// Global live-reloading Keymap store (`LARP_MNK_BINDINGS`, else `%LOCALAPPDATA%\NoHitch\bindings.ini`).
+fn global_store() -> Option<&'static Arc<KeymapStore>> {
+    static STORE: OnceLock<Option<Arc<KeymapStore>>> = OnceLock::new();
+    STORE
         .get_or_init(|| {
-            let file = std::env::var_os("LARP_MNK_BINDINGS")?;
-            match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|s| parse(&s)) {
-                Ok(b) => {
-                    tracing::info!(
-                        file = %std::path::Path::new(&file).display(),
-                        buttons = b.buttons.len(),
-                        sensitivity = b.sensitivity,
-                        sprint = ?b.sprint_mode,
-                        "mouse and keyboard: on, as bindings.ini binds them"
-                    );
-                    Some(b)
+            let source = resolve_keymap_source(
+                std::env::var_os(larp_keymap::BINDINGS_ENV_VAR),
+                larp_keymap::state_dir_from_env(),
+            )?;
+            let path = source.path().to_path_buf();
+            let store = Arc::new(KeymapStore::new(path.clone()));
+            match store.reload_now() {
+                ReloadStatus::Loaded => {
+                    if let Some(b) = store.snapshot() {
+                        tracing::info!(
+                            file = %path.display(),
+                            buttons = b.buttons.len(),
+                            sensitivity = b.sensitivity,
+                            sprint = ?b.sprint_mode,
+                            input_mode = b.input_mode.as_str(),
+                            "mouse and keyboard: on, as bindings.ini binds them"
+                        );
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("mouse and keyboard: off, bindings.ini does not read: {e}");
-                    None
+                ReloadStatus::NotFound => {
+                    tracing::debug!(
+                        file = %path.display(),
+                        "mouse and keyboard: off at boot (bindings.ini not present yet; watching for it)"
+                    );
+                }
+                ReloadStatus::ParseFailed(e) => {
+                    tracing::warn!(
+                        file = %path.display(),
+                        "mouse and keyboard: off, bindings.ini does not read: {e}"
+                    );
+                }
+                ReloadStatus::TransientError => {
+                    tracing::warn!(
+                        file = %path.display(),
+                        "mouse and keyboard: off at boot, bindings.ini temporarily locked; watching for reload"
+                    );
                 }
             }
+            let stop = Arc::new(AtomicBool::new(false));
+            let _ = store.spawn_watcher(stop);
+            Some(store)
         })
         .as_ref()
 }
 
-pub(crate) fn enabled() -> bool {
-    config().is_some()
+/// Current snapshot of the active Keymap (`None` while off).
+fn config() -> Option<Arc<Bindings>> {
+    global_store()?.snapshot()
 }
 
-/// The cursor is hidden: mouse and keyboard on, F10 closed, the cursor held
+/// Current Input Mode (`auto`, `controller`, or `kbm`), read from an atomic with no locks.
+pub(crate) fn input_mode() -> InputMode {
+    global_store().map_or(InputMode::Auto, |s| s.input_mode())
+}
+
+/// Current Prompt Profile (`auto`, `playstation`, `xbox`, or `pc`), read from an atomic.
+#[allow(dead_code)] // Consumed by Tickets 03 and 07.
+pub(crate) fn prompt_profile() -> PromptProfile {
+    global_store().map_or(PromptProfile::Auto, |s| s.prompt_profile())
+}
+
+/// Whether the bottom-right Prompt Profile switch notice is enabled.
+#[allow(dead_code)] // Consumed by Ticket 07.
+pub(crate) fn profile_indicator() -> bool {
+    global_store().map_or(true, |s| s.profile_indicator())
+}
+
+pub(crate) fn enabled() -> bool {
+    global_store().is_some_and(|s| s.enabled())
+}
+
+/// True when a Keymap is loaded AND the active Input Mode permits keyboard & mouse.
+/// Shared atomic hook for `mouselook` and `menumouse` (Ticket 02).
+pub(crate) fn kbm_allowed() -> bool {
+    enabled() && input_mode() != InputMode::Controller
+}
+
+/// Releases mouse look capture and clears buffered mouse/wheel state (used when
+/// switching into `Controller Only` mode so the cursor is never left trapped).
+pub(super) fn release_mouse_capture() {
+    if crate::mouselook::captured() {
+        // SAFETY: plain Win32 query.
+        let hwnd = unsafe { wm::GetForegroundWindow() };
+        crate::mouselook::set_captured(hwnd, false);
+    }
+    let mut m = mouse();
+    if m.centered || m.stick != [0.0; 2] || m.velocity != [0.0; 2] {
+        *m = Mouse::default();
+    }
+    forget_buttons();
+    *wheel() = Wheel::default();
+}
+
+/// The cursor is hidden: mouse and keyboard allowed, F10 closed, the cursor held
 /// at the window's centre for the look.
 pub(crate) fn hides_cursor() -> bool {
-    enabled() && !MENU_OPEN.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
+    kbm_allowed() && !MENU_OPEN.load(Relaxed) && (crate::mouselook::captured() || mouse().centered)
 }
 
 #[derive(Default)]
@@ -518,31 +486,6 @@ const SPRINT_CLICK: Duration = Duration::from_millis(120);
 const SPRINT_TAP_ON: Duration = Duration::from_millis(70);
 const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
 
-/// How the pad sprints (`SprintMode` in bindings.ini).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SprintMode {
-    /// The left stick clicked once as the player starts moving.
-    #[default]
-    Click,
-    /// The left stick held in while moving.
-    HoldLs,
-    TapA,
-    /// A held while moving.
-    HoldA,
-}
-
-impl SprintMode {
-    fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "click" => Self::Click,
-            "hold" | "holdls" => Self::HoldLs,
-            "tap" | "tapa" => Self::TapA,
-            "holda" => Self::HoldA,
-            _ => return None,
-        })
-    }
-}
-
 /// Sprint as the pad does it, while the player moves with a sprint key held
 /// (never standing still, where the stick's click is another action).
 #[derive(Default)]
@@ -593,7 +536,7 @@ static SWALLOWED: AtomicU32 = AtomicU32::new(0);
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
-    if !enabled() {
+    if !kbm_allowed() {
         return None;
     }
     crate::mouselook::window_message(hwnd, message, lparam);
@@ -628,12 +571,284 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     None
 }
 
+/// Where the active Keymap path came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeymapSource {
+    /// Player-set `LARP_MNK_BINDINGS` (read-only to F10 and the Control Deck).
+    Override(PathBuf),
+    /// Per-user state-folder `bindings.ini` (`%LOCALAPPDATA%\NoHitch\bindings.ini`).
+    DefaultUser(PathBuf),
+}
+
+impl KeymapSource {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Override(p) | Self::DefaultUser(p) => p,
+        }
+    }
+}
+
+/// Resolves the Keymap path: `LARP_MNK_BINDINGS` if non-empty, else `<state_dir>/bindings.ini`.
+pub(crate) fn resolve_keymap_source(
+    env_override: Option<OsString>,
+    state_dir: Option<PathBuf>,
+) -> Option<KeymapSource> {
+    if let Some(val) = env_override.filter(|v| !v.is_empty()) {
+        return Some(KeymapSource::Override(PathBuf::from(val)));
+    }
+    state_dir.map(|dir| KeymapSource::DefaultUser(larp_keymap::default_keymap_path(&dir)))
+}
+
+/// Outcome of one Keymap reload attempt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReloadStatus {
+    Loaded,
+    NotFound,
+    ParseFailed(String),
+    TransientError,
+}
+
+enum ReadOutcome {
+    Ok(Vec<u8>, String),
+    NotFound,
+    InvalidUtf8(String),
+    TransientError(std::io::Error),
+}
+
+fn is_transient_io(err: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    ) || matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    )
+}
+
+fn read_with_retry(path: &Path) -> ReadOutcome {
+    for attempt in 0..8 {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                return match String::from_utf8(bytes.clone()) {
+                    Ok(text) => ReadOutcome::Ok(bytes, text),
+                    Err(e) => ReadOutcome::InvalidUtf8(format!("invalid UTF-8: {e}")),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ReadOutcome::NotFound,
+            Err(e) if is_transient_io(&e) && attempt < 7 => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return ReadOutcome::TransientError(e),
+        }
+    }
+    unreachable!()
+}
+
+/// Hot-reloadable store for a single Keymap file path.
+pub(crate) struct KeymapStore {
+    path: PathBuf,
+    snapshot: RwLock<Option<Arc<Bindings>>>,
+    input_mode: AtomicU8,
+    prompt_profile: AtomicU8,
+    profile_indicator: AtomicBool,
+    loaded: AtomicBool,
+    last_bytes: Mutex<Option<Vec<u8>>>,
+}
+
+impl KeymapStore {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            snapshot: RwLock::new(None),
+            input_mode: AtomicU8::new(InputMode::Auto.to_u8()),
+            prompt_profile: AtomicU8::new(PromptProfile::Auto.to_u8()),
+            profile_indicator: AtomicBool::new(true),
+            loaded: AtomicBool::new(false),
+            last_bytes: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn reload_now(&self) -> ReloadStatus {
+        match read_with_retry(&self.path) {
+            ReadOutcome::Ok(bytes, text) => match parse(&text) {
+                Ok(b) => {
+                    self.input_mode.store(b.input_mode.to_u8(), Relaxed);
+                    self.prompt_profile.store(b.prompt_profile.to_u8(), Relaxed);
+                    self.profile_indicator.store(b.profile_indicator, Relaxed);
+                    let next = Arc::new(b);
+                    *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                    self.loaded.store(true, Relaxed);
+                    *self.last_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    ReloadStatus::Loaded
+                }
+                Err(msg) => {
+                    tracing::warn!(
+                        file = %self.path.display(),
+                        "bindings.ini reload failed ({msg}); keeping previous layout"
+                    );
+                    *self.last_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+                    ReloadStatus::ParseFailed(msg)
+                }
+            },
+            ReadOutcome::InvalidUtf8(msg) => {
+                tracing::warn!(
+                    file = %self.path.display(),
+                    "bindings.ini reload failed ({msg}); keeping previous layout"
+                );
+                ReloadStatus::ParseFailed(msg)
+            }
+            ReadOutcome::NotFound => ReloadStatus::NotFound,
+            ReadOutcome::TransientError(e) => {
+                tracing::warn!(
+                    file = %self.path.display(),
+                    "bindings.ini transient read error ({e}); keeping previous layout"
+                );
+                ReloadStatus::TransientError
+            }
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> Option<Arc<Bindings>> {
+        self.snapshot.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn input_mode(&self) -> InputMode {
+        InputMode::from_u8(self.input_mode.load(Relaxed))
+    }
+
+    pub(crate) fn prompt_profile(&self) -> PromptProfile {
+        PromptProfile::from_u8(self.prompt_profile.load(Relaxed))
+    }
+
+    pub(crate) fn profile_indicator(&self) -> bool {
+        self.profile_indicator.load(Relaxed)
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.loaded.load(Relaxed)
+    }
+
+    fn reload_if_changed(&self) {
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return;
+        };
+        let unchanged = self
+            .last_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|prev| prev == &bytes);
+        if !unchanged {
+            let _ = self.reload_now();
+        }
+    }
+
+    pub(crate) fn spawn_watcher(self: &Arc<Self>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        let store = Arc::clone(self);
+        std::thread::spawn(move || {
+            larp_tracy::thread_name("gameinput: keymap");
+            watch_loop(&store, &stop);
+        })
+    }
+}
+
+fn watch_loop(store: &KeymapStore, stop: &AtomicBool) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let parent = store.path.parent().map(Path::to_path_buf);
+    let mut handle = INVALID_HANDLE_VALUE;
+
+    while !stop.load(Relaxed) {
+        if handle == INVALID_HANDLE_VALUE
+            && let Some(ref dir) = parent
+            && dir.is_dir()
+        {
+            let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: valid NUL-terminated UTF-16 directory path.
+            handle = unsafe {
+                FindFirstChangeNotificationW(
+                    wide.as_ptr(),
+                    0,
+                    FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FILE_NOTIFY_CHANGE_LAST_WRITE
+                        | FILE_NOTIFY_CHANGE_SIZE,
+                )
+            };
+        }
+
+        if handle != INVALID_HANDLE_VALUE {
+            // SAFETY: `handle` is an open change notification handle.
+            let waited = unsafe { WaitForSingleObject(handle, 100) };
+            if waited == WAIT_OBJECT_0 {
+                store.reload_if_changed();
+                // SAFETY: `handle` is open; reset it to keep watching.
+                if unsafe { FindNextChangeNotification(handle) } == 0 {
+                    unsafe { FindCloseChangeNotification(handle) };
+                    handle = INVALID_HANDLE_VALUE;
+                }
+            } else {
+                // Coalesced or pre-watch writes are caught here without polling hot paths.
+                store.reload_if_changed();
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+            store.reload_if_changed();
+        }
+    }
+
+    if handle != INVALID_HANDLE_VALUE {
+        // SAFETY: `handle` is owned by this loop and closed once on exit.
+        unsafe { FindCloseChangeNotification(handle) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::atomic::AtomicU64;
 
     /// The layout the release ships next to the Runtime (`assets/bindings.ini`).
     const SHIPPED: &str = include_str!("../../../../../assets/bindings.ini");
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "nohitch-mnk-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn a_layout_saved_with_a_utf8_bom_reads() {
@@ -651,8 +866,8 @@ mod tests {
         let presses = |bit: u32| b.buttons.iter().filter(|(_, x)| *x == bit).map(|(k, _)| *k).collect::<Vec<_>>();
         assert!(presses(A).contains(&13), "Enter is A");
         assert!(presses(MENU).contains(&27), "Esc is Menu");
-        assert_eq!(b.axes[AXES.iter().position(|a| *a == "RT").unwrap()], vec![1], "left click fires");
-        assert_eq!(b.axes[AXES.iter().position(|a| *a == "MoveUp").unwrap()], vec![b'W']);
+        assert_eq!(b.axes[larp_keymap::AXIS_NAMES.iter().position(|a| *a == "RT").unwrap()], vec![1], "left click fires");
+        assert_eq!(b.axes[larp_keymap::AXIS_NAMES.iter().position(|a| *a == "MoveUp").unwrap()], vec![b'W']);
         assert_eq!(b.sprint, vec![16]);
     }
 
@@ -660,5 +875,136 @@ mod tests {
     fn a_bad_line_names_its_number() {
         let e = parse("A = Enter\nNotAButton = Q\n").err().unwrap();
         assert!(e.starts_with("line 2:"), "{e}");
+    }
+
+    #[test]
+    fn resolve_keymap_source_prefers_env_override_then_state_dir() {
+        assert_eq!(
+            resolve_keymap_source(Some(OsString::from(r"D:\mine.ini")), Some(PathBuf::from(r"C:\State"))),
+            Some(KeymapSource::Override(PathBuf::from(r"D:\mine.ini")))
+        );
+        assert_eq!(
+            resolve_keymap_source(Some(OsString::new()), Some(PathBuf::from(r"C:\State"))),
+            Some(KeymapSource::DefaultUser(PathBuf::from(r"C:\State").join("bindings.ini")))
+        );
+        assert_eq!(
+            resolve_keymap_source(None, Some(PathBuf::from(r"C:\State"))),
+            Some(KeymapSource::DefaultUser(PathBuf::from(r"C:\State").join("bindings.ini")))
+        );
+        assert_eq!(resolve_keymap_source(None, None), None);
+    }
+
+    #[test]
+    fn keymap_store_reloads_live_and_keeps_last_good_on_parse_error() {
+        let dir = TempDir::new("reload");
+        let path = dir.join("bindings.ini");
+        fs::write(&path, "InputMode = auto\nA = Enter\n").unwrap();
+
+        let store = Arc::new(KeymapStore::new(path.clone()));
+        assert_eq!(store.reload_now(), ReloadStatus::Loaded);
+        assert!(store.enabled());
+        assert_eq!(store.input_mode(), InputMode::Auto);
+        assert_eq!(store.snapshot().unwrap().buttons, vec![(13, A)]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = store.spawn_watcher(stop.clone());
+
+        // Atomic write via larp-keymap switches InputMode and A live.
+        larp_keymap::patch_file_locked(
+            &path,
+            &[
+                larp_keymap::Patch::Setting { key: "InputMode".into(), value: "controller".into() },
+                larp_keymap::Patch::ActionSlots { action: "A".into(), primary: Some("F".into()), secondary: None },
+            ],
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while store.input_mode() != InputMode::Controller && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(store.input_mode(), InputMode::Controller);
+        assert_eq!(store.snapshot().unwrap().buttons, vec![(b'F', A)]);
+
+        // Writing a broken file keeps the last good snapshot and names the bad line.
+        fs::write(&path, "A = F\nNotAValidKey = Z\n").unwrap();
+        match store.reload_now() {
+            ReloadStatus::ParseFailed(msg) => assert!(msg.starts_with("line 2:"), "{msg}"),
+            other => panic!("expected ParseFailed, got {other:?}"),
+        }
+        assert!(store.enabled());
+        assert_eq!(store.input_mode(), InputMode::Controller);
+        assert_eq!(store.snapshot().unwrap().buttons, vec![(b'F', A)]);
+
+        stop.store(true, Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn keymap_store_missing_at_boot_activates_when_good_file_appears() {
+        let dir = TempDir::new("boot-missing");
+        let path = dir.join("bindings.ini");
+
+        let store = Arc::new(KeymapStore::new(path.clone()));
+        assert_eq!(store.reload_now(), ReloadStatus::NotFound);
+        assert!(!store.enabled());
+        assert_eq!(store.input_mode(), InputMode::Auto);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = store.spawn_watcher(stop.clone());
+
+        fs::write(&path, "InputMode = kbm\nPromptProfile = playstation\nProfileIndicator = off\nA = Space\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !store.enabled() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(store.enabled());
+        assert_eq!(store.input_mode(), InputMode::Kbm);
+        assert_eq!(store.prompt_profile(), PromptProfile::PlayStation);
+        assert!(!store.profile_indicator());
+
+        stop.store(true, Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keymap_store_retries_sharing_violation_and_never_drops_kbm() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("sharing");
+        let path = dir.join("bindings.ini");
+        fs::write(&path, "InputMode = auto\nA = Enter\n").unwrap();
+
+        let store = KeymapStore::new(path.clone());
+        assert_eq!(store.reload_now(), ReloadStatus::Loaded);
+        assert!(store.enabled());
+
+        // Hold an exclusive lock (share_mode = 0) briefly, then release so retry succeeds.
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(35));
+            drop(locked);
+        });
+        assert_eq!(store.reload_now(), ReloadStatus::Loaded);
+        releaser.join().unwrap();
+
+        // Hold an exclusive lock longer than the retry window: reload returns TransientError
+        // and KB+M stays ON with the last good snapshot.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert_eq!(store.reload_now(), ReloadStatus::TransientError);
+        assert!(store.enabled(), "transient sharing violation must never turn KB+M off");
+        assert_eq!(store.snapshot().unwrap().buttons, vec![(13, A)]);
+        drop(held);
     }
 }
