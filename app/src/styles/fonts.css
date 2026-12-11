@@ -1,0 +1,17 @@
+/*
+ * Fonts bundled with the app, so the Control Deck runs fully offline (no font CDN).
+ *
+ * - Archivo (variable: width 62–125 %, weight 100–900), via @fontsource-variable/archivo.
+ *   Copyright 2020 The Archivo Project Authors (https://github.com/Omnibus-Type/Archivo).
+ *   SIL Open Font License, Version 1.1 (OFL-1.1).
+ * - Barlow Semi Condensed (300, 400, 600, 700), via @fontsource/barlow-semi-condensed.
+ *   Copyright 2017 The Barlow Project Authors (https://github.com/jpt/barlow).
+ *   SIL Open Font License, Version 1.1 (OFL-1.1).
+ *
+ * Full licence texts ship in each package's LICENSE file.
+ */
+@import '@fontsource-variable/archivo/wdth.css';
+@import '@fontsource/barlow-semi-condensed/300.css';
+@import '@fontsource/barlow-semi-condensed/400.css';
+@import '@fontsource/barlow-semi-condensed/600.css';
+@import '@fontsource/barlow-semi-condensed/700.css';
