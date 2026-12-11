@@ -227,7 +227,7 @@ export function recommendForHost(
 
   let upscalerReason: string;
   if (fallback) {
-    upscalerReason = `Upscaler: Native (off), because GPU detection failed (${failure}), so no vendor upscaler is used on hardware we cannot confirm.`;
+    upscalerReason = `Upscaler: Off (the title's own), because GPU detection failed (${failure}), so no vendor upscaler is used on hardware we cannot confirm.`;
   } else if (upscalerMode === 'dlss_sr' && t.arch === 'rtx-unknown') {
     upscalerReason = `Upscaler: DLSS Super Resolution, because ${gpuName} reports ray tracing tier ${T.dxrTierRtClass} or higher, which points to a GeForce RTX card although its generation is not in the name.`;
   } else if (upscalerMode === 'dlss_sr') {
@@ -244,7 +244,8 @@ export function recommendForHost(
   const minVram = T.upscalerQualityMinVramGb;
   let qualityReason: string;
   if (upscalerMode === 'native') {
-    qualityReason = `Upscaler quality: ${quality} (${scale}), because no upscaler is used.`;
+    // LARP_UPSCALER=off keeps the title's own upscaler, which sets its own render size.
+    qualityReason = `Upscaler quality: ${quality} (not sent), because the title's own upscaler is used and sets its own render size.`;
   } else if (quality !== t.baseUpscalerQuality) {
     const kept = quality === 'Native AA' ? ', with the upscaler kept on for anti-aliasing' : '';
     const step = t.bias === 'quality' ? 'sharper' : 'lighter';
@@ -257,9 +258,10 @@ export function recommendForHost(
 
   const multiplier = T.frameGenMultiplier;
   const minBase = T.frameGenMinBaseFps;
+  // VSync and VRR tearing have no Runtime setting: the Deck sends nothing for them.
   const presentText = presentMode === 'tearing_vrr'
-    ? 'frames are presented with VRR and tearing allowed'
-    : 'frames are locked to vsync';
+    ? 'the VRR tearing choice is not sent to the Runtime, which has no setting for it yet'
+    : 'the vsync choice is not sent to the Runtime, which has no setting for it yet';
   let frameGenWhy: string;
   switch (t.frameGenBlock) {
     case null:

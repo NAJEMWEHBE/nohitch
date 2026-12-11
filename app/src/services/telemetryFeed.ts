@@ -313,14 +313,15 @@ export function evaluatePreflightChecks(
     {
       id: 'clean-paths',
       label: 'Cache & Save Isolation',
-      status: hostProbe && !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
+      // Without a host probe nothing was checked, so this cannot pass.
+      status: !hostProbe ? 'check' : !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
       detail: hostProbe
         ? hostProbe.cache_save_isolated
           ? 'Shader cache and save folders are separate, so clearing the cache cannot touch saves.'
           : `Shader cache and save folders are not safely apart, so the cache will not be cleared${
               hostProbe.cache_save_isolation_reason ? ` (${hostProbe.cache_save_isolation_reason})` : ''
             }.`
-        : 'Derived cache separated from persistent saves and outside source tree.',
+        : 'Not checked: run Preflight in the desktop app to check that the shader cache and save folders are apart.',
       action:
         hostProbe && !hostProbe.cache_save_isolated
           ? 'Keep the shader cache and save folders apart'
