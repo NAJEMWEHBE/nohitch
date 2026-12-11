@@ -226,7 +226,7 @@
         </div>
 
         <div class="metric-strip" aria-label="Core telemetry metrics">
-          <div class="metric-card accent"><div class="metric-value amber tabular">85</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">Slot numbers from named macros</div></div>
+          <div class="metric-card accent"><div class="metric-value amber tabular">85</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">.hlsl files in shaders/replace, counted by tools/cross-vendor-audit.mjs</div></div>
           <div class="metric-card"><div class="metric-value tabular">3 Vendors</div><div class="metric-label">Descriptor Heap Layouts</div><div class="metric-note">AMD &amp; Intel untested on hardware</div></div>
           <div class="metric-card"><div class="metric-value tabular">0 Games</div><div class="metric-label">Tested So Far</div><div class="metric-note">Hardware reports welcome</div></div>
           <div class="metric-card"><div class="metric-value tabular">0 DRM</div><div class="metric-label">Clean-Room GPL-3.0</div><div class="metric-note">No telemetry upload</div></div>
@@ -657,28 +657,32 @@
       }
 
       function copyText(text, btn) {
-        function markCopied() {
+        function showLabel(label, copied, ms) {
           const orig = btn.dataset.origLabel || btn.textContent;
           btn.dataset.origLabel = orig;
-          btn.textContent = 'Copied';
-          btn.classList.add('btn-copied');
+          btn.textContent = label;
+          if (copied) btn.classList.add('btn-copied');
           clearTimeout(btn._copyTimer);
-          btn._copyTimer = setTimeout(function () { btn.textContent = orig; btn.classList.remove('btn-copied'); }, 1500);
+          btn._copyTimer = setTimeout(function () { btn.textContent = orig; btn.classList.remove('btn-copied'); }, ms);
         }
+        function markCopied() { showLabel('Copied', true, 1500); }
+        function markFailed() { showLabel('Copy failed: select the text and press Ctrl+C', false, 4000); }
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(markCopied).catch(function () { fallbackCopy(text, markCopied); });
+          navigator.clipboard.writeText(text).then(markCopied).catch(function () { fallbackCopy(text, markCopied, markFailed); });
         } else {
-          fallbackCopy(text, markCopied);
+          fallbackCopy(text, markCopied, markFailed);
         }
       }
 
-      function fallbackCopy(text, onDone) {
+      function fallbackCopy(text, onDone, onFail) {
         const ta = document.createElement('textarea');
         ta.value = text; ta.setAttribute('readonly', '');
         ta.style.position = 'fixed'; ta.style.opacity = '0';
         document.body.appendChild(ta); ta.select();
-        try { document.execCommand('copy'); } catch (e) {}
-        document.body.removeChild(ta); onDone();
+        let copied = false;
+        try { copied = document.execCommand('copy') === true; } catch (e) { copied = false; }
+        document.body.removeChild(ta);
+        if (copied) onDone(); else onFail();
       }
 
       document.querySelectorAll('[data-group="gpu"], [data-group="vram"], [data-group="ram"], [data-group="hz"]').forEach(function (group) {
