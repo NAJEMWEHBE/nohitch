@@ -85,6 +85,52 @@ fn the_scale_by_the_output_and_its_whole_pixels() {
     assert_eq!([100, 125, 150, 200].map(pixel_size), [2, 3, 3, 4]);
 }
 
+/// `auto` sizes by the lines the player sees (the window's client area),
+/// not by the swap chain's: a 4K picture shown in a 1440-line window is
+/// drawn at 150, not 200. Every row: the picture's height, the height it is
+/// shown at, the old auto size, the new one.
+const AUTO_TABLE: [(u32, u32, u32, u32); 14] = [
+    // Shown at the picture's own size: as before.
+    (720, 720, 100, 100),
+    (1080, 1080, 100, 100),
+    (1440, 1440, 150, 150),
+    (1600, 1600, 150, 150),
+    (1800, 1800, 200, 200),
+    (2160, 2160, 200, 200),
+    // Shrunk into the window: by the lines seen, a font pixel at least a
+    // pixel and a half on the screen.
+    (2160, 1440, 200, 150),
+    (2160, 1600, 200, 150),
+    (2160, 1080, 200, 150),
+    (1440, 1080, 150, 100),
+    (2160, 720, 200, 200),
+    // Stretched into a larger window: the picture's lines, as before (the
+    // stretch already makes the panel larger on the screen).
+    (1080, 1440, 100, 100),
+    (1080, 2160, 100, 100),
+    (1440, 2160, 150, 150),
+];
+
+#[test]
+fn auto_sizes_by_the_height_the_player_sees() {
+    // A 4K picture in a 1440p window: a 3840x2160 swap chain in a 2560x1440 one.
+    assert_eq!(auto_scale(2160, 1440), 150);
+    for (buffer, seen, old, new) in AUTO_TABLE {
+        assert_eq!(default_scale(buffer), old, "the old auto for {buffer} lines");
+        assert_eq!(auto_scale(buffer, seen), new, "{buffer} lines shown at {seen}");
+        assert!(new <= old || seen < buffer, "{buffer} shown at {seen}: never larger than before unless shrunk");
+        // On the screen a font pixel is never under a pixel and a half,
+        // unless the size is already the largest.
+        let on_screen = pixel_size(new) as f32 * seen as f32 / buffer as f32;
+        assert!(on_screen >= 1.5 || new == 200, "{buffer} shown at {seen}: {on_screen} pixels on the screen");
+    }
+    // Unknown window (none yet): by the picture's lines, as before.
+    assert_eq!(auto_scale(2160, 0), 200);
+    assert_eq!(auto_scale(0, 0), 100);
+    // A fixed size is never auto's business: 100/125/150/200 keep their pixels.
+    assert_eq!(SCALES.map(pixel_size), [2, 3, 3, 4]);
+}
+
 #[test]
 fn the_keys_are_right_shift_f12_and_f11_unless_named() {
     let keys = Keys::default();
@@ -746,6 +792,371 @@ fn the_upscalers_sizes_are_written_with_the_times_sign() {
     assert_ne!(super::super::font::crisp('×', 2), super::super::font::crisp('?', 2), "the font draws ×, not the box");
 }
 
+// ---- Fitted panels ----
+
+/// A span's width in columns: a head row's first span is drawn at twice
+/// the size.
+fn span_width(row: &Row, n: usize) -> u16 {
+    let big = if row.band == Band::Head && n == 0 { 2 } else { 1 };
+    row.spans[n].text.chars().count() as u16 * big
+}
+
+/// Where a row's text ends, in columns (0 for a row with none).
+fn row_end(row: &Row) -> u16 {
+    (0..row.spans.len()).map(|n| row.spans[n].column + span_width(row, n)).max().unwrap_or(0)
+}
+
+/// The panel's width is its content's: its widest row reaches the right
+/// edge (a graph row needs [`GRAPH_COLUMNS`]), none goes past it, and no
+/// two spans of a row touch or overlap.
+fn assert_fitted(p: &Panel, what: &str) {
+    let widest = p.rows.iter().map(|r| if matches!(r.band, Band::Bars(_)) { GRAPH_COLUMNS } else { row_end(r) }).max();
+    assert_eq!(Some(p.columns), widest, "{what}: the panel is as wide as its widest row");
+    for row in &p.rows {
+        assert!(row_end(row) <= p.columns, "{what}: {row:?} is past the edge");
+        for n in 1..row.spans.len() {
+            assert!(
+                row.spans[n].column > row.spans[n - 1].column + span_width(row, n - 1),
+                "{what}: {row:?}: spans {} and {n} touch",
+                n - 1
+            );
+        }
+    }
+}
+
+fn fps_at(fps: Option<f32>) -> Figures {
+    Figures { fps, ..sample() }
+}
+
+/// The FPS level's panel hugs its number: one, two and three digits, with
+/// frame generation, and with the level's name showing.
+#[test]
+fn the_fps_panel_is_as_wide_as_its_number() {
+    let columns = |f: &Figures| {
+        let (p, graph) = panel(Level::Fps, Items::NONE, f).expect("a panel");
+        assert!(graph.is_none());
+        assert_fitted(&p, &format!("{f:?}"));
+        p.columns
+    };
+    // "00 fps": two big digits (four columns), a space, "fps".
+    assert_eq!(columns(&fps_at(Some(5.2))), 8, "one digit keeps the two-digit width");
+    assert_eq!(columns(&fps_at(Some(60.0))), 8);
+    assert_eq!(columns(&fps_at(Some(144.0))), 10);
+    assert_eq!(columns(&fps_at(None)), 8, "no rate yet");
+    // Frame generation: "117 fps" over "59 base ×2 FG", the wider of the two.
+    let generated = Figures { generation: Some(("DLSS", 117.4, 2)), ..sample() };
+    assert_eq!(columns(&generated), 13);
+    let generated = Figures { fps: Some(120.0), generation: Some(("DLSS", 240.0, 2)), ..sample() };
+    assert_eq!(columns(&generated), 14, "120 base ×2 FG");
+    // The level's name for a second: "FPS" is narrower than the number.
+    assert_eq!(columns(&Figures { flash: Some(Level::Fps), ..fps_at(Some(60.0)) }), 8);
+    assert_eq!(columns(&Figures { flash: Some(Level::Fps), ..fps_at(Some(144.0)) }), 10);
+    // In pixels: the margin on each side of the text's ink. Across, eight
+    // columns, not thirteen, less the two pixels before the big "6" and the
+    // one after the "s"; down, the digits' top to the "p"'s foot (32).
+    let (p, graph) = panel(Level::Fps, Items::NONE, &fps_at(Some(60.0))).expect("a panel");
+    let drawn = draw(&p, graph, 2);
+    assert_eq!((drawn.image.width, drawn.image.height), (8 + (8 * 12 - 2 - 1) + 8, 8 + 32 + 8));
+}
+
+/// Of a drawn panel, how far its ink (every pixel not the bare ground: the
+/// text, its outline, the graph's strip) is from each edge, in pixels:
+/// left, right, top, bottom.
+fn ink_margins(image: &Image) -> [u32; 4] {
+    let ground = texel(GROUND, GROUND_ALPHA);
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..image.height {
+        for x in 0..image.width {
+            if image.texels[(y * image.width + x) as usize] != ground {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    assert!(x0 < x1, "the panel has ink");
+    [x0, image.width - x1, y0, image.height - y1]
+}
+
+/// The FPS level's ground is the same distance from its drawn text on all
+/// four sides, within a pixel, at 100, 150 and 200: two and three digits, a
+/// leading "1", and frame generation's base row under the rate.
+#[test]
+fn the_fps_panels_margin_is_the_same_on_all_four_sides() {
+    let generated = |shown: f32, base: f32| Figures { fps: Some(base), generation: Some(("DLSS", shown, 2)), ..sample() };
+    let mut cases: Vec<(String, Figures)> =
+        [58.7, 60.0, 99.4, 100.0, 117.0, 144.0, 240.0, 999.0].iter().map(|&r| (format!("{r} fps"), fps_at(Some(r)))).collect();
+    for (shown, base) in [(117.4, 58.7), (198.0, 99.0), (200.0, 100.0), (240.0, 120.0)] {
+        cases.push((format!("{shown} from {base}"), generated(shown, base)));
+    }
+    for (k, scale) in [(2, 100), (3, 150), (4, 200)] {
+        for (what, f) in &cases {
+            let (p, graph) = panel(Level::Fps, Items::NONE, f).expect("a panel");
+            let m = ink_margins(&draw(&p, graph, k).image);
+            let (least, most) = (m.iter().min().unwrap(), m.iter().max().unwrap());
+            assert!(most - least <= 1, "{what} at {scale}: left, right, top, bottom {m:?}");
+        }
+    }
+}
+
+/// Where the widest row ends in a glyph whose ink stops short of its cell
+/// ("1", "l", ")"), the right margin is still measured from that ink, so it
+/// matches the other sides within a pixel.
+#[test]
+fn a_row_ending_in_a_narrow_glyph_keeps_the_right_margin() {
+    let custom = |items: &str| parse_level(&format!("custom:{items}")).expect("custom").custom;
+    let ends_in_one = Figures { cost: Some((0.05, Some(0.01))), ..sample() };
+    let cases = [("Custom cost", custom("cost")), ("Custom fps,cost", custom("fps,cost"))];
+    for (k, scale) in [(2, 100), (3, 150), (4, 200)] {
+        for (what, items) in &cases {
+            let (p, graph) = panel(Level::Custom, *items, &ends_in_one).expect("a panel");
+            let m = ink_margins(&draw(&p, graph, k).image);
+            let (least, most) = (m.iter().min().unwrap(), m.iter().max().unwrap());
+            assert!(most - least <= 1, "{what} at {scale}: left, right, top, bottom {m:?}");
+        }
+    }
+}
+
+/// Where the head row is an edge of a Simple, Detailed or Custom panel (its
+/// top, and its foot where it is the last row), its ink is as far from the
+/// edge as the other sides' is, within a pixel.
+#[test]
+fn the_head_row_keeps_the_panels_margin_where_it_is_an_edge() {
+    let quiet = Figures { shaders: None, stall: None, upscaler: None, cost: Some((0.04, None)), ..sample() };
+    let fast = Figures { fps: Some(144.0), frame_ms: Some(6.9), low: Some(127.0), target: 144.0, ..sample() };
+    let custom = |items: &str| parse_level(&format!("custom:{items}")).expect("custom").custom;
+    let cases = [
+        ("Simple", Level::Simple, Items::NONE, sample()),
+        ("Simple, quiet", Level::Simple, Items::NONE, quiet.clone()),
+        ("Simple, fast", Level::Simple, Items::NONE, fast.clone()),
+        ("Detailed", Level::Detailed, Items::NONE, sample()),
+        ("Detailed, fast", Level::Detailed, Items::NONE, fast),
+        ("Custom fps,gpu,vram,cost", Level::Custom, custom("fps,gpu,vram,cost"), sample()),
+        ("Custom fps", Level::Custom, custom("fps"), sample()),
+        ("Custom fps,frametime", Level::Custom, custom("fps,frametime"), quiet),
+    ];
+    for (k, scale) in [(2, 100), (3, 150), (4, 200)] {
+        for (what, level, items, f) in &cases {
+            let (p, graph) = panel(*level, *items, f).expect("a panel");
+            assert_eq!(p.rows[0].band, Band::Head, "{what}: the head row is the top");
+            let m = ink_margins(&draw(&p, graph, k).image);
+            let (least, most) = (m.iter().min().unwrap(), m.iter().max().unwrap());
+            assert!(most - least <= 1, "{what} at {scale}: left, right, top, bottom {m:?}");
+        }
+    }
+}
+
+/// A rate about 100 does not change the panel's width at every refresh:
+/// wider at once, narrower once the narrower width has fitted for two
+/// seconds in a row; the same for frame generation's base row about 100.
+#[test]
+fn the_panel_grows_at_once_and_narrows_after_two_seconds() {
+    let own = |f: &Figures| width(&panel(Level::Fps, Items::NONE, f).expect("a panel").0);
+    let generated = |base: f32| Figures { fps: Some(base), generation: Some(("FSR", 2.0 * base, 2)), ..sample() };
+    for (what, narrow, wide) in [
+        ("the rate", own(&fps_at(Some(99.0))), own(&fps_at(Some(100.0)))),
+        ("the base row", own(&generated(99.0)), own(&generated(100.0))),
+    ] {
+        assert!(wide > narrow, "{what}: {wide} is wider than {narrow}");
+        let t0 = Instant::now();
+        let at = |quarters: u32| t0 + Duration::from_millis(250) * quarters;
+        let mut held = Steady::default();
+        assert_eq!(held.width(Level::Fps, narrow, at(0)), narrow, "{what}: its own width at first");
+        assert_eq!(held.width(Level::Fps, wide, at(1)), wide, "{what}: wider at once");
+        // About 100 for five seconds, a refresh each quarter: never narrower.
+        for q in 2..22 {
+            let w = if q % 2 == 0 { narrow } else { wide };
+            assert_eq!(held.width(Level::Fps, w, at(q)), wide, "{what}: quarter {q}");
+        }
+        // Then 99 from quarter 22: held until two seconds have gone by.
+        for q in 22..30 {
+            assert_eq!(held.width(Level::Fps, narrow, at(q)), wide, "{what}: {} ms narrower", (q - 22) * 250);
+        }
+        assert_eq!(held.width(Level::Fps, narrow, at(30)), narrow, "{what}: narrower after two seconds");
+        assert_eq!(held.width(Level::Fps, wide, at(31)), wide, "{what}: and wider again at once");
+        // Another level starts from its own width.
+        assert_eq!(held.width(Level::Simple, narrow, at(32)), narrow, "{what}: another level");
+        held.forget();
+        assert_eq!(held.width(Level::Simple, narrow - 1, at(33)), narrow - 1, "{what}: forgotten");
+    }
+    // Held wider, the picture is as wide as the wider panel's and the text
+    // stands where it stood: the space is at the right.
+    let (p99, _) = panel(Level::Fps, Items::NONE, &fps_at(Some(99.0))).expect("a panel");
+    let (p100, _) = panel(Level::Fps, Items::NONE, &fps_at(Some(100.0))).expect("a panel");
+    for k in [2, 3, 4] {
+        let held = draw_at_least(&p99, None, k, width(&p100));
+        let own = draw(&p99, None, k);
+        assert_eq!(held.image.width, draw(&p100, None, k).image.width, "at {k}");
+        assert_eq!(held.image.height, own.image.height, "at {k}");
+        let (hm, om) = (ink_margins(&held.image), ink_margins(&own.image));
+        assert_eq!([hm[0], hm[2], hm[3]], [om[0], om[2], om[3]], "at {k}: left, top and bottom as they were");
+        assert!(hm[1] > om[1], "at {k}: the space at the right");
+    }
+}
+
+/// The rate's width moves only with its count of digits, and never below
+/// two: 59, 60 and 99 are drawn the same width, 100 one digit wider, and
+/// "fps" stands still from one digit to two.
+#[test]
+fn the_fps_panel_changes_width_only_with_a_digit() {
+    let laid = |fps: f32| panel(Level::Fps, Items::NONE, &fps_at(Some(fps))).expect("a panel").0;
+    let widths: Vec<u16> = [0.4, 7.0, 59.4, 60.0, 99.4, 100.0, 999.0, 1500.0].iter().map(|&r| laid(r).columns).collect();
+    assert_eq!(widths, [8, 8, 8, 8, 8, 10, 10, 10]);
+    let fps_column = |fps: f32| laid(fps).rows[0].spans[1].column;
+    assert_eq!(fps_column(7.0), fps_column(60.0));
+    // One digit: in the units' place, under where a second digit's would be.
+    assert_eq!(laid(7.0).rows[0].spans[0].column, 2);
+}
+
+/// Simple, Detailed and Custom keep their labels at the left and values at
+/// the right, but are no wider than their longest row.
+#[test]
+fn the_label_and_value_levels_are_no_wider_than_their_longest_row() {
+    let custom = parse_level("custom:fps,gpu,vram,cost").expect("custom").custom;
+    let quiet = Figures { shaders: None, stall: None, upscaler: None, cost: Some((0.04, None)), ..sample() };
+    let generated = Figures { generation: Some(("DLSS", 117.4, 2)), ..sample() };
+    let flash = Figures { flash: Some(Level::Detailed), ..sample() };
+    let fast = Figures { fps: Some(144.0), frame_ms: Some(6.9), low: Some(127.0), target: 144.0, ..sample() };
+    for (level, items, f) in [
+        (Level::Simple, Items::NONE, sample()),
+        (Level::Simple, Items::NONE, quiet.clone()),
+        (Level::Simple, Items::NONE, generated.clone()),
+        (Level::Simple, Items::NONE, fast.clone()),
+        (Level::Detailed, Items::NONE, sample()),
+        (Level::Detailed, Items::NONE, quiet.clone()),
+        (Level::Detailed, Items::NONE, generated.clone()),
+        (Level::Detailed, Items::NONE, flash.clone()),
+        (Level::Custom, custom, sample()),
+        (Level::Custom, Items::NONE.with(Item::Graph), sample()),
+    ] {
+        let (p, _) = panel(level, items, &f).expect("a panel");
+        let what = format!("{level:?} {f:?}");
+        assert_fitted(&p, &what);
+        // A value set at the right ends at the panel's edge: the label and
+        // value layout is kept.
+        for row in p.rows.iter().filter(|r| r.band == Band::Plain && r.spans.len() == 2) {
+            assert_eq!(row_end(row), p.columns, "{what}: {row:?}");
+        }
+    }
+    // The 1% low with three digits is one row in Simple, not two.
+    let (p, _) = panel(Level::Simple, Items::NONE, &fast).expect("a panel");
+    assert_eq!(p.columns, 21);
+    assert!(p.rows.iter().any(|r| r.spans.len() == 2 && r.spans[1].text == "127 fps · 10 s"), "{p:?}");
+    // The graph alone is drawn at the graph's width: its columns as a row of
+    // text's ink spans them (a pixel in from either side of the cells).
+    let (p, graph) = panel(Level::Custom, Items::NONE.with(Item::Graph), &sample()).expect("a panel");
+    assert_eq!(p.columns, GRAPH_COLUMNS);
+    let drawn = draw(&p, graph, 2);
+    assert_eq!(drawn.graph.map(|g| g.2), Some(u32::from(GRAPH_COLUMNS) * 12 - 2));
+}
+
+/// The level's name, a second after a change, never makes the panel wider
+/// than its rows need.
+#[test]
+fn the_level_name_does_not_widen_the_panel() {
+    for level in [Level::Fps, Level::Simple, Level::Detailed] {
+        let plain = panel(level, Items::NONE, &sample()).expect("a panel").0;
+        let flashed = panel(level, Items::NONE, &Figures { flash: Some(level), ..sample() }).expect("a panel").0;
+        assert_eq!(flashed.columns, plain.columns, "{level:?}");
+    }
+}
+
+/// The panels of the shared cases (`app/tests/fixtures/overlay-panel-cases.txt`),
+/// which the Control Deck's preview lays out the same way.
+#[test]
+fn the_deck_lays_out_the_same_panels() {
+    let Some(cases) = deck_file("app/tests/fixtures/overlay-panel-cases.txt") else { return };
+    let cases = panel_cases(&cases);
+    assert!(cases.len() >= 10, "the shared cases are read");
+    for (name, figures, expected) in cases {
+        let (level, items, f) = case_figures(&figures);
+        let (p, _) = panel(level, items, &f).unwrap_or_else(|| panic!("{name}: no panel"));
+        assert_eq!(laid_out(&p), expected, "{name}");
+    }
+}
+
+/// The cases: each its name, its figures' line and the panel's lines.
+fn panel_cases(text: &str) -> Vec<(String, String, Vec<String>)> {
+    let mut cases: Vec<(String, String, Vec<String>)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("case ") {
+            cases.push((name.to_owned(), String::new(), Vec::new()));
+            continue;
+        }
+        let case = cases.last_mut().expect("a line inside a case");
+        if case.1.is_empty() {
+            case.1 = line.to_owned();
+        } else {
+            case.2.push(line.to_owned());
+        }
+    }
+    cases
+}
+
+/// A case's figures line: the level, Custom's items and the figures.
+fn case_figures(line: &str) -> (Level, Items, Figures) {
+    let mut f = Figures { target: 60.0, ..Figures::default() };
+    let mut setting = Setting { level: Level::Fps, custom: Items::NONE };
+    for pair in line.split_whitespace() {
+        let (key, value) = pair.split_once('=').unwrap_or_else(|| panic!("`{pair}` is not key=value"));
+        let number = |v: &str| v.parse::<f32>().unwrap_or_else(|_| panic!("`{v}` is not a number"));
+        let parts: Vec<&str> = value.split('/').collect();
+        match key {
+            "level" => setting = parse_level(value).expect("a level"),
+            "fps" => f.fps = Some(number(value)),
+            "ms" => f.frame_ms = Some(number(value)),
+            "low" => f.low = Some(number(value)),
+            "target" => f.target = number(value),
+            "shaders" => f.shaders = Some((parts[0].parse().expect("left"), number(parts[1]))),
+            "gen" => {
+                let name: &'static str = Box::leak(parts[0].to_owned().into_boxed_str());
+                f.generation = Some((name, number(parts[1]), parts[2].parse().expect("multiple")));
+            }
+            "flash" => {
+                let levels = [Level::Fps, Level::Simple, Level::Detailed, Level::Custom];
+                f.flash = Some(*levels.iter().find(|l| l.name().eq_ignore_ascii_case(value)).expect("a level's name"));
+            }
+            other => panic!("`{other}` is not a figure"),
+        }
+    }
+    (setting.level, setting.custom, f)
+}
+
+/// A panel as the shared cases write it.
+fn laid_out(p: &Panel) -> Vec<String> {
+    let mut lines = vec![format!("columns {}", p.columns)];
+    for row in &p.rows {
+        let band = match row.band {
+            Band::Title => "title",
+            Band::Head => "head",
+            Band::Bars(_) => "graph",
+            _ => "plain",
+        };
+        let spans: Vec<String> = row.spans.iter().map(|s| format!(" [{}]{}", s.column, s.text)).collect();
+        lines.push(format!("{band}{}", spans.concat()));
+    }
+    lines
+}
+
+/// The Deck's preview lays its panels out with the Runtime's widths: the
+/// widest Simple and Detailed rows, the graph's width and the rate's least
+/// digits are the same numbers on both sides.
+#[test]
+fn the_deck_uses_the_runtimes_panel_widths() {
+    let Some(contract) = deck_file("app/src/contracts/overlay.ts") else { return };
+    let constant = |name: &str| -> u16 {
+        let at = contract.find(&format!("export const {name} = ")).unwrap_or_else(|| panic!("no {name} in overlay.ts"));
+        let rest = &contract[at..];
+        let value = rest.split('=').nth(1).and_then(|v| v.split(';').next()).expect("a value");
+        value.trim().parse().unwrap_or_else(|_| panic!("{name}: `{}` is not a number", value.trim()))
+    };
+    assert_eq!(constant("OVERLAY_SIMPLE_COLUMNS"), SIMPLE_COLUMNS);
+    assert_eq!(constant("OVERLAY_DETAILED_COLUMNS"), DETAILED_COLUMNS);
+    assert_eq!(constant("OVERLAY_GRAPH_COLUMNS"), GRAPH_COLUMNS);
+    assert_eq!(constant("OVERLAY_RATE_DIGITS"), RATE_DIGITS);
+}
+
 // ---- Reference pictures ----
 
 fn sample() -> Figures {
@@ -852,8 +1263,10 @@ fn the_drawer_draws_what_the_plain_drawing_does() {
     let mut drawer = Drawer::default();
     for (n, (level, custom, figures, k)) in steps.iter().enumerate() {
         let (p, graph) = panel(*level, *custom, figures).expect("a panel");
-        let fast = drawer.draw(&p, graph, *k);
-        let plain = draw_plainly(&p, graph, *k);
+        // Every third panel held wider than its own (a rate about 100).
+        let least = if n % 3 == 1 { width(&p) + 24 } else { 0 };
+        let fast = drawer.draw_at_least(&p, graph, *k, least);
+        let plain = draw_plainly_at_least(&p, graph, *k, least);
         assert_eq!(fast.graph, plain.graph, "step {n}: {level:?} at {k}");
         assert!(fast.image == plain.image, "step {n}: {level:?} at {k}: the pictures differ");
     }

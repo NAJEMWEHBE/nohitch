@@ -116,7 +116,7 @@ pub struct OverlayChoice {
     /// One of [`OVERLAY_POSITIONS`].
     #[serde(default)]
     pub position: Option<String>,
-    /// One of [`OVERLAY_SCALES`] (`auto`: the Runtime picks by output height).
+    /// One of [`OVERLAY_SCALES`] (`auto`: the Runtime picks by the height the game is shown at).
     #[serde(default)]
     pub scale: Option<String>,
 }
