@@ -536,7 +536,7 @@ impl HostHeap {
         // used-resource entry names) read a wild address. Every slot starts
         // null instead.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -555,13 +555,17 @@ impl HostHeap {
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
         const BLOCK: u32 = 1 << 16;
+        if total == 0 {
+            return Ok(());
+        }
+        let block_size = BLOCK.min(total);
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -574,14 +578,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -3258,6 +3262,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             };
             crate::sampler::apply(&mut desc);
             crate::edges::title_sampler(&mut desc);
+            crate::sampler::record_created(desc.Filter, false);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -3266,6 +3271,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let mut desc = crate::sampler::console(words);
             crate::sampler::apply(&mut desc);
             crate::edges::title_sampler(&mut desc);
+            crate::sampler::record_created(desc.Filter, false);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -3727,6 +3733,28 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// Number of initial descriptor slots to null-fill after heap allocation.
+/// Sampler heaps pre-fill out-of-range slots (`count..size`) with a linear
+/// fallback sampler, so null-filling stops at `count`.
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+#[cfg(test)]
+mod sampler_heap_tests {
+    use super::*;
+
+    #[test]
+    fn sampler_heap_null_fill_preserves_out_of_range_linear_fallback() {
+        assert_eq!(
+            null_fill_count(true, 128, 2048),
+            128,
+            "sampler heap null-fill must stop at title count so out-of-range linear fallbacks stay intact"
+        );
+        assert_eq!(null_fill_count(false, 128, 2048), 2048);
+    }
 }
 
 /// Resolves a shader-resource view format on a promoted typeless depth texture

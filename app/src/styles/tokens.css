@@ -53,3 +53,29 @@
     --kd-t-metric: 36px;
   }
 }
+
+/* Locale font stacks: keep Archivo Variable and Barlow Semi Condensed first so Latin numerals/units stay Pit-Wall. */
+:root:lang(ar) {
+  --kd-font-display: 'Archivo Variable', 'IBM Plex Sans Arabic', 'Segoe UI', sans-serif;
+  --kd-font-body: 'Barlow Semi Condensed', 'IBM Plex Sans Arabic', 'Segoe UI', sans-serif;
+}
+
+:root:lang(ru) {
+  --kd-font-display: 'Archivo Variable', 'IBM Plex Sans', 'Segoe UI', sans-serif;
+  --kd-font-body: 'Barlow Semi Condensed', 'IBM Plex Sans', 'Segoe UI', sans-serif;
+}
+
+:root:lang(ja) {
+  --kd-font-display: 'Archivo Variable', 'Yu Gothic UI', 'Meiryo', sans-serif;
+  --kd-font-body: 'Barlow Semi Condensed', 'Yu Gothic UI', 'Meiryo', sans-serif;
+}
+
+:root:lang(ko) {
+  --kd-font-display: 'Archivo Variable', 'Malgun Gothic', sans-serif;
+  --kd-font-body: 'Barlow Semi Condensed', 'Malgun Gothic', sans-serif;
+}
+
+:root:lang(zh-CN) {
+  --kd-font-display: 'Archivo Variable', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --kd-font-body: 'Barlow Semi Condensed', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+}
