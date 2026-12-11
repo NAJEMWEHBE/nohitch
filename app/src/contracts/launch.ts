@@ -313,15 +313,32 @@ export function describeCommit(f: CommitFields): CommitReadout {
     const barPercent = barWidthPercent(f.commit_used_mb, f.commit_budget_mb);
     return { value: `${gib(f.commit_used_mb)} GiB`, foot: `Cap ${gib(f.commit_budget_mb)} GiB`, barPercent, red: barPercent >= 88 };
   }
-  if (typeof f.commit_available_mb === 'number' && Number.isFinite(f.commit_available_mb)) {
+  if (typeof f.commit_available_mb === 'number' && Number.isFinite(f.commit_available_mb) && f.commit_available_mb > 0) {
     return { value: `${gib(f.commit_available_mb)} GiB free`, foot: 'Free commit memory reported by the Runtime', barPercent: 0, red: false };
   }
   return { value: 'Not reported', foot: 'The Runtime did not report commit memory', barPercent: 0, red: false };
 }
 
-export function describeRuntimeStatus(status: RuntimeProcessStatus | null): string {
+export interface RuntimeStatusDisplayOptions {
+  stoppedByUser?: boolean;
+}
+
+export function isRuntimeErrorStatus(
+  status: RuntimeProcessStatus | null,
+  opts: RuntimeStatusDisplayOptions = {}
+): boolean {
+  if (!status || status.running) return false;
+  if (opts.stoppedByUser) return false;
+  return status.exit_code !== 0;
+}
+
+export function describeRuntimeStatus(
+  status: RuntimeProcessStatus | null,
+  opts: RuntimeStatusDisplayOptions = {}
+): string {
   if (!status || status.pid === null) return 'Runtime not started.';
   if (status.running) return `Runtime running (process ${status.pid}).`;
+  if (opts.stoppedByUser) return 'Stopped by user.';
   const code = status.exit_code;
   const last = [...status.log_tail].reverse().find((l) => l.trim().length > 0);
   const lastText = last ? ` Last output: ${last.trim()}` : '';
@@ -329,4 +346,99 @@ export function describeRuntimeStatus(status: RuntimeProcessStatus | null): stri
   if (code === 0) return `Runtime ended (exit code 0).${lastText}`;
   const codeText = code === null ? 'no exit code' : `exit code ${code}`;
   return `Runtime stopped (${codeText}).${lastText}`;
+}
+
+export type PrimaryControlAction = 'launch' | 'stop-runtime' | 'resume-deck' | 'inspect-block' | 'none';
+
+export interface PrimaryControlsPlan {
+  canStop: boolean;
+  canResumeDeck: boolean;
+  topbarAction: PrimaryControlAction;
+  topbarLabel: string;
+  compactAction: PrimaryControlAction;
+  compactLabel: string;
+}
+
+/**
+ * Resolves exact button labels and actions for the topbar and Compact Play card so:
+ * - "Stop Runtime" always stops the running process (never just flips hidden-gaming -> standby)
+ * - "Resume Deck" is strictly separate from "Stop Runtime"
+ * - "Fix Preflight Block" navigates to Preflight Health and NEVER stops a running game.
+ */
+export function resolvePrimaryControls(input: {
+  launchState: 'standby' | 'launching' | 'hidden-gaming';
+  runtimeRunning: boolean;
+  preflightVerdict: 'READY' | 'CHECK' | 'BLOCKED';
+}): PrimaryControlsPlan {
+  const { launchState, runtimeRunning, preflightVerdict } = input;
+  const canStop = runtimeRunning && launchState !== 'launching';
+  const canResumeDeck = launchState === 'hidden-gaming';
+
+  let topbarAction: PrimaryControlAction;
+  let topbarLabel: string;
+  if (launchState === 'launching') {
+    topbarAction = 'none';
+    topbarLabel = 'Starting…';
+  } else if (launchState === 'hidden-gaming') {
+    topbarAction = 'resume-deck';
+    topbarLabel = 'Resume Deck';
+  } else if (runtimeRunning) {
+    topbarAction = 'stop-runtime';
+    topbarLabel = 'Stop Runtime';
+  } else if (preflightVerdict === 'BLOCKED') {
+    topbarAction = 'inspect-block';
+    topbarLabel = 'Inspect Block';
+  } else {
+    topbarAction = 'launch';
+    topbarLabel = 'Launch Runtime';
+  }
+
+  let compactAction: PrimaryControlAction;
+  let compactLabel: string;
+  if (preflightVerdict === 'BLOCKED') {
+    compactAction = 'inspect-block';
+    compactLabel = 'Fix Preflight Block';
+  } else if (launchState === 'launching') {
+    compactAction = 'none';
+    compactLabel = 'Starting…';
+  } else if (runtimeRunning) {
+    compactAction = 'stop-runtime';
+    compactLabel = 'Stop Runtime';
+  } else {
+    compactAction = 'launch';
+    compactLabel = 'Launch Runtime cleanly';
+  }
+
+  return { canStop, canResumeDeck, topbarAction, topbarLabel, compactAction, compactLabel };
+}
+
+/**
+ * Runs a user-initiated Runtime stop while setting the stopped-by-user guard synchronously
+ * BEFORE awaiting the stop IPC, so a concurrent 1 s status poll observing exit code 1 cannot
+ * flash a red crash banner while the stop is in flight. Clears the guard only if stop fails.
+ */
+export async function executeUserStop(opts: {
+  setStoppedByUser: (value: boolean) => void;
+  setLaunchError: (error: string | null) => void;
+  setRuntimeStatus: (status: RuntimeProcessStatus) => void;
+  setLaunchStateStandby: () => void;
+  stopRuntime: () => Promise<{ status: RuntimeProcessStatus | null; error: string | null }>;
+}): Promise<boolean> {
+  opts.setLaunchError(null);
+  opts.setStoppedByUser(true);
+  try {
+    const { status, error } = await opts.stopRuntime();
+    if (error) {
+      opts.setStoppedByUser(false);
+      opts.setLaunchError(`Could not stop Runtime: ${error}`);
+      return false;
+    }
+    if (status) opts.setRuntimeStatus(status);
+    opts.setLaunchStateStandby();
+    return true;
+  } catch (err) {
+    opts.setStoppedByUser(false);
+    opts.setLaunchError(`Could not stop Runtime: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
 }

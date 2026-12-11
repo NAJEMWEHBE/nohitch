@@ -2,7 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
-    // IrradianceCache_ShadowTrace_WithFar (wave32, 64-bit node test). Per thread a shadow
+    // The program (wave32, 64-bit node test). Per thread a shadow
     // ray from the probe's position towards the light (direction the negated constant
     // vector at +0x110 of the constant buffer, t max the constant at +0x44): a near query,
     // then, when it missed and the far distance is past the near one, a far query against
@@ -60,7 +60,7 @@
             },
         ],
     },
-    // CS_RaytraceShadows_Mixed (wave32, 64-bit node test). Per thread a shadow ray from the
+    // The program (wave32, 64-bit node test). Per thread a shadow ray from the
     // pixel's position, moved along its normal by a distance h the pixel's record holds,
     // towards the light (direction the negated constant vector at +0x110 of the constant
     // buffer at table +0, the same in every lane; t max a root constant; t min a hundredth
@@ -147,7 +147,7 @@
             },
         ],
     },
-    // LaserLightShadowRaytracing (wave32, 32-bit node tests: the top level walked by the
+    // The program (wave32, 32-bit node tests: the top level walked by the
     // whole wave together, the bottom level per lane). Per thread a ray from a light's
     // origin along its normalised direction with t max from the light's record; the output
     // is t + 0.04 where a triangle was committed, else the largest float. Closest hit: a
@@ -186,7 +186,7 @@
             },
         ],
     },
-    // CS_GatherAlphaVBuffer_WithFar (wave32, 64-bit node tests). Per thread a ray from a cell
+    // The program (wave32, 64-bit node tests). Per thread a ray from a cell
     // of the view's grid along one of 16 directions, t max a constant (10000 when negative).
     // Lanes outside a sphere trace the first structure alone (site 1); the others trace the
     // second (site 2) and, where that commits nothing, the first again from where the ray
@@ -410,7 +410,7 @@
             },
         ],
     },
-    // CS_Primary_GatherVBuffer_WithFar (wave32, 64-bit node tests). A wave is one probe, a lane one
+    // The program (wave32, 64-bit node tests). A wave is one probe, a lane one
     // ray from the probe's position along one of the probe's directions. Eight copies of one walk
     // against three structure views (table +0x80, the near structure; +0x40, the far one; +0xc0),
     // each a closest-hit search whose opacity bits are the constant 2 (force non-opaque) with no
@@ -1330,7 +1330,7 @@
             },
         ],
     },
-    // CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar (wave32, 64-bit node
+    // The program (wave32, 64-bit node
     // tests). A lane is one ray of a screen probe: its origin the probe's position, its direction
     // decoded from the ray's word, t max from a cascade search (10000 when negative). Lanes outside
     // a sphere trace the structure at s5-table +0x20 alone (site 1); the others trace the one at

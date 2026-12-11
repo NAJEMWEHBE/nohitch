@@ -23,6 +23,11 @@
   "disk_space_status": "sufficient",
   "probe_mode": "real_dxgi",
   "total_ram_mb": 16384,
+  "runtime_exe_found": true,
+  "streamline_dlls_present": true,
+  "dlss_dll_present": true,
+  "fsr_dll_present": true,
+  "shader_replace_dir_count": 85,
   "hardware": {
     "adapter_name": "Example GPU",
     "vendor_id": 4318,
