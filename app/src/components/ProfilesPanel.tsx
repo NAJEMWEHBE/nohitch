@@ -442,14 +442,16 @@ export function ProfilesPanel({
 
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div>
-                  <div style={{ fontWeight: 600 }}>Zero-overhead gameplay pause (0 Hz when hidden)</div>
-                  <div className="kd-subtitle">Protects DXGI Independent Flip during fullscreen play</div>
+                  <div style={{ fontWeight: 600 }}>Pause graphs while the Deck is hidden</div>
+                  <div className="kd-subtitle">
+                    Graphs pause; the Deck checks the Runtime once a second while the game runs.
+                  </div>
                 </div>
                 <button
                   type="button"
                   role="switch"
                   aria-checked={activeProfile.telemetryPauseWhenHidden}
-                  aria-label="Zero-overhead gameplay pause"
+                  aria-label="Pause graphs while hidden"
                   className={`kd-rocker ${activeProfile.telemetryPauseWhenHidden ? 'is-on' : ''}`}
                   onClick={() =>
                     onChangeProfile({

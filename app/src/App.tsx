@@ -32,6 +32,8 @@ import {
   describeCommit,
   buildRuntimeLaunchRequest,
   describeRuntimeStatus,
+  listUnwiredProfileFields,
+  NOT_WIRED_LABEL,
   validateTitleExePath,
   type RuntimeProcessStatus,
 } from './contracts/launch';
@@ -50,6 +52,10 @@ type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls'
 type DeckMode = 'compact' | 'pitwall';
 
 const shaderInventory = rawShaderInventory as ShaderInventory;
+/** Settings a preset changes that the Runtime does not read (everything but the worker cap). */
+const unwiredProfileLabels = listUnwiredProfileFields()
+  .map((f) => f.label)
+  .join(', ');
 
 export function App() {
   const isLiveDesktop = isTauriDesktop();
@@ -504,7 +510,7 @@ export function App() {
 
           <button type="button" className="kd-key" onClick={() => void handleLaunchClick()}>
             {launchState === 'hidden-gaming'
-              ? 'Resume Deck (0 Hz idle)'
+              ? 'Resume Deck (graphs paused)'
               : launchState === 'launching'
                 ? 'Starting…'
                 : runtimeRunning
@@ -521,7 +527,7 @@ export function App() {
           {(
             [
               ['deck', 'Control Deck', <IconDeck key="i" />],
-              ['setup', '60s Guided Setup', <IconSetup key="i" />],
+              ['setup', 'Guided Setup', <IconSetup key="i" />],
               ['preflight', 'Preflight Health', <IconPreflight key="i" />],
               ['profiles', 'All Settings', <IconProfiles key="i" />],
               ['shaders', 'Shader Inspector', <IconShaders key="i" />],
@@ -644,7 +650,7 @@ export function App() {
                 </div>
                 <div className="kd-subtitle" style={{ marginTop: 4 }}>
                   {launchState === 'hidden-gaming'
-                    ? `${describeRuntimeStatus(runtimeStatus)} Control Deck paused at 0 Hz while it runs.`
+                    ? `${describeRuntimeStatus(runtimeStatus)} Graphs paused; the Deck checks the Runtime once a second.`
                     : describeRuntimeStatus(runtimeStatus)}
                 </div>
               </div>
@@ -745,7 +751,14 @@ export function App() {
 
             <div className="kd-panel">
               <div className="kd-panel-head">
-                <h2 className="kd-panel-title">Quick Tuning Profile</h2>
+                <div>
+                  <h2 className="kd-panel-title">Quick Tuning Profile</h2>
+                  <div className="kd-subtitle">
+                    <strong>{NOT_WIRED_LABEL}</strong>: presets also change {unwiredProfileLabels}, which the Runtime
+                    does not read. Only the compile worker cap ({activeProfile.compileWorkersCap}, sent as
+                    LARP_PIPELINE_WORKERS) reaches the Runtime.
+                  </div>
+                </div>
                 <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('profiles')}>
                   All settings
                 </button>
@@ -778,10 +791,14 @@ export function App() {
                 <div className="kd-panel-head">
                   <h2 className="kd-panel-title">Hardware profile &amp; cross-vendor coverage</h2>
                   <button type="button" className="kd-key is-muted" onClick={() => setActiveTab('setup')}>
-                    60s Guided Setup
+                    Guided Setup
                   </button>
                 </div>
                 <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div className="kd-subtitle">
+                    <strong>{NOT_WIRED_LABEL}</strong>: the vendor buttons change only the saved upscaler and
+                    present mode; the Runtime does not read them.
+                  </div>
                   <div className="kd-detent-group" role="group" aria-label="Compact hardware selector">
                     {(
                       [
@@ -801,7 +818,9 @@ export function App() {
                     ))}
                   </div>
                   <div className="kd-subtitle">
-                    Active upscaler: <strong>{activeProfile.upscalerMode}</strong> · Present: <strong>{activeProfile.presentMode}</strong> · Automatically pauses at 0 Hz when hidden.
+                    Active upscaler: <strong>{activeProfile.upscalerMode}</strong> · Present:{' '}
+                    <strong>{activeProfile.presentMode}</strong> · {NOT_WIRED_LABEL} (saved only)
+                    {activeProfile.telemetryPauseWhenHidden ? ' · Graphs pause while the Deck is hidden.' : ''}
                   </div>
                 </div>
               </div>
@@ -987,7 +1006,7 @@ export function App() {
               <div>
                 <h1 className="kd-title">First-Run Guided Setup</h1>
                 <p className="kd-subtitle">
-                  Under-60-second hardware probe, SHA-256 runtime bootstrap, shader validation, and cache isolation.
+                  Runs the real host probe. Steps marked Preview are not performed yet.
                 </p>
               </div>
             </div>

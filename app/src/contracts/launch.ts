@@ -26,6 +26,14 @@ export function listUnwiredProfileFields(): Array<{ field: keyof TuningProfile; 
   return UNWIRED_PROFILE_FIELDS.map((f) => ({ ...f }));
 }
 
+/** The label every view shows next to a setting the Runtime does not read yet. */
+export const NOT_WIRED_LABEL = 'Not wired yet';
+
+/** True only for profile fields the Runtime really reads (`RUNTIME_WIRED_PROFILE_FIELDS`). */
+export function isProfileFieldWired(field: keyof TuningProfile): boolean {
+  return RUNTIME_WIRED_PROFILE_FIELDS.includes(field);
+}
+
 export interface RuntimeLaunchRequest {
   titleExe: string;
   pipelineWorkers: number;

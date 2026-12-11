@@ -61,7 +61,7 @@ const STALL_KINDS: ReadonlyArray<StallCategory> = [
 ];
 
 const REMEDIATION: Record<StallCategory, string> = {
-  gpu_hang: 'Update the graphics driver and lower Ray Structure View quality, then relaunch.',
+  gpu_hang: 'Update the graphics driver and close other programs using the GPU, then relaunch the Runtime.',
   shader_compile_saturation: 'Let shaders finish compiling once; lower compile workers if the PC stays busy.',
   dead_hwnd_sleep: 'The game window closed or slept; relaunch the Runtime.',
   commit_budget_exhaustion: 'Close other programs or raise the Windows page file size, then relaunch.',

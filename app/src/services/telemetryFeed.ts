@@ -297,9 +297,9 @@ export function evaluatePreflightChecks(
       label: 'DXGI Independent Flip',
       status: profile.telemetryPauseWhenHidden ? 'pass' : 'check',
       detail: profile.telemetryPauseWhenHidden
-        ? 'Control Deck drops to 0 Hz when hidden so gameplay stays uncomposed.'
-        : 'Background polling active while hidden; may cost DWM composition.',
-      action: !profile.telemetryPauseWhenHidden ? 'Enable 0 Hz hide-pause in profile' : undefined,
+        ? 'Graphs pause while the Deck is hidden; it still checks the Runtime once a second.'
+        : 'Graphs keep drawing while the Deck is hidden; may cost DWM composition.',
+      action: !profile.telemetryPauseWhenHidden ? 'Turn on "Pause graphs while the Deck is hidden"' : undefined,
     },
     {
       id: 'clean-paths',
