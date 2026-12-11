@@ -285,10 +285,10 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 
 /// The performance overlay's keys (`larp_gpu::overlay::hud`, Right Shift +
 /// F12 and + F11 unless `LARP_OVERLAY_KEYS` names others): the window's
-/// procedure acts on them, and the title is not given them while held.
+/// procedure acts on them, and the title is not given them while held
+/// (nothing allocated).
 fn overlay_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
-    let down: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
-    keys.retain(|k| !larp_gpu::overlay::hud::taken_in_poll(k.virtual_key, &down));
+    larp_gpu::overlay::hud::leave_out_taken(&mut keys, |k| k.virtual_key);
     keys
 }
 

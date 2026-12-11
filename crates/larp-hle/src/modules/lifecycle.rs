@@ -226,19 +226,12 @@ extern "system" fn window_proc(
     }
     // Alt+Enter is the layer's (a console title has no such key): the
     // window the picture is shown in becomes a borderless one over its
-    // monitor, or goes back.
-    if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
-        return 0;
-    }
-    // The performance overlay's keys (Right Shift + F12, + F11) are the
-    // layer's too: a press that matched goes no further, to the title or
-    // its input.
-    if larp_gpu::overlay::hud::key(hwnd, message, wparam, lparam) {
-        return 0;
-    }
-    // Mouse and keyboard (`gameinput::mnk`): buttons, the wheel, the cursor.
-    if let Some(handled) = larp_gpu::window_input(hwnd, message, wparam, lparam) {
-        return handled;
+    // monitor, or goes back. The performance overlay's keys (Right Shift +
+    // F12, + F11) are the layer's too: a press that matched goes no
+    // further, to the title or its input. Then mouse and keyboard
+    // (`gameinput::mnk`): buttons, the wheel, the cursor.
+    if let Some(result) = larp_gpu::before_title(hwnd, message, wparam, lparam) {
+        return result;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe { call_title(hwnd, message, wparam, lparam) }
