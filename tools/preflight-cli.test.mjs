@@ -422,3 +422,73 @@ test('12. Helper functions: computeExitCode and parseCliArgs validation', () => 
   assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown option/i);
   assert.throws(() => parseCliArgs(['--shaders']), /Missing value/i);
 });
+
+test('13. A directory option followed by -h is a missing value, not a folder named -h', () => {
+  assert.throws(() => parseCliArgs(['--shaders', '-h']), /Missing value for option --shaders/);
+  assert.throws(() => parseCliArgs(['--cache-dir', '-h']), /Missing value for option --cache-dir/);
+  // The = form can still name a folder literally called -h.
+  assert.equal(parseCliArgs(['--shaders=-h']).shadersDir, '-h');
+});
+
+test('14. With no folder options, Preflight checks the Runtime cache and data folders, never temp', () => {
+  const seen = [];
+  const probes = {
+    checkWritable: (dir) => {
+      seen.push(dir);
+      return { writable: true };
+    },
+    statFreeDiskBytes: (dir) => {
+      seen.push(dir);
+      return 120 * GiB;
+    },
+    realpath: (p) => p,
+  };
+  const lad = ['X:', 'Profile', 'AppData', 'Local'].join(path.sep);
+  const report = evaluatePreflight({ runtimeEnv: { LOCALAPPDATA: lad }, probes });
+  assert.ok(seen.includes(path.join(lad, 'larp', 'cache')), `cache probed: ${seen.join(' | ')}`);
+  assert.ok(seen.includes(path.join(lad, 'larp', 'data')), `data probed: ${seen.join(' | ')}`);
+  assert.ok(!seen.some((d) => d.startsWith(os.tmpdir())), 'nothing under the temp folder is checked');
+  assert.equal(getCheck(report, 'cache_save_isolation').status, 'PASS');
+
+  const moved = ['Y:', 'FastDisk', 'cache'].join(path.sep);
+  seen.length = 0;
+  evaluatePreflight({ runtimeEnv: { LOCALAPPDATA: lad, LARP_CACHE_DIR: moved }, probes });
+  assert.ok(seen.includes(moved), 'LARP_CACHE_DIR wins, as in config.rs');
+});
+
+test('15. When the Runtime folders cannot be resolved, Preflight says so instead of checking temp', () => {
+  const seen = [];
+  const probes = {
+    checkWritable: (dir) => {
+      seen.push(dir);
+      return { writable: true };
+    },
+    statFreeDiskBytes: (dir) => {
+      seen.push(dir);
+      return 120 * GiB;
+    },
+    realpath: (p) => p,
+  };
+  const report = evaluatePreflight({ runtimeEnv: {}, probes });
+  assert.deepEqual(seen, []);
+  const iso = getCheck(report, 'cache_save_isolation');
+  assert.equal(iso.status, 'BLOCKED');
+  assert.match(iso.recommendation, /--cache-dir/);
+  const disk = getCheck(report, 'disk_space');
+  assert.equal(disk.status, 'BLOCKED');
+  assert.match(disk.detail, /cache folder/i);
+});
+
+test('16. The RAM check says it reads physical RAM only, never commit headroom', () => {
+  for (const env of [
+    { totalMemBytes: 32 * GiB, freeMemBytes: 18 * GiB },
+    { totalMemBytes: 32 * GiB, freeMemBytes: 1 * GiB },
+    { totalMemBytes: 12 * GiB, freeMemBytes: 6 * GiB },
+    { totalMemBytes: 6 * GiB, freeMemBytes: 3 * GiB },
+  ]) {
+    const ram = getCheck(evaluatePreflight(makeHealthyFixture({ env })), 'ram_commit');
+    assert.doesNotMatch(ram.name, /commit headroom/i);
+    assert.match(ram.name, /physical RAM/i);
+    assert.equal(ram.metrics.commitChecked, false);
+  }
+});
