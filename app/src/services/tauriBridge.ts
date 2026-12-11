@@ -1,5 +1,5 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
-import type { RuntimeLaunchRequest, RuntimeProcessStatus } from '../contracts/launch';
+import type { RuntimeLaunchRequest, RuntimeLaunchResult, RuntimeProcessStatus } from '../contracts/launch';
 import {
   unwrapStallEnvelope,
   unwrapTelemetryEnvelope,
@@ -92,14 +92,16 @@ export async function pickTitleExe(): Promise<string | null> {
 }
 
 /** Starts the real Runtime. Throws the backend's plain-English reason on failure. */
-export async function launchRuntime(req: RuntimeLaunchRequest): Promise<RuntimeProcessStatus> {
+export async function launchRuntime(req: RuntimeLaunchRequest): Promise<RuntimeLaunchResult> {
   if (!isTauriDesktop()) throw new Error('Launching works only in the NoHitch Control Deck desktop app.');
   try {
-    return await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('launch_runtime', {
+    // Rust `LaunchOutcome`: the process status (flattened) plus warnings and sent_env, always present.
+    const out = await window.__TAURI_INTERNALS__!.invoke<RuntimeLaunchResult>('launch_runtime', {
       titleExe: req.titleExe,
-      pipelineWorkers: req.pipelineWorkers,
-      telemetry: req.telemetry,
+      settings: req.settings,
     });
+    // An older backend sends the status alone; treat missing lists as empty.
+    return { ...out, warnings: out.warnings ?? [], sent_env: out.sent_env ?? [] };
   } catch (err) {
     throw new Error(String(err));
   }

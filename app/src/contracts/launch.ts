@@ -4,22 +4,48 @@ import type { TuningProfile } from './telemetry';
  * Real Runtime launch contract.
  *
  * The Control Deck starts `nohitch-runtime.exe run <title exe> --execute`, where the
- * title exe is a file the user picks themself. Only settings the Runtime actually
- * reads are sent; everything else in a Tuning Profile is shown as "not wired yet".
+ * title exe is a file the user picks themself. Settings reach the Runtime as environment
+ * variables, which win over the title's own settings file. Only values the Runtime takes
+ * are sent; a refused value is left out with a warning, and everything else in a Tuning
+ * Profile or the settings catalog is shown as "no Runtime support yet".
+ *
+ * `planRuntimeEnv` mirrors `settings_env` in `src-tauri/src/launcher.rs` (the one that
+ * really decides); both are checked against `tests/fixtures/launch-env-cases.json`.
  */
 
-/** Profile fields the Runtime really reads today (via `LARP_PIPELINE_WORKERS`). */
-export const RUNTIME_WIRED_PROFILE_FIELDS: ReadonlyArray<keyof TuningProfile> = ['compileWorkersCap'];
+/** Every Runtime variable the Deck decides: sent, or removed from the child's environment. */
+export const DECK_RUNTIME_VARS = [
+  'LARP_PIPELINE_WORKERS',
+  'LARP_FRAME_RATE',
+  'LARP_UPSCALER',
+  'LARP_UPSCALER_SCALE',
+  'LARP_FRAME_GENERATION',
+  'LARP_FRAME_GENERATOR',
+  'LARP_SUBRENDER_WORKERS',
+  'LARP_D3D12_DRED',
+] as const;
 
-/** Profile fields that are saved and shown but not read by the Runtime yet. */
+/** The Runtime's limits for the values the Deck sends. */
+const MAX_PIPELINE_WORKERS = 24;
+const MAX_FRAME_RATE = 1000;
+const BUILT_SUBRENDER_WORKERS = 5;
+const MAX_SUBRENDER_WORKERS = 8;
+
+/** Profile fields that reach a Runtime variable at launch. */
+export const RUNTIME_WIRED_PROFILE_FIELDS: ReadonlyArray<keyof TuningProfile> = [
+  'compileWorkersCap',
+  'targetFps',
+  'upscalerMode',
+  'presentMode',
+  'subrenderWorkers',
+];
+
+/** Profile fields that are saved and shown but have no Runtime support yet. */
 const UNWIRED_PROFILE_FIELDS: ReadonlyArray<{ field: keyof TuningProfile; label: string }> = [
-  { field: 'targetFps', label: 'Target FPS' },
-  { field: 'upscalerMode', label: 'Upscaler mode' },
-  { field: 'presentMode', label: 'Present mode' },
   { field: 'commitReserveGb', label: 'Commit reserve' },
-  { field: 'subrenderWorkers', label: 'Sub-render workers' },
   { field: 'precisionGuardStrict', label: 'Precision Guard strict' },
   { field: 'vramShieldEnabled', label: 'VRAM shield' },
+  { field: 'telemetryPauseWhenHidden', label: 'Pause the Deck while hidden (Deck only)' },
 ];
 
 export function listUnwiredProfileFields(): Array<{ field: keyof TuningProfile; label: string }> {
@@ -34,10 +60,42 @@ export function isProfileFieldWired(field: keyof TuningProfile): boolean {
   return RUNTIME_WIRED_PROFILE_FIELDS.includes(field);
 }
 
+/** Settings-catalog rows (by id) that reach a Runtime variable at launch. */
+export const RUNTIME_WIRED_CATALOG_IDS: ReadonlyArray<string> = ['upscaler-quality', 'dred-mode'];
+
+/** The catalog ids, in order, that have no Runtime support yet. */
+export function listUnwiredCatalogIds(ids: ReadonlyArray<string>): string[] {
+  return ids.filter((id) => !RUNTIME_WIRED_CATALOG_IDS.includes(id));
+}
+
+/** Catalog `upscaler-quality`: its default and each option's token for the launch. */
+export const UPSCALER_QUALITY_DEFAULT = 'Quality';
+const UPSCALER_QUALITY_TOKENS: Record<string, string> = {
+  'Native AA': 'native_aa',
+  Quality: 'quality',
+  Balanced: 'balanced',
+  Performance: 'performance',
+};
+
+/** Catalog `dred-mode`: its default and the one option that turns DRED on. */
+export const DRED_MODE_DEFAULT = 'Off (Armed on Stall)';
+export const DRED_MODE_ALWAYS_ON = 'Always On (Diag)';
+
+/** What the Deck sends with a launch. Mirrors `LaunchSettings` in launcher.rs (camelCase). */
+export interface RuntimeLaunchSettings {
+  telemetry: boolean;
+  pipelineWorkers?: number;
+  targetFps?: number;
+  upscalerMode?: string;
+  upscalerQuality?: string;
+  presentMode?: string;
+  subrenderWorkers?: number;
+  dredAlwaysOn?: boolean;
+}
+
 export interface RuntimeLaunchRequest {
   titleExe: string;
-  pipelineWorkers: number;
-  telemetry: boolean;
+  settings: RuntimeLaunchSettings;
 }
 
 /** Live state of the Runtime child process, as reported by the desktop backend. */
@@ -47,6 +105,19 @@ export interface RuntimeProcessStatus {
   exit_code: number | null;
   log_tail: string[];
   log_path: string;
+}
+
+/** What `launch_runtime` returns: the child's state, what was refused, and what was sent. */
+export interface RuntimeLaunchResult extends RuntimeProcessStatus {
+  warnings: string[];
+  sent_env: Array<[string, string]>;
+}
+
+/** The environment a launch gives the Runtime (after NOHITCH_STATE_DIR). */
+export interface RuntimeEnvPlan {
+  set: Array<[string, string]>;
+  unset: string[];
+  warnings: string[];
 }
 
 /** Returns null when the path is usable, otherwise a plain-English reason. */
@@ -59,18 +130,147 @@ export function validateTitleExePath(path: string): string | null {
   return null;
 }
 
+/** The launch settings for a profile and the catalog choices (`overrides`, by row id). */
+export function launchSettingsFor(
+  profile: TuningProfile,
+  telemetry: boolean,
+  overrides: Record<string, string> = {}
+): RuntimeLaunchSettings {
+  const quality = overrides['upscaler-quality'] ?? UPSCALER_QUALITY_DEFAULT;
+  return {
+    telemetry,
+    pipelineWorkers: profile.compileWorkersCap,
+    targetFps: profile.targetFps,
+    upscalerMode: profile.upscalerMode,
+    // An option the Runtime has no scale for goes as it is, and the backend refuses it.
+    upscalerQuality: UPSCALER_QUALITY_TOKENS[quality] ?? quality,
+    presentMode: profile.presentMode,
+    subrenderWorkers: profile.subrenderWorkers,
+    dredAlwaysOn: (overrides['dred-mode'] ?? DRED_MODE_DEFAULT) === DRED_MODE_ALWAYS_ON,
+  };
+}
+
 export function buildRuntimeLaunchRequest(
   profile: TuningProfile,
   titleExe: string,
-  telemetry: boolean
+  telemetry: boolean,
+  overrides: Record<string, string> = {}
 ): RuntimeLaunchRequest {
   const problem = validateTitleExePath(titleExe);
   if (problem) throw new Error(problem);
-  return {
-    titleExe: titleExe.trim(),
-    pipelineWorkers: profile.compileWorkersCap,
-    telemetry,
-  };
+  return { titleExe: titleExe.trim(), settings: launchSettingsFor(profile, telemetry, overrides) };
+}
+
+const UPSCALER_SCALES: Record<string, string> = {
+  native_aa: '1.0',
+  quality: '0.6667',
+  balanced: '0.58',
+  performance: '0.5',
+};
+
+const PRESENT_MODES_WITHOUT_KNOB = new Set(['vsync', 'tearing_vrr', 'mailbox', 'immediate', 'unknown']);
+
+/**
+ * The Runtime variables a launch sets and removes, and every refused value.
+ * Same rules, order and warnings as `settings_env` in launcher.rs.
+ */
+export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
+  const set: Array<[string, string]> = [['NOHITCH_TELEMETRY', s.telemetry ? '1' : '0']];
+  const warnings: string[] = [];
+
+  if (s.pipelineWorkers !== undefined) {
+    const n = s.pipelineWorkers;
+    if (Number.isInteger(n)) {
+      const held = Math.min(MAX_PIPELINE_WORKERS, Math.max(1, n));
+      if (held !== n) {
+        warnings.push(`Compile workers ${n}: the Runtime takes 1 to ${MAX_PIPELINE_WORKERS}, held to ${held}.`);
+      }
+      set.push(['LARP_PIPELINE_WORKERS', String(held)]);
+    } else {
+      warnings.push(`Compile workers ${n} is not a whole number; LARP_PIPELINE_WORKERS not sent.`);
+    }
+  }
+
+  if (s.targetFps !== undefined) {
+    const n = s.targetFps;
+    if (Number.isInteger(n) && n >= 1 && n <= MAX_FRAME_RATE) {
+      set.push(['LARP_FRAME_RATE', String(n)]);
+    } else {
+      warnings.push(
+        `Target FPS ${n} is not a whole number from 1 to ${MAX_FRAME_RATE}; LARP_FRAME_RATE not sent.`
+      );
+    }
+  }
+
+  let upscaler: string | null = null;
+  switch (s.upscalerMode) {
+    case undefined:
+      break;
+    case 'native':
+      upscaler = 'off';
+      break;
+    case 'dlss_sr':
+      upscaler = 'dlss';
+      break;
+    case 'fsr':
+      upscaler = 'fsr';
+      break;
+    case 'dlss_rr':
+      warnings.push(
+        "DLSS Ray Reconstruction has no Runtime support yet; LARP_UPSCALER not sent, the title's settings file decides."
+      );
+      break;
+    case 'xess':
+      warnings.push("XeSS has no Runtime support yet; LARP_UPSCALER not sent, the title's settings file decides.");
+      break;
+    default:
+      warnings.push(
+        `Upscaler mode ${s.upscalerMode} is not one the Runtime takes (native, DLSS or FSR); LARP_UPSCALER not sent.`
+      );
+  }
+  if (upscaler !== null) set.push(['LARP_UPSCALER', upscaler]);
+  const upscaling = upscaler === 'dlss' || upscaler === 'fsr';
+
+  if (s.upscalerQuality !== undefined) {
+    const scale = UPSCALER_SCALES[s.upscalerQuality];
+    if (scale === undefined) {
+      warnings.push(`Upscaler quality ${s.upscalerQuality} has no Runtime scale; LARP_UPSCALER_SCALE not sent.`);
+    } else if (upscaling) {
+      set.push(['LARP_UPSCALER_SCALE', scale]);
+    }
+  }
+
+  if (s.presentMode === 'frame_gen_dlss_g') {
+    if (upscaling) {
+      set.push(['LARP_FRAME_GENERATION', '2x'], ['LARP_FRAME_GENERATOR', 'dlss']);
+    } else {
+      warnings.push(
+        'DLSS Frame Generation needs DLSS or FSR upscaling on; LARP_FRAME_GENERATION and LARP_FRAME_GENERATOR not sent.'
+      );
+    }
+  } else if (s.presentMode !== undefined && !PRESENT_MODES_WITHOUT_KNOB.has(s.presentMode)) {
+    warnings.push(`Present mode ${s.presentMode} is not one the Deck knows; nothing sent for it.`);
+  }
+
+  if (s.subrenderWorkers !== undefined) {
+    const n = s.subrenderWorkers;
+    if (Number.isInteger(n) && n >= BUILT_SUBRENDER_WORKERS && n <= MAX_SUBRENDER_WORKERS) {
+      set.push(['LARP_SUBRENDER_WORKERS', String(n)]);
+    } else {
+      warnings.push(
+        `Sub-render workers ${n}: the Runtime takes ${BUILT_SUBRENDER_WORKERS} (the title's own) or ` +
+          `${BUILT_SUBRENDER_WORKERS + 1} to ${MAX_SUBRENDER_WORKERS}; LARP_SUBRENDER_WORKERS not sent, ` +
+          "so the Runtime uses as many as the title's build allows."
+      );
+    }
+  }
+
+  // Presence-only in the Runtime: any value, even 0, turns DRED on.
+  if (s.dredAlwaysOn === true) set.push(['LARP_D3D12_DRED', '1']);
+
+  const sent = new Set(set.map(([k]) => k));
+  const unset = DECK_RUNTIME_VARS.filter((k) => !sent.has(k));
+  return { set, unset, warnings };
 }
 
 /** Bar fill in percent, 0..100; 0 when the budget is unknown (zero). */
