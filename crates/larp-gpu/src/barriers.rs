@@ -170,6 +170,8 @@ const READ_ONLY_ACCESS_MASK: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_RTAS_READ
     | ACCESS_SHADING_RATE_SOURCE;
 
+/// The sync bits the title's sync mapping gives (the title's global barrier
+/// ORs pending ones): ALL,
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
 const SYNC_IMAGE: u32 = SYNC_ALL
@@ -183,6 +185,7 @@ const SYNC_IMAGE: u32 = SYNC_ALL
     | SYNC_RESOLVE
     | SYNC_EXECUTE_INDIRECT
     | SYNC_ALL_SHADING;
+/// The access bits its access mapping gives; NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_CONSTANT_BUFFER
     | ACCESS_INDEX_BUFFER
@@ -1698,13 +1701,11 @@ pub(crate) mod stats {
         let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
         objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        // By address only: the object may have been released since the
+        // barriers named it, so it is not read here.
         let most = objects.first().map_or_else(
             || "none".to_owned(),
-            |&(object, n)| {
-                let size = crate::resource::buffer_bytes(object as crate::object::This)
-                    .map_or_else(|| "not a title buffer now".to_owned(), |(_, size)| format!("{size:#x} bytes"));
-                format!("{:.1} name the most-named object {object:#x} ({size})", n as f64 / frames)
-            },
+            |&(object, n)| format!("{:.1} name the most-named object {object:#x}", n as f64 / frames),
         );
         let others: u64 = objects.iter().skip(1).map(|&(_, n)| n).sum();
         tracing::debug!(

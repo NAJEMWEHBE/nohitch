@@ -4,48 +4,63 @@ import {
   STOCK_PROFILES,
   clampProfileForHardware,
   type HardwareVendor,
+  type PreflightCheck,
   type ShaderInventory,
   type StallDiagnostic,
   type TuningProfile,
 } from './contracts/telemetry';
 import {
+  allowSimulatedControls,
+  applyLiveTelemetryPoll,
+  createEmptyTelemetryState,
+  createInitialLiveCursor,
   createInitialTelemetryState,
+  describeConnectionBadge,
   evaluatePreflightChecks,
+  resetLiveTelemetryForLaunch,
+  shouldPollLiveTelemetry,
   stepTelemetrySimulator,
+  type LivePollCursor,
+  type TelemetrySessionMode,
   type TelemetrySimulatorState,
 } from './services/telemetryFeed';
 import {
   clearDerivedShaderCache,
+  getRuntimeStatusResult,
   isTauriDesktop,
-  persistTuningProfile,
-  probeHostEnvironment,
-  readLiveStallSnapshot,
-  readLiveTelemetrySnapshot,
-  pickTitleExe,
   launchRuntime,
-  getRuntimeStatus,
-  stopRuntime,
   getNvidiaFrameGenStatus,
   getNvidiaFrameGenFiles,
   getPrewarmStatus,
   startPrewarm,
   stopPrewarm,
+  persistTuningProfile,
+  pickTitleExeResult,
+  probeHostEnvironment,
+  probeHostEnvironmentResult,
+  readStallFeed,
+  readTelemetryFeed,
+  stopRuntimeResult,
   type HostProbeReport,
 } from './services/tauriBridge';
 import { shouldShowCompactPrewarm, type PrewarmStatus } from './contracts/prewarm';
 import { PrewarmControl } from './components/PrewarmControl';
 import {
-  barWidthPercent,
-  describeCommit,
   deckLaunchRequest,
+  describeCommit,
   describeRuntimeStatus,
+  executeUserStop,
+  isRuntimeErrorStatus,
+  launchSettingsFor,
   listUnwiredProfileFields,
   NOT_WIRED_LABEL,
-  validateTitleExePath,
-  type RuntimeProcessStatus,
   planRuntimeEnv,
-  launchSettingsFor,
+  resolvePrimaryControls,
+  validateTitleExePath,
+  type PrimaryControlAction,
+  type RuntimeProcessStatus,
 } from './contracts/launch';
+import { formatMetricFps, formatMetricMs, formatVramReadout } from './contracts/runtimeFeed';
 
 const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
@@ -77,6 +92,11 @@ type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls'
 type DeckMode = 'compact' | 'pitwall';
 
 const shaderInventory = rawShaderInventory as ShaderInventory;
+const shaderBreakdown = {
+  verified: shaderInventory.items.filter((i) => i.precisionGuardStatus === 'verified').length,
+  guarded: shaderInventory.items.filter((i) => i.precisionGuardStatus === 'guarded').length,
+  standard: shaderInventory.items.filter((i) => i.precisionGuardStatus === 'standard').length,
+};
 /** Settings a preset changes that the Runtime does not read. */
 const unwiredProfileLabels = listUnwiredProfileFields()
   .map((f) => f.label)
@@ -101,6 +121,7 @@ export function App() {
       return false;
     }
   });
+  const showSimControls = allowSimulatedControls(isLiveDesktop, import.meta.env.DEV);
   const [savedChoices] = useState(readSavedChoices);
   const [deckMode, setDeckMode] = useState<DeckMode>('compact');
   const [activeTab, setActiveTab] = useState<NavTab>('deck');
@@ -141,16 +162,6 @@ export function App() {
   const [autoDetectStart, setAutoDetectStart] = useState(false);
   // This PC's hardware differs from the last Auto-Detect: a banner offers a review, applies nothing.
   const [hardwareChangedNotice, setHardwareChangedNotice] = useState(false);
-  useEffect(() => {
-    if (!isTauriDesktop() || !savedChoices?.hardwareFingerprint) return;
-    let cancelled = false;
-    void probeHostEnvironment().then((report) => {
-      if (!cancelled && hardwareChanged(savedChoices.hardwareFingerprint, report)) setHardwareChangedNotice(true);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [savedChoices]);
   const openAutoDetect = () => {
     setActiveTab('profiles');
     setAutoDetectStart(true);
@@ -173,18 +184,33 @@ export function App() {
   const [manualPaused, setManualPaused] = useState(false);
   const [hiddenPaused, setHiddenPaused] = useState(false);
   const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);
+  const [telemetrySessionMode, setTelemetrySessionMode] = useState<TelemetrySessionMode>(
+    isLiveDesktop ? 'empty' : 'simulated'
+  );
+  const [lastRunAt, setLastRunAt] = useState<string | null>(null);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
   const [hostProbe, setHostProbe] = useState<HostProbeReport | null>(null);
+  const [probePending, setProbePending] = useState<boolean>(isLiveDesktop);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const activeLaunchVars = planRuntimeEnv(launchSettingsFor(activeProfile, true, settingsOverrides)).set.filter(
     ([k]) => k === 'LARP_UPSCALER' || k.startsWith('LARP_FRAME_GENERAT')
   );
   const [preflightRunCount, setPreflightRunCount] = useState(0);
   const [persistenceMode, setPersistenceMode] = useState(false);
   const [simulatePreflightFault, setSimulatePreflightFault] = useState(false);
-  const [lastPreflightAt, setLastPreflightAt] = useState('Not run yet');
+  const [lastPreflightAt, setLastPreflightAt] = useState(
+    isLiveDesktop ? 'Checking host…' : 'Browser preview (not probed)'
+  );
   const [selectedStall, setSelectedStall] = useState<StallDiagnostic | null>(null);
   const [selectedFrameIndex, setSelectedFrameIndex] = useState<number | null>(null);
   const [cacheResetMessage, setCacheResetMessage] = useState<string | null>(null);
   const [launchState, setLaunchState] = useState<'standby' | 'launching' | 'hidden-gaming'>('standby');
+  const [stoppedByUser, setStoppedByUser] = useState(false);
+  const stopRequestedRef = useRef(false);
+  const setUserStopGuard = (value: boolean) => {
+    stopRequestedRef.current = value;
+    setStoppedByUser(value);
+  };
   // Real Runtime launch: the title .exe the user picked (kept in app storage, never in the repo).
   const [titleExe, setTitleExe] = useState<string>(() => {
     try {
@@ -209,19 +235,51 @@ export function App() {
   }, []);
 
   const simRef = useRef<TelemetrySimulatorState | null>(null);
-  const lastLiveFrameRef = useRef<number>(-1);
-  const lastLivePidRef = useRef<number>(-1);
-  const wasLiveRef = useRef<boolean>(false);
+  const liveCursorRef = useRef<LivePollCursor>(createInitialLiveCursor());
+  const pollEpochRef = useRef(0);
   if (simRef.current === null) {
-    simRef.current = createInitialTelemetryState(activeProfile);
+    simRef.current = isLiveDesktop ? createEmptyTelemetryState() : createInitialTelemetryState(activeProfile);
   }
   const [tick, setTick] = useState(0);
-  const [heroAvgMs, setHeroAvgMs] = useState<number>(() => {
+  const [heroAvgMs, setHeroAvgMs] = useState<number | null>(() => {
     const initial = simRef.current!.samples.slice(-15);
-    return initial.reduce((a, s) => a + s.frame.frame_time_ms, 0) / Math.max(1, initial.length);
+    if (initial.length === 0) return null;
+    return initial.reduce((a, s) => a + s.frame.frame_time_ms, 0) / initial.length;
   });
 
-  // Auto-pause when hidden (0 Hz gameplay protection) and auto-resume when visible again.
+  const runtimeRunning = runtimeStatus?.running === true;
+
+  // Automatically probe host environment on startup in Tauri desktop (never overwrite Auto-Detect fingerprint).
+  useEffect(() => {
+    if (!isLiveDesktop) return;
+    let cancelled = false;
+    setProbePending(true);
+    setProbeError(null);
+    void probeHostEnvironmentResult().then(({ report, error }) => {
+      if (cancelled) return;
+      setProbePending(false);
+      if (error) {
+        setProbeError(error);
+        setLastPreflightAt(`${new Date().toLocaleTimeString()} (host probe failed: ${error})`);
+        return;
+      }
+      setHostProbe(report);
+      setPreflightRunCount((c) => c + 1);
+      if (report) {
+        setLastPreflightAt(
+          `${new Date().toLocaleTimeString()} (${report.adapter_name}, ${report.cpu_logical_cores} logical cores)`
+        );
+        if (savedChoices?.hardwareFingerprint && hardwareChanged(savedChoices.hardwareFingerprint, report)) {
+          setHardwareChangedNotice(true);
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLiveDesktop, savedChoices]);
+
+  // Auto-pause graph repaints when hidden and auto-resume when visible again.
   useEffect(() => {
     const onVisibility = () => {
       if (document.hidden && activeProfile.telemetryPauseWhenHidden) {
@@ -249,15 +307,84 @@ export function App() {
     };
   }, [activeProfile.telemetryPauseWhenHidden]);
 
-  // True 60 Hz scope update loop (16.67 ms cadence) + 60 Hz deduplicated Tauri IPC poll when attached.
+  // Repaint immediately when returning from hidden or hidden-gaming so buffered live frames/stalls appear.
   useEffect(() => {
-    if (manualPaused || hiddenPaused || launchState === 'hidden-gaming') return;
+    if (!hiddenPaused && launchState !== 'hidden-gaming') {
+      setTick((t) => (t + 1) % 1_000_000);
+    }
+  }, [hiddenPaused, launchState]);
+
+  const hiddenPausedRef = useRef(hiddenPaused);
+  const launchStateRef = useRef(launchState);
+  hiddenPausedRef.current = hiddenPaused;
+  launchStateRef.current = launchState;
+
+  // Tauri desktop live telemetry polling (~4 Hz, matching Runtime writes). Continues while gaming!
+  const pollActive = shouldPollLiveTelemetry({
+    isDesktop: isLiveDesktop,
+    manualPaused,
+    hiddenPaused,
+    launchState,
+    runtimeRunning,
+  });
+  useEffect(() => {
+    if (!pollActive) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const pollOnce = () => {
+      if (cancelled || inFlight || !simRef.current) return;
+      const epoch = pollEpochRef.current;
+      inFlight = true;
+      void Promise.all([readTelemetryFeed(), readStallFeed()])
+        .then(([tel, stall]) => {
+          if (cancelled || !simRef.current || pollEpochRef.current !== epoch) return;
+          const ipcErr = tel.status === 'error' ? tel.error : stall.status === 'error' ? stall.error : null;
+          setTelemetryError(ipcErr);
+          const res = applyLiveTelemetryPoll(simRef.current, tel, stall, liveCursorRef.current);
+          liveCursorRef.current = res.cursor;
+          setLiveRuntimeConnected(res.connected);
+          setTelemetrySessionMode(res.sessionMode);
+          if (res.resetSelectedStall) setSelectedStall(null);
+          if (res.sessionMode === 'last-run') {
+            const ts =
+              res.lastRunAgeMs !== null ? new Date(Date.now() - res.lastRunAgeMs) : new Date();
+            setLastRunAt((prev) => (res.changed || !prev ? ts.toLocaleTimeString() : prev));
+          } else if (res.sessionMode === 'live') {
+            setLastRunAt(null);
+          }
+          if (res.changed) {
+            const recent = simRef.current.samples.slice(-15);
+            setHeroAvgMs(
+              recent.length > 0
+                ? recent.reduce((a, s) => a + s.frame.frame_time_ms, 0) / recent.length
+                : null
+            );
+            if (!hiddenPausedRef.current && launchStateRef.current !== 'hidden-gaming') {
+              setTick((t) => (t + 1) % 1_000_000);
+            }
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    pollOnce();
+    const id = window.setInterval(pollOnce, 250);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [pollActive]);
+
+  // Browser-preview-only simulated 60 Hz scope loop (NEVER runs inside Tauri desktop).
+  useEffect(() => {
+    if (isLiveDesktop || manualPaused || hiddenPaused || launchState === 'hidden-gaming') return;
     let rafId = 0;
     let lastTime = performance.now();
     let acc = 0;
     let heroAcc = 0;
-    let ipcAcc = 0;
-    let ipcInFlight = false;
     let cancelled = false;
 
     const frameLoop = (now: number) => {
@@ -266,63 +393,11 @@ export function App() {
       lastTime = now;
       acc += dt;
       heroAcc += dt;
-      ipcAcc += dt;
-
-      if (isLiveDesktop && !ipcInFlight && ipcAcc >= 16.6667) {
-        // Carry remainder over instead of resetting to 0 so exact 60 Hz displays sustain 60 Hz polling.
-        ipcAcc = Math.min(ipcAcc - 16.6667, 16.6667);
-        ipcInFlight = true;
-        void Promise.all([readLiveTelemetrySnapshot(), readLiveStallSnapshot()])
-          .then(([liveFrame, liveStall]) => {
-            if (cancelled || !simRef.current) return;
-            if (liveFrame) {
-              const restarted =
-                wasLiveRef.current &&
-                (liveFrame.pid !== lastLivePidRef.current || liveFrame.frame_index < lastLiveFrameRef.current);
-              // Clear buffers on initial connect OR Runtime restart so stale/simulated data never mixes.
-              if (!wasLiveRef.current || restarted) {
-                wasLiveRef.current = true;
-                lastLivePidRef.current = liveFrame.pid;
-                lastLiveFrameRef.current = -1;
-                simRef.current.samples = [];
-                simRef.current.historyMs = [];
-                simRef.current.stalls = [];
-                setSelectedStall(null);
-                setLiveRuntimeConnected(true);
-              }
-              if (liveFrame.frame_index > lastLiveFrameRef.current) {
-                lastLiveFrameRef.current = liveFrame.frame_index;
-                simRef.current.historyMs.push(liveFrame.frame_time_ms);
-                if (simRef.current.historyMs.length > 1000) simRef.current.historyMs.shift();
-                simRef.current.samples = [
-                  ...simRef.current.samples,
-                  { frame: liveFrame, stallFlag: null, shaderEvent: liveFrame.shader_queue_depth > 0 },
-                ].slice(-600);
-                setTick((t) => (t + 1) % 1_000_000);
-              }
-              if (liveStall && !simRef.current.stalls.some((s) => s.incident_id === liveStall.incident_id)) {
-                simRef.current.stalls = [liveStall, ...simRef.current.stalls].slice(0, 24);
-                setTick((t) => (t + 1) % 1_000_000);
-              }
-            } else if (wasLiveRef.current) {
-              // On live disconnect, re-seed cleanly so simulated frames never mix into live captures.
-              wasLiveRef.current = false;
-              lastLiveFrameRef.current = -1;
-              lastLivePidRef.current = -1;
-              simRef.current = createInitialTelemetryState(activeProfile);
-              setLiveRuntimeConnected(false);
-              setTick((t) => (t + 1) % 1_000_000);
-            }
-          })
-          .finally(() => {
-            ipcInFlight = false;
-          });
-      }
 
       let stepped = false;
       while (acc >= 16.6667) {
         acc -= 16.6667;
-        if (simRef.current && !wasLiveRef.current) {
+        if (simRef.current) {
           stepTelemetrySimulator(simRef.current, activeProfile);
           stepped = true;
         }
@@ -358,6 +433,11 @@ export function App() {
     setShowWelcomeGuide(false);
   }, []);
 
+  const recordDetectedHardware = (probe: Parameters<typeof fingerprintOf>[0]) => {
+    setHardwareFingerprint(fingerprintOf(probe));
+    setHardwareChangedNotice(false);
+  };
+
   const applyAutoDetectResult = (result: ApplyResult, probe?: HostProbeReport | null) => {
     setHardwareTier(result.vendor);
     setActiveProfile(result.state.profile);
@@ -365,8 +445,7 @@ export function App() {
     setSettingsOverrides(result.state.overrides);
     setTouchedSettings(result.touched);
     if (probe) {
-      setHardwareFingerprint(fingerprintOf(probe));
-      setHardwareChangedNotice(false);
+      recordDetectedHardware(probe);
     }
   };
 
@@ -376,17 +455,40 @@ export function App() {
     setPreflightRunCount((c) => c + 1);
     setLastPreflightAt(
       report
-        ? `${new Date().toLocaleTimeString()} (host probe: ${report.os}/${report.arch}, ${report.cpu_logical_cores} logical cores)`
-        : `${new Date().toLocaleTimeString()} (preview check)`
+        ? `${new Date().toLocaleTimeString()} (${report.adapter_name}, ${report.cpu_logical_cores} logical cores)`
+        : `${new Date().toLocaleTimeString()} (browser preview)`
     );
     if (report) {
-      setHardwareFingerprint(fingerprintOf(report));
-      setHardwareChangedNotice(false);
+      recordDetectedHardware(report);
     }
     return report;
   };
 
-  const runRealHostProbe = (): Promise<HostProbeReport | null> => runProbeAndRecord();
+  // Runs host probe for Preflight Health only (never overwrites last Auto-Detect hardwareFingerprint).
+  const runRealHostProbe = async (): Promise<HostProbeReport | null> => {
+    if (!isLiveDesktop) {
+      setPreflightRunCount((c) => c + 1);
+      setLastPreflightAt(`${new Date().toLocaleTimeString()} (browser preview)`);
+      return null;
+    }
+    setProbePending(true);
+    setProbeError(null);
+    const { report, error } = await probeHostEnvironmentResult();
+    setProbePending(false);
+    setPreflightRunCount((c) => c + 1);
+    if (error) {
+      setProbeError(error);
+      setLastPreflightAt(`${new Date().toLocaleTimeString()} (host probe failed: ${error})`);
+      return null;
+    }
+    setHostProbe(report);
+    setLastPreflightAt(
+      report
+        ? `${new Date().toLocaleTimeString()} (${report.adapter_name}, ${report.cpu_logical_cores} logical cores)`
+        : `${new Date().toLocaleTimeString()} (host probe returned no report)`
+    );
+    return report;
+  };
 
   const sim = simRef.current;
   const latest = sim.samples[sim.samples.length - 1]?.frame;
@@ -399,11 +501,45 @@ export function App() {
         shaderInventory.precisionFaults,
         activeProfile,
         hardwareTier,
-        simulatePreflightFault,
-        hostProbe
+        showSimControls ? simulatePreflightFault : false,
+        hostProbe,
+        {
+          isDesktop: isLiveDesktop,
+          probePending,
+          probeError,
+          shaderBreakdown,
+        }
       ),
-    [activeProfile, hardwareTier, simulatePreflightFault, hostProbe, preflightRunCount]
+    [
+      activeProfile,
+      hardwareTier,
+      showSimControls,
+      simulatePreflightFault,
+      hostProbe,
+      isLiveDesktop,
+      probePending,
+      probeError,
+      preflightRunCount,
+    ]
   );
+
+  const handlePreflightAction = (check: PreflightCheck) => {
+    switch (check.actionKind) {
+      case 'open-settings':
+        setActiveTab('profiles');
+        break;
+      case 'open-autodetect':
+        openAutoDetect();
+        break;
+      case 'open-shaders':
+        setActiveTab('shaders');
+        break;
+      case 'rerun-probe':
+      default:
+        runRealHostProbe();
+        break;
+    }
+  };
 
   const applyProfileSafely = (candidate: TuningProfile, vendor: HardwareVendor = hardwareTier) => {
     const safe = clampProfileForHardware(candidate, vendor);
@@ -427,7 +563,7 @@ export function App() {
   };
 
   const handleInject = (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => {
-    if (!simRef.current) return;
+    if (isLiveDesktop || !showSimControls || !simRef.current) return;
     if (kind === 'gpu') simRef.current.pendingStallMs = 56.4;
     if (kind === 'shader') simRef.current.pendingBurstFrames = 14;
     if (kind === 'commit') simRef.current.pendingCommitSpikeFrames = 6;
@@ -472,8 +608,6 @@ export function App() {
         : updateCheck.status === 'error'
           ? 'var(--kd-flag-red)'
           : 'var(--kd-text-mid)';
-
-  const runtimeRunning = runtimeStatus?.running === true;
 
   // Shader pre-compile: read on startup and when the game stops, polled while a run is active.
   const [prewarmStatus, setPrewarmStatus] = useState<PrewarmStatus | null>(null);
@@ -526,7 +660,6 @@ export function App() {
     if (st) setPrewarmStatus(st);
     else refreshPrewarm();
   };
-
   const rememberTitleExe = (path: string) => {
     setTitleExe(path);
     try {
@@ -542,28 +675,31 @@ export function App() {
       setLaunchError('Picking and launching a title works only in the NoHitch Control Deck desktop app.');
       return null;
     }
-    const picked = await pickTitleExe();
-    if (picked) rememberTitleExe(picked);
-    return picked;
+    const { path, error } = await pickTitleExeResult();
+    if (error) {
+      setLaunchError(`Could not open file picker: ${error}`);
+      return null;
+    }
+    if (path) rememberTitleExe(path);
+    return path;
   };
 
-  const handleStopRuntime = async () => {
-    const st = await stopRuntime();
-    if (st) setRuntimeStatus(st);
+  const handleResumeDeck = () => {
     setLaunchState('standby');
+    setTick((t) => (t + 1) % 1_000_000);
   };
 
-  const handleLaunchClick = async () => {
-    if (launchState === 'hidden-gaming') {
-      setLaunchState('standby');
-      return;
-    }
-    if (launchState === 'launching') return;
-    // A running Runtime can always be stopped, even when Preflight shows a block.
-    if (runtimeRunning) {
-      await handleStopRuntime();
-      return;
-    }
+  const handleStopRuntime = () =>
+    executeUserStop({
+      setStoppedByUser: setUserStopGuard,
+      setLaunchError,
+      setRuntimeStatus,
+      setLaunchStateStandby: () => setLaunchState('standby'),
+      stopRuntime: stopRuntimeResult,
+    });
+
+  const handleLaunchRuntime = async () => {
+    if (launchState === 'launching' || runtimeRunning) return;
     if (preflight.verdict === 'BLOCKED') {
       setActiveTab('preflight');
       return;
@@ -579,12 +715,31 @@ export function App() {
       if (!picked) return;
       target = picked;
     }
+    setUserStopGuard(false);
     setLaunchState('launching');
     setLaunchWarnings([]);
     try {
       const st = await launchRuntime(deckLaunchRequest(ownChoices, target));
       setLaunchWarnings(st.warnings);
       setRuntimeStatus(st);
+      if (st.running) {
+        pollEpochRef.current += 1;
+        resetLiveTelemetryForLaunch({
+          setSimState: (s) => {
+            simRef.current = s;
+          },
+          setCursor: (c) => {
+            liveCursorRef.current = c;
+          },
+          clearSelectedStall: () => setSelectedStall(null),
+          clearSelectedFrameIndex: () => setSelectedFrameIndex(null),
+          setLiveConnected: setLiveRuntimeConnected,
+          setSessionMode: setTelemetrySessionMode,
+          clearLastRunAt: () => setLastRunAt(null),
+          clearHeroAvgMs: () => setHeroAvgMs(null),
+        });
+        setTick((t) => (t + 1) % 1_000_000);
+      }
       setLaunchState(st.running ? 'hidden-gaming' : 'standby');
     } catch (err) {
       setLaunchError(err instanceof Error ? err.message : String(err));
@@ -592,21 +747,55 @@ export function App() {
     }
   };
 
+  const controls = resolvePrimaryControls({
+    launchState,
+    runtimeRunning,
+    preflightVerdict: preflight.verdict,
+  });
+
+  const executePrimaryAction = (action: PrimaryControlAction) => {
+    switch (action) {
+      case 'resume-deck':
+        handleResumeDeck();
+        break;
+      case 'stop-runtime':
+        void handleStopRuntime();
+        break;
+      case 'inspect-block':
+        setActiveTab('preflight');
+        break;
+      case 'launch':
+        void handleLaunchRuntime();
+        break;
+      case 'none':
+        break;
+    }
+  };
+
   // On open (or a webview reload), pick up a Runtime the backend is already tracking.
   useEffect(() => {
-    void getRuntimeStatus().then((st) => {
-      if (st && st.pid !== null) setRuntimeStatus(st);
+    if (!isLiveDesktop) return;
+    void getRuntimeStatusResult().then(({ status, error }) => {
+      if (error) {
+        setLaunchError(`Could not read Runtime status: ${error}`);
+        return;
+      }
+      if (status && status.pid !== null) setRuntimeStatus(status);
     });
-  }, []);
+  }, [isLiveDesktop]);
 
   // While the Runtime runs, read its real state once a second; drop out of gaming mode when it exits.
   useEffect(() => {
     if (!runtimeRunning) return;
     const id = window.setInterval(() => {
-      void getRuntimeStatus().then((st) => {
-        if (!st) return;
-        setRuntimeStatus(st);
-        if (!st.running) setLaunchState('standby');
+      void getRuntimeStatusResult().then(({ status, error }) => {
+        if (error) {
+          setLaunchError(`Could not read Runtime status: ${error}`);
+          return;
+        }
+        if (!status) return;
+        setRuntimeStatus(status);
+        if (!status.running) setLaunchState('standby');
       });
     }, 1000);
     return () => window.clearInterval(id);
@@ -619,6 +808,29 @@ export function App() {
       : preflight.verdict === 'CHECK'
         ? 'is-check'
         : 'is-ready';
+
+  const connectionBadge = describeConnectionBadge({
+    isDesktop: isLiveDesktop,
+    liveRuntimeConnected,
+    runtimeRunning,
+    launchState,
+  });
+  const commitReadout = latest
+    ? describeCommit(latest)
+    : { value: '—', foot: 'Waiting for game runtime', barPercent: 0, red: false };
+  const vramReadout = formatVramReadout(latest);
+  const userStopped = stoppedByUser || stopRequestedRef.current;
+  const runtimeStatusIsError = isRuntimeErrorStatus(runtimeStatus, { stoppedByUser: userStopped });
+  const sessionTag =
+    telemetrySessionMode === 'live'
+      ? 'Live session'
+      : telemetrySessionMode === 'last-run'
+        ? lastRunAt
+          ? `Last run (idle · ${lastRunAt})`
+          : 'Last run (idle)'
+        : telemetrySessionMode === 'simulated'
+          ? 'Browser preview (simulated)'
+          : 'Waiting for game runtime';
 
   return (
     <div className="kd-shell">
@@ -640,11 +852,7 @@ export function App() {
             <circle cx="110" cy="64" r="4" fill="#22C55E" />
           </svg>
           <span className="kd-brand-word">NOHITCH</span>
-          <span className="kd-brand-tag">
-            {liveRuntimeConnected
-              ? 'Live Runtime Telemetry'
-              : 'Simulated Replay · Attach Tauri Runtime for live host'}
-          </span>
+          <span className="kd-brand-tag">{connectionBadge}</span>
         </div>
 
         <div className="kd-topbar-status">
@@ -700,17 +908,21 @@ export function App() {
             <span className="kd-status-value is-amber">{activeProfile.name}</span>
           </div>
 
-          <button type="button" className="kd-key" onClick={() => void handleLaunchClick()}>
-            {launchState === 'hidden-gaming'
-              ? 'Resume Deck (graphs paused)'
-              : launchState === 'launching'
-                ? 'Starting…'
-                : runtimeRunning
-                  ? 'Stop Runtime'
-                  : preflight.verdict === 'BLOCKED'
-                    ? 'Inspect Block'
-                    : 'Launch Runtime'}
-          </button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button
+              type="button"
+              className={`kd-key ${controls.topbarAction === 'stop-runtime' ? 'is-danger' : ''}`}
+              disabled={controls.topbarAction === 'none'}
+              onClick={() => executePrimaryAction(controls.topbarAction)}
+            >
+              {controls.topbarLabel}
+            </button>
+            {controls.canResumeDeck && controls.canStop ? (
+              <button type="button" className="kd-key is-danger" onClick={() => void handleStopRuntime()}>
+                Stop Runtime
+              </button>
+            ) : null}
+          </div>
         </div>
       </header>
 
@@ -824,7 +1036,7 @@ export function App() {
           className="kd-panel"
           aria-label="Runtime launcher"
           style={{
-            borderColor: launchError || (runtimeStatus && !runtimeStatus.running && runtimeStatus.exit_code !== 0)
+            borderColor: launchError || runtimeStatusIsError
               ? 'var(--kd-flag-red)'
               : runtimeRunning
                 ? 'var(--kd-kerosene)'
@@ -842,8 +1054,8 @@ export function App() {
                 </div>
                 <div className="kd-subtitle" style={{ marginTop: 4 }}>
                   {launchState === 'hidden-gaming'
-                    ? `${describeRuntimeStatus(runtimeStatus)} Graphs paused; the Deck checks the Runtime once a second.`
-                    : describeRuntimeStatus(runtimeStatus)}
+                    ? `${describeRuntimeStatus(runtimeStatus, { stoppedByUser: userStopped })} Telemetry keeps collecting in the background; graphs pause while you play.`
+                    : describeRuntimeStatus(runtimeStatus, { stoppedByUser: userStopped })}
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
@@ -861,8 +1073,8 @@ export function App() {
                   </button>
                 ) : null}
                 {launchState === 'hidden-gaming' ? (
-                  <button type="button" className="kd-key" onClick={() => setLaunchState('standby')}>
-                    Return to live deck
+                  <button type="button" className="kd-key" onClick={handleResumeDeck}>
+                    Resume Deck
                   </button>
                 ) : null}
               </div>
@@ -871,6 +1083,11 @@ export function App() {
             {launchError ? (
               <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
                 {launchError}
+              </div>
+            ) : null}
+            {telemetryError ? (
+              <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
+                Telemetry feed error: {telemetryError}
               </div>
             ) : null}
             {launchWarnings.length > 0 ? (
@@ -904,7 +1121,7 @@ export function App() {
           </div>
         </div>
 
-        {deckMode === 'compact' && activeTab === 'deck' && latest && (
+        {deckMode === 'compact' && activeTab === 'deck' && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <div className="kd-section-head">
               <div>
@@ -924,15 +1141,18 @@ export function App() {
               <div className="kd-hero-cell">
                 <span className="kd-label">Preflight Health</span>
                 <div className={`kd-verdict-word ${verdictColorClass}`} style={{ marginTop: 12 }}>
-                  {preflight.verdict}
+                  {probePending ? 'CHECKING' : preflight.verdict}
                 </div>
                 <span className="kd-metric-foot">
-                  {shaderInventory.totalShaders} replacement shaders ·{' '}
-                  {shaderInventory.precisionFaults + (simulatePreflightFault ? 1 : 0)}{' '}
-                  {shaderInventory.precisionFaults + (simulatePreflightFault ? 1 : 0) === 1
-                    ? 'fault'
-                    : 'faults'}
-                  {simulatePreflightFault ? ' (test fault)' : ''}
+                  {probePending
+                    ? 'Checking host environment…'
+                    : `${shaderInventory.totalShaders} bundled shaders (${shaderBreakdown.verified} RGB9E5-verified) · ${
+                        shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0)
+                      } ${
+                        shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0) === 1
+                          ? 'fault'
+                          : 'faults'
+                      }`}
                 </span>
               </div>
               <div className="kd-hero-cell">
@@ -942,13 +1162,13 @@ export function App() {
               </div>
               <div className="kd-hero-cell">
                 <span className="kd-label">1% Low (CapFrameX 99th)</span>
-                <div className="kd-metric-num">{latest.fps_1pct_low.toFixed(1)}</div>
-                <span className="kd-metric-foot">FPS exceeded 99% of time</span>
+                <div className="kd-metric-num">{formatMetricFps(latest?.fps_1pct_low)}</div>
+                <span className="kd-metric-foot">{latest ? sessionTag : 'Waiting for game runtime'}</span>
               </div>
               <div className="kd-hero-cell">
                 <span className="kd-label">Commit Budget</span>
-                <div className="kd-metric-num">{describeCommit(latest).value}</div>
-                <span className="kd-metric-foot">{describeCommit(latest).foot}</span>
+                <div className="kd-metric-num">{commitReadout.value}</div>
+                <span className="kd-metric-foot">{commitReadout.foot}</span>
               </div>
             </div>
 
@@ -962,7 +1182,7 @@ export function App() {
                     {unwiredProfileLabels}, which the Runtime does not read.
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div className="kd-row-actions">
                   <button type="button" className="kd-key" onClick={openAutoDetect}>
                     Detect my hardware
                   </button>
@@ -984,13 +1204,26 @@ export function App() {
                     </button>
                   ))}
                 </div>
-                <button type="button" className="kd-key" onClick={() => void handleLaunchClick()}>
-                  {preflight.verdict === 'BLOCKED'
-                    ? 'Fix Preflight Block'
-                    : runtimeRunning
-                      ? 'Stop Runtime'
-                      : 'Launch Runtime cleanly'}
-                </button>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className={`kd-key ${controls.compactAction === 'stop-runtime' ? 'is-danger' : ''}`}
+                    disabled={controls.compactAction === 'none'}
+                    onClick={() => executePrimaryAction(controls.compactAction)}
+                  >
+                    {controls.compactLabel}
+                  </button>
+                  {controls.compactAction === 'inspect-block' && controls.canStop ? (
+                    <button type="button" className="kd-key is-danger" onClick={() => void handleStopRuntime()}>
+                      Stop Runtime
+                    </button>
+                  ) : null}
+                  {controls.compactAction === 'stop-runtime' && controls.canResumeDeck ? (
+                    <button type="button" className="kd-key is-muted" onClick={handleResumeDeck}>
+                      Resume Deck
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
 
@@ -1064,27 +1297,42 @@ export function App() {
                   </button>
                 </div>
                 <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
-                    Mean {heroAvgMs.toFixed(1)} ms · 1% Low {latest.fps_1pct_low.toFixed(1)} FPS · 0.1% Low {latest.fps_01pct_low.toFixed(1)} FPS
-                  </div>
-                  <div className="kd-subtitle">
-                    {sim.stalls[0]
-                      ? `Latest incident ${sim.stalls[0].incident_id} (${sim.stalls[0].duration_ms} ms): ${sim.stalls[0].summary}`
-                      : 'Zero stalls recorded in the active session.'}
-                  </div>
+                  {latest ? (
+                    <>
+                      <div className="kd-label">{sessionTag}</div>
+                      <div style={{ fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>
+                        Mean {formatMetricMs(heroAvgMs, 1)} · 1% Low {formatMetricFps(latest.fps_1pct_low)} FPS · 0.1% Low{' '}
+                        {formatMetricFps(latest.fps_01pct_low)} FPS
+                      </div>
+                      <div className="kd-subtitle">
+                        {sim.stalls[0]
+                          ? `Latest incident ${sim.stalls[0].incident_id} (${sim.stalls[0].duration_ms} ms): ${sim.stalls[0].summary}`
+                          : 'Zero stalls recorded in this session.'}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div style={{ fontWeight: 600 }}>Waiting for game runtime</div>
+                      <div className="kd-subtitle">
+                        0 frames captured · Launch a title to record live frame pacing and stalls.
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
           </section>
         )}
 
-        {deckMode === 'pitwall' && activeTab === 'deck' && latest && (
+        {deckMode === 'pitwall' && activeTab === 'deck' && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
             <div className="kd-section-head">
               <div>
                 <h1 className="kd-title">Pit-Wall Telemetry Deck</h1>
                 <p className="kd-subtitle">
-                  60 Hz Frame Pacing oscilloscope, CapFrameX 1% / 0.1% lows, Windows Commit Budget, and Stall Diagnostics.
+                  {isLiveDesktop
+                    ? `Live telemetry feed (~4 Hz snapshots · ${sessionTag}), CapFrameX 1% / 0.1% lows, Windows Commit Budget, and Stall Diagnostics.`
+                    : 'Browser preview simulated oscilloscope, CapFrameX 1% / 0.1% lows, Windows Commit Budget, and Stall Diagnostics.'}
                 </p>
               </div>
               <div className="kd-row-actions">
@@ -1096,11 +1344,13 @@ export function App() {
                   {persistenceMode ? 'Persistence: On' : 'Persistence: Off'}
                 </button>
                 <button type="button" className="kd-key is-muted" onClick={() => setManualPaused((p) => !p)}>
-                  {manualPaused ? 'Resume 60 Hz stream' : 'Pause stream'}
+                  {manualPaused ? 'Resume stream' : 'Pause stream'}
                 </button>
-                <button type="button" className="kd-key" onClick={() => handleInject('gpu')}>
-                  Test stall flag
-                </button>
+                {showSimControls ? (
+                  <button type="button" className="kd-key" onClick={() => handleInject('gpu')}>
+                    Test stall flag
+                  </button>
+                ) : null}
               </div>
             </div>
 
@@ -1108,54 +1358,68 @@ export function App() {
               <div className="kd-hero-cell">
                 <span className="kd-label">Mean frame time (250 ms / 4 Hz pit-board readout)</span>
                 <div className="kd-hero-num-row">
-                  <span className={`kd-hero-num ${heroAvgMs > activeProfile.targetFrameMs * 1.15 ? 'is-fault' : ''}`}>
-                    {heroAvgMs.toFixed(1)}
+                  <span
+                    className={`kd-hero-num ${
+                      heroAvgMs !== null && heroAvgMs > activeProfile.targetFrameMs * 1.15 ? 'is-fault' : ''
+                    }`}
+                  >
+                    {heroAvgMs !== null ? heroAvgMs.toFixed(1) : '—'}
                   </span>
-                  <span className="kd-hero-unit">ms</span>
+                  {heroAvgMs !== null ? <span className="kd-hero-unit">ms</span> : null}
                 </div>
                 <span className="kd-metric-foot">
-                  Instant {latest.fps_instant.toFixed(1)} FPS · Target {activeProfile.targetFrameMs} ms
+                  {latest
+                    ? `Instant ${formatMetricFps(latest.fps_instant)} FPS · Target ${activeProfile.targetFrameMs} ms`
+                    : `Waiting for game runtime · Target ${activeProfile.targetFrameMs} ms`}
                 </span>
               </div>
 
               <div className="kd-hero-cell">
                 <span className="kd-label">1% Low / 0.1% Low (CapFrameX)</span>
-                <div className="kd-metric-num is-amber">{latest.fps_1pct_low.toFixed(1)}</div>
+                <div className="kd-metric-num is-amber">{formatMetricFps(latest?.fps_1pct_low)}</div>
                 <span className="kd-metric-foot">
-                  0.1% Low {latest.fps_01pct_low.toFixed(1)} FPS · P95 jitter {latest.pacing_jitter_ms.toFixed(2)} ms
+                  {latest
+                    ? `0.1% Low ${formatMetricFps(latest.fps_01pct_low)} FPS · P95 jitter ${formatMetricMs(latest.pacing_jitter_ms, 2)}`
+                    : 'Waiting for game runtime'}
                 </span>
               </div>
 
               <div className="kd-hero-cell">
                 <span className="kd-label">VRAM Budget (D3D12MA)</span>
                 <div className="kd-metric-num">
-                  {(latest.vram_used_mb / 1024).toFixed(1)}
-                  <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
-                    {' '}/ {(latest.vram_budget_mb / 1024).toFixed(1)} GiB
-                  </span>
+                  {vramReadout.primary}
+                  {vramReadout.unit ? (
+                    <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
+                      {' '}{vramReadout.unit}
+                    </span>
+                  ) : null}
                 </div>
-                <div className="kd-bar-track" style={{ marginTop: 10 }}>
-                  <div
-                    className={`kd-bar-fill ${barWidthPercent(latest.vram_used_mb, latest.vram_budget_mb) > 85 ? 'is-red' : 'is-green'}`}
-                    style={{ width: `${barWidthPercent(latest.vram_used_mb, latest.vram_budget_mb)}%` }}
-                  />
-                </div>
+                {vramReadout.foot ? (
+                  <span className="kd-metric-foot">{vramReadout.foot}</span>
+                ) : (
+                  <div className="kd-bar-track" style={{ marginTop: 10 }}>
+                    <div
+                      className={`kd-bar-fill ${vramReadout.overTarget ? 'is-red' : 'is-green'}`}
+                      style={{ width: `${vramReadout.barPercent}%` }}
+                    />
+                  </div>
+                )}
               </div>
 
               <div className="kd-hero-cell">
                 <span className="kd-label">Windows Commit Budget</span>
-                <div className={`kd-metric-num ${describeCommit(latest).red ? 'is-red' : ''}`}>
-                  {describeCommit(latest).value}
-                  <span style={{ fontSize: 18, fontWeight: 300, color: 'var(--kd-text-mid)' }}>
-                    {' '}{describeCommit(latest).foot}
-                  </span>
+                <div className={`kd-metric-num ${commitReadout.red ? 'is-red' : ''}`}>
+                  {commitReadout.value}
                 </div>
-                <div className="kd-bar-track" style={{ marginTop: 10 }}>
-                  <div
-                    className={`kd-bar-fill ${describeCommit(latest).red ? 'is-red' : ''}`}
-                    style={{ width: `${describeCommit(latest).barPercent}%` }}
-                  />
-                </div>
+                <span className="kd-metric-foot">{commitReadout.foot}</span>
+                {commitReadout.barPercent > 0 ? (
+                  <div className="kd-bar-track" style={{ marginTop: 10 }}>
+                    <div
+                      className={`kd-bar-fill ${commitReadout.red ? 'is-red' : ''}`}
+                      style={{ width: `${commitReadout.barPercent}%` }}
+                    />
+                  </div>
+                ) : null}
               </div>
             </div>
 
@@ -1164,7 +1428,13 @@ export function App() {
                 <div className="kd-panel-head">
                   <h2 className="kd-panel-title">Telemetry Frame oscilloscope (4 channels · shared cursor)</h2>
                   <span className="kd-label">
-                    {latest.shaders_compiled_total} shaders compiled · Queue {latest.shader_queue_depth}
+                    {latest
+                      ? `${
+                          latest.shaders_compiled_total > 0
+                            ? `${latest.shaders_compiled_total} shaders compiled · `
+                            : ''
+                        }Queue ${latest.shader_queue_depth > 0 ? latest.shader_queue_depth : '—'} · ${sessionTag}`
+                      : 'Waiting for game runtime'}
                   </span>
                 </div>
                 <TelemetryOscilloscope
@@ -1205,26 +1475,34 @@ export function App() {
                   </div>
                 )}
                 <div>
-                  {sim.stalls.slice(0, 5).map((stall) => (
-                    <div
-                      key={stall.incident_id}
-                      className="kd-check-row"
-                      style={{ cursor: 'pointer', gridTemplateColumns: '10px 76px 1fr' }}
-                      onClick={() => {
-                        setSelectedStall(stall);
-                        setSelectedFrameIndex(stall.frame_index);
-                      }}
-                    >
-                      <span className="kd-lamp is-fault" />
-                      <strong style={{ color: 'var(--kd-flag-red)', fontVariantNumeric: 'tabular-nums' }}>
-                        {stall.duration_ms} ms
-                      </strong>
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{stall.incident_id}</div>
-                        <div className="kd-subtitle">{stall.summary}</div>
+                  {sim.stalls.length === 0 ? (
+                    <div className="kd-panel-body">
+                      <div className="kd-subtitle">
+                        {latest ? 'No stalls recorded in this session.' : 'Waiting for game runtime.'}
                       </div>
                     </div>
-                  ))}
+                  ) : (
+                    sim.stalls.slice(0, 5).map((stall) => (
+                      <div
+                        key={stall.incident_id}
+                        className="kd-check-row"
+                        style={{ cursor: 'pointer', gridTemplateColumns: '10px 76px 1fr' }}
+                        onClick={() => {
+                          setSelectedStall(stall);
+                          setSelectedFrameIndex(stall.frame_index);
+                        }}
+                      >
+                        <span className="kd-lamp is-fault" />
+                        <strong style={{ color: 'var(--kd-flag-red)', fontVariantNumeric: 'tabular-nums' }}>
+                          {stall.duration_ms} ms
+                        </strong>
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{stall.incident_id}</div>
+                          <div className="kd-subtitle">{stall.summary}</div>
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             </div>
@@ -1284,9 +1562,13 @@ export function App() {
             <PreflightPanel
               verdict={preflight.verdict}
               checks={preflight.checks}
-              simulateFault={simulatePreflightFault}
-              onToggleSimulateFault={() => setSimulatePreflightFault((v) => !v)}
+              simulateFault={showSimControls ? simulatePreflightFault : false}
+              onToggleSimulateFault={
+                showSimControls ? () => setSimulatePreflightFault((v) => !v) : undefined
+              }
               onRerunPreflight={runRealHostProbe}
+              onAction={handlePreflightAction}
+              probePending={probePending}
               lastCheckedLabel={lastPreflightAt}
             />
           </section>
@@ -1314,8 +1596,7 @@ export function App() {
               onDetected={(probe) => {
                 setAutoDetectStart(false);
                 if (probe) {
-                  setHardwareFingerprint(fingerprintOf(probe));
-                  setHardwareChangedNotice(false);
+                  recordDetectedHardware(probe);
                 }
               }}
               onApply={(result) => applyAutoDetectResult(result)}
@@ -1372,7 +1653,7 @@ export function App() {
               <div>
                 <h1 className="kd-title">Shader &amp; Graphics Precision Inspector</h1>
                 <p className="kd-subtitle">
-                  Live audit of NoHitch&apos;s pure original replacement shaders, Precision Guards, and Ray Structure Views.
+                  Bundled shader manifest (static build-time snapshot of replacement shaders, Precision Guards, and Ray Structure Views).
                 </p>
               </div>
             </div>
@@ -1397,7 +1678,7 @@ export function App() {
                 setSelectedStall(s);
                 setSelectedFrameIndex(s.frame_index);
               }}
-              onInjectStall={handleInject}
+              onInjectStall={showSimControls ? handleInject : undefined}
             />
           </section>
         )}

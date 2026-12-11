@@ -24,7 +24,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Canonical schema identifiers for IPC and state files.
 pub const HOST_PROBE_SCHEMA_VERSION: &str = "nohitch.host_probe.v1";
@@ -134,6 +134,86 @@ fn non_empty_path(arg: Option<String>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Bundled runtime binaries, optional upscaler DLLs, and install-folder shaders beside the Runtime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeBundleProbe {
+    pub runtime_exe_found: bool,
+    pub streamline_dlls_present: bool,
+    pub dlss_dll_present: bool,
+    pub fsr_dll_present: bool,
+    pub shader_replace_dir_count: u32,
+}
+
+/// Checks whether `nohitch-runtime.exe`, Streamline/DLSS/FSR DLLs, and compiled
+/// `shader-replace/*.dxil` files are present using the exact paths the Runtime loads from.
+pub fn probe_runtime_bundle_in(
+    runtime_dir: &Path,
+    streamline_dir_env: Option<&Path>,
+    dlss_path_env: Option<&Path>,
+    fsr_path_env: Option<&Path>,
+    shader_replace_env: Option<&Path>,
+) -> RuntimeBundleProbe {
+    let has_file = |dir: Option<&Path>, name: &str| -> bool {
+        dir.is_some_and(|d| d.join(name).is_file())
+    };
+    let runtime_exe_found = runtime_dir.join(launcher::RUNTIME_EXE_NAME).is_file();
+    // Matches `crates/larp-gpu/src/streamline.rs:369-373`: LARP_STREAMLINE_DIR if set,
+    // else `<runtime_dir>/streamline/sl.interposer.dll` (never `<runtime_dir>/sl.interposer.dll`).
+    let streamline_sub = runtime_dir.join("streamline");
+    let streamline_dir = streamline_dir_env.unwrap_or(&streamline_sub);
+    let streamline_dlls_present = streamline_dir.join("sl.interposer.dll").is_file();
+    // Matches `crates/larp-gpu/src/dlss.rs:653`: DLSS SR loads `_nvngx.dll` from the NVIDIA
+    // driver automatically; `LARP_DLSS_PATH` is strictly an optional model-folder override.
+    let dlss_dll_present =
+        dlss_path_env.is_some_and(|p| p.is_file() || p.join("nvngx_dlss.dll").is_file());
+    // Matches `crates/larp-gpu/src/ffx.rs:329-333`: FSR loads ONLY from `LARP_FSR_PATH`,
+    // never from `runtime_dir` directly.
+    let fsr_dll_present = has_file(fsr_path_env, "amd_fidelityfx_loader_dx12.dll");
+    // Matches `crates/larp-gpu/src/shader_replace.rs:215`: `LARP_SHADER_REPLACE` if set,
+    // else `<runtime_dir>/shader-replace`, counting compiled `.dxil` replacements.
+    let default_shader_replace = runtime_dir.join("shader-replace");
+    let shader_replace_dir = shader_replace_env.unwrap_or(&default_shader_replace);
+    let shader_replace_dir_count = count_dxil_files(shader_replace_dir, 0);
+
+    RuntimeBundleProbe {
+        runtime_exe_found,
+        streamline_dlls_present,
+        dlss_dll_present,
+        fsr_dll_present,
+        shader_replace_dir_count,
+    }
+}
+
+fn count_dxil_files(dir: &Path, depth: usize) -> u32 {
+    if depth > 2 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            count = count.saturating_add(count_dxil_files(&path, depth + 1));
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dxil"))
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    count
+}
+
 /// Combined host OS/CPU/storage/isolation and native DXGI hardware probe report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostProbeReport {
@@ -168,6 +248,16 @@ pub struct HostProbeReport {
     pub probe_mode: String,
     /// Total physical system RAM in MiB (`GlobalMemoryStatusEx`); 0 when unknown.
     pub total_ram_mb: u64,
+    /// Whether `nohitch-runtime.exe` exists beside the Control Deck (or at `NOHITCH_RUNTIME_EXE`).
+    pub runtime_exe_found: bool,
+    /// Whether NVIDIA Streamline (`sl.interposer.dll`) is present in `LARP_STREAMLINE_DIR` or `<runtime_dir>/streamline/`.
+    pub streamline_dlls_present: bool,
+    /// Whether an optional custom NVIDIA DLSS override (`LARP_DLSS_PATH`) is present (DLSS SR uses NVIDIA driver NGX core by default).
+    pub dlss_dll_present: bool,
+    /// Whether AMD FidelityFX FSR (`amd_fidelityfx_loader_dx12.dll`) is present in `LARP_FSR_PATH`.
+    pub fsr_dll_present: bool,
+    /// Count of compiled `.dxil` files found in `LARP_SHADER_REPLACE` or `<runtime_dir>/shader-replace` (0 when absent).
+    pub shader_replace_dir_count: u32,
     pub hardware: HardwareProbe,
 }
 
@@ -178,6 +268,8 @@ pub struct TelemetryEnvelope {
     pub fresh: bool,
     pub stale: bool,
     pub age_ms: Option<u64>,
+    #[serde(default)]
+    pub runtime_pid: Option<u32>,
     pub source_path: String,
     pub error: Option<String>,
     pub payload: Option<serde_json::Value>,
@@ -189,9 +281,20 @@ pub struct StallEnvelope {
     pub present: bool,
     pub fresh: bool,
     pub age_ms: Option<u64>,
+    #[serde(default)]
+    pub runtime_pid: Option<u32>,
     pub source_path: String,
     pub error: Option<String>,
     pub payload: Option<serde_json::Value>,
+}
+
+/// Result of probing the host for a live Runtime process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeProcessProbe {
+    /// Host probe ran and definitively observed either this live process or none (`None`).
+    Known(Option<launcher::ActiveRuntimeProcess>),
+    /// Host process state is unavailable (e.g., non-Windows fallback or pure file-age tests).
+    Unknown,
 }
 
 /// Summary returned after safely clearing derived shader cache files.
@@ -233,6 +336,21 @@ pub fn probe_host_environment_in(
     state_root: &Path,
     cache_dir_override: Option<&Path>,
     save_dir_override: Option<&Path>,
+) -> HostProbeReport {
+    probe_host_environment_with_bundle(
+        state_root,
+        cache_dir_override,
+        save_dir_override,
+        RuntimeBundleProbe::default(),
+    )
+}
+
+/// Core host environment probe with an explicit runtime-folder bundle check.
+pub fn probe_host_environment_with_bundle(
+    state_root: &Path,
+    cache_dir_override: Option<&Path>,
+    save_dir_override: Option<&Path>,
+    bundle: RuntimeBundleProbe,
 ) -> HostProbeReport {
     let cpu_logical_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -292,11 +410,16 @@ pub fn probe_host_environment_in(
         disk_space_status: hardware.disk_space_status,
         probe_mode: hardware.probe_mode.clone(),
         total_ram_mb: hardware.total_ram_mb,
+        runtime_exe_found: bundle.runtime_exe_found,
+        streamline_dlls_present: bundle.streamline_dlls_present,
+        dlss_dll_present: bundle.dlss_dll_present,
+        fsr_dll_present: bundle.fsr_dll_present,
+        shader_replace_dir_count: bundle.shader_replace_dir_count,
         hardware,
     }
 }
 
-/// Tauri command: probes OS/CPU/folder writability/isolation AND native DXGI hardware.
+/// Tauri command: probes OS/CPU/folder writability/isolation, runtime bundle, AND native DXGI hardware.
 #[tauri::command]
 fn probe_host_environment(
     cache_dir: Option<String>,
@@ -310,10 +433,43 @@ fn probe_host_environment(
     let save_override =
         non_empty_path(save_dir).or_else(|| runtime.as_ref().map(|r| r.data_dir.clone()));
 
-    probe_host_environment_in(
+    let env_dir = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    let bundle = match std::env::current_exe() {
+        Ok(deck_exe) => {
+            let runtime_exe = launcher::resolve_runtime_exe(
+                &deck_exe,
+                std::env::var_os(launcher::RUNTIME_EXE_VAR),
+            );
+            let runtime_dir = runtime_exe
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let sl_env = env_dir("LARP_STREAMLINE_DIR");
+            let dlss_env = env_dir("LARP_DLSS_PATH");
+            let fsr_env = env_dir("LARP_FSR_PATH");
+            let shader_replace_env = env_dir("LARP_SHADER_REPLACE");
+            probe_runtime_bundle_in(
+                &runtime_dir,
+                sl_env.as_deref(),
+                dlss_env.as_deref(),
+                fsr_env.as_deref(),
+                shader_replace_env.as_deref(),
+            )
+        }
+        Err(_) => RuntimeBundleProbe::default(),
+    };
+
+    probe_host_environment_with_bundle(
         &state_root,
         cache_override.as_deref(),
         save_override.as_deref(),
+        bundle,
     )
 }
 
@@ -323,12 +479,73 @@ fn get_hardware_probe() -> HardwareProbe {
     dxgi_probe::probe_hardware()
 }
 
-/// Reads `<state_root>/telemetry.v1.json` and enforces the 5-second freshness window.
-pub fn read_live_telemetry_in(state_root: &Path, now_ms: u64) -> TelemetryEnvelope {
+fn extract_payload_pid(val: &serde_json::Value) -> Option<u32> {
+    val.get("pid")
+        .or_else(|| val.get("last").and_then(|last| last.get("pid")))
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&pid| pid > 0)
+}
+
+/// Pure selection rule for choosing the active Runtime process when zero, one, or multiple
+/// `nohitch-runtime.exe` instances are alive: prefer the live process tracked by `Launcher`,
+/// otherwise choose the instance with the latest OS start time.
+pub fn select_live_runtime_process(
+    tracked: Option<launcher::ActiveRuntimeProcess>,
+    scanned: &[launcher::ActiveRuntimeProcess],
+) -> Option<launcher::ActiveRuntimeProcess> {
+    if let Some(active) = tracked {
+        if let Some(matched) = scanned.iter().find(|p| p.pid == active.pid) {
+            return Some(*matched);
+        }
+        return Some(active);
+    }
+    scanned
+        .iter()
+        .copied()
+        .max_by_key(|p| (p.started_at, p.pid))
+}
+
+/// Resolves the live Runtime process identity `(pid, started_at)` without spawning any subprocess.
+pub fn find_live_runtime_process(
+    launcher: &launcher::Launcher,
+) -> Option<launcher::ActiveRuntimeProcess> {
+    let tracked = launcher.active_process();
+    let scanned = launcher::find_running_runtime_processes_by_name(launcher::RUNTIME_EXE_NAME);
+    select_live_runtime_process(tracked, &scanned)
+}
+
+fn probe_active_runtime(launcher: &launcher::Launcher) -> RuntimeProcessProbe {
+    #[cfg(windows)]
+    {
+        RuntimeProcessProbe::Known(find_live_runtime_process(launcher))
+    }
+    #[cfg(not(windows))]
+    {
+        match launcher.active_process() {
+            Some(proc) => RuntimeProcessProbe::Known(Some(proc)),
+            None => RuntimeProcessProbe::Unknown,
+        }
+    }
+}
+
+fn system_time_to_unix_ms(time: SystemTime) -> Option<u64> {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
+/// Reads `<state_root>/telemetry.v1.json` with a strict process-identity and write-time gate
+/// (`file_mtime >= active_runtime.started_at`).
+pub fn read_live_telemetry_with_probe(
+    state_root: &Path,
+    active_runtime: RuntimeProcessProbe,
+    now: SystemTime,
+) -> TelemetryEnvelope {
     let path = state_root.join("telemetry.v1.json");
     let source_path = path.to_string_lossy().into_owned();
 
-    let (val, mtime_ms) = match read_bounded_json_object(&path) {
+    let (val, file_mtime) = match read_bounded_json_object(&path) {
         Ok(Some(res)) => res,
         Ok(None) => {
             return TelemetryEnvelope {
@@ -336,6 +553,7 @@ pub fn read_live_telemetry_in(state_root: &Path, now_ms: u64) -> TelemetryEnvelo
                 fresh: false,
                 stale: true,
                 age_ms: None,
+                runtime_pid: None,
                 source_path,
                 error: None,
                 payload: None,
@@ -347,6 +565,7 @@ pub fn read_live_telemetry_in(state_root: &Path, now_ms: u64) -> TelemetryEnvelo
                 fresh: false,
                 stale: true,
                 age_ms: None,
+                runtime_pid: None,
                 source_path,
                 error: Some(err),
                 payload: None,
@@ -361,6 +580,7 @@ pub fn read_live_telemetry_in(state_root: &Path, now_ms: u64) -> TelemetryEnvelo
                 fresh: false,
                 stale: true,
                 age_ms: None,
+                runtime_pid: None,
                 source_path,
                 error: Some(format!("unexpected telemetry schema: {schema}")),
                 payload: None,
@@ -368,40 +588,81 @@ pub fn read_live_telemetry_in(state_root: &Path, now_ms: u64) -> TelemetryEnvelo
         }
     }
 
+    let now_ms = system_time_to_unix_ms(now).unwrap_or(0);
+    let mtime_ms = file_mtime.and_then(system_time_to_unix_ms);
     let age_ms = compute_payload_age_ms(&val, mtime_ms, now_ms);
-    let fresh = age_ms
-        .map(|age| age <= TELEMETRY_FRESHNESS_WINDOW_MS)
-        .unwrap_or(false);
+    let payload_pid = extract_payload_pid(&val);
+
+    let (fresh, runtime_pid) = match active_runtime {
+        RuntimeProcessProbe::Known(Some(proc)) => {
+            // Reject files written for another PID or before this process started (e.g. previous run within 5 s).
+            if payload_pid.is_some_and(|p| p != proc.pid)
+                || file_mtime.is_none_or(|mt| mt < proc.started_at)
+            {
+                (false, None)
+            } else if age_ms.is_some_and(|age| age < TELEMETRY_FRESHNESS_WINDOW_MS) {
+                (true, Some(proc.pid))
+            } else {
+                // Same process is alive in a quiet gap (>5 s since last frame).
+                (false, Some(proc.pid))
+            }
+        }
+        RuntimeProcessProbe::Known(None) => (false, payload_pid),
+        RuntimeProcessProbe::Unknown => {
+            let is_fresh = age_ms.is_some_and(|age| age < TELEMETRY_FRESHNESS_WINDOW_MS);
+            (is_fresh, payload_pid)
+        }
+    };
 
     TelemetryEnvelope {
         connected: fresh,
         fresh,
         stale: !fresh,
         age_ms,
+        runtime_pid,
         source_path,
         error: None,
         payload: Some(val),
     }
 }
 
-/// Tauri command: reads live telemetry (`telemetry.v1.json`, fresh within 5 s).
-#[tauri::command]
-fn read_live_telemetry() -> TelemetryEnvelope {
-    read_live_telemetry_in(&resolve_state_dir(), current_unix_ms())
+/// Reads `<state_root>/telemetry.v1.json` and enforces the 5-second freshness window without a host process probe.
+pub fn read_live_telemetry_in(state_root: &Path, now_ms: u64) -> TelemetryEnvelope {
+    read_live_telemetry_with_probe(
+        state_root,
+        RuntimeProcessProbe::Unknown,
+        UNIX_EPOCH + Duration::from_millis(now_ms),
+    )
 }
 
-/// Reads `<state_root>/stall.v1.json` cleanly without failing when absent.
-pub fn read_stall_report_in(state_root: &Path, now_ms: u64) -> StallEnvelope {
+/// Tauri command: reads live telemetry (`telemetry.v1.json`, fresh within 5 s and written after Runtime start).
+#[tauri::command]
+fn read_live_telemetry(launcher: tauri::State<'_, launcher::Launcher>) -> TelemetryEnvelope {
+    read_live_telemetry_with_probe(
+        &resolve_state_dir(),
+        probe_active_runtime(&launcher),
+        SystemTime::now(),
+    )
+}
+
+/// Reads `<state_root>/stall.v1.json` with a strict process-identity and write-time gate
+/// (`file_mtime >= active_runtime.started_at`).
+pub fn read_live_stall_with_probe(
+    state_root: &Path,
+    active_runtime: RuntimeProcessProbe,
+    now: SystemTime,
+) -> StallEnvelope {
     let path = state_root.join("stall.v1.json");
     let source_path = path.to_string_lossy().into_owned();
 
-    let (val, mtime_ms) = match read_bounded_json_object(&path) {
+    let (val, file_mtime) = match read_bounded_json_object(&path) {
         Ok(Some(res)) => res,
         Ok(None) => {
             return StallEnvelope {
                 present: false,
                 fresh: false,
                 age_ms: None,
+                runtime_pid: None,
                 source_path,
                 error: None,
                 payload: None,
@@ -412,6 +673,7 @@ pub fn read_stall_report_in(state_root: &Path, now_ms: u64) -> StallEnvelope {
                 present: true,
                 fresh: false,
                 age_ms: None,
+                runtime_pid: None,
                 source_path,
                 error: Some(err),
                 payload: None,
@@ -425,6 +687,7 @@ pub fn read_stall_report_in(state_root: &Path, now_ms: u64) -> StallEnvelope {
                 present: true,
                 fresh: false,
                 age_ms: None,
+                runtime_pid: None,
                 source_path,
                 error: Some(format!("unexpected stall schema: {schema}")),
                 payload: None,
@@ -432,25 +695,59 @@ pub fn read_stall_report_in(state_root: &Path, now_ms: u64) -> StallEnvelope {
         }
     }
 
+    let now_ms = system_time_to_unix_ms(now).unwrap_or(0);
+    let mtime_ms = file_mtime.and_then(system_time_to_unix_ms);
     let age_ms = compute_payload_age_ms(&val, mtime_ms, now_ms);
-    let fresh = age_ms
-        .map(|age| age <= TELEMETRY_FRESHNESS_WINDOW_MS)
-        .unwrap_or(false);
+    let payload_pid = extract_payload_pid(&val);
+
+    let (fresh, runtime_pid) = match active_runtime {
+        RuntimeProcessProbe::Known(Some(proc)) => {
+            // Reject stalls written for another PID or before this process started.
+            if payload_pid.is_some_and(|p| p != proc.pid)
+                || file_mtime.is_none_or(|mt| mt < proc.started_at)
+            {
+                (false, None)
+            } else if age_ms.is_some_and(|age| age < TELEMETRY_FRESHNESS_WINDOW_MS) {
+                (true, Some(proc.pid))
+            } else {
+                (false, Some(proc.pid))
+            }
+        }
+        RuntimeProcessProbe::Known(None) => (false, None),
+        RuntimeProcessProbe::Unknown => {
+            let is_fresh = age_ms.is_some_and(|age| age < TELEMETRY_FRESHNESS_WINDOW_MS);
+            (is_fresh, payload_pid)
+        }
+    };
 
     StallEnvelope {
         present: true,
         fresh,
         age_ms,
+        runtime_pid,
         source_path,
         error: None,
         payload: Some(val),
     }
 }
 
-/// Tauri command: reads `<state_dir>/stall.v1.json` cleanly.
+/// Reads `<state_root>/stall.v1.json` cleanly without a host process probe.
+pub fn read_stall_report_in(state_root: &Path, now_ms: u64) -> StallEnvelope {
+    read_live_stall_with_probe(
+        state_root,
+        RuntimeProcessProbe::Unknown,
+        UNIX_EPOCH + Duration::from_millis(now_ms),
+    )
+}
+
+/// Tauri command: reads `<state_dir>/stall.v1.json` cleanly, gated on the live Runtime process.
 #[tauri::command]
-fn read_stall_report() -> StallEnvelope {
-    read_stall_report_in(&resolve_state_dir(), current_unix_ms())
+fn read_stall_report(launcher: tauri::State<'_, launcher::Launcher>) -> StallEnvelope {
+    read_live_stall_with_probe(
+        &resolve_state_dir(),
+        probe_active_runtime(&launcher),
+        SystemTime::now(),
+    )
 }
 
 /// Clears ONLY derived shader cache files in `cache_dir` after proving strict
@@ -925,7 +1222,7 @@ fn check_dir_writable(dir: &Path) -> bool {
 
 fn read_bounded_json_object(
     path: &Path,
-) -> Result<Option<(serde_json::Value, Option<u64>)>, String> {
+) -> Result<Option<(serde_json::Value, Option<SystemTime>)>, String> {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -942,11 +1239,7 @@ fn read_bounded_json_object(
         ));
     }
 
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64);
+    let file_mtime = meta.modified().ok();
 
     let file = fs::File::open(path)
         .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
@@ -968,7 +1261,7 @@ fn read_bounded_json_object(
         return Err("expected top-level JSON object".into());
     }
 
-    Ok(Some((val, mtime_ms)))
+    Ok(Some((val, file_mtime)))
 }
 
 fn compute_payload_age_ms(
@@ -992,13 +1285,6 @@ fn compute_payload_age_ms(
     }
 
     mtime_ms.map(|mt| now_ms.saturating_sub(mt))
-}
-
-fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Atomically writes `bytes` to `target_path` by writing and syncing a sibling temp file
@@ -1688,5 +1974,373 @@ mod tests {
             let msg = warn.expect("Windows system warning");
             assert!(msg.contains(r"C:\Games\NoHitch"), "got: {msg}");
         }
+    }
+
+    #[test]
+    fn runtime_bundle_probe_checks_runtime_dlls_and_shader_replace_dir() {
+        let root = unique_test_dir("runtime-bundle");
+        let empty = probe_runtime_bundle_in(&root, None, None, None, None);
+        assert!(!empty.runtime_exe_found);
+        assert!(!empty.streamline_dlls_present);
+        assert!(!empty.dlss_dll_present);
+        assert!(!empty.fsr_dll_present);
+        assert_eq!(empty.shader_replace_dir_count, 0);
+
+        // Stray DLLs placed directly in runtime_dir and .hlsl-only shaders MUST NOT count:
+        // - FSR only loads from LARP_FSR_PATH (ffx.rs), never runtime_dir
+        // - Streamline only loads from LARP_STREAMLINE_DIR or runtime_dir/streamline/ (streamline.rs)
+        // - DLSS SR uses NVIDIA driver NGX core; dlss_dll_present only reflects optional LARP_DLSS_PATH
+        // - shader-replace ships compiled .dxil files (shader_replace.rs), never .hlsl
+        fs::write(root.join(launcher::RUNTIME_EXE_NAME), b"exe").unwrap();
+        fs::write(root.join("sl.interposer.dll"), b"sl-wrong-dir").unwrap();
+        fs::write(root.join("nvngx_dlss.dll"), b"dlss-wrong-dir").unwrap();
+        fs::write(root.join("amd_fidelityfx_loader_dx12.dll"), b"fsr-wrong-dir").unwrap();
+        let shaders = root.join("shader-replace");
+        fs::create_dir_all(&shaders).unwrap();
+        fs::write(shaders.join("a.compute.hlsl"), b"//").unwrap();
+        fs::write(shaders.join("b.pixel.hlsl"), b"//").unwrap();
+        fs::write(shaders.join("a.compute.views"), b"//").unwrap();
+
+        let misplaced = probe_runtime_bundle_in(&root, None, None, None, None);
+        assert!(misplaced.runtime_exe_found);
+        assert!(!misplaced.streamline_dlls_present);
+        assert!(!misplaced.dlss_dll_present);
+        assert!(!misplaced.fsr_dll_present);
+        assert_eq!(misplaced.shader_replace_dir_count, 0);
+
+        // Now place compiled .dxil files and valid Runtime paths:
+        fs::create_dir_all(root.join("streamline")).unwrap();
+        fs::write(root.join("streamline").join("sl.interposer.dll"), b"sl").unwrap();
+        fs::write(shaders.join("002e93a6cc2aa355.compute.dxil"), b"dxbc").unwrap();
+        fs::write(shaders.join("7c649c422f6208e4.pixel.DXIL"), b"dxbc").unwrap();
+
+        let fsr_env = root.join("fsr-sdk");
+        fs::create_dir_all(&fsr_env).unwrap();
+        fs::write(fsr_env.join("amd_fidelityfx_loader_dx12.dll"), b"fsr").unwrap();
+
+        let dlss_env = root.join("dlss-override");
+        fs::create_dir_all(&dlss_env).unwrap();
+        fs::write(dlss_env.join("nvngx_dlss.dll"), b"dlss").unwrap();
+
+        let full = probe_runtime_bundle_in(&root, None, Some(&dlss_env), Some(&fsr_env), None);
+        assert!(full.runtime_exe_found);
+        assert!(full.streamline_dlls_present);
+        assert!(full.dlss_dll_present);
+        assert!(full.fsr_dll_present);
+        assert_eq!(full.shader_replace_dir_count, 2);
+
+        // LARP_STREAMLINE_DIR overrides runtime_dir/streamline/ (matching streamline.rs:370).
+        let sl_env_valid = root.join("custom-sl");
+        fs::create_dir_all(&sl_env_valid).unwrap();
+        fs::write(sl_env_valid.join("sl.interposer.dll"), b"sl-env").unwrap();
+        assert!(probe_runtime_bundle_in(&root, Some(&sl_env_valid), None, None, None).streamline_dlls_present);
+
+        let sl_env_empty = root.join("empty-sl");
+        fs::create_dir_all(&sl_env_empty).unwrap();
+        assert!(!probe_runtime_bundle_in(&root, Some(&sl_env_empty), None, None, None).streamline_dlls_present);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shader_replace_env_overrides_runtime_dir_shader_replace() {
+        let root = unique_test_dir("shader-replace-override");
+        let default_shaders = root.join("shader-replace");
+        fs::create_dir_all(&default_shaders).unwrap();
+        fs::write(default_shaders.join("0001.compute.dxil"), b"dxbc").unwrap();
+        fs::write(default_shaders.join("0002.pixel.dxil"), b"dxbc").unwrap();
+
+        // Without LARP_SHADER_REPLACE, falls back to <runtime_dir>/shader-replace.
+        let fallback = probe_runtime_bundle_in(&root, None, None, None, None);
+        assert_eq!(fallback.shader_replace_dir_count, 2);
+
+        // LARP_SHADER_REPLACE pointing to a custom folder overrides <runtime_dir>/shader-replace.
+        let custom_shaders = root.join("custom-shader-replace");
+        fs::create_dir_all(&custom_shaders).unwrap();
+        fs::write(custom_shaders.join("aaaa.compute.dxil"), b"dxbc").unwrap();
+        fs::write(custom_shaders.join("bbbb.pixel.dxil"), b"dxbc").unwrap();
+        fs::write(custom_shaders.join("cccc.vertex.DXIL"), b"dxbc").unwrap();
+        let overridden = probe_runtime_bundle_in(&root, None, None, None, Some(&custom_shaders));
+        assert_eq!(overridden.shader_replace_dir_count, 3);
+
+        // LARP_SHADER_REPLACE pointing to an empty folder yields 0 even though <runtime_dir>/shader-replace has files.
+        let empty_shaders = root.join("empty-shader-replace");
+        fs::create_dir_all(&empty_shaders).unwrap();
+        let overridden_empty = probe_runtime_bundle_in(&root, None, None, None, Some(&empty_shaders));
+        assert_eq!(overridden_empty.shader_replace_dir_count, 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn telemetry_envelope_populates_runtime_pid_and_deserializes_without_it() {
+        let root = unique_test_dir("telemetry-pid");
+        let now = SystemTime::now();
+        let proc = launcher::ActiveRuntimeProcess {
+            pid: 2002,
+            started_at: now - Duration::from_secs(10),
+        };
+
+        // Fresh telemetry written after process start uses active process PID.
+        write_json_with_mtime(
+            &root.join("telemetry.v1.json"),
+            &serde_json::json!({
+                "schema": TELEMETRY_SCHEMA_VERSION,
+                "last": { "frame": 15, "timestamp_us": 250_000 },
+            }),
+            now - Duration::from_millis(500),
+        );
+        let fresh = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(fresh.connected);
+        assert!(fresh.fresh);
+        assert_eq!(fresh.runtime_pid, Some(2002));
+
+        // Same-process quiet gap (>5 s old, still written after process start) keeps runtime_pid.
+        write_json_with_mtime(
+            &root.join("telemetry.v1.json"),
+            &serde_json::json!({
+                "schema": TELEMETRY_SCHEMA_VERSION,
+                "last": { "frame": 15, "timestamp_us": 250_000 },
+            }),
+            now - Duration::from_secs(7),
+        );
+        let quiet_gap = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(!quiet_gap.connected);
+        assert!(!quiet_gap.fresh);
+        assert!(quiet_gap.stale);
+        assert_eq!(quiet_gap.runtime_pid, Some(2002));
+
+        // Explicit payload.pid that disagrees with the live process is rejected as stale with runtime_pid: None.
+        write_json_with_mtime(
+            &root.join("telemetry.v1.json"),
+            &serde_json::json!({
+                "schema": TELEMETRY_SCHEMA_VERSION,
+                "pid": 7777,
+                "last": { "frame": 16, "timestamp_us": 266_000 },
+            }),
+            now - Duration::from_millis(200),
+        );
+        let mismatched = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(!mismatched.connected);
+        assert!(!mismatched.fresh);
+        assert!(mismatched.stale);
+        assert_eq!(mismatched.runtime_pid, None);
+
+        // When no live process exists, payload.pid is preserved on the stale last-run envelope.
+        let exited_with_pid = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(None), now);
+        assert!(!exited_with_pid.connected);
+        assert!(!exited_with_pid.fresh);
+        assert!(exited_with_pid.stale);
+        assert_eq!(exited_with_pid.runtime_pid, Some(7777));
+
+        // Backward-compatible deserialization when runtime_pid is omitted from older JSON.
+        let legacy: TelemetryEnvelope = serde_json::from_value(serde_json::json!({
+            "connected": true,
+            "fresh": true,
+            "stale": false,
+            "age_ms": 100,
+            "source_path": "x",
+            "error": null,
+            "payload": null,
+        }))
+        .expect("TelemetryEnvelope must default runtime_pid to None when absent");
+        assert_eq!(legacy.runtime_pid, None);
+
+        let legacy_stall: StallEnvelope = serde_json::from_value(serde_json::json!({
+            "present": true,
+            "fresh": true,
+            "age_ms": 100,
+            "source_path": "x",
+            "error": null,
+            "payload": null,
+        }))
+        .expect("StallEnvelope must default runtime_pid to None when absent");
+        assert_eq!(legacy_stall.runtime_pid, None);
+
+        // Process selection prefers tracked Launcher process, else newest started_at.
+        let older = launcher::ActiveRuntimeProcess { pid: 1001, started_at: now - Duration::from_secs(20) };
+        let newer = launcher::ActiveRuntimeProcess { pid: 2002, started_at: now - Duration::from_secs(2) };
+        assert_eq!(select_live_runtime_process(Some(older), &[older, newer]), Some(older));
+        assert_eq!(select_live_runtime_process(None, &[older, newer]), Some(newer));
+        assert_eq!(select_live_runtime_process(None, &[]), None);
+
+        // ToolHelp + GetProcessTimes query finds our own live test process without spawning any subprocess.
+        #[cfg(windows)]
+        {
+            let self_exe = std::env::current_exe().expect("current_exe");
+            let self_name = self_exe.file_name().unwrap().to_string_lossy();
+            let procs = launcher::find_running_runtime_processes_by_name(&self_name);
+            let me = procs
+                .iter()
+                .find(|p| p.pid == std::process::id())
+                .expect("expected ToolHelp + GetProcessTimes to find current test process");
+            assert!(
+                me.started_at <= SystemTime::now(),
+                "current process started_at must not be in the future"
+            );
+            assert!(
+                launcher::find_running_runtime_processes_by_name("__nohitch_nonexistent_runtime_xyz__.exe")
+                    .is_empty()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tauri_conf_configures_bundle_and_window_icon() {
+        let conf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let text = fs::read_to_string(&conf_path).expect("read tauri.conf.json");
+        let val: serde_json::Value = serde_json::from_str(&text).expect("parse tauri.conf.json");
+        let icons = val
+            .get("bundle")
+            .and_then(|b| b.get("icon"))
+            .and_then(|i| i.as_array())
+            .expect("tauri.conf.json must declare bundle.icon for window/taskbar icon wiring");
+        assert!(
+            icons.iter().any(|v| v.as_str() == Some("icons/icon.ico")),
+            "bundle.icon must include icons/icon.ico"
+        );
+        let ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        assert!(
+            ctx.default_window_icon().is_some(),
+            "Tauri context must embed default_window_icon from icons/icon.ico"
+        );
+    }
+
+    fn write_json_with_mtime(path: &Path, val: &serde_json::Value, mtime: SystemTime) {
+        fs::write(path, serde_json::to_vec(val).unwrap()).unwrap();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    #[test]
+    fn telemetry_written_before_process_start_is_not_fresh_or_tagged_with_new_pid() {
+        let root = unique_test_dir("tel-prestart");
+        let now = SystemTime::now();
+        let mtime = now - std::time::Duration::from_secs(2);
+        let started_at = now - std::time::Duration::from_secs(1);
+
+        write_json_with_mtime(
+            &root.join("telemetry.v1.json"),
+            &serde_json::json!({
+                "schema": TELEMETRY_SCHEMA_VERSION,
+                "last": { "frame": 12, "timestamp_us": 200_000 },
+            }),
+            mtime,
+        );
+
+        let proc = launcher::ActiveRuntimeProcess { pid: 2002, started_at };
+        let env = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(!env.connected, "pre-start telemetry must not be connected");
+        assert!(!env.fresh, "pre-start telemetry must not be fresh");
+        assert!(env.stale, "pre-start telemetry must be stale");
+        assert_eq!(env.runtime_pid, None, "pre-start telemetry must not be tagged with new PID");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stall_written_before_process_start_is_not_fresh() {
+        let root = unique_test_dir("stall-prestart");
+        let now = SystemTime::now();
+        let mtime = now - std::time::Duration::from_secs(2);
+        let started_at = now - std::time::Duration::from_secs(1);
+
+        write_json_with_mtime(
+            &root.join("stall.v1.json"),
+            &serde_json::json!({
+                "schema": STALL_SCHEMA_VERSION,
+                "frame": 12,
+                "stalled_ms": 125.0,
+            }),
+            mtime,
+        );
+
+        let proc = launcher::ActiveRuntimeProcess { pid: 2002, started_at };
+        let env = read_live_stall_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(env.present);
+        assert!(!env.fresh, "pre-start stall must not be fresh");
+        assert_eq!(env.runtime_pid, None, "pre-start stall must not be tagged with new PID");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn telemetry_and_stall_written_after_process_start_are_fresh_and_tagged() {
+        let root = unique_test_dir("poststart");
+        let now = SystemTime::now();
+        let mtime = now - std::time::Duration::from_millis(100);
+        let started_at = now - std::time::Duration::from_secs(1);
+
+        write_json_with_mtime(
+            &root.join("telemetry.v1.json"),
+            &serde_json::json!({
+                "schema": TELEMETRY_SCHEMA_VERSION,
+                "last": { "frame": 15, "timestamp_us": 250_000 },
+            }),
+            mtime,
+        );
+        write_json_with_mtime(
+            &root.join("stall.v1.json"),
+            &serde_json::json!({
+                "schema": STALL_SCHEMA_VERSION,
+                "frame": 15,
+                "stalled_ms": 95.0,
+            }),
+            mtime,
+        );
+
+        let proc = launcher::ActiveRuntimeProcess { pid: 2002, started_at };
+        let tel = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(tel.connected);
+        assert!(tel.fresh);
+        assert!(!tel.stale);
+        assert_eq!(tel.runtime_pid, Some(2002));
+
+        let stall = read_live_stall_with_probe(&root, RuntimeProcessProbe::Known(Some(proc)), now);
+        assert!(stall.present);
+        assert!(stall.fresh);
+        assert_eq!(stall.runtime_pid, Some(2002));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn telemetry_with_no_live_process_is_immediately_idle() {
+        let root = unique_test_dir("no-live-proc");
+        let now = SystemTime::now();
+        let mtime = now - std::time::Duration::from_millis(500);
+
+        write_json_with_mtime(
+            &root.join("telemetry.v1.json"),
+            &serde_json::json!({
+                "schema": TELEMETRY_SCHEMA_VERSION,
+                "last": { "frame": 12, "timestamp_us": 200_000 },
+            }),
+            mtime,
+        );
+        write_json_with_mtime(
+            &root.join("stall.v1.json"),
+            &serde_json::json!({
+                "schema": STALL_SCHEMA_VERSION,
+                "frame": 12,
+                "stalled_ms": 125.0,
+            }),
+            mtime,
+        );
+
+        let tel = read_live_telemetry_with_probe(&root, RuntimeProcessProbe::Known(None), now);
+        assert!(!tel.connected);
+        assert!(!tel.fresh);
+        assert!(tel.stale);
+        assert_eq!(tel.runtime_pid, None);
+
+        let stall = read_live_stall_with_probe(&root, RuntimeProcessProbe::Known(None), now);
+        assert!(stall.present);
+        assert!(!stall.fresh);
+        assert_eq!(stall.runtime_pid, None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

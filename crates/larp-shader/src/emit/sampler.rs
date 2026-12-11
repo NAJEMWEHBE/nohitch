@@ -77,10 +77,16 @@ impl StaticSampler {
     }
 
     /// Converts this static sampler to a hardware comparison sampler, preserving
-    /// its linear/anisotropic filter bits while setting D3D12 comparison reduction.
+    /// its linear/anisotropic filter bits while replacing the reduction with
+    /// D3D12 comparison reduction (D3D12 filters have one reduction field).
     pub fn with_comparison(mut self) -> Self {
         self.filter = (self.filter & !0x180) | 0x80;
         self
+    }
+
+    /// Alias of [`Self::with_comparison`]: the same sampler as a comparison sampler.
+    pub fn compared(self) -> Self {
+        self.with_comparison()
     }
 }
 
@@ -100,7 +106,6 @@ const FORCE_UNNORMALIZED: u32 = 1 << 15;
 pub fn unnormalized(w: [u32; 4]) -> bool {
     w[0] & FORCE_UNNORMALIZED != 0
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +180,16 @@ mod tests {
         let max_mode = StaticSampler::from_words([0x4000_3092, 0x00c0_0000, 0x1850_0000, 0])
             .with_comparison();
         assert_eq!(max_mode.filter, 0x95);
+    }
+
+    #[test]
+    fn comparison_replaces_the_reduction() {
+        // Linear minification and magnification, minimum reduction.
+        let s = StaticSampler::from_words([1 << 29, 0, 1 << 20 | 1 << 22, 0]);
+        assert_eq!(s.filter & 0x180, 0x100);
+        assert_eq!(s.compared().filter, s.filter & !0x180 | 0x80);
+        // A filtering sampler only gains the comparison bit.
+        let plain = StaticSampler::from_words([0, 0, 1 << 20, 0]);
+        assert_eq!(plain.compared().filter, plain.filter | 0x80);
     }
 }

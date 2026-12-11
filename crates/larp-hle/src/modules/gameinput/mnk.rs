@@ -141,8 +141,11 @@ impl Wheel {
             if ms < until {
                 return Some(key);
             }
+            // This poll shows the release, however late it comes; the gap
+            // runs from here, so the next notch is a press of its own.
             self.now = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            self.free_at = ms.max(until) + WHEEL_GAP_MS;
+            return None;
         }
         if ms >= self.free_at
             && let Some(key) = self.queue.pop_front()
@@ -480,7 +483,7 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         _ => key_held(keys, vk),
     };
     let axes = b.axes.each_ref().map(|keys| u8::from(keys.iter().copied().any(held)) as f32);
-    let moving = axes[2..6].iter().any(|a| *a != 0.0);
+    let moving = moves(&axes);
     let sprint_wanted = ui == UiMode::None && moving && b.sprint.iter().copied().any(held);
     let sprint_buttons = lock_sprint().step(sprint_wanted, now, b.sprint_mode);
     Some(PadState {
@@ -494,6 +497,12 @@ pub(super) fn sample(keys: &[KeyState]) -> Option<PadState> {
         right_x: if axes[7] - axes[6] != 0.0 { axes[7] - axes[6] } else { m.stick[0] },
         right_y: if axes[9] - axes[8] != 0.0 { axes[9] - axes[8] } else { m.stick[1] },
     })
+}
+
+/// Whether the movement keys move the left stick: by the stick they make,
+/// so two opposite keys held together are standing still.
+fn moves(axes: &[f32]) -> bool {
+    axes[3] - axes[2] != 0.0 || axes[5] - axes[4] != 0.0
 }
 
 
@@ -526,6 +535,7 @@ enum SprintMode {
     Click,
     /// The left stick held in while moving.
     HoldLs,
+    /// A tapped over and over while moving (classic console sprint style).
     TapA,
     /// A held while moving.
     HoldA,
@@ -546,7 +556,7 @@ impl SprintMode {
 /// Sprint as the pad does it, while the player moves with a sprint key held
 /// (never standing still, where the stick's click is another action).
 #[derive(Default)]
-struct Sprint {
+pub(super) struct Sprint {
     /// Since when sprint has been wanted.
     since: Option<Instant>,
 }
@@ -578,7 +588,7 @@ impl Sprint {
     }
 }
 
-fn lock_sprint() -> MutexGuard<'static, Sprint> {
+pub(super) fn lock_sprint() -> MutexGuard<'static, Sprint> {
     static SPRINT: OnceLock<Mutex<Sprint>> = OnceLock::new();
     SPRINT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -660,5 +670,59 @@ mod tests {
     fn a_bad_line_names_its_number() {
         let e = parse("A = Enter\nNotAButton = Q\n").err().unwrap();
         assert!(e.starts_with("line 2:"), "{e}");
+    }
+
+    #[test]
+    fn a_late_poll_still_shows_the_wheel_gap() {
+        let mut wheel = Wheel::default();
+        wheel.scroll(2 * WHEEL_DELTA);
+        assert_eq!(wheel.poll(0), Some(WHEEL_UP));
+        // The next poll comes well after the first press and its gap ended:
+        // the title must still see the button up between the two notches.
+        let late = WHEEL_PULSE_MS + WHEEL_GAP_MS + 10;
+        assert_eq!(wheel.poll(late), None);
+        assert_eq!(wheel.poll(late + WHEEL_GAP_MS - 1), None);
+        assert_eq!(wheel.poll(late + WHEEL_GAP_MS), Some(WHEEL_UP));
+    }
+
+    #[test]
+    fn a_prompt_poll_keeps_the_old_timing() {
+        let mut wheel = Wheel::default();
+        wheel.scroll(2 * WHEEL_DELTA);
+        assert_eq!(wheel.poll(0), Some(WHEEL_UP));
+        assert_eq!(wheel.poll(WHEEL_PULSE_MS - 1), Some(WHEEL_UP));
+        assert_eq!(wheel.poll(WHEEL_PULSE_MS), None);
+        assert_eq!(wheel.poll(WHEEL_PULSE_MS + WHEEL_GAP_MS), Some(WHEEL_UP));
+    }
+
+    #[test]
+    fn opposite_keys_are_not_movement() {
+        // left, right, up, down at 2..6
+        let axes = |held: [f32; 4]| [0.0, 0.0, held[0], held[1], held[2], held[3], 0.0, 0.0, 0.0, 0.0];
+        assert!(!moves(&axes([1.0, 1.0, 0.0, 0.0])));
+        assert!(!moves(&axes([0.0, 0.0, 1.0, 1.0])));
+        assert!(!moves(&axes([1.0, 1.0, 1.0, 1.0])));
+        assert!(!moves(&axes([0.0; 4])));
+        assert!(moves(&axes([1.0, 0.0, 0.0, 0.0])));
+        assert!(moves(&axes([1.0, 1.0, 0.0, 1.0])));
+    }
+
+    #[test]
+    fn a_hold_restarts_the_sprint_click() {
+        // Moving with sprint held all through a hold longer than the click.
+        let mut sprint = Sprint::default();
+        let mut poll = |t: Instant, holding: bool| {
+            let buttons = sprint.step(true, t, SprintMode::Click);
+            let typed = PadState { buttons, ..Default::default() };
+            super::super::unless_held(typed, holding, &mut sprint).buttons
+        };
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        for n in [0, 60, 120, 200] {
+            assert_eq!(poll(ms(n), true), 0, "held at {n} ms");
+        }
+        // After the hold, the click comes as from a standing start.
+        assert_eq!(poll(ms(220), false), 0);
+        assert_eq!(poll(ms(220) + SPRINT_DELAY, false), LEFT_STICK);
     }
 }

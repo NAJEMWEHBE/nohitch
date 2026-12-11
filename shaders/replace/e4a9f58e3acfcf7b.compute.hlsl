@@ -1,3 +1,4 @@
+// e4a9f58e3acfcf7b, compute: the scalar-form decal resolve. One group per tile of 8 x 8 pixels in the list
 // of tiles the classification left (table 1 +0xa0, a word a tile, at the group's index): for each pixel the
 // triangle the visibility texture (table 1 +0x60) names is rebuilt from its object's index and vertex buffers,
 // its position, normal and a vertex value (the "alpha" below) interpolated at the pixel's barycentrics, and
@@ -19,6 +20,7 @@
 // 0x14500000, 0 at every sample); views from the heap typed as the translation's handles, at the slots it
 // reads, with its clamps except where "Bounds" below says. t255 (strides) is in the interface and not read.
 //
+// The console code is c4183d3cbee28e8e's (the vector-form decal resolve) up to register allocation and
 // scheduling over 0x380-0x1a20 here (there 0x378-0x1a10: the triangle, its vertices, the vertex value, the
 // target's colour and material byte), 0x1c38-0x1c94 (there 0x2c60-0x2cbc: the blend), 0x2cac-0x2ed0 and
 // 0x30e8-0x3348 (there 0x2ce4-0x2f1c and 0x3124-0x336c: after the loop), and those parts are written as

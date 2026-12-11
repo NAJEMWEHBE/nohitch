@@ -295,7 +295,15 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        // No index object and no index buffer: non-indexed geometry, no
+        // index count (and no read through a null buffer).
+        let indices = if packed != 0 {
+            (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3)
+        } else if ib != 0 {
+            get::<u32>(ib + 8)
+        } else {
+            0
+        };
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
@@ -531,4 +539,27 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
     }
     larp_hle::rootsize::hooked();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_with_no_index_buffer_reads_no_index_count() {
+        // A drawable's geometry with a vertex buffer and neither a packed
+        // index object nor an index buffer.
+        let format = [0u8; 0x140];
+        let mut vb = [0u8; 0x48];
+        vb[0x38..0x40].copy_from_slice(&0x1234_0000u64.to_le_bytes());
+        vb[0x40..0x48].copy_from_slice(&(format.as_ptr() as u64).to_le_bytes());
+        let mut geometry = [0u8; 0x48];
+        geometry[8..0x10].copy_from_slice(&(vb.as_ptr() as u64).to_le_bytes());
+        let mut out = [0xAAu8; 48];
+        bvh_geometry(out.as_mut_ptr() as usize, geometry.as_ptr() as usize, 1, 0);
+        assert_eq!(u32::from_le_bytes(out[0x20..0x24].try_into().unwrap()), 0, "no indices");
+        assert_eq!(u64::from_le_bytes(out[0x10..0x18].try_into().unwrap()), 0, "no index buffer");
+        assert_eq!(out[0x19], 0x39);
+        assert_eq!(u64::from_le_bytes(out[8..0x10].try_into().unwrap()), 0x1234_0000);
+    }
 }

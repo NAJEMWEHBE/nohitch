@@ -78,6 +78,11 @@ fn host_probe_report() -> HostProbeReport {
         free_disk_gb: hardware.free_disk_gb,
         disk_space_status: hardware.disk_space_status,
         probe_mode: hardware.probe_mode.clone(),
+        runtime_exe_found: true,
+        streamline_dlls_present: true,
+        dlss_dll_present: true,
+        fsr_dll_present: true,
+        shader_replace_dir_count: 85,
         hardware,
     }
 }
@@ -88,6 +93,7 @@ fn telemetry_envelope() -> TelemetryEnvelope {
         fresh: true,
         stale: false,
         age_ms: Some(1_200),
+        runtime_pid: Some(4_242),
         source_path: format!(r"{STATE_DIR}\telemetry.v1.json"),
         error: Some("sample error text".into()),
         payload: Some(serde_json::json!({ "schema": TELEMETRY_SCHEMA_VERSION, "frames": 300 })),
@@ -99,6 +105,7 @@ fn stall_envelope() -> StallEnvelope {
         present: true,
         fresh: true,
         age_ms: Some(800),
+        runtime_pid: Some(4_242),
         source_path: format!(r"{STATE_DIR}\stall.v1.json"),
         error: Some("sample error text".into()),
         payload: Some(serde_json::json!({ "schema": STALL_SCHEMA_VERSION, "stalled_ms": 48.2 })),

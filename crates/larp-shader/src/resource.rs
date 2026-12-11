@@ -1219,6 +1219,8 @@ impl<'a> Tracer<'a> {
     /// other: the console compiler loads a descriptor (or clears an
     /// address's high half) inside a branch that skips code when no lane
     /// is left for it, and uses it after the join, where only lanes that
+    /// ran the branch are left (an alpha scheduling
+    /// pass of the title: the registers' values from before the branch,
     /// which the join also sees, are what a wave with no such lane holds).
     /// None at loop headers and without the lanes' paths.
     fn only_edge(&self, block: usize, known: &mut Known) -> Option<usize> {
@@ -1365,6 +1367,7 @@ impl<'a> Tracer<'a> {
     /// lane that walks the code with its EXEC bit clear reads no descriptor. In a form of a
     /// program without its early-outs ([`crate::ir::without_early_outs`]) every lane reaches
     /// every access, and what tells the lanes that ran a branch from those whose wave
+    /// skipped it is EXEC alone (the title's transmission mip-prefilter pass builds a
     /// sampler behind `s_and_saveexec_b64 s20, s40; s_cbranch_execz` at 0x4a0, which only a
     /// wave with no lane left takes, and samples with it at 0x4d0 after the join).
     fn only_edge_in_exec(&self, block: usize, known: &mut Known) -> Option<usize> {

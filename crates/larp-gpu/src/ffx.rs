@@ -323,14 +323,21 @@ pub fn prepare() -> Result<String, String> {
     ANSWER.get_or_init(load).clone()
 }
 
+/// The loader in `folder` (`LARP_FSR_PATH`), by absolute path: the altered
+/// search order `load` asks for is undefined for a relative one.
+fn loader_path(folder: &str) -> Result<std::path::PathBuf, String> {
+    if folder.trim().is_empty() {
+        return Err("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)".to_owned());
+    }
+    let path = std::path::Path::new(folder).join("amd_fidelityfx_loader_dx12.dll");
+    std::path::absolute(&path).map_err(|e| format!("LARP_FSR_PATH {folder:?}: no absolute path ({e})"))
+}
+
 fn load() -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
-    let folder = std::env::var("LARP_FSR_PATH")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-    let path = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+    let folder = std::env::var("LARP_FSR_PATH").unwrap_or_default();
+    let path = loader_path(&folder)?.to_string_lossy().into_owned();
     let w = wide(&path);
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
@@ -364,4 +371,33 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loader_path;
+
+    #[test]
+    fn a_relative_folder_names_an_absolute_loader() {
+        let path = loader_path("fsr").unwrap();
+        assert!(path.is_absolute(), "{}", path.display());
+        assert!(path.ends_with(r"fsr\amd_fidelityfx_loader_dx12.dll"), "{}", path.display());
+    }
+
+    #[test]
+    fn a_drive_root_keeps_its_separator() {
+        assert_eq!(
+            loader_path("C:\\").unwrap(),
+            std::path::PathBuf::from(r"C:\amd_fidelityfx_loader_dx12.dll")
+        );
+    }
+
+    #[test]
+    fn an_absolute_folder_is_kept() {
+        assert_eq!(
+            loader_path(r"C:\sdk\fsr\").unwrap(),
+            std::path::PathBuf::from(r"C:\sdk\fsr\amd_fidelityfx_loader_dx12.dll")
+        );
+        assert!(loader_path("  ").is_err());
+    }
 }

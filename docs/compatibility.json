@@ -76,6 +76,7 @@
       "descriptorHeap": "2M Unified (D3D12 Tier 3, nohitch_slots.hlsli)",
       "upscaler": "FSR; FSR frame generation (DLSS needs an NVIDIA card)",
       "automatedTests": "verified",
+      "automatedSummary": "2M heap unit tests + slot-macro check + 7-shader DXC audit",
       "physicalSilicon": "pending-hardware",
       "notes": "Passes static checks; untested on AMD hardware. Not tested with a game."
     },
@@ -87,6 +88,7 @@
       "descriptorHeap": "2M Unified / 1M Safe Parity (D3D12 Tier 3, nohitch_slots.hlsli)",
       "upscaler": "FSR or the title's own upscaler (the Runtime has no XeSS); FSR frame generation",
       "automatedTests": "verified",
+      "automatedSummary": "2M/1M heap unit tests + 7-shader DXC audit",
       "physicalSilicon": "pending-hardware",
       "notes": "Passes static checks; untested on Arc. The preset name intel-arc-xess is historical: the Runtime's upscaler choices are off, DLSS and FSR. Not tested with a game."
     },
