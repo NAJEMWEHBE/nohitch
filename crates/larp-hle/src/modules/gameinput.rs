@@ -362,6 +362,24 @@ fn held_at_menu((pad, keys): (PadState, Vec<KeyState>)) -> (PadState, Vec<KeySta
     if larp_gpu::pipeline::holding_input() { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
 
+/// The keyboard's and mouse's pad, or nothing while the input is held.
+fn unless_held(typed: PadState, holding: bool) -> PadState {
+    if holding { PadState::default() } else { typed }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn held_input_clears_the_typed_pad() {
+        // `RT = Mouse1` held while pipelines are made.
+        let typed = PadState { right_trigger: 1.0, buttons: 0x10, ..Default::default() };
+        assert_eq!(unless_held(typed, true), PadState::default());
+        assert_eq!(unless_held(typed, false), typed);
+    }
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -726,6 +744,9 @@ impl State {
             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
             None => fallback(&keys),
         };
+        // The hold at the title's menu (`held_at_menu`) holds the mouse too:
+        // `mnk` reads its buttons and look itself, not from `keys`.
+        let typed = unless_held(typed, larp_gpu::pipeline::holding_input());
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
