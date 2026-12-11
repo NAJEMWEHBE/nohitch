@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Easy Install & Play Guide
+    url: https://github.com/NAJEMWEHBE/nohitch/blob/main/docs/EASY-INSTALL-AND-PLAY-GUIDE.md
+    about: 60-second setup guide and common troubleshooting fixes.
+  - name: Settings & Tuning Guide
+    url: https://github.com/NAJEMWEHBE/nohitch/blob/main/docs/SETTINGS-AND-TUNING-GUIDE.md
+    about: Hardware-specific presets for NVIDIA RTX, AMD Radeon, Intel Arc, and 16 GB RAM PCs.

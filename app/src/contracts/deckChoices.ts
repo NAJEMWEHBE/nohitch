@@ -1,0 +1,136 @@
+import { WIRED_OVERRIDE_VALUES } from './launch';
+import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
+import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
+
+/**
+ * The user's own Deck choices (active profile, catalog choices, GPU vendor), kept in app
+ * storage so they survive a restart. Every value is pulled back into the range the Runtime
+ * takes when it is read, so a hand-edited or stale entry can never reach a launch broken.
+ */
+export interface DeckChoices {
+  version: 1;
+  hardwareTier: HardwareVendor;
+  profile: TuningProfile;
+  overrides: Record<string, string>;
+  /** Launch settings the user set by hand: Auto-Detect leaves them unticked. */
+  touched: LaunchSettingId[];
+  /** This PC's hardware at the last Auto-Detect (null before the first). */
+  hardwareFingerprint: string | null;
+}
+
+export const DECK_CHOICES_STORAGE_KEY = 'nohitch.deck-choices.v1';
+
+/** Storage the Deck reads and writes (window.localStorage in the app). */
+export interface ChoiceStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
+const UPSCALERS: TuningProfile['upscalerMode'][] = ['native', 'dlss_sr', 'dlss_rr', 'fsr', 'xess'];
+const PRESENT_MODES: TuningProfile['presentMode'][] = ['tearing_vrr', 'vsync', 'mailbox', 'immediate', 'frame_gen_dlss_g'];
+/** Catalog rows whose choice is kept; anything else in storage is dropped. */
+const KEPT_OVERRIDE_IDS = new Set([
+  'window-mode',
+  'ultrawide-aspect',
+  'hdr-mode',
+  'upscaler-quality',
+  'fg-floor',
+  'rt-quality',
+  'shader-prewarm',
+  'dstorage-stream',
+  'audio-engine',
+  'input-mode',
+  'dred-mode',
+  'cache-cap',
+]);
+
+/** Runtime ranges (launcher.rs / planRuntimeEnv). */
+const RANGES = {
+  targetFps: [1, 1000],
+  compileWorkersCap: [1, 24],
+  subrenderWorkers: [5, 8],
+  commitReserveGb: [2, 8],
+} as const;
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+function wholeInRange(v: unknown, [lo, hi]: readonly [number, number], fallback: number): number {
+  if (typeof v !== 'number' || !Number.isInteger(v)) return fallback;
+  return Math.min(hi, Math.max(lo, v));
+}
+
+function oneOf<T>(v: unknown, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(v as T) ? (v as T) : fallback;
+}
+
+function restoreProfile(raw: Record<string, unknown>): TuningProfile {
+  const stock = STOCK_PROFILES.find((p) => p.id === raw.id) ?? STOCK_PROFILES[1];
+  const bool = (v: unknown, fallback: boolean) => (typeof v === 'boolean' ? v : fallback);
+  const targetFps = wholeInRange(raw.targetFps, RANGES.targetFps, stock.targetFps);
+  return {
+    ...stock,
+    id: typeof raw.id === 'string' && raw.id.length > 0 && raw.id.length <= 64 ? raw.id : stock.id,
+    name: typeof raw.name === 'string' && raw.name.length <= 80 ? raw.name : stock.name,
+    description: typeof raw.description === 'string' && raw.description.length <= 400 ? raw.description : stock.description,
+    targetFps,
+    targetFrameMs: Number((1000 / targetFps).toFixed(2)),
+    upscalerMode: oneOf(raw.upscalerMode, UPSCALERS, stock.upscalerMode),
+    presentMode: oneOf(raw.presentMode, PRESENT_MODES, stock.presentMode),
+    commitReserveGb: wholeInRange(raw.commitReserveGb, RANGES.commitReserveGb, stock.commitReserveGb),
+    compileWorkersCap: wholeInRange(raw.compileWorkersCap, RANGES.compileWorkersCap, stock.compileWorkersCap),
+    subrenderWorkers: wholeInRange(raw.subrenderWorkers, RANGES.subrenderWorkers, stock.subrenderWorkers),
+    precisionGuardStrict: bool(raw.precisionGuardStrict, stock.precisionGuardStrict),
+    vramShieldEnabled: bool(raw.vramShieldEnabled, stock.vramShieldEnabled),
+    telemetryPauseWhenHidden: bool(raw.telemetryPauseWhenHidden, stock.telemetryPauseWhenHidden),
+  };
+}
+
+/** Validates stored choices; null when there is nothing usable (the Deck then starts on its defaults). */
+export function restoreDeckChoices(raw: unknown): DeckChoices | null {
+  if (!isObject(raw) || raw.version !== 1 || !isObject(raw.profile)) return null;
+  const overrides: Record<string, string> = {};
+  if (isObject(raw.overrides)) {
+    for (const [k, v] of Object.entries(raw.overrides)) {
+      if (!KEPT_OVERRIDE_IDS.has(k) || typeof v !== 'string' || v.length > 80) continue;
+      // A setting sent at launch keeps only a value the launch can send.
+      if (Object.hasOwn(WIRED_OVERRIDE_VALUES, k) && !WIRED_OVERRIDE_VALUES[k].includes(v)) continue;
+      overrides[k] = v;
+    }
+  }
+  const touched: LaunchSettingId[] = [];
+  if (Array.isArray(raw.touched)) {
+    for (const id of raw.touched) {
+      if (LAUNCH_SETTING_IDS.includes(id as LaunchSettingId) && !touched.includes(id as LaunchSettingId)) {
+        touched.push(id as LaunchSettingId);
+      }
+    }
+  }
+  const fp = raw.hardwareFingerprint;
+  return {
+    version: 1,
+    hardwareTier: oneOf(raw.hardwareTier, VENDORS, 'nvidia-rtx'),
+    profile: restoreProfile(raw.profile),
+    overrides,
+    touched,
+    hardwareFingerprint: typeof fp === 'string' && fp.length > 0 && fp.length <= 300 ? fp : null,
+  };
+}
+
+export function loadDeckChoices(storage: ChoiceStorage): DeckChoices | null {
+  try {
+    const text = storage.getItem(DECK_CHOICES_STORAGE_KEY);
+    return text ? restoreDeckChoices(JSON.parse(text)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDeckChoices(choices: DeckChoices, storage: ChoiceStorage): void {
+  try {
+    storage.setItem(DECK_CHOICES_STORAGE_KEY, JSON.stringify(choices));
+  } catch {
+    // Storage full or blocked: the choices still apply to this session.
+  }
+}
