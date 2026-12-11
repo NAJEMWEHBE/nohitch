@@ -1,4 +1,5 @@
 import type { StallDiagnostic } from '../contracts/telemetry';
+import { describeCommit } from '../contracts/launch';
 
 interface StallDiagnosticsPanelProps {
   stalls: StallDiagnostic[];
@@ -87,7 +88,7 @@ export function StallDiagnosticsPanel({
                 <div style={{ border: 'var(--kd-rule)', padding: 12, backgroundColor: 'var(--kd-asphalt-900)' }}>
                   <div className="kd-label">Commit Budget pressure</div>
                   <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
-                    {(active.commit_used_mb / 1024).toFixed(1)} / {(active.commit_budget_mb / 1024).toFixed(1)} GiB
+                    {describeCommit(active).value}
                   </div>
                 </div>
               </div>

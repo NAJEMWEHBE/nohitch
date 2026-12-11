@@ -101,7 +101,7 @@ describe('runtime stall file -> Control Deck stall', () => {
     expect(s.category).toBe('shader_compile_saturation');
     expect(s.summary).toBe('every compile slot is busy');
     expect(s.shader_queue_depth).toBe(48);
-    expect(s.commit_budget_mb).toBe(2048);
+    expect(s.commit_available_mb).toBe(2048);
     expect(s.remediation.length).toBeGreaterThan(10);
   });
 

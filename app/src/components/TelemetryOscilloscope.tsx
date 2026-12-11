@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StallDiagnostic } from '../contracts/telemetry';
+import { describeCommit } from '../contracts/launch';
 import type { TelemetryStreamSample } from '../services/telemetryFeed';
 
 interface TelemetryOscilloscopeProps {
@@ -286,7 +287,7 @@ export function TelemetryOscilloscope({
             <span>CPU {activeSample.frame.cpu_ms.toFixed(1)} ms</span>
             <span>GPU {activeSample.frame.gpu_ms.toFixed(1)} ms</span>
             <span>Queue {activeSample.frame.shader_queue_depth}</span>
-            <span>Commit {(activeSample.frame.commit_used_mb / 1024).toFixed(1)} GiB</span>
+            <span>Commit {describeCommit(activeSample.frame).value}</span>
           </div>
         )}
       </div>
