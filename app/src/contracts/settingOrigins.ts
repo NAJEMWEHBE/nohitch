@@ -75,6 +75,8 @@ export interface FingerprintProbe {
   cpu_logical_cores: number;
   display_refresh_hz: number;
   total_ram_mb?: number;
+  /** "fallback" when DXGI could not be read (the hardware fields are then placeholders). */
+  probe_mode?: string;
 }
 
 /** Identifies this PC's hardware for "did it change since the last detect?". */
