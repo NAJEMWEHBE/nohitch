@@ -1114,7 +1114,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
             // Out of input: when this context has an overlap buffer, keep the
             // decoder state for the continuing context and skip the 256-sample
             // flush tail (otherwise the next context overlap-adds it and those
-            // samples are heard twice). Without an overlap buffer, flush the
+            // samples are heard twice). Trade-off: an XMA context has no flag
+            // distinguishing a continuation from a final chunk, so a stream end
+            // given an overlap buffer with no continuation omits the 256-sample
+            // tail (5.3 ms at 48 kHz); without an overlap buffer, flush the
             // tail as before.
             if let Some(decoder) = &mut voice.decoder {
                 if let (Some(token), false) = (voice.overlap, voice.kept) {
@@ -1982,6 +1985,77 @@ mod tests {
         contexts.start(0, &input, FRAMES as u32, &ring, Some(&overlap));
         contexts.decode();
         assert_eq!(contexts.written(0, &ring), decode_all(&data));
+        contexts.xma.disable(0);
+    }
+
+    /// Every sample of a stream decoded in one go, plus its 256-sample flush tail.
+    fn decode_all_with_flush(data: &[u8]) -> Vec<i16> {
+        let mut decoder = xma::Decoder::new(1, 48_000);
+        let mut framer = xma::Framer::new();
+        let mut out = Vec::new();
+        let mut at = Some(32);
+        while let Some(pos) = at {
+            let frame = framer.read_frame(data, pos).expect("a synthetic frame");
+            at = frame.next;
+            decoder.decode(frame.data, frame.bits, &mut out).expect("it decodes");
+        }
+        decoder.flush(&mut out);
+        out
+    }
+
+    /// A context without an overlap buffer (`overlap: None`) flushes its
+    /// 256-sample tail when input runs out, matching the pre-PR sample count.
+    #[test]
+    fn a_context_without_an_overlap_buffer_flushes_its_tail() {
+        const FRAMES: usize = 2;
+        let data = xma::synth::packets(FRAMES, 37);
+        let expected = decode_all_with_flush(&data);
+        assert_eq!(expected.len(), FRAMES * 512 + 256);
+        let input = Memory::new(FRAMES * xma::PACKET_BYTES, 2048);
+        input.write(0, &data);
+        let ring = Memory::new(RING as usize * BLOCK_BYTES, 256);
+        let mut contexts = Contexts::new(1);
+        contexts.start(0, &input, FRAMES as u32, &ring, None);
+        contexts.decode();
+        assert_eq!(
+            contexts.written(0, &ring),
+            expected,
+            "overlap: None must emit the full decoded stream plus its 256-sample flush tail"
+        );
+        contexts.xma.disable(0);
+    }
+
+    /// Without an overlap buffer, `pcm_buffered` stays set until the 256-sample
+    /// flush tail (2 mono blocks) has been written, then clears cleanly.
+    #[test]
+    fn taking_the_final_blocks_without_overlap_waits_for_flush_tail() {
+        let input = Memory::new(xma::PACKET_BYTES, 2048);
+        input.write(0, &xma::synth::packets(1, 53));
+        let ring = Memory::new(4 * BLOCK_BYTES, 256);
+        let mut contexts = Contexts::new(1);
+        contexts.start_with_ring(0, &input, 1, &ring, None, 4);
+        contexts.xma.pump(&mut Vec::new());
+        assert_eq!(contexts.words[1] >> 31, 0, "ring is full with frame 0's 4 blocks");
+        assert!(
+            contexts.xma.slots[0].pcm_buffered.load(Ordering::Acquire),
+            "flush tail is still pending for overlap: None"
+        );
+        // Taking frame 0's 4 blocks leaves the 2-block flush tail to come.
+        contexts.xma.advance_read(0, 4);
+        assert!(
+            lock(&contexts.xma.slots[0].ring).emptied_at.is_some(),
+            "flush tail still pending"
+        );
+        contexts.xma.pump(&mut Vec::new());
+        assert!(
+            !contexts.xma.slots[0].pcm_buffered.load(Ordering::Acquire),
+            "flush tail written; no more PCM buffered"
+        );
+        // Taking the final 2 flush-tail blocks leaves nothing pending.
+        contexts.xma.advance_read(0, 2);
+        assert!(lock(&contexts.xma.slots[0].ring).emptied_at.is_none());
+        contexts.xma.advance_read(0, 0);
+        assert_eq!(contexts.xma.slots[0].counts.peek(), (0, 0));
         contexts.xma.disable(0);
     }
 
