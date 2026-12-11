@@ -1604,8 +1604,20 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
+/// Places of a list's `held_lately` shared by copies; one more after them
+/// is the fed heap's copy's alone ([`held_place`]).
 const HELD_LATELY: usize = 8;
+
+/// The place in a list's `held_lately` of the copy at `copy`
+/// ([`HostList::hold_copy`]): the fed heap's (`fed`, `crate::heapfeed`) has
+/// the last place, which no other copy takes, so the copies that root
+/// views, vertex buffers and the heap pass ask at their every use do not
+/// push it out, and every table entry of its bytes finds it with no lock;
+/// any other copy one of the first [`HELD_LATELY`] by its address (a copy
+/// is its own line of memory at least: the bits above 6).
+fn held_place(copy: usize, fed: bool) -> usize {
+    if fed { HELD_LATELY } else { (copy >> 6) % HELD_LATELY }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -1617,10 +1629,11 @@ pub(crate) struct HostList {
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
-    /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
+    /// its address falls on, the fed heap's at the last place, its own
+    /// ([`held_place`]), 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY + 1],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -2401,13 +2414,66 @@ impl Drop for Scratch {
     }
 }
 
-const SCRATCH_CHUNK: u64 = 4 << 20;
+/// A scratch chunk's bytes; more than this at once take a buffer of their
+/// own ([`HostList::scratch_at`]).
+pub(crate) const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk: most
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+/// What scratch memory is placed on ([`HostList::scratch`],
+/// [`HostList::scratch_view`]): constants a constant buffer view or a root
+/// view reads, which D3D12 places on 256 bytes
+/// (`D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT`).
+const SCRATCH_ALIGN: u64 = 256;
+/// What tables' lists are placed on ([`HostList::scratch_words`]): a stage
+/// reads them through one raw view of the whole chunk, made at its start,
+/// by 4-byte loads at the list's byte offset (`larp_shader`'s
+/// `SLOT_TABLES`); 16 bytes is also where D3D12 lets a raw view begin
+/// (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`).
+pub(crate) const LIST_ALIGN: u64 = 16;
+
+/// The bytes taken in scratch memory for `len` bytes placed on `align`.
+pub(crate) fn scratch_len(len: u64, align: u64) -> u64 {
+    len.max(1).next_multiple_of(align)
+}
+
+/// Where `len` bytes placed on `align` go in a chunk of `size` bytes whose
+/// first `used` are taken: their offset and the end of what is taken then.
+/// None if they do not fit.
+fn scratch_fit(used: u64, len: u64, align: u64, size: u64) -> Option<(u64, u64)> {
+    let at = used.checked_next_multiple_of(align)?;
+    let end = at.checked_add(len)?;
+    (end <= size).then_some((at, end))
+}
+
+/// Takes `len` bytes (as [`scratch_len`] gave them) placed on `align` in a
+/// list's scratch `chunks` (each with its bytes), the one in use `current`
+/// with its first `used` bytes taken ([`HostList::scratch_at`]): the chunk
+/// they go in and their offset in it. The chunk in use while `len` fits in
+/// what is left of it, else the next one (a list's first chunk may be a
+/// small one). Err with the bytes of the chunk to push when none has room:
+/// `current` is then past the last chunk, and the pushed one, empty, takes
+/// them when asked again.
+fn scratch_place<C>(
+    chunks: &[(C, u64)],
+    current: &mut usize,
+    used: &mut u64,
+    len: u64,
+    align: u64,
+) -> Result<(usize, u64), u64> {
+    while *current < chunks.len() {
+        if let Some((at, end)) = scratch_fit(*used, len, align, chunks[*current].1) {
+            *used = end;
+            return Ok((*current, at));
+        }
+        (*current, *used) = (*current + 1, 0);
+    }
+    *used = 0;
+    Err(if chunks.is_empty() && len <= SCRATCH_FIRST { SCRATCH_FIRST } else { SCRATCH_CHUNK })
+}
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -10424,7 +10490,19 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at(len, false, SCRATCH_ALIGN).map(|(_, gpu, data)| (gpu, data))
+    }
+
+    /// As [`Self::scratch_view`], for a table's list of words
+    /// (`crate::draw`'s `State::place`) placed on 16 bytes, not 256
+    /// ([`LIST_ALIGN`]): a list of ten words takes 48 bytes, not 256, so a
+    /// chunk holds five times the lists and fewer of them are copied
+    /// forward into another chunk.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_words(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
+        let (place, gpu, data) = self.scratch_at(len, true, LIST_ALIGN)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -10440,15 +10518,22 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at(len, true, SCRATCH_ALIGN)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
     /// [`Self::scratch`]; with `place`, also the buffer, lent as
-    /// [`Self::scratch_view`] says, and the offset in it.
+    /// [`Self::scratch_view`] says, and the offset in it. `align`: what the
+    /// bytes are placed on ([`SCRATCH_ALIGN`], [`LIST_ALIGN`]); each
+    /// caller's offset is on its own, whatever others took before it.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at(
+        &self,
+        len: u64,
+        place: bool,
+        align: u64,
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -10456,8 +10541,9 @@ impl HostList {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
         let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut *guard;
+        let len = scratch_len(len, align);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
@@ -10467,25 +10553,17 @@ impl HostList {
             self.deferred().hold_upload(buffer, len);
             return Some((place, gpu, data));
         }
-        // The chunk in use while `len` fits in what is left of it, else the
-        // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
-            (s.current, s.used) = (s.current + 1, 0);
-        }
-        if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
-            let chunk = take_chunk(host, size)?;
-            s.chunks.push((chunk, size));
-            s.used = 0;
-        }
-        let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
-        let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
+        let (index, at) = match scratch_place(&s.chunks, &mut s.current, &mut s.used, len, align) {
+            Ok(found) => found,
+            Err(size) => {
+                let chunk = take_chunk(host, size)?;
+                s.chunks.push((chunk, size));
+                // (A chunk just taken is empty and at least `len` long.)
+                scratch_place(&s.chunks, &mut s.current, &mut s.used, len, align).ok()?
+            }
+        };
+        let (data, gpu) = (s.chunks[index].0.data, s.chunks[index].0.gpu);
+        let place = place.then(|| (lent(&s.chunks[index].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
 
@@ -10730,11 +10808,22 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let fed = shadow.fed();
+        let lately = &self.held_lately[held_place(copy, fed)];
+        // Counted only where the counters are on (`crate::tablefill::add`'s
+        // own gate, asked here first): this runs at every root view, vertex
+        // buffer and heap pass use, so with them off it costs no call.
+        let counting = cfg!(feature = "diagnostics") || crate::cardzones::times();
         let first = if lately.load(Ordering::Relaxed) == copy {
+            if counting {
+                crate::tablefill::add(crate::tablefill::N::HoldsFree, 1);
+            }
             false
         } else {
+            if counting {
+                use crate::tablefill::N;
+                crate::tablefill::add(if fed { N::HoldsFedLocked } else { N::HoldsLocked }, 1);
+            }
             let mut deferred = self.deferred();
             let first = match deferred.copies_held.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
@@ -14225,5 +14314,101 @@ mod present_tests {
         // Not the shown window (none is made here).
         assert!(!is_shown_window(hwnd.0));
         assert!(!is_shown_window(std::ptr::null_mut()));
+    }
+}
+
+#[cfg(test)]
+mod per_draw_tests {
+    use super::*;
+
+    #[test]
+    fn scratch_fits_on_its_alignment() {
+        // Constants (256 bytes, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
+        // and tables' lists (16 bytes, D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT).
+        assert_eq!(scratch_fit(0, 256, SCRATCH_ALIGN, 1024), Some((0, 256)));
+        assert_eq!(scratch_fit(16, 256, SCRATCH_ALIGN, 1024), Some((256, 512)));
+        assert_eq!(scratch_fit(272, 32, LIST_ALIGN, 1024), Some((272, 304)));
+        assert_eq!(scratch_fit(260, 32, LIST_ALIGN, 1024), Some((272, 304)));
+        // Exactly full, and one byte over.
+        assert_eq!(scratch_fit(768, 256, SCRATCH_ALIGN, 1024), Some((768, 1024)));
+        assert_eq!(scratch_fit(769, 256, SCRATCH_ALIGN, 1024), None);
+        assert_eq!(scratch_fit(1008, 32, LIST_ALIGN, 1024), None);
+        assert_eq!(scratch_fit(u64::MAX - 8, 32, LIST_ALIGN, u64::MAX), None);
+    }
+
+    #[test]
+    fn scratch_lengths_round_to_their_alignment() {
+        assert_eq!(scratch_len(0, SCRATCH_ALIGN), 256);
+        assert_eq!(scratch_len(40, SCRATCH_ALIGN), 256);
+        assert_eq!(scratch_len(257, SCRATCH_ALIGN), 512);
+        assert_eq!(scratch_len(0, LIST_ALIGN), 16);
+        assert_eq!(scratch_len(40, LIST_ALIGN), 48);
+        assert_eq!(scratch_len(48, LIST_ALIGN), 48);
+    }
+
+    #[test]
+    fn mixed_scratch_keeps_every_constant_on_256_bytes() {
+        // Lists and constants taken in turn from one chunk: every constant's
+        // offset is on 256 bytes, every list's on 16, and none overlap.
+        let size = SCRATCH_FIRST;
+        let mut used = 0;
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        for n in 0..200u64 {
+            let (align, len) = if n % 3 == 0 { (SCRATCH_ALIGN, 40 + n) } else { (LIST_ALIGN, 4 * (1 + n % 29)) };
+            let len = scratch_len(len, align);
+            let Some((at, end)) = scratch_fit(used, len, align, size) else { break };
+            assert!(at.is_multiple_of(align), "{at} on {align}");
+            assert!(taken.iter().all(|&(a, b)| end <= a || at >= b), "{at}..{end} overlaps");
+            taken.push((at, end));
+            used = end;
+        }
+        assert!(taken.len() > 100);
+    }
+
+    #[test]
+    fn lists_take_less_scratch_than_on_256_bytes() {
+        // A table of 10 entries: 40 bytes of words.
+        assert_eq!(scratch_len(40, LIST_ALIGN), 48);
+        assert!(scratch_len(40, LIST_ALIGN) * 5 <= scratch_len(40, SCRATCH_ALIGN));
+    }
+
+    #[test]
+    fn the_fed_heaps_copy_has_a_place_of_its_own() {
+        assert_eq!(held_place(0x1000, true), HELD_LATELY);
+        assert_eq!(held_place(0x2_0000_0040, true), HELD_LATELY);
+        for copy in (0..4096usize).map(|k| 0x1_0000_0000 + 64 * k) {
+            let at = held_place(copy, false);
+            assert!(at < HELD_LATELY, "{copy:#x} at {at}");
+            assert_eq!(at, (copy >> 6) % HELD_LATELY);
+        }
+    }
+
+    #[test]
+    fn a_constant_after_a_list_in_one_chunk_is_still_on_256_bytes() {
+        // [`HostList::scratch_at`]'s own placement: a chunk pushed where
+        // none has room, then asked again, as it does with a chunk taken.
+        let (mut chunks, mut current, mut used) = (Vec::<((), u64)>::new(), 0, 0);
+        let mut take = |len: u64, align: u64| {
+            let len = scratch_len(len, align);
+            match scratch_place(&chunks, &mut current, &mut used, len, align) {
+                Ok(found) => found,
+                Err(size) => {
+                    chunks.push(((), size));
+                    scratch_place(&chunks, &mut current, &mut used, len, align).expect("an empty chunk")
+                }
+            }
+        };
+        // A table of 10 entries: 40 bytes of words, 48 taken on 16.
+        assert_eq!(take(40, LIST_ALIGN), (0, 0));
+        // A constant buffer view's constants next: on 256, not at 48.
+        assert_eq!(take(40, SCRATCH_ALIGN), (0, 256));
+        assert_eq!(take(40, LIST_ALIGN), (0, 512));
+        // A root view's bytes, as `HostList::scratch_view` asks.
+        assert_eq!(take(100, SCRATCH_ALIGN), (0, 768));
+        // The first chunk filled to 48 bytes short of its end by a list:
+        // the next constant goes to the start of a new chunk.
+        assert_eq!(take(SCRATCH_FIRST - 1024 - 48, LIST_ALIGN), (0, 1024));
+        assert_eq!(take(40, SCRATCH_ALIGN), (1, 0));
+        assert_eq!(chunks.iter().map(|c| c.1).collect::<Vec<_>>(), [SCRATCH_FIRST, SCRATCH_CHUNK]);
     }
 }
