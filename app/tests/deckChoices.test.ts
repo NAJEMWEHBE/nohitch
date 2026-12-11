@@ -67,6 +67,16 @@ describe('the user\'s own settings survive a restart', () => {
     expect(out.profile.subrenderWorkers).toBe(5);
   });
 
+  it('a saved value the launch cannot send (an unknown upscaler quality or DRED mode) is dropped', () => {
+    const out = restoreDeckChoices({
+      ...custom,
+      overrides: { 'upscaler-quality': 'Ultra Performance', 'dred-mode': 'Sometimes', 'hdr-mode': 'On' },
+    })!;
+    expect(out.overrides).toEqual({ 'hdr-mode': 'On' });
+    const kept = restoreDeckChoices({ ...custom, overrides: { 'upscaler-quality': 'Native AA', 'dred-mode': 'Off' } })!;
+    expect(kept.overrides).toEqual({ 'upscaler-quality': 'Native AA', 'dred-mode': 'Off' });
+  });
+
   it('a broken field falls back to the stock value of that profile, the rest is kept', () => {
     const out = restoreDeckChoices({
       ...custom,

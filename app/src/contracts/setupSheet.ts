@@ -170,9 +170,16 @@ export function reconcileTicks(
   rows: readonly SheetRow[],
   ticked: readonly LaunchSettingId[],
   prevTouched: readonly LaunchSettingId[],
-  touched: readonly LaunchSettingId[]
+  touched: readonly LaunchSettingId[],
+  prevRows: readonly SheetRow[] = rows
 ): LaunchSettingId[] {
-  const fresh = touched.filter((id) => !prevTouched.includes(id));
+  // Fresh: newly hand-set, or a value that changed since the ticks were set (a re-edit of a
+  // row already hand-set counts too).
+  const changed = (id: LaunchSettingId) => {
+    const before = rowOf(prevRows, id);
+    return before !== undefined && before.nowValue !== rowOf(rows, id)?.nowValue;
+  };
+  const fresh = LAUNCH_SETTING_IDS.filter((id) => (touched.includes(id) && !prevTouched.includes(id)) || changed(id));
   const kept = ticked.filter((id) => !fresh.includes(id) && rows.some((r) => r.id === id && !r.same));
   return resolveLinks(rows, kept, 'drop');
 }

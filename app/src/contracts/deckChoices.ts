@@ -1,3 +1,4 @@
+import { WIRED_OVERRIDE_VALUES } from './launch';
 import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
 import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
 
@@ -92,7 +93,10 @@ export function restoreDeckChoices(raw: unknown): DeckChoices | null {
   const overrides: Record<string, string> = {};
   if (isObject(raw.overrides)) {
     for (const [k, v] of Object.entries(raw.overrides)) {
-      if (KEPT_OVERRIDE_IDS.has(k) && typeof v === 'string' && v.length <= 80) overrides[k] = v;
+      if (!KEPT_OVERRIDE_IDS.has(k) || typeof v !== 'string' || v.length > 80) continue;
+      // A setting sent at launch keeps only a value the launch can send.
+      if (Object.hasOwn(WIRED_OVERRIDE_VALUES, k) && !WIRED_OVERRIDE_VALUES[k].includes(v)) continue;
+      overrides[k] = v;
     }
   }
   const touched: LaunchSettingId[] = [];

@@ -1202,10 +1202,13 @@ export function App() {
               }}
               onSelectHardwareTier={handleHardwareChange}
               onChangeProfile={(p) => {
+                // Compare what will really be kept (clamped to the card), so a preset whose
+                // DLSS the card cannot run does not mark rows hand-set that did not change.
+                const safe = clampProfileForHardware(p, hardwareTier);
                 setTouchedSettings((t) =>
-                  markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: p, overrides: settingsOverrides })
+                  markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: safe, overrides: settingsOverrides })
                 );
-                applyProfileSafely(p);
+                applyProfileSafely(safe);
               }}
               onRevertStock={() => {
                 setSettingsOverrides({});
