@@ -887,7 +887,9 @@ fn expand_patches_with_optional_swap(
         }
     }
 
-    let mut current_slots: Option<Vec<(&'static larp_keymap::ActionSpec, Option<u8>, Option<u8>)>> =
+    type ActionSlotRow = (&'static larp_keymap::ActionSpec, Option<u8>, Option<u8>);
+
+    let mut current_slots: Option<Vec<ActionSlotRow>> =
         if auto_swap {
             larp_keymap::parse_keymap(existing_text).ok().map(|km| {
                 larp_keymap::CANONICAL_ACTIONS
