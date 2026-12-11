@@ -189,6 +189,90 @@ fn end_of(pass: &mut Pass, cause: usize) {
     pass.suspended = false;
 }
 
+/// A legacy `ResourceBarrier` of `count` barriers ends the list's pass for
+/// `cause`; whether a pass was open.
+fn legacy_barrier(pass: &mut Pass, count: u32, cause: usize) -> bool {
+    let open = pass.open;
+    // Counted with the list's other calls when not empty, as an enhanced
+    // barrier that is no no-op is ([`end`]).
+    if count != 0 {
+        pass.said[2] += 1;
+    }
+    end_of(pass, cause);
+    open
+}
+
+/// The bytes between render target descriptors on the host (0 before
+/// there is a host).
+fn rtv_step() -> usize {
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    let step = STEP.load(Relaxed);
+    if step != 0 {
+        return step;
+    }
+    let Some(host) = crate::host::host() else { return 0 };
+    // SAFETY: a plain query of the host device.
+    let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) } as usize;
+    STEP.store(step, Relaxed);
+    step
+}
+
+/// The bound targets' handles ([`Pass::targets`]): `count` colour targets
+/// (with `one_range`, a range from the first handle, `step` bytes apart),
+/// then the depth target.
+///
+/// # Safety
+/// `colour` is null or points at `count` handles (one with `one_range`);
+/// `depth` is null or points at one.
+unsafe fn target_handles(
+    count: u32,
+    colour: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    one_range: bool,
+    depth: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    step: usize,
+) -> [usize; 9] {
+    let mut targets = [0usize; 9];
+    for (i, target) in targets.iter_mut().take(count.min(8) as usize).enumerate() {
+        if colour.is_null() {
+            break;
+        }
+        // SAFETY: by the contract.
+        *target = unsafe { if one_range { (*colour).ptr + i * step } else { (*colour.add(i)).ptr } };
+    }
+    if !depth.is_null() {
+        // SAFETY: by the contract.
+        targets[8] = unsafe { (*depth).ptr };
+    }
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_barrier_that_is_not_empty_is_counted() {
+        let mut pass = Pass::default();
+        legacy_barrier(&mut pass, 0, RESOURCE_BARRIER);
+        assert_eq!(pass.said[2], 0);
+        legacy_barrier(&mut pass, 2, RESOURCE_BARRIER);
+        assert_eq!(pass.said[2], 1);
+    }
+
+    #[test]
+    fn targets_set_by_range_match_targets_set_one_by_one() {
+        let handle = |ptr| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+        let one_by_one = [handle(1000), handle(1032), handle(1064)];
+        let depth = handle(5000);
+        // SAFETY: the handles above.
+        let (range, each) = unsafe {
+            (target_handles(3, &one_by_one[0], true, &depth, 32), target_handles(3, one_by_one.as_ptr(), false, &depth, 32))
+        };
+        assert_eq!(range, each);
+        assert_eq!(range, [1000, 1032, 1064, 0, 0, 0, 0, 0, 5000]);
+    }
+}
+
 fn end(list: *mut c_void, cause: usize) {
     with(list, |pass| {
         match cause {
@@ -335,11 +419,7 @@ counted!(
     l0().ResourceBarrier,
     {
         let cause = BY.replace(0).checked_sub(1).unwrap_or(RESOURCE_BARRIER);
-        let ended = with(this, |pass| {
-            let open = pass.open;
-            end_of(pass, cause);
-            open
-        });
+        let ended = with(this, |pass| legacy_barrier(pass, count, cause));
         if cause == RESOURCE_BARRIER && count != 0 && !barriers.is_null() {
             // SAFETY: the call's first entry; a transition when its type says so.
             let key = unsafe {
@@ -375,20 +455,8 @@ counted!(
     set_targets(this, count: u32, colour: *const D3D12_CPU_DESCRIPTOR_HANDLE, one_range: BOOL, depth: *const D3D12_CPU_DESCRIPTOR_HANDLE) -> (),
     l0().OMSetRenderTargets,
     {
-        let mut targets = [0usize; 9];
-        for (i, target) in targets.iter_mut().take(count.min(8) as usize).enumerate() {
-            if colour.is_null() {
-                break;
-            }
-            // SAFETY: `count` handles, or one handle starting a range of `count`.
-            *target = unsafe {
-                if one_range.as_bool() { (*colour).ptr + i } else { (*colour.add(i)).ptr }
-            };
-        }
-        if !depth.is_null() {
-            // SAFETY: the depth target's handle.
-            targets[8] = unsafe { (*depth).ptr };
-        }
+        // SAFETY: the call's handles, as the host reads them.
+        let targets = unsafe { target_handles(count, colour, one_range.as_bool(), depth, rtv_step()) };
         with(this, |pass| {
             if pass.targets == targets {
                 SAME_TARGETS.fetch_add(1, Relaxed);
