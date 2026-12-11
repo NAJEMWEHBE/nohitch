@@ -1,0 +1,9 @@
+{
+  "running": false,
+  "pid": 4242,
+  "exit_code": 1,
+  "log_tail": [
+    "runtime: sample output line"
+  ],
+  "log_path": "D:\\NoHitchState\\runtime-launch.log"
+}

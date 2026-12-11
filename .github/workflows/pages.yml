@@ -1,0 +1,78 @@
+# Publishes the NoHitch landing page (site/index.html) and its images
+# (assets/) to GitHub Pages. Settings > Pages > Source must be "GitHub Actions".
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "assets/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push waits instead of cancelling a
+# deployment that is already going out.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Stage site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # In the repo the page sits in site/ and points at ../assets/. On Pages
+      # it is the root index.html, so assets/ is copied beside it and every
+      # "../assets/" becomes "assets/". The step fails if any "../" is left.
+      - name: Stage _site
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site/assets
+          cp site/index.html _site/index.html
+          cp -R assets/. _site/assets/
+          sed -i 's#\.\./assets/#assets/#g' _site/index.html
+          if grep -n '\.\./' _site/index.html; then
+            echo "::error::_site/index.html still has a ../ reference (shown above)."
+            exit 1
+          fi
+          for ref in $(grep -oE '(href|src)="assets/[^"]+"' _site/index.html | sed -E 's/^(href|src)="//; s/"$//'); do
+            if [ ! -f "_site/$ref" ]; then
+              echo "::error::_site/index.html references $ref, which is not in assets/."
+              exit 1
+            fi
+          done
+          touch _site/.nojekyll
+          find _site -type f | sort
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

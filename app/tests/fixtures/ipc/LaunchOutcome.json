@@ -1,0 +1,18 @@
+{
+  "running": true,
+  "pid": 4242,
+  "exit_code": null,
+  "log_tail": [
+    "runtime: sample output line"
+  ],
+  "log_path": "D:\\NoHitchState\\runtime-launch.log",
+  "warnings": [
+    "XeSS has no Runtime support yet; LARP_UPSCALER not sent."
+  ],
+  "sent_env": [
+    [
+      "LARP_PIPELINE_WORKERS",
+      "8"
+    ]
+  ]
+}
