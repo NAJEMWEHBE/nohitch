@@ -592,28 +592,34 @@ function normalizePathSegments(rawPath) {
     cleaned = cleaned.slice(4);
   }
 
-  const isWindowsStyle = /^[a-zA-Z]:[\\/]/.test(cleaned) || cleaned.includes('\\');
   const unified = cleaned.replace(/\\/g, '/');
-  const rawParts = unified.split('/');
+  // \\server\share and //server/share are the same UNC path on Windows.
+  const isUnc = /^\/\/[^/]/.test(unified);
+  const isWindowsStyle = isUnc || /^[a-zA-Z]:[\\/]/.test(cleaned) || cleaned.includes('\\');
+  const norm = (part) => (isWindowsStyle ? part.toLowerCase() : part);
+  const parts = unified.split('/').filter((p) => p && p !== '.');
 
   /** @type {string[]} */
   const stack = [];
-  const hasLeadingRoot = unified.startsWith('/') && !isWindowsStyle;
-  if (hasLeadingRoot) {
+  // The root is the floor that `..` never pops: \\server\share, a drive, or /.
+  if (isUnc) {
+    stack.push(`//${norm(parts.shift() ?? '')}`);
+    if (parts.length > 0) stack.push(norm(parts.shift()));
+  } else if (/^[a-zA-Z]:$/.test(parts[0] ?? '') && /^[a-zA-Z]:\//.test(unified)) {
+    stack.push(norm(parts.shift()));
+  } else if (unified.startsWith('/')) {
     stack.push('/');
   }
+  const floor = stack.length;
 
-  for (const part of rawParts) {
-    if (!part || part === '.') {
-      continue;
-    }
+  for (const part of parts) {
     if (part === '..') {
-      if (stack.length > 1 || (stack.length === 1 && !hasLeadingRoot && !/^[a-z]:$/i.test(stack[0]))) {
+      if (stack.length > floor) {
         stack.pop();
       }
       continue;
     }
-    stack.push(isWindowsStyle ? part.toLowerCase() : part);
+    stack.push(norm(part));
   }
 
   return stack;
