@@ -32,11 +32,52 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+
+/// Holds a pre-hydrated Played Set graphics pipeline before its first draw so the
+/// in-world commit safety valve can safely release un-drawn PSOs under commit pressure
+/// while keeping the hot `Pending::made` (`OnceLock`) draw path completely lock-free.
+struct Prehydrated<T> {
+    present: AtomicBool,
+    bytes: AtomicU64,
+    slot: Mutex<Option<T>>,
+}
+
+impl<T> Prehydrated<T> {
+    fn new() -> Self {
+        Self {
+            present: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
+            slot: Mutex::new(None),
+        }
+    }
+
+    fn is_present(&self) -> bool {
+        self.present.load(Ordering::SeqCst)
+    }
+
+    fn store(&self, value: T, bytes: u64) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(value);
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.present.store(true, Ordering::SeqCst);
+    }
+
+    fn take(&self) -> Option<(T, u64)> {
+        if !self.present.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        let value = slot.take()?;
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        self.present.store(false, Ordering::SeqCst);
+        Some((value, bytes))
+    }
+}
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -44,6 +85,9 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// Pre-hydrated Played graphics PSO awaiting first draw; promoted to `made` in 0 ms
+    /// on first draw, or evicted by the in-world commit safety valve if un-drawn.
+    prehydrated: Prehydrated<HostPipeline>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -78,6 +122,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            prehydrated: Prehydrated::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -97,6 +142,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            prehydrated: Prehydrated::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -107,20 +153,35 @@ impl Pending {
         }
     }
 
+    /// Promotes a pre-hydrated Played graphics PSO into the lock-free `made` `OnceLock`
+    /// on first draw (0 ms, no D3D12 or disk call).
+    fn promote_prehydrated(&self) -> bool {
+        if let Some((hp, _)) = self.prehydrated.take() {
+            let _ = self.made.set(Some(hp));
+            return true;
+        }
+        false
+    }
+
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
     }
 
-    /// Makes the host pipeline, and keeps it if it is a compute pipeline,
+    /// Makes the host pipeline, and keeps it if it is a kept compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
-    /// as the answer); a graphics pipeline nothing has asked for is
-    /// released, its blob on disk, and stands as not queued again. That
-    /// choice is made under the queue's lock, where a first ask queues it
-    /// ([`start`]): an ask before the choice is seen by it, and one after
-    /// finds the pipeline not queued.
-    fn make(&self) {
+    /// as the answer); a pre-hydrated Played graphics pipeline sits in `prehydrated`
+    /// until first draw (or commit safety-valve release); other unasked pipelines are
+    /// released with their blob on disk and stand as not queued again.
+    fn make(self: &Arc<Self>) {
         if self.made.get().is_some() {
+            return;
+        }
+        if self.asked.load(Ordering::Acquire) != u64::MAX && self.promote_prehydrated() {
+            notify_done();
+            return;
+        }
+        if self.asked.load(Ordering::Acquire) == u64::MAX && self.prehydrated.is_present() {
             return;
         }
         let host = || match &self.base {
@@ -135,21 +196,18 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline nothing has asked for is made only for its
-        // blob (released below), EXCEPT Played Set graphics pipelines in Smart
-        // mode (bounded by `PLAYED_GFX_KEEP_CAP` and commit headroom), which
-        // hydrate in the background during the menu/load screen and stay live
-        // in `self.made` so world entry hits `0 ms` instead of synchronously
-        // loading thousands of PSOs on title recording threads.
-        let keep_played_gfx = keep_played_graphics_now(self.computes(), super::played::is_played(&self.key));
-        let warming = !self.computes() && !keep_played_gfx && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let in_played = super::played::is_played(&self.key);
+        let offline = OFFLINE.load(Ordering::Relaxed);
+        let keep_compute = should_keep_compute(prewarm_mode(), self.computes(), in_played, offline);
+        let keep_played_gfx = keep_played_graphics_now(self.computes(), in_played);
+        let warming = !keep_compute && !keep_played_gfx && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::with_pending_key(&self.key, || {
             super::blobs::unless_on_disk(warming, host)
         });
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let asked = self.asked.load(Ordering::Acquire) != u64::MAX;
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -162,33 +220,60 @@ impl Pending {
             }
             made = super::blobs::with_pending_key(&self.key, host);
         }
-        // A compute pipeline is kept for the title's dispatches; Played Set
-        // graphics pipelines stay live when `keep_played_gfx` holds; the offline
-        // pre-compile ([`super::prewarm`]) keeps nothing.
-        let compute = made.is_some() && self.computes() && !OFFLINE.load(Ordering::Relaxed);
+        let blob_bytes = super::blobs::last_blob_bytes();
+        let compute = made.is_some() && keep_compute;
         let keep_played = made.is_some() && keep_played_gfx;
-        let keep = made.is_none() || compute || keep_played || {
-            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
-            if !asked {
-                self.warmed.store(true, Ordering::Relaxed);
-                self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-            }
-            asked
-        };
-        if keep {
+        if made.is_none() || compute {
             if compute {
-                KEPT_COMPUTE.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            } else {
-                if keep_played {
-                    KEPT_PLAYED_GFX.fetch_add(1, Ordering::Relaxed);
-                }
-                KEPT_FOR_DRAWS.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+                KEPT_COMPUTE.fetch_add(1, Ordering::Relaxed);
             }
             let _ = self.made.set(made);
+        } else if keep_played {
+            // Re-check `asked` under `QUEUE` lock (preserving lock order QUEUE -> prehydrated):
+            // if a draw already asked, store directly in `made`; otherwise store in `prehydrated`
+            // and re-check `asked` after the SeqCst publication so a draw racing in the gap
+            // between our first check and `prehydrated.store` always promotes to `made`.
+            let stored_prehydrated = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                if self.asked.load(Ordering::SeqCst) != u64::MAX {
+                    let _ = self.made.set(made);
+                    false
+                } else if let Some(hp) = made {
+                    self.prehydrated.store(hp, blob_bytes);
+                    !(self.asked.load(Ordering::SeqCst) != u64::MAX && self.promote_prehydrated())
+                } else {
+                    false
+                }
+            };
+            KEPT_PLAYED_GFX.fetch_add(1, Ordering::Relaxed);
+            KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+            if stored_prehydrated {
+                PREHYDRATED
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Arc::downgrade(self));
+            }
         } else {
-            RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            let asked = {
+                let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                let asked = self.asked.load(Ordering::Acquire) != u64::MAX;
+                if !asked {
+                    self.warmed.store(true, Ordering::Relaxed);
+                    self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                }
+                asked
+            };
+            if asked {
+                if self.computes() {
+                    KEPT_COMPUTE.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = self.made.set(made);
+            } else {
+                RELEASED.fetch_add(1, Ordering::Relaxed);
+                drop(made);
+            }
         }
         notify_done();
         #[cfg(feature = "diagnostics")]
@@ -282,6 +367,9 @@ pub(crate) fn note_dropped(p: &Pending) {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    if p.prehydrated.is_present() {
+        return None;
+    }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -410,17 +498,24 @@ pub(crate) fn note_present_occluded(occluded: bool) {
 
 /// Maximum concurrent workers compiling Background Tail pipelines during active gameplay.
 const TAIL_MAX_WORKERS: usize = 2;
-/// Active workers currently compiling a Background Tail pipeline (reserved atomically under `QUEUE.lock()`).
+/// Maximum concurrent workers hydrating `TAIL_WARM_GFX` Played graphics PSOs while on the
+/// menu (pre-world), capping driver per-thread compiler heap commit amplification.
+const TAIL_WARM_GFX_MENU_MAX_WORKERS: usize = 6;
+/// Active workers currently compiling a general Background Tail pipeline (reserved under `QUEUE.lock()`).
 static TAIL_BUSY: AtomicUsize = AtomicUsize::new(0);
+/// Active workers currently hydrating a `TAIL_WARM_GFX` Played graphics pipeline (reserved under `QUEUE.lock()`).
+static WARM_GFX_BUSY: AtomicUsize = AtomicUsize::new(0);
 
-/// Active Background Tail policy: whether tail pops are allowed, max concurrent tail
-/// workers, and whether tail workers should run at normal priority (startup menu hold,
-/// world-load phase build, pre-first-frame startup, or occluded window) vs lowest
-/// priority (active rendered frames).
+/// Active Background Tail policy: whether tail pops are allowed, max concurrent general
+/// tail workers, max concurrent `TAIL_WARM_GFX` hydration workers (capped at 6 pre-world
+/// on the menu), and whether tail workers should run at normal priority (startup menu hold,
+/// world-load phase build, pre-first-frame startup, or occluded window) vs lowest priority
+/// (active rendered frames).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TailPolicy {
     pub allow: bool,
     pub max_workers: usize,
+    pub max_warm_gfx_workers: usize,
     pub normal_priority: bool,
 }
 
@@ -429,18 +524,21 @@ pub(crate) struct TailPolicy {
 ///   pauses Background Tail immediately so 100% of CPU and GPU compiler slots serve the
 ///   live `REQUESTED` pipeline.
 /// - During startup menu hold, world-load phase build, pre-first-frame startup, or an
-///   occluded/minimized window (`bulk_building || non_gameplay_ramp`): ramps Background
-///   Tail to full normal-priority speed (`max_workers`, `THREAD_PRIORITY_NORMAL`) whenever
-///   at least one compile slot of commit headroom is free (`reserve + COMMIT_PER_SLOT`).
-///   (`Queue::pop_with_tail` always drains Requested and Essential pipelines ahead of Tail.)
-/// - During active rendered frames (gameplay and animated in-game menus): caps concurrency
-///   at `TAIL_MAX_WORKERS` (2) at `THREAD_PRIORITY_LOWEST`, and auto-pauses immediately on
-///   frame-time spikes, in-progress stalls (`since_present_us > ceiling`), or tight Commit
-///   Budget (`< reserve + 2 GiB`).
+///   occluded/minimized window (`bulk_building || non_gameplay_ramp`): ramps general
+///   Background Tail to `max_workers` at `THREAD_PRIORITY_NORMAL` whenever at least one
+///   compile slot of commit headroom is free (`reserve + COMMIT_PER_SLOT`), while capping
+///   `TAIL_WARM_GFX` at `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) pre-world to prevent
+///   18-worker driver heap bloat.
+/// - During active rendered frames: caps general tail at `TAIL_MAX_WORKERS` (2) at
+///   `THREAD_PRIORITY_LOWEST`, allows up to `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) for
+///   `TAIL_WARM_GFX` while still on the smooth menu (`!in_world`) and `TAIL_MAX_WORKERS`
+///   (2) in-world, and auto-pauses immediately on frame-time spikes, in-progress stalls
+///   (`since_present_us > ceiling`), or tight Commit Budget (`< reserve + 2 GiB`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tail_policy(
     bulk_building: bool,
     non_gameplay_ramp: bool,
+    in_world: bool,
     in_wait: u64,
     max_workers: usize,
     last_frame_us: u32,
@@ -449,27 +547,48 @@ pub(crate) fn tail_policy(
     avail_commit_bytes: u64,
     reserve_bytes: u64,
 ) -> TailPolicy {
+    let paused = TailPolicy { allow: false, max_workers: 0, max_warm_gfx_workers: 0, normal_priority: false };
     if in_wait > 0 {
-        return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
+        return paused;
     }
     if bulk_building || non_gameplay_ramp {
         if avail_commit_bytes >= reserve_bytes.saturating_add(COMMIT_PER_SLOT) && max_workers > 0 {
-            return TailPolicy { allow: true, max_workers, normal_priority: true };
+            let max_warm_gfx = if in_world {
+                max_workers
+            } else {
+                TAIL_WARM_GFX_MENU_MAX_WORKERS.min(max_workers)
+            };
+            return TailPolicy {
+                allow: true,
+                max_workers,
+                max_warm_gfx_workers: max_warm_gfx,
+                normal_priority: true,
+            };
         }
-        return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
+        return paused;
     }
     if target_frame_us > 0 {
         let ceiling = u64::from(target_frame_us) * 115 / 100;
         let worst_us = u64::from(last_frame_us).max(since_present_us);
         if worst_us > ceiling {
-            return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
+            return paused;
         }
     }
     if avail_commit_bytes < reserve_bytes.saturating_add(2 * GIB) {
-        return TailPolicy { allow: false, max_workers: 0, normal_priority: false };
+        return paused;
     }
     let cap = TAIL_MAX_WORKERS.min(max_workers);
-    TailPolicy { allow: cap > 0, max_workers: cap, normal_priority: false }
+    let warm_gfx_cap = if in_world {
+        cap
+    } else {
+        TAIL_WARM_GFX_MENU_MAX_WORKERS.min(max_workers)
+    };
+    TailPolicy {
+        allow: cap > 0,
+        max_workers: cap,
+        max_warm_gfx_workers: warm_gfx_cap,
+        normal_priority: false,
+    }
 }
 
 fn current_tail_policy() -> TailPolicy {
@@ -486,6 +605,7 @@ fn current_tail_policy() -> TailPolicy {
     tail_policy(
         bulk_building(),
         non_gameplay_ramp,
+        IN_WORLD.load(Ordering::Relaxed),
         IN_WAIT.load(Ordering::Relaxed),
         max_workers,
         LAST_FRAME_TIME_US.load(Ordering::Relaxed),
@@ -525,7 +645,7 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::SeqCst, Ordering::Relaxed).is_ok()
     {
         ensure_played_loaded();
         super::played::note(&p.key);
@@ -535,20 +655,26 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    if p.made.get().is_none() {
+    if p.made.get().is_none() && !p.promote_prehydrated() {
         let stood = Instant::now();
         start(p, REQUESTED);
-        let waited = if waits_for_all() {
-            wait_for(p, frame);
-            true
-        } else {
-            let mut waited = wait(p, frame);
-            if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                waited |= wait_lasting(p, frame);
-            }
-            waited
-        };
-        note_stood(waited, stood.elapsed().as_micros() as u64, p.made.get().is_none());
+        if p.made.get().is_none() && !p.promote_prehydrated() {
+            let waited = if waits_for_all() {
+                wait_for(p, frame);
+                true
+            } else {
+                let mut waited = wait(p, frame);
+                if p.made.get().is_none()
+                    && !p.promote_prehydrated()
+                    && p.lasting()
+                    && p.asked.load(Ordering::Relaxed) == frame
+                {
+                    waited |= wait_lasting(p, frame);
+                }
+                waited
+            };
+            note_stood(waited, stood.elapsed().as_micros() as u64, p.made.get().is_none());
+        }
     }
     p.made.get()?.as_ref()
 }
@@ -717,7 +843,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
+        while p.made.get().is_none() && !p.promote_prehydrated() {
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -917,7 +1043,7 @@ fn claim(p: &Pending) -> bool {
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
-fn make_here(p: &Pending) {
+fn make_here(p: &Arc<Pending>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
@@ -1025,7 +1151,7 @@ fn until_made(p: &Pending, left: Duration) {
     let _waiter = DoneWaiterGuard::enter();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.promote_prehydrated() {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -1066,22 +1192,163 @@ fn queue_at(p: &Arc<Pending>, priority: u8) {
 /// (eliminates world-entry synchronous `PipelineMake` freezes while bounding RAM usage).
 const PLAYED_GFX_KEEP_CAP: u64 = 4_096;
 
-/// Extra Windows commit headroom required above `commit_reserve_bytes()` to keep
-/// pre-hydrated Played Set graphics pipelines live in memory (protects 16 GB PCs).
-const PLAYED_GFX_KEEP_HEADROOM: u64 = 2 * GIB;
+/// Pre-world (menu/loading) Windows commit headroom required above `commit_reserve_bytes()`
+/// to keep pre-hydrated Played Set graphics pipelines live in memory, reserving ~10 GiB
+/// for the upcoming world load so in-world commit headroom stays safely above 4 GiB.
+const PLAYED_GFX_PREWORLD_HEADROOM: u64 = 10 * GIB;
 
-/// Live Played Set graphics pipelines kept pre-hydrated in `Pending::made`.
+/// In-world Windows commit headroom required above `commit_reserve_bytes()` to keep
+/// newly hydrated Played Set graphics pipelines live in memory.
+const PLAYED_GFX_INWORLD_HEADROOM: u64 = 2 * GIB;
+
+/// In-world safety-valve threshold: if commit headroom falls below `commit_reserve_bytes() + 1 GiB`
+/// while in-world, release pre-hydrated Played graphics PSOs that have not been drawn yet.
+const PLAYED_GFX_EVICT_HEADROOM: u64 = GIB;
+
+/// Average draws/frame threshold distinguishing active in-world gameplay (thousands of draws)
+/// from the menu and loading screens (1–20 draws).
+const IN_WORLD_DRAW_THRESHOLD: u64 = 250;
+
+/// Whether the title has entered active world rendering (`draws/frame >= IN_WORLD_DRAW_THRESHOLD`).
+static IN_WORLD: AtomicBool = AtomicBool::new(false);
+
+/// Live Played Set graphics pipelines kept pre-hydrated (in `Pending::prehydrated` or `Pending::made`).
 static KEPT_PLAYED_GFX: AtomicU64 = AtomicU64::new(0);
 /// Whether the memory guard has logged once that Played graphics hydration paused.
 static PLAYED_GFX_GUARD_SAID: AtomicBool = AtomicBool::new(false);
+/// Registry of pre-hydrated Played graphics `Pending` entries eligible for in-world
+/// safety-valve eviction if still un-drawn under commit pressure.
+static PREHYDRATED: Mutex<Vec<Weak<Pending>>> = Mutex::new(Vec::new());
+/// Whether the in-world commit safety valve has logged its one-time release summary.
+static SAFETY_VALVE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Records the host's 1-second average draws/frame so commit guards distinguish menu/loading
+/// from in-world gameplay and run the in-world commit safety valve.
+pub(crate) fn note_world_draws(draws_per_frame: u64) {
+    if draws_per_frame >= IN_WORLD_DRAW_THRESHOLD {
+        IN_WORLD.store(true, Ordering::Relaxed);
+    }
+    if IN_WORLD.load(Ordering::Relaxed) {
+        check_commit_safety_valve();
+    }
+}
+
+/// Pure policy: commit headroom floor required to keep pre-hydrated Played graphics PSOs.
+pub(crate) fn played_gfx_headroom_floor(in_world: bool, reserve_bytes: u64) -> u64 {
+    reserve_bytes.saturating_add(if in_world {
+        PLAYED_GFX_INWORLD_HEADROOM
+    } else {
+        PLAYED_GFX_PREWORLD_HEADROOM
+    })
+}
+
+/// Pure policy: whether the in-world safety valve should release un-drawn kept Played
+/// graphics PSOs (`in_world && avail_commit < reserve + 1 GiB`).
+pub(crate) fn should_evict_prehydrated(in_world: bool, avail_commit: u64, reserve_bytes: u64) -> bool {
+    in_world && avail_commit < reserve_bytes.saturating_add(PLAYED_GFX_EVICT_HEADROOM)
+}
+
+/// Pure eviction primitive shared by the in-world safety valve and unit tests (preserving
+/// strict lock order `queue_lock -> prehydrated`): evicts an un-drawn pre-hydrated PSO
+/// (`asked == u64::MAX`), resets `warmed = true` and `queue_state = NOT_QUEUED` so any
+/// subsequent draw cleanly reloads it from its cached blob on disk, and returns `(value, bytes)`
+/// to be dropped OUTSIDE `queue_lock`. Never evicts an already-drawn (`asked != u64::MAX`) PSO.
+fn evict_prehydrated_slot<T>(
+    queue_lock: &Mutex<Queue>,
+    asked: &AtomicU64,
+    warmed: &AtomicBool,
+    queue_state: &AtomicU8,
+    prehydrated: &Prehydrated<T>,
+) -> Option<(T, u64)> {
+    if !prehydrated.is_present() || asked.load(Ordering::Acquire) != u64::MAX {
+        return None;
+    }
+    let _queue = queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.load(Ordering::Acquire) != u64::MAX {
+        return None;
+    }
+    let taken = prehydrated.take()?;
+    warmed.store(true, Ordering::Relaxed);
+    queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+    Some(taken)
+}
+
+/// Runs the in-world commit safety valve: if in-world and commit headroom falls below
+/// `commit_reserve_bytes() + 1 GiB`, releases all pre-hydrated Played graphics PSOs
+/// that have not been drawn yet (`asked == u64::MAX`) so they reload from disk if needed,
+/// and logs the release once with count and MB.
+pub(crate) fn check_commit_safety_valve() {
+    let in_world = IN_WORLD.load(Ordering::Relaxed);
+    if !in_world {
+        return;
+    }
+    let Some(avail) = available_commit_bytes_cached() else { return };
+    let reserve = commit_reserve_bytes();
+    if !should_evict_prehydrated(in_world, avail, reserve) {
+        return;
+    }
+    let candidates: Vec<Arc<Pending>> = {
+        let mut reg = PREHYDRATED.lock().unwrap_or_else(|e| e.into_inner());
+        if reg.is_empty() {
+            return;
+        }
+        reg.drain(..)
+            .filter_map(|w| w.upgrade())
+            .filter(|p| p.prehydrated.is_present())
+            .collect()
+    };
+    let mut released_count: u64 = 0;
+    let mut released_bytes: u64 = 0;
+    for p in candidates {
+        if let Some((hp, bytes)) =
+            evict_prehydrated_slot(&QUEUE, &p.asked, &p.warmed, &p.queue_state, &p.prehydrated)
+        {
+            drop(hp);
+            released_count += 1;
+            released_bytes += bytes;
+        }
+    }
+    if released_count > 0 {
+        let _ = KEPT_PLAYED_GFX.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(released_count))
+        });
+        RELEASED.fetch_add(released_count, Ordering::Relaxed);
+        if !SAFETY_VALVE_SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                released_count,
+                released_mb = released_bytes >> 20,
+                commit_headroom_gb = format_args!("{:.1}", avail as f64 / GIB as f64),
+                commit_reserve_gb = reserve / GIB,
+                "pipelines: safety valve released un-drawn kept Played graphics PSOs under commit pressure"
+            );
+        }
+    }
+}
+
+/// Pure policy: whether a compute pipeline should be kept live in `Pending::made` without
+/// having been asked yet.
+/// - In `Smart` mode: ONLY Played Set compute pipelines stay live (hydrated in `TAIL_WARM`
+///   so world entry never stalls); unplayed compute pipelines are released/warm-skipped and
+///   reload from their cached blob on first dispatch.
+/// - In `Full` / `OnDemand` modes: all compute pipelines stay live (unless offline prewarm).
+pub(crate) fn should_keep_compute(
+    mode: PrewarmMode,
+    is_compute: bool,
+    in_played_set: bool,
+    offline: bool,
+) -> bool {
+    is_compute && !offline && (mode != PrewarmMode::Smart || in_played_set)
+}
 
 /// Pure policy: whether a Played Set graphics/mesh pipeline should be pre-hydrated and
-/// kept live in `Pending::made` rather than warm-skipped/released until first draw.
+/// kept live in `Pending::prehydrated` rather than warm-skipped/released until first draw.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn should_keep_played_graphics(
     mode: PrewarmMode,
     is_compute: bool,
     in_played_set: bool,
     offline: bool,
+    in_world: bool,
     kept_so_far: u64,
     avail_commit: u64,
     reserve_bytes: u64,
@@ -1091,16 +1358,17 @@ pub(crate) fn should_keep_played_graphics(
         && in_played_set
         && !offline
         && kept_so_far < PLAYED_GFX_KEEP_CAP
-        && avail_commit >= reserve_bytes.saturating_add(PLAYED_GFX_KEEP_HEADROOM)
+        && avail_commit >= played_gfx_headroom_floor(in_world, reserve_bytes)
 }
 
 fn keep_played_graphics_now(is_compute: bool, in_played_set: bool) -> bool {
     let mode = prewarm_mode();
     let offline = OFFLINE.load(Ordering::Relaxed);
+    let in_world = IN_WORLD.load(Ordering::Relaxed);
     let kept = KEPT_PLAYED_GFX.load(Ordering::Relaxed);
     let avail = available_commit_bytes_cached().unwrap_or(u64::MAX);
     let reserve = commit_reserve_bytes();
-    let ok = should_keep_played_graphics(mode, is_compute, in_played_set, offline, kept, avail, reserve);
+    let ok = should_keep_played_graphics(mode, is_compute, in_played_set, offline, in_world, kept, avail, reserve);
     if !ok
         && mode == PrewarmMode::Smart
         && !is_compute
@@ -1108,10 +1376,13 @@ fn keep_played_graphics_now(is_compute: bool, in_played_set: bool) -> bool {
         && !offline
         && !PLAYED_GFX_GUARD_SAID.swap(true, Ordering::Relaxed)
     {
+        let floor = played_gfx_headroom_floor(in_world, reserve);
         tracing::info!(
             played_gfx_kept = kept,
             played_gfx_keep_cap = PLAYED_GFX_KEEP_CAP,
             played_gfx_mb = super::blobs::loaded_graphics_blob_bytes() >> 20,
+            in_world,
+            floor_gb = floor / GIB,
             commit_headroom_gb = format_args!("{:.1}", avail as f64 / GIB as f64),
             commit_reserve_gb = reserve / GIB,
             "pipelines: Played graphics hydration paused by memory guard (already-kept PSOs stay live)"
@@ -1156,8 +1427,9 @@ pub(crate) fn initial_priority(mode: PrewarmMode, is_compute: bool, in_played_se
 /// `HOLD` and `hold_empty_duration`).
 #[cfg(test)]
 pub(crate) fn counts_as_essential(mode: PrewarmMode, is_compute: bool, in_played_set: bool, is_warm: bool) -> bool {
-    let keep_played_gfx = mode == PrewarmMode::Smart && !is_compute && in_played_set;
-    !can_pre_skip_warm(is_compute, is_warm, keep_played_gfx)
+    let keep_in_memory = should_keep_compute(mode, is_compute, in_played_set, false)
+        || (mode == PrewarmMode::Smart && !is_compute && in_played_set);
+    !can_pre_skip_warm(is_warm, keep_in_memory)
         && initial_priority(mode, is_compute, in_played_set, is_warm) == Some(QUEUED)
 }
 
@@ -1190,18 +1462,24 @@ pub(crate) fn quad_variant_priority(mode: PrewarmMode, base_in_quads: bool, quad
 }
 
 /// Whether a listed/created pipeline can skip allocation and queueing completely on a warm-index hit.
-/// Compute pipelines always stay live in memory, and Played Set graphics pipelines hydrate in
-/// `TAIL_WARM_GFX` while `keep_played_gfx` holds; all other warm graphics pipelines skip in 0 ms.
-pub(crate) fn can_pre_skip_warm(is_compute: bool, is_warm: bool, keep_played_gfx: bool) -> bool {
-    !is_compute && is_warm && !keep_played_gfx
+/// Pipelines that stay live in memory (`keep_in_memory`: Played compute in Smart mode, all compute in
+/// Full mode, or Played graphics while under cap & headroom floor) are hydrated instead of skipped;
+/// all other warm pipelines (unplayed graphics, over-guard Played graphics, and unplayed compute in
+/// Smart mode) skip in 0 ms and reload from their cached blob if ever used.
+pub(crate) fn can_pre_skip_warm(is_warm: bool, keep_in_memory: bool) -> bool {
+    is_warm && !keep_in_memory
 }
 
-/// Zero-allocation pre-queue warm skip for `created()`: if an unasked, unqueued
-/// graphics/mesh pipeline is already indexed in the active Pipeline Pack warm index
-/// (and is not kept pre-hydrated via `keep_played_gfx`), mark it warmed immediately
-/// without pushing into `QUEUE` or waking worker threads.
-fn pre_skip_warm_pending(p: &Pending, keep_played_gfx: bool, has_warm: impl FnOnce(&str) -> bool) -> bool {
-    if p.computes() || keep_played_gfx || p.made.get().is_some() || p.asked.load(Ordering::Relaxed) != u64::MAX {
+/// Zero-allocation pre-queue warm skip for `created()`: if an unasked, unqueued pipeline
+/// not kept pre-hydrated in memory (`!keep_in_memory`) is already indexed in the active
+/// Pipeline Pack warm index, mark it warmed immediately without pushing into `QUEUE` or
+/// waking worker threads.
+fn pre_skip_warm_pending(p: &Pending, keep_in_memory: bool, has_warm: impl FnOnce(&str) -> bool) -> bool {
+    if keep_in_memory
+        || p.made.get().is_some()
+        || p.prehydrated.is_present()
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+    {
         return false;
     }
     if p.warmed.load(Ordering::Relaxed) {
@@ -1304,13 +1582,14 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if p.made.get().is_some() || p.warmed.load(Ordering::Relaxed) {
+    if p.made.get().is_some() || p.prehydrated.is_present() || p.warmed.load(Ordering::Relaxed) {
         return p;
     }
     let in_played = is_in_seed_or_played(&p.key);
-    let keep_played_gfx = keep_played_graphics_now(p.computes(), in_played);
+    let keep_in_memory = should_keep_compute(prewarm_mode(), p.computes(), in_played, false)
+        || keep_played_graphics_now(p.computes(), in_played);
     let is_warm = super::blobs::warm_has_key(&p.key, crate::shader_cache::build_stamp());
-    if pre_skip_warm_pending(&p, keep_played_gfx, |_| is_warm) {
+    if pre_skip_warm_pending(&p, keep_in_memory, |_| is_warm) {
         return p;
     }
     queue(&p, in_played, is_warm);
@@ -1334,12 +1613,11 @@ fn is_in_seed_or_played(key: &str) -> bool {
 }
 
 /// Zero-work warm-start skip checked BEFORE `pretranslate_shaders` and BEFORE
-/// `CompileGate::enter`: if an unasked graphics/mesh pipeline (not kept live as a
-/// Played Set graphics pipeline) is already indexed in the active Pipeline Pack warm
-/// index for `build_stamp`, mark it warmed and release immediately with zero shader
-/// decode, root-signature creation, or NTFS syscalls.
-fn try_warm_skip_with(p: &Pending, keep_played_gfx: bool, has_warm: impl FnOnce(&str) -> bool) -> bool {
-    if p.computes() || keep_played_gfx || p.asked.load(Ordering::Relaxed) != u64::MAX {
+/// `CompileGate::enter`: if an unasked pipeline not kept live in memory (`!keep_in_memory`)
+/// is already indexed in the active Pipeline Pack warm index for `build_stamp`, mark it
+/// warmed and release immediately with zero shader decode, root-signature creation, or NTFS syscalls.
+fn try_warm_skip_with(p: &Pending, keep_in_memory: bool, has_warm: impl FnOnce(&str) -> bool) -> bool {
+    if keep_in_memory || p.asked.load(Ordering::Relaxed) != u64::MAX {
         return false;
     }
     if !has_warm(&p.key) {
@@ -1362,8 +1640,10 @@ fn try_warm_skip_with(p: &Pending, keep_played_gfx: bool, has_warm: impl FnOnce(
 }
 
 fn try_warm_skip(p: &Pending) -> bool {
-    let keep_played_gfx = keep_played_graphics_now(p.computes(), super::played::is_played(&p.key));
-    try_warm_skip_with(p, keep_played_gfx, |key| {
+    let in_played = super::played::is_played(&p.key);
+    let keep_in_memory = should_keep_compute(prewarm_mode(), p.computes(), in_played, OFFLINE.load(Ordering::Relaxed))
+        || keep_played_graphics_now(p.computes(), in_played);
+    try_warm_skip_with(p, keep_in_memory, |key| {
         super::blobs::warm_has_key(key, crate::shader_cache::build_stamp())
     })
 }
@@ -1435,8 +1715,9 @@ fn listed() {
             );
             let base_in_played = super::played::is_played(&base_key);
             let base_in_warm = super::blobs::warm_has_key(&base_key, stamp);
-            let keep_base_gfx = keep_played_graphics_now(listed_is_compute, base_in_played);
-            let base_warm = can_pre_skip_warm(listed_is_compute, base_in_warm, keep_base_gfx);
+            let keep_base = should_keep_compute(mode, listed_is_compute, base_in_played, false)
+                || keep_played_graphics_now(listed_is_compute, base_in_played);
+            let base_warm = can_pre_skip_warm(base_in_warm, keep_base);
             let base_in_quads = with_variant.contains(&base_key);
             let target_set_matches = mode == PrewarmMode::Full
                 && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
@@ -1447,7 +1728,7 @@ fn listed() {
             let quad_in_warm = want_quad
                 && super::blobs::warm_has_key(q_key.as_deref().unwrap_or(""), stamp);
             let keep_quad_gfx = want_quad && keep_played_graphics_now(false, quad_in_played);
-            let quad_warm = want_quad && can_pre_skip_warm(false, quad_in_warm, keep_quad_gfx);
+            let quad_warm = want_quad && can_pre_skip_warm(quad_in_warm, keep_quad_gfx);
 
             if base_warm {
                 pre_skipped += 1;
@@ -1779,7 +2060,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame). False: the budget
 /// was spent, and nothing was waited for.
-fn wait(p: &Pending, frame: u64) -> bool {
+fn wait(p: &Arc<Pending>, frame: u64) -> bool {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1854,6 +2135,13 @@ struct Queue {
     requested: VecDeque<Arc<Pending>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TailPop {
+    NonTail,
+    Tail,
+    WarmGfx,
+}
+
 impl Queue {
     const fn new() -> Self {
         Self {
@@ -1885,50 +2173,66 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    /// Pops the highest-priority pending pipeline. When `allow_tail` is false,
-    /// leaves Background Tail entries untouched so gameplay frame pacing stays protected.
-    /// Within Background Tail, pops in strict order: warm Played compute -> warm Played
-    /// graphics -> unplayed compute -> unplayed graphics. Returns `(pipeline, is_tail)`.
-    fn pop_with_tail(&mut self, allow_tail: bool) -> Option<(Arc<Pending>, bool)> {
+    /// Pops the highest-priority pending pipeline with independent gates for general tail
+    /// (`allow_tail`) and `TAIL_WARM_GFX` (`allow_warm_gfx`), preserving strict tier order:
+    /// Requested -> Essential -> warm Played compute -> warm Played graphics -> unplayed
+    /// compute -> unplayed graphics. When `tail_warm_gfx` is non-empty and `allow_warm_gfx`
+    /// is false (menu 6-worker cap reached), holds extra workers rather than jumping ahead
+    /// into unplayed tail.
+    fn pop_with_tail_limits(&mut self, allow_tail: bool, allow_warm_gfx: bool) -> Option<(Arc<Pending>, TailPop)> {
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
         {
             p.queue_state.store(MAKING, Ordering::Relaxed);
-            return Some((p, false));
+            return Some((p, TailPop::NonTail));
         }
         if let Some(p) = std::iter::from_fn(|| self.queued.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
         {
             p.queue_state.store(MAKING, Ordering::Relaxed);
-            return Some((p, false));
+            return Some((p, TailPop::NonTail));
         }
-        if allow_tail {
-            if let Some(p) = std::iter::from_fn(|| self.tail_warm_compute.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL_WARM)
+        if allow_tail || allow_warm_gfx {
+            if allow_tail
+                && let Some(p) = std::iter::from_fn(|| self.tail_warm_compute.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL_WARM)
             {
                 p.queue_state.store(MAKING, Ordering::Relaxed);
-                return Some((p, true));
+                return Some((p, TailPop::Tail));
             }
-            if let Some(p) = std::iter::from_fn(|| self.tail_warm_gfx.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL_WARM_GFX)
-            {
-                p.queue_state.store(MAKING, Ordering::Relaxed);
-                return Some((p, true));
+            while self.tail_warm_gfx.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != TAIL_WARM_GFX) {
+                self.tail_warm_gfx.pop_front();
             }
-            if let Some(p) = std::iter::from_fn(|| self.tail_compute.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
-            {
-                p.queue_state.store(MAKING, Ordering::Relaxed);
-                return Some((p, true));
+            if !self.tail_warm_gfx.is_empty() {
+                if allow_warm_gfx && let Some(p) = self.tail_warm_gfx.pop_front() {
+                    p.queue_state.store(MAKING, Ordering::Relaxed);
+                    return Some((p, TailPop::WarmGfx));
+                }
+                return None;
             }
-            if let Some(p) = std::iter::from_fn(|| self.tail.pop_front())
-                .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
-            {
-                p.queue_state.store(MAKING, Ordering::Relaxed);
-                return Some((p, true));
+            if allow_tail {
+                if let Some(p) = std::iter::from_fn(|| self.tail_compute.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
+                {
+                    p.queue_state.store(MAKING, Ordering::Relaxed);
+                    return Some((p, TailPop::Tail));
+                }
+                if let Some(p) = std::iter::from_fn(|| self.tail.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
+                {
+                    p.queue_state.store(MAKING, Ordering::Relaxed);
+                    return Some((p, TailPop::Tail));
+                }
             }
         }
         None
+    }
+
+    /// Convenience wrapper for tests that gate all tail tiers together.
+    #[cfg(test)]
+    fn pop_with_tail(&mut self, allow_tail: bool) -> Option<(Arc<Pending>, bool)> {
+        self.pop_with_tail_limits(allow_tail, allow_tail)
+            .map(|(p, kind)| (p, kind != TailPop::NonTail))
     }
 
     /// Whether [`Queue::pop_with_tail`] would give a pipeline now; takes nothing a
@@ -2060,29 +2364,41 @@ fn wait_for_work(queue: &Mutex<Queue>, available: &Condvar) {
 }
 
 /// Pops the next eligible pipeline from `queue` without holding a compile slot yet.
-/// For Background Tail items, checks `tail_busy < policy.max_workers` AND reserves a
-/// [`TailSlotGuard`] atomically under `queue.lock()` so concurrent woken workers can
-/// never exceed `policy.max_workers`.
+/// For Background Tail items, enforces BOTH `tail_busy + warm_gfx_busy < policy.max_workers`
+/// (for general tail) AND `warm_gfx_busy < policy.max_warm_gfx_workers` (for `TAIL_WARM_GFX`,
+/// capped at 6 on the menu), reserving a [`TailSlotGuard`] atomically under `queue.lock()`.
 fn pop_work_with_tail<'b>(
     queue: &Mutex<Queue>,
     available: &Condvar,
     tail_busy: &'b AtomicUsize,
+    warm_gfx_busy: &'b AtomicUsize,
     policy_fn: impl Fn() -> TailPolicy,
 ) -> (Arc<Pending>, Option<TailSlotGuard<'b>>, bool) {
     let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let policy = policy_fn();
-        let allow_tail = policy.allow && tail_busy.load(Ordering::Relaxed) < policy.max_workers;
-        if let Some((p, is_tail)) = held.pop_with_tail(allow_tail) {
-            let guard = if is_tail {
-                tail_busy.fetch_add(1, Ordering::Relaxed);
-                Some(TailSlotGuard(tail_busy))
-            } else {
-                None
+        let tb = tail_busy.load(Ordering::Relaxed);
+        let gb = warm_gfx_busy.load(Ordering::Relaxed);
+        let total_tail = tb.saturating_add(gb);
+        let allow_tail = policy.allow && total_tail < policy.max_workers;
+        let allow_warm_gfx = policy.allow
+            && gb < policy.max_warm_gfx_workers
+            && total_tail < policy.max_workers.max(policy.max_warm_gfx_workers);
+        if let Some((p, pop)) = held.pop_with_tail_limits(allow_tail, allow_warm_gfx) {
+            let guard = match pop {
+                TailPop::NonTail => None,
+                TailPop::Tail => {
+                    tail_busy.fetch_add(1, Ordering::Relaxed);
+                    Some(TailSlotGuard(tail_busy))
+                }
+                TailPop::WarmGfx => {
+                    warm_gfx_busy.fetch_add(1, Ordering::Relaxed);
+                    Some(TailSlotGuard(warm_gfx_busy))
+                }
             };
             return (p, guard, policy.normal_priority);
         }
-        if !allow_tail && held.has_tail_work() {
+        if (!allow_tail || !allow_warm_gfx) && held.has_tail_work() {
             held = available.wait_timeout(held, TAIL_RECHECK).unwrap_or_else(|e| e.into_inner()).0;
         } else {
             held = available.wait(held).unwrap_or_else(|e| e.into_inner());
@@ -2360,7 +2676,7 @@ fn workers() -> bool {
                     loop {
                         let asked = Instant::now();
                         let (p, tail_guard, tail_normal_prio) =
-                            pop_work_with_tail(&QUEUE, &AVAILABLE, &TAIL_BUSY, current_tail_policy);
+                            pop_work_with_tail(&QUEUE, &AVAILABLE, &TAIL_BUSY, &WARM_GFX_BUSY, current_tail_policy);
                         let is_tail = tail_guard.is_some();
                         // Zero-work warm-start skip BEFORE shader pre-translation and BEFORE
                         // acquiring a Commit Budget slot.
@@ -2564,37 +2880,170 @@ mod tests {
     #[test]
     fn played_graphics_keep_policy_respects_mode_cap_offline_and_commit_headroom() {
         let reserve = 2 * GIB;
-        let ample = reserve + PLAYED_GFX_KEEP_HEADROOM;
-        assert!(should_keep_played_graphics(PrewarmMode::Smart, false, true, false, 0, ample, reserve));
+        let preworld_floor = reserve + PLAYED_GFX_PREWORLD_HEADROOM; // 12 GiB
+        let inworld_floor = reserve + PLAYED_GFX_INWORLD_HEADROOM; // 4 GiB
+        assert_eq!(played_gfx_headroom_floor(false, reserve), preworld_floor);
+        assert_eq!(played_gfx_headroom_floor(true, reserve), inworld_floor);
+
+        // Pre-world (menu/loading): requires reserve + 10 GiB to leave headroom for world load.
         assert!(should_keep_played_graphics(
-            PrewarmMode::Smart,
-            false,
-            true,
-            false,
-            PLAYED_GFX_KEEP_CAP - 1,
-            ample,
-            reserve
+            PrewarmMode::Smart, false, true, false, false, 0, preworld_floor, reserve
         ));
+        assert!(should_keep_played_graphics(
+            PrewarmMode::Smart, false, true, false, false, PLAYED_GFX_KEEP_CAP - 1, preworld_floor, reserve
+        ));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Smart, false, true, false, false, 0, preworld_floor - 1, reserve
+        ));
+
+        // In-world: requires reserve + 2 GiB.
+        assert!(should_keep_played_graphics(
+            PrewarmMode::Smart, false, true, false, true, 0, inworld_floor, reserve
+        ));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Smart, false, true, false, true, 0, inworld_floor - 1, reserve
+        ));
+
         // Cap reached -> stop keeping additional graphics PSOs.
         assert!(!should_keep_played_graphics(
-            PrewarmMode::Smart,
-            false,
-            true,
-            false,
-            PLAYED_GFX_KEEP_CAP,
-            ample,
-            reserve
+            PrewarmMode::Smart, false, true, false, true, PLAYED_GFX_KEEP_CAP, preworld_floor, reserve
         ));
-        // Tight commit headroom (e.g. 16 GB PC below reserve + 2 GiB) -> do not keep.
-        assert!(!should_keep_played_graphics(PrewarmMode::Smart, false, true, false, 0, ample - 1, reserve));
         // Offline pre-compile keeps nothing.
-        assert!(!should_keep_played_graphics(PrewarmMode::Smart, false, true, true, 0, ample, reserve));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Smart, false, true, true, false, 0, preworld_floor, reserve
+        ));
         // Unplayed graphics never kept pre-hydrated.
-        assert!(!should_keep_played_graphics(PrewarmMode::Smart, false, false, false, 0, ample, reserve));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Smart, false, false, false, false, 0, preworld_floor, reserve
+        ));
         // Full / OnDemand modes and compute pipelines do not use the Played-graphics keep path.
-        assert!(!should_keep_played_graphics(PrewarmMode::Full, false, true, false, 0, ample, reserve));
-        assert!(!should_keep_played_graphics(PrewarmMode::OnDemand, false, true, false, 0, ample, reserve));
-        assert!(!should_keep_played_graphics(PrewarmMode::Smart, true, true, false, 0, ample, reserve));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Full, false, true, false, false, 0, preworld_floor, reserve
+        ));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::OnDemand, false, true, false, false, 0, preworld_floor, reserve
+        ));
+        assert!(!should_keep_played_graphics(
+            PrewarmMode::Smart, true, true, false, false, 0, preworld_floor, reserve
+        ));
+    }
+
+    #[test]
+    fn smart_mode_does_not_keep_unplayed_compute_but_keeps_played_compute_live() {
+        // In Smart mode, Played compute stays live in Pending::made (via TAIL_WARM) so world
+        // entry never stalls, whereas unplayed compute is NOT kept live and reloads from its
+        // cached blob if ever dispatched.
+        assert!(should_keep_compute(PrewarmMode::Smart, true, true, false));
+        assert!(!should_keep_compute(PrewarmMode::Smart, true, false, false));
+        // Offline prewarm keeps nothing; Full mode keeps all compute; graphics never uses compute keep.
+        assert!(!should_keep_compute(PrewarmMode::Smart, true, true, true));
+        assert!(should_keep_compute(PrewarmMode::Full, true, false, false));
+        assert!(!should_keep_compute(PrewarmMode::Smart, false, true, false));
+
+        // Warm unplayed compute pre-skips cleanly in Smart mode, while warm Played compute never does.
+        assert!(can_pre_skip_warm(true, should_keep_compute(PrewarmMode::Smart, true, false, false)));
+        assert!(!can_pre_skip_warm(true, should_keep_compute(PrewarmMode::Smart, true, true, false)));
+        assert_eq!(initial_priority(PrewarmMode::Smart, true, true, true), Some(TAIL_WARM));
+
+        // Unasked warm unplayed compute pre-skips in created()/worker; once asked, it is NOT skipped
+        // so ready() reloads it from its cached blob and keeps it live.
+        let cs = super::super::shader("compute", b"w5-unplayed-cs-reload");
+        let unasked = Pending::new(vec![cs.clone()], None);
+        assert!(pre_skip_warm_pending(&unasked, false, |_| true));
+        assert!(unasked.warmed.load(Ordering::Relaxed));
+
+        let asked = Pending::new(vec![cs], None);
+        asked.asked.store(99, Ordering::Relaxed);
+        asked.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!pre_skip_warm_pending(&asked, false, |_| true));
+        assert!(!try_warm_skip_with(&asked, false, |_| true));
+    }
+
+    #[test]
+    fn in_world_commit_safety_valve_evicts_only_undrawn_kept_graphics_psos() {
+        let reserve = 2 * GIB;
+        let evict_floor = reserve + PLAYED_GFX_EVICT_HEADROOM; // 3 GiB
+
+        // Policy: never evict pre-world; in-world evicts strictly below reserve + 1 GiB.
+        assert!(!should_evict_prehydrated(false, 0, reserve));
+        assert!(!should_evict_prehydrated(true, evict_floor, reserve));
+        assert!(should_evict_prehydrated(true, evict_floor - 1, reserve));
+
+        // Un-drawn pre-hydrated PSO is evicted with exact bytes, marked warmed + NOT_QUEUED
+        // so a subsequent draw reloads it cleanly from disk.
+        let q = Mutex::new(Queue::new());
+        let undrawn_asked = AtomicU64::new(u64::MAX);
+        let undrawn_warmed = AtomicBool::new(false);
+        let undrawn_state = AtomicU8::new(MAKING);
+        let undrawn_slot = Prehydrated::<u64>::new();
+        undrawn_slot.store(0xDEAD_BEEF, 96 * 1024);
+
+        let evicted = evict_prehydrated_slot(&q, &undrawn_asked, &undrawn_warmed, &undrawn_state, &undrawn_slot);
+        assert_eq!(evicted, Some((0xDEAD_BEEF, 96 * 1024)));
+        assert!(!undrawn_slot.is_present());
+        assert!(undrawn_warmed.load(Ordering::Relaxed));
+        assert_eq!(undrawn_state.load(Ordering::Relaxed), NOT_QUEUED);
+        // Second call is a clean no-op.
+        assert_eq!(evict_prehydrated_slot(&q, &undrawn_asked, &undrawn_warmed, &undrawn_state, &undrawn_slot), None);
+
+        // Already-drawn PSO (`asked != u64::MAX`) is NEVER evicted by the safety valve.
+        let drawn_asked = AtomicU64::new(123);
+        let drawn_warmed = AtomicBool::new(false);
+        let drawn_state = AtomicU8::new(MAKING);
+        let drawn_slot = Prehydrated::<u64>::new();
+        drawn_slot.store(0xCAFE_BABE, 128 * 1024);
+        assert_eq!(evict_prehydrated_slot(&q, &drawn_asked, &drawn_warmed, &drawn_state, &drawn_slot), None);
+        assert!(drawn_slot.is_present());
+        assert!(!drawn_warmed.load(Ordering::Relaxed));
+        assert_eq!(drawn_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn draw_ask_racing_with_prehydrated_store_always_promotes_and_never_hangs() {
+        // Reproduces R1 Important 1: worker checks `asked == MAX`, draw runs `asked` CAS +
+        // `promote_prehydrated()` (finds empty) while state is `MAKING`, then worker stores
+        // into `prehydrated`. Both the worker's post-store `asked` re-check AND the waiter's
+        // retry of `promote_prehydrated()` must promote cleanly into `made` with zero hang.
+        let asked = AtomicU64::new(u64::MAX);
+        let prehydrated = Prehydrated::<u64>::new();
+        let made = OnceLock::<Option<u64>>::new();
+        let promote = || {
+            if let Some((v, _)) = prehydrated.take() {
+                let _ = made.set(Some(v));
+                true
+            } else {
+                false
+            }
+        };
+
+        // 1. Worker sees `asked == MAX` initially.
+        assert_eq!(asked.load(Ordering::SeqCst), u64::MAX);
+        // 2. Draw races in: sets `asked`, tries initial promote (empty), enters wait.
+        assert!(asked.compare_exchange(u64::MAX, 42, Ordering::SeqCst, Ordering::Relaxed).is_ok());
+        assert!(!promote());
+        // 3. Worker stores into `prehydrated` and re-checks `asked` (exact make.rs sequence).
+        prehydrated.store(0x1234, 64 * 1024);
+        let kept_prehydrated = !(asked.load(Ordering::SeqCst) != u64::MAX && promote());
+        assert!(!kept_prehydrated, "worker post-store re-check must promote immediately when draw raced in");
+        assert_eq!(made.get(), Some(&Some(0x1234)));
+        assert!(!prehydrated.is_present());
+
+        // 4. Belt-and-suspenders: even if a value is in `prehydrated` when a waiter loops,
+        // `made.get().is_none() && !promote()` terminates immediately and promotes it.
+        let prehydrated2 = Prehydrated::<u64>::new();
+        let made2 = OnceLock::<Option<u64>>::new();
+        prehydrated2.store(0x5678, 32 * 1024);
+        let promote2 = || {
+            if let Some((v, _)) = prehydrated2.take() {
+                let _ = made2.set(Some(v));
+                true
+            } else {
+                false
+            }
+        };
+        assert!(made2.get().is_none());
+        assert!(promote2(), "waiter retry of promote_prehydrated must promote and exit wait loop");
+        assert_eq!(made2.get(), Some(&Some(0x5678)));
     }
 
     #[test]
@@ -2814,16 +3263,15 @@ mod tests {
     }
 
     #[test]
-    fn can_pre_skip_warm_only_skips_warm_non_compute() {
-        assert!(can_pre_skip_warm(false, true, false));
-        assert!(!can_pre_skip_warm(false, true, true));
-        assert!(!can_pre_skip_warm(false, false, false));
-        assert!(!can_pre_skip_warm(true, true, false));
-        assert!(!can_pre_skip_warm(true, false, false));
+    fn can_pre_skip_warm_only_skips_warm_non_kept() {
+        assert!(can_pre_skip_warm(true, false));
+        assert!(!can_pre_skip_warm(true, true));
+        assert!(!can_pre_skip_warm(false, false));
+        assert!(!can_pre_skip_warm(false, true));
     }
 
     #[test]
-    fn pre_skip_warm_pending_skips_unasked_graphics_once_and_never_compute_or_asked() {
+    fn pre_skip_warm_pending_skips_unasked_non_kept_once_and_never_kept_or_asked() {
         let vs = super::super::shader("vertex", b"pre-skip-vs");
         let cs = super::super::shader("compute", b"pre-skip-cs");
 
@@ -2837,7 +3285,7 @@ mod tests {
         // Second call on already-warmed pipeline returns true without calling has_warm or double-counting.
         assert!(pre_skip_warm_pending(&gfx, false, |_| panic!("must not re-query warm index once warmed")));
 
-        // Played graphics pipeline kept pre-hydrated is never pre-skipped.
+        // Kept pipeline (Played graphics or Played compute) is never pre-skipped.
         let gfx_played = Pending::new(vec![vs.clone()], None);
         assert!(!pre_skip_warm_pending(&gfx_played, true, |_| true));
         assert!(!gfx_played.warmed.load(Ordering::Relaxed));
@@ -2859,10 +3307,14 @@ mod tests {
         assert!(!pre_skip_warm_pending(&gfx_queued, false, |_| true));
         assert!(!gfx_queued.warmed.load(Ordering::Relaxed));
 
-        // Compute pipeline is never pre-skipped (must remain live in memory).
-        let comp = Pending::new(vec![cs], None);
-        assert!(!pre_skip_warm_pending(&comp, false, |_| true));
-        assert!(!comp.warmed.load(Ordering::Relaxed));
+        // Played compute pipeline (`keep_in_memory = true`) is never pre-skipped;
+        // unplayed compute in Smart mode (`keep_in_memory = false`) pre-skips cleanly.
+        let comp_played = Pending::new(vec![cs.clone()], None);
+        assert!(!pre_skip_warm_pending(&comp_played, true, |_| true));
+        assert!(!comp_played.warmed.load(Ordering::Relaxed));
+        let comp_unplayed = Pending::new(vec![cs], None);
+        assert!(pre_skip_warm_pending(&comp_unplayed, false, |_| true));
+        assert!(comp_unplayed.warmed.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -2904,31 +3356,64 @@ mod tests {
     #[test]
     fn tail_policy_ramps_on_holds_and_occluded_and_pauses_on_gameplay_hitches() {
         let reserve = 4 * GIB;
-        // Startup menu hold / world-load / pre-first-frame / occluded -> full normal-priority speed.
-        let hold_p = tail_policy(true, false, 0, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
-        assert_eq!(hold_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
-        let occ_p = tail_policy(false, true, 0, 16, 0, 0, 16_667, 10 * GIB, reserve);
-        assert_eq!(occ_p, TailPolicy { allow: true, max_workers: 16, normal_priority: true });
+        // Startup menu hold / pre-first-frame (pre-world): general tail ramps to 16, while
+        // TAIL_WARM_GFX is capped at TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
+        let hold_p = tail_policy(true, false, false, 0, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
+        assert_eq!(
+            hold_p,
+            TailPolicy {
+                allow: true,
+                max_workers: 16,
+                max_warm_gfx_workers: TAIL_WARM_GFX_MENU_MAX_WORKERS,
+                normal_priority: true,
+            }
+        );
+        // Occluded window while already in-world: full speed for both.
+        let occ_p = tail_policy(false, true, true, 0, 16, 0, 0, 16_667, 10 * GIB, reserve);
+        assert_eq!(
+            occ_p,
+            TailPolicy { allow: true, max_workers: 16, max_warm_gfx_workers: 16, normal_priority: true }
+        );
         // Still respects reserve + 1 slot floor.
-        let oom_menu = tail_policy(true, false, 0, 16, 0, 0, 16_667, reserve, reserve);
+        let oom_menu = tail_policy(true, false, false, 0, 16, 0, 0, 16_667, reserve, reserve);
         assert!(!oom_menu.allow);
 
         // Any active title thread waiting on a missed pipeline (in_wait > 0) -> paused immediately,
         // even if bulk_building/occluded were set, so live REQUESTED work gets 100% of resources.
-        let wait_p = tail_policy(false, false, 1, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
+        let wait_p = tail_policy(false, false, true, 1, 16, 16_000, 0, 16_667, 10 * GIB, reserve);
         assert!(!wait_p.allow);
 
-        // Smooth active gameplay (16.0 ms vs 16.67 ms target, 8 ms since present) -> gentle cap 2, lowest priority.
-        let play_p = tail_policy(false, false, 0, 16, 16_000, 8_000, 16_667, 10 * GIB, reserve);
-        assert_eq!(play_p, TailPolicy { allow: true, max_workers: TAIL_MAX_WORKERS, normal_priority: false });
+        // Smooth animated menu (pre-world): general tail capped at 2, TAIL_WARM_GFX capped at 6.
+        let menu_p = tail_policy(false, false, false, 0, 16, 16_000, 8_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(
+            menu_p,
+            TailPolicy {
+                allow: true,
+                max_workers: TAIL_MAX_WORKERS,
+                max_warm_gfx_workers: TAIL_WARM_GFX_MENU_MAX_WORKERS,
+                normal_priority: false,
+            }
+        );
+
+        // Smooth active in-world gameplay -> gentle cap 2 for both, lowest priority.
+        let play_p = tail_policy(false, false, true, 0, 16, 16_000, 8_000, 16_667, 10 * GIB, reserve);
+        assert_eq!(
+            play_p,
+            TailPolicy {
+                allow: true,
+                max_workers: TAIL_MAX_WORKERS,
+                max_warm_gfx_workers: TAIL_MAX_WORKERS,
+                normal_priority: false,
+            }
+        );
         // Completed frame-time spike (> 115% of 16,667 us) -> auto-paused.
-        let spike_p = tail_policy(false, false, 0, 16, 22_000, 5_000, 16_667, 10 * GIB, reserve);
+        let spike_p = tail_policy(false, false, true, 0, 16, 22_000, 5_000, 16_667, 10 * GIB, reserve);
         assert!(!spike_p.allow);
         // In-progress 300 ms gameplay hitch (no present for 300 ms after frames started) -> auto-paused, NEVER ramped!
-        let hitch_p = tail_policy(false, false, 0, 16, 16_000, 300_000, 16_667, 10 * GIB, reserve);
+        let hitch_p = tail_policy(false, false, true, 0, 16, 16_000, 300_000, 16_667, 10 * GIB, reserve);
         assert!(!hitch_p.allow && !hitch_p.normal_priority);
         // Tight commit (< reserve + 2 GiB) -> auto-paused.
-        let tight_p = tail_policy(false, false, 0, 16, 16_000, 8_000, 16_667, 5 * GIB, reserve);
+        let tight_p = tail_policy(false, false, true, 0, 16, 16_000, 8_000, 16_667, 5 * GIB, reserve);
         assert!(!tight_p.allow);
     }
 
@@ -2940,6 +3425,7 @@ mod tests {
             let q = Mutex::new(Queue::new());
             let cv = Condvar::new();
             let busy = AtomicUsize::new(0);
+            let warm_gfx_busy = AtomicUsize::new(0);
             let peak = AtomicUsize::new(0);
             let items: Vec<Arc<Pending>> = (0..THREADS).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
             for p in &items {
@@ -2950,8 +3436,8 @@ mod tests {
                 for _ in 0..THREADS {
                     s.spawn(|| {
                         barrier.wait();
-                        let policy = || tail_policy(false, false, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
-                        let (_p, guard, normal_prio) = pop_work_with_tail(&q, &cv, &busy, policy);
+                        let policy = || tail_policy(false, false, true, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, normal_prio) = pop_work_with_tail(&q, &cv, &busy, &warm_gfx_busy, policy);
                         assert!(!normal_prio);
                         assert!(guard.is_some());
                         let now = busy.load(Ordering::Relaxed);
@@ -2971,6 +3457,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn warm_gfx_tail_cap_holds_strictly_at_six_on_menu() {
+        use std::sync::Barrier;
+        const THREADS: usize = 12;
+        for _round in 0..3 {
+            let q = Mutex::new(Queue::new());
+            let cv = Condvar::new();
+            let tail_busy = AtomicUsize::new(0);
+            let warm_gfx_busy = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let items: Vec<Arc<Pending>> = (0..THREADS).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+            for p in &items {
+                q.lock().unwrap().push(p, TAIL_WARM_GFX);
+            }
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        // Menu hold (bulk_building = true, in_world = false, 12 workers):
+                        // TAIL_WARM_GFX must never exceed TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
+                        let policy = || tail_policy(true, false, false, 0, THREADS, 16_000, 0, 16_667, u64::MAX, 0);
+                        let (_p, guard, normal_prio) =
+                            pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
+                        assert!(normal_prio);
+                        assert!(guard.is_some());
+                        let now = warm_gfx_busy.load(Ordering::Relaxed);
+                        peak.fetch_max(now, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(25));
+                        drop(guard);
+                        cv.notify_all();
+                    });
+                }
+            });
+            let peak = peak.load(Ordering::Relaxed);
+            assert!(
+                peak <= TAIL_WARM_GFX_MENU_MAX_WORKERS,
+                "{peak} TAIL_WARM_GFX hydrations ran at once on the menu (cap {TAIL_WARM_GFX_MENU_MAX_WORKERS})"
+            );
+            assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
+            assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn inworld_mixed_tail_and_warm_gfx_never_exceed_tail_max_workers() {
+        // Reproduces R1 Important 2: when in-world (`max_workers = 2, max_warm_gfx_workers = 2`)
+        // and BOTH general `TAIL` and `TAIL_WARM_GFX` items are queued, combined active workers
+        // (`tail_busy + warm_gfx_busy`) must never exceed `TAIL_MAX_WORKERS` (2).
+        use std::sync::Barrier;
+        const THREADS: usize = 8;
+        for _round in 0..4 {
+            let q = Mutex::new(Queue::new());
+            let cv = Condvar::new();
+            let tail_busy = AtomicUsize::new(0);
+            let warm_gfx_busy = AtomicUsize::new(0);
+            let peak_total = AtomicUsize::new(0);
+            for i in 0..THREADS {
+                let p = Arc::new(Pending::new(Vec::new(), None));
+                let prio = if i % 2 == 0 { TAIL } else { TAIL_WARM_GFX };
+                q.lock().unwrap().push(&p, prio);
+            }
+            let barrier = Barrier::new(THREADS);
+            std::thread::scope(|s| {
+                for _ in 0..THREADS {
+                    s.spawn(|| {
+                        barrier.wait();
+                        let policy = || tail_policy(false, false, true, 0, THREADS, 16_000, 5_000, 16_667, u64::MAX, 0);
+                        let (_p, guard, normal_prio) =
+                            pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
+                        assert!(!normal_prio);
+                        assert!(guard.is_some());
+                        let total = tail_busy.load(Ordering::Relaxed) + warm_gfx_busy.load(Ordering::Relaxed);
+                        peak_total.fetch_max(total, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(25));
+                        drop(guard);
+                        cv.notify_all();
+                    });
+                }
+            });
+            let peak = peak_total.load(Ordering::Relaxed);
+            assert!(
+                peak <= TAIL_MAX_WORKERS,
+                "{peak} combined in-world tail + warm_gfx workers ran at once (cap {TAIL_MAX_WORKERS})"
+            );
+            assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+            assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
+        }
+    }
+
     /// Serializes unit tests that touch the process-wide `HOLD` / `AT_PHASES` atomics.
     static PROCESS_FLAGS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2984,9 +3560,10 @@ mod tests {
         let prev_occ = PRESENT_OCCLUDED.swap(false, Ordering::Relaxed);
         let prev_hold = HOLD.swap(false, Ordering::Relaxed);
         let prev_phases = AT_PHASES.swap(false, Ordering::Relaxed);
+        let prev_in_world = IN_WORLD.swap(true, Ordering::Relaxed);
         note_frame_pacing(16_667, 16_667);
         let smooth = current_tail_policy();
-        assert!(smooth.max_workers <= TAIL_MAX_WORKERS && !smooth.normal_priority);
+        assert!(smooth.max_workers <= TAIL_MAX_WORKERS && smooth.max_warm_gfx_workers <= TAIL_MAX_WORKERS && !smooth.normal_priority);
 
         // Simulate a 300 ms in-game hitch without presenting.
         std::thread::sleep(Duration::from_millis(300));
@@ -3007,6 +3584,7 @@ mod tests {
         PRESENT_OCCLUDED.store(prev_occ, Ordering::Relaxed);
         HOLD.store(prev_hold, Ordering::Relaxed);
         AT_PHASES.store(prev_phases, Ordering::Relaxed);
+        IN_WORLD.store(prev_in_world, Ordering::Relaxed);
         WORKERS.store(prev_workers, Ordering::Relaxed);
     }
 
@@ -3059,11 +3637,17 @@ mod tests {
         assert!(!try_warm_skip_with(&gfx_asked, false, |_| true));
         assert!(!gfx_asked.warmed.load(Ordering::Relaxed));
 
-        // Compute pipeline -> NEVER skipped (must keep live PSO).
-        let comp = Pending::new(vec![cs], None);
-        comp.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(!try_warm_skip_with(&comp, false, |_| true));
-        assert!(!comp.warmed.load(Ordering::Relaxed));
+        // Compute pipeline: kept (Played / Full) is never skipped; unplayed in Smart mode skips cleanly.
+        let comp_kept = Pending::new(vec![cs.clone()], None);
+        comp_kept.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!try_warm_skip_with(&comp_kept, true, |_| true));
+        assert!(!comp_kept.warmed.load(Ordering::Relaxed));
+
+        let comp_unplayed = Pending::new(vec![cs], None);
+        comp_unplayed.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(try_warm_skip_with(&comp_unplayed, false, |_| true));
+        assert!(comp_unplayed.warmed.load(Ordering::Relaxed));
+        assert_eq!(comp_unplayed.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 
     #[test]
