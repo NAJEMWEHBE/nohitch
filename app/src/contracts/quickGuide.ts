@@ -1,4 +1,5 @@
 import { recommendForHost, type AutoDetectProbe, type AutoDetectResult } from './autoDetect';
+import { getQuickGuideControlsCard } from './controlsStrings';
 import { DECK_CHOICES_STORAGE_KEY } from './deckChoices';
 import type { LaunchSettingId, SettingsState } from './settingOrigins';
 import {
@@ -20,7 +21,7 @@ export interface GuideStorage {
   setItem(key: string, value: string): void;
 }
 
-export type QuickGuideStepId = 'folder' | 'gpu' | 'title' | 'preflight' | 'modes';
+export type QuickGuideStepId = 'folder' | 'gpu' | 'title' | 'preflight' | 'modes' | 'controls';
 
 export interface QuickGuideStep {
   id: QuickGuideStepId;
@@ -110,6 +111,10 @@ export function markQuickGuideSeen(storage: GuideStorage): void {
   }
 }
 
+const CONTROLS_GUIDE_CARD = getQuickGuideControlsCard('en');
+
+export const QUICK_GUIDE_CONTROLS_CTA = CONTROLS_GUIDE_CARD.cta;
+
 export const QUICK_GUIDE_STEPS: readonly QuickGuideStep[] = [
   {
     id: 'folder',
@@ -175,6 +180,14 @@ export const QUICK_GUIDE_STEPS: readonly QuickGuideStep[] = [
       'Pit-Wall Bay (Ctrl+2): live oscilloscope, 1% / 0.1% lows, VRAM, and commit budget.',
       'Hit a snag on Windows? Expand Stuck? Quick fixes below.',
     ],
+  },
+  {
+    id: CONTROLS_GUIDE_CARD.id,
+    stepNumber: 6,
+    title: CONTROLS_GUIDE_CARD.title,
+    headline: CONTROLS_GUIDE_CARD.headline,
+    summary: CONTROLS_GUIDE_CARD.summary,
+    bullets: CONTROLS_GUIDE_CARD.highlights,
   },
 ];
 

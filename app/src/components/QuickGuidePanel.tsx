@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
+  QUICK_GUIDE_CONTROLS_CTA,
   QUICK_GUIDE_FIXES,
   QUICK_GUIDE_STEPS,
   assessFolderStatus,
@@ -39,6 +40,7 @@ export interface QuickGuidePanelProps {
   nvidiaStatus?: () => Promise<NvidiaFilesStatus | null>;
   onOpenPreflightTab: () => void;
   onOpenAllSettingsTab: () => void;
+  onOpenControlsTab: () => void;
   onOpenCompactPlay: () => void;
   onOpenPitWall: () => void;
   onDismiss?: () => void;
@@ -145,6 +147,7 @@ export interface QuickGuideViewProps {
   onRunPreflight: () => void;
   onOpenPreflightTab: () => void;
   onOpenAllSettingsTab: () => void;
+  onOpenControlsTab: () => void;
   onOpenCompactPlay: () => void;
   onOpenPitWall: () => void;
   onToggleFixes: () => void;
@@ -494,6 +497,27 @@ export function QuickGuideView(p: QuickGuideViewProps) {
               </div>
             </div>
           )}
+
+          {/* Card 6: Your Controls (PS5, Xbox & PC) */}
+          {step.id === 'controls' && (
+            <div className="qg-action-box">
+              <div className="qg-status-row">
+                <span className="qg-badge is-green">AUTO · LOCKABLE</span>
+                <span className="qg-status-head">
+                  PlayStation, Xbox &amp; PC prompts · F1 in-game peek · Live button tester
+                </span>
+              </div>
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  onClick={p.onOpenControlsTab}
+                >
+                  {QUICK_GUIDE_CONTROLS_CTA}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -735,6 +759,7 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
       onRunPreflight={() => void handleRunPreflightClick()}
       onOpenPreflightTab={() => handleJump(props.onOpenPreflightTab)}
       onOpenAllSettingsTab={() => handleJump(props.onOpenAllSettingsTab)}
+      onOpenControlsTab={() => handleJump(props.onOpenControlsTab)}
       onOpenCompactPlay={() => handleJump(props.onOpenCompactPlay)}
       onOpenPitWall={() => handleJump(props.onOpenPitWall)}
       onToggleFixes={() => setFixesOpen((open) => !open)}
