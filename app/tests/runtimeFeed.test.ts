@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   adaptRuntimeStall,
   adaptRuntimeTelemetry,
+  interpretTelemetryEnvelope,
   unwrapStallEnvelope,
   unwrapTelemetryEnvelope,
 } from '../src/contracts/runtimeFeed';
@@ -56,6 +57,62 @@ describe('runtime telemetry file -> Control Deck frame', () => {
     expect(unwrapTelemetryEnvelope({ connected: true, fresh: true, payload: runtimeSnapshotNoFrames })).toBeNull();
     expect(unwrapTelemetryEnvelope({ connected: false, fresh: false, payload: null })).toBeNull();
     expect(unwrapTelemetryEnvelope(null)).toBeNull();
+  });
+
+  it('passes runtime_pid or payload.pid into frame.pid and falls back to 0 only when neither is known', () => {
+    const fromEnvelope = interpretTelemetryEnvelope({
+      connected: true,
+      fresh: true,
+      stale: false,
+      age_ms: 80,
+      runtime_pid: 4242,
+      error: null,
+      payload: runtimeSnapshot,
+    });
+    expect(fromEnvelope.status).toBe('live');
+    expect(fromEnvelope.frame?.pid).toBe(4242);
+
+    const fromPayload = interpretTelemetryEnvelope({
+      connected: true,
+      fresh: true,
+      stale: false,
+      age_ms: 80,
+      runtime_pid: null,
+      error: null,
+      payload: { ...runtimeSnapshot, pid: 7777 },
+    });
+    expect(fromPayload.status).toBe('live');
+    expect(fromPayload.frame?.pid).toBe(7777);
+
+    const payloadWinsOverEnvelope = interpretTelemetryEnvelope({
+      connected: true,
+      fresh: true,
+      stale: false,
+      age_ms: 80,
+      runtime_pid: 4242,
+      error: null,
+      payload: { ...runtimeSnapshot, pid: 7777 },
+    });
+    expect(payloadWinsOverEnvelope.frame?.pid).toBe(7777);
+
+    const fallbackZero = interpretTelemetryEnvelope({
+      connected: true,
+      fresh: true,
+      stale: false,
+      age_ms: 80,
+      error: null,
+      payload: runtimeSnapshot,
+    });
+    expect(fallbackZero.frame?.pid).toBe(0);
+
+    expect(
+      unwrapTelemetryEnvelope({
+        connected: true,
+        fresh: true,
+        runtime_pid: 5150,
+        payload: runtimeSnapshot,
+      })?.pid
+    ).toBe(5150);
   });
 });
 

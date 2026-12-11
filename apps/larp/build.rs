@@ -272,6 +272,21 @@ fn replacements() {
         }
         stale.push(Job { from: path.clone(), to, profile });
     }
+    // Outputs of replacements no longer in the repository go too: the layer
+    // loads every container in the folder.
+    let names = |paths: Vec<PathBuf>| -> Vec<String> {
+        paths.iter().filter_map(|p| p.file_name()?.to_str().map(str::to_owned)).collect()
+    };
+    let source_names = names(files.clone());
+    let output_names = names(std::fs::read_dir(&out).into_iter().flatten().flatten().map(|e| e.path()).collect());
+    let source_refs: Vec<&str> = source_names.iter().map(String::as_str).collect();
+    let output_refs: Vec<&str> = output_names.iter().map(String::as_str).collect();
+    for name in replace_out::orphaned_outputs(&output_refs, &source_refs) {
+        let path = out.join(name);
+        if let Err(e) = std::fs::remove_file(&path) {
+            failed.push(format!("{}: {e}", path.display()));
+        }
+    }
     let threads = jobs(stale.len());
     let started = Instant::now();
     if !stale.is_empty() {
