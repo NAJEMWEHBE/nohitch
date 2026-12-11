@@ -1,3 +1,4 @@
+import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
 import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
 
 /**
@@ -10,6 +11,10 @@ export interface DeckChoices {
   hardwareTier: HardwareVendor;
   profile: TuningProfile;
   overrides: Record<string, string>;
+  /** Launch settings the user set by hand: Auto-Detect leaves them unticked. */
+  touched: LaunchSettingId[];
+  /** This PC's hardware at the last Auto-Detect (null before the first). */
+  hardwareFingerprint: string | null;
 }
 
 export const DECK_CHOICES_STORAGE_KEY = 'nohitch.deck-choices.v1';
@@ -90,11 +95,22 @@ export function restoreDeckChoices(raw: unknown): DeckChoices | null {
       if (KEPT_OVERRIDE_IDS.has(k) && typeof v === 'string' && v.length <= 80) overrides[k] = v;
     }
   }
+  const touched: LaunchSettingId[] = [];
+  if (Array.isArray(raw.touched)) {
+    for (const id of raw.touched) {
+      if (LAUNCH_SETTING_IDS.includes(id as LaunchSettingId) && !touched.includes(id as LaunchSettingId)) {
+        touched.push(id as LaunchSettingId);
+      }
+    }
+  }
+  const fp = raw.hardwareFingerprint;
   return {
     version: 1,
     hardwareTier: oneOf(raw.hardwareTier, VENDORS, 'nvidia-rtx'),
     profile: restoreProfile(raw.profile),
     overrides,
+    touched,
+    hardwareFingerprint: typeof fp === 'string' && fp.length > 0 && fp.length <= 300 ? fp : null,
   };
 }
 

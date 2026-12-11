@@ -45,6 +45,7 @@ import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
+import { markTouched, type LaunchSettingId } from './contracts/settingOrigins';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
@@ -81,14 +82,30 @@ export function App() {
       : { ...STOCK_PROFILES[1] }
   );
   const [settingsOverrides, setSettingsOverrides] = useState<Record<string, string>>(savedChoices?.overrides ?? {});
+  // Launch settings the user set by hand (Auto-Detect leaves them unticked) and the hardware
+  // fingerprint of the last Auto-Detect.
+  const [touchedSettings, setTouchedSettings] = useState<LaunchSettingId[]>(savedChoices?.touched ?? []);
+  const [hardwareFingerprint, setHardwareFingerprint] = useState<string | null>(
+    savedChoices?.hardwareFingerprint ?? null
+  );
   // Every change to the user's own settings is kept for the next start.
   useEffect(() => {
     try {
-      saveDeckChoices({ version: 1, hardwareTier, profile: activeProfile, overrides: settingsOverrides }, window.localStorage);
+      saveDeckChoices(
+        {
+          version: 1,
+          hardwareTier,
+          profile: activeProfile,
+          overrides: settingsOverrides,
+          touched: touchedSettings,
+          hardwareFingerprint,
+        },
+        window.localStorage
+      );
     } catch {
       // No storage (browser preview without it): the choices still apply to this session.
     }
-  }, [hardwareTier, activeProfile, settingsOverrides]);
+  }, [hardwareTier, activeProfile, settingsOverrides, touchedSettings, hardwareFingerprint]);
   const [manualPaused, setManualPaused] = useState(false);
   const [hiddenPaused, setHiddenPaused] = useState(false);
   const [liveRuntimeConnected, setLiveRuntimeConnected] = useState(false);
@@ -1113,9 +1130,19 @@ export function App() {
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
-              onChangeOverrides={setSettingsOverrides}
+              onChangeOverrides={(next) => {
+                setTouchedSettings((t) =>
+                  markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: activeProfile, overrides: next })
+                );
+                setSettingsOverrides(next);
+              }}
               onSelectHardwareTier={handleHardwareChange}
-              onChangeProfile={(p) => applyProfileSafely(p)}
+              onChangeProfile={(p) => {
+                setTouchedSettings((t) =>
+                  markTouched(t, { profile: activeProfile, overrides: settingsOverrides }, { profile: p, overrides: settingsOverrides })
+                );
+                applyProfileSafely(p);
+              }}
               onRevertStock={() => {
                 setSettingsOverrides({});
                 applyProfileSafely(STOCK_PROFILES[0]);
