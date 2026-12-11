@@ -64,6 +64,8 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Cached result of the ray-tracing structure builder check ([`of_builder`]).
+    builder: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -108,6 +110,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                builder: OnceLock::new(),
             })
         })
         .clone()
@@ -129,6 +132,9 @@ pub(crate) struct Translated {
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
+    /// Whether the console depth-tests the pixel program before it runs
+    /// (cached from `native_half` so `quad_translated` never re-parses the container).
+    depth_first: bool,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
 }
@@ -141,23 +147,54 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                // The translation and replacement slot checks depend on the host view limit.
+                crate::descriptor::host::probe_view_limit();
+                let (mut programs, parse_err) = match parse_native_programs(&self.container) {
+                    Ok(p) => (Some(p), None),
+                    Err(e) => (None, Some(e)),
+                };
+                let has_interface = crate::shader_replace::has_interface(&self.hash);
+                let mut parse_err = parse_err;
+                let resolved = resolve_translation(
+                    &mut programs,
+                    has_interface,
+                    |programs| {
+                        let ps = programs.as_ref()?;
+                        let native = ps.iter().find(|p| {
+                            matches!(
+                                p.stage,
+                                larp_shader::HwStage::Vs
+                                    | larp_shader::HwStage::Ps
+                                    | larp_shader::HwStage::Ms
+                                    | larp_shader::HwStage::Cs
+                            )
+                        })?;
+                        let host =
+                            crate::shader_replace::without_translation(&self.hash, self.stage, native)?;
+                        Some(native_half(host, programs.take().expect("checked above")))
+                    },
+                    |programs| {
+                        if let Some(e) = parse_err.take() {
+                            return Err(e);
+                        }
+                        let host = crate::shader_cache::host_shader(&self.container)?;
+                        Ok(native_half(host, programs.take().unwrap_or_default()))
+                    },
+                );
                 drop(zone);
-                // A program that does not translate, with a replacement whose interface is made
-                // from the console layout (`shader_replace::without_translation`).
-                let mut without = false;
-                if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
-                {
-                    tracing::debug!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: does not translate, its replacement is used without a translation"
-                    );
-                    done = Ok(t);
-                    without = true;
-                }
+                let (mut done, without) = match resolved {
+                    Ok((t, without)) => {
+                        if without {
+                            tracing::debug!(
+                                stage = self.stage,
+                                hash = %self.hash,
+                                "shader: does not translate, its replacement is used without a translation"
+                            );
+                        }
+                        (Ok(t), without)
+                    }
+                    Err(e) => (Err(e), false),
+                };
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
@@ -262,23 +299,26 @@ impl Shader {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
+                    return None;
+                }
+                let base = self.translated()?;
+                if base.replaced {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                         mask are drawn whole"
+                    );
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                crate::descriptor::host::probe_view_limit();
+                let done = crate::shader_cache::host_shader_quad_masked(&self.container);
                 drop(zone);
                 match done {
-                    Ok(t) => {
-                        let first = depth_first(&self.container);
-                        let stores = t.stores || t.stores_images;
+                    Ok(host) => {
+                        let first = base.depth_first;
+                        let stores = base.stores || base.stores_images;
                         tracing::trace!(
                             hash = %self.hash,
                             depth_tested_first_on_the_console = first,
@@ -287,7 +327,16 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
-                        Some(t)
+                        Some(Translated {
+                            host,
+                            used: base.used.clone(),
+                            stores: base.stores,
+                            stores_by_address: base.stores_by_address,
+                            stores_images: base.stores_images,
+                            threads: base.threads,
+                            depth_first: base.depth_first,
+                            replaced: false,
+                        })
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -328,20 +377,21 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     t.as_ref()
 }
 
-/// Whether the console depth-tests the pixel program of `container` before it
+/// Parses the container and unpacks its console native programs once.
+fn parse_native_programs(container: &[u8]) -> Result<Vec<larp_shader::NativeProgram>, String> {
+    use larp_shader::{Container, FourCC};
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Whether the console depth-tests the pixel program among `programs` before it
 /// runs (its depth control's test-before-the-program bit, 12, with no depth,
-/// stencil or coverage export, bits 0 to 2 and 8). For the diagnostics'
-/// counts: the translation declares such a program early depth and stencil
-/// to the host unless its outputs' kinds forbid it (`larp_shader`
-/// `lower::early_depth`), and its quad mask variant does not.
-fn depth_first(container: &[u8]) -> bool {
-    use larp_shader::{Container, FourCC, HwStage, native::StageIo};
-    let Some(programs) = Container::parse(container)
-        .ok()
-        .and_then(|c| larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok())
-    else {
-        return false;
-    };
+/// stencil or coverage export, bits 0 to 2 and 8).
+fn is_depth_first(programs: &[larp_shader::NativeProgram]) -> bool {
+    use larp_shader::{HwStage, native::StageIo};
     programs.iter().any(|p| {
         matches!((p.stage, &p.io), (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
             if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0)
@@ -367,6 +417,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_by_address: false,
         stores_images: false,
         threads: None,
+        depth_first: false,
         replaced: false,
     }));
     Some(Arc::new(Shader {
@@ -376,47 +427,31 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        builder: OnceLock::new(),
     }))
-}
-
-/// For a program that does not translate, what its replacement binds when
-/// the folder has one with an interface (`shader_replace::without_translation`),
-/// and the console resources its code reads, as [`translate`] gives them.
-fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
-    use larp_shader::{Container, FourCC};
-    let c = Container::parse(container).ok()?;
-    let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
-    use larp_shader::HwStage;
-    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
-    let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
-}
-
-/// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use larp_shader::{Container, FourCC};
-    // The translation depends on it (a view index past a capped heap).
-    crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(native_half(host, programs))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        let mut s = false;
+        let mut a = false;
+        let mut img = false;
+        for p in &programs {
+            let (ps, pa, pi) = analyze_stores(p);
+            s |= ps;
+            a |= pa;
+            img |= pi;
+            if s && a && img {
+                break;
+            }
+        }
+        (s, a, img)
+    };
+    let depth_first = is_depth_first(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -431,7 +466,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        depth_first,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -439,19 +483,16 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// (`crate::bvh`), so its stages are dispatched only when those calls are not hooked. Its
 /// pipelines are created by the DLL as any other; none gets a host pipeline, and a dispatch of
 /// one is dropped (`draw.rs`).
-/// Whether `shaders` are a pipeline of the structure builder.
+/// Whether `shaders` are a pipeline of the structure builder (cached once per unique compute shader).
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use larp_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    *shader.builder.get_or_init(|| {
+        parse_native_programs(&shader.container)
+            .is_ok_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    })
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -459,67 +500,109 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Single-pass GFX10 store analysis returning `(stores, stores_by_address, stores_images)`.
+///
+/// Decodes `program.code` once and computes:
+/// - `stores`: buffer, typed-buffer, scalar-memory, flat or global store/atomic
+///   (excluding scratch), or indirect jump (`s_setpc_b64`/`s_swappc_b64`) / unknown opcode.
+/// - `stores_by_address`: scalar-memory, flat or global store/atomic (excluding
+///   scratch), or indirect jump / unknown opcode.
+/// - `stores_images`: `Mimg` image store/atomic or unknown opcode.
+/// Returns `(true, true, true)` if the machine code does not decode.
+fn analyze_stores(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+    let (mut stores, mut by_address, mut images) = (false, false, false);
+    for i in &code {
+        if stores && by_address && images {
+            break;
         }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
         match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if !stores
+                    && i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    stores = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if (!stores || !by_address)
+                    && i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    })
+                {
+                    stores = true;
+                    by_address = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if (!stores || !by_address)
+                    && i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                {
+                    stores = true;
+                    by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if !images
+                    && i.name()
+                        .is_none_or(|n| n.contains("store") || n.contains("atomic"))
+                {
+                    images = true;
+                }
+            }
+            _ => {}
         }
-    })
+    }
+    (stores, by_address, images)
+}
+
+/// Decides between the `.interface` fast path (`without_translation`) and full
+/// translation so shaders with an `.interface` replacement skip re-running a
+/// failing full translation on every launch.
+fn resolve_translation<S, E>(
+    state: &mut S,
+    has_interface: bool,
+    mut try_without: impl FnMut(&mut S) -> Option<Translated>,
+    try_translate: impl FnOnce(&mut S) -> Result<Translated, E>,
+) -> Result<(Translated, bool), E> {
+    if has_interface && let Some(t) = try_without(state) {
+        return Ok((t, true));
+    }
+    match try_translate(state) {
+        Ok(t) => Ok((t, false)),
+        Err(e) => {
+            if !has_interface && let Some(t) = try_without(state) {
+                Ok((t, true))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Warms `Shader::translated()` / `Shader::quad_translated()` outside the
+/// pipeline compile gate so workers do not hold compile slots while translating
+/// shared shaders.
+#[allow(dead_code)]
+pub(crate) fn pretranslate_shaders(shaders: &[Arc<Shader>], quad: bool) {
+    for shader in shaders {
+        if !matches!(shader.stage, "vertex" | "pixel" | "mesh" | "compute") {
+            continue;
+        }
+        if quad && shader.stage == "compute" {
+            continue;
+        }
+        if quad && shader.stage == "pixel" {
+            let _ = shader.quad_translated();
+        } else {
+            let _ = shader.translated();
+        }
+    }
 }
 
 #[repr(C)]
@@ -914,6 +997,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+mod rootsig_cache;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1070,4 +1154,303 @@ pub(crate) fn live_quads_report() {
         LIVE_QUADS[0].load(Relaxed),
         LIVE_QUADS[1].load(Relaxed)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_shader::{HwStage, NativeProgram, native::StageIo};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_program(words: &[u32]) -> NativeProgram {
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend(w.to_le_bytes());
+        }
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::None,
+            code,
+        }
+    }
+
+    const S_ENDPGM: u32 = (0x17F << 23) | (0x001 << 16);
+    const fn sop1(op: u32) -> u32 {
+        (0x17D << 23) | ((op & 0xFF) << 8)
+    }
+    const fn mubuf(op: u32) -> [u32; 2] {
+        [(0x38 << 26) | ((op & 0x7F) << 18) | (((op >> 7) & 1) << 25), 0]
+    }
+    const fn mtbuf(op: u32) -> [u32; 2] {
+        [(0x3A << 26) | ((op & 0x7) << 16), ((op >> 3) & 1) << 21]
+    }
+    const fn smem(op: u32) -> [u32; 2] {
+        [(0x3D << 26) | ((op & 0xFF) << 18), 0]
+    }
+    const fn flat_seg(seg: u32, op: u32) -> [u32; 2] {
+        [(0x37 << 26) | ((op & 0x7F) << 18) | ((seg & 3) << 14), 0]
+    }
+    const fn mimg(op: u32) -> [u32; 2] {
+        [(0x3C << 26) | ((op & 0x7F) << 18) | ((op >> 7) & 1), 0]
+    }
+
+    #[test]
+    fn analyze_stores_matches_three_pass_reference_across_all_encodings() {
+        let cases: Vec<(&str, NativeProgram, (bool, bool, bool))> = vec![
+            ("pure s_endpgm", make_program(&[S_ENDPGM]), (false, false, false)),
+            ("mubuf load", make_program(&[mubuf(0x00c)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("mubuf store", make_program(&[mubuf(0x01c)[0], 0, S_ENDPGM]), (true, false, false)),
+            ("mubuf atomic", make_program(&[mubuf(0x059)[0], 0, S_ENDPGM]), (true, false, false)),
+            ("mubuf unknown", make_program(&[mubuf(0x07f)[0], 0, S_ENDPGM]), (true, false, false)),
+            ("mtbuf load", make_program(&[mtbuf(0x000)[0], mtbuf(0x000)[1], S_ENDPGM]), (false, false, false)),
+            ("mtbuf store", make_program(&[mtbuf(0x004)[0], mtbuf(0x004)[1], S_ENDPGM]), (true, false, false)),
+            ("smem load", make_program(&[smem(0x000)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("smem store", make_program(&[smem(0x010)[0], 0, S_ENDPGM]), (true, true, false)),
+            ("smem scratch store", make_program(&[smem(0x015)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("smem atomic", make_program(&[smem(0x042)[0], 0, S_ENDPGM]), (true, true, false)),
+            ("smem unknown", make_program(&[smem(0x0fe)[0], 0, S_ENDPGM]), (true, true, false)),
+            ("flat load", make_program(&[flat_seg(0, 0x00c)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("flat store", make_program(&[flat_seg(0, 0x01c)[0], 0, S_ENDPGM]), (true, true, false)),
+            ("scratch store", make_program(&[flat_seg(1, 0x01c)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("global load", make_program(&[flat_seg(2, 0x00c)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("global store", make_program(&[flat_seg(2, 0x01c)[0], 0, S_ENDPGM]), (true, true, false)),
+            ("mimg sample", make_program(&[mimg(0x020)[0], 0, S_ENDPGM]), (false, false, false)),
+            ("mimg store", make_program(&[mimg(0x008)[0], 0, S_ENDPGM]), (false, false, true)),
+            ("mimg atomic", make_program(&[mimg(0x011)[0], 0, S_ENDPGM]), (false, false, true)),
+            ("mimg unknown", make_program(&[mimg(0x07f)[0], 0, S_ENDPGM]), (false, false, true)),
+            ("sop1 s_mov_b32", make_program(&[sop1(0x003), S_ENDPGM]), (false, false, false)),
+            ("sop1 s_setpc_b64", make_program(&[sop1(0x020)]), (true, true, false)),
+            ("sop1 s_swappc_b64", make_program(&[sop1(0x021), S_ENDPGM]), (true, true, false)),
+            ("sop1 unknown", make_program(&[sop1(0x0fe), S_ENDPGM]), (true, true, false)),
+            (
+                "mubuf store + mimg store",
+                make_program(&[mubuf(0x01c)[0], 0, mimg(0x008)[0], 0, S_ENDPGM]),
+                (true, false, true),
+            ),
+            (
+                "global store + mimg atomic",
+                make_program(&[flat_seg(2, 0x01c)[0], 0, mimg(0x011)[0], 0, S_ENDPGM]),
+                (true, true, true),
+            ),
+            (
+                "undecodable non-multiple-of-4",
+                NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 0,
+                    layout: Vec::new(),
+                    used: Vec::new(),
+                    io: StageIo::None,
+                    code: vec![1, 2, 3],
+                },
+                (true, true, true),
+            ),
+            (
+                "undecodable unknown encoding",
+                make_program(&[0xfc00_0000]),
+                (true, true, true),
+            ),
+        ];
+
+        fn ref_three_pass(program: &NativeProgram) -> (bool, bool, bool) {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return (true, true, true);
+            };
+            let s = code.iter().any(|i| match i.encoding {
+                Encoding::Mubuf
+                | Encoding::Mtbuf
+                | Encoding::Smem
+                | Encoding::Flat
+                | Encoding::Global => i
+                    .name()
+                    .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")),
+                Encoding::Sop1 => i
+                    .name()
+                    .is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            });
+            let a = code.iter().any(|i| match i.encoding {
+                Encoding::Smem | Encoding::Flat | Encoding::Global => i
+                    .name()
+                    .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")),
+                Encoding::Sop1 => i
+                    .name()
+                    .is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
+                _ => false,
+            });
+            let img = code.iter().any(|i| {
+                matches!(i.encoding, Encoding::Mimg)
+                    && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+            });
+            (s, a, img)
+        }
+
+        for (label, prog, expected) in cases {
+            assert_eq!(ref_three_pass(&prog), expected, "reference mismatch on {label}");
+            assert_eq!(analyze_stores(&prog), expected, "analyze_stores failed on {label}");
+        }
+    }
+
+    #[test]
+    fn of_builder_caches_result_on_shader() {
+        let cs = Arc::new(Shader {
+            stage: "compute",
+            hash: "0123456789abcdef".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+        });
+        assert!(cs.builder.get().is_none());
+        assert!(!of_builder(&[cs.clone()]));
+        assert_eq!(cs.builder.get(), Some(&false), "of_builder must cache its result on Shader");
+
+        // Pre-populated `OnceLock` is honored without re-parsing container bytes.
+        let cached_true = Arc::new(Shader {
+            stage: "compute",
+            hash: "fedcba9876543210".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: {
+                let lock = OnceLock::new();
+                let _ = lock.set(true);
+                lock
+            },
+        });
+        assert!(of_builder(&[cached_true]));
+    }
+
+    #[test]
+    fn pretranslate_shaders_warms_supported_stages_and_skips_others() {
+        let vs = Arc::new(Shader {
+            stage: "vertex",
+            hash: "aaaaaaaaaaaaaaaa".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+        });
+        let ps = Arc::new(Shader {
+            stage: "pixel",
+            hash: "bbbbbbbbbbbbbbbb".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+        });
+        let gs = Arc::new(Shader {
+            stage: "geometry",
+            hash: "cccccccccccccccc".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+        });
+
+        let cs = Arc::new(Shader {
+            stage: "compute",
+            hash: "dddddddddddddddd".to_owned(),
+            container: Vec::new(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            builder: OnceLock::new(),
+        });
+
+        pretranslate_shaders(&[vs.clone(), ps.clone(), gs.clone()], false);
+        assert!(vs.translated.get().is_some(), "vertex shader should be warmed");
+        assert!(ps.translated.get().is_some(), "pixel shader should be warmed");
+        assert!(gs.translated.get().is_none(), "unsupported geometry stage should be skipped");
+        assert!(ps.quad.get().is_none(), "quad variant should not be warmed when quad=false");
+
+        pretranslate_shaders(&[ps.clone(), cs.clone()], true);
+        assert!(ps.quad.get().is_some(), "quad variant should be warmed when quad=true");
+        assert!(cs.translated.get().is_none(), "compute shader should be skipped when quad=true");
+
+        pretranslate_shaders(&[cs.clone()], false);
+        assert!(cs.translated.get().is_some(), "compute shader should be warmed when quad=false");
+    }
+
+    fn dummy_translated() -> Translated {
+        Translated {
+            host: larp_shader::emit::HostShader {
+                stage: HwStage::Cs,
+                dxil: Vec::new(),
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            depth_first: false,
+            replaced: false,
+        }
+    }
+
+    #[test]
+    fn resolve_translation_uses_interface_fast_path_without_running_translator() {
+        let translate_calls = AtomicUsize::new(0);
+        let mut state = 1u32;
+        let (_, without) = resolve_translation::<u32, &str>(
+            &mut state,
+            true,
+            |_| Some(dummy_translated()),
+            |_| {
+                translate_calls.fetch_add(1, Ordering::Relaxed);
+                Err("should not run")
+            },
+        )
+        .unwrap();
+        assert!(without, "should report without_translation=true");
+        assert_eq!(
+            translate_calls.load(Ordering::Relaxed),
+            0,
+            "full translation must be skipped when .interface replacement succeeds"
+        );
+
+        // If `without_translation` declines (None), fall back cleanly to full translation.
+        let (_, without) = resolve_translation::<u32, &str>(
+            &mut state,
+            true,
+            |_| None,
+            |_| {
+                translate_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(dummy_translated())
+            },
+        )
+        .unwrap();
+        assert!(!without);
+        assert_eq!(translate_calls.load(Ordering::Relaxed), 1);
+
+        // Without `.interface`, runs full translation first and still falls back if error + Some.
+        let err = resolve_translation::<u32, &str>(
+            &mut state,
+            false,
+            |_| Some(dummy_translated()),
+            |_| {
+                translate_calls.fetch_add(1, Ordering::Relaxed);
+                Err("untranslatable")
+            },
+        );
+        assert!(err.is_ok(), "fallback after translation error should still work");
+        assert!(err.unwrap().1);
+        assert_eq!(translate_calls.load(Ordering::Relaxed), 2);
+    }
 }
