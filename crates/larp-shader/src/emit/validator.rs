@@ -271,7 +271,7 @@ mod tests {
             qi: no_ref,
             add_ref: no_ref,
             release: no_ref,
-            call: failed_status as usize,
+            call: failed_status as *const () as usize,
         }));
         // SAFETY: `validate` passes room for the result.
         unsafe { *out = Box::into_raw(Box::new(table as *const Vtable)).cast() };
@@ -284,7 +284,7 @@ mod tests {
             qi: no_ref,
             add_ref: no_ref,
             release: no_ref,
-            call: validated as usize,
+            call: validated as *const () as usize,
         }));
         let object: Object = Box::into_raw(Box::new(table as *const Vtable)).cast();
         let mut validator = Validator { object };
