@@ -97,10 +97,13 @@ function parseRustU32Consts(source) {
 function parseHlslSlotMacros(source) {
   const code = stripComments(source);
   const macros = {};
-  const re = /^\s*#\s*define\s+(NOHITCH_[A-Z0-9_]+)\s+(\d+)[uU]?\b/gm;
+  // HLSL substitutes the whole replacement text, so only a value that is one integer
+  // literal is read as a number; anything else (`999999u + 1u`) stays text and fails parity.
+  const re = /^[ \t]*#[ \t]*define[ \t]+(NOHITCH_[A-Z0-9_]+)[ \t]+([^\r\n]*)$/gm;
   let match;
   while ((match = re.exec(code)) !== null) {
-    macros[match[1]] = Number.parseInt(match[2], 10);
+    const value = match[2].trim();
+    macros[match[1]] = /^\d+[uU]?$/.test(value) ? Number.parseInt(value, 10) : value;
   }
   return macros;
 }
@@ -243,14 +246,35 @@ export function auditDescriptorSlotParity(rootDir = DEFAULT_REPO_ROOT, options =
   if (fs.existsSync(replaceOutPath)) {
     const genCode = stripComments(fs.readFileSync(replaceOutPath, 'utf8'));
     const includesSlots = /include!\(\s*"[^"]*slots\.in\.rs"\s*\)/.test(genCode);
-    const hasAllMacros = SLOT_MACRO_MAP.every(([macro]) => genCode.includes(macro));
-    replaceOutVerified = includesSlots && hasAllMacros;
+    // Each macro must be written from its own Rust constant: the SLOTS table rows
+    // `("NOHITCH_X", X)` and the `NOHITCH_RESERVED_VIEW_SLOTS {RESERVED_VIEW_SLOTS}` line.
+    const generated = new Map();
+    const addRow = (macro, constName) => {
+      if (!generated.has(macro)) generated.set(macro, []);
+      generated.get(macro).push(constName);
+    };
+    for (const m of genCode.matchAll(/\(\s*"(NOHITCH_[A-Z0-9_]+)"\s*,\s*([A-Z][A-Z0-9_]*)\s*\)/g)) {
+      addRow(m[1], m[2]);
+    }
+    for (const m of genCode.matchAll(/#define\s+(NOHITCH_[A-Z0-9_]+)\s+\{\s*([A-Z][A-Z0-9_]*)\s*\}/g)) {
+      addRow(m[1], m[2]);
+    }
+    const mappingErrors = [];
+    for (const [macro, constName] of SLOT_MACRO_MAP) {
+      const sources = generated.get(macro) ?? [];
+      if (sources.length === 0) {
+        mappingErrors.push(`replace_out.rs generator does not write ${macro} from a Rust constant`);
+      } else if (sources.some((s) => s !== constName)) {
+        mappingErrors.push(
+          `replace_out.rs generator writes ${macro} from ${sources.join(', ')}; expected ${constName}`,
+        );
+      }
+    }
+    replaceOutVerified = includesSlots && mappingErrors.length === 0;
     if (!includesSlots) {
       errors.push('replace_out.rs generator does not include slots.in.rs');
     }
-    if (!hasAllMacros) {
-      errors.push('replace_out.rs generator is missing one or more NOHITCH_* macro definitions');
-    }
+    errors.push(...mappingErrors);
   }
 
   const headerPaths = discoverSlotsHeaders(resolvedRoot, options.slotsHeaderPath || null);
@@ -268,7 +292,9 @@ export function auditDescriptorSlotParity(rootDir = DEFAULT_REPO_ROOT, options =
           ? rustSlots[rustConstName]
           : EXPECTED_SLOTS[rustConstName];
 
-      if (typeof actual !== 'number') {
+      if (typeof actual === 'string') {
+        mismatches.push(`${macroName} value "${actual}" is not one integer literal (expected ${expected}u)`);
+      } else if (typeof actual !== 'number') {
         mismatches.push(`${macroName} missing (expected ${expected}u)`);
       } else if (actual !== expected) {
         mismatches.push(`${macroName}=${actual}u does not match Rust ${rustConstName}=${expected}`);
@@ -305,6 +331,12 @@ export function auditDescriptorSlotParity(rootDir = DEFAULT_REPO_ROOT, options =
     },
     layoutBounds,
     replaceOutVerified,
+    // The generator's table names each macro's Rust constant; the numbers themselves are
+    // compared only against a written nohitch_slots.hlsli (a build puts one under target/).
+    numericParity:
+      headerChecks.length > 0
+        ? 'CHECKED'
+        : 'NOT_CHECKED (no nohitch_slots.hlsli found; a build writes one under target/)',
     headersChecked: headerChecks.length,
     headerChecks,
     errors,
@@ -322,7 +354,9 @@ function inspectShaderWaveSafety(file, codeOnly) {
   const nonPortableWaveSizeAttrs = waveSizeMatches.filter((n) => n !== 32);
   const unsafeWave32Lines = [];
 
-  if (hasWaveIntrinsics && pinnedWaveSize !== 32 && !hasWaveGetLaneCount) {
+  // A WaveGetLaneCount() query makes the operations that use it portable, not the whole
+  // file: a hardcoded 32 elsewhere still breaks on a 64-lane wave, so every line is checked.
+  if (hasWaveIntrinsics && pinnedWaveSize !== 32) {
     const lines = codeOnly.split(/\r?\n/);
     const laneIndexVars = new Set();
 
@@ -540,6 +574,14 @@ export function auditVendorClampingMatrix(options = {}) {
   const validateFn = options.validateProfile || defaultValidateProfile;
   const recommendFn = options.recommendHardwareProfile || defaultRecommendHardwareProfile;
   const presets = options.presets || defaultListBuiltinPresets();
+
+  // An empty list skips its loop, so the matrix would pass with no checks at all.
+  const inputErrors = [];
+  for (const [name, list] of [['presets', presets], ...Object.entries(axes)]) {
+    if (!Array.isArray(list) || list.length === 0) {
+      inputErrors.push(`${name} is empty: the matrix checks nothing on that axis`);
+    }
+  }
 
   const violations = [];
   let hardwareCombinations = 0;
@@ -781,10 +823,13 @@ export function auditVendorClampingMatrix(options = {}) {
   }
 
   const totalPermutations = profileCliPermutations + autoTunePermutations;
+  if (profileCliPermutations === 0) inputErrors.push('no profile-cli permutations ran');
+  if (autoTunePermutations === 0) inputErrors.push('no autoTune permutations ran');
 
   return {
     id: 'vendor-upscaler-clamping-matrix',
-    ok: violations.length === 0,
+    ok: violations.length === 0 && inputErrors.length === 0,
+    checked: true,
     axes,
     counts: {
       hardwareCombinations,
@@ -796,7 +841,10 @@ export function auditVendorClampingMatrix(options = {}) {
     },
     invariants: invariantCounts,
     violations,
-    errors: violations.map((v) => `[${v.source}] ${v.case} (${v.rule}): ${v.detail}`),
+    errors: [
+      ...inputErrors.map((e) => `[input] ${e}`),
+      ...violations.map((v) => `[${v.source}] ${v.case} (${v.rule}): ${v.detail}`),
+    ],
   };
 }
 
@@ -805,7 +853,9 @@ export function auditVendorClampingMatrix(options = {}) {
  */
 export function buildSiliconCoverageSummary({ slotParity, shaderPortability, clampingMatrix }) {
   const automatedOk = Boolean(slotParity.ok && shaderPortability.ok && clampingMatrix.ok);
-  const automatedParity = automatedOk ? 'PASS' : 'FAIL';
+  // Without the matrix only the static checks ran: a pass then says so.
+  const matrixChecked = clampingMatrix.checked !== false;
+  const automatedParity = !automatedOk ? 'FAIL' : matrixChecked ? 'PASS' : 'STATIC_ONLY';
 
   return {
     id: 'honest-silicon-coverage',
@@ -831,12 +881,49 @@ export function buildSiliconCoverageSummary({ slotParity, shaderPortability, cla
   };
 }
 
+function isSameDir(a, b) {
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  if (fold(path.resolve(a)) === fold(path.resolve(b))) return true;
+  try {
+    return fold(fs.realpathSync.native(a)) === fold(fs.realpathSync.native(b));
+  } catch {
+    return false;
+  }
+}
+
+function matrixNotChecked(reason) {
+  return {
+    id: 'vendor-upscaler-clamping-matrix',
+    ok: true,
+    checked: false,
+    reason,
+    axes: null,
+    counts: {
+      hardwareCombinations: 0,
+      presetsTested: 0,
+      profileCliPermutations: 0,
+      autoTunePermutations: 0,
+      totalPermutations: 0,
+      violations: 0,
+    },
+    invariants: null,
+    violations: [],
+    errors: [],
+  };
+}
+
 export function runCrossVendorAudit(options = {}) {
   const rootDir = path.resolve(options.root || DEFAULT_REPO_ROOT);
 
   const slotParity = auditDescriptorSlotParity(rootDir, options);
   const shaderPortability = auditShaderPortability(rootDir, options);
-  const clampingMatrix = auditVendorClampingMatrix(options);
+  // The matrix runs the profile and tuner modules this script imported, which belong to the
+  // script's own checkout; for any other --root it would report that checkout's results.
+  const clampingMatrix = isSameDir(rootDir, DEFAULT_REPO_ROOT)
+    ? auditVendorClampingMatrix(options)
+    : matrixNotChecked(
+        '--root names another checkout, and the matrix can only run the profile and tuner code next to this script; run the audit from that checkout to check it',
+      );
   const siliconCoverage = buildSiliconCoverageSummary({
     slotParity,
     shaderPortability,
@@ -918,12 +1005,19 @@ export function formatHumanReport(report) {
     '',
     `${badge(slotParity.ok)} Descriptor Slot Parity (slots.in.rs / layout.rs vs nohitch_slots.hlsli)`,
     `       Unified window: title_null=${slotParity.rustSlots.TITLE_NULL_SLOT}, heap_view=${slotParity.rustSlots.HEAP_VIEW_SLOT}, null=${slotParity.rustSlots.NULL_SLOT}, reserved=${slotParity.rustSlots.RESERVED_VIEW_SLOTS}`,
-    `       Heap bounds   : NVIDIA 1M=${slotParity.layoutBounds.PORTABLE_VIEWS}, AMD/Intel 2M=${slotParity.layoutBounds.UNCAPPED_VIEWS}, headers checked=${slotParity.headersChecked}, replace_out=${slotParity.replaceOutVerified ? 'verified' : 'not-verified'}`,
+    `       Heap bounds   : NVIDIA 1M=${slotParity.layoutBounds.PORTABLE_VIEWS}, AMD/Intel 2M=${slotParity.layoutBounds.UNCAPPED_VIEWS}, headers checked=${slotParity.headersChecked}, replace_out=${slotParity.replaceOutVerified ? 'verified' : 'not-verified'}, header values ${slotParity.numericParity}`,
     `${badge(shaderPortability.ok)} Shader Portability Audit (shaders/replace/*.hlsl)`,
     `       Shaders: ${shaderPortability.totalShaders} | includes nohitch_slots.hlsli: ${shaderPortability.withSlotsInclude}/${shaderPortability.totalShaders} | hardcoded slot literals: ${shaderPortability.hardcodedSlotViolations.length}`,
     `       Wave safety: ${shaderPortability.waveSummary.shadersUsingWaveIntrinsics} wave shaders (pinned [WaveSize(32)]: ${shaderPortability.waveSummary.pinnedWaveSize32}, WaveGetLaneCount(): ${shaderPortability.waveSummary.dynamicWaveGetLaneCount}, agnostic: ${shaderPortability.waveSummary.waveAgnosticWithoutPin}, unsafe wave32: ${shaderPortability.waveSummary.unsafeWave32Violations.length})`,
-    `${badge(clampingMatrix.ok)} Vendor Upscaler Clamping Matrix (profile-cli + autoTune)`,
-    `       Combinations: ${clampingMatrix.counts.hardwareCombinations} hardware x (${clampingMatrix.counts.presetsTested} presets + ${clampingMatrix.axes.autoTuneCoreTiers.length} core tiers) = ${clampingMatrix.counts.totalPermutations} permutations (${clampingMatrix.counts.profileCliPermutations} profile-cli, ${clampingMatrix.counts.autoTunePermutations} autoTune) | violations: ${clampingMatrix.counts.violations}`,
+    ...(clampingMatrix.checked === false
+      ? [
+          '[NOT CHECKED] Vendor Upscaler Clamping Matrix (profile-cli + autoTune)',
+          `       ${clampingMatrix.reason}`,
+        ]
+      : [
+          `${badge(clampingMatrix.ok)} Vendor Upscaler Clamping Matrix (profile-cli + autoTune)`,
+          `       Combinations: ${clampingMatrix.counts.hardwareCombinations} hardware x (${clampingMatrix.counts.presetsTested} presets + ${clampingMatrix.axes.autoTuneCoreTiers.length} core tiers) = ${clampingMatrix.counts.totalPermutations} permutations (${clampingMatrix.counts.profileCliPermutations} profile-cli, ${clampingMatrix.counts.autoTunePermutations} autoTune) | violations: ${clampingMatrix.counts.violations}`,
+        ]),
     '',
     'Honest Silicon Coverage Summary:',
     `  Automated Cross-Vendor Parity : ${siliconCoverage.automatedParity}`,
