@@ -23,7 +23,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::SetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 
 use crate::modules::files::host;
 use crate::{HleExport, HleModule, hle_export};
@@ -768,13 +768,29 @@ pub extern "system" fn WinHttpOpen(
         std::ptr::null(),
         flags,
     );
-    // A redirect is followed inside WinHTTP, past `WinHttpConnect`'s check:
-    // none is followed (the title sees the 3xx answer itself).
-    if !session.is_null() {
-        let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        set_option()(session, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), 4);
+    let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    never_redirect(
+        session,
+        |s| set_option()(s, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), 4),
+        |s| {
+            host!("winhttp.dll", "WinHttpCloseHandle": extern "system" fn(Handle) -> i32)(s);
+        },
+    )
+}
+
+/// A redirect is followed inside WinHTTP, past `WinHttpConnect`'s check:
+/// `session` follows none (the title sees the 3xx answer itself), by
+/// `set`. If that fails the session is closed: null, with `set`'s error.
+fn never_redirect(session: Handle, set: impl FnOnce(Handle) -> i32, close: impl FnOnce(Handle)) -> Handle {
+    if session.is_null() || set(session) != 0 {
+        return session;
     }
-    session
+    // SAFETY: no pointers.
+    let error = unsafe { GetLastError() };
+    close(session);
+    // SAFETY: no pointers.
+    unsafe { SetLastError(error) };
+    std::ptr::null_mut()
 }
 
 fn set_option() -> extern "system" fn(Handle, u32, *const c_void, u32) -> i32 {
@@ -972,5 +988,30 @@ mod tests {
         WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const always).cast(), 4);
         assert_eq!(policy(session), 0, "a title cannot turn them back on");
         close(session);
+    }
+
+    #[test]
+    fn session_closes_when_redirects_cannot_be_turned_off() {
+        const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+        let session = std::ptr::without_provenance_mut::<c_void>(0x1234);
+        let mut closed = None;
+        let fail = |_| {
+            // SAFETY: no pointers.
+            unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+            0
+        };
+        let close = |h| {
+            // SAFETY: no pointers. (Closing may set its own error.)
+            unsafe { SetLastError(0) };
+            closed = Some(h);
+        };
+        assert!(never_redirect(session, fail, close).is_null());
+        assert_eq!(closed, Some(session));
+        // SAFETY: no pointers.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_ENOUGH_MEMORY, "the setter's error");
+        // Set: the session is the caller's.
+        let mut closed = false;
+        assert_eq!(never_redirect(session, |_| 1, |_| closed = true), session);
+        assert!(!closed);
     }
 }
