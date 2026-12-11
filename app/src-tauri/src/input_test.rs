@@ -14,7 +14,8 @@
 //!   SDL starts, and binds no rumble, LED, sensor or effect function at all.
 //! - **Closing** (tab left, Deck hidden or blurred, before the Runtime spawns, the UI gone
 //!   quiet for [`POLL_STALE`]) closes every pad and quits SDL's gamepad subsystem, and
-//!   returns only when that is done.
+//!   returns once that is done (waiting out an open still in flight; only an SDL that hangs
+//!   for 15 s is given up on, so a launch is never blocked forever).
 //! - **Without SDL3.dll** the strip reads XInput for live Xbox presses and the Raw Input
 //!   probe for identity; a PlayStation pad then shows the `sdl_missing` hint.
 //!
@@ -35,7 +36,8 @@ pub const GUARD_PERIOD: Duration = Duration::from_secs(1);
 /// The UI polls many times a second while the strip shows; this long without a poll means
 /// the strip is gone (the page reloaded or hung), and the pads close.
 pub const POLL_STALE: Duration = Duration::from_secs(3);
-/// How long a request to the SDL thread may take before it counts as failed.
+/// How long a read from SDL's thread may take before it counts as failed (opens and closes
+/// have their own, longer waits: `SdlWaits`).
 const SDL_REPLY_WAIT: Duration = Duration::from_secs(2);
 /// Executable names a process snapshot treats as a running Runtime, besides the one the
 /// Deck resolves (`launcher::resolve_runtime_exe`).
@@ -670,7 +672,9 @@ impl TestBackend for SystemBackend {
     fn sdl_close(&mut self) {
         self.sdl_pads.clear();
         if let Some(thread) = &self.sdl {
-            // Waits for SDL's thread to close every pad and quit the gamepad subsystem.
+            // Waits (up to `SdlWaits::close`, longer than any open in flight) for SDL's thread
+            // to close every pad and quit the gamepad subsystem. Past that SDL itself hangs;
+            // the launch then goes on rather than never starting the game.
             let _ = thread.ask(SdlRequest::Close);
         }
     }
@@ -696,32 +700,69 @@ enum SdlReply {
     Closed,
 }
 
+/// How long each request to SDL's thread may take.
+#[derive(Clone, Copy, Debug)]
+struct SdlWaits {
+    /// Loading and binding the DLL, and starting SDL's gamepads (the Runtime gives SDL 10 s).
+    open: Duration,
+    read: Duration,
+    /// Longer than an open still in flight plus a read: requests run in order, so a close
+    /// queued behind them returns only once the pads are really closed.
+    close: Duration,
+}
+
+impl Default for SdlWaits {
+    fn default() -> Self {
+        SdlWaits {
+            open: Duration::from_secs(10),
+            read: SDL_REPLY_WAIT,
+            close: Duration::from_secs(15),
+        }
+    }
+}
+
+type SdlWorker = Box<dyn FnOnce(SyncSender<Result<(), String>>, Receiver<(SdlRequest, SyncSender<SdlReply>)>) + Send>;
+
 /// The thread that owns every SDL call (SDL's Windows device discovery answers on the thread
 /// that started it). It lives as long as the Deck, so `SDL3.dll` is loaded once and never
 /// freed.
 struct SdlThread {
     tx: Sender<(SdlRequest, SyncSender<SdlReply>)>,
+    waits: SdlWaits,
 }
 
 impl SdlThread {
     fn spawn(dll: PathBuf) -> Result<SdlThread, String> {
+        SdlThread::spawn_with(move |ready, requests| sdl_thread_main(dll, ready, requests), SdlWaits::default())
+    }
+
+    fn spawn_with(
+        worker: impl FnOnce(SyncSender<Result<(), String>>, Receiver<(SdlRequest, SyncSender<SdlReply>)>) + Send + 'static,
+        waits: SdlWaits,
+    ) -> Result<SdlThread, String> {
+        let worker: SdlWorker = Box::new(worker);
         let (tx, rx) = channel();
         let (ready_tx, ready_rx) = sync_channel(1);
         std::thread::Builder::new()
             .name("deck-input-test-sdl".into())
-            .spawn(move || sdl_thread_main(dll, ready_tx, rx))
+            .spawn(move || worker(ready_tx, rx))
             .map_err(|e| format!("SDL's thread did not start: {e}"))?;
-        match ready_rx.recv_timeout(SDL_REPLY_WAIT) {
-            Ok(Ok(())) => Ok(SdlThread { tx }),
+        match ready_rx.recv_timeout(waits.open) {
+            Ok(Ok(())) => Ok(SdlThread { tx, waits }),
             Ok(Err(why)) => Err(why),
             Err(_) => Err("SDL3.dll did not load in time".into()),
         }
     }
 
     fn ask(&self, request: SdlRequest) -> Option<SdlReply> {
+        let wait = match request {
+            SdlRequest::Open => self.waits.open,
+            SdlRequest::Read => self.waits.read,
+            SdlRequest::Close => self.waits.close,
+        };
         let (reply_tx, reply_rx) = sync_channel(1);
         self.tx.send((request, reply_tx)).ok()?;
-        reply_rx.recv_timeout(SDL_REPLY_WAIT).ok()
+        reply_rx.recv_timeout(wait).ok()
     }
 }
 
@@ -1532,6 +1573,76 @@ mod tests {
         assert!(backend.sdl_open().is_err());
         assert!(backend.sdl_held().is_empty());
         backend.sdl_close(); // nothing open: nothing to do, no panic
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Close queued behind a slow Open (SDL may take seconds to start) must not return
+    /// before the pads are really closed: the launcher spawns the Runtime right after it.
+    #[test]
+    fn close_waits_for_an_open_still_in_flight_and_returns_only_when_closed() {
+        let events = Arc::new(StdMutex::new(Vec::<&'static str>::new()));
+        let seen = events.clone();
+        let thread = SdlThread::spawn_with(
+            move |ready, requests| {
+                let _ = ready.send(Ok(()));
+                while let Ok((request, reply)) = requests.recv() {
+                    let answer = match request {
+                        SdlRequest::Open => {
+                            std::thread::sleep(Duration::from_millis(300));
+                            seen.lock().unwrap().push("opened");
+                            SdlReply::Opened(Ok(()))
+                        }
+                        SdlRequest::Read => SdlReply::Read { pads: Vec::new(), held: Vec::new() },
+                        SdlRequest::Close => {
+                            seen.lock().unwrap().push("closed");
+                            SdlReply::Closed
+                        }
+                    };
+                    let _ = reply.send(answer);
+                }
+            },
+            SdlWaits { open: Duration::from_millis(50), read: Duration::from_millis(50), close: Duration::from_secs(5) },
+        )
+        .unwrap();
+        let mut backend = SystemBackend::new(PathBuf::from("unused"));
+        backend.sdl = Some(thread);
+        assert!(backend.sdl_open().is_err(), "the open outlived its wait");
+        let started = Instant::now();
+        backend.sdl_close();
+        assert_eq!(*events.lock().unwrap(), ["opened", "closed"], "close returned before the pads closed");
+        assert!(started.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn close_may_wait_longer_than_open_and_open_as_long_as_sdl_may_take_to_start() {
+        let waits = SdlWaits::default();
+        assert!(waits.open >= Duration::from_secs(10), "SDL may take up to 10 s to start its pads");
+        assert!(waits.close > waits.open + waits.read, "a close must outwait an open in flight");
+    }
+
+    /// A Runtime started outside the Deck is found by a real process snapshot (a uniquely
+    /// named copy of PING.EXE stands in for it), and no longer once it has ended.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_snapshot_finds_a_runtime_started_elsewhere() {
+        let dir = scratch_dir("snapshot");
+        let name = format!("nohitch-snapshot-{}.exe", std::process::id());
+        let exe = dir.join(&name);
+        let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32");
+        std::fs::copy(system32.join("PING.EXE"), &exe).unwrap();
+        let names = vec![name.to_uppercase()];
+        assert!(!runtime_process_found(&names), "found before it started");
+        let mut child = std::process::Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let found = runtime_process_found(&names);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(found, "a running stand-in Runtime was not found");
+        assert!(!runtime_process_found(&names), "found after it ended");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

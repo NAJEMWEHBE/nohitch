@@ -104,7 +104,33 @@ export function applyInputTestStatus(view: InputTestView, status: InputTestStatu
       (l.family === 'pc' || state === 'live') &&
       !fresh.some((f) => f.family === l.family && f.input === l.input)
   );
+  // Nothing changed (an idle poll): the same view, so the tab does not re-render 30 times a second.
+  if (
+    fresh.length === 0 &&
+    older.length === view.lit.length &&
+    state === view.state &&
+    status.backend === view.backend &&
+    hint === view.hint &&
+    samePads(status.pads, view.pads)
+  ) {
+    return view;
+  }
   return { state, backend: status.backend, hint, pads: status.pads, lit: [...fresh, ...older] };
+}
+
+function samePads(a: InputTestView['pads'], b: InputTestView['pads']): boolean {
+  return a.length === b.length && a.every((p, i) => p.family === b[i].family && p.name === b[i].name);
+}
+
+/** The strip stopped reading pads (tab hidden, Deck blurred, a key being picked). */
+export function markInputTestStopped(view: InputTestView): InputTestView {
+  return {
+    state: 'stopped',
+    backend: 'none',
+    hint: null,
+    pads: [],
+    lit: view.lit.filter((l) => l.family === 'pc'),
+  };
 }
 
 /** The view after a key or mouse button went down in the Deck's window. */
@@ -253,10 +279,14 @@ export class InputTestLoop {
       return;
     }
     if (status) this.deps.onStatus(status);
+    // Still on screen but the backend is not running the strip (a stop that overtook this
+    // start, the Deck's blur, the stale-poll watchdog, a failed call): start it again, slowly.
+    const restart = status === null || status.state === 'stopped';
     const wait = status?.state === 'live' ? INPUT_TEST_LIVE_POLL_MS : INPUT_TEST_PAUSED_POLL_MS;
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.deps.poll().then(
+      const call = restart ? this.deps.start : this.deps.poll;
+      void call().then(
         (next) => this.handle(generation, next),
         () => this.handle(generation, null)
       );

@@ -14,6 +14,7 @@ import {
   applyPcPress,
   emptyInputTestView,
   litActionOutputs,
+  markInputTestStopped,
   pcTokenFromKeyEvent,
   pruneLit,
   shouldRunInputTest,
@@ -298,6 +299,41 @@ describe('Live test strip: polling lifecycle', () => {
     answerStart(status());
     await vi.advanceTimersByTimeAsync(INPUT_TEST_LIVE_POLL_MS * 5);
     expect(calls).toEqual(['start', 'stop', 'stop']);
+  });
+
+  it('an active strip whose backend says stopped (or fails) starts again at the slow cadence, never hot-loops', async () => {
+    let answer: InputTestStatus | null = status({ state: 'stopped', backend: 'none' });
+    const { loop, calls } = harness(() => answer);
+    loop.setActive(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toEqual(['start']);
+    await vi.advanceTimersByTimeAsync(INPUT_TEST_PAUSED_POLL_MS - 1);
+    expect(calls).toEqual(['start']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toEqual(['start', 'start']);
+    answer = null; // a failed call
+    await vi.advanceTimersByTimeAsync(INPUT_TEST_PAUSED_POLL_MS);
+    expect(calls).toEqual(['start', 'start', 'start']);
+    answer = status();
+    await vi.advanceTimersByTimeAsync(INPUT_TEST_PAUSED_POLL_MS + INPUT_TEST_LIVE_POLL_MS);
+    expect(calls.slice(3)).toEqual(['start', 'poll']);
+    loop.dispose();
+  });
+
+  it('a strip that stops showing says so (no live lamp while nothing is read)', () => {
+    const live = viewFrom(status({ held: [{ family: 'playstation', input: 'A' }] }));
+    const withKey = applyPcPress(live, 'W', T0);
+    const stopped = markInputTestStopped(withKey);
+    expect(stopped.state).toBe('stopped');
+    expect(stopped.hint).toBeNull();
+    expect(stopped.lit.map((l) => l.family)).toEqual(['pc']);
+    expect(controlsTabSource).toContain('setTestView((prev) => markInputTestStopped(prev))');
+  });
+
+  it('an idle poll that changes nothing keeps the same view (no 30 Hz re-render of the tab)', () => {
+    const idle = viewFrom(status());
+    expect(applyInputTestStatus(idle, status(), T0 + 33)).toBe(idle);
+    expect(applyInputTestStatus(idle, status({ hint: 'not_detected' }), T0 + 66)).not.toBe(idle);
   });
 
   it('the Controls tab stops the strip when it unmounts (tab left) and the App enables it only on desktop', () => {
