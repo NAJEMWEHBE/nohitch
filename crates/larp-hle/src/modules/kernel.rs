@@ -448,15 +448,12 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
-/// `VirtualFree`: forwards to the host and, on success, immediately drops any
-/// tracked `XMemVirtualAlloc` entries in the released/decommitted range so
-/// subsequent host address reuse is not miscounted as title memory.
+/// `VirtualFree`: runs the host `VirtualFree` and updates tracked
+/// `XMemVirtualAlloc` ranges inside one `xmem` critical section so another
+/// thread cannot reuse the freed address before our bookkeeping removes the
+/// old entry.
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-    let ok = host::virtual_free(address, size, free_type);
-    if ok != 0 {
-        crate::modules::xmem::note_virtual_free(address as usize, size, free_type);
-    }
-    ok
+    crate::modules::xmem::virtual_free_tracked(address, size, free_type, host::virtual_free)
 }
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
