@@ -164,6 +164,11 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     if prev == 1 {
         let held = hold();
         private_data().retain(|&(object, _), _| object != this as usize);
+        // A name not taken by a host copy ends with its object: the next
+        // object made at this address must not get it.
+        if let Some(named) = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            named.remove(&(this as usize));
+        }
         // SAFETY: that was the last reference to a `Box<T>`.
         drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
         drop(held);
@@ -404,4 +409,26 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
     table[1] = add_ref as *const ();
     table[2] = release as *const ();
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_FUNCTIONS: Table<3> = Table([std::ptr::null(); 3]);
+
+    #[repr(C)]
+    struct Thing {
+        object: Object,
+    }
+
+    #[test]
+    fn a_freed_object_takes_its_title_name_with_it() {
+        let this = Box::into_raw(Box::new(Thing { object: Object::new(&TEST_FUNCTIONS) })).cast_const().cast::<Object>();
+        add_ref(this);
+        NAMED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(this as usize, "a buffer".into());
+        assert_eq!(release_boxed::<Thing>(this), 0);
+        // The next object made at that address must not get the name.
+        assert_eq!(title_name(this), None);
+    }
 }

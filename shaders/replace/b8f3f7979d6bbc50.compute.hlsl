@@ -1,4 +1,4 @@
-// b8f3f7979d6bbc50, compute: CS_WriteRasterClassificationResults_71bbdf9d_Wrapped. Sorts the screen's 16 x 16
+// b8f3f7979d6bbc50, compute: the raster-classification writer. Sorts the screen's 16 x 16
 // tiles into the lists of their classes: one thread a tile, 1024 a group (16 console waves of 64).
 //
 // The tile: gid = (s6 << 10) + v0 (0x24; s6 the group, plus the first group of this part, Other(260)); its
