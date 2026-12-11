@@ -14,8 +14,13 @@
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
+//!
+//! The performance overlay ([`hud`]) is drawn by the same rasteriser but
+//! shown its own way: translucent, blended over the final picture by a
+//! pass of its own before these panels are copied in.
 
 mod font;
+pub mod hud;
 pub mod perf;
 
 use std::sync::Mutex;
@@ -236,17 +241,56 @@ struct Look {
     row: u32,
     /// A line around the panel.
     border: bool,
+    /// How opaque the panel's ground is (255: wholly); text, bands, bars
+    /// and meters are drawn opaque over it.
+    ground: u8,
+    /// Text at whole pixels, the font's pixels this many across
+    /// (`font::crisp`), with a black outline; `scale` is then half this.
+    /// None: the smoothed glyphs at `scale`, laid by their cover.
+    crisp: Option<u32>,
+    /// The margin is from the text's ink, not from its grid ([`frame`]).
+    ink_edges: bool,
+    /// The least width before scaling, wider than the panel's own: the
+    /// space past its text is at the right.
+    least_width: u32,
 }
 
 impl Look {
     /// The settings menu's, at a whole scale.
     fn menu(scale: u32) -> Look {
-        Look { scale: scale as f32, margin: MARGIN, row: ROW_H, border: true }
+        Look {
+            scale: scale as f32,
+            margin: MARGIN,
+            row: ROW_H,
+            border: true,
+            ground: 255,
+            crisp: None,
+            ink_edges: false,
+            least_width: 0,
+        }
     }
 
     /// The corner panel's: closer set, with no line around it.
     fn corner(scale: f32) -> Look {
-        Look { scale, margin: 12, row: 22, border: false }
+        Look { scale, margin: 12, row: 22, border: false, ground: 255, crisp: None, ink_edges: false, least_width: 0 }
+    }
+
+    /// The performance overlay's ([`hud`]): close set, no line around it,
+    /// a ground the picture shows through, text at whole pixels, the font's
+    /// pixels `k` across, outlined, and the margin the same on all four
+    /// sides from the text's ink, `least_width` wide at least.
+    fn hud(k: u32, least_width: u32) -> Look {
+        let k = k.max(1);
+        Look {
+            scale: k as f32 / 2.0,
+            margin: 8,
+            row: 22,
+            border: false,
+            ground: hud::GROUND_ALPHA,
+            crisp: Some(k),
+            ink_edges: true,
+            least_width,
+        }
     }
 
     /// A length before scaling, in the picture's pixels.
@@ -298,6 +342,130 @@ fn size(panel: &Panel, look: &Look) -> (u32, u32) {
     (width, height)
 }
 
+/// Where a panel's grid stands in its picture, before scaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Frame {
+    /// The left edge of the grid's first column.
+    x: u32,
+    /// The top of the first row.
+    y: u32,
+    /// The picture's width and height.
+    w: u32,
+    h: u32,
+    /// Where a band across the panel (the graph's, a meter's) starts and
+    /// ends.
+    left: u32,
+    right: u32,
+}
+
+/// A glyph's rows above its baseline before scaling, at size 1.
+const GLYPH_ABOVE: u32 = (font::ABOVE * 2) as u32;
+
+/// Where `panel` stands in its picture as `look` has it. Most looks: the
+/// margin from the grid (its columns' cells, its rows' heights). A look
+/// with [`Look::ink_edges`]: the margin from the text's ink, the same on
+/// all four sides ([`ink_frame`]).
+fn frame(panel: &Panel, look: &Look) -> Frame {
+    if look.ink_edges {
+        return ink_frame(panel, look);
+    }
+    let (w, h) = size(panel, look);
+    Frame { x: look.margin, y: top(panel, look), w, h, left: look.margin, right: w - look.margin }
+}
+
+/// The margin from the text's ink, before scaling:
+/// - at the left, from the first glyph's first pixel of each row that has
+///   text at its first column (a head row's rate counts only with two
+///   digits or more there; with one, or none yet, its first two columns
+///   are kept for them);
+/// - at the right, from the grid's last column's glyph's last pixel (a
+///   glyph fills its cell but for a pixel's width at either side);
+/// - at the top, from the first row's capitals' height (the title's band
+///   stays against the top, as it does with a border);
+/// - at the bottom, from the last row's baseline, or its descenders' foot
+///   where it has any (a head row's "fps" has).
+///
+/// A graph row spans the width the text's ink does. Where the panel is
+/// held wider ([`Look::least_width`]), the space is at the right.
+fn ink_frame(panel: &Panel, look: &Look) -> Frame {
+    let m = look.margin;
+    let lead = panel
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let first = row.spans.first().filter(|s| s.column == 0).and_then(|s| s.text.chars().next());
+            match (&row.band, first) {
+                (Band::Head, Some(c)) if c != ' ' => Some(2 + 4 * font::lead(c) as u32),
+                // The rate's two columns, kept for it.
+                (Band::Head, _) => Some(2),
+                (Band::Plain, Some(c)) if c != ' ' => Some(1 + 2 * font::lead(c) as u32),
+                _ => None,
+            }
+        })
+        .min()
+        .unwrap_or(1);
+    let x = m.saturating_sub(lead);
+    let grid = u32::from(panel.columns) * CELL_W;
+    // A glyph that stops short of its cell ("1", "l", ")") at the text's
+    // right end would leave the right side wider: pull the edge in by how
+    // far the drawn ink ends before where full-width glyphs would end.
+    let ends = |trailing: bool| {
+        panel
+            .rows
+            .iter()
+            .filter(|row| matches!(row.band, Band::Head | Band::Plain))
+            .flat_map(|row| {
+                let head = row.band == Band::Head;
+                row.spans.iter().enumerate().flat_map(move |(n, span)| {
+                    let big = if head && n == 0 { 2 } else { 1 };
+                    span.text.chars().enumerate().filter_map(move |(i, c)| {
+                        let column = u32::from(span.column) + i as u32 * big;
+                        let trail = if trailing { font::trail(c) } else { 0 };
+                        (c != ' ' && column + big <= u32::from(panel.columns))
+                            .then(|| column * CELL_W + big + (2 * (font::WIDTH - trail) as u32) * big)
+                    })
+                })
+            })
+            .max()
+    };
+    let short = match (ends(false), ends(true)) {
+        (Some(full), Some(drawn)) => full - drawn,
+        _ => 0,
+    };
+    let right = grid - 1 - short;
+    let w = (x + right + m).max(look.least_width);
+    let y = match panel.rows.first() {
+        Some(row) if row.band == Band::Title => 1,
+        Some(row) => m.saturating_sub(ink_rows(row, look).0),
+        None => m,
+    };
+    let rows: u32 = panel.rows.iter().map(|r| row_height(&r.band, look)).sum();
+    let below = panel.rows.last().map_or(0, |row| row_height(&row.band, look) - ink_rows(row, look).1);
+    let h = y + rows + m.saturating_sub(below);
+    Frame { x, y, w, h, left: x + lead, right: x + right }
+}
+
+/// Of a row, where its text's ink starts and ends from its top before
+/// scaling: from its capitals' top to its baseline, or its descenders'
+/// foot where any of its characters has one. A row without text (a graph,
+/// a band): its whole height.
+fn ink_rows(row: &Row, look: &Look) -> (u32, u32) {
+    let rh = row_height(&row.band, look);
+    let head = row.band == Band::Head;
+    if !matches!(row.band, Band::Head | Band::Plain) || row.spans.iter().all(|s| s.text.trim().is_empty()) {
+        return (0, rh);
+    }
+    let first = rh.saturating_sub(GLYPH_H * if head { 2 } else { 1 }) / 2;
+    let foot = |n: usize, span: &Span| {
+        let (big, at) = if head && n == 0 { (2, first) } else if head { (1, first + GLYPH_ABOVE) } else { (1, first) };
+        let below = if span.text.chars().any(font::descends) { GLYPH_H - GLYPH_ABOVE } else { 0 };
+        at + big * (GLYPH_ABOVE + below)
+    };
+    let bottom =
+        row.spans.iter().enumerate().filter(|(_, s)| !s.text.trim().is_empty()).map(|(n, s)| foot(n, s)).max().unwrap_or(rh);
+    (first, bottom.min(rh))
+}
+
 /// The largest whole scale at which the menu's panel fits the output, from
 /// one for each 1080 rows of it; 0 if it does not fit at 1.
 fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
@@ -309,11 +477,14 @@ fn scale(panel: &Panel, width: u32, height: u32) -> u32 {
     s
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom, and
+/// how opaque each is (straight, not premultiplied; 255 everywhere for a
+/// look whose ground is opaque).
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) pixels: Vec<[u8; 3]>,
+    pub(crate) alpha: Vec<u8>,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -322,17 +493,20 @@ pub(crate) struct Picture {
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
 fn raster(panel: &Panel, look: Look) -> Picture {
-    let (w, h) = size(panel, &look);
+    let placed = frame(panel, &look);
+    let (w, h) = (placed.w, placed.h);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
     let one = px(1).max(1);
     let mut pixels = vec![BACKGROUND; (width * height) as usize];
+    let mut alpha = vec![look.ground; (width * height) as usize];
     let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32, colour: [u8; 3]| {
         let (x0, x1) = (x0.min(width), x1.min(width));
         for y in y0..y1.min(height) {
             let row = (y * width) as usize;
             if x0 < x1 {
                 pixels[row + x0 as usize..row + x1 as usize].fill(colour);
+                alpha[row + x0 as usize..row + x1 as usize].fill(255);
             }
         }
     };
@@ -342,7 +516,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         fill(0, 0, one, height, BORDER);
         fill(width - one, 0, width, height, BORDER);
     }
-    let mut y = top(panel, &look);
+    let mut y = placed.y;
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
@@ -359,7 +533,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             Band::Bars(bars) => {
                 // A baseline, and the bars standing on it in slots of three
                 // (two of bar, one of gap) before scaling.
-                let (left, right) = (look.margin, w - look.margin);
+                let (left, right) = (placed.left, placed.right);
                 let base = y + rh - 1;
                 fill(px(left), px(base), px(right), y1, RULE);
                 let shown = bars.len().min(((right - left) / 3) as usize);
@@ -373,7 +547,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 continue;
             }
             Band::Meter { parts, mark, thick } => {
-                let (left, right) = (px(look.margin), px(w - look.margin));
+                let (left, right) = (px(placed.left), px(placed.right));
                 let (top, bottom) = (px(y + 1), px(y + 1 + u32::from(*thick)));
                 let bottom = bottom.max(top + 1);
                 fill(left, top, right, bottom, RULE);
@@ -408,6 +582,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
         y += rh;
     }
+    if let Some(k) = look.crisp {
+        crisp_texts(&texts, panel.columns, placed.x, &look, k, width, height, &mut pixels, &mut alpha);
+        return Picture { width, height, pixels, alpha };
+    }
     for (column, top, big, text, colour) in texts {
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
@@ -418,7 +596,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 continue;
             }
             let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
+            let left = placed.x + column * CELL_W + big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
@@ -444,6 +622,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                         pixels[at] = std::array::from_fn(|n| {
                             (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
                         });
+                        let a = f32::from(alpha[at]);
+                        alpha[at] = (a + (255.0 - a) * cover).round() as u8;
                     }
                 }
             }
@@ -453,6 +633,76 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         width,
         height,
         pixels,
+        alpha,
+    }
+}
+
+/// The text of a crisp look ([`Look::crisp`]): each glyph at whole pixels,
+/// the font's pixels `k` across (twice that for a head row's first span),
+/// its top left corner at its place rounded to a pixel. Every glyph's
+/// outline goes down first, then every glyph over the outlines, so that
+/// no outline covers a neighbour's text. The outline is black and opaque,
+/// a pixel wide (two from `k` 4 on), all round the glyph's pixels. The
+/// grid's first column's left edge is at `grid_x` before scaling.
+#[allow(clippy::too_many_arguments)]
+fn crisp_texts(
+    texts: &[(u32, u32, u32, &str, [u8; 3])],
+    columns: u16,
+    grid_x: u32,
+    look: &Look,
+    k: u32,
+    width: u32,
+    height: u32,
+    pixels: &mut [[u8; 3]],
+    alpha: &mut [u8],
+) {
+    const OUTLINE: [u8; 3] = [0, 0, 0];
+    let ring = if k >= 4 { 2i64 } else { 1 };
+    let mut placed: Vec<(i64, i64, (usize, usize, Vec<bool>), [u8; 3])> = Vec::new();
+    for &(column, top, big, text, colour) in texts {
+        for (i, c) in text.chars().enumerate() {
+            let column = column + i as u32 * big;
+            if column + big > u32::from(columns) {
+                break;
+            }
+            if c == ' ' {
+                continue;
+            }
+            let left = grid_x + column * CELL_W + big;
+            placed.push((i64::from(look.px(left)), i64::from(look.px(top)), font::crisp(c, (k * big) as usize), colour));
+        }
+    }
+    let mut put = |x: i64, y: i64, colour: [u8; 3]| {
+        if (0..i64::from(width)).contains(&x) && (0..i64::from(height)).contains(&y) {
+            let at = (y as u32 * width + x as u32) as usize;
+            pixels[at] = colour;
+            alpha[at] = 255;
+        }
+    };
+    for (x0, y0, (w, h, set), _) in &placed {
+        let set_at = |x: i64, y: i64| {
+            (0..*w as i64).contains(&x) && (0..*h as i64).contains(&y) && set[y as usize * w + x as usize]
+        };
+        for y in -ring..*h as i64 + ring {
+            for x in -ring..*w as i64 + ring {
+                if set_at(x, y) {
+                    continue;
+                }
+                let near = (-ring..=ring).any(|dy| (-ring..=ring).any(|dx| set_at(x + dx, y + dy)));
+                if near {
+                    put(x0 + x, y0 + y, OUTLINE);
+                }
+            }
+        }
+    }
+    for (x0, y0, (w, h, set), colour) in &placed {
+        for y in 0..*h {
+            for x in 0..*w {
+                if set[y * w + x] {
+                    put(x0 + x as i64, y0 + y as i64, *colour);
+                }
+            }
+        }
     }
 }
 

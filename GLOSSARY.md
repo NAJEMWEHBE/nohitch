@@ -70,6 +70,22 @@ _Avoid_: RAM cap, memory limit, pagefile guard
 The consistency of intervals between consecutive presented frames, judged primarily by 1% lows, 0.1% lows, and frametime variance rather than peak average FPS.
 _Avoid_: Frame rate, FPS boost, smoothness
 
+**Base Rate**:
+The frames per second the title itself renders, before any frame generation adds frames. The first performance target is a Base Rate of 60.
+_Avoid_: FPS (alone), real FPS, native FPS
+
+**Shown Rate**:
+The frames per second presented on screen, frame-generated frames included. With 2x frame generation it is about twice the **Base Rate**; the second target is a Shown Rate of 120 on top of a Base Rate of 60.
+_Avoid_: FPS (alone), output FPS, FG FPS
+
+**Freeze**:
+A gap of 0.5 s or more with no frame presented during play, seen by the player as the picture stopping. A **Stall Diagnostic** records each one; a short dip in rate is not a Freeze.
+_Avoid_: Stutter, hitch, lag
+
+**Test Route**:
+A fixed, short stretch of play (walking, turning the camera, a fight, fast driving, saving and loading) played the same way each time with the overlay on Detailed, so runs can be compared. A build passes when the route holds a **Base Rate** average of 60 or more, a 1% low of 50 or more, no **Freeze**, no audio glitch, and a sharp picture to the player's eye.
+_Avoid_: Benchmark, test scene, playtest
+
 **Telemetry Frame**:
 A compact, lock-free snapshot emitted by the **Runtime** containing live frametime, CPU/GPU breakdown, shader compilation queue depth, VRAM and **Commit Budget** pressure, active **Upscaler Mode**, and watchdog state for the **Control Deck**.
 _Avoid_: Metrics dump, perf log, stats blob

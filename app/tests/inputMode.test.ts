@@ -10,7 +10,6 @@ import {
   loadDeckChoices,
   restoreDeckChoices,
   saveDeckChoices,
-  type DeckChoices,
 } from '../src/contracts/deckChoices';
 import {
   INPUT_MODE_DEFAULT,
@@ -20,6 +19,7 @@ import {
   inputModeLabel,
   parseInputModeLabel,
 } from '../src/contracts/launch';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 
 function memoryStorage(seed: Record<string, string> = {}) {
@@ -58,7 +58,7 @@ describe('Input Mode contract and legacy migration', () => {
 
   it('migrates all three legacy input-mode values in nohitch.deck-choices.v1 to auto and drops input-mode from Deck storage', () => {
     for (const legacy of ['Auto (KBM + Gamepad)', 'Controller Priority', 'Raw Mouse Priority']) {
-      const saved: DeckChoices = {
+      const saved = {
         version: 1,
         hardwareTier: 'nvidia-rtx',
         profile: { ...STOCK_PROFILES[1] },
@@ -76,6 +76,7 @@ describe('Input Mode contract and legacy migration', () => {
       const restored = loadDeckChoices(store)!;
       expect(restored.overrides['input-mode']).toBeUndefined();
       expect(restored.overrides['upscaler-quality']).toBe('Balanced');
+      expect(restored.overlay).toEqual(OVERLAY_DEFAULTS);
 
       // Once saved back, the legacy key is gone so migration never fires again.
       saveDeckChoices(restored, store);

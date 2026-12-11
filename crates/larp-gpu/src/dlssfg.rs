@@ -339,6 +339,43 @@ pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
 }
 
+/// Frames Streamline showed for the title's last present, as its state
+/// said (`numFramesActuallyPresented`; 0 before it said).
+static DLSS_SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the title's last frame was presented as it is, the generator
+/// that runs stepping aside for it (a menu, a frame with no camera, one
+/// read back at once, a failure): none of its frames generated.
+static ASIDE: AtomicBool = AtomicBool::new(false);
+
+/// The title's frame is presented as it is: what was shown with frames
+/// generated is no longer so. ([`RUNNING`] stays: the generator is on and
+/// takes the next frame with inputs.)
+fn stepped_aside() {
+    ASIDE.store(true, Relaxed);
+    DLSS_SHOWN_EACH.store(0, Relaxed);
+}
+
+/// The title's frame was given frames generated to it.
+fn generating() {
+    ASIDE.store(false, Relaxed);
+}
+
+/// For the performance overlay: the generator and the multiple shown
+/// (DLSS's as Streamline counted it, FSR's as it generates), where it
+/// generated to the title's last frame; none while off or stepping aside.
+pub(crate) fn overlay_generation() -> Option<(Generator, u32)> {
+    if ASIDE.load(Relaxed) {
+        return None;
+    }
+    let generator = running()?;
+    let multiple = match generator {
+        Generator::Dlss => DLSS_SHOWN_EACH.load(Relaxed),
+        Generator::Fsr => generated_each() + 1,
+    };
+    (multiple > 1).then_some((generator, multiple))
+}
+
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -941,8 +978,10 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
-        // The layer's panel over the picture, if one shows: its buffer.
+        // The layer's panel over the picture, if one shows: its buffer;
+        // and the performance overlay's buffers, over every picture shown.
         let mut panel = None;
+        let mut hud = None;
         let ran = self.run(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -969,6 +1008,10 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
+                if crate::overlay::hud::on() {
+                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    hud = crate::overlay::hud::pass::record(host, list, &back, format, size[0], size[1]);
+                }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                     panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
@@ -979,6 +1022,9 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let Some(hud) = hud {
+            self.retire(Box::new(hud));
         }
         if ran {
             self.present();
@@ -1247,6 +1293,7 @@ pub(crate) fn present(
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        stepped_aside();
         p.anew = true;
         p.earlier = None;
         false
@@ -1407,6 +1454,7 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
+        stepped_aside();
         p.anew = true;
         p.earlier = None;
         p.show(host, Shown::Kept);
@@ -1415,6 +1463,7 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    generating();
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
@@ -1444,6 +1493,7 @@ fn streamline_off() {
     SL_EACH.store(0, Relaxed);
     GENERATED_EACH.store(0, Relaxed);
     RUNNING.store(0, Relaxed);
+    DLSS_SHOWN_EACH.store(0, Relaxed);
     forget_inputs();
     *held(&SL_EARLIER) = None;
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
@@ -1523,6 +1573,7 @@ fn streamline_frame(
     let mut earlier = held(&SL_EARLIER);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        stepped_aside();
         *earlier = None;
         crate::streamline::dlssg(false, count);
         false
@@ -1641,6 +1692,7 @@ fn streamline_frame(
         return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
     }
     crate::streamline::dlssg(true, count);
+    generating();
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(count), Relaxed);
@@ -1652,6 +1704,7 @@ fn streamline_frame(
     if let Some((status, presented, most)) = crate::streamline::dlssg_state() {
         // The panel's shown rate (F9) counts the frames Streamline added to the last present.
         crate::overlay::perf::presented_more(u64::from(presented.saturating_sub(1)));
+        DLSS_SHOWN_EACH.store(presented, Relaxed);
         // What the menu offers and a count asked for is held to (the most said yet).
         note_dlss_most(most);
         static STATUS: AtomicU32 = AtomicU32::new(0);
@@ -1880,6 +1933,35 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame the generator stepped aside for (a menu with no camera) shows
+    /// no generation in the overlay, not "60 fps · 60 base ×2 FG", with
+    /// DLSS's and with FSR's; the next frame generated to shows it again
+    /// (DLSS's once Streamline says what it showed).
+    #[test]
+    fn the_overlay_shows_no_generation_for_a_frame_stepped_aside_for() {
+        RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
+        GENERATED_EACH.store(1, Relaxed);
+        DLSS_SHOWN_EACH.store(2, Relaxed);
+        generating();
+        assert_eq!(overlay_generation(), Some((Generator::Dlss, 2)));
+        stepped_aside();
+        assert_eq!(overlay_generation(), None, "DLSS-G stepped aside");
+        generating();
+        assert_eq!(overlay_generation(), None, "until Streamline says it showed more than one");
+        DLSS_SHOWN_EACH.store(2, Relaxed);
+        assert_eq!(overlay_generation(), Some((Generator::Dlss, 2)));
+        RUNNING.store(Generator::Fsr.index() as u32 + 1, Relaxed);
+        assert_eq!(overlay_generation(), Some((Generator::Fsr, 2)));
+        stepped_aside();
+        assert_eq!(overlay_generation(), None, "FSR stepped aside");
+        generating();
+        assert_eq!(overlay_generation(), Some((Generator::Fsr, 2)));
+        RUNNING.store(0, Relaxed);
+        GENERATED_EACH.store(0, Relaxed);
+        DLSS_SHOWN_EACH.store(0, Relaxed);
+        assert_eq!(overlay_generation(), None, "off");
+    }
 
     #[test]
     fn a_transient_one_never_downgrades_an_offered_session() {

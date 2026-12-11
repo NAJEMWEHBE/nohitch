@@ -89,12 +89,143 @@ pub struct LaunchSettings {
     /// Catalog DRED "Always On": `LARP_D3D12_DRED=1`; otherwise the variable is removed.
     #[serde(default)]
     pub dred_always_on: bool,
+    /// The in-game performance overlay: `LARP_OVERLAY*`, sent by [`build_launch_plan`]
+    /// through [`overlay_env`].
+    #[serde(default)]
+    pub overlay: Option<OverlayChoice>,
     /// Pipeline pre-warm mode: `smart`, `full` or `on_demand` (`LARP_PREWARM_MODE`).
     #[serde(default)]
     pub prewarm_mode: Option<String>,
     /// Commit reserve in GiB: `LARP_COMMIT_RESERVE_GB`, held to 1 to 32.
     #[serde(default)]
     pub commit_reserve_gb: Option<f64>,
+}
+
+/// The in-game performance overlay as the Deck has it (camelCase over IPC). Mirrors
+/// `OverlayChoice` in the UI's contracts/overlay.ts. A missing field means the
+/// Runtime's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayChoice {
+    /// `off`, `fps`, `simple`, `detailed` or `custom`.
+    #[serde(default)]
+    pub level: Option<String>,
+    /// The custom level's items (ids from [`OVERLAY_ITEM_IDS`]).
+    #[serde(default)]
+    pub items: Vec<String>,
+    /// One of [`OVERLAY_POSITIONS`].
+    #[serde(default)]
+    pub position: Option<String>,
+    /// One of [`OVERLAY_SCALES`] (`auto`: the Runtime picks by the height the game is shown at).
+    #[serde(default)]
+    pub scale: Option<String>,
+}
+
+/// Every item the overlay draws, in the Runtime's order (stable ids, shared with
+/// contracts/overlay.ts and the Runtime's overlay).
+pub const OVERLAY_ITEM_IDS: [&str; 14] = [
+    "fps",
+    "frametime",
+    "low1",
+    "shaders",
+    "graph",
+    "cpu",
+    "gpu",
+    "draws",
+    "pipelines",
+    "stall",
+    "vram",
+    "upscaler",
+    "framegen",
+    "cost",
+];
+const OVERLAY_LEVELS: [&str; 5] = ["off", "fps", "simple", "detailed", "custom"];
+pub const OVERLAY_POSITIONS: [&str; 4] = ["top-left", "top-right", "bottom-left", "bottom-right"];
+pub const OVERLAY_SCALES: [&str; 5] = ["auto", "100", "125", "150", "200"];
+/// The Runtime's own defaults, which the Deck never sends.
+const OVERLAY_DEFAULT_LEVEL: &str = "fps";
+const OVERLAY_DEFAULT_POSITION: &str = "top-left";
+const OVERLAY_DEFAULT_SCALE: &str = "auto";
+
+/// The overlay variables a launch sets, and a plain-English line for every value left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OverlayEnv {
+    pub set: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+/// The `LARP_OVERLAY*` variables for the overlay choice. Only values that differ from
+/// the Runtime's defaults are sent, and none over a value the user set himself
+/// (`user_value` reads the Deck's environment; an empty or spaces-only value counts as not set), as
+/// with `LARP_RESOLUTION_MAX`. `LARP_OVERLAY_KEYS` is never sent. Mirrored by
+/// `planOverlayEnv` in contracts/overlay.ts; both are checked against
+/// tests/fixtures/overlay-env-cases.json.
+pub fn overlay_env(
+    choice: Option<&OverlayChoice>,
+    user_value: impl Fn(&'static str) -> Option<OsString>,
+) -> OverlayEnv {
+    let mut out = OverlayEnv::default();
+    let Some(c) = choice else {
+        return out;
+    };
+    let mut want: Vec<(&'static str, String)> = Vec::new();
+
+    let level = c.level.as_deref().unwrap_or(OVERLAY_DEFAULT_LEVEL);
+    if !OVERLAY_LEVELS.contains(&level) {
+        out.warnings.push(format!(
+            "Overlay level {level} is not one the Runtime takes (off, fps, simple, detailed or custom); LARP_OVERLAY not sent."
+        ));
+    } else if level == "custom" {
+        for item in &c.items {
+            if !OVERLAY_ITEM_IDS.contains(&item.as_str()) {
+                out.warnings
+                    .push(format!("Overlay item {item} is not one the Runtime draws; left out of LARP_OVERLAY."));
+            }
+        }
+        let items: Vec<&str> = OVERLAY_ITEM_IDS
+            .iter()
+            .copied()
+            .filter(|id| c.items.iter().any(|i| i.as_str() == *id))
+            .collect();
+        if items.is_empty() {
+            out.warnings
+                .push("A custom overlay needs at least one item; LARP_OVERLAY not sent.".to_string());
+        } else {
+            want.push(("LARP_OVERLAY", format!("custom:{}", items.join(","))));
+        }
+    } else if level != OVERLAY_DEFAULT_LEVEL {
+        want.push(("LARP_OVERLAY", level.to_string()));
+    }
+
+    let position = c.position.as_deref().unwrap_or(OVERLAY_DEFAULT_POSITION);
+    if !OVERLAY_POSITIONS.contains(&position) {
+        out.warnings.push(format!(
+            "Overlay corner {position} is not one the Runtime takes; LARP_OVERLAY_POS not sent."
+        ));
+    } else if position != OVERLAY_DEFAULT_POSITION {
+        want.push(("LARP_OVERLAY_POS", position.to_string()));
+    }
+
+    let scale = c.scale.as_deref().unwrap_or(OVERLAY_DEFAULT_SCALE);
+    if !OVERLAY_SCALES.contains(&scale) {
+        out.warnings.push(format!(
+            "Overlay size {scale} is not one the Runtime takes (auto, 100, 125, 150 or 200); LARP_OVERLAY_SCALE not sent."
+        ));
+    } else if scale != OVERLAY_DEFAULT_SCALE {
+        want.push(("LARP_OVERLAY_SCALE", scale.to_string()));
+    }
+
+    for (k, v) in want {
+        // As the Runtime reads it: empty, spaces only or not UTF-8 counts as not set.
+        if user_value(k).is_some_and(|own| own.to_str().is_some_and(|s| !s.trim().is_empty())) {
+            out.warnings.push(format!(
+                "{k} is already set on this PC, so the Runtime uses that value; the Deck's choice ({v}) is not sent."
+            ));
+        } else {
+            out.set.push((k.to_string(), v));
+        }
+    }
+    out
 }
 
 /// What the settings give the Runtime: variables to set (in order), Deck-owned
@@ -605,6 +736,10 @@ pub fn build_launch_plan(
         fidelityfx: fsr_sent.is_some() || user_folder_holds(user_fsr.as_ref(), FIDELITYFX_LOADER),
     };
     warnings.extend(fall_back_to_fsr(&mut env, files));
+    // The overlay: only what differs from the Runtime's defaults, never over the user's own value.
+    let overlay = overlay_env(settings.overlay.as_ref(), std::env::var_os);
+    env.extend(overlay.set);
+    warnings.extend(overlay.warnings);
 
     Ok(LaunchPlan {
         program: runtime_exe.to_path_buf(),
@@ -672,15 +807,16 @@ fn strip_ansi(s: &str) -> String {
 /// means the job still has live processes and Stop ends the whole job. Closing the Deck
 /// (the job handle) leaves a running Runtime alone, as a launcher should.
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::io;
     use std::os::windows::io::AsRawHandle;
     use std::process::Child;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-        QueryInformationJobObject, TerminateJobObject,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
     pub struct Job(HANDLE);
@@ -698,6 +834,27 @@ mod job {
                 return Err(io::Error::last_os_error());
             }
             Ok(Job(handle))
+        }
+
+        /// Ends every process in the job when the last handle to it closes (this `Job` being
+        /// dropped, or the Deck exiting). Only the offline shader pre-compile asks for this: a
+        /// Runtime that plays a title must outlive the Deck.
+        pub fn kill_on_close(&self) -> io::Result<()> {
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: `info` is a readable structure of the class and size passed.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
         }
 
         /// Puts `child` in the job; processes it starts afterwards join the job too.
@@ -749,7 +906,7 @@ mod job {
 
 /// Without Job Objects only the child itself is tracked.
 #[cfg(not(windows))]
-mod job {
+pub(crate) mod job {
     use std::process::Child;
 
     pub struct Job;
@@ -757,6 +914,9 @@ mod job {
     impl Job {
         pub fn new() -> std::io::Result<Job> {
             Ok(Job)
+        }
+        pub fn kill_on_close(&self) -> std::io::Result<()> {
+            Ok(())
         }
         pub fn assign(&self, _child: &Child) -> std::io::Result<()> {
             Ok(())
@@ -965,6 +1125,11 @@ impl Launcher {
     /// most [`TRY_RUNNING_WAIT`] for the launcher: `None` while a start, status or stop holds
     /// it longer (a start waits in the pre-spawn hook, so this must never block on it).
     pub fn try_running(&self) -> Option<bool> {
+        self.try_running_excluding(Vec::new)
+    }
+
+    /// Like [`Self::try_running`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn try_running_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> Option<bool> {
         let deadline = Instant::now() + TRY_RUNNING_WAIT;
         let mut guard = loop {
             match self.inner.try_lock() {
@@ -974,12 +1139,14 @@ impl Launcher {
                 Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
             }
         };
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         Some(guard.as_mut().is_some_and(is_running))
     }
 
     /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
-    fn adopt_running(&self, slot: &mut Option<Tracked>) {
+    /// PIDs returned by `excluded_pids` (read after the process scan) are skipped so helper
+    /// runs of the same binary (such as offline shader prewarm) are never adopted as a game.
+    fn adopt_running(&self, slot: &mut Option<Tracked>, excluded_pids: impl Fn() -> Vec<u32>) {
         let Some((exe, log_path)) = &self.runtime else {
             return;
         };
@@ -988,7 +1155,9 @@ impl Launcher {
                 return;
             }
         }
-        let found = scan::find(exe);
+        let mut found = scan::find(exe);
+        let ignored = excluded_pids();
+        found.retain(|p| !ignored.contains(&p.pid) && p.alive());
         let Some(first) = found.first() else {
             return;
         };
@@ -1013,8 +1182,17 @@ impl Launcher {
 
     /// Starts the plan. Refuses while any process of a previous launch is still running.
     pub fn start(&self, plan: &LaunchPlan) -> Result<RuntimeProcessStatus, String> {
+        self.start_excluding(plan, Vec::new)
+    }
+
+    /// Like [`Self::start`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn start_excluding(
+        &self,
+        plan: &LaunchPlan,
+        excluded_pids: impl Fn() -> Vec<u32>,
+    ) -> Result<RuntimeProcessStatus, String> {
         let mut guard = self.inner.lock().map_err(|_| "launcher state poisoned".to_string())?;
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 return Err(format!("The Runtime is already running (process {}).", t.pid));
@@ -1070,9 +1248,14 @@ impl Launcher {
 
     /// The child's current state, reaping it if it has exited.
     pub fn status(&self) -> RuntimeProcessStatus {
+        self.status_excluding(Vec::new)
+    }
+
+    /// Like [`Self::status`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn status_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> RuntimeProcessStatus {
         match self.inner.lock() {
             Ok(mut guard) => {
-                self.adopt_running(&mut guard);
+                self.adopt_running(&mut guard, excluded_pids);
                 status_of(guard.as_mut())
             }
             Err(_) => status_of(None),
@@ -1081,10 +1264,15 @@ impl Launcher {
 
     /// Ends the child and every process it started, then reports the state.
     pub fn stop(&self) -> RuntimeProcessStatus {
+        self.stop_excluding(Vec::new)
+    }
+
+    /// Like [`Self::stop`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn stop_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> RuntimeProcessStatus {
         let Ok(mut guard) = self.inner.lock() else {
             return status_of(None);
         };
-        self.adopt_running(&mut guard);
+        self.adopt_running(&mut guard, excluded_pids);
         if let Some(t) = guard.as_mut() {
             if is_running(t) {
                 t.job.terminate(STOP_EXIT_CODE);
@@ -1733,6 +1921,87 @@ mod tests {
         assert_eq!(s.commit_reserve_gb, Some(6.0));
         let bare: LaunchSettings = serde_json::from_value(serde_json::json!({ "telemetry": false })).unwrap();
         assert_eq!(bare, LaunchSettings::default());
+        // The overlay choice in the shape contracts/overlay.ts sends.
+        let o: LaunchSettings = serde_json::from_value(serde_json::json!({
+            "telemetry": true,
+            "overlay": { "level": "custom", "items": ["fps", "vram"], "position": "bottom-left", "scale": "150" }
+        }))
+        .unwrap();
+        let overlay = o.overlay.unwrap();
+        assert_eq!(overlay.level.as_deref(), Some("custom"));
+        assert_eq!(overlay.items, vec!["fps".to_string(), "vram".to_string()]);
+        assert_eq!(overlay.position.as_deref(), Some("bottom-left"));
+        assert_eq!(overlay.scale.as_deref(), Some("150"));
+    }
+
+    #[test]
+    fn overlay_matches_the_cases_shared_with_the_ui() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/overlay-env-cases.json")).unwrap();
+        let cases = cases["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let choice: Option<OverlayChoice> = serde_json::from_value(c["overlay"].clone()).unwrap();
+            let user = c["userSet"].as_object().unwrap().clone();
+            let out = overlay_env(choice.as_ref(), |k| user.get(k).and_then(|v| v.as_str()).map(OsString::from));
+            let want_env: Vec<(String, String)> = serde_json::from_value(c["env"].clone()).unwrap();
+            assert_eq!(out.set, want_env, "{name}");
+            let want_warnings: Vec<String> = serde_json::from_value(c["warnings"].clone()).unwrap();
+            assert_eq!(out.warnings.len(), want_warnings.len(), "{name}: {:?}", out.warnings);
+            for w in &want_warnings {
+                let hits = out.warnings.iter().filter(|x| x.contains(w.as_str())).count();
+                assert_eq!(hits, 1, "{name}: {w} in {:?}", out.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn the_plan_carries_the_overlay_lines() {
+        let own = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+        if own("LARP_OVERLAY") || own("LARP_OVERLAY_POS") || own("LARP_OVERLAY_SCALE") {
+            return; // The user's own values win: the Deck sends nothing over them (the cases above).
+        }
+        let state = temp_dir("plan overlay");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+        let overlay_vars = |plan: &LaunchPlan| -> Vec<(String, String)> {
+            plan.env.iter().filter(|(k, _)| k.starts_with("LARP_OVERLAY")).cloned().collect()
+        };
+        let detailed = LaunchSettings {
+            telemetry: true,
+            overlay: Some(OverlayChoice {
+                level: Some("detailed".into()),
+                items: vec![],
+                position: Some("top-right".into()),
+                scale: Some("auto".into()),
+            }),
+            ..Default::default()
+        };
+        let plan = build_launch_plan(&runtime, &title, &detailed, &state).unwrap();
+        assert_eq!(
+            overlay_vars(&plan),
+            vec![
+                ("LARP_OVERLAY".to_string(), "detailed".to_string()),
+                ("LARP_OVERLAY_POS".to_string(), "top-right".to_string())
+            ]
+        );
+        // Overlay variables are the Runtime's to default: never removed from the child's environment.
+        assert!(plan.env_remove.iter().all(|k| !k.starts_with("LARP_OVERLAY")));
+        // The Runtime's defaults, or no choice at all, send nothing.
+        let defaults = LaunchSettings {
+            telemetry: true,
+            overlay: Some(OverlayChoice {
+                level: Some("fps".into()),
+                items: vec!["fps".into()],
+                position: Some("top-left".into()),
+                scale: Some("auto".into()),
+            }),
+            ..Default::default()
+        };
+        assert!(overlay_vars(&build_launch_plan(&runtime, &title, &defaults, &state).unwrap()).is_empty());
+        let none = LaunchSettings { telemetry: true, ..Default::default() };
+        assert!(overlay_vars(&build_launch_plan(&runtime, &title, &none, &state).unwrap()).is_empty());
     }
 
     #[test]
@@ -2134,6 +2403,37 @@ mod tests {
 
         assert!(!status.running, "a program in another folder was taken for the Runtime");
         assert!(stranger_alive, "Stop ended a program that is not the Runtime");
+    }
+
+    /// A helper process running the exact same Runtime binary (such as `nohitch-runtime prewarm`)
+    /// whose PID is excluded must never be adopted as the running game or killed by Stop.
+    #[cfg(windows)]
+    #[test]
+    fn excluded_pids_are_never_adopted_or_stopped() {
+        let state = temp_dir("excluded");
+        let name = format!("nohitch-prewarm-excl-{}.exe", std::process::id());
+        let exe = stand_in_runtime(&state, &name);
+        let mut helper = Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = helper.id();
+
+        let deck = Launcher::with_runtime(exe, state.join(LAUNCH_LOG_NAME));
+        let excluded_status = deck.status_excluding(|| vec![pid]);
+        deck.stop_excluding(|| vec![pid]);
+        let alive_after_excluded = helper.try_wait().unwrap().is_none();
+
+        let adopted_status = deck.status();
+        deck.stop();
+        let _ = helper.kill();
+        let _ = helper.wait();
+
+        assert!(!excluded_status.running, "an excluded prewarm PID was adopted as the running game");
+        assert!(alive_after_excluded, "stop_excluding killed an excluded prewarm PID");
+        assert!(adopted_status.running, "an unexcluded Runtime process should still be adopted");
+        assert_eq!(adopted_status.pid, Some(pid));
     }
 
     #[test]
