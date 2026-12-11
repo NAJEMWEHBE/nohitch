@@ -40,6 +40,7 @@ export function TargetFpsField({ value, onCommit }: { value: number; onCommit: (
   return (
     <input
       type="number"
+      className="kd-input"
       aria-label="Target FPS"
       min={1}
       max={1000}
