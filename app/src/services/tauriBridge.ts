@@ -1,10 +1,14 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
 import type { RuntimeLaunchRequest, RuntimeLaunchResult, RuntimeProcessStatus } from '../contracts/launch';
 import {
+  interpretStallEnvelope,
+  interpretTelemetryEnvelope,
   unwrapStallEnvelope,
   unwrapTelemetryEnvelope,
   type StallEnvelope,
+  type StallFeedRead,
   type TelemetryEnvelope,
+  type TelemetryFeedRead,
 } from '../contracts/runtimeFeed';
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
 
@@ -43,9 +47,21 @@ export interface HostProbeReport {
   dedicated_vram_mb: number;
   /** "None" | "1.0" | "1.1" */
   dxr_tier: string;
+  shader_model: string;
   display_refresh_hz: number;
+  probe_mode: string;
   /** Physical system RAM in MB; 0 when unknown. */
   total_ram_mb: number;
+  /** Whether `nohitch-runtime.exe` exists beside the Control Deck (or at `NOHITCH_RUNTIME_EXE`). */
+  runtime_exe_found: boolean;
+  /** Whether NVIDIA Streamline (`sl.interposer.dll`) is present in `LARP_STREAMLINE_DIR` or `<runtime_dir>/streamline/`. */
+  streamline_dlls_present: boolean;
+  /** Whether an optional custom DLSS model override (`LARP_DLSS_PATH`) is present (DLSS SR uses the NVIDIA driver NGX core by default). */
+  dlss_dll_present: boolean;
+  /** Whether AMD FidelityFX FSR (`amd_fidelityfx_loader_dx12.dll`) is present in `LARP_FSR_PATH`. */
+  fsr_dll_present: boolean;
+  /** Count of compiled `.dxil` files in `LARP_SHADER_REPLACE` or `<runtime_dir>/shader-replace` (0 when absent). */
+  shader_replace_dir_count: number;
 }
 
 export type { ClearCacheResult } from '../contracts/cacheClear';
@@ -62,12 +78,47 @@ export function isTauriDesktop(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
 }
 
-export async function probeHostEnvironment(): Promise<HostProbeReport | null> {
-  if (!isTauriDesktop()) return null;
+export async function probeHostEnvironmentResult(): Promise<{
+  report: HostProbeReport | null;
+  error: string | null;
+}> {
+  if (!isTauriDesktop()) return { report: null, error: null };
   try {
-    return await window.__TAURI_INTERNALS__!.invoke<HostProbeReport>('probe_host_environment');
-  } catch {
-    return null;
+    const report = await window.__TAURI_INTERNALS__!.invoke<HostProbeReport>('probe_host_environment');
+    return { report, error: null };
+  } catch (err) {
+    return { report: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function probeHostEnvironment(): Promise<HostProbeReport | null> {
+  const { report } = await probeHostEnvironmentResult();
+  return report;
+}
+
+export async function readTelemetryFeed(): Promise<TelemetryFeedRead> {
+  if (!isTauriDesktop()) return { status: 'empty', frame: null, ageMs: null, error: null };
+  try {
+    const env = await window.__TAURI_INTERNALS__!.invoke<TelemetryEnvelope>('read_live_telemetry');
+    return interpretTelemetryEnvelope(env);
+  } catch (err) {
+    return { status: 'error', frame: null, ageMs: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function readStallFeed(): Promise<StallFeedRead> {
+  if (!isTauriDesktop()) return { status: 'empty', stall: null, ageMs: null, runtimePid: null, error: null };
+  try {
+    const env = await window.__TAURI_INTERNALS__!.invoke<StallEnvelope>('read_stall_report');
+    return interpretStallEnvelope(env);
+  } catch (err) {
+    return {
+      status: 'error',
+      stall: null,
+      ageMs: null,
+      runtimePid: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -91,14 +142,21 @@ export async function readLiveStallSnapshot(): Promise<StallDiagnostic | null> {
   }
 }
 
+/** Opens the desktop file dialog; returns path and any desktop IPC error. */
+export async function pickTitleExeResult(): Promise<{ path: string | null; error: string | null }> {
+  if (!isTauriDesktop()) return { path: null, error: null };
+  try {
+    const path = (await window.__TAURI_INTERNALS__!.invoke<string | null>('pick_title_exe')) ?? null;
+    return { path, error: null };
+  } catch (err) {
+    return { path: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** Opens the desktop file dialog; returns the picked title .exe or null. */
 export async function pickTitleExe(): Promise<string | null> {
-  if (!isTauriDesktop()) return null;
-  try {
-    return (await window.__TAURI_INTERNALS__!.invoke<string | null>('pick_title_exe')) ?? null;
-  } catch {
-    return null;
-  }
+  const { path } = await pickTitleExeResult();
+  return path;
 }
 
 /** Starts the real Runtime. Throws the backend's plain-English reason on failure. */
@@ -117,22 +175,40 @@ export async function launchRuntime(req: RuntimeLaunchRequest): Promise<RuntimeL
   }
 }
 
-export async function getRuntimeStatus(): Promise<RuntimeProcessStatus | null> {
-  if (!isTauriDesktop()) return null;
+export async function getRuntimeStatusResult(): Promise<{
+  status: RuntimeProcessStatus | null;
+  error: string | null;
+}> {
+  if (!isTauriDesktop()) return { status: null, error: null };
   try {
-    return await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('runtime_status');
-  } catch {
-    return null;
+    const status = await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('runtime_status');
+    return { status, error: null };
+  } catch (err) {
+    return { status: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function getRuntimeStatus(): Promise<RuntimeProcessStatus | null> {
+  const { status } = await getRuntimeStatusResult();
+  return status;
+}
+
+export async function stopRuntimeResult(): Promise<{
+  status: RuntimeProcessStatus | null;
+  error: string | null;
+}> {
+  if (!isTauriDesktop()) return { status: null, error: null };
+  try {
+    const status = await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('stop_runtime');
+    return { status, error: null };
+  } catch (err) {
+    return { status: null, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 export async function stopRuntime(): Promise<RuntimeProcessStatus | null> {
-  if (!isTauriDesktop()) return null;
-  try {
-    return await window.__TAURI_INTERNALS__!.invoke<RuntimeProcessStatus>('stop_runtime');
-  } catch {
-    return null;
-  }
+  const { status } = await stopRuntimeResult();
+  return status;
 }
 
 /** Optional folder overrides; the backend defaults to the Runtime's own shader cache and data folders. */

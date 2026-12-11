@@ -52,7 +52,7 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
-/// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
+/// Our replacement of the heap defragmentation program's scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
@@ -569,6 +569,65 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wording that marks instruction words or stretches as the title's own (CONTRIBUTING.md,
+    /// "Clean-Room & Legal Boundary"; REVIEW.md rule 5): a table entry may say which console
+    /// instruction its own word replaces, never carry the title's words.
+    const TITLE_WORDS: &[&str] = &[
+        "title's code",
+        "the title's but",
+        "those of the title",
+        "instructions are the title's",
+        "the title's at 0x",
+    ];
+
+    /// No table of rules by hash or of query sites holds words it says are the title's.
+    #[test]
+    fn tables_hold_no_words_marked_as_the_title_code() {
+        let emit = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit");
+        let mut seen = 0;
+        for dir in ["by_hash", "sites"] {
+            let entries = std::fs::read_dir(emit.join(dir)).expect("table folder");
+            for entry in entries {
+                let path = entry.expect("table file").path();
+                let text = std::fs::read_to_string(&path).expect("table text");
+                seen += 1;
+                for (n, line) in text.lines().enumerate() {
+                    let lower = line.to_ascii_lowercase();
+                    for mark in TITLE_WORDS {
+                        assert!(
+                            !lower.contains(mark),
+                            "{}:{}: marked as the title's words ({mark:?}): {line}",
+                            path.display(),
+                            n + 1
+                        );
+                    }
+                }
+            }
+        }
+        assert!(seen > 10, "only {seen} table files read");
+    }
+
+    /// Each replaced stretch lies inside its program on whole words, holds its words, and no
+    /// two stretches of one program overlap.
+    #[test]
+    fn code_stretches_are_whole_words_inside_their_program_and_apart() {
+        for (i, a) in CODE.iter().enumerate() {
+            assert!(a.from < a.to && a.to <= a.len, "entry {i}: {:#x}..{:#x} of {}", a.from, a.to, a.len);
+            assert!(a.from % 4 == 0 && a.to % 4 == 0, "entry {i}: {:#x}..{:#x} not on words", a.from, a.to);
+            assert!(a.words.len() * 4 <= a.to - a.from, "entry {i}: {} words in {:#x}..{:#x}", a.words.len(), a.from, a.to);
+            for (j, b) in CODE.iter().enumerate().skip(i + 1) {
+                let same = a.len == b.len && a.fnv == b.fnv;
+                let apart = a.to <= b.from || b.to <= a.from;
+                assert!(!same || apart, "entries {i} and {j} overlap: {:#x}..{:#x}, {:#x}..{:#x}", a.from, a.to, b.from, b.to);
+            }
         }
     }
 }
