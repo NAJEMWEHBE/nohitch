@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-11
+
 ### Fixed
 
 - Control Deck **Preflight** no longer shows "BLOCKED" on every desktop PC. The UI read host-probe fields the backend never sends (`logical_cores`, `cache_dir_writable`, `live_telemetry_fresh`). It now uses the real ones: logical cores (`cpu_logical_cores`), a writable state folder (`state_dir_writable`) and shader cache kept apart from saves (`cache_save_isolated`, with the backend's reason when they overlap).

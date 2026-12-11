@@ -10,7 +10,7 @@
  * - Every URL handed back to the UI must live under the NoHitch releases page.
  */
 
-export const CURRENT_APP_VERSION = '1.0.2';
+export const CURRENT_APP_VERSION = '1.1.0';
 export const RELEASES_API_URL = 'https://api.github.com/repos/NAJEMWEHBE/nohitch/releases/latest';
 export const RELEASES_PAGE_URL = 'https://github.com/NAJEMWEHBE/nohitch/releases/latest';
 export const RELEASE_URL_PREFIX = 'https://github.com/NAJEMWEHBE/nohitch/releases/';

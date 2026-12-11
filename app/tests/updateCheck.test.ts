@@ -132,7 +132,7 @@ describe('parseLatestRelease', () => {
 
 describe('checkForUpdates', () => {
   it('pins the app version and release URLs', () => {
-    expect(CURRENT_APP_VERSION).toBe('1.0.2');
+    expect(CURRENT_APP_VERSION).toBe('1.1.0');
     expect(RELEASES_PAGE_URL).toBe('https://github.com/NAJEMWEHBE/nohitch/releases/latest');
     expect(RELEASES_API_URL).toBe('https://api.github.com/repos/NAJEMWEHBE/nohitch/releases/latest');
   });
