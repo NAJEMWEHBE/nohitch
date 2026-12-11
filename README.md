@@ -41,6 +41,25 @@ Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.c
 | **[`nohitch-runtime.exe`](https://github.com/NAJEMWEHBE/nohitch/releases/latest/download/nohitch-runtime.exe)** | Runtime CLI on its own |
 | **[`NoHitch-1.1.0-win64.sha256.txt`](https://github.com/NAJEMWEHBE/nohitch/releases/download/v1.1.0/NoHitch-1.1.0-win64.sha256.txt)** | Verify downloads locally with `scripts/Verify-NoHitchRelease.ps1` ([Signing & Verification Guide](docs/RELEASE-SIGNING.md)) |
 
+### Controls
+
+Console titles read a controller. An Xbox controller works as it is; a PlayStation controller works through `SDL3.dll` in the package. With no controller, the keyboard and mouse play as one: click the game window first, then press **Enter** to confirm (or click a menu item).
+
+The layout is `bindings.ini` next to `nohitch-runtime.exe`; the Control Deck sends it at launch (`LARP_MNK_BINDINGS`) and lists it under **Controls**. Edit the file to change a key, or delete it to turn mouse and keyboard off.
+
+| Controller | Keyboard and mouse |
+|---|---|
+| Move | W A S D |
+| Camera | Mouse |
+| A (confirm) | Enter or Space |
+| B (back) | Backspace or Ctrl |
+| X / Y | R / F |
+| Left / right bumper | Q / E |
+| Left / right trigger (aim / fire) | Right click / Left click |
+| Left / right stick click | Shift / Middle click |
+| Menu / View | Esc / Tab |
+| D-pad | Arrow keys |
+
 ---
 
 ## What the Code Does

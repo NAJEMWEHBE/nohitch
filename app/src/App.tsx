@@ -48,6 +48,7 @@ import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/
 import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
 import { hardwareChanged } from './contracts/setupSheet';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
+import { ControlsList } from './components/ControlsList';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { SetupWizardPanel } from './components/SetupWizardPanel';
@@ -759,6 +760,7 @@ export function App() {
                 ) : null}
               </div>
             </div>
+            <ControlsList />
             {launchError ? (
               <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
                 {launchError}
