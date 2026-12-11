@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  QUICK_GUIDE_FIXES,
   QUICK_GUIDE_STEPS,
   assessFolderStatus,
   computeQuickGuideRecommendation,
   formatHardwareSnapshot,
   formatQuickGuideRowValue,
+  getQuickGuideFixes,
+  getQuickGuideSteps,
   type FolderStatusView,
   type QuickGuideRecommendationBundle,
 } from '../contracts/quickGuide';
@@ -15,6 +16,8 @@ import type { HardwareVendor, PreflightCheck } from '../contracts/telemetry';
 import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
 import type { HostProbeReport } from '../services/tauriBridge';
 import { QuickGuideIllustration } from './QuickGuideIllustrations';
+import { useI18n } from '../i18n/context';
+import { defaultTranslate, formatVerdict, type TranslateFn } from '../i18n/formatters';
 
 export const PREFLIGHT_PREVIEW_MESSAGE =
   'Preview mode — desktop host checks run only in the NoHitch Control Deck desktop app.';
@@ -150,12 +153,16 @@ export interface QuickGuideViewProps {
   onToggleFixes: () => void;
   onCloseFixes: () => void;
   onDismiss?: () => void;
+  t?: TranslateFn;
 }
 
 export function QuickGuideView(p: QuickGuideViewProps) {
-  const step = QUICK_GUIDE_STEPS[p.stepIndex];
+  const t = p.t ?? defaultTranslate;
+  const steps = getQuickGuideSteps(t);
+  const fixes = getQuickGuideFixes(t);
+  const step = steps[p.stepIndex];
   const isFirst = p.stepIndex === 0;
-  const isLast = p.stepIndex === QUICK_GUIDE_STEPS.length - 1;
+  const isLast = p.stepIndex === steps.length - 1;
   const passCount = p.preflightChecks.filter((c) => c.status === 'pass').length;
   const checkCount = p.preflightChecks.filter((c) => c.status === 'check').length;
   const blockedCount = p.preflightChecks.filter((c) => c.status === 'blocked').length;
@@ -164,15 +171,15 @@ export function QuickGuideView(p: QuickGuideViewProps) {
     p.activeProbe && p.activeProbe.display_refresh_hz > 0 ? p.activeProbe.display_refresh_hz : null;
 
   const hasHardwareView = p.hwSnapshot !== null || p.gpuChecked;
-  const deferredLabels = p.recommendation.deferredRows.map((row) => row.label).join(', ');
+  const deferredLabels = p.recommendation.deferredRows.map((row) => row.label).join(t('common.listSeparator'));
   const deferredMentionsVrr =
     p.recommendation.vrrMatters && p.recommendation.deferredRows.some((row) => row.id === 'target-fps');
   const applyButtonLabel =
     hasHardwareView && p.recommendation.tickedRows.length === 0
       ? p.recommendation.deferredRows.length === 0
-        ? 'Settings already match'
-        : 'Review remaining in All Settings'
-      : 'Apply recommended settings';
+        ? t('quickGuide.gpu.applyAlreadyMatch')
+        : t('quickGuide.gpu.applyReviewRemaining')
+      : t('quickGuide.gpu.applyButton');
 
   const content = (
     <div
@@ -187,9 +194,9 @@ export function QuickGuideView(p: QuickGuideViewProps) {
         <div>
           <div className="qg-eyebrow">
             <span className="kd-lamp is-live" />
-            <span>NOHITCH QUICK GUIDE</span>
+            <span>{t('quickGuide.eyebrow')}</span>
             <span className="qg-eyebrow-sep">·</span>
-            <span>{`Step ${step.stepNumber} of ${QUICK_GUIDE_STEPS.length}`}</span>
+            <span>{t('quickGuide.stepOf', { step: step.stepNumber, total: steps.length })}</span>
           </div>
           <h2 id="qg-step-heading" className="qg-title">
             {step.title} — {step.headline}
@@ -199,7 +206,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
           <button
             type="button"
             className="qg-close-btn"
-            aria-label="Close Quick Guide"
+            aria-label={t('quickGuide.closeAria')}
             onClick={p.onDismiss}
           >
             ×
@@ -207,8 +214,8 @@ export function QuickGuideView(p: QuickGuideViewProps) {
         )}
       </div>
 
-      <div className="qg-rail" role="tablist" aria-label="Quick Guide steps">
-        {QUICK_GUIDE_STEPS.map((item, idx) => (
+      <div className="qg-rail" role="tablist" aria-label={t('quickGuide.stepsAria')}>
+        {steps.map((item, idx) => (
           <button
             key={item.id}
             type="button"
@@ -260,17 +267,21 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   }`}
                 >
                   {p.folderStatus.state === 'safe'
-                    ? 'SAFE FOLDER'
+                    ? t('quickGuide.folder.badgeSafe')
                     : p.folderStatus.state === 'warning'
-                      ? 'ACTION NEEDED'
-                      : 'DESKTOP CHECK'}
+                      ? t('quickGuide.folder.badgeWarning')
+                      : t('quickGuide.folder.badgePreview')}
                 </span>
                 <span className="qg-status-head">{p.folderStatus.headline}</span>
               </div>
-              {p.folderStatus.path && <div className="qg-path-line">{p.folderStatus.path}</div>}
+              {p.folderStatus.path && (
+                <div className="qg-path-line">
+                  <bdi dir="ltr">{p.folderStatus.path}</bdi>
+                </div>
+              )}
               <div className="kd-subtitle" style={{ marginTop: 0 }}>
                 {p.folderChecked && !p.activeProbe
-                  ? 'Preview mode — live folder inspection runs inside the Windows desktop app.'
+                  ? t('quickGuide.folder.previewChecked')
                   : p.folderStatus.detail}
               </div>
               <div className="kd-row-actions">
@@ -280,7 +291,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   disabled={p.probing}
                   onClick={p.onCheckFolder}
                 >
-                  {p.probing ? 'Checking folder…' : 'Check my folder'}
+                  {p.probing ? t('quickGuide.folder.checking') : t('quickGuide.folder.checkButton')}
                 </button>
               </div>
             </div>
@@ -292,27 +303,29 @@ export function QuickGuideView(p: QuickGuideViewProps) {
               {p.hwSnapshot ? (
                 <div className="qg-hw-grid">
                   <div className="qg-hw-cell">
-                    <span className="kd-label">GPU</span>
-                    <strong>{p.hwSnapshot.gpu}</strong>
+                    <span className="kd-label">{t('quickGuide.gpu.labelGpu')}</span>
+                    <strong>
+                      <bdi dir="ltr">{p.hwSnapshot.gpu}</bdi>
+                    </strong>
                   </div>
                   <div className="qg-hw-cell">
-                    <span className="kd-label">VRAM</span>
+                    <span className="kd-label">{t('quickGuide.gpu.labelVram')}</span>
                     <strong>{p.hwSnapshot.vram}</strong>
                   </div>
                   <div className="qg-hw-cell">
-                    <span className="kd-label">System RAM</span>
+                    <span className="kd-label">{t('quickGuide.gpu.labelRam')}</span>
                     <strong>{p.hwSnapshot.ram}</strong>
                   </div>
                   <div className="qg-hw-cell">
-                    <span className="kd-label">Display</span>
+                    <span className="kd-label">{t('quickGuide.gpu.labelDisplay')}</span>
                     <strong>{p.hwSnapshot.display}</strong>
                   </div>
                 </div>
               ) : (
                 <div className="kd-subtitle" style={{ marginTop: 0 }}>
                   {p.gpuChecked
-                    ? 'Preview mode — live DXGI hardware probing runs in the Windows desktop app. Safe fallback values are shown below.'
-                    : 'Click Detect my hardware to read your GPU, VRAM, RAM, and display refresh rate.'}
+                    ? t('quickGuide.gpu.previewChecked')
+                    : t('quickGuide.gpu.clickPrompt')}
                 </div>
               )}
 
@@ -320,30 +333,31 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                 <div className="qg-rec-line">
                   {p.recommendation.tickedRows.length > 0 ? (
                     <>
-                      <span className="kd-label">Apply will update these balanced settings:</span>
+                      <span className="kd-label">{t('quickGuide.gpu.willUpdate')}</span>
                       <ul className="qg-rec-list">
                         {p.recommendation.tickedRows.map((row) => (
                           <li key={row.id}>
-                            <strong>{row.label}:</strong> {formatQuickGuideRowValue(row, 'now')} →{' '}
-                            <strong>{formatQuickGuideRowValue(row, 'recommended')}</strong>
+                            <strong>{row.label}:</strong> {formatQuickGuideRowValue(row, 'now', t)}{' '}
+                            <span className="kd-arrow-dir" aria-hidden="true">→</span>{' '}
+                            <strong>{formatQuickGuideRowValue(row, 'recommended', t)}</strong>
                           </li>
                         ))}
                       </ul>
                       {p.recommendation.deferredRows.length > 0 && (
                         <div className="qg-rec-note">
                           {deferredMentionsVrr
-                            ? `Untouched here (${deferredLabels}): confirm G-SYNC / FreeSync in All Settings to review or apply them.`
-                            : `Untouched here (${deferredLabels}): review in All Settings.`}
+                            ? t('quickGuide.gpu.untouchedVrr', { labels: deferredLabels })
+                            : t('quickGuide.gpu.untouchedGeneric', { labels: deferredLabels })}
                         </div>
                       )}
                     </>
                   ) : p.recommendation.deferredRows.length === 0 ? (
-                    <span>All balanced settings already match your hardware.</span>
+                    <span>{t('quickGuide.gpu.allMatch')}</span>
                   ) : (
                     <span>
                       {deferredMentionsVrr
-                        ? `Remaining settings untouched here: ${deferredLabels}. Open All Settings to confirm G-SYNC / FreeSync and review or apply them.`
-                        : `Remaining settings untouched here: ${deferredLabels}. Open All Settings to review or apply them.`}
+                        ? t('quickGuide.gpu.remainingVrr', { labels: deferredLabels })
+                        : t('quickGuide.gpu.remainingGeneric', { labels: deferredLabels })}
                     </span>
                   )}
                 </div>
@@ -362,7 +376,11 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   disabled={p.probing}
                   onClick={p.onDetectHardware}
                 >
-                  {p.probing ? 'Detecting…' : p.hwSnapshot ? 'Detect again' : 'Detect my hardware'}
+                  {p.probing
+                    ? t('quickGuide.gpu.detecting')
+                    : p.hwSnapshot
+                      ? t('quickGuide.gpu.detectAgain')
+                      : t('quickGuide.gpu.detectButton')}
                 </button>
                 <button
                   type="button"
@@ -377,7 +395,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   className="kd-key is-muted"
                   onClick={p.onOpenAllSettingsTab}
                 >
-                  Open All Settings
+                  {t('quickGuide.gpu.openAllSettings')}
                 </button>
               </div>
             </div>
@@ -388,14 +406,14 @@ export function QuickGuideView(p: QuickGuideViewProps) {
             <div className="qg-action-box">
               <div className="qg-status-row">
                 <span className={`qg-badge ${p.titleExe ? 'is-green' : 'is-amber'}`}>
-                  {p.titleExe ? 'TITLE SET' : 'CLEAN-ROOM'}
+                  {p.titleExe ? t('quickGuide.title.badgeSet') : t('quickGuide.title.badgeEmpty')}
                 </span>
                 <span className="qg-status-head">
-                  {p.titleExe ? 'Ready to launch your selected title' : 'No title .exe selected yet'}
+                  {p.titleExe ? t('quickGuide.title.headSet') : t('quickGuide.title.headEmpty')}
                 </span>
               </div>
               <div className="qg-path-line">
-                {p.titleExe || 'Example: C:\\Games\\MyTitle\\title.exe'}
+                {p.titleExe ? <bdi dir="ltr">{p.titleExe}</bdi> : t('quickGuide.title.examplePath')}
               </div>
               {p.titleFeedback && (
                 <div role="status" className="qg-feedback">
@@ -408,7 +426,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   className="kd-key"
                   onClick={p.onPickTitle}
                 >
-                  {p.titleExe ? 'Change title .exe…' : 'Pick title .exe…'}
+                  {p.titleExe ? t('quickGuide.title.changeButton') : t('quickGuide.title.pickButton')}
                 </button>
               </div>
             </div>
@@ -420,28 +438,33 @@ export function QuickGuideView(p: QuickGuideViewProps) {
               <div className="qg-lights-row">
                 <div className={`qg-light-pill ${p.preflightVerdict === 'READY' ? 'is-green' : ''}`}>
                   <span className="qg-light-dot is-green" />
-                  <strong>READY</strong>
-                  <span>{passCount} clear</span>
+                  <strong>{formatVerdict('READY', t)}</strong>
+                  <span>{t('quickGuide.preflight.clearCount', { count: passCount })}</span>
                 </div>
                 <div className={`qg-light-pill ${p.preflightVerdict === 'CHECK' ? 'is-amber' : ''}`}>
                   <span className="qg-light-dot is-amber" />
-                  <strong>CHECK</strong>
-                  <span>{checkCount} check</span>
+                  <strong>{formatVerdict('CHECK', t)}</strong>
+                  <span>{t('quickGuide.preflight.checkCount', { count: checkCount })}</span>
                 </div>
                 <div className={`qg-light-pill ${p.preflightVerdict === 'BLOCKED' ? 'is-red' : ''}`}>
                   <span className="qg-light-dot is-red" />
-                  <strong>BLOCKED</strong>
-                  <span>{blockedCount} blocked</span>
+                  <strong>{formatVerdict('BLOCKED', t)}</strong>
+                  <span>{t('quickGuide.preflight.blockedCount', { count: blockedCount })}</span>
                 </div>
               </div>
               {p.preflightFeedback === 'checked' && (
                 <div role="status" className="qg-feedback">
-                  {`Preflight checked — verdict ${p.preflightVerdict} (${passCount} clear, ${checkCount} check, ${blockedCount} blocked).`}
+                  {t('quickGuide.preflight.checkedFeedback', {
+                    verdict: formatVerdict(p.preflightVerdict, t),
+                    pass: passCount,
+                    check: checkCount,
+                    blocked: blockedCount,
+                  })}
                 </div>
               )}
               {p.preflightFeedback === 'preview' && (
                 <div role="status" className="qg-feedback">
-                  {PREFLIGHT_PREVIEW_MESSAGE}
+                  {t('quickGuide.preflight.previewFeedback')}
                 </div>
               )}
               <div className="kd-row-actions">
@@ -451,14 +474,14 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   disabled={p.preflightRunning}
                   onClick={p.onRunPreflight}
                 >
-                  {p.preflightRunning ? 'Checking Preflight…' : 'Run Preflight check'}
+                  {p.preflightRunning ? t('quickGuide.preflight.checkingButton') : t('quickGuide.preflight.runButton')}
                 </button>
                 <button
                   type="button"
                   className="kd-key is-muted"
                   onClick={p.onOpenPreflightTab}
                 >
-                  Inspect Preflight Health
+                  {t('quickGuide.preflight.inspectButton')}
                 </button>
               </div>
             </div>
@@ -473,14 +496,14 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   className="kd-key"
                   onClick={p.onOpenCompactPlay}
                 >
-                  Open Compact Play
+                  {t('quickGuide.modes.openCompact')}
                 </button>
                 <button
                   type="button"
                   className="kd-key is-muted"
                   onClick={p.onOpenPitWall}
                 >
-                  Open Pit-Wall Bay
+                  {t('quickGuide.modes.openPitwall')}
                 </button>
                 <button
                   type="button"
@@ -489,7 +512,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                   aria-controls="qg-quick-fixes-drawer"
                   onClick={p.onToggleFixes}
                 >
-                  {p.fixesOpen ? 'Hide Quick fixes' : 'Stuck? Quick fixes'}
+                  {p.fixesOpen ? t('quickGuide.fixes.hideButton') : t('quickGuide.fixes.showButton')}
                 </button>
               </div>
             </div>
@@ -501,17 +524,17 @@ export function QuickGuideView(p: QuickGuideViewProps) {
       {p.fixesOpen && (
         <div id="qg-quick-fixes-drawer" className="qg-fixes-drawer">
           <div className="qg-fixes-head">
-            <span className="kd-label">COMMON WINDOWS FIXES</span>
+            <span className="kd-label">{t('quickGuide.fixes.heading')}</span>
             <button
               type="button"
               className="qg-link-btn"
               onClick={p.onCloseFixes}
             >
-              Close fixes
+              {t('quickGuide.fixes.closeButton')}
             </button>
           </div>
           <div className="qg-fixes-grid">
-            {QUICK_GUIDE_FIXES.map((item) => (
+            {fixes.map((item) => (
               <div key={item.id} className="qg-fix-item">
                 <div className="qg-fix-title">{item.title}</div>
                 <div className="qg-fix-symptom">{item.symptom}</div>
@@ -530,7 +553,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
             disabled={isFirst}
             onClick={p.onBack}
           >
-            Back
+            {t('quickGuide.nav.back')}
           </button>
           {step.id !== 'modes' && (
             <button
@@ -540,7 +563,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
               aria-controls="qg-quick-fixes-drawer"
               onClick={p.onToggleFixes}
             >
-              {p.fixesOpen ? 'Hide Quick fixes' : 'Stuck? Quick fixes'}
+              {p.fixesOpen ? t('quickGuide.fixes.hideButton') : t('quickGuide.fixes.showButton')}
             </button>
           )}
         </div>
@@ -548,7 +571,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
         <div className="kd-row-actions">
           {p.variant === 'modal' && p.onDismiss ? (
             <button type="button" className="kd-key is-muted" onClick={p.onDismiss}>
-              Skip
+              {t('quickGuide.nav.skip')}
             </button>
           ) : (
             !isLast && (
@@ -557,13 +580,13 @@ export function QuickGuideView(p: QuickGuideViewProps) {
                 className="kd-key is-muted"
                 onClick={p.onOpenCompactPlay}
               >
-                Skip to Compact Play
+                {t('quickGuide.nav.skipToCompact')}
               </button>
             )
           )}
           {!isLast ? (
             <button type="button" className="kd-key" onClick={p.onNext}>
-              Next
+              {t('quickGuide.nav.next')}
             </button>
           ) : (
             <button
@@ -571,7 +594,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
               className="kd-key"
               onClick={p.onOpenCompactPlay}
             >
-              Start in Compact Play
+              {t('quickGuide.nav.startCompact')}
             </button>
           )}
         </div>
@@ -587,6 +610,7 @@ export function QuickGuideView(p: QuickGuideViewProps) {
 }
 
 export function QuickGuidePanel(props: QuickGuidePanelProps) {
+  const { t, tBackend } = useI18n();
   const safeInitial = Math.max(0, Math.min(QUICK_GUIDE_STEPS.length - 1, props.initialStep ?? 0));
   const [stepIndex, setStepIndex] = useState(safeInitial);
   const [localProbe, setLocalProbe] = useState<HostProbeReport | null>(null);
@@ -620,10 +644,10 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
     );
   }, [props.variant]);
 
-  const folderStatus = useMemo(() => assessFolderStatus(activeProbe), [activeProbe]);
+  const folderStatus = useMemo(() => assessFolderStatus(activeProbe, t, tBackend), [activeProbe, t, tBackend]);
   const hwSnapshot = useMemo(
-    () => (activeProbe ? formatHardwareSnapshot(activeProbe) : null),
-    [activeProbe]
+    () => (activeProbe ? formatHardwareSnapshot(activeProbe, t) : null),
+    [activeProbe, t]
   );
   // NVIDIA's files decide DLSS or FSR on RTX cards: read whenever the probe changes.
   useEffect(() => {
@@ -649,9 +673,10 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
         props.currentSettings,
         props.touchedSettings,
         props.hardwareTier,
-        nvidiaFiles
+        nvidiaFiles,
+        t
       ),
-    [activeProbe, props.currentSettings, props.touchedSettings, props.hardwareTier, nvidiaFiles]
+    [activeProbe, props.currentSettings, props.touchedSettings, props.hardwareTier, nvidiaFiles, t]
   );
 
   const runLiveProbe = async (origin: 'folder' | 'gpu') => {
@@ -680,9 +705,9 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
     setTitleFeedback(null);
     const picked = await props.onPickTitle();
     if (picked) {
-      setTitleFeedback(`Saved title path: ${picked}`);
+      setTitleFeedback(t('quickGuide.title.savedFeedback', { path: picked }));
     } else if (!props.isLiveDesktop) {
-      setTitleFeedback('Preview mode — picking a title .exe runs in the NoHitch desktop app.');
+      setTitleFeedback(t('quickGuide.title.previewFeedback'));
     }
   };
 
@@ -740,6 +765,7 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
       onToggleFixes={() => setFixesOpen((open) => !open)}
       onCloseFixes={() => setFixesOpen(false)}
       onDismiss={props.onDismiss}
+      t={t}
     />
   );
 }

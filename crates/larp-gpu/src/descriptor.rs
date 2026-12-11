@@ -310,6 +310,32 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Re-mirrors every live slot in shader-visible sampler heaps so runtime
+/// upscaler or render-scale changes immediately update host sampler
+/// `MipLODBias`.
+pub(crate) fn remirror_samplers() {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut refreshed = 0usize;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay live while `SHADER_HEAPS` read guard is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers() {
+            continue;
+        }
+        if let Some(Some(host)) = heap.host.get() {
+            for i in 0..heap.desc.count {
+                if let Some(handle) = heap.handle(i) {
+                    host.remake(i, handle, host::By::Write);
+                }
+            }
+            refreshed += 1;
+        }
+    }
+    if refreshed > 0 {
+        tracing::debug!(refreshed, "sampler heaps re-mirrored after upscaler change");
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
