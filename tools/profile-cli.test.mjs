@@ -647,7 +647,7 @@ test("Deck schema: rejects snake_case keys, legacy enum values and values outsid
     ...cloneFixture(),
     upscalerMode: "fsr3",
     presentMode: "vrr-tearing",
-    compileWorkersCap: 17,
+    compileWorkersCap: 25,
     commitReserveGb: 9,
     compile_workers_cap: 4,
   };
@@ -705,10 +705,33 @@ test("Deck schema: profile-cli field list and allowed values match TuningProfile
   assert.deepEqual(Object.keys(DECK_FIXTURE), fields, "fixture must carry every Deck field");
 });
 
+test("Deck schema: every value the Deck's editors and the Runtime take is valid, and nothing else", async () => {
+  const { validateDeckProfile, listBuiltinPresets, applyProfileAtomic } = await import("./profile-cli.mjs");
+  const ok = (patch) => validateDeckProfile({ ...DECK_FIXTURE, ...patch }).valid;
+  // ProfilesPanel: compile workers 1..24, Target FPS 1..1000, sub-render 5..8 (the Runtime's ranges).
+  for (const n of [1, 24]) assert.ok(ok({ compileWorkersCap: n }), `compile workers ${n}`);
+  for (const fps of [1, 24, 1000]) assert.ok(ok({ targetFps: fps, targetFrameMs: Number((1000 / fps).toFixed(2)) }), `${fps} FPS`);
+  for (const n of [5, 8]) assert.ok(ok({ subrenderWorkers: n }), `sub-render ${n}`);
+  for (const n of [0, 25]) assert.ok(!ok({ compileWorkersCap: n }), `compile workers ${n}`);
+  for (const n of [4, 9]) assert.ok(!ok({ subrenderWorkers: n }), `sub-render ${n}`);
+  assert.ok(!ok({ targetFps: 1001, targetFrameMs: 1 }), "1001 FPS");
+  // What the CLI writes must be what the Deck's launch code sends (it refuses sub-render 4).
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nohitch-ranges-"));
+  try {
+    for (const p of listBuiltinPresets()) {
+      const n = applyProfileAtomic(stateDir, p).applied.subrenderWorkers;
+      assert.ok(n >= 5 && n <= 8, `${p.id} writes sub-render ${n}`);
+    }
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test("Deck schema: without --state-dir, apply writes to the Deck's own state folder (resolved like dxgi_probe::state_dir)", async () => {
   const { resolveDeckStateDir } = await import("./profile-cli.mjs");
   assert.equal(resolveDeckStateDir({ NOHITCH_STATE_DIR: " X:\\nh ", KEROSENE_STATE_DIR: "Y:\\k" }, "win32"), "X:\\nh");
-  assert.equal(resolveDeckStateDir({ KEROSENE_STATE_DIR: "Y:\\k", LOCALAPPDATA: "Z:\\L" }, "win32"), "Y:\\k");
+  // The legacy KEROSENE_STATE_DIR is not read, as in the Deck and the Runtime.
+  assert.equal(resolveDeckStateDir({ KEROSENE_STATE_DIR: "Y:\\k", LOCALAPPDATA: "Z:\\L" }, "win32"), "Z:\\L\\NoHitch");
   assert.equal(resolveDeckStateDir({ LOCALAPPDATA: "Z:\\L" }, "win32"), "Z:\\L\\NoHitch");
   assert.equal(resolveDeckStateDir({ XDG_STATE_HOME: "/s", HOME: "/h" }, "linux"), "/s/nohitch");
   assert.equal(resolveDeckStateDir({ HOME: "/h" }, "linux"), "/h/.local/state/nohitch");

@@ -680,3 +680,30 @@ test('14. CLI --capture reads the Runtime state-dir file and a JSONL of snapshot
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('15. Comparing two Runtime snapshots gates on the Runtime\'s own 1% and 0.1% lows, not on one frame each', () => {
+  const dir = makeTempDir();
+  try {
+    const base = path.join(dir, 'baseline-telemetry.v1.json');
+    const worse = path.join(dir, 'candidate-telemetry.v1.json');
+    const same = path.join(dir, 'same-telemetry.v1.json');
+    fs.writeFileSync(base, rustSnapshotJson(runtimeSnapshot({ low_1pct_fps: 58, low_01pct_fps: 55 })), 'utf8');
+    fs.writeFileSync(worse, rustSnapshotJson(runtimeSnapshot({ low_1pct_fps: 19, low_01pct_fps: 6 })), 'utf8');
+    fs.writeFileSync(same, rustSnapshotJson(runtimeSnapshot({ low_1pct_fps: 58, low_01pct_fps: 55 })), 'utf8');
+
+    const bad = runHarnessCli(['--baseline', base, '--candidate', worse]);
+    assert.equal(bad.status, 1, bad.stderr);
+    const badRep = JSON.parse(bad.stdout);
+    const low1 = badRep.gates.find((g) => g.id === 'low1Fps');
+    assert.equal(low1.passed, false);
+    assert.equal(low1.baseline, 58);
+    assert.equal(low1.candidate, 19);
+    assert.match(low1.detail, /Runtime/);
+    assert.equal(badRep.gates.find((g) => g.id === 'low01Fps').passed, false);
+
+    const ok = runHarnessCli(['--baseline', base, '--candidate', same]);
+    assert.equal(ok.status, 0, ok.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

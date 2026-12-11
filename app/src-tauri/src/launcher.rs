@@ -529,9 +529,22 @@ mod scan {
         }
     }
 
-    /// A path as Windows reports a process image: no `\\?\` prefix, lower case.
+    /// A path as Windows reports a process image: no `\\?\` prefix (`\\?\UNC\server\...`
+    /// becomes `\\server\...`), backslashes, lower case.
     fn comparable(path: &str) -> String {
-        path.strip_prefix(r"\\?\").unwrap_or(path).replace('/', "\\").to_lowercase()
+        let path = path.replace('/', "\\");
+        let plain = match path.strip_prefix(r"\\?\UNC\") {
+            Some(rest) => format!(r"\\{rest}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+        };
+        plain.to_lowercase()
+    }
+
+    /// The process image is the Runtime exe: compared as reported, then (for a mapped drive,
+    /// a short 8.3 name or a junction) through the file system's own canonical path.
+    fn same_image(image: &str, want: &str) -> bool {
+        comparable(image) == want
+            || std::fs::canonicalize(image).is_ok_and(|full| comparable(&full.to_string_lossy()) == want)
     }
 
     fn image_path(handle: HANDLE) -> Option<String> {
@@ -571,7 +584,7 @@ mod scan {
                     );
                     if !handle.is_null() {
                         let found = Found { pid: e.th32ProcessID, handle };
-                        if image_path(handle).is_some_and(|p| comparable(&p) == want) && found.alive() {
+                        if image_path(handle).is_some_and(|p| same_image(&p, &want)) && found.alive() {
                             out.push(found);
                         }
                     }
@@ -1341,6 +1354,42 @@ mod tests {
         assert!(second.is_err(), "a second Runtime was started beside the first");
         assert!(!stopped.running);
         assert!(gone, "Stop in the reopened Deck left the Runtime running");
+    }
+
+    /// The Runtime installed on a network share (here this PC's own drive share, by its UNC
+    /// name): a reopened Deck must still find it, and Stop must end it. Skipped where the
+    /// default drive share is not available.
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_on_a_network_path_is_found_after_reopen() {
+        let state = temp_dir("unc");
+        let name = format!("nohitch-unc-{}.exe", std::process::id());
+        let local = stand_in_runtime(&state, &name);
+        let text = local.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        let (drive, rest) = text.split_at(1);
+        let exe = PathBuf::from(format!(r"\\localhost\{drive}${}", &rest[1..]));
+        if !exe.is_file() {
+            eprintln!("skipped: {} is not reachable (no default drive share)", exe.display());
+            return;
+        }
+        let plan = ping_plan(&exe, &state);
+        let log = state.join(LAUNCH_LOG_NAME);
+
+        let first_deck = Launcher::with_runtime(exe.clone(), log.clone());
+        let pid = first_deck.start(&plan).unwrap().pid.unwrap();
+        let _reaper = procs::Reaper { parents: vec![std::process::id()], exe: Box::leak(name.to_ascii_lowercase().into_boxed_str()) };
+        drop(first_deck);
+        std::thread::sleep(Duration::from_millis(300));
+
+        let reopened = Launcher::with_runtime(exe.clone(), log.clone());
+        let status = reopened.status();
+        let stopped = reopened.stop();
+        let gone = poll(5, || (!procs::alive(pid, &name.to_ascii_lowercase())).then_some(())).is_some();
+
+        assert!(status.running, "the reopened Deck does not see a Runtime on a network path");
+        assert!(!stopped.running);
+        assert!(gone, "Stop left the Runtime on a network path running");
     }
 
     /// A program with the Runtime's file name but in another folder is not the Runtime:

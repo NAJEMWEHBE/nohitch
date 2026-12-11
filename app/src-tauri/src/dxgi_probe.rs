@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Minimum free disk space (GiB) required for shader cache & telemetry writes.
-pub const MIN_REQUIRED_FREE_DISK_GB: f64 = 1.0;
+/// Same line as Preflight's free-disk check (`tools/hostProbeAdapter.mjs`).
+pub const MIN_REQUIRED_FREE_DISK_GB: f64 = 2.0;
 
 /// Recommended free disk space (GiB) for comfortable shader cache growth.
 pub const MIN_RECOMMENDED_FREE_DISK_GB: f64 = 5.0;
@@ -148,12 +149,13 @@ pub fn evaluate_free_disk_gb(free_disk_gb: f64) -> DiskSpaceStatus {
 
 /// Returns the active NoHitch state directory:
 /// 1. `NOHITCH_STATE_DIR` (if set and non-empty)
-/// 2. `KEROSENE_STATE_DIR` (legacy fallback, if set and non-empty)
-/// 3. `%LOCALAPPDATA%\NoHitch` on Windows (or `$XDG_STATE_HOME/nohitch` / `$HOME/.local/state/nohitch`)
-/// 4. `<temp_dir>/NoHitch` as last resort
+/// 2. `%LOCALAPPDATA%\NoHitch` on Windows (or `$XDG_STATE_HOME/nohitch` / `$HOME/.local/state/nohitch`)
+/// 3. `<temp_dir>/NoHitch` as last resort
+///
+/// The legacy `KEROSENE_STATE_DIR` is not read: the Runtime never writes there, so the Deck
+/// would read a different folder from the one the Runtime fills.
 pub fn state_dir() -> PathBuf {
     let nohitch = std::env::var("NOHITCH_STATE_DIR").ok();
-    let kerosene = std::env::var("KEROSENE_STATE_DIR").ok();
 
     #[cfg(windows)]
     let platform_default = std::env::var("LOCALAPPDATA")
@@ -175,7 +177,6 @@ pub fn state_dir() -> PathBuf {
 
     resolve_state_dir_from(
         nohitch.as_deref(),
-        kerosene.as_deref(),
         platform_default.as_deref(),
         &std::env::temp_dir().join("NoHitch"),
     )
@@ -184,14 +185,10 @@ pub fn state_dir() -> PathBuf {
 /// Pure, side-effect-free resolver for `state_dir()` so unit tests never mutate process env.
 pub fn resolve_state_dir_from(
     nohitch_state_dir: Option<&str>,
-    kerosene_state_dir: Option<&str>,
     platform_default: Option<&Path>,
     fallback_root: &Path,
 ) -> PathBuf {
     if let Some(dir) = nohitch_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(dir);
-    }
-    if let Some(dir) = kerosene_state_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return PathBuf::from(dir);
     }
     if let Some(default_path) = platform_default {
@@ -938,7 +935,9 @@ mod tests {
         assert_eq!(evaluate_free_disk_gb(-1.0), DiskSpaceStatus::Unknown);
         assert_eq!(evaluate_free_disk_gb(0.0), DiskSpaceStatus::Insufficient);
         assert_eq!(evaluate_free_disk_gb(0.99), DiskSpaceStatus::Insufficient);
-        assert_eq!(evaluate_free_disk_gb(1.0), DiskSpaceStatus::Low);
+        // Same line as Preflight in tools/hostProbeAdapter.mjs: under 2 GiB blocks.
+        assert_eq!(evaluate_free_disk_gb(1.99), DiskSpaceStatus::Insufficient);
+        assert_eq!(evaluate_free_disk_gb(2.0), DiskSpaceStatus::Low);
         assert_eq!(evaluate_free_disk_gb(4.99), DiskSpaceStatus::Low);
         assert_eq!(evaluate_free_disk_gb(5.0), DiskSpaceStatus::Sufficient);
         assert_eq!(evaluate_free_disk_gb(512.4), DiskSpaceStatus::Sufficient);
@@ -950,29 +949,21 @@ mod tests {
         let fallback = Path::new("/tmp/NoHitch");
 
         assert_eq!(
-            resolve_state_dir_from(
-                Some("/custom/nohitch"),
-                Some("/legacy/kerosene"),
-                Some(platform_default),
-                fallback,
-            ),
+            resolve_state_dir_from(Some("/custom/nohitch"), Some(platform_default), fallback),
             PathBuf::from("/custom/nohitch")
         );
+        // Blank NOHITCH_STATE_DIR falls through to the platform folder. The legacy
+        // KEROSENE_STATE_DIR is not read: the Runtime never writes there.
         assert_eq!(
-            resolve_state_dir_from(
-                Some("   "),
-                Some("/legacy/kerosene"),
-                Some(platform_default),
-                fallback,
-            ),
-            PathBuf::from("/legacy/kerosene")
-        );
-        assert_eq!(
-            resolve_state_dir_from(None, None, Some(platform_default), fallback),
+            resolve_state_dir_from(Some("   "), Some(platform_default), fallback),
             PathBuf::from("/default/NoHitch")
         );
         assert_eq!(
-            resolve_state_dir_from(None, None, None, fallback),
+            resolve_state_dir_from(None, Some(platform_default), fallback),
+            PathBuf::from("/default/NoHitch")
+        );
+        assert_eq!(
+            resolve_state_dir_from(None, None, fallback),
             PathBuf::from("/tmp/NoHitch")
         );
     }

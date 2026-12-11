@@ -4,8 +4,8 @@
 //! - Integrates native Windows DXGI/D3D12 hardware probing (`mod dxgi_probe`) into
 //!   `probe_host_environment` alongside OS, CPU, writable state-folder, and cache/save
 //!   isolation checks.
-//! - Resolves the active state directory via `NOHITCH_STATE_DIR` -> `KEROSENE_STATE_DIR`
-//!   -> `%LOCALAPPDATA%\NoHitch` (delegating to `dxgi_probe::state_dir`).
+//! - Resolves the active state directory via `NOHITCH_STATE_DIR` -> `%LOCALAPPDATA%\NoHitch`,
+//!   the Runtime's own order (delegating to `dxgi_probe::state_dir`).
 //! - Reads live `telemetry.v1.json` (fresh within 5 seconds) and `stall.v1.json` safely.
 //! - Clears ONLY the Runtime's derived shader cache (`LARP_CACHE_DIR` ->
 //!   `%LOCALAPPDATA%\larp\cache`, sub-folder `shaders`, as `larp_core::Config` resolves it)
@@ -215,7 +215,7 @@ pub struct LoadProfileResult {
 }
 
 /// Resolves the active NoHitch state directory using `NOHITCH_STATE_DIR`,
-/// falling back to `KEROSENE_STATE_DIR`, then `%LOCALAPPDATA%\NoHitch`.
+/// falling back to `%LOCALAPPDATA%\NoHitch` (the legacy `KEROSENE_STATE_DIR` is not read).
 pub fn resolve_state_dir() -> PathBuf {
     dxgi_probe::state_dir()
 }

@@ -36,6 +36,8 @@ export const DEFAULT_THRESHOLDS = Object.freeze({
 });
 
 const FLOAT_EPSILON = 1e-9;
+/** Fewer frames than this make a 1% low one frame's time, not a percentile. */
+const MIN_FRAMES_FOR_LOW1 = 100;
 const BYTES_PER_MIB = 1024 * 1024;
 
 function isFiniteNonNegative(value) {
@@ -764,13 +766,35 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
     stallThresholdMs: merged.stallThresholdMs,
   });
 
-  const baseLow1 = baseMetrics._exact.low1Fps;
-  const candLow1 = candMetrics._exact.low1Fps;
+  // A 1% low needs at least 100 frames. A Runtime snapshot carries only its newest frame,
+  // but also the Runtime's own lows over its whole window: those are judged instead.
+  const lowsOf = (parsed, metrics) => {
+    const rs = parsed.runtimeSummary;
+    if (metrics.frameCount < MIN_FRAMES_FOR_LOW1 && rs && rs.low1Fps !== null && rs.low01Fps !== null) {
+      return { low1: rs.low1Fps, low01: rs.low01Fps, shown1: rs.low1Fps, shown01: rs.low01Fps, runtime: true };
+    }
+    return {
+      low1: metrics._exact.low1Fps,
+      low01: metrics._exact.low01Fps,
+      shown1: metrics.low1Fps,
+      shown01: metrics.low01Fps,
+      runtime: false,
+    };
+  };
+  const baseLows = lowsOf(baselineParsed, baseMetrics);
+  const candLows = lowsOf(candidateParsed, candMetrics);
+  const lowsNote =
+    baseLows.runtime || candLows.runtime
+      ? ` (the Runtime's own figures: a capture with under ${MIN_FRAMES_FOR_LOW1} frames is too short for a 1% low)`
+      : '';
+
+  const baseLow1 = baseLows.low1;
+  const candLow1 = candLows.low1;
   const low1DropPct = baseLow1 > 0 ? ((baseLow1 - candLow1) / baseLow1) * 100 : 0;
   const low1Passed = low1DropPct <= merged.maxLow1DropPct + FLOAT_EPSILON;
 
-  const baseLow01 = baseMetrics._exact.low01Fps;
-  const candLow01 = candMetrics._exact.low01Fps;
+  const baseLow01 = baseLows.low01;
+  const candLow01 = candLows.low01;
   const low01DropPct = baseLow01 > 0 ? ((baseLow01 - candLow01) / baseLow01) * 100 : 0;
   const low01Passed = low01DropPct <= merged.maxLow01DropPct + FLOAT_EPSILON;
 
@@ -782,37 +806,39 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
       id: 'low1Fps',
       metric: '1% Low FPS',
       passed: low1Passed,
-      baseline: baseMetrics.low1Fps,
-      candidate: candMetrics.low1Fps,
+      baseline: baseLows.shown1,
+      candidate: candLows.shown1,
       deltaPct: round(-low1DropPct, 3),
       limit: `drop <= ${merged.maxLow1DropPct}%`,
-      detail: low1Passed
-        ? `1% Low FPS ${candMetrics.low1Fps} vs baseline ${baseMetrics.low1Fps} (${
-            low1DropPct <= 0
-              ? `+${round(-low1DropPct, 2)}%`
-              : `-${round(low1DropPct, 2)}%`
-          }, limit -${merged.maxLow1DropPct}%).`
-        : `1% Low FPS regressed by ${round(low1DropPct, 2)}% (${baseMetrics.low1Fps} -> ${
-            candMetrics.low1Fps
-          } FPS), exceeding max allowed drop of ${merged.maxLow1DropPct}%.`,
+      detail:
+        (low1Passed
+          ? `1% Low FPS ${candLows.shown1} vs baseline ${baseLows.shown1} (${
+              low1DropPct <= 0
+                ? `+${round(-low1DropPct, 2)}%`
+                : `-${round(low1DropPct, 2)}%`
+            }, limit -${merged.maxLow1DropPct}%).`
+          : `1% Low FPS regressed by ${round(low1DropPct, 2)}% (${baseLows.shown1} -> ${
+              candLows.shown1
+            } FPS), exceeding max allowed drop of ${merged.maxLow1DropPct}%.`) + lowsNote,
     },
     {
       id: 'low01Fps',
       metric: '0.1% Low FPS',
       passed: low01Passed,
-      baseline: baseMetrics.low01Fps,
-      candidate: candMetrics.low01Fps,
+      baseline: baseLows.shown01,
+      candidate: candLows.shown01,
       deltaPct: round(-low01DropPct, 3),
       limit: `drop <= ${merged.maxLow01DropPct}%`,
-      detail: low01Passed
-        ? `0.1% Low FPS ${candMetrics.low01Fps} vs baseline ${baseMetrics.low01Fps} (${
-            low01DropPct <= 0
-              ? `+${round(-low01DropPct, 2)}%`
-              : `-${round(low01DropPct, 2)}%`
-          }, limit -${merged.maxLow01DropPct}%).`
-        : `0.1% Low FPS regressed by ${round(low01DropPct, 2)}% (${baseMetrics.low01Fps} -> ${
-            candMetrics.low01Fps
-          } FPS), exceeding max allowed drop of ${merged.maxLow01DropPct}%.`,
+      detail:
+        (low01Passed
+          ? `0.1% Low FPS ${candLows.shown01} vs baseline ${baseLows.shown01} (${
+              low01DropPct <= 0
+                ? `+${round(-low01DropPct, 2)}%`
+                : `-${round(low01DropPct, 2)}%`
+            }, limit -${merged.maxLow01DropPct}%).`
+          : `0.1% Low FPS regressed by ${round(low01DropPct, 2)}% (${baseLows.shown01} -> ${
+              candLows.shown01
+            } FPS), exceeding max allowed drop of ${merged.maxLow01DropPct}%.`) + lowsNote,
     },
     {
       id: 'stallCount',
