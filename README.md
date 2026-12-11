@@ -62,6 +62,33 @@ The layout is `bindings.ini` next to `nohitch-runtime.exe` (in release zips afte
 
 The game starts borderless over your display when the display has the picture's 16:9 shape (otherwise in a window, so the picture is not stretched). **Alt+Enter** switches it to a window and back; set `LARP_BORDERLESS=off` to start in a window.
 
+### Performance overlay
+
+A small panel in a corner of the game shows how it runs. It starts at **FPS** (one number).
+
+| Keys | What they do |
+|---|---|
+| **Right Shift + F12** | Overlay off, and back on at the level it had |
+| **Right Shift + F11** | Next level: Off → FPS → Simple → Detailed (→ Custom, when you set one) |
+
+Only the **right** Shift key works with them, and the game does not get those presses. The new level's name shows for a second.
+
+- **FPS**: frames a second. Green at or above the game's frame-rate cap, amber below it, red under half of it. With frame generation on, the game's own rate and the multiple show under it (`59 base ×2 FG`).
+- **Simple**: FPS, frame time, the 1% low over the last 10 seconds, and **Building shaders N left · R/s** while shaders are being built (it leaves 1.5 s after the last one).
+- **Detailed**: Simple, plus a frame-time graph (a bar a frame; violet where a draw waited for its shader), CPU prepare and wait time, GPU time, draws per frame, pipelines made / waiting / dropped, the last stall and its likely cause, video memory used / budget, the upscaler (DLSS preset and mode, or FSR; render size → output size), frame generation (base fps → shown fps) and the overlay's own cost.
+- **Custom**: the Detailed items you name.
+
+It is drawn last, after the upscaler and after frame generation, so it shows in screenshots and recordings. With DLSS frame generation it stays out of the generated frames' motion. At Off it costs nothing.
+
+| Variable | Values (default first) |
+|---|---|
+| `LARP_OVERLAY` | `fps`, `off`, `simple`, `detailed`, `custom:<items>` with items from `fps,frametime,low1,shaders,graph,cpu,gpu,draws,pipelines,stall,vram,upscaler,framegen,cost` |
+| `LARP_OVERLAY_POS` | `top-left`, `top-right`, `bottom-left`, `bottom-right` |
+| `LARP_OVERLAY_SCALE` | `auto` (100 up to 1080p, 150 at 1440p, 200 at 4K), `100`, `125`, `150`, `200`. Text is drawn at whole pixels, so 125 draws as 150. |
+| `LARP_OVERLAY_KEYS` | `rshift+f12,rshift+f11`: the toggle key and the cycle key, each `[modifier+]key`. A modifier names its side: `rshift`, `lshift`, `rctrl`, `lctrl`, `ralt`, `lalt`. |
+
+The Control Deck sends the first three. The F9 memory panel is separate and stays as it was.
+
 ---
 
 ## What the Code Does
@@ -72,7 +99,7 @@ The game starts borderless over your display when the display has the picture's 
 | **PSO Compile Gate** | Concurrent pipeline compiles are limited to one slot per 512 MiB of free Windows commit above a configurable reserve (`LARP_COMMIT_RESERVE_GB`, default 2 GiB). `LARP_PIPELINE_WORKERS` caps the worker count. | Aims to keep low-RAM PCs from running out of commit during shader compiles. The Runtime does not detect installed RAM; Auto-Detect recommends a reserve from host RAM. |
 | **VRAM Placement Cap** | Title copies are placed only while card memory in use stays under four fifths of the budget. With frame generation on and a budget under 10 GiB, a further 512 MiB is kept free. | No reserve on larger cards or with frame generation off. |
 | **Runtime Building Blocks** | Built and unit-tested but **not used by the Runtime yet**: lock-free `SlotTable`, 64-shard `ShardedViews`, and the `CleanOnly` 64 KiB sparse UMA page manager (with its 6 GiB commit-reserve helper). Also in the code: `StagingPool` + AVL index (DirectStorage) and `HeapPin` audio guards. | The prototypes have no callers outside their tests. |
-| **Pit-Wall Control Deck** | Tauri v2 desktop app. It starts the Runtime on a title `.exe` you pick, shows the Runtime's telemetry and stall files while it runs (demo graphs when no Runtime is attached), pauses its graphs while hidden or while the Runtime runs, and clears its own shader cache folder (`%LOCALAPPDATA%\NoHitch\shader-cache`), refusing paths that overlap the save folder. **Auto-Detect** reads the PC's GPU, video and system memory, CPU and display and proposes a setup, one reasoned row per setting; Apply changes only the ticked rows, plus any value the detected card cannot run (shown locked, with its reason). Your settings are saved between sessions. | Up to seven settings are sent at launch (compile workers, target FPS, upscaler; upscaler quality and DLSS frame generation only with DLSS or FSR on; sub-render workers; DRED only when Always On); the rest are marked **Not wired yet**. Auto-Detect's picks are rules of thumb tagged Certain or Estimate, not measured in a game. The cache button does not clear the Runtime's own cache (`%LOCALAPPDATA%\larp\cache\shaders`). |
+| **Pit-Wall Control Deck** | Tauri v2 desktop app. It starts the Runtime on a title `.exe` you pick, shows the Runtime's telemetry and stall files while it runs (demo graphs when no Runtime is attached), pauses its graphs while hidden or while the Runtime runs, and clears its own shader cache folder (`%LOCALAPPDATA%\NoHitch\shader-cache`), refusing paths that overlap the save folder. **Auto-Detect** reads the PC's GPU, video and system memory, CPU and display and proposes a setup, one reasoned row per setting; Apply changes only the ticked rows, plus any value the detected card cannot run (shown locked, with its reason). Your settings are saved between sessions. | Up to nine settings are sent at launch (compile workers, commit reserve, pipeline pre-warm mode, target FPS, upscaler; upscaler quality and DLSS or FSR frame generation only with DLSS or FSR on; sub-render workers; DRED only when Always On); the rest are marked **Not wired yet**. Auto-Detect's picks are rules of thumb tagged Certain or Estimate, not measured in a game. The cache button does not clear the Runtime's own cache (`%LOCALAPPDATA%\larp\cache\shaders`). |
 | **CLI Tools (GitHub clone only)** | `Setup Doctor` (VC++ runtime, DirectX 12, pagefile and commit, overlays, HAGS, cache/save folders), `Profile CLI`, `Shader Precision Guard`, `Diagnostic Bundle` (scrubbed), and the hardware picker on the project page. | `profile-cli apply` writes `profiles/active.json` in the state folder. The Runtime never reads that file. |
 
 ---
@@ -189,6 +216,7 @@ NoHitch borrows working habits from these open-source graphics and compatibility
 
 ## Third-Party Components
 
+- **Overlay font**: the performance overlay and the in-game menus use NoHitch's own 5×9 pixel font (`crates/larp-gpu/src/overlay/font.rs`), drawn for this project and shipped under its GPL-3.0-or-later licence. No third-party font is bundled.
 - **[SDL](https://www.libsdl.org/)** (Simple DirectMedia Layer) 3 by Sam Lantinga and contributors, zlib licence. `nohitch-runtime.exe` loads `SDL3.dll` from its own folder to read DualShock 4 and DualSense pads. Release zips after 1.1.0 ship the official Windows x64 `SDL3.dll` there, with its licence as `licenses/SDL3-LICENSE.txt`; the pinned version and SHA-256 are in `.github/workflows/release.yml`.
 - **[AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** runtime by Advanced Micro Devices, MIT licence (the SDK's `license.md` lists these DLLs under MIT). Release zips after 1.1.0 ship `amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `fidelityfx\` beside `nohitch-runtime.exe`, with the licence as `licenses/FidelityFX-LICENSE.md`; the Control Deck sends that folder as `LARP_FSR_PATH` for FSR upscaling and FSR frame generation. The pinned SDK commit and each file's SHA-256 are in `.github/workflows/release.yml`.
 - **[NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline)** and DLSS frame generation by NVIDIA: not shipped in the zip, because the DLSS binaries' licence does not allow it in an open-source release ([ADR 0006](docs/adr/0006-frame-generation-runtimes.md)). On an NVIDIA RTX card, the Control Deck's Auto-Detect offers **Get NVIDIA frame generation files** (on RTX 20 and 30 cards **Get NVIDIA DLSS upscaler files**, as there they bring the DLSS upscaler only): on your click, after showing the size (276 MB), it downloads NVIDIA's official Streamline 2.14.16 release from NVIDIA's GitHub, checks its pinned SHA-256 and puts the files and NVIDIA's licences in `streamline\` in the Deck's state folder. You accept NVIDIA's licence for those files.

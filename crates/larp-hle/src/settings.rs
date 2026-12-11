@@ -665,6 +665,11 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The frame-rate cap now current: the performance overlay's target
+    // (its colours, `larp_gpu::overlay::hud`).
+    if let Some(cap) = s.opts.iter().find(|o| o.def.key == "frame_rate").and_then(|o| o.written().or(o.title)) {
+        larp_gpu::overlay::hud::set_target_fps(cap as f32);
+    }
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {

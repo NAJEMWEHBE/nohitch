@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
+import { OVERLAY_DEFAULTS } from '../src/contracts/overlay';
 import { SetupWizardPanel } from '../src/components/SetupWizardPanel';
 import {
   NOT_WIRED_LABEL,
@@ -95,6 +96,8 @@ describe('All Settings pause text', () => {
       activeProfile: { ...STOCK_PROFILES[1] },
       hardwareTier: 'nvidia-rtx',
       overrides: {},
+      overlay: OVERLAY_DEFAULTS,
+      onChangeOverlay: () => {},
       onChangeOverrides: () => {},
       onSelectHardwareTier: () => {},
       onChangeProfile: () => {},
