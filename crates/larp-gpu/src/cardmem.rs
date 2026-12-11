@@ -393,6 +393,61 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     )
 }
 
+/// Formats the start-up video-memory budget `INFO` summary showing what the
+/// layer reports to the title alongside the host GPU budget and any overrides.
+pub(crate) fn format_startup_budget(
+    console_name: &str,
+    dedicated_video: usize,
+    shared_system: usize,
+    title_limit: usize,
+    host_figures: Option<Figures>,
+    card_budget_override: Option<u64>,
+    stream_budget_override: Option<u64>,
+    texture_drop: u32,
+) -> String {
+    let host_part = match host_figures {
+        Some(f) => format!(
+            "host DXGI budget={} MB (system={} MB, used={} MB, target={} MB)",
+            f.budget >> 20,
+            f.system >> 20,
+            f.used >> 20,
+            f.target() >> 20
+        ),
+        None => "host DXGI budget=pending (device not yet initialized)".to_owned(),
+    };
+    let card_override = card_budget_override.map_or_else(|| "none".to_owned(), |b| format!("{} MB", b >> 20));
+    let stream_override = stream_budget_override.map_or_else(|| "title default".to_owned(), |b| format!("{} MB", b >> 20));
+    format!(
+        "console={console_name}; DXGI reported to title: dedicated={} MB, shared={} MB; \
+         XMem working-set title_limit={} MB; {host_part}; card_budget_override={card_override}; \
+         stream_budget_override={stream_override}; texture_drop={texture_drop}",
+        dedicated_video >> 20,
+        shared_system >> 20,
+        title_limit >> 20,
+    )
+}
+
+/// Logs the start-up reported video-memory and title-memory budgets once at
+/// `INFO` so a test run's log confirms what the title is told versus the
+/// host GPU's real budget.
+pub fn log_startup_budget(stream_budget: Option<u64>) {
+    let console = crate::console::current();
+    let (gpu_optimal, standard) = console.title_memory();
+    let asked = ASKED.load(Relaxed);
+    let card_override = (asked != 0).then_some(asked);
+    let summary = format_startup_budget(
+        console.name(),
+        gpu_optimal,
+        standard,
+        gpu_optimal + standard,
+        figures(),
+        card_override,
+        stream_budget,
+        texture_drop(),
+    );
+    tracing::info!("startup video-memory budget: {summary}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +496,25 @@ mod tests {
         assert_eq!(placement_room_since(&figures(8 * GIB, 8 * GIB), 0, true), 0);
         assert_eq!(placement_room_since(&figures(8 * GIB, 0), u64::MAX, false), 0);
         assert_eq!(placement_cap(256 * MIB, true), 0);
+    }
+
+    #[test]
+    fn startup_budget_summary_reports_title_and_host_budgets() {
+        let line = format_startup_budget(
+            "Xbox Series X",
+            10 * (GIB as usize),
+            7 * (GIB as usize) / 2,
+            (10 * GIB + 7 * GIB / 2) as usize,
+            Some(figures(11_264 * MIB, 512 * MIB)),
+            None,
+            None,
+            0,
+        );
+        assert!(line.contains("Xbox Series X"), "got: {line}");
+        assert!(line.contains("10240 MB"), "missing dedicated video mem: {line}");
+        assert!(line.contains("3584 MB"), "missing shared system mem: {line}");
+        assert!(line.contains("13824 MB"), "missing title working-set limit: {line}");
+        assert!(line.contains("11264 MB"), "missing host DXGI budget: {line}");
+        assert!(line.contains("texture_drop=0"), "missing texture_drop: {line}");
     }
 }
