@@ -249,17 +249,7 @@ fn every_value_the_control_deck_sends_is_taken() {
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
     if let Some(cases) = deck_file("app/tests/fixtures/overlay-env-cases.json") {
-        // Each sent pair is written ["LARP_OVERLAY...", "value"].
-        let mut rest = cases.as_str();
-        while let Some(at) = rest.find("[\"LARP_OVERLAY") {
-            rest = &rest[at + 2..];
-            let name_end = rest.find('"').expect("a name's end");
-            let name = &rest[..name_end];
-            let after = &rest[name_end + 1..];
-            let open = after.find('"').expect("a value");
-            let value_end = after[open + 1..].find('"').expect("a value's end");
-            sent.push((name.to_owned(), after[open + 1..open + 1 + value_end].to_owned()));
-        }
+        sent.extend(sent_pairs(&cases));
     }
     for (name, value) in &sent {
         let taken = match name.as_str() {
@@ -275,6 +265,37 @@ fn every_value_the_control_deck_sends_is_taken() {
         let ids: Vec<&str> = list.split(',').map(|s| s.trim().trim_matches('\'')).filter(|s| !s.is_empty()).collect();
         assert_eq!(ids, ITEMS.iter().map(|i| i.1).collect::<Vec<_>>());
     }
+}
+
+/// The pairs the Deck's shared cases say are sent, each written
+/// `["LARP_OVERLAY...", "value"]`: a variable's name (capitals and
+/// underscores), then a comma. A string that only starts with one (a
+/// warning) is passed over.
+fn sent_pairs(cases: &str) -> Vec<(String, String)> {
+    let mut sent = Vec::new();
+    let mut rest = cases;
+    while let Some(at) = rest.find("[\"LARP_OVERLAY") {
+        rest = &rest[at + 2..];
+        let name_end = rest.find('"').expect("a name's end");
+        let name = &rest[..name_end];
+        let after = &rest[name_end + 1..];
+        if !name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') || !after.trim_start().starts_with(',') {
+            continue;
+        }
+        let open = after.find('"').expect("a value");
+        let value_end = after[open + 1..].find('"').expect("a value's end");
+        sent.push((name.to_owned(), after[open + 1..open + 1 + value_end].to_owned()));
+    }
+    sent
+}
+
+/// A warning that starts with a variable's name is no pair sent.
+#[test]
+fn the_cases_pairs_are_read_and_their_warnings_are_not() {
+    let cases = r#"{ "env": [["LARP_OVERLAY", "off"], ["LARP_OVERLAY_POS", "top-right"]],
+        "warnings": ["LARP_OVERLAY is already set", "LARP_OVERLAY_SCALE was dropped"] }"#;
+    let pairs: Vec<(&str, &str)> = [("LARP_OVERLAY", "off"), ("LARP_OVERLAY_POS", "top-right")].to_vec();
+    assert_eq!(sent_pairs(cases), pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>());
 }
 
 // ---- Keys and levels ----
