@@ -369,6 +369,12 @@ pub(crate) fn title_stood() -> [u64; 4] {
     std::array::from_fn(|i| STOOD[i].swap(0, Ordering::Relaxed))
 }
 
+/// The microseconds of [`STOOD`] as they stand, not taken (the performance
+/// overlay's look at each frame; the frame line takes them to 0).
+pub(crate) fn stood_us_now() -> u64 {
+    STOOD[1].load(Ordering::Relaxed)
+}
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
@@ -982,6 +988,11 @@ pub fn wait_until_all_made() {
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// [`FINISHED`] (the performance overlay's rate of making).
+pub(crate) fn finished_total() -> u64 {
+    FINISHED.load(Ordering::Relaxed)
+}
 
 /// One left the queue made.
 fn finished() {

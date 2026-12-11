@@ -62,6 +62,33 @@ The layout is `bindings.ini` next to `nohitch-runtime.exe` (in release zips afte
 
 The game starts borderless over your display when the display has the picture's 16:9 shape (otherwise in a window, so the picture is not stretched). **Alt+Enter** switches it to a window and back; set `LARP_BORDERLESS=off` to start in a window.
 
+### Performance overlay
+
+A small panel in a corner of the game shows how it runs. It starts at **FPS** (one number).
+
+| Keys | What they do |
+|---|---|
+| **Right Shift + F12** | Overlay off, and back on at the level it had |
+| **Right Shift + F11** | Next level: Off → FPS → Simple → Detailed (→ Custom, when you set one) |
+
+Only the **right** Shift key works with them, and the game does not get those presses. The new level's name shows for a second.
+
+- **FPS**: frames a second. Green at or above the game's frame-rate cap, amber below it, red under half of it. With frame generation on, the game's own rate and the multiple show under it (`59 base ×2 FG`).
+- **Simple**: FPS, frame time, the 1% low over the last 10 seconds, and **Building shaders N left · R/s** while shaders are being built (it leaves 1.5 s after the last one).
+- **Detailed**: Simple, plus a frame-time graph (a bar a frame; violet where a draw waited for its shader), CPU prepare and wait time, GPU time, draws per frame, pipelines made / waiting / dropped, the last stall and its likely cause, video memory used / budget, the upscaler (DLSS preset and mode, or FSR; render size → output size), frame generation (base fps → shown fps) and the overlay's own cost.
+- **Custom**: the Detailed items you name.
+
+It is drawn last, after the upscaler and after frame generation, so it shows in screenshots and recordings. With DLSS frame generation it stays out of the generated frames' motion. At Off it costs nothing.
+
+| Variable | Values (default first) |
+|---|---|
+| `LARP_OVERLAY` | `fps`, `off`, `simple`, `detailed`, `custom:<items>` with items from `fps,frametime,low1,shaders,graph,cpu,gpu,draws,pipelines,stall,vram,upscaler,framegen,cost` |
+| `LARP_OVERLAY_POS` | `top-left`, `top-right`, `bottom-left`, `bottom-right` |
+| `LARP_OVERLAY_SCALE` | `auto` (100 up to 1080p, 150 at 1440p, 200 at 4K), `100`, `125`, `150`, `200`. Text is drawn at whole pixels, so 125 draws as 150. |
+| `LARP_OVERLAY_KEYS` | `rshift+f12,rshift+f11`: the toggle key and the cycle key, each `[modifier+]key`. A modifier names its side: `rshift`, `lshift`, `rctrl`, `lctrl`, `ralt`, `lalt`. |
+
+The Control Deck sends the first three. The F9 memory panel is separate and stays as it was.
+
 ---
 
 ## What the Code Does
@@ -190,6 +217,7 @@ NoHitch borrows working habits from these open-source graphics and compatibility
 
 ## Third-Party Components
 
+- **Overlay font**: the performance overlay and the in-game menus use NoHitch's own 5×9 pixel font (`crates/larp-gpu/src/overlay/font.rs`), drawn for this project and shipped under its GPL-3.0-or-later licence. No third-party font is bundled.
 - **[SDL](https://www.libsdl.org/)** (Simple DirectMedia Layer) 3 by Sam Lantinga and contributors, zlib licence. `nohitch-runtime.exe` loads `SDL3.dll` from its own folder to read DualShock 4 and DualSense pads. Release zips after 1.1.0 ship the official Windows x64 `SDL3.dll` there, with its licence as `licenses/SDL3-LICENSE.txt`; the pinned version and SHA-256 are in `.github/workflows/release.yml`.
 
 ---
