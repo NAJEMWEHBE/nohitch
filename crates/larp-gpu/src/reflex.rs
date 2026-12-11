@@ -137,11 +137,60 @@ pub enum Mode {
 /// asked to be on.
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
-/// first), and whether the driver has the mode on.
+/// first), whether DLSS-G currently requires Reflex active, and whether the
+/// driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DLSSG_NEEDS_REFLEX: AtomicBool = AtomicBool::new(false);
+static LOW_LATENCY_AVAILABLE: AtomicU8 = AtomicU8::new(NONE);
 const NONE: u8 = u8::MAX;
+
+/// Called by [`crate::dlssfg`] when DLSS-G starts or stops: while DLSS-G is
+/// active on Streamline, NVIDIA requires Reflex to be on (at least `Mode::On`;
+/// `Mode::Boost` stays `Mode::Boost`).
+pub(crate) fn set_dlssg_active(on: bool) {
+    let was = DLSSG_NEEDS_REFLEX.swap(on, Relaxed);
+    if !crate::streamline::active() {
+        return;
+    }
+    let effective = effective_streamline_mode(WANTED.load(Relaxed), on);
+    if was != on || GIVEN.load(Relaxed) != effective {
+        give(effective);
+    }
+}
+
+/// Re-sends the active Reflex mode to Streamline (e.g. if `DLSSGStatus`
+/// reported `eFailReflexNotDetectedAtRuntime`).
+pub(crate) fn refresh_streamline_mode() {
+    if !crate::streamline::active() {
+        return;
+    }
+    let effective = effective_streamline_mode(WANTED.load(Relaxed), DLSSG_NEEDS_REFLEX.load(Relaxed));
+    GIVEN.store(NONE, Relaxed);
+    give(effective);
+}
+
+/// Name of the Reflex mode actually active right now, for log lines.
+pub(crate) fn active_mode_name() -> &'static str {
+    if !ACTIVE.load(Relaxed) {
+        return "Off";
+    }
+    match GIVEN.load(Relaxed) {
+        1 => "On",
+        2 => "Boost",
+        _ => "Off",
+    }
+}
+
+/// Last `slReflexGetState::lowLatencyAvailable` reported by Streamline, if queried.
+pub(crate) fn low_latency_available() -> Option<bool> {
+    match LOW_LATENCY_AVAILABLE.load(Relaxed) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
@@ -174,8 +223,13 @@ enum Backend {
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = WANTED.load(Relaxed);
-    if GIVEN.load(Relaxed) != wanted {
-        give(wanted);
+    let target = if crate::streamline::active() {
+        effective_streamline_mode(wanted, DLSSG_NEEDS_REFLEX.load(Relaxed))
+    } else {
+        wanted
+    };
+    if GIVEN.load(Relaxed) != target {
+        give(target);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -205,18 +259,37 @@ fn give(wanted: u8) {
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
         // Through Streamline, whose markers DLSS-G needs whatever the mode:
-        // they are given with the mode off too.
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
+        // they are given with the mode off too. While DLSS-G is active,
+        // `effective_streamline_mode` promotes `Off` to `On`.
+        let effective = effective_streamline_mode(WANTED.load(Relaxed), DLSSG_NEEDS_REFLEX.load(Relaxed));
+        if GIVEN.load(Relaxed) == effective {
+            return;
+        }
+        let given = crate::streamline::reflex_mode(u32::from(effective));
+        let ll_avail = crate::streamline::reflex_low_latency_available();
+        if let Some(avail) = ll_avail {
+            LOW_LATENCY_AVAILABLE.store(u8::from(avail), Relaxed);
+        }
+        let requested_mode = [Mode::Off, Mode::On, Mode::Boost][usize::from(WANTED.load(Relaxed).min(2))];
+        let active_mode = [Mode::Off, Mode::On, Mode::Boost][usize::from(effective.min(2))];
+        let forced_for_dlssg = effective != WANTED.load(Relaxed);
         if given {
             tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+                mode = ?active_mode,
+                requested = ?requested_mode,
+                forced_for_dlssg,
+                low_latency_available = ?ll_avail,
                 "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
             );
         } else {
-            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
+            tracing::warn!(
+                mode = ?active_mode,
+                low_latency_available = ?ll_avail,
+                "Reflex: Streamline refused the mode; no sleep and no markers"
+            );
         }
         ACTIVE.store(given, Relaxed);
-        GIVEN.store(wanted, Relaxed);
+        GIVEN.store(effective, Relaxed);
         return;
     }
     // Off with NVAPI never loaded: nothing to tell the driver.
@@ -327,8 +400,11 @@ fn load() -> Result<Api, String> {
     Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
-/// The counter the frames' numbers come from (the first is 1).
+/// The counter the frames' numbers come from (the first is 1), and the
+/// highest frame number already presented so presented frame IDs are strictly
+/// monotonic even when ticked and unticked frames mix.
 static LAST: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENTED: AtomicU64 = AtomicU64::new(0);
 
 fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
@@ -476,8 +552,11 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    let (candidate, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let last_presented = LAST_PRESENTED.load(Relaxed);
+    let frame = monotonic_present_frame(candidate, last_presented, number);
+    LAST_PRESENTED.fetch_max(frame, Relaxed);
+    if ticked && frame == candidate { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -491,6 +570,28 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+    }
+}
+
+/// The Reflex mode given to Streamline when `wanted` is asked and DLSS-G
+/// is `dlssg_on`: NVIDIA DLSS-G requires Reflex on (at least `Mode::On`;
+/// `Mode::Boost` is preserved).
+pub(crate) const fn effective_streamline_mode(wanted: u8, dlssg_on: bool) -> u8 {
+    if dlssg_on && wanted == Mode::Off as u8 {
+        Mode::On as u8
+    } else {
+        wanted
+    }
+}
+
+/// Ensures presented frame numbers are strictly monotonic even when ticked
+/// and unticked frames mix (Streamline's present-side tracking breaks if a
+/// presented frame index repeats or goes backwards).
+pub(crate) fn monotonic_present_frame(candidate: u64, last_presented: u64, next_fresh: impl FnOnce() -> u64) -> u64 {
+    if candidate > last_presented {
+        candidate
+    } else {
+        next_fresh()
     }
 }
 
@@ -512,4 +613,25 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dlssg_active_promotes_off_to_on_and_preserves_on_and_boost() {
+        assert_eq!(effective_streamline_mode(Mode::Off as u8, false), Mode::Off as u8);
+        assert_eq!(effective_streamline_mode(Mode::Off as u8, true), Mode::On as u8);
+        assert_eq!(effective_streamline_mode(Mode::On as u8, true), Mode::On as u8);
+        assert_eq!(effective_streamline_mode(Mode::Boost as u8, true), Mode::Boost as u8);
+    }
+
+    #[test]
+    fn present_frame_numbers_never_go_backwards_when_ticked_and_unticked_mix() {
+        assert_eq!(monotonic_present_frame(105, 102, || 106), 105);
+        assert_eq!(monotonic_present_frame(100, 102, || 103), 103);
+        assert_eq!(monotonic_present_frame(102, 102, || 103), 103);
+        assert_eq!(monotonic_present_frame(1, 0, || 2), 1);
+    }
 }
