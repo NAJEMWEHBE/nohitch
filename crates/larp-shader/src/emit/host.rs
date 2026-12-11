@@ -61,6 +61,37 @@ fn format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+/// The render-target formats and count the pixel shader's outputs write.
+fn targets(outputs: &[SigElement]) -> Result<D3D12_RT_FORMAT_ARRAY, String> {
+    let mut targets = D3D12_RT_FORMAT_ARRAY::default();
+    for o in outputs.iter().filter(|o| o.kind == 16) {
+        let n = o.row.unwrap_or(0) as usize;
+        let slot = targets
+            .RTFormats
+            .get_mut(n)
+            .ok_or_else(|| format!("render target row {n}: D3D12 has 8"))?;
+        *slot = target_format(o);
+        targets.NumRenderTargets = targets.NumRenderTargets.max(n as u32 + 1);
+    }
+    Ok(targets)
+}
+
+/// Stencil on, for a shader that writes the stencil reference: both
+/// faces keep and pass as D3D12's default description does.
+fn stencil_on(depth: &mut D3D12_DEPTH_STENCIL_DESC) {
+    let face = D3D12_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilPassOp: D3D12_STENCIL_OP_KEEP,
+        StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+    };
+    depth.StencilEnable = true.into();
+    depth.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK as u8;
+    depth.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK as u8;
+    depth.FrontFace = face;
+    depth.BackFace = face;
+}
+
 fn target_format(e: &SigElement) -> DXGI_FORMAT {
     match e.comp {
         9 => DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -374,11 +405,9 @@ impl Host {
         for rt in &mut desc.BlendState.RenderTarget {
             rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         }
-        for o in outputs.iter().filter(|o| o.kind == 16) {
-            let n = o.row.unwrap_or(0) as usize;
-            desc.RTVFormats[n] = target_format(o);
-            desc.NumRenderTargets = desc.NumRenderTargets.max(n as u32 + 1);
-        }
+        let formats = targets(&outputs)?;
+        desc.RTVFormats = formats.RTFormats;
+        desc.NumRenderTargets = formats.NumRenderTargets;
         if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
             desc.DepthStencilState.DepthEnable = true.into();
@@ -387,7 +416,7 @@ impl Host {
         }
         if outputs.iter().any(|o| o.kind == 20) {
             desc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-            desc.DepthStencilState.StencilEnable = true.into();
+            stencil_on(&mut desc.DepthStencilState);
         }
         let _zone = larp_tracy::zone!("pipeline: create (graphics)");
         // SAFETY: the description points at live data.
@@ -439,12 +468,7 @@ impl Host {
         for rt in &mut blend.RenderTarget {
             rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
         }
-        let mut targets = D3D12_RT_FORMAT_ARRAY::default();
-        for o in outputs.iter().filter(|o| o.kind == 16) {
-            let n = o.row.unwrap_or(0) as usize;
-            targets.RTFormats[n] = target_format(o);
-            targets.NumRenderTargets = targets.NumRenderTargets.max(n as u32 + 1);
-        }
+        let targets = targets(&outputs)?;
         let mut depth = D3D12_DEPTH_STENCIL_DESC::default();
         let mut dsv = DXGI_FORMAT_UNKNOWN;
         if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
@@ -455,7 +479,7 @@ impl Host {
         }
         if outputs.iter().any(|o| o.kind == 20) {
             dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-            depth.StencilEnable = true.into();
+            stencil_on(&mut depth);
         }
         let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: b.as_ptr().cast(),
@@ -610,6 +634,43 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn target(row: u32) -> SigElement {
+        SigElement {
+            name: "SV_Target".into(),
+            index: row,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn target_row_past_eight_is_an_error() {
+        let two = targets(&[target(0), target(1)]).expect("two targets");
+        assert_eq!(two.NumRenderTargets, 2);
+        assert!(targets(&[target(8)]).is_err());
+    }
+
+    #[test]
+    fn stencil_state_uses_the_d3d12_defaults() {
+        let mut depth = D3D12_DEPTH_STENCIL_DESC::default();
+        stencil_on(&mut depth);
+        assert!(depth.StencilEnable.as_bool());
+        assert_eq!(depth.StencilReadMask, D3D12_DEFAULT_STENCIL_READ_MASK as u8);
+        assert_eq!(depth.StencilWriteMask, D3D12_DEFAULT_STENCIL_WRITE_MASK as u8);
+        for face in [depth.FrontFace, depth.BackFace] {
+            assert_eq!(face.StencilFailOp, D3D12_STENCIL_OP_KEEP);
+            assert_eq!(face.StencilDepthFailOp, D3D12_STENCIL_OP_KEEP);
+            assert_eq!(face.StencilPassOp, D3D12_STENCIL_OP_KEEP);
+            assert_eq!(face.StencilFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+        }
+    }
 
     #[test]
     fn host_is_send_and_sync() {
