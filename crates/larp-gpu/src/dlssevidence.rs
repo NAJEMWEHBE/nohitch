@@ -857,6 +857,7 @@ pub(crate) fn capture_vectors(
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     crate::list::uses(list, vectors, COPY_SOURCE);
     crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    list.flush_barriers();
     let made = crate::capture::read_back(&host.device, &list.list, texture);
     crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     // Back where `input` left them for DLSS.

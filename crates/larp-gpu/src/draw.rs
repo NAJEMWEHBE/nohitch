@@ -2522,6 +2522,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        if list.is_compute() {
+            return;
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3849,6 +3852,7 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.flush_barriers();
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -3939,6 +3943,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
+            list.flush_barriers();
             crate::capture::probe_cells(&list.list, texture)?
         };
         Some((crate::capture::last_op(), target, before))
@@ -3951,6 +3956,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
+        list.flush_barriers();
         let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
@@ -4674,6 +4680,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    list.flush_barriers();
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -6078,6 +6085,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            list.flush_barriers();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6249,6 +6257,7 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            list.flush_barriers();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6463,6 +6472,7 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        list.flush_barriers();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
