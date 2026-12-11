@@ -332,11 +332,76 @@ fn focus_lost_forgets_the_keys_taken() {
 #[test]
 fn the_polled_keyboard_leaves_out_a_chord_held() {
     let keys = Keys::default();
-    assert!(chord_held(&keys, 0x7B, &[0xA1, 0x7B]));
-    assert!(chord_held(&keys, 0x7A, &[0xA1, 0x7A]));
-    assert!(!chord_held(&keys, 0x7B, &[0xA0, 0x7B]), "left shift");
-    assert!(!chord_held(&keys, 0x7B, &[0x7B]));
-    assert!(!chord_held(&keys, 0xA1, &[0xA1, 0x7B]), "the shift itself goes to the title");
+    let down = |vks: &'static [u8]| move |vk| vks.contains(&vk);
+    assert!(chord_held(&keys, 0x7B, down(&[0xA1, 0x7B])));
+    assert!(chord_held(&keys, 0x7A, down(&[0xA1, 0x7A])));
+    assert!(!chord_held(&keys, 0x7B, down(&[0xA0, 0x7B])), "left shift");
+    assert!(!chord_held(&keys, 0x7B, down(&[0x7B])));
+    assert!(!chord_held(&keys, 0xA1, down(&[0xA1, 0x7B])), "the shift itself goes to the title");
+}
+
+/// The keyboard is polled many times a second, the overlay on or off: its
+/// filter allocates nothing, and leaves out only a chord's key held with
+/// its modifier. (Not counted in diagnostics builds, whose own allocator
+/// counts every block.)
+#[cfg(not(feature = "diagnostics"))]
+#[test]
+fn the_polled_keyboard_filter_allocates_nothing() {
+    let _ = config();
+    let mut keys: Vec<u8> = Vec::with_capacity(8);
+    keys.extend([0x41, 0xA1, 0x7B, 0x57]);
+    let made = allocations::counted(|| leave_out_taken(&mut keys, |&k| k));
+    assert_eq!(keys, [0x41, 0xA1, 0x57], "Right Shift + F12 held: F12 left out");
+    keys.extend([0x7A, 0xA0]);
+    keys.retain(|&k| k != 0xA1);
+    let made = made + allocations::counted(|| leave_out_taken(&mut keys, |&k| k));
+    assert_eq!(keys, [0x41, 0x57, 0x7A, 0xA0], "Left Shift + F11: kept");
+    assert_eq!(made, 0, "allocations in two polls");
+}
+
+/// The test binary's allocator: the system's, with each thread's
+/// allocations counted.
+#[cfg(not(feature = "diagnostics"))]
+mod allocations {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Counting;
+
+    // SAFETY: every call goes to the system's allocator unchanged; only a
+    // count is kept beside it.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = MADE.try_with(|n| n.set(n.get() + 1));
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.dealloc(at, layout) }
+        }
+
+        unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            let _ = MADE.try_with(|n| n.set(n.get() + 1));
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.realloc(at, layout, size) }
+        }
+    }
+
+    #[global_allocator]
+    static HEAP: Counting = Counting;
+
+    /// The allocations this thread made in `f`.
+    pub(super) fn counted(f: impl FnOnce()) -> usize {
+        let before = MADE.with(Cell::get);
+        f();
+        MADE.with(Cell::get) - before
+    }
 }
 
 #[test]

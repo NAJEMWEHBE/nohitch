@@ -1163,22 +1163,30 @@ pub fn key(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isi
     taken
 }
 
-/// For the polled keyboard: whether key `vk`, held with the keys `down`,
-/// is the overlay's and is left out of what the title is given: a key a
-/// match took and still held, or a chord's key held with its modifier.
-pub fn taken_in_poll(vk: u8, down: &[u8]) -> bool {
-    if TAKEN[usize::from(vk >> 6)].load(Ordering::Relaxed) & 1 << (vk & 63) != 0 {
-        return true;
+/// For the polled keyboard: leaves out of `keys` (the keys held, each
+/// key's virtual key by `vk`) those that are the overlay's, which the title
+/// is not given: a key a match took and still held, or a chord's key held
+/// with its modifier. Nothing is allocated: the keyboard is polled many
+/// times a second, the overlay on or off.
+pub fn leave_out_taken<T>(keys: &mut Vec<T>, vk: impl Fn(&T) -> u8) {
+    // The keys held, a bit each.
+    let mut down = [0u64; 4];
+    for k in keys.iter() {
+        let v = vk(k);
+        down[usize::from(v >> 6)] |= 1 << (v & 63);
     }
-    chord_held(&config().keys, vk, down)
+    let held = |v: u8| down[usize::from(v >> 6)] & 1 << (v & 63) != 0;
+    let chords = config().keys;
+    keys.retain(|k| {
+        let v = vk(k);
+        TAKEN[usize::from(v >> 6)].load(Ordering::Relaxed) & 1 << (v & 63) == 0 && !chord_held(&chords, v, held)
+    });
 }
 
 /// Whether `vk` is one of `keys`' chords' keys and that chord's modifier
-/// is among `down`.
-pub fn chord_held(keys: &Keys, vk: u8, down: &[u8]) -> bool {
-    [keys.toggle, keys.cycle]
-        .iter()
-        .any(|c| c.key == vk && (c.modifier == Modifier::None || down.contains(&c.modifier.vk())))
+/// is held (`held`, by its virtual key).
+pub fn chord_held(keys: &Keys, vk: u8, held: impl Fn(u8) -> bool) -> bool {
+    [keys.toggle, keys.cycle].iter().any(|c| c.key == vk && (c.modifier == Modifier::None || held(c.modifier.vk())))
 }
 
 /// The frame-rate target as f32 bits: the title's frame-rate cap, 60

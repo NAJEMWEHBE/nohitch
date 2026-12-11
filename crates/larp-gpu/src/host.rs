@@ -13913,6 +13913,35 @@ pub fn window_input(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lp
     WINDOW_INPUT.get().and_then(|f| f(hwnd, message, wparam, lparam))
 }
 
+/// For the procedure of a window (the title's, through `larp-hle`, or
+/// ours), before the title's own procedure (or the default one) sees
+/// `message`: `Some(result)` for the procedure to return at once, None to
+/// go on. In turn: Alt+Enter ([`alt_enter`]) and the performance overlay's
+/// keys (`crate::overlay::hud::key`) are the layer's and go no further
+/// (0); then the input side's result where it handled the message
+/// ([`window_input`]).
+pub fn before_title(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    before_title_with((hwnd, message, wparam, lparam), alt_enter, crate::overlay::hud::key, window_input)
+}
+
+type Message = (*mut std::ffi::c_void, u32, usize, isize);
+
+/// [`before_title`] with its three steps given.
+fn before_title_with(
+    (hwnd, message, wparam, lparam): Message,
+    alt_enter: impl FnOnce(*mut std::ffi::c_void, u32, usize, isize) -> bool,
+    overlay_key: impl FnOnce(*mut std::ffi::c_void, u32, usize, isize) -> bool,
+    input: impl FnOnce(*mut std::ffi::c_void, u32, usize, isize) -> Option<isize>,
+) -> Option<isize> {
+    if alt_enter(hwnd, message, wparam, lparam) {
+        return Some(0);
+    }
+    if overlay_key(hwnd, message, wparam, lparam) {
+        return Some(0);
+    }
+    input(hwnd, message, wparam, lparam)
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -13939,15 +13968,10 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
-    }
-    // The performance overlay's keys go no further (`crate::overlay::hud`).
-    if crate::overlay::hud::key(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
-    }
-    if let Some(handled) = window_input(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(handled);
+    // Alt+Enter and the performance overlay's keys go no further; the
+    // input side's messages go no further where it handled them.
+    if let Some(result) = before_title(hwnd.0, message, wparam.0, lparam.0) {
+        return LRESULT(result);
     }
     // SAFETY: our own window, on its own thread.
     unsafe {
@@ -14200,6 +14224,46 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod window_message_tests {
+    use super::*;
+
+    const KEY_UP: u32 = 0x0101;
+    const F12: usize = 0x7B;
+
+    /// A key the performance overlay took goes no further: the input side
+    /// never sees it, and the procedure returns 0 at once. One it did not
+    /// take goes on to the input side; Alt+Enter comes before both.
+    #[test]
+    fn the_overlays_keys_go_no_further() {
+        let message: Message = (std::ptr::null_mut(), KEY_UP, F12, 0);
+        let input_saw = std::cell::Cell::new(false);
+        let input = |_, _, _, _| {
+            input_saw.set(true);
+            Some(7)
+        };
+        let taken = before_title_with(message, |_, _, _, _| false, |_, _, _, _| true, input);
+        assert_eq!(taken, Some(0), "taken by the overlay");
+        assert!(!input_saw.get(), "the input side never saw it");
+        let passed = before_title_with(message, |_, _, _, _| false, |_, _, _, _| false, input);
+        assert_eq!(passed, Some(7), "the input side's result");
+        assert!(input_saw.get());
+        let overlay_saw = std::cell::Cell::new(false);
+        let alt = before_title_with(
+            message,
+            |_, _, _, _| true,
+            |_, _, _, _| {
+                overlay_saw.set(true);
+                true
+            },
+            |_, _, _, _| None,
+        );
+        assert_eq!(alt, Some(0));
+        assert!(!overlay_saw.get(), "Alt+Enter first");
+        assert_eq!(before_title_with(message, |_, _, _, _| false, |_, _, _, _| false, |_, _, _, _| None), None);
     }
 }
 
