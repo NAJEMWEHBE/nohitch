@@ -1114,6 +1114,9 @@ pub(crate) fn note_present_occluded(occluded: bool) {
 /// run the in-world commit safety valve.
 pub(crate) fn note_world_draws(draws_per_frame: u64) {
     make::note_world_draws(draws_per_frame);
+    if making() == 0 {
+        log_cmp_mip0_shortcuts_once();
+    }
 }
 
 /// Records how many logical CPUs are left free outside the title's thread-placement core mask
@@ -1131,8 +1134,19 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    log_cmp_mip0_shortcuts_once();
     blobs::end();
     blobs::save_created();
+}
+
+/// Logs the accumulated SM 6.6 comparison mip-0 shortcut counts once per run
+/// when at least one shader used a comparison mip-0 shortcut.
+pub(crate) fn log_cmp_mip0_shortcuts_once() {
+    if let Some(summary) = larp_shader::emit::take_cmp_mip0_shortcut_summary_once() {
+        tracing::info!(
+            "shader: comparison mip-0 shortcuts (SM 6.6 lacks SampleCmpLevel): {summary}"
+        );
+    }
 }
 
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).

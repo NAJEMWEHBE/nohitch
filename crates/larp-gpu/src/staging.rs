@@ -31,7 +31,13 @@ use crate::host::host;
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+pub(crate) const ARENA_PIECE_MOST: u64 = 4 << 20;
+
+/// Whether an upload of `len` bytes bypasses the reusable 16 MiB arenas and
+/// requires a standalone committed upload buffer of its own.
+pub(crate) const fn needs_own_buffer(len: u64) -> bool {
+    len > ARENA_PIECE_MOST
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -88,7 +94,7 @@ impl Staging {
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        if needs_own_buffer(len) {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -124,7 +130,7 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if needs_own_buffer(len) {
             return Err(made);
         }
         self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
