@@ -1433,6 +1433,7 @@ const TAIL_RECHECK: Duration = Duration::from_millis(100);
 
 /// A worker's next pipeline, with the compile slot it is made under, whether the worker
 /// waited for that slot, and whether the item came from the Background Tail tier.
+#[cfg(test)]
 fn take_work_with_tail<'g>(
     queue: &Mutex<Queue>,
     available: &Condvar,
@@ -1480,8 +1481,25 @@ fn wait_for_work(queue: &Mutex<Queue>, available: &Condvar) {
     wait_for_work_with_tail(queue, available, || true);
 }
 
+/// Pops the next eligible pipeline from `queue` without holding a compile slot yet
+/// (so warm-start index skips and shader pre-translation run outside [`CompileGate`]).
+fn pop_work_with_tail(
+    queue: &Mutex<Queue>,
+    available: &Condvar,
+    allow_tail: impl Fn() -> bool,
+) -> (Arc<Pending>, bool) {
+    loop {
+        wait_for_work_with_tail(queue, available, &allow_tail);
+        let tail_ok = allow_tail();
+        if let Some(got) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_with_tail(tail_ok) {
+            return got;
+        }
+    }
+}
+
 /// Takes a compile slot, then the next eligible pipeline under it; `None`, with the
 /// slot given back, when none is eligible anymore.
+#[cfg(test)]
 fn try_take_with_tail<'g>(
     queue: &Mutex<Queue>,
     gate: &'g CompileGate,
@@ -1746,16 +1764,7 @@ fn workers() -> bool {
                     };
                     loop {
                         let asked = Instant::now();
-                        let (_slot, waited, p, is_tail) = take_work_with_tail(
-                            &QUEUE,
-                            &AVAILABLE,
-                            &COMPILE_GATE,
-                            compile_slots,
-                            can_run_tail_now,
-                        );
-                        if waited {
-                            SLOT_WAITS.fetch_add(1, Ordering::Relaxed);
-                        }
+                        let (p, is_tail) = pop_work_with_tail(&QUEUE, &AVAILABLE, can_run_tail_now);
                         {
                             use windows::Win32::System::Threading::*;
                             let want = if bulk_building() && !is_tail {
@@ -1770,10 +1779,18 @@ fn workers() -> bool {
                         if is_tail {
                             TAIL_BUSY.fetch_add(1, Ordering::Relaxed);
                         }
+                        // Pre-translate unique shaders OUTSIDE CompileGate so shared-shader
+                        // OnceLock waits never starve scarce GPU driver compile slots.
+                        super::pretranslate_shaders(&p.shaders, p.base.is_some());
+                        let (_slot, waited) = COMPILE_GATE.enter(compile_slots);
+                        if waited {
+                            SLOT_WAITS.fetch_add(1, Ordering::Relaxed);
+                        }
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        drop(_slot);
                         if is_tail {
                             TAIL_BUSY.fetch_sub(1, Ordering::Relaxed);
                         }
