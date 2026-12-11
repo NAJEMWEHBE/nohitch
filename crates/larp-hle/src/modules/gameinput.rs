@@ -374,20 +374,6 @@ fn unless_held(typed: PadState, holding: bool, sprint: &mut mnk::Sprint) -> PadS
     }
 }
 
-#[cfg(test)]
-mod hold_tests {
-    use super::*;
-
-    #[test]
-    fn held_input_clears_the_typed_pad() {
-        // `RT = Mouse1` held while pipelines are made.
-        let typed = PadState { right_trigger: 1.0, buttons: 0x10, ..Default::default() };
-        let sprint = &mut mnk::Sprint::default();
-        assert_eq!(unless_held(typed, true, sprint), PadState::default());
-        assert_eq!(unless_held(typed, false, sprint), typed);
-    }
-}
-
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -1578,4 +1564,18 @@ mod host {
         }
     }
 
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn held_input_clears_the_typed_pad() {
+        // `RT = Mouse1` held while pipelines are made.
+        let typed = PadState { right_trigger: 1.0, buttons: 0x10, ..Default::default() };
+        let sprint = &mut mnk::Sprint::default();
+        assert_eq!(unless_held(typed, true, sprint), PadState::default());
+        assert_eq!(unless_held(typed, false, sprint), typed);
+    }
 }

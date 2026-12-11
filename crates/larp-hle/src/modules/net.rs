@@ -37,6 +37,7 @@ const WSASERVICE_NOT_FOUND: i32 = 10108;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
 const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180;
+const AF_UNSPEC: u16 = 0;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23;
 const NI_NUMERICHOST: i32 = 0x02;
@@ -222,10 +223,27 @@ fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Op
 
 // Connects.
 
-/// A connect's address: loopback, or the zero address, with which a
-/// datagram socket drops its default peer (nothing leaves the machine).
+/// `AF_UNSPEC` (family 0) in a `sockaddr` of at least 2 bytes: disconnects
+/// a datagram socket without reaching the network.
+fn is_af_unspec(addr: *const u8, len: i32) -> bool {
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    if addr.is_null() || len < 2 {
+        return false;
+    }
+    // SAFETY: the title passes `len` readable bytes (at least 2).
+    let b = unsafe { std::slice::from_raw_parts(addr, 2) };
+    u16::from_le_bytes([b[0], b[1]]) == AF_UNSPEC
+}
+
+/// A connect's address: loopback, `AF_UNSPEC` (family 0), or the zero
+/// address, with which a datagram socket drops its default peer (nothing
+/// leaves the machine).
 fn connect_allowed(name: *const u8, len: i32) -> bool {
-    socket_addr(name, len).is_some_and(|a| a.ip().is_unspecified()) || reachable("connect blocked", name, len)
+    is_af_unspec(name, len)
+        || socket_addr(name, len).is_some_and(|a| a.ip().is_unspecified())
+        || reachable("connect blocked", name, len)
 }
 
 pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
@@ -944,6 +962,18 @@ mod tests {
         assert!(connect_allowed(zero6.as_ptr(), 28));
         assert!(connect_allowed(v4([127, 0, 0, 1], 80).as_ptr(), 16));
         assert!(!connect_allowed(v4([192, 0, 2, 1], 80).as_ptr(), 16));
+    }
+
+    #[test]
+    fn af_unspec_udp_disconnect_is_allowed() {
+        // AF_UNSPEC (family 0) disconnects a datagram socket without reaching the network.
+        let unspec16 = [0u8; 16];
+        assert!(connect_allowed(unspec16.as_ptr(), 16));
+        let unspec2 = [0u8; 2];
+        assert!(connect_allowed(unspec2.as_ptr(), 2));
+        // Too short or null is still rejected.
+        assert!(!connect_allowed(unspec2.as_ptr(), 1));
+        assert!(!connect_allowed(std::ptr::null(), 16));
     }
 
     fn last_error() -> i32 {
