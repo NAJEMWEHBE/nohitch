@@ -1064,7 +1064,9 @@ extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn heap_release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_held::<Heap, _>(this, || {
+        crate::queue::drain_submit_worker();
+    })
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -3233,7 +3235,9 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_held::<Resource, _>(this, || {
+        crate::queue::drain_submit_worker();
+    })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -3388,3 +3392,93 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn probe_43_resource_and_heap_release_drain_submit_worker() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // 1. Heap: non-last release does not drain; last release must drain larp-submit before freeing backing memory.
+        let heap_desc = HeapDesc {
+            size: KIB_64,
+            properties: HeapProperties {
+                kind: 1,
+                cpu_pages: 0,
+                pool: 0,
+                creation_nodes: 1,
+                visible_nodes: 1,
+            },
+            alignment: KIB_64,
+            flags: 0,
+        };
+        let mut heap: This = std::ptr::null_mut();
+        assert_eq!(create_heap(std::ptr::null_mut(), &heap_desc, &HEAP_IIDS[0], &mut heap), S_OK);
+        assert_eq!(object::add_ref(heap), 2);
+
+        let before_non_last = crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert_eq!(heap_release(heap), 1);
+        assert_eq!(
+            crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire),
+            before_non_last,
+            "non-last heap_release must not drain"
+        );
+
+        let before_last_heap = crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert_eq!(heap_release(heap), 0);
+        assert!(
+            crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire) > before_last_heap,
+            "last heap_release must drain larp-submit before dropping Heap memory"
+        );
+
+        // 2. Resource: non-last release does not drain; last release must drain larp-submit before dropping Resource.
+        let res_desc = ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: 256,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let mut res: This = std::ptr::null_mut();
+        assert_eq!(
+            create_committed(
+                std::ptr::null_mut(),
+                &heap_desc.properties,
+                0,
+                &res_desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut res,
+            ),
+            S_OK
+        );
+        assert_eq!(object::add_ref(res), 2);
+
+        let before_non_last_res = crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert_eq!(resource_release(res), 1);
+        assert_eq!(
+            crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire),
+            before_non_last_res,
+            "non-last resource_release must not drain"
+        );
+
+        let before_last_res = crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert_eq!(resource_release(res), 0);
+        assert!(
+            crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire) > before_last_res,
+            "last resource_release must drain larp-submit before dropping Resource memory"
+        );
+    }
+}

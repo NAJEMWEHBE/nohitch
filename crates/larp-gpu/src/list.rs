@@ -561,22 +561,41 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
 /// last.
-/// shortcut: a list the submission names a second time runs again only if
-/// it has no wait and its host lists are in the entry being filled;
-/// otherwise the second naming is dropped (logged once).
-pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+/// A wait-free list named again in the same entry runs again in `order`;
+/// named again in a later entry after another list's wait (`[A, B, A]`), it
+/// emits a released repeat stub with [`taking`] so its pipeline syncs run as
+/// on the legacy split path without re-executing its commands. A list that
+/// itself holds a wait is still run once if named twice (logged once).
+/// Core partitioning logic of [`detach_parts`], parameterized so repeat
+/// ordering across memory-value waits (`[A, B, A]`) can be tested without a
+/// host D3D12 device.
+fn detach_parts_with<W, D>(
+    lists: &[usize],
+    mut take_first: impl FnMut(usize) -> Option<(Vec<(Vec<W>, D)>, bool)>,
+    mut on_repeat_across_wait: impl FnMut(usize) -> Option<D>,
+) -> Vec<(Vec<W>, Vec<D>, Vec<usize>)> {
+    let mut parts: Vec<(Vec<W>, Vec<D>, Vec<usize>)> = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
-    for &this in lists {
-        if this.is_null() {
+    let mut seen: Vec<(usize, Option<(usize, Vec<usize>)>)> = Vec::new();
+    for &id in lists {
+        if id == 0 {
             continue;
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some((_, at)) = seen.iter_mut().find(|(t, _)| *t == id) {
             match at {
-                Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
-                _ => {
+                Some((entry, places)) if *entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
+                Some(_) => {
+                    if let Some(repeat) = on_repeat_across_wait(id) {
+                        let entry = parts.len() - 1;
+                        let (_, taken, order) = &mut parts[entry];
+                        let place = taken.len();
+                        order.push(place);
+                        taken.push(repeat);
+                        *at = Some((entry, vec![place]));
+                    }
+                }
+                None => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
                         tracing::warn!(
@@ -588,43 +607,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some((pieces, single)) = take_first(id) else {
             continue;
         };
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
-            continue;
-        };
-        taking(list, list.earlier.first().map_or(&host, |part| &part.host));
-        let earlier = std::mem::take(&mut list.earlier);
-        let gate = std::mem::take(&mut list.gate);
-        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
-        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
-            .into_iter()
-            .map(|part| {
-                (
-                    part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: None,
-                    },
-                )
-            })
-            .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: Some(state),
-            },
-        ));
         let mut places = Vec::new();
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -637,11 +622,68 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             taken.push(detached);
             places.push(place);
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        seen.push((id, single.then(|| (parts.len() - 1, places))));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
+}
+
+pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    let ids: Vec<usize> = lists.iter().map(|&l| l as usize).collect();
+    detach_parts_with(
+        &ids,
+        |id| {
+            let this = id as This;
+            let fresh = spare_list()?;
+            // SAFETY: one of our lists, closed and submitted: nothing records
+            // into it until the title resets it.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            let host = list.host.replace(fresh)?;
+            taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+            let earlier = std::mem::take(&mut list.earlier);
+            let gate = std::mem::take(&mut list.gate);
+            let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let spare = spare_state();
+            let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+            let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
+            let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+                .into_iter()
+                .map(|part| {
+                    (
+                        part.waits,
+                        Detached {
+                            host: part.host,
+                            _uploads: Vec::new(),
+                            _state: None,
+                        },
+                    )
+                })
+                .collect();
+            pieces.push((
+                gate,
+                Detached {
+                    host,
+                    _uploads: uploads,
+                    _state: Some(state),
+                },
+            ));
+            Some((pieces, single))
+        },
+        |id| {
+            let this = id as This;
+            let spare = spare_list()?;
+            // SAFETY: one of our lists, closed and submitted: nothing records
+            // into it until the title resets it.
+            let list = unsafe { &*this.cast::<List>() };
+            taking(list, &spare);
+            Some(Detached {
+                host: spare,
+                _uploads: Vec::new(),
+                _state: None,
+            })
+        },
+    )
 }
 
 /// A submission takes `host`, the first host list of title list `list`:
@@ -651,17 +693,26 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// then, holding nothing (it is not run): what its first submission ran is
 /// not run again, but its pipeline syncs are ([`crate::host::Host`]'s
 /// submission).
-fn taking(list: &List, host: &crate::host::HostList) {
+fn compute_repeat(
+    taken: &std::sync::atomic::AtomicBool,
+    worked: &std::sync::atomic::AtomicBool,
+    syncs: &std::sync::atomic::AtomicU32,
+    untouched: bool,
+) -> crate::host::Repeat {
     use std::sync::atomic::Ordering::Relaxed;
-    let again = list.taken.swap(true, Relaxed);
+    let again = taken.swap(true, Relaxed);
     if !again {
-        list.worked.store(!host.untouched(), Relaxed);
+        worked.store(!untouched, Relaxed);
     }
-    host.mark(crate::host::Repeat {
-        syncs: list.syncs.load(Relaxed) > 0,
+    crate::host::Repeat {
+        syncs: syncs.load(Relaxed) > 0,
         again,
-        worked: again && list.worked.load(Relaxed),
-    });
+        worked: again && worked.load(Relaxed),
+    }
+}
+
+fn taking(list: &List, host: &crate::host::HostList) {
+    host.mark(compute_repeat(&list.taken, &list.worked, &list.syncs, host.untouched()));
 }
 
 /// Takes the host sides of submitted lists without waits for memory values
@@ -2708,3 +2759,135 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MockHost {
+        id: usize,
+        released: bool,
+        repeat: crate::host::Repeat,
+    }
+
+    struct MockList {
+        taken: AtomicBool,
+        worked: AtomicBool,
+        syncs: AtomicU32,
+        untouched: bool,
+        waits: Vec<u32>,
+    }
+
+    #[test]
+    fn probe_43_detach_parts_a_b_a_preserves_second_a_syncs() {
+        let a = MockList {
+            taken: AtomicBool::new(false),
+            worked: AtomicBool::new(false),
+            syncs: AtomicU32::new(1),
+            untouched: false,
+            waits: Vec::new(),
+        };
+        let b = MockList {
+            taken: AtomicBool::new(false),
+            worked: AtomicBool::new(false),
+            syncs: AtomicU32::new(0),
+            untouched: false,
+            waits: vec![99],
+        };
+        let c = MockList {
+            taken: AtomicBool::new(false),
+            worked: AtomicBool::new(false),
+            syncs: AtomicU32::new(0),
+            untouched: false,
+            waits: vec![100],
+        };
+        let lookup = |id: usize| -> &MockList {
+            match id {
+                1 => &a,
+                2 => &b,
+                3 => &c,
+                _ => panic!("unknown mock list id {id}"),
+            }
+        };
+
+        // [A, B, A, A, C, A]: first A runs real commands; post-B runs repeat stub twice
+        // via order reuse; post-C runs repeat stub again.
+        let parts = detach_parts_with(
+            &[1, 2, 1, 1, 3, 1],
+            |id| {
+                let l = lookup(id);
+                let repeat = compute_repeat(&l.taken, &l.worked, &l.syncs, l.untouched);
+                let single = l.waits.is_empty();
+                let host = MockHost {
+                    id,
+                    released: false,
+                    repeat,
+                };
+                Some((vec![(l.waits.clone(), host)], single))
+            },
+            |id| {
+                let l = lookup(id);
+                let repeat = compute_repeat(&l.taken, &l.worked, &l.syncs, true);
+                Some(MockHost {
+                    id,
+                    released: true,
+                    repeat,
+                })
+            },
+        );
+
+        assert_eq!(parts.len(), 3, "expected pre-wait A, post-B [B, A, A], and post-C [C, A]");
+        // Entry 0: first A runs its commands with syncs=true, again=false.
+        assert_eq!(parts[0].0, Vec::<u32>::new());
+        assert_eq!(parts[0].2, vec![0]);
+        assert_eq!(parts[0].1[0].id, 1);
+        assert!(parts[0].1[0].repeat.syncs);
+        assert!(!parts[0].1[0].repeat.again);
+        assert!(!parts[0].1[0].released);
+
+        // Entry 1: B's wait, then B, then second A's repeat stub twice in order.
+        assert_eq!(parts[1].0, vec![99]);
+        assert_eq!(
+            parts[1].2,
+            vec![0, 1, 1],
+            "second A after wait B must emit repeat stub and third A in same entry reuses it"
+        );
+        let second_a = parts[1].1[parts[1].2[1]];
+        assert_eq!(second_a.id, 1);
+        assert!(second_a.released, "repeat stub must be a released spare list so commands do not re-run");
+        assert!(second_a.repeat.again, "second A must be marked again=true");
+        assert!(second_a.repeat.syncs, "second A must preserve syncs=true so Host::submit emits sync_list");
+        assert!(second_a.repeat.worked, "second A must preserve worked=true from first A");
+
+        // Entry 2: C's wait, then C, then A's repeat stub again.
+        assert_eq!(parts[2].0, vec![100]);
+        assert_eq!(parts[2].2, vec![0, 1]);
+        let post_c_a = parts[2].1[parts[2].2[1]];
+        assert_eq!(post_c_a.id, 1);
+        assert!(post_c_a.released);
+        assert!(post_c_a.repeat.again);
+        assert!(post_c_a.repeat.syncs);
+        assert!(post_c_a.repeat.worked);
+
+        // [B, B] (list with wait named twice): second B still dropped (matches legacy).
+        let b2 = MockList {
+            taken: AtomicBool::new(false),
+            worked: AtomicBool::new(false),
+            syncs: AtomicU32::new(1),
+            untouched: false,
+            waits: vec![7],
+        };
+        let parts_wait_dup = detach_parts_with(
+            &[2, 2],
+            |_| {
+                let repeat = compute_repeat(&b2.taken, &b2.worked, &b2.syncs, b2.untouched);
+                Some((vec![(b2.waits.clone(), MockHost { id: 2, released: false, repeat })], false))
+            },
+            |_| unreachable!("wait-bearing list should not invoke repeat stub"),
+        );
+        assert_eq!(parts_wait_dup.len(), 1);
+        assert_eq!(parts_wait_dup[0].2, vec![0]);
+    }
+}
