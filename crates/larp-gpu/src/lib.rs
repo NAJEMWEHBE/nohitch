@@ -51,6 +51,8 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+/// What DLSS is fed, said in the log as evidence (`LARP_DLSS_CAPTURE_MV`).
+mod dlssevidence;
 pub mod dlssfg;
 pub mod ffx;
 pub mod fsr;

@@ -19,12 +19,22 @@
 //!   title's rate to the rate shown) and the overlay's own cost.
 //! - **Custom**: the Detailed items named in the setting.
 //!
+//! Every panel is as wide as its widest row ([`fit`]): the FPS level's is
+//! the number and "fps", never narrower than "00 fps", so it changes width
+//! only when the rate gains or loses a digit past two. Its ground is the
+//! same distance from its text's ink on all four sides (`super::ink_frame`:
+//! from the first glyph's first pixel, the capitals' top, the baseline or
+//! the descenders' foot). A panel that grew keeps its width until the
+//! narrower one has fitted for two seconds ([`Steady`]), so a rate about
+//! 100 does not change it at every refresh.
+//!
 //! Settings, read once at start (the Control Deck sends them):
 //! `LARP_OVERLAY=off|fps|simple|detailed|custom:<item,item,...>` (FPS if
 //! unset), `LARP_OVERLAY_POS=top-left|top-right|bottom-left|bottom-right`
 //! (top-left), `LARP_OVERLAY_SCALE=auto|100|125|150|200` (`auto`, as when
-//! unset: by the output's height, 100 to 1080 lines, 150 to 1440, 200
-//! above) and
+//! unset: by the lines the player sees, the window's height on the screen
+//! or the picture's where that is less: 100 to 1080 lines, 150 to 1440,
+//! 200 above; [`auto_scale`]) and
 //! `LARP_OVERLAY_KEYS=<toggle>,<cycle>` (`rshift+f12,rshift+f11`). The
 //! toggle key turns the overlay off and back to the level it had; the
 //! cycle key steps Off, FPS, Simple, Detailed (and Custom, when one is
@@ -256,7 +266,8 @@ pub fn parse_corner(value: &str) -> Result<Corner, String> {
 pub const SCALES: [u32; 4] = [100, 125, 150, 200];
 
 /// Reads `LARP_OVERLAY_SCALE`'s value: one of [`SCALES`] (a `%` after it is
-/// allowed), or `auto` (None: by the output's height, [`default_scale`]).
+/// allowed), or `auto` (None: by the height the picture is shown at,
+/// [`auto_scale`]).
 pub fn parse_scale(value: &str) -> Result<Option<u32>, String> {
     let v = value.trim().trim_end_matches('%');
     if v.eq_ignore_ascii_case("auto") {
@@ -268,8 +279,8 @@ pub fn parse_scale(value: &str) -> Result<Option<u32>, String> {
     }
 }
 
-/// The scale for an output `height` lines high when none is set: 100 to
-/// 1080p, 150 at 1440p, 200 at 4K (from 1800 lines).
+/// The scale for `height` lines: 100 to 1080p, 150 at 1440p, 200 at 4K
+/// (from 1800 lines); the table [`auto_scale`] reads by the lines seen.
 pub fn default_scale(height: u32) -> u32 {
     if height >= 1800 {
         200
@@ -278,6 +289,23 @@ pub fn default_scale(height: u32) -> u32 {
     } else {
         100
     }
+}
+
+/// The scale `auto` gives a picture `buffer` lines high that the player
+/// sees `seen` lines high (the window's client area in the monitor's
+/// pixels; 0 when not known, then taken as `buffer`). It is
+/// [`default_scale`] of the lines seen, or of the picture's where those are
+/// fewer, so a 4K swap chain shown in a 1440-line window is drawn at 150,
+/// not 200 (a 1080p picture stretched to a 4K window is drawn at 100, as
+/// before: the stretch already makes it larger). Raised where needed so
+/// that a font pixel is at least a pixel and a half on the screen, and
+/// never past 200.
+pub fn auto_scale(buffer: u32, seen: u32) -> u32 {
+    let buffer = buffer.max(1);
+    let seen = if seen == 0 { buffer } else { seen };
+    let by_lines = pixel_size(default_scale(buffer.min(seen)));
+    let least = (3 * buffer).div_ceil(2 * seen);
+    by_lines.max(least).min(pixel_size(200)) * 50
 }
 
 /// The font's pixels across at a scale: the font is drawn at whole
@@ -682,10 +710,19 @@ pub struct Figures {
     pub flash: Option<Level>,
 }
 
-/// The FPS level's width, in characters.
-const FPS_COLUMNS: u16 = 13;
-const SIMPLE_COLUMNS: u16 = 20;
+/// The widest the Simple level is laid out, in characters: an item whose
+/// label and value do not fit on one row this wide has its value on a row
+/// of its own under the label. 21 keeps "1% low 144 fps · 10 s" on one row.
+/// The panel is then narrowed to its widest row ([`fit`]).
+const SIMPLE_COLUMNS: u16 = 21;
+/// The same for Detailed and Custom.
 const DETAILED_COLUMNS: u16 = 32;
+/// The frame-time graph's width, where no row of text is wider.
+const GRAPH_COLUMNS: u16 = 20;
+/// The least digits the rate is drawn as wide as ("00 fps"), a lone digit
+/// at the right of them: the head changes width only when the rate gains
+/// or loses a digit past two.
+const RATE_DIGITS: u16 = 2;
 
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
     Span { column, text: text.into(), tone }
@@ -719,24 +756,21 @@ fn gb(bytes: u64) -> f64 {
 }
 
 /// The head row: the rate shown (frame generation's where it runs),
-/// large, in the colour of the title's own rate, "fps" after it, and the
-/// frame time at the right (`frame_time`).
+/// large (two columns a digit), in the colour of the title's own rate, at
+/// least [`RATE_DIGITS`] wide with a lone digit at the right of them, "fps"
+/// a column after it, and the frame time at the right (`frame_time`).
 fn head(columns: u16, f: &Figures, frame_time: bool) -> Row {
     let shown = f.generation.map(|g| g.1).or(f.fps);
-    let mut spans = Vec::new();
-    match shown {
+    let (text, tone, fps_tone) = match shown {
         Some(shown) => {
-            let text = rate(shown);
-            let after = text.chars().count() as u16 * 2 + 1;
             let tone = f.fps.map_or(Tone::Value, |fps| Tone::Rgb(fps_colour(fps, f.target)));
-            spans.push(span(0, text, tone));
-            spans.push(span(after, "fps", Tone::Rgb(LABEL)));
+            (rate(shown), tone, Tone::Rgb(LABEL))
         }
-        None => {
-            spans.push(span(0, "-", Tone::Dim));
-            spans.push(span(3, "fps", Tone::Dim));
-        }
-    }
+        None => ("-".to_owned(), Tone::Dim, Tone::Dim),
+    };
+    let digits = text.chars().count() as u16;
+    let wide = digits.max(RATE_DIGITS);
+    let mut spans = vec![span((wide - digits) * 2, text, tone), span(wide * 2 + 1, "fps", fps_tone)];
     if frame_time && let Some(ms) = f.frame_ms {
         spans.push(right(columns, format!("{ms:.1} ms"), Tone::Value));
     }
@@ -864,7 +898,7 @@ pub fn panel(level: Level, custom: Items, f: &Figures) -> Option<(Panel, Option<
         };
         item(&mut rows, columns, label(Item::Cost), value, Tone::Dim);
     }
-    Some((Panel { columns, rows }, graph))
+    Some((fit(rows, columns), graph))
 }
 
 /// The FPS level's panel: the rate shown, large, in the title's rate's
@@ -874,11 +908,60 @@ fn fps_panel(f: &Figures) -> Panel {
     if let Some(flash) = f.flash {
         rows.push(Row { band: Band::Title, spans: vec![span(0, flash.name(), Tone::Heading)] });
     }
-    rows.push(head(FPS_COLUMNS, f, false));
+    // Laid out on the widest grid; nothing in it is set at the right.
+    rows.push(head(DETAILED_COLUMNS, f, false));
     if let Some(base) = base(f) {
         rows.push(Row { band: Band::Plain, spans: vec![span(0, base, Tone::Rgb(GENERATED))] });
     }
-    Panel { columns: FPS_COLUMNS, rows }
+    fit(rows, DETAILED_COLUMNS)
+}
+
+/// A span's width in columns: a head row's first span's characters are
+/// twice the size, two columns each.
+fn span_columns(row: &Row, n: usize) -> u16 {
+    let big = if row.band == Band::Head && n == 0 { 2 } else { 1 };
+    row.spans[n].text.chars().count() as u16 * big
+}
+
+/// Of a row laid out `laid` columns wide, the span set at its right edge
+/// ([`right`]): the last span, ending at the edge, after another span or
+/// standing off the left edge. None where the row has none.
+fn right_span(row: &Row, laid: u16) -> Option<usize> {
+    let n = row.spans.len().checked_sub(1)?;
+    let at_edge = row.spans[n].column + span_columns(row, n) == laid;
+    (at_edge && (n > 0 || row.spans[n].column > 0)).then_some(n)
+}
+
+/// The columns a row needs: its spans from the left, then a column, then
+/// the span set at the right, if any; a graph's row [`GRAPH_COLUMNS`].
+fn row_needs(row: &Row, laid: u16) -> u16 {
+    if matches!(row.band, Band::Bars(_)) {
+        return GRAPH_COLUMNS;
+    }
+    let right = right_span(row, laid);
+    let left = (0..row.spans.len())
+        .filter(|&n| Some(n) != right)
+        .map(|n| row.spans[n].column + span_columns(row, n))
+        .max();
+    match (left, right) {
+        (Some(left), Some(n)) => left + 1 + span_columns(row, n),
+        (None, Some(n)) => span_columns(row, n),
+        (left, None) => left.unwrap_or(0),
+    }
+}
+
+/// The panel of `rows`, laid out `laid` columns wide, made as wide as its
+/// widest row needs ([`row_needs`]) and no wider: the spans set at the
+/// right edge move to the new edge, the rest stay. Text no row could fit
+/// on `laid` columns widens the panel instead of being cut.
+fn fit(mut rows: Vec<Row>, laid: u16) -> Panel {
+    let columns = rows.iter().map(|r| row_needs(r, laid)).max().unwrap_or(0).max(1);
+    for row in &mut rows {
+        if let Some(n) = right_span(row, laid) {
+            row.spans[n].column = columns - span_columns(row, n);
+        }
+    }
+    Panel { columns, rows }
 }
 
 // ---------------------------------------------------------------------
@@ -924,10 +1007,23 @@ pub struct Drawn {
 /// Draws `panel` with the font's pixels `k` across (graph row `graph`, if
 /// any, left clear for the strip), from nothing ([`Drawer::draw`]).
 pub fn draw(panel: &Panel, graph: Option<usize>, k: u32) -> Drawn {
+    draw_at_least(panel, graph, k, 0)
+}
+
+/// [`draw`], the picture `least` wide at least before scaling ([`width`]
+/// gives a panel's own), the space past its text at the right.
+pub fn draw_at_least(panel: &Panel, graph: Option<usize>, k: u32, least: u32) -> Drawn {
     let mut drawer = Drawer::default();
-    let drawn = drawer.draw(panel, graph, k);
+    let drawn = drawer.draw_at_least(panel, graph, k, least);
     drop(drawer);
     Arc::unwrap_or_clone(drawn)
+}
+
+/// A panel's own width before scaling (the font's pixels across at 2 are
+/// the same number of the picture's): its text's ink and the margin on
+/// either side.
+pub fn width(panel: &Panel) -> u32 {
+    super::frame(panel, &Look::hud(2, 0)).w
 }
 
 /// A glyph at one size, ready to lay: the runs of its pixels and of its
@@ -990,18 +1086,25 @@ pub(crate) struct Drawer {
     /// By character, the font's pixels across (`k`) and the glyph's size
     /// (1, or 2 for a head row's first span).
     glyphs: std::collections::HashMap<(char, u32, u32), Tile>,
-    last: Option<(Panel, Option<usize>, u32, Arc<Drawn>)>,
+    /// The last panel, its graph's row, the font's pixels across, where it
+    /// stood in its picture, and the picture.
+    last: Option<(Panel, Option<usize>, u32, super::Frame, Arc<Drawn>)>,
     /// Rows drawn by the last [`Drawer::draw`] (the rest were kept).
     pub(crate) rows_drawn: usize,
 }
 
 impl Drawer {
     /// [`draw`]: `panel` at `k`; where the last panel had the same rows
-    /// (bands) at the same size, only the rows whose text changed are drawn
-    /// anew over a copy of its picture.
+    /// (bands) at the same size and place, only the rows whose text changed
+    /// are drawn anew over a copy of its picture.
     pub(crate) fn draw(&mut self, panel: &Panel, graph: Option<usize>, k: u32) -> Arc<Drawn> {
+        self.draw_at_least(panel, graph, k, 0)
+    }
+
+    /// [`Drawer::draw`], `least` wide at least ([`draw_at_least`]).
+    pub(crate) fn draw_at_least(&mut self, panel: &Panel, graph: Option<usize>, k: u32, least: u32) -> Arc<Drawn> {
         let k = k.max(1);
-        let look = Look::hud(k);
+        let look = Look::hud(k, least);
         let supported = |band: &Band| match band {
             Band::Plain | Band::Head | Band::Title => true,
             Band::Bars(bars) => bars.is_empty(),
@@ -1010,20 +1113,21 @@ impl Drawer {
         if !panel.rows.iter().all(|r| supported(&r.band)) {
             self.last = None;
             self.rows_drawn = panel.rows.len();
-            return Arc::new(draw_plainly(panel, graph, k));
+            return Arc::new(draw_plainly_at_least(panel, graph, k, least));
         }
-        let (w, h) = super::size(panel, &look);
-        let (width, height) = (look.px(w).max(1), look.px(h).max(1));
+        let frame = super::frame(panel, &look);
+        let (width, height) = (look.px(frame.w).max(1), look.px(frame.h).max(1));
         let mut tops = Vec::with_capacity(panel.rows.len());
-        let mut y = super::top(panel, &look);
+        let mut y = frame.y;
         for row in &panel.rows {
             tops.push(y);
             y += super::row_height(&row.band, &look);
         }
         let Drawer { glyphs, last, rows_drawn } = self;
-        let kept = last.as_ref().filter(|(p, g, lk, d)| {
+        let kept = last.as_ref().filter(|(p, g, lk, lf, d)| {
             *lk == k
                 && *g == graph
+                && *lf == frame
                 && p.columns == panel.columns
                 && p.rows.len() == panel.rows.len()
                 && p.rows.iter().zip(&panel.rows).all(|(a, b)| a.band == b.band)
@@ -1031,7 +1135,7 @@ impl Drawer {
         });
         let ground = texel(GROUND, GROUND_ALPHA);
         let (mut image, kept_rows) = match kept {
-            Some((p, _, _, d)) => (d.image.clone(), Some(&p.rows)),
+            Some((p, _, _, _, d)) => (d.image.clone(), Some(&p.rows)),
             None => {
                 let mut image = Image::blank(width, height);
                 image.texels.fill(ground);
@@ -1101,7 +1205,7 @@ impl Drawer {
                     if c == ' ' {
                         continue;
                     }
-                    let left = look.margin + column * super::CELL_W + big;
+                    let left = frame.x + column * super::CELL_W + big;
                     let key = (c, k, big);
                     glyphs.entry(key).or_insert_with(|| Tile::new(c, (k * big) as usize, ring));
                     placed.push((look.px(left) as i32, look.px(at) as i32, key, colour));
@@ -1116,7 +1220,7 @@ impl Drawer {
         }
         let rect = graph.map(|index| {
             let rh = super::row_height(&panel.rows[index].band, &look);
-            let (x0, x1) = (look.px(look.margin), look.px(w - look.margin));
+            let (x0, x1) = (look.px(frame.left), look.px(frame.right));
             let (y0, y1) = (look.px(tops[index]), look.px(tops[index] + rh).min(height));
             (x0, y0, x1 - x0, y1 - y0)
         });
@@ -1124,7 +1228,7 @@ impl Drawer {
             fill(&mut image, x, y, x + w, y + h, 0);
         }
         let drawn = Arc::new(Drawn { image, graph: rect });
-        *last = Some((panel.clone(), graph, k, drawn.clone()));
+        *last = Some((panel.clone(), graph, k, frame, drawn.clone()));
         drawn
     }
 }
@@ -1133,20 +1237,25 @@ impl Drawer {
 /// module's raster at the overlay's look, every pixel made anew (what
 /// [`Drawer`] must draw; it draws a panel with rows it does not know so).
 pub(crate) fn draw_plainly(panel: &Panel, graph: Option<usize>, k: u32) -> Drawn {
-    let look = Look::hud(k);
+    draw_plainly_at_least(panel, graph, k, 0)
+}
+
+/// [`draw_plainly`], `least` wide at least ([`draw_at_least`]).
+pub(crate) fn draw_plainly_at_least(panel: &Panel, graph: Option<usize>, k: u32, least: u32) -> Drawn {
+    let look = Look::hud(k, least);
     let picture = super::raster(panel, look);
     let mut image = Image::blank(picture.width, picture.height);
     for (i, (&c, &a)) in picture.pixels.iter().zip(&picture.alpha).enumerate() {
         image.texels[i] = texel(c, a);
     }
     let rect = graph.map(|index| {
-        let mut y = super::top(panel, &look);
+        let frame = super::frame(panel, &look);
+        let mut y = frame.y;
         for row in &panel.rows[..index] {
             y += super::row_height(&row.band, &look);
         }
         let h = super::row_height(&panel.rows[index].band, &look);
-        let (w, _) = super::size(panel, &look);
-        let (x0, x1) = (look.px(look.margin), look.px(w - look.margin));
+        let (x0, x1) = (look.px(frame.left), look.px(frame.right));
         let (y0, y1) = (look.px(y), look.px(y + h).min(picture.height));
         (x0, y0, x1 - x0, y1 - y0)
     });
@@ -1280,7 +1389,7 @@ fn config() -> &'static Config {
         tracing::info!(
             level = start.level.name(),
             corner = ?corner,
-            scale = scale.map_or("by the output".to_owned(), |s| s.to_string()),
+            scale = scale.map_or("auto: by the lines seen".to_owned(), |s| s.to_string()),
             "performance overlay: settings"
         );
         Config { start, corner, scale, keys }
@@ -1572,11 +1681,34 @@ pub(crate) fn note_output(width: u32, height: u32) {
     OUTPUT.store(u64::from(width) << 32 | u64::from(height), Ordering::Relaxed);
 }
 
-/// The font's pixels across for the output now.
+/// The font's pixels across for the output now. `auto` reads the height
+/// the picture is shown at: the window's client area in its monitor's
+/// pixels (`crate::host::shown_dpi`), which is what the player sees when
+/// Windows shrinks or stretches the swap chain into the window.
 fn pixels_across() -> u32 {
     let height = (OUTPUT.load(Ordering::Relaxed) & 0xFFFF_FFFF) as u32;
     let height = if height == 0 { 1080 } else { height };
-    pixel_size(config().scale.unwrap_or_else(|| default_scale(height)))
+    if let Some(scale) = config().scale {
+        return pixel_size(scale);
+    }
+    let seen = crate::host::shown_dpi().map_or(0, |(_, client_height)| client_height);
+    let scale = auto_scale(height, seen);
+    note_auto(height, seen, scale);
+    pixel_size(scale)
+}
+
+/// The last auto size said in the log, packed (picture's lines, lines
+/// seen, scale).
+static AUTO_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// Says the auto size once each time it, or what it was picked from,
+/// changes.
+fn note_auto(height: u32, seen: u32, scale: u32) {
+    let packed = u64::from(height) << 40 | u64::from(seen & 0xF_FFFF) << 16 | u64::from(scale);
+    if AUTO_SAID.swap(packed, Ordering::Relaxed) != packed {
+        let seen = if seen == 0 { "not known".to_owned() } else { seen.to_string() };
+        tracing::info!(picture_lines = height, lines_seen = %seen, scale, "performance overlay: auto size");
+    }
 }
 
 /// The panel's corner and its inset in pixels, for the pass.
@@ -1633,11 +1765,52 @@ fn run() {
     }
 }
 
+/// How long a narrower panel must have fitted, at every refresh, before
+/// the panel is drawn narrower.
+pub const NARROWER_AFTER: Duration = Duration::from_secs(2);
+
+/// The panel's width, held so that a figure that comes and goes across a
+/// digit (a rate about 100) does not change it at every refresh: wider at
+/// once, narrower only once the narrower width has fitted for
+/// [`NARROWER_AFTER`] in a row. Another level starts anew.
+#[derive(Debug, Default)]
+pub struct Steady {
+    level: Option<Level>,
+    /// The widths of the refreshes before scaling, each with when it began
+    /// (the refresh before had another), oldest first: a width goes once
+    /// the one after it began [`NARROWER_AFTER`] ago.
+    seen: VecDeque<(Instant, u32)>,
+}
+
+impl Steady {
+    /// The width to draw at `now` a panel of `level` whose own width is
+    /// `own`: the widest of the widths not yet gone, `own` among them.
+    pub fn width(&mut self, level: Level, own: u32, now: Instant) -> u32 {
+        if self.level != Some(level) {
+            self.seen.clear();
+            self.level = Some(level);
+        }
+        if self.seen.back().is_none_or(|&(_, w)| w != own) {
+            self.seen.push_back((now, own));
+        }
+        while self.seen.len() > 1 && now.saturating_duration_since(self.seen[1].0) >= NARROWER_AFTER {
+            self.seen.pop_front();
+        }
+        self.seen.iter().map(|&(_, w)| w).max().unwrap_or(own)
+    }
+
+    /// Forgets the widths seen (the overlay on again after Off).
+    pub fn forget(&mut self) {
+        self.seen.clear();
+    }
+}
+
 /// What the overlay's thread keeps from one panel to the next.
 #[derive(Default)]
 struct Maker {
     number: u64,
     drawer: Drawer,
+    steady: Steady,
     shaders: ShaderLine,
     /// Pipelines made so far, by when (the last second's), for their rate.
     made: VecDeque<(Instant, u64)>,
@@ -1674,7 +1847,8 @@ impl Maker {
             return;
         };
         let k = pixels_across();
-        let drawn = self.drawer.draw(&panel, graph, k);
+        let least = self.steady.width(level, width(&panel), now);
+        let drawn = self.drawer.draw_at_least(&panel, graph, k, least);
         self.number += 1;
         *lock(&BODY) = Some(Arc::new(Body { number: self.number, drawn, k }));
     }
@@ -1793,6 +1967,7 @@ impl Maker {
             self.made.clear();
             self.presents.clear();
             self.cost.clear();
+            self.steady.forget();
         }
     }
 }
