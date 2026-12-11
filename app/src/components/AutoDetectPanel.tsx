@@ -12,6 +12,7 @@ import {
   defaultTicks,
   reconcileTicks,
   toggleTick,
+  vrrChangesTarget,
   type ApplyResult,
   type SheetRow,
 } from '../contracts/setupSheet';
@@ -35,6 +36,8 @@ export interface SetupSheetViewProps {
   ticked: readonly LaunchSettingId[];
   bias: AutoDetectBias;
   vrr: VrrAnswer;
+  /** The display answer changes the FPS target (false on the safe fallback). Default true. */
+  vrrMatters?: boolean;
   notWired: readonly string[];
   onToggle: (id: LaunchSettingId) => void;
   onBias: (bias: AutoDetectBias) => void;
@@ -122,7 +125,7 @@ export function SetupSheetView(p: SetupSheetViewProps) {
                   </td>
                   <td style={{ fontWeight: 600 }}>
                     {row.recommended}
-                    {row.id === 'target-fps' && !row.same && p.vrr === 'unsure' && (
+                    {row.id === 'target-fps' && !row.same && p.vrr === 'unsure' && p.vrrMatters !== false && (
                       <div style={{ fontSize: 12, fontWeight: 400, color: 'var(--kd-text-mid)', marginTop: 2 }}>
                         Answer the G-SYNC or FreeSync question first
                       </div>
@@ -237,19 +240,29 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     seenTouched.current = props.touched;
   }, [rows, phase]);
 
+  const vrrMatters = useMemo(() => vrrChangesTarget(probe, bias), [probe, bias]);
+
+  // One detect at a time: the banner's Review can arrive while a detect is running.
+  const detecting = useRef(false);
   const detect = async () => {
-    setPhase('detecting');
-    setResultLine(null);
-    const found = await props.detectProbe();
-    setProbe(found);
-    props.onDetected(found);
-    const next = recommendForHost(found, { bias, vrr });
-    setTicked(
-      defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
-        vrrAnswered: vrr !== 'unsure',
-      })
-    );
-    setPhase('sheet');
+    if (detecting.current) return;
+    detecting.current = true;
+    try {
+      setPhase('detecting');
+      setResultLine(null);
+      const found = await props.detectProbe();
+      setProbe(found);
+      props.onDetected(found);
+      const next = recommendForHost(found, { bias, vrr });
+      setTicked(
+        defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
+          vrrAnswered: vrr !== 'unsure' || !vrrChangesTarget(found, bias),
+        })
+      );
+      setPhase('sheet');
+    } finally {
+      detecting.current = false;
+    }
   };
 
   // A Detect key elsewhere (Compact Play, the hardware-change banner) sets autoStart; the
@@ -265,7 +278,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     const next = recommendForHost(probe, { bias: nextBias, vrr: nextVrr });
     setTicked(
       defaultTicks(buildSetupSheet(props.current, next, props.touched, props.vendor), {
-        vrrAnswered: nextVrr !== 'unsure',
+        vrrAnswered: nextVrr !== 'unsure' || !vrrChangesTarget(probe, nextBias),
       })
     );
   };
@@ -295,6 +308,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
               ticked={ticked}
               bias={bias}
               vrr={vrr}
+              vrrMatters={vrrMatters}
               notWired={rec.notWired}
               onToggle={(id) => setTicked((t) => toggleTick(rows, t, id))}
               onBias={(b) => reaim(b, vrr)}

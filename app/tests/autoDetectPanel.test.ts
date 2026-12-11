@@ -114,6 +114,8 @@ describe('the setup sheet', () => {
     const rows = buildSetupSheet(current, rec, []);
     expect(rowHtml(view({ rows, vrr: 'unsure' }), 'Target FPS')).toContain('Answer the G-SYNC or FreeSync question first');
     expect(rowHtml(view({ rows, vrr: 'yes' }), 'Target FPS')).not.toContain('question first');
+    // On a GPU where the answer changes nothing, the hint stays away.
+    expect(rowHtml(view({ rows, vrr: 'unsure', vrrMatters: false }), 'Target FPS')).not.toContain('question first');
   });
 
   it('a value the detected card cannot run shows why, ticked and locked', () => {
