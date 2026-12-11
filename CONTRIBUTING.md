@@ -35,6 +35,8 @@ Before opening a pull request, please verify:
 4. **Privacy hygiene:** `node tools/privacy-check.mjs` reports `0` violations.
 5. **Measured claims:** Performance or frame-pacing improvements include before/after numbers and hardware specs (GPU, VRAM, RAM, OS build).
 
+Reviewers also apply the judgement calls in [REVIEW.md](REVIEW.md) (real actions, wired settings, measured claims, contract fixtures, clean-room content).
+
 ## Commit Style
 
 Keep commit titles short, clear, and scoped by subsystem:
