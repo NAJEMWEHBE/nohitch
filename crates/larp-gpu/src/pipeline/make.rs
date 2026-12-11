@@ -322,17 +322,51 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::created::note_quad(&base.key);
     }
     if p.made.get().is_none() {
+        let stood = Instant::now();
         start(p, REQUESTED);
-        if waits_for_all() {
+        let waited = if waits_for_all() {
             wait_for(p, frame);
+            true
         } else {
-            wait(p, frame);
+            let mut waited = wait(p, frame);
             if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
-                wait_lasting(p, frame);
+                waited |= wait_lasting(p, frame);
             }
-        }
+            waited
+        };
+        note_stood(waited, stood.elapsed().as_micros() as u64, p.made.get().is_none());
     }
     p.made.get()?.as_ref()
+}
+
+/// Since the frame line last took them ([`title_stood`]), in every build:
+/// draws and dispatches that waited for their pipeline ([`ready`]: it was
+/// not made when they asked, and the frame's budget or the waits past it
+/// had time left), the microseconds they waited, the pipelines the asking
+/// threads made themselves ([`make_here`]), and the draws and dispatches
+/// dropped with their pipeline not made (after a wait or with no time
+/// left to wait). A stall's report notes a making or a wait only while it
+/// lasts: a title thread that made one pipeline after another from its
+/// blob stood "between submissions" for seconds with nothing noted at the
+/// moment the report looked.
+static STOOD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A draw or dispatch whose pipeline was not made when it asked: it
+/// `waited` (for `us` microseconds) or not, and is dropped if the
+/// pipeline is still `unmade` ([`STOOD`]).
+fn note_stood(waited: bool, us: u64, unmade: bool) {
+    if waited {
+        STOOD[0].fetch_add(1, Ordering::Relaxed);
+        STOOD[1].fetch_add(us, Ordering::Relaxed);
+    }
+    if unmade {
+        STOOD[3].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// [`STOOD`], taken.
+pub(crate) fn title_stood() -> [u64; 4] {
+    std::array::from_fn(|i| STOOD[i].swap(0, Ordering::Relaxed))
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -666,6 +700,7 @@ fn make_here(p: &Pending) {
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
+    STOOD[2].fetch_add(1, Ordering::Relaxed);
     finished();
 }
 
@@ -691,8 +726,8 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// ([`LASTING_BANK`]), so no frame is held anywhere near the title's watchdog (about 30 s
 /// without its main thread advancing, `larp-loader` `hooks`). A compute
 /// pipeline is waited for, not made here: one can take a driver many
-/// seconds, and a wait can end.
-fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+/// seconds, and a wait can end. False: nothing was left to wait.
+fn wait_lasting(p: &Arc<Pending>, frame: u64) -> bool {
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
@@ -723,7 +758,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         left
     };
     if left.is_zero() {
-        return;
+        return false;
     }
     let started = Instant::now();
     if !p.computes() && claim(p) {
@@ -754,6 +789,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     });
     KEPT[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
     KEPT_MS.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    true
 }
 
 /// Waits past the frames' budgets ([`wait_lasting`]) that ended with the
@@ -1032,8 +1068,9 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// of the title's five recording threads began its first wait of a frame
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
-/// "2504 ms waiting for pipelines" in each such frame).
-fn wait(p: &Pending, frame: u64) {
+/// "2504 ms waiting for pipelines" in each such frame). False: the budget
+/// was spent, and nothing was waited for.
+fn wait(p: &Pending, frame: u64) -> bool {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1048,7 +1085,7 @@ fn wait(p: &Pending, frame: u64) {
         left
     };
     if left.is_zero() {
-        return;
+        return false;
     }
     let started = Instant::now();
     // (A graphics pipeline takes a driver well under the budget mostly;
@@ -1071,6 +1108,7 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    true
 }
 
 /// Where a pipeline stands with the makers.
@@ -1473,6 +1511,20 @@ fn say_drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The frame line counts a draw that waited for its pipeline as a
+    /// wait, and one dropped with its pipeline not made apart: a draw
+    /// dropped with no time left to wait is no wait.
+    #[test]
+    fn only_real_waits_are_counted_as_waits_and_drops_apart() {
+        let _ = title_stood();
+        note_stood(true, 700, false);
+        note_stood(true, 300, true);
+        note_stood(false, 50, true);
+        // (No other test asks for a pipeline: [`ready`] needs the host.)
+        assert_eq!(title_stood(), [2, 1000, 0, 2]);
+        assert_eq!(title_stood(), [0; 4]);
+    }
 
     #[test]
     fn telemetry_compile_slots_are_zero_without_workers() {
