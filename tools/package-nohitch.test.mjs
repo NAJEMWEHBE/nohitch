@@ -10,6 +10,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(__dirname, 'package-nohitch.ps1');
 const IS_WINDOWS = process.platform === 'win32';
 
+// Strip PSModulePath before spawning Windows PowerShell 5.1 so a parent pwsh
+// (PowerShell 7+) environment cannot shadow 5.1 built-in modules.
+function cleanPs51Env() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === 'psmodulepath') {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
 // Runs the packager's own `$versionPattern = ...` line in Windows PowerShell 5.1 and
 // returns, per installer name, whether it is accepted for that -Version.
 function versionMatches(version, names) {
@@ -33,7 +45,7 @@ function versionMatches(version, names) {
     const r = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', probe],
-      { encoding: 'utf8', windowsHide: true, cwd: dir }
+      { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
     );
     if (r.error) throw r.error;
     assert.equal(r.status, 0, r.stderr);
@@ -117,7 +129,7 @@ test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the 
           '-ShaderReplaceDir',
           shadersDir,
         ],
-        { encoding: 'utf8', windowsHide: true, cwd: dir }
+        { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
       );
 
     const ok = runPkg(outDir);
@@ -144,7 +156,7 @@ test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the 
     const inspected = spawnSync(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', inspectScript],
-      { encoding: 'utf8', windowsHide: true, cwd: dir }
+      { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
     );
     assert.equal(inspected.status, 0, inspected.stderr);
     const parsed = JSON.parse(inspected.stdout.trim());
