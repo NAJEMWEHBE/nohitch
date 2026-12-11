@@ -756,6 +756,13 @@ export function toDeckProfile(input) {
   if (isLegacyProfile(input)) {
     return { format: "legacy", ...legacyToDeckProfile(input) };
   }
+  // The tag is dropped below, so an unsupported one must be refused first;
+  // otherwise apply would write a profile that validate rejects.
+  if ("schema" in input && input.schema !== TUNING_PROFILE_SCHEMA_VERSION) {
+    throw new TypeError(
+      `schema, when present, must be "${TUNING_PROFILE_SCHEMA_VERSION}" (got ${JSON.stringify(input.schema)})`
+    );
+  }
   const profile = {};
   for (const field of DECK_PROFILE_FIELDS) {
     if (field in input) profile[field] = cloneJson(input[field]);
@@ -998,8 +1005,13 @@ export function applyProfileAtomic(stateDir, profile) {
     previousPath: previous ? previousPath : null,
     applied,
     previous,
-    diff: previous ? diffProfiles(previous, applied) : [],
+    diff: diffIfObjects(previous, applied),
   };
+}
+
+/** A field diff when both sides are objects; an unknown stored value (such as []) has none. */
+function diffIfObjects(before, after) {
+  return isPlainObject(before) && isPlainObject(after) ? diffProfiles(before, after) : [];
 }
 
 export function revertProfileAtomic(stateDir) {
@@ -1021,7 +1033,7 @@ export function revertProfileAtomic(stateDir) {
     activePath,
     restored,
     revertedFrom,
-    diff: revertedFrom ? diffProfiles(revertedFrom, restored) : [],
+    diff: diffIfObjects(revertedFrom, restored),
   };
 }
 
@@ -1057,7 +1069,9 @@ export function parseCliArgs(argv) {
   const readVal = (i, token, name) => {
     if (token.startsWith(`${name}=`)) return { val: token.slice(name.length + 1), next: i };
     const val = argv[i + 1];
-    if (!val) throw new Error(`Missing value for ${name}`);
+    // Another option is a missing value, never a directory named "--json";
+    // `${name}=--odd` above still takes any value.
+    if (!val || val.startsWith("--") || val === "-h") throw new Error(`Missing value for ${name}`);
     return { val, next: i + 1 };
   };
 
