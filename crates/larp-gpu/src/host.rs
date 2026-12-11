@@ -332,6 +332,100 @@ fn copy_runs_any(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     runs
 }
 
+/// Parses `LARP_HEAP_COPY_QUEUE`: only `"1"` forces the dedicated copy queue.
+fn parse_heap_copy_queue(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+/// `LARP_HEAP_COPY_QUEUE=1`: restores the legacy dedicated copy-queue path for
+/// fed-heap and small buffer uploads (for A/B comparison).
+fn heap_copy_queue_forced() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let on = parse_heap_copy_queue(std::env::var_os("LARP_HEAP_COPY_QUEUE").as_deref());
+        if on {
+            tracing::info!("buffer uploads: dedicated copy queue forced (LARP_HEAP_COPY_QUEUE=1)");
+        }
+        on
+    })
+}
+
+/// Where buffer uploads (`heapfeed` and non-readback `small_send` copies) run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferCopyRoute {
+    /// Record into a direct list with an enhanced global barrier and prepend
+    /// directly to `lists` in the submission's `ExecuteCommandLists` batch.
+    InlineBatch,
+    /// Record into a direct list with an enhanced global barrier and submit on
+    /// `GRAPHICS` right before `sends_signal` (eliminates the copy-queue wait
+    /// on `GRAPHICS` while letting async `COMPUTE` wait only for the copies).
+    InlineBeforeSends,
+    /// Send to the dedicated copy queue (`Host::copy_send`), with
+    /// `behind_copies` inserting a cross-queue fence wait before `lists`.
+    CopyQueue,
+}
+
+/// Decides how buffer uploads are routed for a submission.
+fn route_buffer_copies(
+    copy_queue_forced: bool,
+    queue: usize,
+    late: bool,
+    compute_ever_used: bool,
+) -> BufferCopyRoute {
+    if copy_queue_forced || queue != crate::queues::GRAPHICS {
+        BufferCopyRoute::CopyQueue
+    } else if late && !compute_ever_used {
+        BufferCopyRoute::InlineBatch
+    } else {
+        BufferCopyRoute::InlineBeforeSends
+    }
+}
+
+/// Where `Host::object_send`'s closed command list is submitted after being
+/// recorded at submission start (before `layouts_submitted` updates layouts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectSendRoute {
+    /// Prepend directly to `lists` in the submission's `ExecuteCommandLists`.
+    BatchIntoLists,
+    /// Submit on `GRAPHICS` right before `sends_signal` (after CPU submission
+    /// preparation), eliminating the GPU idle gap while preserving `sends_at`
+    /// ordering for compute and `firsts` slices for synchronous `timing()`.
+    SubmitBeforeSends,
+}
+
+/// Decides how `Host::object_send`'s closed command list is submitted.
+fn route_object_send(queue: usize, late: bool, compute_ever_used: bool) -> ObjectSendRoute {
+    if queue == crate::queues::GRAPHICS && late && !compute_ever_used {
+        ObjectSendRoute::BatchIntoLists
+    } else {
+        ObjectSendRoute::SubmitBeforeSends
+    }
+}
+
+/// Prepends `prefix` command lists to the front of `lists` and shifts every
+/// split offset in `ends` and `firsts` by `prefix.len()`.
+fn prepend_lists<T>(prefix: Vec<T>, lists: &mut Vec<T>, ends: &mut [usize], firsts: &mut [usize]) {
+    let shift = prefix.len();
+    if shift == 0 {
+        return;
+    }
+    lists.splice(0..0, prefix);
+    for end in ends.iter_mut() {
+        *end += shift;
+    }
+    for first in firsts.iter_mut() {
+        *first += shift;
+    }
+}
+
+/// A closed `Host::object_send` command list waiting to be batched into `lists`
+/// or submitted right before `sends_signal`.
+struct PendingObjectSend {
+    cmd: ID3D12CommandList,
+    raw: usize,
+    texture_keys: Vec<usize>,
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -6383,7 +6477,11 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64) {
+    ///
+    /// When `inline` is `Some`, non-readback uploads append to `inline` to be
+    /// recorded into one direct copy list on the graphics queue alongside the
+    /// fed heap's copies; otherwise they go to the dedicated copy queue.
+    fn small_send(&self, number: u64, inline: Option<&mut Vec<CopyUp>>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -6402,7 +6500,12 @@ impl Host {
                     len: send.len,
                 })
                 .collect();
-            self.copy_send(number, &copies);
+            match inline {
+                Some(out) => out.extend(copies),
+                None => {
+                    self.copy_send(number, &copies);
+                }
+            }
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -6455,6 +6558,63 @@ impl Host {
             held.push(send.copy);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Records `copies` (fed heap and non-readback small buffer uploads) into a
+    /// single closed direct command list for the graphics queue, preserving
+    /// overlapping copy order via [`copy_runs`] with enhanced global barriers
+    /// (`INLINE_COPY_BETWEEN` between overlapping runs and `INLINE_COPY_AFTER`
+    /// at the end so all subsequent GPU work sees the copied bytes).
+    fn record_inline_copies(
+        &self,
+        number: u64,
+        copies: &[CopyUp],
+        batch_into_lists: bool,
+        queue: usize,
+    ) -> Option<(usize, ID3D12CommandList)> {
+        let _zone = larp_tracy::zone!("record_inline_copies");
+        if copies.is_empty() {
+            return None;
+        }
+        let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
+        let runs = copy_runs(&places);
+        if runs.is_empty() {
+            return None;
+        }
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for inline fed heap and buffer copies"));
+        };
+        crate::cardzones::layer(&list, !batch_into_lists, "layer: fed heap and buffer copies");
+        // SAFETY: the list's last submission finished; buffers are kept alive by
+        // staging arenas (`taken(_, number)`) or `retire` until `number` finishes.
+        let closed: windows::core::Result<ID3D12CommandList> = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
+                for (run_idx, run) in runs.iter().enumerate() {
+                    if run_idx > 0 {
+                        crate::barriers::global_on(&list, &[crate::barriers::INLINE_COPY_BETWEEN])?;
+                    }
+                    for copy in run.iter().map(|&i| &copies[i]) {
+                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    }
+                }
+                crate::barriers::global_on(&list, &[crate::barriers::INLINE_COPY_AFTER])?;
+                if batch_into_lists {
+                    crate::cardzones::layer_close(&list);
+                    crate::cardzones::layer_front(&list, queue);
+                } else {
+                    crate::cardzones::layer_close_deferred(&list);
+                }
+                crate::submitzones::host(|| list.Close())?;
+                list.cast()
+            })()
+        };
+        let cmd = match closed {
+            Ok(cmd) => cmd,
+            Err(e) => fail(format_args!("inline fed heap and buffer copies could not be recorded ({e})")),
+        };
+        let raw = list.as_raw() as usize;
+        keep_small(number, (lease, list), Vec::new());
+        Some((raw, cmd))
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
@@ -6909,27 +7069,30 @@ impl Host {
         }
     }
 
-    /// Ahead of submission `number`'s lists: the uploads of
-    /// `crate::texevents` into title texture objects' host copies (the
-    /// video planes). One list takes each texture from the layouts the
-    /// lists submitted so far left it in to the copy destination layout
-    /// where those do not hold a copy's write (`crate::barriers::bracket`),
-    /// copies every upload in event order, and takes it back.
-    fn object_send(&self, number: u64) {
+    /// Ahead of submission `number`'s lists: records and closes the uploads of
+    /// `crate::texevents` into title texture objects' host copies (the video
+    /// planes). Called at submission start so [`crate::barriers::bracket`] reads
+    /// each texture's pre-submission layouts before `layouts_submitted` updates
+    /// them; submission of the closed list is deferred until `send_groups` (when
+    /// batched into `lists`) or right before `sends_signal`, eliminating the CPU
+    /// preparation gap on the graphics queue.
+    fn object_send(&self, number: u64, route: ObjectSendRoute, queue: usize) -> Option<PendingObjectSend> {
         let _zone = larp_tracy::zone!("object_send");
         let uploads = crate::texevents::take_objects();
         if uploads.is_empty() {
-            return;
+            return None;
         }
-        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
+        let mut texture_keys = Vec::with_capacity(uploads.len());
         let mut to_copy = Vec::new();
         let mut back = Vec::new();
         for u in &uploads {
-            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
+            let key = std::sync::Arc::as_ptr(&u.host) as usize;
+            if !seen.insert(key) {
                 continue;
             }
+            texture_keys.push(key);
             let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
             to_copy.extend(there);
             back.extend(from);
@@ -6937,12 +7100,13 @@ impl Host {
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
-        crate::cardzones::layer(&list, true, "layer: uploads into texture objects");
+        let batch_into_lists = route == ObjectSendRoute::BatchIntoLists;
+        crate::cardzones::layer(&list, !batch_into_lists, "layer: uploads into texture objects");
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
+        let closed: windows::core::Result<ID3D12CommandList> = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
@@ -6960,25 +7124,28 @@ impl Host {
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
+                if batch_into_lists {
+                    crate::cardzones::layer_close(&list);
+                    crate::cardzones::layer_front(&list, queue);
+                } else {
+                    crate::cardzones::layer_close_deferred(&list);
+                }
+                crate::submitzones::host(|| list.Close())?;
+                list.cast()
             })()
         };
-        if let Err(e) = sent {
-            fail(format_args!("the texture events' uploads into texture objects could not be sent ({e})"));
-        }
+        let cmd = match closed {
+            Ok(cmd) => cmd,
+            Err(e) => fail(format_args!("the texture events' uploads into texture objects could not be recorded ({e})")),
+        };
+        let raw = list.as_raw() as usize;
         keep_small(number, (lease, list), Vec::new());
-        self.card_sent(crate::queues::GRAPHICS);
         // Until this submission has finished (it is counted started).
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
         }
+        Some(PendingObjectSend { cmd, raw, texture_keys })
     }
 
     /// Lists of ours just went to host queue `queue`: the clock's signal
@@ -8957,9 +9124,12 @@ impl Host {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
         // Uploads into title texture objects at the title's events
-        // (`crate::texevents`, the video planes): on the queue ahead of
-        // every list of this submission.
-        self.object_send(this_submission);
+        // (`crate::texevents`, the video planes): recorded here so layout
+        // bracketing sees pre-submission layouts, then submitted with the
+        // submission's lists or right before `sends_signal`.
+        let compute_ever_used = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0;
+        let object_route = route_object_send(queue, late, compute_ever_used);
+        let pending_objects = self.object_send(this_submission, object_route, queue);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -9179,17 +9349,23 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        // Route buffer uploads (taken buffers, buffer objects, fed heap) inline
+        // on the graphics queue by default, or to the copy queue on compute /
+        // when `LARP_HEAP_COPY_QUEUE=1`.
+        let copy_route = route_buffer_copies(heap_copy_queue_forced(), queue, late, compute_ever_used);
+        let mut inline_copies: Vec<CopyUp> = Vec::new();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
-            self.small_send(this_submission);
+            let inline = (copy_route != BufferCopyRoute::CopyQueue).then_some(&mut inline_copies);
+            self.small_send(this_submission, inline);
         }
         // The fed heap's copies (`crate::heapfeed`), whichever threads
-        // queued them: to the copy queue, and this submission's lists behind
-        // them where they are sent ([`Host::behind_copies`]).
+        // queued them: coalesced and packed into minimal contiguous copies.
         if crate::heapfeed::queued() {
-            crate::heapfeed::send(self, this_submission);
+            let inline = (copy_route != BufferCopyRoute::CopyQueue).then_some(&mut inline_copies);
+            crate::heapfeed::send(self, this_submission, inline);
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
@@ -9199,6 +9375,48 @@ impl Host {
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
+        }
+        let batch_copies = copy_route == BufferCopyRoute::InlineBatch;
+        let inline_copy_list = if !inline_copies.is_empty() {
+            self.record_inline_copies(this_submission, &inline_copies, batch_copies, queue)
+        } else {
+            None
+        };
+        let mut batch_prefix: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
+        let mut ahead_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2);
+        let mut ahead_raws: Vec<usize> = Vec::with_capacity(2);
+        if let Some(pending) = pending_objects {
+            if object_route == ObjectSendRoute::BatchIntoLists {
+                batch_prefix.push(Some(pending.cmd));
+            } else {
+                self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| {
+                    pending.texture_keys.iter().any(|k| t.textures.contains_key(k))
+                });
+                ahead_raws.push(pending.raw);
+                ahead_lists.push(Some(pending.cmd));
+            }
+        }
+        if let Some((raw, cmd)) = inline_copy_list {
+            if batch_copies {
+                batch_prefix.push(Some(cmd));
+            } else {
+                self.sends_made.store(true, Ordering::Relaxed);
+                ahead_raws.push(raw);
+                ahead_lists.push(Some(cmd));
+            }
+        }
+        if !ahead_lists.is_empty() {
+            crate::cardzones::layers_sending(&ahead_raws, self);
+            // SAFETY: closed command lists of ours on our graphics queue; their
+            // allocators and resources are held until `this_submission` finishes.
+            crate::submitzones::host(|| unsafe {
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&ahead_lists);
+            });
+            self.card_sent(crate::queues::GRAPHICS);
+        }
+        let batched_sends = !batch_prefix.is_empty();
+        if batched_sends {
+            prepend_lists(batch_prefix, &mut lists, &mut ends, &mut firsts);
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
@@ -9246,6 +9464,12 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if batched_sends {
+                // Ensure any subsequent compute submission waits behind our
+                // batched graphics sends even if compute had not been used yet.
+                let first_mark = marks.first().copied().unwrap_or(fence);
+                self.sends_at.fetch_max(first_mark, Ordering::Release);
+            }
             let SentRanges { back, closed, backs, writes } = sent_ranges(runs, &groups_of, &marks, fence);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -14903,5 +15127,73 @@ mod per_draw_tests {
         assert_eq!(take(SCRATCH_FIRST - 1024 - 48, LIST_ALIGN), (0, 1024));
         assert_eq!(take(40, SCRATCH_ALIGN), (1, 0));
         assert_eq!(chunks.iter().map(|c| c.1).collect::<Vec<_>>(), [SCRATCH_FIRST, SCRATCH_CHUNK]);
+    }
+
+    #[test]
+    fn buffer_copy_routing_respects_env_override_queue_and_compute_state() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        use std::ffi::OsStr;
+
+        // Env parser: only "1" forces the legacy copy-queue path.
+        assert!(!parse_heap_copy_queue(None));
+        assert!(!parse_heap_copy_queue(Some(OsStr::new(""))));
+        assert!(!parse_heap_copy_queue(Some(OsStr::new("0"))));
+        assert!(parse_heap_copy_queue(Some(OsStr::new("1"))));
+
+        // Default (not forced) on GRAPHICS:
+        // - late + no compute ever used => InlineBatch (prepended directly into lists)
+        assert_eq!(route_buffer_copies(false, GRAPHICS, true, false), BufferCopyRoute::InlineBatch);
+        // - late + compute used => InlineBeforeSends (still inline on GRAPHICS, zero copy-queue wait!)
+        assert_eq!(route_buffer_copies(false, GRAPHICS, true, true), BufferCopyRoute::InlineBeforeSends);
+        // - sync (!late) => InlineBeforeSends (preserves timing() firsts slices)
+        assert_eq!(route_buffer_copies(false, GRAPHICS, false, false), BufferCopyRoute::InlineBeforeSends);
+        assert_eq!(route_buffer_copies(false, GRAPHICS, false, true), BufferCopyRoute::InlineBeforeSends);
+
+        // COMPUTE queue always uses CopyQueue so compute does not stall on GRAPHICS.
+        assert_eq!(route_buffer_copies(false, COMPUTE, true, false), BufferCopyRoute::CopyQueue);
+        assert_eq!(route_buffer_copies(false, COMPUTE, true, true), BufferCopyRoute::CopyQueue);
+
+        // LARP_HEAP_COPY_QUEUE=1 always forces CopyQueue on every queue.
+        assert_eq!(route_buffer_copies(true, GRAPHICS, true, false), BufferCopyRoute::CopyQueue);
+        assert_eq!(route_buffer_copies(true, GRAPHICS, true, true), BufferCopyRoute::CopyQueue);
+        assert_eq!(route_buffer_copies(true, GRAPHICS, false, false), BufferCopyRoute::CopyQueue);
+        assert_eq!(route_buffer_copies(true, COMPUTE, true, true), BufferCopyRoute::CopyQueue);
+    }
+
+    #[test]
+    fn object_send_routing_batches_into_lists_when_graphics_late_without_compute() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+
+        assert_eq!(route_object_send(GRAPHICS, true, false), ObjectSendRoute::BatchIntoLists);
+        assert_eq!(route_object_send(GRAPHICS, true, true), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(GRAPHICS, false, false), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(COMPUTE, true, false), ObjectSendRoute::SubmitBeforeSends);
+        assert_eq!(route_object_send(COMPUTE, true, true), ObjectSendRoute::SubmitBeforeSends);
+    }
+
+    #[test]
+    fn prepend_lists_shifts_ends_and_firsts_by_prefix_len() {
+        // Empty prefix is a no-op.
+        let mut lists = vec!["title0", "title1"];
+        let mut ends = vec![1, 2];
+        let mut firsts = vec![0, 1];
+        prepend_lists(Vec::new(), &mut lists, &mut ends, &mut firsts);
+        assert_eq!(lists, vec!["title0", "title1"]);
+        assert_eq!(ends, vec![1, 2]);
+        assert_eq!(firsts, vec![0, 1]);
+
+        // Prepending [objects, inline_copies] shifts all ends and firsts by +2.
+        let mut lists = vec!["prelude0", "title0", "title1", "copyback"];
+        let mut ends = vec![2, 4];
+        let mut firsts = vec![0, 2];
+        prepend_lists(vec!["objects", "inline_copies"], &mut lists, &mut ends, &mut firsts);
+        assert_eq!(lists, vec!["objects", "inline_copies", "prelude0", "title0", "title1", "copyback"]);
+        assert_eq!(ends, vec![4, 6]);
+        assert_eq!(firsts, vec![2, 4]);
+        // Group 0 up to ends[0] includes both prepended lists + prelude0 + title0.
+        assert_eq!(&lists[0..ends[0]], &["objects", "inline_copies", "prelude0", "title0"]);
+        // Filtering ends < lists.len() drops trailing end == 6 and keeps 4.
+        ends.retain(|&e| e < lists.len());
+        assert_eq!(ends, vec![4]);
     }
 }

@@ -184,13 +184,35 @@ pub struct Region {
     pub to: usize,
 }
 
-/// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
-/// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
+/// Maximum byte length of a single announcement staged in [`Feed::cpu_buf`]
+/// (cached CPU RAM) before being packed into one contiguous upload slice at
+/// send time. Larger ranges (such as the initial full-heap fill) go straight to
+/// [`Staging`] to avoid double-copying multi-megabyte blobs.
+const CPU_STAGE_LIMIT: usize = 256 << 10;
+
+/// Upper bound on recycled [`Feed::cpu_spare`] capacity so a one-off spike does
+/// not pin excessive RAM across frames.
+const CPU_SPARE_CAP: usize = 16 << 20;
+
+/// Sentinel [`Span::from`] value for ranges staged in [`Feed::cpu_buf`] (no
+/// valid COM `ID3D12Resource` raw pointer is null).
+const CPU_SPAN_FROM: usize = 0;
+
+/// Where a queued copy's bytes live until [`send`] emits the GPU copies.
+enum Source {
+    /// Bytes appended to [`Feed::cpu_buf`] at `offset`, packed contiguously into
+    /// one upload slice at [`send`] so touching destination spans collapse into
+    /// minimal `CopyBufferRegion` calls regardless of arrival order.
+    Cpu { offset: usize },
+    /// Bytes already written directly into an upload buffer (ranges larger than
+    /// [`CPU_STAGE_LIMIT`]).
+    Direct { buffer: ID3D12Resource, offset: u64, arena: Option<usize> },
+}
+
+/// A copy queued: `len` bytes from [`Source`] to offset `at` of the card
 /// buffer.
 struct Queued {
-    buffer: ID3D12Resource,
-    offset: u64,
-    arena: Option<usize>,
+    source: Source,
     at: u64,
     len: u64,
 }
@@ -216,6 +238,11 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Reusable cached CPU scratch buffer holding small announcements until
+    /// [`send`] coalesces and packs them into one contiguous upload slice.
+    cpu_buf: Vec<u8>,
+    /// Spare buffer swapped into `cpu_buf` at [`send`] to avoid allocations.
+    cpu_spare: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -236,6 +263,8 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    cpu_buf: Vec::new(),
+    cpu_spare: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -319,31 +348,90 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Like [`take`], but into uninitialized spare capacity of [`Feed::cpu_buf`]:
+/// zero-initializes on the rare fault path before forming `&mut [u8]`.
+fn take_uninit(src: usize, dst: *mut u8, len: usize) {
+    if crate::safecopy::copy_known(src as *const u8, dst, len) {
+        return;
+    }
+    count(FAULTED, 1);
+    // SAFETY: `dst` points to `len` writable bytes of reserved `Vec<u8>`
+    // capacity, written only by this thread under the feed's lock.
+    unsafe {
+        std::ptr::write_bytes(dst, 0, len);
+        let into = std::slice::from_raw_parts_mut(dst, len);
+        if !crate::host::read_title(src as *const u8, into) {
+            into.fill(0);
+        }
+    }
+}
+
 impl Feed {
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
-    /// made, and nothing was taken or queued.
+    /// Title bytes `[from, to)` of the heap into cached CPU scratch (for small
+    /// announcements `<= CPU_STAGE_LIMIT`) or direct upload memory (for large
+    /// ranges), and their copy queued, in this one section of the feed's lock.
+    /// `made`: upload memory made for a large range's [`Want`] with the lock let
+    /// go, taken first; what of it is not used stays there for the caller to
+    /// drop with the lock let go. `Err`: a large range needs upload memory not
+    /// yet made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
-        let len = (to - from) as u64;
+        let len_usize = to - from;
+        let len = len_usize as u64;
+        if len_usize <= CPU_STAGE_LIMIT {
+            let cpu_offset = self.cpu_buf.len();
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), len_usize);
+                self.cpu_buf.extend_from_slice(beside);
+                self.queued.push(Queued {
+                    source: Source::Cpu { offset: cpu_offset },
+                    at: (from - start) as u64,
+                    len,
+                });
+                QUEUED.store(true, Ordering::Release);
+                return Ok(());
+            }
+            self.cpu_buf.reserve(len_usize);
+            // SAFETY: `reserve(len_usize)` guarantees at least `len_usize`
+            // writable bytes starting at `cpu_offset`, and `take_uninit`
+            // initializes every byte before `set_len`.
+            unsafe {
+                take_uninit(from, self.cpu_buf.as_mut_ptr().add(cpu_offset), len_usize);
+                self.cpu_buf.set_len(cpu_offset + len_usize);
+            }
+            self.queued.push(Queued {
+                source: Source::Cpu { offset: cpu_offset },
+                at: (from - start) as u64,
+                len,
+            });
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
+            take(from, beside.as_mut_ptr(), len_usize);
+            // SAFETY: `data` is mapped upload memory of `len_usize` bytes,
             // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, len_usize) };
+            self.queued.push(Queued {
+                source: Source::Direct { buffer, offset, arena },
+                at: (from - start) as u64,
+                len,
+            });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        take(from, data, len_usize);
+        self.queued.push(Queued {
+            source: Source::Direct { buffer, offset, arena },
+            at: (from - start) as u64,
+            len,
+        });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1589,7 +1677,16 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    let upload_touches = match (&q.source, &r.source) {
+                        // Touching CPU-staged spans are packed contiguously into one upload slice.
+                        (Source::Cpu { .. }, Source::Cpu { .. }) => true,
+                        (
+                            Source::Direct { buffer: qb, offset: qo, .. },
+                            Source::Direct { buffer: rb, offset: ro, .. },
+                        ) => qb == rb && *qo == *ro + r.len,
+                        _ => false,
+                    };
+                    counts[4] += u64::from(upload_touches);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -1659,6 +1756,104 @@ fn coalesce(copies: &[Span]) -> Vec<(usize, Span)> {
     joined
 }
 
+/// One copy emitted after packing coalesced CPU-staged spans into a single
+/// contiguous upload slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackedCopy {
+    /// Copied from the single contiguous upload slice at `packed_offset`.
+    Cpu { packed_offset: u64, at: u64, len: u64 },
+    /// Copied directly from the original upload buffer of `queued[queued_index]`.
+    Direct { queued_index: usize, offset: u64, at: u64, len: u64 },
+}
+
+/// Total surviving CPU-staged bytes across `coalesced`.
+fn cpu_staged_bytes(coalesced: &[(usize, Span)]) -> u64 {
+    coalesced
+        .iter()
+        .filter(|(_, s)| s.from == CPU_SPAN_FROM)
+        .map(|(_, s)| s.len)
+        .sum()
+}
+
+/// Copies every surviving CPU-staged span from `coalesced` (which must be
+/// sorted by `at` and disjoint, as returned by [`coalesce`]) sequentially into
+/// `packed_dst` (whose length equals [`cpu_staged_bytes(coalesced)`]), merging
+/// every pair of touching CPU-staged spans (`last.at + last.len == next.at`)
+/// into a single contiguous GPU copy. Direct-staged spans pass through in
+/// destination order.
+fn pack_coalesced(coalesced: &[(usize, Span)], cpu_buf: &[u8], packed_dst: &mut [u8]) -> Vec<PackedCopy> {
+    let mut out: Vec<PackedCopy> = Vec::with_capacity(coalesced.len());
+    let mut cursor: usize = 0;
+    for &(queued_index, s) in coalesced {
+        if s.from == CPU_SPAN_FROM {
+            let src_off = s.offset as usize;
+            let len = s.len as usize;
+            // SAFETY: `src_off..src_off + len` lies in `cpu_buf`, `cursor..cursor + len`
+            // lies in `packed_dst`, and the two slices do not overlap; using
+            // `copy_nonoverlapping` writes sequentially into write-combined upload memory.
+            debug_assert!(src_off + len <= cpu_buf.len());
+            debug_assert!(cursor + len <= packed_dst.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(cpu_buf.as_ptr().add(src_off), packed_dst.as_mut_ptr().add(cursor), len);
+            }
+            match out.last_mut() {
+                Some(PackedCopy::Cpu { at, len: prev_len, .. }) if *at + *prev_len == s.at => {
+                    *prev_len += s.len;
+                }
+                _ => out.push(PackedCopy::Cpu { packed_offset: cursor as u64, at: s.at, len: s.len }),
+            }
+            cursor += len;
+        } else {
+            out.push(PackedCopy::Direct { queued_index, offset: s.offset, at: s.at, len: s.len });
+        }
+    }
+    debug_assert_eq!(cursor, packed_dst.len());
+    out
+}
+
+/// Recycles `cpu_buf` back to [`Feed::cpu_spare`] so subsequent sends avoid
+/// reallocating (capped at [`CPU_SPARE_CAP`]).
+fn recycle_cpu_buf(mut cpu_buf: Vec<u8>) {
+    cpu_buf.clear();
+    if cpu_buf.capacity() <= CPU_SPARE_CAP {
+        let mut feed = feed();
+        if feed.cpu_spare.capacity() < cpu_buf.capacity() {
+            feed.cpu_spare = cpu_buf;
+        }
+    }
+}
+
+/// Allocates one contiguous [`Staging`] slice of `bytes` for submission `number`,
+/// releasing the feed lock whenever [`Want::make`] must allocate upload memory.
+fn cut_packed_upload(bytes: u64, number: u64) -> Option<Piece> {
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = feed();
+        match feed.staging.cut_from(bytes, &mut made) {
+            Ok(piece) => {
+                // Immediately associate the arena piece with `number` so the arena
+                // stays pinned until submission `number` finishes and never leaks
+                // a `waiting` count.
+                feed.staging.taken(piece.arena, number);
+                drop(feed);
+                drop(made);
+                return Some(piece);
+            }
+            Err(want) => {
+                drop(feed);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The fed heap's sends since the last line, with the card's times: the
 /// copies queued, the copies sent after [`coalesce`], the copy queue's lists
 /// they took, and the bytes queued that a later copy of the same send
@@ -1702,62 +1897,126 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Ahead of host submission `number`'s lists: every copy queued so far goes
-/// to the copy queue (`Host::copy_send`), joined and cut so that the card
-/// buffer ends as the copies in the order queued leave it ([`coalesce`]),
-/// the staging pieces taken by `number`. The submission's queue goes behind them where
-/// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+/// Ahead of host submission `number`'s lists: every copy queued so far is
+/// coalesced ([`coalesce`]), all surviving small CPU-staged spans are packed
+/// into one contiguous upload slice (collapsing touching destination runs into
+/// minimal `CopyBufferRegion`s), and the resulting copies either append to
+/// `inline` (when recorded inline on the graphics queue) or go to the copy
+/// queue (`Host::copy_send`). Staging pieces are taken by `number`.
+pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Vec<CopyUp>>) {
+    let (queued, cpu_buf, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
+        let spare = std::mem::take(&mut feed.cpu_spare);
+        let cpu_buf = std::mem::replace(&mut feed.cpu_buf, spare);
         for q in &queued {
-            feed.staging.taken(q.arena, number);
+            if let Source::Direct { arena, .. } = q.source {
+                feed.staging.taken(arena, number);
+            }
         }
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            recycle_cpu_buf(cpu_buf);
+            return;
+        };
+        (queued, cpu_buf, heap.shadow.buffer.clone())
     };
     if queued.is_empty() {
+        recycle_cpu_buf(cpu_buf);
         return;
     }
     let timed = crate::cardzones::times();
     if timed {
         lie(&queued);
     }
-    // The copies as the card buffer is to hold them after the send: each
-    // byte from the last copy queued that writes it, none written twice
-    // ([`coalesce`]); one list on the copy queue, where overlaps split the
-    // copies as queued into several, each its own `ExecuteCommandLists`.
+    // Strip overwritten bytes (exact last-write-wins) and sort by destination `at`.
     let spans: Vec<Span> = queued
         .iter()
-        .map(|q| Span { from: q.buffer.as_raw() as usize, offset: q.offset, at: q.at, len: q.len })
-        .collect();
-    let sent = coalesce(&spans);
-    let copies: Vec<CopyUp> = sent
-        .iter()
-        .map(|&(i, s)| CopyUp {
-            class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: queued[i].buffer.clone(),
-            offset: s.offset,
-            at: s.at,
-            len: s.len,
+        .map(|q| match &q.source {
+            Source::Cpu { offset } => Span { from: CPU_SPAN_FROM, offset: *offset as u64, at: q.at, len: q.len },
+            Source::Direct { buffer, offset, .. } => {
+                Span { from: buffer.as_raw() as usize, offset: *offset, at: q.at, len: q.len }
+            }
         })
         .collect();
-    let lists = host.copy_send(number, &copies);
+    let coalesced = coalesce(&spans);
+    let total_cpu = cpu_staged_bytes(&coalesced);
+    let piece = if total_cpu > 0 { cut_packed_upload(total_cpu, number) } else { None };
+    let packed: Vec<PackedCopy> = if let Some(ref p) = piece {
+        // SAFETY: `p.data` is an exclusively cut mapped upload slice of at least
+        // `total_cpu` bytes, pinned until submission `number` finishes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(p.data, total_cpu as usize) };
+        pack_coalesced(&coalesced, &cpu_buf, dst)
+    } else if total_cpu == 0 {
+        pack_coalesced(&coalesced, &cpu_buf, &mut [])
+    } else {
+        // OOM allocating upload memory for CPU-staged bytes: still emit direct spans.
+        coalesced
+            .iter()
+            .filter(|(_, s)| s.from != CPU_SPAN_FROM)
+            .map(|&(queued_index, s)| PackedCopy::Direct { queued_index, offset: s.offset, at: s.at, len: s.len })
+            .collect()
+    };
+    recycle_cpu_buf(cpu_buf);
+
+    let copies: Vec<CopyUp> = packed
+        .iter()
+        .filter_map(|p| match *p {
+            PackedCopy::Cpu { packed_offset, at, len } => {
+                let p_buf = piece.as_ref()?;
+                Some(CopyUp {
+                    class: CopyClass::Heap,
+                    to: buffer.clone(),
+                    from: p_buf.buffer.clone(),
+                    offset: p_buf.offset + packed_offset,
+                    at,
+                    len,
+                })
+            }
+            PackedCopy::Direct { queued_index, offset, at, len } => match &queued[queued_index].source {
+                Source::Direct { buffer: src, .. } => Some(CopyUp {
+                    class: CopyClass::Heap,
+                    to: buffer.clone(),
+                    from: src.clone(),
+                    offset,
+                    at,
+                    len,
+                }),
+                Source::Cpu { .. } => None,
+            },
+        })
+        .collect();
+    let copies_len = copies.len();
+    let lists = match inline {
+        Some(out) => {
+            out.extend(copies);
+            0
+        }
+        None => host.copy_send(number, &copies),
+    };
     if timed {
-        let bytes = |s: &[Span]| s.iter().map(|s| s.len).sum::<u64>();
-        let out: u64 = sent.iter().map(|(_, s)| s.len).sum();
-        for (sum, n) in SENT.iter().zip([spans.len() as u64, copies.len() as u64, lists as u64, bytes(&spans).saturating_sub(out)]) {
+        let queued_bytes: u64 = spans.iter().map(|s| s.len).sum();
+        let sent_bytes: u64 = coalesced.iter().map(|(_, s)| s.len).sum();
+        for (sum, n) in SENT.iter().zip([
+            spans.len() as u64,
+            copies_len as u64,
+            lists as u64,
+            queued_bytes.saturating_sub(sent_bytes),
+        ]) {
             sum.fetch_add(n, Ordering::Relaxed);
         }
     }
-    // A buffer of its own is kept until this submission has finished (its
-    // queue ran behind the copy); an arena's piece by its arena.
+    // Own upload buffers stay alive until submission `number` has finished;
+    // arena pieces are kept alive by their arena (`taken(_, number)`).
+    if let Some(p) = piece
+        && p.arena.is_none()
+    {
+        crate::host::retire(p.buffer);
+    }
     for q in queued {
-        if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+        if let Source::Direct { buffer, arena: None, .. } = q.source {
+            crate::host::retire(buffer);
         }
     }
 }
@@ -2012,6 +2271,243 @@ mod tests {
             let from = rng.below(200) as usize;
             let to = from + rng.below(200) as usize;
             assert_eq!(all(from, to, &skip), outside(from, to, &skip), "{from}..{to} without {skip:?}");
+        }
+    }
+
+    /// Applies `packed` copies into a simulated card buffer, verifying that no byte
+    /// is written twice and returning the resulting bytes (`None` where unwritten).
+    fn apply_packed(
+        packed: &[PackedCopy],
+        packed_upload: &[u8],
+        direct_uploads: &std::collections::HashMap<usize, Vec<u8>>,
+        card_size: usize,
+    ) -> Vec<Option<u8>> {
+        let mut card = vec![None; card_size];
+        for p in packed {
+            match *p {
+                PackedCopy::Cpu { packed_offset, at, len } => {
+                    for k in 0..len as usize {
+                        let slot = &mut card[at as usize + k];
+                        assert!(slot.is_none(), "byte {} written twice by packed copies", at as usize + k);
+                        *slot = Some(packed_upload[packed_offset as usize + k]);
+                    }
+                }
+                PackedCopy::Direct { queued_index, offset, at, len } => {
+                    let src = &direct_uploads[&queued_index];
+                    for k in 0..len as usize {
+                        let slot = &mut card[at as usize + k];
+                        assert!(slot.is_none(), "byte {} written twice by packed copies", at as usize + k);
+                        *slot = Some(src[offset as usize + k]);
+                    }
+                }
+            }
+        }
+        card
+    }
+
+    #[test]
+    fn out_of_order_touching_cpu_announcements_pack_into_one_contiguous_copy() {
+        // Three touching destination ranges announced out of order so no two
+        // adjacent destination ranges have adjacent offsets in `cpu_buf`:
+        // coalescing alone leaves 3 spans, and packing collapses them into ONE copy.
+        let mut cpu_buf = Vec::new();
+        let off_end = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"TAIL!!!!"); // dst [16, 24), cpu [0, 8)
+        let off_mid = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"MIDDLE__"); // dst [8, 16),  cpu [8, 16)
+        let off_head = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"HEAD0000"); // dst [0, 8),   cpu [16, 24)
+
+        let spans = [
+            span(CPU_SPAN_FROM, off_end, 16, 8),
+            span(CPU_SPAN_FROM, off_mid, 8, 8),
+            span(CPU_SPAN_FROM, off_head, 0, 8),
+        ];
+        let coalesced = coalesce(&spans);
+        assert_eq!(coalesced.len(), 3, "raw offsets do not touch before packing");
+
+        let total = cpu_staged_bytes(&coalesced);
+        assert_eq!(total, 24);
+        let mut upload = vec![0u8; total as usize];
+        let packed = pack_coalesced(&coalesced, &cpu_buf, &mut upload);
+
+        assert_eq!(packed, vec![PackedCopy::Cpu { packed_offset: 0, at: 0, len: 24 }]);
+        assert_eq!(&upload, b"HEAD0000MIDDLE__TAIL!!!!");
+    }
+
+    #[test]
+    fn cpu_partial_and_full_overwrites_pack_exact_last_write_wins_bytes() {
+        // [0, 16) written, then [4, 12) partially overwritten, then [16, 24) appended,
+        // then [16, 24) wholly overwritten: collapses to ONE 24-byte copy.
+        let mut cpu_buf = Vec::new();
+        let o0 = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"0123456789abcdef"); // [0, 16)
+        let o1 = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"XXXXXXXX"); // [4, 12) partial overwrite
+        let o2 = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"oldtail!"); // [16, 24)
+        let o3 = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"NEWTAIL!"); // [16, 24) full overwrite
+
+        let spans = [
+            span(CPU_SPAN_FROM, o0, 0, 16),
+            span(CPU_SPAN_FROM, o1, 4, 8),
+            span(CPU_SPAN_FROM, o2, 16, 8),
+            span(CPU_SPAN_FROM, o3, 16, 8),
+        ];
+        let coalesced = coalesce(&spans);
+        let total = cpu_staged_bytes(&coalesced);
+        assert_eq!(total, 24, "overwritten bytes must be stripped before upload allocation");
+        let mut upload = vec![0u8; total as usize];
+        let packed = pack_coalesced(&coalesced, &cpu_buf, &mut upload);
+
+        assert_eq!(packed, vec![PackedCopy::Cpu { packed_offset: 0, at: 0, len: 24 }]);
+        assert_eq!(&upload, b"0123XXXXXXXXcdefNEWTAIL!");
+    }
+
+    #[test]
+    fn cpu_gaps_stay_separate_while_touching_islands_collapse() {
+        // Island 1: [0, 4) + [4, 8) (out of order); gap [8, 12); Island 2: [12, 16) + [16, 20).
+        let mut cpu_buf = Vec::new();
+        let o_a = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"BBBB"); // [4, 8)
+        let o_b = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"DDDD"); // [16, 20)
+        let o_c = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"AAAA"); // [0, 4)
+        let o_d = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(b"CCCC"); // [12, 16)
+
+        let spans = [
+            span(CPU_SPAN_FROM, o_a, 4, 4),
+            span(CPU_SPAN_FROM, o_b, 16, 4),
+            span(CPU_SPAN_FROM, o_c, 0, 4),
+            span(CPU_SPAN_FROM, o_d, 12, 4),
+        ];
+        let coalesced = coalesce(&spans);
+        let total = cpu_staged_bytes(&coalesced);
+        assert_eq!(total, 16);
+        let mut upload = vec![0u8; total as usize];
+        let packed = pack_coalesced(&coalesced, &cpu_buf, &mut upload);
+
+        assert_eq!(
+            packed,
+            vec![
+                PackedCopy::Cpu { packed_offset: 0, at: 0, len: 8 },
+                PackedCopy::Cpu { packed_offset: 8, at: 12, len: 8 },
+            ]
+        );
+        let card = apply_packed(&packed, &upload, &Default::default(), 20);
+        for (i, &b) in b"AAAABBBB".iter().enumerate() {
+            assert_eq!(card[i], Some(b));
+        }
+        for i in 8..12 {
+            assert_eq!(card[i], None, "gap byte {i} must not be overwritten");
+        }
+        for (i, &b) in b"CCCCDDDD".iter().enumerate() {
+            assert_eq!(card[12 + i], Some(b));
+        }
+    }
+
+    #[test]
+    fn mixed_cpu_and_direct_spans_preserve_exact_bytes_and_merge_touching_cpu() {
+        // Direct full fill [0, 32), patched by two out-of-order touching CPU writes
+        // covering [8, 16) and [16, 20), then a direct write covering [24, 32).
+        let direct0: Vec<u8> = (0u8..32).collect();
+        let direct3: Vec<u8> = (100u8..108).collect();
+        let mut cpu_buf = Vec::new();
+        let cpu1 = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(&[0xB0, 0xB1, 0xB2, 0xB3]); // [16, 20)
+        let cpu2 = cpu_buf.len() as u64;
+        cpu_buf.extend_from_slice(&[0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7]); // [8, 16)
+
+        let spans = [
+            span(0x1000, 0, 0, 32),          // idx 0: direct
+            span(CPU_SPAN_FROM, cpu1, 16, 4), // idx 1: cpu
+            span(CPU_SPAN_FROM, cpu2, 8, 8),  // idx 2: cpu (touches idx 1!)
+            span(0x2000, 0, 24, 8),           // idx 3: direct
+        ];
+        let coalesced = coalesce(&spans);
+        let total = cpu_staged_bytes(&coalesced);
+        assert_eq!(total, 12);
+        let mut upload = vec![0u8; total as usize];
+        let packed = pack_coalesced(&coalesced, &cpu_buf, &mut upload);
+
+        assert_eq!(
+            packed,
+            vec![
+                PackedCopy::Direct { queued_index: 0, offset: 0, at: 0, len: 8 },
+                PackedCopy::Cpu { packed_offset: 0, at: 8, len: 12 },
+                PackedCopy::Direct { queued_index: 0, offset: 20, at: 20, len: 4 },
+                PackedCopy::Direct { queued_index: 3, offset: 0, at: 24, len: 8 },
+            ]
+        );
+        let mut directs = std::collections::HashMap::new();
+        directs.insert(0usize, direct0);
+        directs.insert(3usize, direct3);
+        let card = apply_packed(&packed, &upload, &directs, 32);
+        let expected: Vec<Option<u8>> = [
+            0u8, 1, 2, 3, 4, 5, 6, 7,
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7,
+            0xB0, 0xB1, 0xB2, 0xB3,
+            20, 21, 22, 23,
+            100, 101, 102, 103, 104, 105, 106, 107,
+        ]
+        .into_iter()
+        .map(Some)
+        .collect();
+        assert_eq!(card, expected);
+    }
+
+    #[test]
+    fn random_mixed_cpu_and_direct_packing_matches_sequential_writes() {
+        let mut rng = Rng(0x517c_c1b7_2722_0a95);
+        for round in 0..500 {
+            let size = 1 + rng.below(200) as usize;
+            let n = rng.below(35) as usize;
+            let mut cpu_buf = Vec::new();
+            let mut directs = std::collections::HashMap::new();
+            let mut spans = Vec::with_capacity(n);
+            let mut expected = vec![None; size];
+
+            for idx in 0..n {
+                let at = rng.below(size as u64) as usize;
+                let len = rng.below((size - at + 1) as u64) as usize;
+                let bytes: Vec<u8> = (0..len).map(|_| (rng.step() & 0xff) as u8).collect();
+                for (k, &b) in bytes.iter().enumerate() {
+                    expected[at + k] = Some(b);
+                }
+                if rng.below(4) == 0 {
+                    // Direct upload buffer
+                    let buf_id = 0x1000 + (idx + 1) * 0x10;
+                    directs.insert(idx, bytes);
+                    spans.push(span(buf_id, 0, at as u64, len as u64));
+                } else {
+                    // CPU-staged
+                    let off = cpu_buf.len() as u64;
+                    cpu_buf.extend_from_slice(&bytes);
+                    spans.push(span(CPU_SPAN_FROM, off, at as u64, len as u64));
+                }
+            }
+
+            let coalesced = coalesce(&spans);
+            let total = cpu_staged_bytes(&coalesced);
+            let mut upload = vec![0u8; total as usize];
+            let packed = pack_coalesced(&coalesced, &cpu_buf, &mut upload);
+
+            // Verify no two adjacent CPU packed copies touch in destination!
+            for w in packed.windows(2) {
+                if let (
+                    PackedCopy::Cpu { at: a_at, len: a_len, .. },
+                    PackedCopy::Cpu { at: b_at, .. },
+                ) = (w[0], w[1])
+                {
+                    assert!(a_at + a_len < b_at, "round {round}: touching CPU packed copies left unmerged: {w:?}");
+                }
+            }
+
+            let got = apply_packed(&packed, &upload, &directs, size);
+            assert_eq!(got, expected, "round {round} byte mismatch");
         }
     }
 }
