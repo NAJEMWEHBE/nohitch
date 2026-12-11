@@ -5342,13 +5342,13 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    settle_in_air(WHY_VALUE);
     wait.met().then_some([0; 2])
 }
 
-/// Settles the flights in the air, if any ([`Host::settle`]), for reason
-/// `why` (one of the `WHY_` places). Not from inside a submission.
-pub(crate) fn settle_now(why: usize) {
+/// Settles only the flights already in the air without draining `larp-submit`
+/// (safe to call from [`late_met`] while `queue::release_held` holds `RELEASING`).
+fn settle_in_air(why: usize) {
     if !late() {
         return;
     }
@@ -5359,6 +5359,18 @@ pub(crate) fn settle_now(why: usize) {
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
     host.settle(&mut submitted, why);
+}
+
+/// Settles the flights in the air, if any ([`Host::settle`]), for reason
+/// `why` (one of the `WHY_` places). Not from inside a submission.
+pub(crate) fn settle_now(why: usize) {
+    if !late() {
+        return;
+    }
+    // Drain any queued async submissions before locking `host.submitted` so
+    // `larp-submit` finishes its pending ops without deadlocking on `submitted`.
+    crate::queue::drain_submit_worker();
+    settle_in_air(why);
 }
 
 /// [`settle_now`] for a fence the title blocks on.
