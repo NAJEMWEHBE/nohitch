@@ -675,7 +675,8 @@ test("Deck schema: hardware clamps on a Deck profile use Deck values (AMD -> fsr
   assert.equal(validateDeckProfile(amd.profile).valid, true);
 
   const intel = clampDeckProfileForHardware({ ...DECK_FIXTURE_120 }, { vendor: "intel" });
-  assert.equal(intel.profile.upscalerMode, "xess");
+  // Same rule as the Deck (clampProfileForHardware): the Runtime has no XeSS, so Intel gets FSR.
+  assert.equal(intel.profile.upscalerMode, "fsr");
   assert.equal(intel.profile.presentMode, "tearing_vrr");
   assert.ok(intel.changes.some((c) => c.key === "upscalerMode"));
 
