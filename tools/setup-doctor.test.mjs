@@ -71,6 +71,21 @@ function getCheck(report, id) {
   return found;
 }
 
+// The report contract on any host: seven checks, each with a known status, the
+// overall status is the worst one, and the exit code matches it.
+function assertReportContract(report) {
+  assert.equal(report.checks.length, 7);
+  const known = new Set(Object.values(STATUS));
+  for (const c of report.checks) assert.ok(known.has(c.status), `${c.id} has status ${c.status}`);
+  const worst = report.checks.some((c) => c.status === STATUS.BLOCKED)
+    ? STATUS.BLOCKED
+    : report.checks.some((c) => c.status === STATUS.FIX_NEEDED)
+      ? STATUS.FIX_NEEDED
+      : STATUS.PASS;
+  assert.equal(report.status, worst);
+  assert.equal(report.exitCode, EXIT_CODE[worst]);
+}
+
 function countSentences(text) {
   const cleaned = String(text ?? '').trim();
   if (!cleaned) return 0;
@@ -390,11 +405,12 @@ test('11. Real Windows self-check runs cleanly on the host with zero mocked prob
       dlssGRequested: false,
     });
 
-    assert.equal(report.checks.length, 7);
-    assert.equal(getCheck(report, 'vcpp-redist').status, STATUS.PASS);
-    assert.equal(getCheck(report, 'dx12-runtime').status, STATUS.PASS);
-    assert.equal(getCheck(report, 'hook-overlay-conflicts').status, STATUS.PASS);
-    assert.equal(getCheck(report, 'cache-save-safety').status, STATUS.PASS);
+    // A real PC may have a real setup problem (low commit, an overlay running, a
+    // slow probe), so this test checks the report's contract, not a healthy host.
+    // The fixed verdicts live in the injected-probe tests above.
+    assertReportContract(report);
+    // A fresh empty work folder has no hook DLLs; overlay processes may still run.
+    assert.deepEqual(getCheck(report, 'hook-overlay-conflicts').details.hookFilesFound, []);
 
     const gpuCheck = getCheck(report, 'gpu-driver');
     const isCiBasicAdapter = Boolean(
@@ -404,14 +420,6 @@ test('11. Real Windows self-check runs cleanly on the host with zero mocked prob
       // Headless CI VMs have no physical GPU; Setup Doctor must honestly report BLOCKED.
       assert.equal(gpuCheck.status, STATUS.BLOCKED);
       assert.equal(report.exitCode, 2);
-    } else {
-      assert.equal(getCheck(report, 'pagefile-commit').status, STATUS.PASS);
-      assert.equal(gpuCheck.status, STATUS.PASS);
-      assert.ok(gpuCheck.details.primaryAdapter, 'Expected real hardware GPU adapter');
-      assert.equal(gpuCheck.details.primaryAdapter.isBasic, false);
-      assert.equal(gpuCheck.details.primaryAdapter.status, 'OK');
-      assert.equal(report.status, STATUS.PASS);
-      assert.equal(report.exitCode, 0);
     }
 
     // Verify cache probe cleaned up its temporary file.
@@ -437,7 +445,7 @@ test('12. CLI --json returns valid JSON and expected host status on real check',
 
     const payload = JSON.parse(res.stdout);
     assert.equal(payload.tool, 'nohitch-setup-doctor');
-    assert.equal(payload.checks.length, 7);
+    assertReportContract(payload);
     assert.equal(res.status, payload.exitCode, `stderr: ${res.stderr}`);
 
     const gpuCheck = payload.checks.find((c) => c.id === 'gpu-driver');
@@ -447,10 +455,6 @@ test('12. CLI --json returns valid JSON and expected host status on real check',
     if (isCiBasicAdapter) {
       assert.equal(payload.status, STATUS.BLOCKED);
       assert.equal(res.status, 2);
-    } else {
-      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-      assert.equal(payload.status, STATUS.PASS);
-      assert.equal(payload.exitCode, 0);
     }
   } finally {
     fs.rmSync(tmpWork, { recursive: true, force: true });
@@ -475,22 +479,14 @@ test('13. CLI --json flags hook-overlay-conflicts (FIX NEEDED) when ReShade DLL 
     );
 
     const payload = JSON.parse(res.stdout);
-    assert.equal(
-      payload.checks.find((c) => c.id === 'hook-overlay-conflicts').status,
-      STATUS.FIX_NEEDED,
-    );
-    const gpuCheck = payload.checks.find((c) => c.id === 'gpu-driver');
-    const isCiBasicAdapter = Boolean(
-      process.env.CI && (!gpuCheck.details.primaryAdapter || gpuCheck.details.primaryAdapter.isBasic),
-    );
-    if (isCiBasicAdapter) {
-      assert.equal(res.status, 2, `stderr: ${res.stderr}`);
-      assert.equal(payload.status, STATUS.BLOCKED);
-    } else {
-      assert.equal(res.status, 1, `stderr: ${res.stderr}`);
-      assert.equal(payload.status, STATUS.FIX_NEEDED);
-      assert.equal(payload.exitCode, 1);
-    }
+    const hookCheck = payload.checks.find((c) => c.id === 'hook-overlay-conflicts');
+    assert.equal(hookCheck.status, STATUS.FIX_NEEDED);
+    assert.deepEqual(hookCheck.details.hookFilesFound.map((h) => h.file), ['ReShade64.dll']);
+    // The planted DLL can never leave the report at PASS; other host checks may
+    // make it worse (BLOCKED), which is the host's business, not this test's.
+    assertReportContract(payload);
+    assert.notEqual(payload.status, STATUS.PASS);
+    assert.equal(res.status, payload.exitCode, `stderr: ${res.stderr}`);
     assert.equal(fs.existsSync(reshadePath), true);
   } finally {
     fs.rmSync(tmpWork, { recursive: true, force: true });
