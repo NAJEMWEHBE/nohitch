@@ -1,0 +1,1 @@
+{"schema":"nohitch.stall.v1","taken_us":7500000,"frame":455,"stalled_ms":180,"kind":null,"reason":null,"hresult":"0x8007000E","hresult_name":null,"fence_stuck_ms":0,"compiles_in_flight":0,"compile_slots":8,"compiles_queued":0,"window_alive":true,"commit_avail_bytes":8589934592,"audio_idle_ms":0}
