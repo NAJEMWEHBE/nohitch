@@ -663,6 +663,12 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Total bytes of graphics and mesh pipeline blobs loaded from cache in this run
+/// (real measured size of hydrated graphics/mesh PSOs).
+pub(crate) fn loaded_graphics_blob_bytes() -> u64 {
+    COUNTS.blob_bytes[1].load(Relaxed) + COUNTS.blob_bytes[2].load(Relaxed)
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
