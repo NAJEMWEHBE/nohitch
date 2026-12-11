@@ -2,6 +2,7 @@
   "present": true,
   "fresh": true,
   "age_ms": 800,
+  "runtime_pid": 4242,
   "source_path": "D:\\NoHitchState\\stall.v1.json",
   "error": "sample error text",
   "payload": {

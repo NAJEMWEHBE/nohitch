@@ -78,6 +78,36 @@ pub fn nv_slot_note(source: &str) -> Option<String> {
     (!found.is_empty()).then(|| found.iter().map(|d| format!("{d}\n")).collect())
 }
 
+/// The build's own outputs among `outputs` (file names in the output folder)
+/// whose source is no longer among `sources` (file names in
+/// `shaders/replace`), in the order given: a `.dxil` or `.slots` without its
+/// `.hlsl`, a `.views` or `.interface` without itself. The layer loads every
+/// container in the folder, so a replacement taken out of the repository
+/// must leave the folder too. Files not named `<16 hex digits>.<stage>.<kind>`
+/// are not the build's and are left alone.
+pub fn orphaned_outputs<'a>(outputs: &[&'a str], sources: &[&str]) -> Vec<&'a str> {
+    outputs
+        .iter()
+        .copied()
+        .filter(|name| {
+            let mut parts = name.split('.');
+            let (Some(hash), Some(stage), Some(kind), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return false;
+            };
+            let ours = hash.len() == 16
+                && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && matches!(stage, "compute" | "pixel" | "vertex" | "mesh");
+            let source = match kind {
+                "dxil" | "slots" => format!("{hash}.{stage}.hlsl"),
+                "views" | "interface" => (*name).to_owned(),
+                _ => return false,
+            };
+            ours && !sources.contains(&source.as_str())
+        })
+        .collect()
+}
+
 /// The files `source` includes by name (`#include "name"`), in order.
 pub fn includes(source: &str) -> Vec<&str> {
     source
@@ -109,29 +139,13 @@ pub fn with_includes(source: &str, read: impl Fn(&str) -> Option<String>) -> Str
     all
 }
 
-/// The extensions of the build's outputs, and the extension of the source
-/// each comes from (`.slots` is the note of the compiled source).
-const OUTPUTS: [(&str, &str); 4] = [("dxil", "hlsl"), ("slots", "hlsl"), ("views", "views"), ("interface", "interface")];
-
 /// The files of the output folder (`outputs`, by name) the build made from
 /// a source no longer in `sources` (the names in `shaders/replace`): the
 /// layer would still load them. Only names the build gives, `<16 hex
 /// digits>.<stage>.<dxil|slots|views|interface>`; anything else is left.
+#[allow(dead_code)]
 pub fn stale_outputs<'a>(sources: &[&str], outputs: &[&'a str]) -> Vec<&'a str> {
-    const STAGES: [&str; 4] = ["compute", "pixel", "vertex", "mesh"];
-    outputs
-        .iter()
-        .copied()
-        .filter(|name| {
-            let mut parts = name.split('.');
-            let (Some(hash), Some(stage), Some(ext), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
-                return false;
-            };
-            let ours = hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            let Some(&(_, from)) = OUTPUTS.iter().find(|(out, _)| *out == ext) else { return false };
-            ours && STAGES.contains(&stage) && !sources.contains(&format!("{hash}.{stage}.{from}").as_str())
-        })
-        .collect()
+    orphaned_outputs(outputs, sources)
 }
 
 /// What the compiled outputs depend on besides their sources: the
@@ -238,6 +252,37 @@ mod tests {
                 "fedcba9876543210.pixel.dxil",
                 "fedcba9876543210.pixel.slots",
                 "fedcba9876543210.pixel.views",
+            ]
+        );
+    }
+
+    #[test]
+    fn outputs_whose_source_is_gone_are_orphans() {
+        let sources = ["0123456789abcdef.compute.hlsl", "0123456789abcdef.compute.views", "1111111111111111.pixel.hlsl"];
+        let outputs = [
+            "0123456789abcdef.compute.dxil",
+            "0123456789abcdef.compute.slots",
+            "0123456789abcdef.compute.views",
+            "1111111111111111.pixel.dxil",
+            // Their sources were removed from the repository.
+            "2222222222222222.compute.dxil",
+            "2222222222222222.compute.slots",
+            "2222222222222222.compute.views",
+            "2222222222222222.compute.interface",
+            "1111111111111111.pixel.views",
+            // Not the build's: left alone.
+            "notes.txt",
+            "2222222222222222.compute.dxil.part",
+            "nothex0000000000.compute.dxil",
+        ];
+        assert_eq!(
+            orphaned_outputs(&outputs, &sources),
+            [
+                "2222222222222222.compute.dxil",
+                "2222222222222222.compute.slots",
+                "2222222222222222.compute.views",
+                "2222222222222222.compute.interface",
+                "1111111111111111.pixel.views",
             ]
         );
     }
