@@ -1312,7 +1312,11 @@ pub(crate) fn on() -> bool {
 /// no frame (nor a stall), and the figures before it are gone.
 pub fn set_level(new: Level) {
     let was = level();
-    switch_level(was, new, || lock(&SAMPLER).restart(), || LEVEL.store(new as u8, Ordering::Release));
+    let restart = || {
+        lock(&SAMPLER).restart();
+        TURNED_ON.fetch_add(1, Ordering::AcqRel);
+    };
+    switch_level(was, new, restart, || LEVEL.store(new as u8, Ordering::Release));
     if new != Level::Off {
         LAST_ON.store(new as u8, Ordering::Relaxed);
     }
@@ -1324,6 +1328,9 @@ pub fn set_level(new: Level) {
         wake();
     }
 }
+
+/// Times the overlay went on again after Off, for the panel's thread.
+static TURNED_ON: AtomicU64 = AtomicU64::new(0);
 
 /// Stores the level `new` (`store`), `was` the level before it; on again
 /// after Off, the frames are counted anew (`restart`) first. A present
@@ -1632,6 +1639,10 @@ struct Maker {
     presents: VecDeque<(Instant, u64)>,
     /// The cost's counts at the last refreshes (frames, present µs, own µs).
     cost: VecDeque<(u64, u64, u64)>,
+    /// Whether frame generation ran at the last refresh.
+    generating: bool,
+    /// [`TURNED_ON`] as last read.
+    turned_on: u64,
 }
 
 /// Keeps the samples of the last second (and one before it) in `q`.
@@ -1669,6 +1680,7 @@ impl Maker {
             Level::Custom => config().start.custom,
             _ => Items::ALL,
         };
+        self.turned_on(TURNED_ON.load(Ordering::Acquire));
         let mut f = Figures { target: target(), ..Figures::default() };
         // The 1% low's frame times, copied under the sampler's lock (which
         // the present takes each frame) and sorted after it is let go.
@@ -1704,15 +1716,7 @@ impl Maker {
         if items.has(Item::Shaders) {
             f.shaders = self.shaders.line(waiting, made_rate, now, crate::pipeline::emptied_at());
         }
-        // Frame generation: the rate the swap chain shows, by the presents
-        // counted (Streamline's own count of what it showed included).
-        self.presents.push_back((now, super::perf::presents()));
-        keep_second(&mut self.presents, now);
-        if let Some((generator, multiple)) = crate::dlssfg::overlay_generation()
-            && let Some(shown) = per_second(&self.presents)
-        {
-            f.generation = Some((generator.name(), shown, multiple));
-        }
+        f.generation = self.generation(now, super::perf::presents(), crate::dlssfg::overlay_generation());
         if level == Level::Fps || level == Level::Simple {
             return f;
         }
@@ -1746,6 +1750,40 @@ impl Maker {
             }
         }
         f
+    }
+
+    /// Frame generation's figures: the rate the swap chain shows, by the
+    /// presents counted so far (`presents`, Streamline's own count of what
+    /// it showed included), and the generator running and its multiple
+    /// (`running`).
+    fn generation(
+        &mut self,
+        now: Instant,
+        presents: u64,
+        running: Option<(crate::dlssfg::Generator, u32)>,
+    ) -> Option<(&'static str, f32, u32)> {
+        // Back after stepping aside (or first on): the presents before it
+        // were not generated, so the rate counts anew, as the multiple does.
+        if running.is_some() && !self.generating {
+            self.presents.clear();
+        }
+        self.generating = running.is_some();
+        self.presents.push_back((now, presents));
+        keep_second(&mut self.presents, now);
+        let (generator, multiple) = running?;
+        Some((generator.name(), per_second(&self.presents)?, multiple))
+    }
+
+    /// [`TURNED_ON`] read as `count`: on again after Off since the last
+    /// read, the rates' samples from before Off are forgotten, so they count
+    /// from the next refresh, not across the time it was off.
+    fn turned_on(&mut self, count: u64) {
+        if count != self.turned_on {
+            self.turned_on = count;
+            self.made.clear();
+            self.presents.clear();
+            self.cost.clear();
+        }
     }
 }
 

@@ -585,6 +585,68 @@ fn only_on_again_after_off_restarts_the_frames() {
     }
 }
 
+/// Each time the overlay goes on again after Off, the panel's thread is
+/// told ([`TURNED_ON`]), and forgets its rates' samples from before.
+#[test]
+fn on_again_after_off_is_counted_for_the_panels_thread() {
+    let _state = lock(&RUNNING_STATE);
+    set_level(Level::Fps);
+    let before = TURNED_ON.load(Ordering::Acquire);
+    set_level(Level::Simple);
+    assert_eq!(TURNED_ON.load(Ordering::Acquire), before, "a level to a level is no turn on");
+    set_level(Level::Off);
+    set_level(Level::Fps);
+    assert_eq!(TURNED_ON.load(Ordering::Acquire), before + 1);
+}
+
+/// 60 presents a second without generation (stepped aside), then
+/// generation back at ×2 and 120 a second: the rate shown is counted from
+/// when it came back, not averaged with the presents before it.
+#[test]
+fn frame_generation_back_counts_its_rate_anew() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut m = Maker::default();
+    for i in 0..8 {
+        assert_eq!(m.generation(at(250 * i), 15 * i, None), None, "none while stepped aside");
+    }
+    let dlss = Some((crate::dlssfg::Generator::Dlss, 2));
+    // Back between 1750 and 2000: 120 a second since.
+    assert_eq!(m.generation(at(2000), 135, dlss), None, "no rate yet from one sample");
+    let (name, shown, multiple) = m.generation(at(2250), 165, dlss).expect("a rate");
+    assert_eq!((name, multiple), ("DLSS", 2));
+    assert!((shown - 120.0).abs() < 0.5, "the rate since it came back: {shown}");
+    let (_, shown, _) = m.generation(at(2500), 195, dlss).expect("a rate");
+    assert!((shown - 120.0).abs() < 0.5, "{shown}");
+}
+
+/// Off for a while and on again: the rates count from the next refresh,
+/// not from the samples before Off.
+#[test]
+fn on_again_after_off_the_rates_count_anew() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let dlss = Some((crate::dlssfg::Generator::Dlss, 2));
+    let mut m = Maker::default();
+    let count = TURNED_ON.load(Ordering::Acquire);
+    m.turned_on(count);
+    for i in 0..5 {
+        m.generation(at(250 * i), 30 * i, dlss);
+        m.made.push_back((at(250 * i), 10 * i));
+        m.cost.push_back((15 * i, 100 * i, 50 * i));
+    }
+    // Off at 1000 (no refreshes, no presents), on again at 6000.
+    m.turned_on(count + 1);
+    assert!(m.made.is_empty() && m.presents.is_empty() && m.cost.is_empty(), "the samples before Off are gone");
+    assert_eq!(m.generation(at(6000), 120, dlss), None, "no rate from across the gap");
+    let (_, shown, _) = m.generation(at(6250), 150, dlss).expect("a rate");
+    assert!((shown - 120.0).abs() < 0.5, "{shown}");
+    // The same count again is no new turn on.
+    m.made.push_back((at(6250), 50));
+    m.turned_on(count + 1);
+    assert_eq!(m.made.len(), 1);
+}
+
 #[test]
 fn a_stall_and_its_cause() {
     assert!(is_stall(84.0, 16.7));
