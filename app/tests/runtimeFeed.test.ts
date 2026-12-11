@@ -74,7 +74,7 @@ describe('runtime telemetry file -> Control Deck frame', () => {
     expect(f.upscaler_mode).toBe('dlss_sr');
     expect(f.present_mode).toBe('tearing_vrr');
     expect(f.watchdog_state).toBe('degraded');
-    expect(f.active_warnings).toEqual(['commit_budget_throttled', 'pipeline_queue_backpressure']);
+    expect(f.active_warnings).toEqual(['commit_budget_throttled', 'pipeline_queue_backpressure', 'frame_gen_stuck']);
   });
 
   it('returns null for a snapshot with no frames yet or a foreign schema', () => {
