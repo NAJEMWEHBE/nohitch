@@ -180,9 +180,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
+                if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
@@ -200,13 +198,17 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
+/// Ice Lake lack: its length, or `None` for any other instruction (or when
+/// `code` ends before the instruction does).
+fn clwb_len(code: &[u8]) -> Option<usize> {
+    if *code.first()? != 0x66 {
         return None;
     }
-    let modrm = code[at + 2];
+    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if code.get(at..at + 2)? != [0x0f, 0xae] {
+        return None;
+    }
+    let modrm = *code.get(at + 2)?;
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -214,7 +216,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = code[len] & 7;
+        base = *code.get(len)? & 7;
         len += 1;
     }
     len += match mode {
@@ -223,7 +225,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    Some(len)
+    (len <= code.len()).then_some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -748,6 +750,45 @@ mod tests {
         }
     }
 
+    /// A `clwb` instruction inside the last 14 bytes of a page (before an
+    /// inaccessible page) is still emulated when its full encoding fits in
+    /// the page, and declined if its displacement would run past the page.
+    #[test]
+    fn clwb_near_page_end_is_emulated_without_reading_past_the_page() {
+        let pages = Pages::new(2);
+        let at = pages.0 + 0xFFA; // 6 bytes left in page 0.
+        pages.protect(1, PAGE_NOACCESS);
+
+        // 4-byte `clwb [rax]`: fits completely in 0xFFA..0x1000.
+        // SAFETY: page 0 is read-write.
+        unsafe { std::ptr::copy_nonoverlapping([0x66u8, 0x0f, 0xae, 0x30].as_ptr(), at as *mut u8, 4) };
+        pages.protect(0, PAGE_EXECUTE_READ);
+        let (done, context) = emulate_at(at, 0);
+        assert!(done);
+        assert_eq!(context.Rip, (at + 4) as u64);
+
+        // 6-byte `clwb [rsp + 0x10]`: fills 0xFFA..0x1000 exactly.
+        pages.protect(0, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+        // SAFETY: page 0 is read-write.
+        unsafe {
+            std::ptr::copy_nonoverlapping([0x66u8, 0x0f, 0xae, 0x74, 0x24, 0x10].as_ptr(), at as *mut u8, 6);
+        }
+        pages.protect(0, PAGE_EXECUTE_READ);
+        let (done, context) = emulate_at(at, 0);
+        assert!(done);
+        assert_eq!(context.Rip, (at + 6) as u64);
+
+        // Truncated 8-byte `clwb [rax + disp32]`: needs 8 bytes, only 6 in page.
+        pages.protect(0, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+        // SAFETY: page 0 is read-write.
+        unsafe {
+            std::ptr::copy_nonoverlapping([0x66u8, 0x0f, 0xae, 0xb0, 0x00, 0x00].as_ptr(), at as *mut u8, 6);
+        }
+        pages.protect(0, PAGE_EXECUTE_READ);
+        let (done, _) = emulate_at(at, 0);
+        assert!(!done);
+    }
+
     /// The walk stops at a stack pointer whose read would end past the stack
     /// (or past the address space) or that is not aligned for it.
     #[test]
@@ -755,7 +796,7 @@ mod tests {
         let stack = [0u64; 4];
         let low = stack.as_ptr() as usize;
         for (rsp, high) in [
-            (usize::MAX - 3, usize::MAX),
+            (usize::MAX - 7, usize::MAX),
             (low + 1, low + 32),
             (low + 32, low + 32),
         ] {
@@ -780,36 +821,44 @@ mod tests {
         assert_eq!(frames, [0x10, 0x20]);
     }
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetStdHandle(which: u32) -> windows_sys::Win32::Foundation::HANDLE;
-        fn SetStdHandle(which: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> i32;
-    }
-    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
-
     /// A console that cannot be written (here a read-only file) neither
-    /// panics the report nor keeps it from the crash log.
+    /// panics the report nor keeps it from the crash log. Runs in a child
+    /// process so stderr, the panic hook and `LOG` stay untouched here.
     #[test]
     fn a_failing_stderr_does_not_stop_the_crash_log() {
-        use std::os::windows::io::AsRawHandle;
+        const CHILD_ENV: &str = "LARP_CRASH_TEST_FAILING_STDERR";
+        const LOG_ENV: &str = "LARP_CRASH_LOG";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let log = std::path::PathBuf::from(std::env::var_os(LOG_ENV).unwrap());
+            log_crashes_to(log);
+            log_crash("larp: a test failure");
+            return;
+        }
+
         let dir = std::env::temp_dir().join(format!("larp-loader-crash-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("crash.log");
-        log_crashes_to(log.clone());
         let console = dir.join("console.txt");
         std::fs::write(&console, "").unwrap();
         let read_only = std::fs::File::open(&console).unwrap();
-        // SAFETY: swaps the process's stderr handle for a file of ours, and back.
-        let reported = unsafe {
-            let was = GetStdHandle(STD_ERROR_HANDLE);
-            SetStdHandle(STD_ERROR_HANDLE, read_only.as_raw_handle());
-            let reported = std::panic::catch_unwind(|| log_crash("larp: a test failure"));
-            SetStdHandle(STD_ERROR_HANDLE, was);
-            reported
-        };
-        assert!(reported.is_ok());
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash::tests::a_failing_stderr_does_not_stop_the_crash_log",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(LOG_ENV, &log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(read_only))
+            .status()
+            .unwrap();
+
+        assert!(status.success(), "child exited with {status}");
         assert!(std::fs::read_to_string(&log).unwrap().contains("larp: a test failure"));
-        drop(read_only);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
