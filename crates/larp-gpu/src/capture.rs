@@ -507,7 +507,7 @@ pub(crate) struct BytesWanted {
     pub(crate) follows: Vec<Follow>,
 }
 
-/// `target@source.word[>>shift][&mask][*scale][#len][^count/stride]`: `len`
+/// `target@source.<word>[>>shift][&mask][*scale][#len][^count/stride]`: `len`
 /// bytes (64 unless given) of view `target` from byte `((value >> shift) &
 /// mask) * scale`, `value` being the 32-bit word number `word` of view
 /// `source` in title memory when the draw is recorded. Views are named as
@@ -515,7 +515,7 @@ pub(crate) struct BytesWanted {
 /// for each of `count` elements of `source`, `stride` bytes apart (element
 /// `e`'s word at byte `e * stride + word * 4`).
 ///
-/// Target `slot` (`slot@source.word...`, `#len` unused): instead of bytes,
+/// Target `slot` (`slot@source.<word>...`, `#len` unused): instead of bytes,
 /// what the view heap's slot at that index holds on the host
 /// (`HostHeap::describe_pick`), each distinct index once with the elements
 /// that name it.
