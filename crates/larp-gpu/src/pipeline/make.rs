@@ -1072,6 +1072,8 @@ const PLAYED_GFX_KEEP_HEADROOM: u64 = 2 * GIB;
 
 /// Live Played Set graphics pipelines kept pre-hydrated in `Pending::made`.
 static KEPT_PLAYED_GFX: AtomicU64 = AtomicU64::new(0);
+/// Whether the memory guard has logged once that Played graphics hydration paused.
+static PLAYED_GFX_GUARD_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Pure policy: whether a Played Set graphics/mesh pipeline should be pre-hydrated and
 /// kept live in `Pending::made` rather than warm-skipped/released until first draw.
@@ -1093,15 +1095,29 @@ pub(crate) fn should_keep_played_graphics(
 }
 
 fn keep_played_graphics_now(is_compute: bool, in_played_set: bool) -> bool {
-    should_keep_played_graphics(
-        prewarm_mode(),
-        is_compute,
-        in_played_set,
-        OFFLINE.load(Ordering::Relaxed),
-        KEPT_PLAYED_GFX.load(Ordering::Relaxed),
-        available_commit_bytes_cached().unwrap_or(u64::MAX),
-        commit_reserve_bytes(),
-    )
+    let mode = prewarm_mode();
+    let offline = OFFLINE.load(Ordering::Relaxed);
+    let kept = KEPT_PLAYED_GFX.load(Ordering::Relaxed);
+    let avail = available_commit_bytes_cached().unwrap_or(u64::MAX);
+    let reserve = commit_reserve_bytes();
+    let ok = should_keep_played_graphics(mode, is_compute, in_played_set, offline, kept, avail, reserve);
+    if !ok
+        && mode == PrewarmMode::Smart
+        && !is_compute
+        && in_played_set
+        && !offline
+        && !PLAYED_GFX_GUARD_SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::info!(
+            played_gfx_kept = kept,
+            played_gfx_keep_cap = PLAYED_GFX_KEEP_CAP,
+            played_gfx_mb = super::blobs::loaded_graphics_blob_bytes() >> 20,
+            commit_headroom_gb = format_args!("{:.1}", avail as f64 / GIB as f64),
+            commit_reserve_gb = reserve / GIB,
+            "pipelines: Played graphics hydration paused by memory guard (already-kept PSOs stay live)"
+        );
+    }
+    ok
 }
 
 /// Decides which queue tier a newly listed or created pipeline enters under `mode`.
@@ -1523,6 +1539,7 @@ fn listed() {
             essential = essential_count,
             warm_compute_tail = warm_compute_count,
             warm_graphics_tail = warm_gfx_count,
+            played_gfx_keep_cap = PLAYED_GFX_KEEP_CAP,
             tail = tail_count,
             pre_skipped,
             quad_mask_variants = variants,
@@ -1533,6 +1550,7 @@ fn listed() {
         );
         LISTED_HAD_ENTRIES.store(!list.is_empty(), Ordering::Relaxed);
         LISTED_ESSENTIAL_QUEUED.store(essential_batch.len() as u64, Ordering::Relaxed);
+        LISTED_WARM_GFX_QUEUED.store(warm_gfx_count, Ordering::Relaxed);
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1589,6 +1607,7 @@ pub(crate) fn hold_empty_duration(had_saved_list: bool, essential_queued: u64) -
 /// pipelines it queued; set before [`LISTED_QUEUED`].
 static LISTED_HAD_ENTRIES: AtomicBool = AtomicBool::new(false);
 static LISTED_ESSENTIAL_QUEUED: AtomicU64 = AtomicU64::new(0);
+static LISTED_WARM_GFX_QUEUED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -1622,6 +1641,10 @@ pub fn wait_until_all_made() {
     tracing::info!(
         essential_queued_at_start = waiting,
         tail_remaining = WAITING.load(Ordering::Relaxed),
+        played_gfx_hydrated = KEPT_PLAYED_GFX.load(Ordering::Relaxed),
+        played_gfx_queued = LISTED_WARM_GFX_QUEUED.load(Ordering::Relaxed),
+        played_gfx_keep_cap = PLAYED_GFX_KEEP_CAP,
+        played_gfx_mb = super::blobs::loaded_graphics_blob_bytes() >> 20,
         ms = began.elapsed().as_millis() as u64,
         "pipelines: render phases ready (essential pipelines finished)"
     );
@@ -2524,6 +2547,18 @@ mod tests {
         assert_eq!(initial_priority(PrewarmMode::Full, true, true, true), Some(QUEUED));
         assert_eq!(initial_priority(PrewarmMode::OnDemand, true, true, false), None);
         assert_eq!(initial_priority(PrewarmMode::OnDemand, false, false, false), None);
+    }
+
+    #[test]
+    fn warm_played_graphics_never_counts_as_essential_and_keeps_warm_hold() {
+        // Warm Played graphics pipelines hydrate in TAIL_WARM_GFX and NEVER count toward
+        // essential_queued, preserving HOLD_EMPTY_WARM (500 ms) on warm starts.
+        assert!(!counts_as_essential(PrewarmMode::Smart, false, true, true));
+        assert_eq!(initial_priority(PrewarmMode::Smart, false, true, true), Some(TAIL_WARM_GFX));
+        // Cold Played graphics still block startup in QUEUED.
+        assert!(counts_as_essential(PrewarmMode::Smart, false, true, false));
+        assert_eq!(initial_priority(PrewarmMode::Smart, false, true, false), Some(QUEUED));
+        assert_eq!(hold_empty_duration(true, 0), HOLD_EMPTY_WARM);
     }
 
     #[test]
