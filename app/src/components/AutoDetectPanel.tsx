@@ -235,12 +235,15 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
   // Settings changed in All Settings while the sheet is open: untick what the user just set by
   // hand and what now matches, so the ticks never apply over a fresh hand-set value.
   const seenTouched = useRef<readonly LaunchSettingId[]>(props.touched);
+  const seenRows = useRef<readonly SheetRow[] | null>(null);
   // The ref holds the hand-set list the ticks were built from: set when a detect starts, and
   // moved on only while the sheet shows, so an edit made during a detect is still caught.
   useEffect(() => {
     if (phase !== 'sheet') return;
-    setTicked((t) => reconcileTicks(rows, t, seenTouched.current, props.touched));
+    const prevRows = seenRows.current ?? rows;
+    setTicked((t) => reconcileTicks(rows, t, seenTouched.current, props.touched, prevRows));
     seenTouched.current = props.touched;
+    seenRows.current = rows;
   }, [rows, phase]);
 
   const vrrMatters = useMemo(() => vrrChangesTarget(probe, bias), [probe, bias]);
@@ -251,6 +254,7 @@ export function AutoDetectPanel(props: AutoDetectPanelProps) {
     if (detecting.current) return;
     detecting.current = true;
     seenTouched.current = props.touched;
+    seenRows.current = rows;
     try {
       setPhase('detecting');
       setResultLine(null);

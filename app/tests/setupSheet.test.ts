@@ -245,7 +245,32 @@ describe('the display question only matters when it changes the FPS target', () 
   });
 });
 
+describe('a start with frame generation on and no upscaler (selectable in All Settings)', () => {
+  it('unticking the upscaler leaves nothing ticked: an "Already set" row is never pulled in', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'frame_gen_dlss_g' });
+    const rows = buildSetupSheet(current({ upscalerMode: 'native', presentMode: 'frame_gen_dlss_g', targetFps: rec.profile.targetFps }), rec, []);
+    expect(rows.find((r) => r.id === 'frame-generation')!.same).toBe(true);
+    expect(toggleTick(rows, ['upscaler'], 'upscaler')).toEqual([]);
+  });
+
+  it('both set by hand: frame generation is neither ticked nor locked', () => {
+    const rec = fakeRec({ upscalerMode: 'dlss_sr', presentMode: 'tearing_vrr' });
+    const rows = buildSetupSheet(current({ upscalerMode: 'native', presentMode: 'frame_gen_dlss_g', targetFps: rec.profile.targetFps }), rec, ['upscaler', 'frame-generation']);
+    expect(defaultTicks(rows)).not.toContain('frame-generation');
+    expect(toggleTick(rows, ['frame-generation'], 'frame-generation')).not.toContain('frame-generation');
+  });
+});
+
 describe('ticks stay true while settings change under an open sheet', () => {
+  it('a hand-set row the user ticked, then changed again in All Settings, is unticked', () => {
+    // Frame generation and the upscaler already match, so no link is in play: only the re-edit.
+    const rec = fakeRec({ targetFps: 141, upscalerMode: 'dlss_sr', presentMode: 'vsync' });
+    const before = buildSetupSheet(current({ targetFps: 60, upscalerMode: 'dlss_sr', presentMode: 'vsync' }), rec, ['target-fps']);
+    const after = buildSetupSheet(current({ targetFps: 90, upscalerMode: 'dlss_sr', presentMode: 'vsync' }), rec, ['target-fps']);
+    expect(reconcileTicks(after, ['target-fps'], ['target-fps'], ['target-fps'], after)).toContain('target-fps');
+    expect(reconcileTicks(after, ['target-fps'], ['target-fps'], ['target-fps'], before)).not.toContain('target-fps');
+  });
+
   it('a row the user sets by hand while the sheet is open is unticked; a row that now matches drops out', () => {
     const rec = fakeRec({ targetFps: 141, compileWorkersCap: 12, upscalerMode: 'native', presentMode: 'vsync' });
     const before = buildSetupSheet(current({ targetFps: 60, compileWorkersCap: 2, upscalerMode: 'native', presentMode: 'vsync' }), rec, []);

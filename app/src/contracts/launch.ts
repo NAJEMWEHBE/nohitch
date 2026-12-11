@@ -85,6 +85,12 @@ const UPSCALER_QUALITY_TOKENS: Record<string, string> = {
   Performance: 'performance',
 };
 
+/** The values a launch can send, per wired catalog row (anything else is not a valid choice). */
+export const WIRED_OVERRIDE_VALUES: Readonly<Record<string, readonly string[]>> = {
+  'upscaler-quality': Object.keys(UPSCALER_QUALITY_TOKENS),
+  'dred-mode': ['Off', 'Always On (Diag)'],
+};
+
 /** Catalog `dred-mode`: its default and the one option that turns DRED on. */
 export const DRED_MODE_DEFAULT = 'Off';
 export const DRED_MODE_ALWAYS_ON = 'Always On (Diag)';
