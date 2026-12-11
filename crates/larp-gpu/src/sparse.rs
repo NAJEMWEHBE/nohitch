@@ -141,28 +141,6 @@ fn chunk_range(at: u64, len: u64, width: u64, chunk: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
-#[cfg(test)]
-mod chunk_range_tests {
-    use super::chunk_range;
-
-    #[test]
-    fn a_length_near_the_top_of_u64_ends_at_the_buffer_end() {
-        // 4 chunks of 64 KiB; from the second chunk on, a length that would wrap.
-        let (width, chunk) = (4 << 16, 1 << 16);
-        assert_eq!(chunk_range(1 << 16, u64::MAX, width, chunk), Some((1, 3)));
-        assert_eq!(chunk_range(1 << 16, u64::MAX - (1 << 16) + 1, width, chunk), Some((1, 3)));
-    }
-
-    #[test]
-    fn ordinary_ranges_are_unchanged() {
-        let (width, chunk) = (4 << 16, 1 << 16);
-        assert_eq!(chunk_range(0, 0, width, chunk), Some((0, 0)));
-        assert_eq!(chunk_range(10, 1 << 16, width, chunk), Some((0, 1)));
-        assert_eq!(chunk_range(0, 1 << 20, width, chunk), Some((0, 3)));
-        assert_eq!(chunk_range(width, 1, width, chunk), None);
-    }
-}
-
 /// Chunks `first` to `last` of a [`Sparse`] in use: mapped from the next submission on, and not
 /// unmapped while the span is held.
 pub(crate) struct Span {
@@ -610,5 +588,27 @@ pub(crate) fn counts(class: Class) -> Counts {
         refused: get(&REFUSED),
         maps: MAPS[i].swap(0, Ordering::Relaxed),
         unmaps: UNMAPS[i].swap(0, Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod chunk_range_tests {
+    use super::chunk_range;
+
+    #[test]
+    fn a_length_near_the_top_of_u64_ends_at_the_buffer_end() {
+        // 4 chunks of 64 KiB; from the second chunk on, a length that would wrap.
+        let (width, chunk) = (4 << 16, 1 << 16);
+        assert_eq!(chunk_range(1 << 16, u64::MAX, width, chunk), Some((1, 3)));
+        assert_eq!(chunk_range(1 << 16, u64::MAX - (1 << 16) + 1, width, chunk), Some((1, 3)));
+    }
+
+    #[test]
+    fn ordinary_ranges_are_unchanged() {
+        let (width, chunk) = (4 << 16, 1 << 16);
+        assert_eq!(chunk_range(0, 0, width, chunk), Some((0, 0)));
+        assert_eq!(chunk_range(10, 1 << 16, width, chunk), Some((0, 1)));
+        assert_eq!(chunk_range(0, 1 << 20, width, chunk), Some((0, 3)));
+        assert_eq!(chunk_range(width, 1, width, chunk), None);
     }
 }

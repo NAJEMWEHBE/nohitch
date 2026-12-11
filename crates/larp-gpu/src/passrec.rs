@@ -581,39 +581,6 @@ fn forget_input(a: &mut Alloc, host: usize) {
     a.inputs.remove(&host);
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Alloc, drop_frame, forget_input, mib};
-
-    #[test]
-    fn an_asset_copied_in_a_dropped_frame_is_copied_again() {
-        let mut a = Alloc::default();
-        a.assets.insert((1, 2), (7, "ps:t0".into(), 5));
-        a.assets.insert((3, 4), (8, "ps:t1".into(), 4));
-        drop_frame(&mut a, 5);
-        assert!(!a.assets.contains_key(&(1, 2)));
-        assert!(a.assets.contains_key(&(3, 4)));
-    }
-
-    #[test]
-    fn a_cleared_input_is_copied_again() {
-        let mut a = Alloc::default();
-        a.inputs.insert(9, (7, "ps:t0".into()));
-        a.inputs.insert(10, (7, "ps:t1".into()));
-        forget_input(&mut a, 9);
-        assert!(!a.inputs.contains_key(&9));
-        assert!(a.inputs.contains_key(&10));
-    }
-
-    #[test]
-    fn a_size_too_large_for_64_bits_falls_back_to_the_default() {
-        assert_eq!(mib("X", 128, 64), 128 << 20);
-        assert_eq!(mib("X", 0, 64), 1 << 20);
-        assert_eq!(mib("X", 1 << 44, 64), 64 << 20);
-        assert_eq!(mib("X", u64::MAX, 64), 64 << 20);
-    }
-}
-
 // ----------------------------------------------------------------------------
 // Recording, on the title's recording threads
 
@@ -2138,4 +2105,37 @@ pub(crate) fn line(frames: f64) {
         (QUEUED.load(Relaxed) + waiting) as f64 / f64::from(1 << 20),
         f(at::LOST),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Alloc, drop_frame, forget_input, mib};
+
+    #[test]
+    fn an_asset_copied_in_a_dropped_frame_is_copied_again() {
+        let mut a = Alloc::default();
+        a.assets.insert((1, 2), (7, "ps:t0".into(), 5));
+        a.assets.insert((3, 4), (8, "ps:t1".into(), 4));
+        drop_frame(&mut a, 5);
+        assert!(!a.assets.contains_key(&(1, 2)));
+        assert!(a.assets.contains_key(&(3, 4)));
+    }
+
+    #[test]
+    fn a_cleared_input_is_copied_again() {
+        let mut a = Alloc::default();
+        a.inputs.insert(9, (7, "ps:t0".into()));
+        a.inputs.insert(10, (7, "ps:t1".into()));
+        forget_input(&mut a, 9);
+        assert!(!a.inputs.contains_key(&9));
+        assert!(a.inputs.contains_key(&10));
+    }
+
+    #[test]
+    fn a_size_too_large_for_64_bits_falls_back_to_the_default() {
+        assert_eq!(mib("X", 128, 64), 128 << 20);
+        assert_eq!(mib("X", 0, 64), 1 << 20);
+        assert_eq!(mib("X", 1 << 44, 64), 64 << 20);
+        assert_eq!(mib("X", u64::MAX, 64), 64 << 20);
+    }
 }

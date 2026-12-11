@@ -663,24 +663,6 @@ fn closed(open: &mut BTreeMap<usize, Open>, ptr: usize, mode: u8) -> Option<bool
     Some(last)
 }
 
-#[cfg(test)]
-mod closed_tests {
-    use super::{BTreeMap, Open, closed};
-
-    #[test]
-    fn a_read_unlock_leaves_an_open_write_lock_open() {
-        let mut open = BTreeMap::new();
-        // A write lock opened at 0x1000 (a read lock there is not noted).
-        open.insert(0x1000, Open { end: 0x2000, openers: 1 });
-        assert_eq!(closed(&mut open, 0x1000, 1), None);
-        assert_eq!(open.get(&0x1000).map(|o| o.openers), Some(1));
-        // The write lock's own unlock closes it.
-        assert_eq!(closed(&mut open, 0x1000, 0), Some(true));
-        assert!(open.is_empty());
-        assert_eq!(closed(&mut open, 0x1000, 0), None);
-    }
-}
-
 /// `tex_lock` returned true for `lock`: a lock that may write (any mode
 /// but read) over the heap ends what is final there before the title has
 /// its pointer, and is noted open.
@@ -1584,5 +1566,23 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod closed_tests {
+    use super::{BTreeMap, Open, closed};
+
+    #[test]
+    fn a_read_unlock_leaves_an_open_write_lock_open() {
+        let mut open = BTreeMap::new();
+        // A write lock opened at 0x1000 (a read lock there is not noted).
+        open.insert(0x1000, Open { end: 0x2000, openers: 1 });
+        assert_eq!(closed(&mut open, 0x1000, 1), None);
+        assert_eq!(open.get(&0x1000).map(|o| o.openers), Some(1));
+        // The write lock's own unlock closes it.
+        assert_eq!(closed(&mut open, 0x1000, 0), Some(true));
+        assert!(open.is_empty());
+        assert_eq!(closed(&mut open, 0x1000, 0), None);
     }
 }

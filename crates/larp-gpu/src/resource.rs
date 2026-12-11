@@ -2985,39 +2985,6 @@ pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32;
     out
 }
 
-#[cfg(test)]
-mod placed_desc_from_tests {
-    use super::placed_desc_from;
-
-    /// Description words: dimension, then width, height, depth or slices
-    /// and levels at their places in the 56-byte layout.
-    fn words(dimension: u32, width: u32, height: u32, depth: u16, mips: u16) -> [u32; 14] {
-        let mut w = [0u32; 14];
-        w[0] = dimension;
-        w[4] = width;
-        w[6] = height;
-        w[7] = u32::from(depth) | u32::from(mips) << 16;
-        w[8] = 28;
-        w[9] = 1;
-        w
-    }
-
-    #[test]
-    fn a_volume_from_its_second_level_has_half_the_depth() {
-        let out = placed_desc_from(&words(4, 8, 8, 8, 4), 1, 4);
-        assert_eq!(out, words(4, 4, 4, 4, 3));
-        // The depth stops at 1.
-        let out = placed_desc_from(&words(4, 8, 8, 2, 4), 3, 4);
-        assert_eq!(out, words(4, 1, 1, 1, 1));
-    }
-
-    #[test]
-    fn an_array_from_its_second_level_keeps_its_slices() {
-        let out = placed_desc_from(&words(3, 8, 8, 6, 4), 1, 4);
-        assert_eq!(out, words(3, 4, 4, 6, 3));
-    }
-}
-
 /// The console layout of plane 0 of a texture with the resource
 /// description `desc` (words); `None` for a buffer or a description the
 /// layout library does not know.
@@ -3428,3 +3395,36 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod placed_desc_from_tests {
+    use super::placed_desc_from;
+
+    /// Description words: dimension, then width, height, depth or slices
+    /// and levels at their places in the 56-byte layout.
+    fn words(dimension: u32, width: u32, height: u32, depth: u16, mips: u16) -> [u32; 14] {
+        let mut w = [0u32; 14];
+        w[0] = dimension;
+        w[4] = width;
+        w[6] = height;
+        w[7] = u32::from(depth) | u32::from(mips) << 16;
+        w[8] = 28;
+        w[9] = 1;
+        w
+    }
+
+    #[test]
+    fn a_volume_from_its_second_level_has_half_the_depth() {
+        let out = placed_desc_from(&words(4, 8, 8, 8, 4), 1, 4);
+        assert_eq!(out, words(4, 4, 4, 4, 3));
+        // The depth stops at 1.
+        let out = placed_desc_from(&words(4, 8, 8, 2, 4), 3, 4);
+        assert_eq!(out, words(4, 1, 1, 1, 1));
+    }
+
+    #[test]
+    fn an_array_from_its_second_level_keeps_its_slices() {
+        let out = placed_desc_from(&words(3, 8, 8, 6, 4), 1, 4);
+        assert_eq!(out, words(3, 4, 4, 6, 3));
+    }
+}
