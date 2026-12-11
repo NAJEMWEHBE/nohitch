@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_FILTER, D3D12_SAMPLER_DESC};
+use windows::Win32::Graphics::Dxgi::{DXGI_SCALING, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH};
 
 /// The variables the switches are read from, in the order they are listed
 /// to the player.
@@ -221,6 +222,12 @@ pub(crate) fn code_filter(filter: u32) -> u32 {
     static SAID: AtomicBool = AtomicBool::new(false);
     let after = filter_for(switches().linear, false, filter);
     said_linear(filter, after, "a sampler in a translated program's code", &SAID)
+}
+
+/// The scalings a swap chain is made with, tried in order: under
+/// `LARP_EDGE_SCALING=none` (`unscaled`), none.
+pub fn scalings_for(unscaled: bool, _refused: bool) -> &'static [DXGI_SCALING] {
+    if unscaled { &[DXGI_SCALING_NONE] } else { &[DXGI_SCALING_STRETCH] }
 }
 
 /// The swap chain's scaling: DXGI's stretch, or none under
@@ -549,6 +556,49 @@ mod tests {
         assert_eq!(found.len(), 1);
         let Jitter::Narrow(spread) = found[0] else { panic!("{:?}", found[0]) };
         assert!((spread[0] - 0.8).abs() < 1e-6 && (spread[1] - 0.02).abs() < 1e-6, "{spread:?}");
+    }
+
+    #[test]
+    fn a_stuck_jitter_is_said_again_after_the_jitter_was_seen_moving() {
+        // A loading screen holds the jitter still, the game then moves it, and later it
+        // stays still again: the second stop is said too.
+        let mut watch = JitterWatch::new();
+        let mut found = Vec::new();
+        let mut n = 0u32;
+        let mut see = |watch: &mut JitterWatch, jitter: [f32; 2]| {
+            if let Some(j) = watch.see(jitter) {
+                found.push((n, j));
+            }
+            n += 1;
+        };
+        for _ in 0..40 {
+            see(&mut watch, [0.0, 0.0]);
+        }
+        for frame in 0..3 * WINDOW {
+            let i = frame % 17 + 1;
+            see(&mut watch, [halton(i, 2) - 0.5, halton(i, 3) - 0.5]);
+        }
+        for _ in 0..40 {
+            see(&mut watch, [0.25, -0.25]);
+        }
+        let at = 40 + 3 * WINDOW;
+        assert_eq!(found, vec![(SAME - 1, Jitter::Same([0.0, 0.0])), (at + SAME - 1, Jitter::Same([0.25, -0.25]))]);
+    }
+
+    #[test]
+    fn a_jitter_that_never_moves_is_said_once_however_long_it_stays() {
+        let mut watch = JitterWatch::new();
+        let found = (0..20 * WINDOW).filter_map(|_| watch.see([0.0, 0.0])).count();
+        assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn unscaled_swap_chains_fall_back_to_the_stretch_once_refused() {
+        assert_eq!(scalings_for(false, false), [DXGI_SCALING_STRETCH]);
+        assert_eq!(scalings_for(true, false), [DXGI_SCALING_NONE, DXGI_SCALING_STRETCH]);
+        // Once none was refused, the stretch at once.
+        assert_eq!(scalings_for(true, true), [DXGI_SCALING_STRETCH]);
+        assert_eq!(scalings_for(false, true), [DXGI_SCALING_STRETCH]);
     }
 
     #[test]
