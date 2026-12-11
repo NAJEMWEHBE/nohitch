@@ -2016,6 +2016,26 @@ pub(crate) fn sync_on_for(list: &ID3D12GraphicsCommandList, compute: bool) -> wi
     Ok(())
 }
 
+/// Global barrier ordering overlapping inline buffer copies (`CopyBufferRegion`
+/// write-after-write between runs of `copy_runs`).
+pub(crate) const INLINE_COPY_BETWEEN: Global =
+    Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST] };
+
+/// Global barrier making inline buffer copies visible to all subsequent GPU work
+/// on the graphics queue (matches [`Wait::CopyAfter`]).
+pub(crate) const INLINE_COPY_AFTER: Global =
+    Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] };
+
+/// Records enhanced global barriers `globals` into `list`, a command list of
+/// ours (nothing for an empty slice).
+pub(crate) fn global_on(list: &ID3D12GraphicsCommandList, globals: &[Global]) -> windows::core::Result<()> {
+    if globals.is_empty() {
+        return Ok(());
+    }
+    record(&list.cast()?, globals, &[]);
+    Ok(())
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.
@@ -3691,5 +3711,22 @@ mod tests {
         .unwrap();
         assert_eq!(split_none.sync[0], SYNC_SPLIT);
         assert_eq!(split_none.access[0], ACCESS_NO_ACCESS);
+    }
+
+    #[test]
+    fn inline_copy_enhanced_barriers_are_valid_and_order_subsequent_work() {
+        // Between overlapping copy runs: COPY -> COPY, COPY_DEST -> COPY_DEST.
+        assert_eq!(INLINE_COPY_BETWEEN.sync, [SYNC_COPY, SYNC_COPY]);
+        assert_eq!(INLINE_COPY_BETWEEN.access, [ACCESS_COPY_DEST, ACCESS_COPY_DEST]);
+        assert!(INLINE_COPY_BETWEEN.known());
+        assert!(INLINE_COPY_BETWEEN.global_takes());
+
+        // After inline copies: COPY -> ALL, COPY_DEST -> COMMON (matches Wait::CopyAfter).
+        assert_eq!(INLINE_COPY_AFTER.sync, [SYNC_COPY, SYNC_ALL]);
+        assert_eq!(INLINE_COPY_AFTER.access, [ACCESS_COPY_DEST, ACCESS_COMMON]);
+        assert!(INLINE_COPY_AFTER.known());
+        assert!(INLINE_COPY_AFTER.global_takes());
+        assert!(INLINE_COPY_AFTER.orders_indirect());
+        assert_eq!(INLINE_COPY_AFTER, Wait::CopyAfter.global());
     }
 }

@@ -5,6 +5,8 @@
  * IPC). `tests/ipcContract.test.ts` checks this interface against the backend's JSON sample.
  */
 
+import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
+
 export type PrewarmRunState = 'idle' | 'running' | 'stopping' | 'done' | 'error';
 export type PrewarmStage = 'idle' | 'compute' | 'graphics';
 
@@ -78,12 +80,13 @@ export function shouldShowCompactPrewarm(status: PrewarmStatus | null): boolean 
 /** Whether a pre-compile may start now, and the plain-English reason when it may not. */
 export function canStartPrewarm(
   status: PrewarmStatus | null,
-  gameRunning: boolean
+  gameRunning: boolean,
+  t: TranslateFn = defaultTranslate
 ): { allowed: boolean; reason: string | null } {
-  if (gameRunning) return { allowed: false, reason: PRECOMPILE_GAME_RUNNING_REASON };
-  if (status !== null && isActive(status)) return { allowed: false, reason: PRECOMPILE_ALREADY_RUNNING_REASON };
+  if (gameRunning) return { allowed: false, reason: t('prewarm.reasonGameRunning') };
+  if (status !== null && isActive(status)) return { allowed: false, reason: t('prewarm.reasonAlreadyRunning') };
   if (status !== null && status.total > 0 && status.remaining === 0 && status.state !== 'error') {
-    return { allowed: false, reason: PRECOMPILE_ALL_DONE_REASON };
+    return { allowed: false, reason: t('prewarm.reasonAllDone') };
   }
   return { allowed: true, reason: null };
 }
@@ -106,35 +109,48 @@ export function prewarmProgressPercent(status: PrewarmStatus): number {
   return Math.min(100, Math.max(0, fraction * 100));
 }
 
-const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
-
 /** One plain sentence describing the status. */
-export function formatPrewarmSummary(status: PrewarmStatus): string {
-  if (status.state === 'stopping') return 'Stopping — finishing the shaders already in progress…';
+export function formatPrewarmSummary(status: PrewarmStatus, t: TranslateFn = defaultTranslate): string {
+  if (status.state === 'stopping') return t('prewarm.summaryStopping');
 
   if (status.state === 'running') {
-    if (status.stage === 'idle') return 'Starting the shader pre-compile…';
+    if (status.stage === 'idle') return t('prewarm.summaryStarting');
     const done = safeCount(status.done);
     const run = done + safeCount(status.remaining);
     const rate = safeCount(status.rate_per_sec);
     const rateText = rate > 0 ? ` (${rate.toFixed(1)}/s)` : '';
-    return `Compiling ${status.stage} shaders: ${fmt(done)} / ${fmt(run)}${rateText}`;
+    const stageLabel =
+      status.stage === 'compute' ? t('prewarm.stage.compute') : t('prewarm.stage.graphics');
+    return t('prewarm.summaryCompiling', {
+      stage: stageLabel,
+      done: fmt(done),
+      run: fmt(run),
+      rate: rateText,
+    });
   }
 
   if (status.state === 'error') {
-    return status.message ? `Pre-compile failed: ${status.message}` : 'Pre-compile failed.';
+    return status.message
+      ? t('prewarm.summaryErrorWithMessage', { message: status.message })
+      : t('prewarm.summaryError');
   }
 
-  if (status.total <= 0 && status.remaining <= 0) return 'No known shaders to compile yet.';
-  if (status.remaining <= 0) return `All ${fmt(status.total)} known shaders compiled`;
+  if (status.total <= 0 && status.remaining <= 0) return t('prewarm.summaryNoneKnown');
+  if (status.remaining <= 0) return t('prewarm.summaryAllDone', { total: fmt(status.total) });
 
   // A run that ended before it finished leaves its work saved; say so instead of a bare count.
-  if (status.state === 'idle' && safeCount(status.done) > 0) return 'Stopped — completed shaders are saved.';
+  if (status.state === 'idle' && safeCount(status.done) > 0) return t('prewarm.summaryStoppedSaved');
 
   const remaining = Math.round(safeCount(status.remaining));
-  let text = `${fmt(remaining)} ${plural(remaining, 'shader', 'shaders')} remaining`;
-  if (status.compute_remaining > 0) text += ` (${fmt(status.compute_remaining)} compute)`;
-  if (status.failed > 0) text += ` · ${fmt(status.failed)} failed to compile`;
+  let text = t(remaining === 1 ? 'prewarm.summaryRemainingSingular' : 'prewarm.summaryRemainingPlural', {
+    count: fmt(remaining),
+  });
+  if (status.compute_remaining > 0) {
+    text += t('prewarm.summaryComputeSuffix', { count: fmt(status.compute_remaining) });
+  }
+  if (status.failed > 0) {
+    text += t('prewarm.summaryFailedSuffix', { count: fmt(status.failed) });
+  }
   return text;
 }
 

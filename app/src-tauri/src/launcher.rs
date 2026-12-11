@@ -356,8 +356,8 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
             None => warnings.push(format!(
                 "Sub-render workers {n}: the Runtime takes {BUILT_SUBRENDER_WORKERS} (the title's own, async compute \
                  on) or {} to {MAX_SUBRENDER_WORKERS} (async compute off); LARP_SUBRENDER_WORKERS not sent, so the \
-                 Runtime defaults to up to {MAX_SUBRENDER_WORKERS} threads with async compute off (set \
-                 LARP_ASYNC_COMPUTE=1 to opt into async compute on {BUILT_SUBRENDER_WORKERS} threads).",
+                 Runtime defaults to maximum recording threads with async compute off (set LARP_ASYNC_COMPUTE=1 to \
+                 opt into async compute).",
                 BUILT_SUBRENDER_WORKERS + 1.0
             )),
         }
@@ -1741,8 +1741,8 @@ mod tests {
             out.warnings,
             vec![
                 "Sub-render workers 4: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); \
-                 LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to up to 8 threads with async compute off \
-                 (set LARP_ASYNC_COMPUTE=1 to opt into async compute on 5 threads)."
+                 LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off \
+                 (set LARP_ASYNC_COMPUTE=1 to opt into async compute)."
             ]
         );
     }
