@@ -53,10 +53,17 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, out_buffer(out, size))
+}
+
+/// The title's buffer of `size` elements; empty (and not touched) for a
+/// size of 0, where the pointer may be null.
+fn out_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() || size == 0 {
+        return &mut [];
+    }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 /// See [`GetModuleFileNameW`].
@@ -64,10 +71,7 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(path.as_bytes(), out_buffer(out, size))
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -108,7 +112,7 @@ pub extern "system" fn LoadLibraryExA(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = load_module(&narrow(name), flags)
     {
         return handle;
     }
@@ -122,7 +126,7 @@ pub extern "system" fn LoadLibraryExW(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
+        && let Some(handle) = load_module(&wide(name), flags)
     {
         return handle;
     }
@@ -134,6 +138,16 @@ pub extern "system" fn LoadLibraryExW(
 /// no code, so a title DLL we have not mapped can go to the host.
 fn runs_code(flags: u32) -> bool {
     flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
+}
+
+/// [`find_module`] for a `LoadLibraryEx` with `flags`: a load that runs no
+/// code is left to the host where [`find_module`] would refuse it.
+fn load_module(path: &str, flags: u32) -> Option<*mut c_void> {
+    let load = runs_code(flags);
+    match find_module(path, load) {
+        Some(handle) if handle.is_null() && !load => None,
+        found => found,
+    }
 }
 
 pub extern "system" fn LoadLibraryA(name: *const u8) -> *mut c_void {
@@ -627,5 +641,30 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_file_load_of_unknown_dll_goes_to_the_host() {
+        // A title reading resources from a DLL of its own it never mapped:
+        // a load that runs no code goes to the host (`runs_code`).
+        let as_data = 0x2; // LOAD_LIBRARY_AS_DATAFILE
+        assert_eq!(load_module("title_res.dll", as_data), None);
+        // Loads that run code, and handle lookups, are still refused.
+        assert_eq!(load_module("title_res.dll", 0), Some(std::ptr::null_mut()));
+        assert_eq!(find_module("title_res.dll", false), Some(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn empty_buffer_with_null_pointer_is_insufficient() {
+        let text: Vec<u16> = "C:\\x.exe".encode_utf16().collect();
+        assert_eq!(copy_truncated(&text, out_buffer(std::ptr::null_mut::<u16>(), 0)), 0);
+        let mut room = [0u16; 4];
+        assert_eq!(copy_truncated(&text, out_buffer(room.as_mut_ptr(), 4)), 4);
+        assert_eq!(room, [u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0]);
     }
 }
