@@ -5175,10 +5175,15 @@ struct RelayFetch {
 /// The thread that lands flights ([`late`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
-/// the card, or for a flight. It takes neither the submission lock nor
-/// anything a caller of [`Host::settle`] may hold: resetting the landed
-/// lists is left to [`lander`], looking at what queues hold to
-/// [`late_helper`].
+/// the card, or for a flight. Its own work takes neither the submission
+/// lock nor anything a caller of [`Host::settle`] may hold: resetting the
+/// landed lists is left to [`lander`], looking at what queues hold to
+/// [`late_helper`]. Its merges spread over the kept threads
+/// (`crate::shadow::wide`), and while it waits for them it runs any job
+/// queued there, a drain's texture reads too (`crate::texevents::take`):
+/// those take only the texture events' `QUEUE` and `REGISTRY` locks, the
+/// texture's one-time creation, [`Host::upload_buffer`] and the read of
+/// title memory itself.
 fn relay_worker() {
     frame_thread();
     let Some(host) = host() else {
@@ -12063,23 +12068,25 @@ impl Plots {
 /// The frame line's heavy work, per frame of the `frames` it covers: the
 /// textures drains read and detiled for submissions (`drain`: uploads,
 /// bytes, wall microseconds, `crate::texevents::drain_work`), and the draws
-/// and dispatches that stood for their pipeline on the title's threads
-/// (`stood`: stands, microseconds, pipelines made there,
+/// and dispatches that waited for their pipeline on the title's threads
+/// (`stood`: waits, microseconds, pipelines made there, and those dropped
+/// with their pipeline not made, waited for or not,
 /// `crate::pipeline::title_stood`). The two kinds of frames that held a
 /// world's first minute in one run: a submission preparing for up to 2 s,
 /// and the title's threads standing seconds between submissions.
-fn heavy_work(frames: f64, drain: [u64; 3], stood: [u64; 3]) -> String {
+fn heavy_work(frames: f64, drain: [u64; 3], stood: [u64; 4]) -> String {
     let frames = frames.max(1.0);
     let per = |n: u64| n as f64 / frames;
     format!(
         "heavy work per frame: textures detiled for submissions {:.1} ({:.1} MB, {:.1} ms), draws and dispatches \
-         waiting for their pipeline {:.1} ({:.1} ms, {:.1} made on title threads)",
+         waiting for their pipeline {:.1} ({:.1} ms, {:.1} made on title threads), dropped with it not made {:.1}",
         per(drain[0]),
         per(drain[1]) / 1e6,
         per(drain[2]) / 1e3,
         per(stood[0]),
         per(stood[1]) / 1e3,
         per(stood[2]),
+        per(stood[3]),
     )
 }
 
@@ -13965,16 +13972,18 @@ mod present_tests {
 
     /// The frame line says, per frame, the work that held frames in a
     /// world's first minute: textures read and detiled for submissions,
-    /// and draws or dispatches standing for their pipeline on the title's
-    /// threads (with the pipelines those threads made).
+    /// and draws or dispatches waiting for their pipeline on the title's
+    /// threads (with the pipelines those threads made), and those dropped
+    /// with it not made apart.
     #[test]
     fn the_frame_line_says_the_heavy_work_per_frame() {
-        let text = heavy_work(2.0, [10, 40_000_000, 1_500_000], [6, 900_000, 4]);
+        let text = heavy_work(2.0, [10, 40_000_000, 1_500_000], [6, 900_000, 4, 10]);
         assert!(text.contains("textures detiled for submissions 5.0 (20.0 MB, 750.0 ms)"), "{text}");
-        let stood = "draws and dispatches waiting for their pipeline 3.0 (450.0 ms, 2.0 made on title threads)";
+        let stood = "draws and dispatches waiting for their pipeline 3.0 (450.0 ms, 2.0 made on title threads), \
+                     dropped with it not made 5.0";
         assert!(text.contains(stood), "{text}");
         // No frame counted: per frame is the count itself, never a division by 0.
-        let none = heavy_work(0.0, [1, 0, 0], [0; 3]);
+        let none = heavy_work(0.0, [1, 0, 0], [0; 4]);
         assert!(none.contains("textures detiled for submissions 1.0 (0.0 MB, 0.0 ms)"), "{none}");
     }
 }
