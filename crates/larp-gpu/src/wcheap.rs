@@ -266,7 +266,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
-        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
+        decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, None))
     } else {
         None
     };
@@ -312,7 +312,7 @@ fn object_created(resource: &Resource) -> bool {
             CREATING.with(|cell| cell.set(Some(c)));
             decided.ok().map(|heap| {
                 let object =
-                    crate::bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false, false);
+                    crate::bufobj::Object::new(resource.memory, resource.len, c.bind, c.mem_flags, heap, false, None);
                 crate::shadow::register_object(object.clone());
                 object
             })
@@ -422,7 +422,9 @@ pub fn created_borrowed(resource: Resource) {
             }
         })
     };
-    let object = decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, true));
+    let object = decided
+        .ok()
+        .map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, false, Some(resource.buffer)));
     let decided = match &object {
         Some(object) if crate::bufobj::created_borrowed(object) => {
             crate::shadow::register_object(object.clone());
@@ -461,7 +463,7 @@ pub fn buffer_releasing(resource: Resource) {
     if resource.memory == 0 || resource.mem_flags & 4 != 0 {
         return;
     }
-    if let Some(object) = crate::bufobj::released_borrowed(resource.memory) {
+    if let Some(object) = crate::bufobj::released_borrowed(resource.memory, resource.buffer) {
         crate::shadow::let_go_object(&object);
     }
     #[cfg(feature = "diagnostics")]
@@ -597,6 +599,9 @@ pub(crate) fn meeting(map: &BTreeMap<usize, Buf>, from: usize, to: usize) -> imp
 /// bind flags at +0xE).
 #[derive(Clone, Copy, Debug)]
 pub struct Resource {
+    /// The title's buffer object itself (its address): which of the
+    /// buffers over the same memory this is.
+    pub buffer: usize,
     pub mem_flags: u16,
     /// The bind flags (0x80: unordered access, written by shaders).
     /// Read by the diagnostics only (`crate::askwhy`).
