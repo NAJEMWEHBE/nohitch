@@ -1,4 +1,4 @@
-import { Fragment, useId } from 'react';
+import { useId, type CSSProperties } from 'react';
 import {
   OVERLAY_ITEMS,
   OVERLAY_LEVELS,
@@ -6,12 +6,14 @@ import {
   OVERLAY_SAMPLE_GRAPH,
   OVERLAY_SCALES,
   overlayPreviewLines,
+  overlayPreviewPanel,
   overlayPreviewZoom,
   planOverlayEnv,
   toggleOverlayItem,
   type OverlayChoice,
   type OverlayItemId,
   type OverlayLevel,
+  type OverlayPanelRow,
   type OverlayPreviewOptions,
   type OverlayScale,
 } from '../contracts/overlay';
@@ -22,7 +24,7 @@ const sizeName = (s: OverlayScale) => (s === 'auto' ? overlayText('overlay.size.
 const itemName = (id: OverlayItemId) => overlayText(`overlay.item.${id}` as OverlayStringKey);
 const onlyWhileNote = (id: OverlayItemId) => overlayText(`overlay.item.${id}.onlyWhile` as OverlayStringKey);
 
-/** The frame-time graph line: sample frame times, one spike, drawn as the Runtime draws it. */
+/** The frame-time graph line: sample frame times, one spike, across the panel as the Runtime draws it. */
 function SampleGraph() {
   const w = 120;
   const h = 22;
@@ -30,9 +32,73 @@ function SampleGraph() {
   const step = w / (OVERLAY_SAMPLE_GRAPH.length - 1);
   const points = OVERLAY_SAMPLE_GRAPH.map((v, i) => `${(i * step).toFixed(1)},${(h - (v / max) * (h - 2)).toFixed(1)}`).join(' ');
   return (
-    <svg className="kd-ov-graph" viewBox={`0 0 ${w} ${h}`} width={w} height={h} aria-hidden="true">
-      <polyline points={points} fill="none" stroke="currentColor" strokeWidth="1.2" />
+    <svg className="kd-ov-graph" viewBox={`0 0 ${w} ${h}`} width="100%" height={h} preserveAspectRatio="none" aria-hidden="true">
+      <polyline points={points} fill="none" stroke="currentColor" strokeWidth="1.2" vectorEffect="non-scaling-stroke" />
     </svg>
+  );
+}
+
+/**
+ * One row of the panel, placed as the Runtime places it: the head row on the character grid (the
+ * rate at twice the size); a label at the left and its value at the right edge; a value on a row
+ * of its own at the right; the level's name on its band.
+ */
+function PanelRow({ row, noteId }: { row: OverlayPanelRow; noteId: string }) {
+  const onlyWhile = row.item !== undefined && OVERLAY_ITEMS.find((i) => i.id === row.item)?.onlyWhile;
+  const note = onlyWhile ? { title: onlyWhileNote(row.item!), 'aria-describedby': `${noteId}-${row.item}` } : {};
+  if (row.band === 'graph') {
+    return (
+      <div className="kd-ov-line">
+        <SampleGraph />
+      </div>
+    );
+  }
+  if (row.band === 'title') {
+    return (
+      <div className="kd-ov-line kd-ov-title">
+        <span className="kd-ov-value">{row.spans[0]?.text}</span>
+      </div>
+    );
+  }
+  if (row.band === 'head') {
+    return (
+      <div className="kd-ov-line kd-ov-head">
+        {row.spans.map((s, n) => {
+          const width = s.text.length * (n === 0 ? 2 : 1);
+          return (
+            <span
+              key={n}
+              className={`kd-ov-span is-${s.tone}${n === 0 ? ' kd-ov-big' : ''}`}
+              style={{ gridColumn: `${s.column + 1} / span ${width}` }}
+            >
+              {s.text}
+            </span>
+          );
+        })}
+      </div>
+    );
+  }
+  const [first, second] = row.spans;
+  if (second) {
+    return (
+      <div className={`kd-ov-line is-${second.tone}`} {...note}>
+        <span className="kd-ov-label">{first.text}</span> <span className="kd-ov-value">{second.text}</span>
+      </div>
+    );
+  }
+  if (row.item) {
+    return (
+      <div className={`kd-ov-line is-${first.tone}`} {...note}>
+        <span className="kd-ov-label">{first.text}</span>
+      </div>
+    );
+  }
+  const atRight = first.column > 0;
+  const tone = first.tone === 'text' ? '' : ` is-${first.tone}`;
+  return (
+    <div className={`kd-ov-line${atRight ? ' kd-ov-sub' : ''}${tone}`}>
+      <span className="kd-ov-value">{first.text}</span>
+    </div>
   );
 }
 
@@ -47,39 +113,22 @@ export function OverlayPreview({
   preview?: OverlayPreviewOptions;
 }) {
   const noteId = useId();
-  const lines = overlayPreviewLines(choice, targetFps, preview);
-  const partTime = lines.filter((l) => l.onlyWhile);
+  const partTime = overlayPreviewLines(choice, targetFps, preview).filter((l) => l.onlyWhile);
+  const panel = overlayPreviewPanel(choice, targetFps, preview);
   const zoom = overlayPreviewZoom(choice.scale);
   return (
     <div className="kd-ov-preview">
       <div className="kd-label">{overlayText('overlay.preview')}</div>
       <div className="kd-ov-screen" data-corner={choice.position} role="group" aria-label={overlayText('overlay.preview')}>
-        {lines.length === 0 ? (
+        {!panel ? (
           <div className="kd-ov-off">{overlayText('overlay.previewOff')}</div>
         ) : (
-          <div className="kd-ov-panel" style={{ transform: `scale(${zoom})` }}>
-            {lines.map((l) =>
-              l.id === 'graph' ? (
-                <div key={l.id} className="kd-ov-line">
-                  <SampleGraph />
-                </div>
-              ) : (
-                <Fragment key={l.id}>
-                  <div
-                    className={`kd-ov-line is-${l.tone}`}
-                    title={l.onlyWhile ? onlyWhileNote(l.id) : undefined}
-                    aria-describedby={l.onlyWhile ? `${noteId}-${l.id}` : undefined}
-                  >
-                    <span className="kd-ov-label">{l.label}</span> <span className="kd-ov-value">{l.value}</span>
-                  </div>
-                  {l.sub && (
-                    <div className="kd-ov-line kd-ov-sub">
-                      <span className="kd-ov-value">{l.sub}</span>
-                    </div>
-                  )}
-                </Fragment>
-              )
-            )}
+          <div className="kd-ov-panel" style={{ transform: `scale(${zoom})` }} data-columns={panel.columns}>
+            <div className="kd-ov-grid" style={{ '--kd-ov-columns': panel.columns } as CSSProperties}>
+              {panel.rows.map((row, i) => (
+                <PanelRow key={i} row={row} noteId={noteId} />
+              ))}
+            </div>
           </div>
         )}
       </div>
