@@ -52,6 +52,20 @@ function getCheck(report, id) {
   return found;
 }
 
+// The verdict is the worst check (SKIP counts as nothing), and the JSON exit code
+// and the process exit code both follow it.
+function expectedVerdictOf(checks) {
+  if (checks.some((c) => c.status === 'BLOCKED')) return 'BLOCKED';
+  if (checks.some((c) => c.status === 'CHECK')) return 'CHECK';
+  return 'READY';
+}
+
+function assertCliContract(proc, json, strict) {
+  assert.equal(json.verdict, expectedVerdictOf(json.checks));
+  assert.equal(json.exitCode, computeExitCode(json.verdict, strict));
+  assert.equal(proc.status, json.exitCode, `stderr: ${proc.stderr}`);
+}
+
 test('1. Healthy host fixture produces READY verdict and exit code 0', () => {
   const report = evaluatePreflight(makeHealthyFixture());
 
@@ -284,11 +298,14 @@ test('10. CLI --json output and exit codes (0 on READY, 1 on BLOCKED)', () => {
       [CLI_PATH, '--json', '--cache-dir', cacheDir, '--save-dir', saveDir, '--shaders', shadersDir],
       { encoding: 'utf8' }
     );
-    assert.equal(okProc.status, 0, `Expected exit 0, stderr: ${okProc.stderr}`);
+    // The real host decides READY, CHECK or BLOCKED (RAM, cores, free disk, OS);
+    // the CLI must report it and exit with the matching code either way.
     const okJson = JSON.parse(okProc.stdout);
     assert.equal(okJson.tool, 'nohitch-preflight');
     assert.equal(okJson.checks.length, 6);
-    assert.ok(['READY', 'CHECK'].includes(okJson.verdict));
+    assertCliContract(okProc, okJson, false);
+    assert.equal(getCheck(okJson, 'cache_save_isolation').status, 'PASS');
+    assert.equal(getCheck(okJson, 'shader_replacements').status, 'PASS');
 
     // Trigger BLOCKED via nested cache inside saves
     const nestedCache = path.join(saveDir, 'nested-cache');
@@ -320,8 +337,11 @@ test('10. CLI --json output and exit codes (0 on READY, 1 on BLOCKED)', () => {
       [CLI_PATH, '--json', `--cache-dir=${cacheDir}`, `--save-dir=${saveDir}`, `--shaders=${shadersDir}`],
       { encoding: 'utf8' }
     );
-    assert.equal(checkDefaultProc.status, 0);
-    assert.equal(JSON.parse(checkDefaultProc.stdout).verdict, 'CHECK');
+    // The empty shader always makes it at least CHECK; a host problem can make it BLOCKED.
+    const checkDefaultJson = JSON.parse(checkDefaultProc.stdout);
+    assert.equal(getCheck(checkDefaultJson, 'shader_replacements').status, 'CHECK');
+    assert.ok(['CHECK', 'BLOCKED'].includes(checkDefaultJson.verdict));
+    assertCliContract(checkDefaultProc, checkDefaultJson, false);
 
     const checkStrictProc = spawnSync(
       process.execPath,
@@ -329,7 +349,9 @@ test('10. CLI --json output and exit codes (0 on READY, 1 on BLOCKED)', () => {
       { encoding: 'utf8' }
     );
     assert.equal(checkStrictProc.status, 1);
-    assert.equal(JSON.parse(checkStrictProc.stdout).verdict, 'CHECK');
+    const checkStrictJson = JSON.parse(checkStrictProc.stdout);
+    assert.ok(['CHECK', 'BLOCKED'].includes(checkStrictJson.verdict));
+    assertCliContract(checkStrictProc, checkStrictJson, true);
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
@@ -343,10 +365,16 @@ test('11. Real host self-check on this Windows PC (real os, fs.statfsSync, plain
     fs.mkdirSync(cacheDir);
     fs.mkdirSync(saveDir);
 
-    const report = evaluatePreflight({ cacheDir, saveDir });
+    // One memory sample, used by both the report and the expected result, so free
+    // RAM moving between two reads cannot flip the expectation. Disk probes stay real.
     const totalBytes = os.totalmem();
     const freeBytes = os.freemem();
     const logicalCores = os.cpus().length;
+    const report = evaluatePreflight({
+      cacheDir,
+      saveDir,
+      env: { totalMemBytes: totalBytes, freeMemBytes: freeBytes, cpuCores: logicalCores },
+    });
     const expectedRamStatus =
       totalBytes < 8 * GiB
         ? 'BLOCKED'
@@ -355,22 +383,19 @@ test('11. Real host self-check on this Windows PC (real os, fs.statfsSync, plain
           : 'PASS';
     const expectedCpuStatus =
       logicalCores < 4 ? 'BLOCKED' : logicalCores < 6 ? 'CHECK' : 'PASS';
-    const expectedVerdict =
-      expectedRamStatus === 'BLOCKED' || expectedCpuStatus === 'BLOCKED'
-        ? 'BLOCKED'
-        : expectedRamStatus === 'CHECK' || expectedCpuStatus === 'CHECK'
-          ? 'CHECK'
-          : 'READY';
+    const isWin64 = process.platform === 'win32' && process.arch === 'x64';
 
     assert.equal(report.checks.length, 6);
-    assert.equal(getCheck(report, 'os_arch').status, 'PASS');
+    // Off Windows x64 the OS check blocks by design; free disk is the host's.
+    assert.equal(getCheck(report, 'os_arch').status, isWin64 ? 'PASS' : 'BLOCKED');
     assert.equal(getCheck(report, 'ram_commit').status, expectedRamStatus);
     assert.equal(getCheck(report, 'cpu_cores').status, expectedCpuStatus);
     assert.equal(getCheck(report, 'cache_save_isolation').status, 'PASS');
-    assert.equal(getCheck(report, 'disk_space').status, 'PASS');
+    assert.ok(['PASS', 'CHECK', 'BLOCKED'].includes(getCheck(report, 'disk_space').status));
     assert.equal(getCheck(report, 'shader_replacements').status, 'SKIP');
+    const expectedVerdict = expectedVerdictOf(report.checks);
     assert.equal(report.verdict, expectedVerdict);
-    assert.equal(report.exitCode, expectedVerdict === 'BLOCKED' ? 1 : 0);
+    assert.equal(report.exitCode, computeExitCode(expectedVerdict, false));
 
     const plain = formatPlainReport(report);
     assert.match(plain, new RegExp(`VERDICT: ${expectedVerdict}`));
