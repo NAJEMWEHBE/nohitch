@@ -349,7 +349,7 @@
             <div class="choice-row" data-group="install-cmd">
               <button type="button" class="choice-btn" data-cmd="node tools/setup-doctor.mjs" aria-pressed="true">Setup Doctor</button>
               <button type="button" class="choice-btn" data-cmd="node tools/profile-cli.mjs list" aria-pressed="false">List Hardware Presets</button>
-              <button type="button" class="choice-btn" data-cmd="node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json" aria-pressed="false">Scrubbed Diagnostics</button>
+              <button type="button" class="choice-btn" data-cmd="node tools/diag-bundle.mjs --out .\diag.json" aria-pressed="false">Scrubbed Diagnostics</button>
             </div>
           </div>
           <div class="cmd-box" style="margin-top:0">
@@ -448,9 +448,9 @@
               <code>node tools/profile-cli.mjs list</code>
             </div>
             <div class="tool-row">
-              <div class="tool-row-top"><span class="tool-name">Diagnostic Bundle</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json">Copy</button></div>
+              <div class="tool-row-top"><span class="tool-name">Diagnostic Bundle</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/diag-bundle.mjs --out .\diag.json">Copy</button></div>
               <p class="tool-desc">Exports a report with Windows user-profile and UNC network paths, this PC's hostname and username, IPv4 addresses, e-mails and known token formats replaced. Read it before you share it.</p>
-              <code>node tools/diag-bundle.mjs --state-dir .\state --out .\state\diag.json</code>
+              <code>node tools/diag-bundle.mjs --out .\diag.json</code>
             </div>
             <div class="tool-row">
               <div class="tool-row-top"><span class="tool-name">Master Verification Gate</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/verify-all.mjs --no-build">Copy</button></div>
@@ -555,7 +555,7 @@
 
       const FIX_DATA = {
         stutter: { title: 'Stutter or micro-hitching during play', tag: 'Folder & VRAM', cause: 'Possible causes: a cloud-synced folder (OneDrive) locking files, shaders compiling on demand, or VRAM spilling into system RAM.', action: 'Keep NoHitch in a local folder like C:\\Games\\NoHitch and run Setup Doctor (GitHub clone) to check folder isolation. Lower texture quality if VRAM is full.', cmd: 'node tools/setup-doctor.mjs --work-dir .' },
-        dxgi: { title: 'DXGI Device Hung or driver timeout', tag: 'Diagnostics', cause: 'Possible causes: an unstable GPU overclock, a driver fault, or VRAM pressure.', action: 'Export a scrubbed diagnostic bundle (GitHub clone). The Control Deck cache button clears only its own folder, not the Runtime cache in %LOCALAPPDATA%\\larp.', cmd: 'node tools/diag-bundle.mjs --state-dir .\\state --out .\\state\\diag.json' },
+        dxgi: { title: 'DXGI Device Hung or driver timeout', tag: 'Diagnostics', cause: 'Possible causes: an unstable GPU overclock, a driver fault, or VRAM pressure.', action: 'Export a scrubbed diagnostic bundle (GitHub clone). The Control Deck cache button clears only its own folder, not the Runtime cache in %LOCALAPPDATA%\\larp.', cmd: 'node tools/diag-bundle.mjs --out .\\diag.json' },
         ram16: { title: 'Crash or freeze during shader builds on 16 GB RAM', tag: 'Commit Gate', cause: 'Possible cause: too many shader compiles at once for the free Windows commit.', action: 'The Runtime already limits compiles to one per free GiB of commit above 2 GiB. In the Control Deck pick Low-Commit Safe Compile (sends a worker cap of 4 at launch) and set the pagefile to System Managed.', cmd: 'node tools/setup-doctor.mjs' },
         upscaler: { title: 'No DLSS on AMD Radeon or Intel Arc', tag: 'Vendor Upscaler', cause: 'DLSS and DLSS frame generation need an NVIDIA RTX card.', action: 'Use FSR upscaling and FSR frame generation in the Runtime (on Intel, or the title\'s own upscaler; there is no XeSS). Untested on AMD and Intel hardware.', cmd: 'node tools/profile-cli.mjs show amd-radeon-rdna' },
         ntsc: { title: 'Rhythmic hitch about every 17 seconds on a 59.94 Hz TV', tag: '59.94 Hz Display', cause: 'Possible cause: a 60 Hz frame timer against a 59.94 Hz (60000/1001) display gives one repeated or dropped frame about every 17 seconds.', action: 'Use the display\'s native 59.94 Hz mode. The Runtime reads display modes as fractions; its pacer runs on a whole-microsecond grid. Not tested on a TV.', cmd: 'node tools/setup-doctor.mjs' },
