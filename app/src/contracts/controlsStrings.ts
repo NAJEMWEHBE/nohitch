@@ -32,6 +32,25 @@ export const CONTROLS_STRINGS = {
     'controls.testStrip.label': 'Input test strip',
     'controls.testStrip.standby':
       'Controller and keyboard test area — live input highlight connects here.',
+    'controls.testStrip.title': 'Press any button to test',
+    'controls.testStrip.liveSdl': 'Live: press a controller button, a key or a mouse button.',
+    'controls.testStrip.liveFallback':
+      'Live: Xbox controllers, keys and mouse buttons light up here.',
+    'controls.testStrip.idle':
+      'Keys and mouse buttons light up here. The controller test runs while this tab is in front.',
+    'controls.testStrip.paused':
+      'Paused while game is running — active device shown from live status',
+    'controls.testStrip.activeDevice': 'Active device: {device}',
+    'controls.testStrip.captureOff': 'Test paused while you pick a key.',
+    'controls.testStrip.pressedLabel': 'Inputs pressed now',
+    'controls.testStrip.hint.notDetected':
+      'No controller detected. Plug it in or pair it, then press a button.',
+    'controls.testStrip.hint.remoteDesktop':
+      'Remote Desktop: controllers plugged into this PC do not show in a remote session.',
+    'controls.testStrip.hint.sdlMissing':
+      'Copy SDL3.dll beside NoHitch to test PlayStation pads. Xbox pads still light up.',
+    'controls.testStrip.input.guide': 'Home button',
+    'controls.testStrip.input.touchpad': 'Touchpad',
 
     // Diagnostics & banners
     'controls.error.brokenTitle': 'Keymap file has an invalid line (line {line})',
@@ -213,6 +232,25 @@ export const CONTROLS_STRINGS = {
     'controls.testStrip.label': 'شريط اختبار الأزرار',
     'controls.testStrip.standby':
       'مساحة اختبار اليد ولوحة المفاتيح — يظهر هنا تمييز الأزرار المباشر.',
+    'controls.testStrip.title': 'اضغط أي زر للاختبار',
+    'controls.testStrip.liveSdl': 'مباشر: اضغط زرًا في يد التحكم أو مفتاحًا أو زر الفأرة.',
+    'controls.testStrip.liveFallback':
+      'مباشر: تضيء هنا أيادي إكس بوكس والمفاتيح وأزرار الفأرة.',
+    'controls.testStrip.idle':
+      'تضيء هنا المفاتيح وأزرار الفأرة. يعمل اختبار يد التحكم عندما تكون هذه الصفحة في المقدمة.',
+    'controls.testStrip.paused':
+      'الاختبار متوقف أثناء تشغيل اللعبة — الجهاز النشط معروض من الحالة المباشرة',
+    'controls.testStrip.activeDevice': 'الجهاز النشط: {device}',
+    'controls.testStrip.captureOff': 'الاختبار متوقف أثناء اختيار المفتاح.',
+    'controls.testStrip.pressedLabel': 'المدخلات المضغوطة الآن',
+    'controls.testStrip.hint.notDetected':
+      'لم يتم العثور على يد تحكم. صِلها أو اقرنها، ثم اضغط زرًا.',
+    'controls.testStrip.hint.remoteDesktop':
+      'سطح المكتب البعيد: أيادي التحكم الموصولة بهذا الجهاز لا تظهر في الجلسة البعيدة.',
+    'controls.testStrip.hint.sdlMissing':
+      'انسخ ملف SDL3.dll بجانب NoHitch لاختبار أيادي بلايستيشن. أيادي إكس بوكس تضيء كالمعتاد.',
+    'controls.testStrip.input.guide': 'زر الصفحة الرئيسية',
+    'controls.testStrip.input.touchpad': 'لوحة اللمس',
 
     // Diagnostics & banners
     'controls.error.brokenTitle': 'ملف الأزرار يحتوي على سطر غير صالح (سطر {line})',

@@ -697,6 +697,9 @@ mod scan {
     }
 }
 
+/// How long [`Launcher::try_running`] waits out a short status call before it says "unknown".
+const TRY_RUNNING_WAIT: Duration = Duration::from_millis(50);
+
 /// Exit code given to every process Stop ends (the same code `Child::kill` uses).
 const STOP_EXIT_CODE: u32 = 1;
 /// How long Stop waits for the job's processes to be gone.
@@ -718,19 +721,48 @@ struct Tracked {
     log_path: PathBuf,
 }
 
+/// Run right before the Runtime spawns, and waited for.
+type BeforeSpawn = Box<dyn Fn() + Send + Sync>;
+
 /// Holds at most one Runtime process tree.
 #[derive(Default)]
 pub struct Launcher {
     inner: Mutex<Option<Tracked>>,
     /// The Runtime exe and its launch log, to find a Runtime an earlier Deck started.
     runtime: Option<(PathBuf, PathBuf)>,
+    /// ADR 0007: the live button test closes every pad here, before the Runtime exists.
+    before_spawn: Option<BeforeSpawn>,
 }
 
 impl Launcher {
     /// A launcher that also finds a Runtime started by an earlier Deck: before any
     /// status, start or stop, a live process running `runtime_exe` is taken over.
     pub fn with_runtime(runtime_exe: PathBuf, log_path: PathBuf) -> Launcher {
-        Launcher { inner: Mutex::new(None), runtime: Some((runtime_exe, log_path)) }
+        Launcher { inner: Mutex::new(None), runtime: Some((runtime_exe, log_path)), before_spawn: None }
+    }
+
+    /// Runs `hook` on every start right before the Runtime spawns, and waits for it. It
+    /// runs while the launcher is held: it must not call back into this launcher.
+    pub fn with_before_spawn(mut self, hook: impl Fn() + Send + Sync + 'static) -> Launcher {
+        self.before_spawn = Some(Box::new(hook));
+        self
+    }
+
+    /// Whether a Runtime runs (this Deck's child or one an earlier Deck started), waiting at
+    /// most [`TRY_RUNNING_WAIT`] for the launcher: `None` while a start, status or stop holds
+    /// it longer (a start waits in the pre-spawn hook, so this must never block on it).
+    pub fn try_running(&self) -> Option<bool> {
+        let deadline = Instant::now() + TRY_RUNNING_WAIT;
+        let mut guard = loop {
+            match self.inner.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        self.adopt_running(&mut guard);
+        Some(guard.as_mut().is_some_and(is_running))
     }
 
     /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
@@ -797,6 +829,11 @@ impl Launcher {
         }
 
         let job = job::Job::new().map_err(|e| format!("Could not set up Runtime tracking: {e}"))?;
+        // ADR 0007: every pad the Deck holds is closed, and SDL's gamepads stopped, before the
+        // Runtime exists (no Bluetooth pad held twice, no press reaching the title).
+        if let Some(hook) = &self.before_spawn {
+            hook();
+        }
         let mut child = cmd.spawn().map_err(|e| format!("Could not start the Runtime: {e}"))?;
         // Assign at once, before the Runtime gets far enough to relaunch itself: its
         // successor is then born inside the job.
@@ -1337,6 +1374,70 @@ mod tests {
         let again = l.start(&plan).unwrap();
         assert!(again.running);
         l.stop();
+    }
+
+    /// ADR 0007: the Deck's live button test closes every pad before the Runtime spawns.
+    /// The hook runs before `spawn`: a spawn that fails has still run it.
+    #[test]
+    fn the_pre_spawn_hook_runs_before_the_runtime_is_spawned() {
+        let state = temp_dir("hook");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let l = Launcher::default().with_before_spawn(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let plan = LaunchPlan {
+            program: state.join("no-such-runtime.exe"),
+            args: vec![],
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let err = l.start(&plan).unwrap_err();
+        assert!(err.contains("Could not start the Runtime"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the hook did not run before spawn");
+
+        // A real start runs it once more, and only once.
+        let ping = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            ..plan
+        };
+        assert!(l.start(&ping).unwrap().running);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // A refused start (already running) spawns nothing and needs no close.
+        assert!(l.start(&ping).is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        l.stop();
+    }
+
+    /// The input test asks "is a Runtime running?" from any thread, also while a launch holds
+    /// the launcher (and waits in the pre-spawn hook for the pads to close): it must never
+    /// block there, and a busy launcher counts as running.
+    #[test]
+    fn try_running_never_blocks_and_a_busy_launcher_is_unknown() {
+        let state = temp_dir("try");
+        let l = Launcher::default();
+        assert_eq!(l.try_running(), Some(false));
+        {
+            let _launching = l.inner.lock().unwrap();
+            assert_eq!(l.try_running(), None);
+        }
+        let plan = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        l.start(&plan).unwrap();
+        assert_eq!(l.try_running(), Some(true));
+        l.stop();
+        assert_eq!(l.try_running(), Some(false));
     }
 
     /// Every process on the machine, read with a Toolhelp snapshot (independent of the
