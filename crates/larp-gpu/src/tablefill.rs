@@ -72,6 +72,7 @@ thread_local! {
 /// set would be read in the wrong words by the title's own fill: counted,
 /// and the first said.
 pub fn filled(table: u64, layout: u64) {
+    let _ft = crate::frametime::enter_descriptors();
     add(N::Fills, 1);
     if layout != 0 {
         // SAFETY: the layout the title's fill has just read, title data.
