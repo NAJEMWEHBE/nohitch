@@ -73,7 +73,15 @@ impl File {
             .iter()
             .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
         {
-            self.lines[i] = line;
+            // The line's own comment stays after the new value.
+            let old = &self.lines[i];
+            let comment = old
+                .split_once('=')
+                .and_then(|(_, v)| v.find([';', '#']).map(|at| v[at..].to_owned()));
+            self.lines[i] = match comment {
+                Some(c) => format!("{line} {c}"),
+                None => line,
+            };
             return;
         }
         let header = format!("[{}]", section(page));
@@ -177,4 +185,20 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_keeps_an_inline_comment() {
+        let mut f = File::parse("[picture]\nfoo = 1 ; keep this note\nbar = 2\n");
+        f.set("foo", "3", Page::Picture);
+        f.set("bar", "4", Page::Picture);
+        let text = f.text();
+        assert!(text.contains("foo = 3 ; keep this note"), "{text}");
+        assert!(text.contains("bar = 4"), "{text}");
+        assert_eq!(f.entries().find(|e| e.key == "foo").map(|e| e.value), Some("3"));
+    }
 }
