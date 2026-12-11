@@ -555,17 +555,15 @@ try {
 
     # --- 6. Hygiene checks on staged text files AND staged binaries (ASCII + UTF-16LE) ---
     $textExts = @('.txt', '.md', '.json', '.toml', '.yaml', '.yml', '.ini', '.cfg', '.hlsl', '.glsl', '.xml')
+    # Every staged file with a text extension (bindings.ini, licences, the manifest, shader
+    # folder text), plus LICENSE, which has none: a list kept by hand missed new ones.
     $stagedTextFiles = New-Object System.Collections.Generic.List[string]
-    $stagedTextFiles.Add((Join-Path $stageDir 'README.md'))
     $stagedTextFiles.Add((Join-Path $stageDir 'LICENSE'))
-    $stagedTextFiles.Add($stagedSdlLicense)
-    $stagedTextFiles.Add($internalManifestPath)
-    foreach ($sf in (Get-ChildItem -LiteralPath $stagedShadersDir -Recurse -File)) {
+    foreach ($sf in (Get-ChildItem -LiteralPath $stageDir -Recurse -File)) {
         if ($textExts -contains $sf.Extension.ToLowerInvariant()) {
             $stagedTextFiles.Add($sf.FullName)
         }
-    }
-    Assert-NoPersonalPathLeaks -FilePaths $stagedTextFiles.ToArray()
+    }    Assert-NoPersonalPathLeaks -FilePaths $stagedTextFiles.ToArray()
 
     $stagedBinaryFiles = New-Object System.Collections.Generic.List[string]
     foreach ($bf in (Get-ChildItem -LiteralPath $stageDir -Recurse -File)) {

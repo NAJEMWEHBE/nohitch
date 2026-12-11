@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - The game starts borderless over its monitor instead of in a window whose title bar and edges push part of the picture off screen, when the monitor has the picture's shape (a 21:9 or 16:10 monitor keeps the window, since borderless would stretch the picture). Alt+Enter still switches between the two; `LARP_BORDERLESS=off` starts in a window.
 
+- A `bindings.ini` saved as "UTF-8 with BOM" (Notepad's choice) no longer turns mouse and keyboard off: the Runtime read the byte-order mark as part of the first line and refused the file.
+
 - PlayStation pads (DualShock 4 and DualSense) work from the release zip: it now ships `SDL3.dll` (official SDL 3.4.22 Windows x64 build, zlib licence in `licenses/SDL3-LICENSE.txt`) beside `nohitch-runtime.exe`. Before, the Runtime found no `SDL3.dll` and read pads through XInput only, which sees neither. `tools/package-nohitch.ps1` takes `-SdlDll` (and `-SdlLicense`) and refuses to package without an x64 `SDL3.dll`; the release workflow downloads the pinned SDL zip and checks its SHA-256 first.
 
 ## [1.1.0] - 2026-12-11

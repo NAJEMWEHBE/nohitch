@@ -36,4 +36,21 @@ describe('controls: the shipped mouse and keyboard layout', () => {
     expect(layout.menuMouse).toBe(false);
     expect(layout.rows).toEqual([{ input: 'B', label: 'B (back)', keys: ['Esc'] }]);
   });
+
+  it('skips every setting the Runtime reads, not only the ones known today', () => {
+    // Each `out.eq_ignore_ascii_case("Name")` in mnk.rs's parse() except Sprint is a setting line.
+    const parse = mnk.slice(mnk.indexOf('fn parse('), mnk.indexOf('fn config('));
+    const settings = [...parse.matchAll(/out\.eq_ignore_ascii_case\("([A-Za-z]+)"\)/g)]
+      .map((m) => m[1])
+      .filter((name) => name !== 'Sprint');
+    expect(settings).toContain('InvertY');
+    for (const name of settings) {
+      expect(parseLayout(`${name} = 1\nB = Esc\n`).rows.map((r) => r.input), name).toEqual(['B']);
+    }
+  });
+
+  it('reads input names in any case and joins an input given twice, as the Runtime does', () => {
+    const layout = parseLayout('a = Enter\nA = Space\n');
+    expect(layout.rows).toEqual([{ input: 'A', label: 'A (confirm)', keys: ['Enter', 'Space'] }]);
+  });
 });
