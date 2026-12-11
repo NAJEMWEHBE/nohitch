@@ -339,22 +339,30 @@ fn copy_runs_any(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
     runs
 }
 
-/// Parses `LARP_HEAP_COPY_QUEUE`: only `"1"` forces the dedicated copy queue.
+/// Parses `LARP_HEAP_COPY_QUEUE`. The legacy copy-queue path is the default
+/// until the inline path has had a live play-test; only `"0"` turns the inline
+/// path on.
 fn parse_heap_copy_queue(val: Option<&std::ffi::OsStr>) -> bool {
-    val.is_some_and(|v| v == "1")
+    !val.is_some_and(|v| v == "0")
 }
 
-/// `LARP_HEAP_COPY_QUEUE=1`: full rollback to the legacy upload path (dedicated
-/// copy queue, direct `Staging` announcements without CPU scratch coalescing,
-/// and immediate `object_send` submission timing, for A/B comparison).
+/// The legacy upload path (dedicated copy queue, direct `Staging`
+/// announcements without CPU scratch coalescing, and immediate `object_send`
+/// submission timing) is the default. `LARP_HEAP_COPY_QUEUE=0` turns on the
+/// inline uploads, CPU coalescing and deferred object sends.
 pub(crate) fn heap_copy_queue_forced() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
     *FORCED.get_or_init(|| {
         let on = parse_heap_copy_queue(std::env::var_os("LARP_HEAP_COPY_QUEUE").as_deref());
         if on {
             tracing::info!(
-                "heapfeed and buffer uploads: full legacy rollback enabled (LARP_HEAP_COPY_QUEUE=1: copy queue, \
-                 direct staging, immediate object_send)"
+                "heapfeed and buffer uploads: legacy path (copy queue, direct staging, immediate object_send); \
+                 LARP_HEAP_COPY_QUEUE=0 turns on inline uploads"
+            );
+        } else {
+            tracing::info!(
+                "heapfeed and buffer uploads: inline uploads, CPU coalescing and deferred object sends on \
+                 (LARP_HEAP_COPY_QUEUE=0)"
             );
         }
         on
@@ -15382,9 +15390,10 @@ mod per_draw_tests {
         use crate::queues::{COMPUTE, GRAPHICS};
         use std::ffi::OsStr;
 
-        // Env parser: only "1" forces the legacy copy-queue path.
-        assert!(!parse_heap_copy_queue(None));
-        assert!(!parse_heap_copy_queue(Some(OsStr::new(""))));
+        // Env parser: the legacy copy-queue path is the default until the inline
+        // path has a live play-test; only "0" turns the inline path on.
+        assert!(parse_heap_copy_queue(None));
+        assert!(parse_heap_copy_queue(Some(OsStr::new(""))));
         assert!(!parse_heap_copy_queue(Some(OsStr::new("0"))));
         assert!(parse_heap_copy_queue(Some(OsStr::new("1"))));
 
