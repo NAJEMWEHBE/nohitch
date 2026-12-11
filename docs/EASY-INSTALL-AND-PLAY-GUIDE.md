@@ -68,7 +68,7 @@ Not sure what GPU you have? Press **Detect my hardware** in the Control Deck: it
 1. Press **Detect my hardware**.
 2. Read the setup sheet: each row shows your value, the recommended one and why. **Certain** means a hard fact about your hardware; **Estimate** means a rule of thumb you may want to adjust.
 3. Pick **Performance**, **Balanced** or **Quality**, and answer **Is G-SYNC or FreeSync on for this display?** Target FPS stays unticked until you answer.
-4. Untick any row you want to keep as it is, then press **Apply**. Only ticked rows change; values you set by hand start unticked. Frame generation and the upscaler tick together. A value your card cannot run (DLSS on AMD or Intel) is ticked and locked, with its reason, because Apply must change it.
+4. Untick any row you want to keep as it is, then press **Apply**. Only ticked rows change; values you set by hand start unticked. Frame generation ticks together with the upscaler and the FPS target. A value your card cannot run (DLSS on AMD or Intel) is ticked and locked, with its reason, because Apply must change it.
 
 ### Only 16 GB of RAM?
 
