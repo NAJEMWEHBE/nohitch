@@ -137,6 +137,47 @@ describe('the live preview shows the right lines per level', () => {
     expect(overlayPreviewLines(choice({ level: 'fps' }), 144)[0].value).toBe('144');
   });
 
+  it("Detailed: every value in the Runtime's own format (hud.rs panel), sample figures at target 60", () => {
+    const lines = overlayPreviewLines(choice({ level: 'detailed' }), 60);
+    const v = Object.fromEntries(lines.map((l) => [l.id, l.sub ? `${l.value} | ${l.sub}` : l.value]));
+    expect(v).toEqual({
+      fps: '60',
+      frametime: '16.7 ms',
+      low1: '53 fps · 10 s',
+      shaders: '312 left · 46/s',
+      graph: '',
+      cpu: 'prep 4.2 · wait 2.5 ms',
+      gpu: '13.7 ms · 82%',
+      draws: '4812 per frame',
+      pipelines: '1204 made · 0 wait · 0 drop',
+      stall: '41 ms · shader wait · 12 s ago',
+      vram: '6.2 / 9.8 GB',
+      upscaler: 'DLSS K · Quality | 1707x960 → 2560x1440',
+      framegen: 'off',
+      cost: '0.08 ms · GPU 0.05',
+    });
+  });
+
+  it("colours as the Runtime does: the 1% low by the FPS rule, shader building and the last stall amber", () => {
+    const tone = Object.fromEntries(overlayPreviewLines(choice({ level: 'detailed' }), 60).map((l) => [l.id, l.tone]));
+    expect(tone.fps).toBe('good');
+    expect(tone.low1).toBe('warn');
+    expect(tone.shaders).toBe('warn');
+    expect(tone.stall).toBe('warn');
+  });
+
+  it('with frame generation, its own line names it; the base rate sits under FPS only when that line is not drawn', () => {
+    const detailed = overlayPreviewLines(choice({ level: 'detailed' }), 60, { frameGen: true });
+    expect(detailed.find((l) => l.id === 'framegen')!.value).toBe('DLSS · 30 → 60 fps');
+    expect(detailed.find((l) => l.id === 'fps')!.value).toBe('60');
+    expect(overlayPreviewLines(choice({ level: 'simple' }), 60, { frameGen: true })[0].value).toBe('60 · 30 base ×2 FG');
+  });
+
+  it('the upscaler sizes are drawn on a row of their own, as in game', () => {
+    const html = renderToStaticMarkup(createElement(OverlayPreview, { choice: choice({ level: 'detailed' }), targetFps: 60 }));
+    expect(html).toMatch(/<div class="kd-ov-line kd-ov-sub"><span class="kd-ov-value">1707x960 → 2560x1440<\/span><\/div>/);
+  });
+
   it('draws the panel, labelled as a preview with sample figures, in the chosen corner', () => {
     const html = renderToStaticMarkup(
       createElement(OverlayPreview, { choice: choice({ level: 'simple', position: 'bottom-right' }), targetFps: 60 })

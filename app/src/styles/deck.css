@@ -784,6 +784,11 @@ select {
   color: var(--kd-text-mid);
 }
 
+/* A second row under a line (the upscaler's sizes), at the right as the Runtime draws it. */
+.kd-ov-sub {
+  text-align: right;
+}
+
 .kd-ov-line.is-good .kd-ov-value {
   color: var(--kd-flag-green);
 }
