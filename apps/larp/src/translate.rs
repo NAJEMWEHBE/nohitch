@@ -860,8 +860,8 @@ mod tests {
     fn threads_making_pipelines_follow_commit_headroom() {
         // Plenty: the count stands.
         assert_eq!(worker_threads(None, 20, Some(64 * GIB)), 20);
-        // 6 GiB: four slots over the 2 GiB reserve.
-        assert_eq!(worker_threads(None, 20, Some(6 * GIB)), 4);
+        // 6 GiB: 4 GiB over the 2 GiB reserve at 512 MiB/slot = 8 slots.
+        assert_eq!(worker_threads(None, 20, Some(6 * GIB)), 8);
         assert_eq!(worker_threads(Some(2), 20, Some(6 * GIB)), 2);
         // Nearly out: one at a time.
         assert_eq!(worker_threads(None, 20, Some(GIB)), 1);
