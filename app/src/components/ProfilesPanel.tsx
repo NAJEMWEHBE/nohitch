@@ -14,6 +14,7 @@ import {
   UPSCALER_QUALITY_DEFAULT,
   launchSettingsFor,
   listUnwiredProfileFields,
+  parseTargetFps,
   planRuntimeEnv,
 } from '../contracts/launch';
 
@@ -22,6 +23,37 @@ const CATALOG_RUNTIME_VAR: Record<string, string> = {
   'upscaler-quality': 'Sent at launch: LARP_UPSCALER_SCALE (with DLSS or FSR)',
   'dred-mode': `Sent at launch: LARP_D3D12_DRED (${DRED_MODE_ALWAYS_ON} only)`,
 };
+
+/**
+ * The target FPS box: typing edits a draft, and the value is committed on Enter or when the
+ * box loses focus (a half-typed "1" on the way to "144" is never applied). Escape or an
+ * entry outside 1 to 1000 puts the saved value back.
+ */
+export function TargetFpsField({ value, onCommit }: { value: number; onCommit: (fps: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = () => {
+    if (draft === null) return;
+    const fps = parseTargetFps(draft);
+    setDraft(null);
+    if (fps !== null && fps !== value) onCommit(fps);
+  };
+  return (
+    <input
+      type="number"
+      aria-label="Target FPS"
+      min={1}
+      max={1000}
+      step={1}
+      value={draft ?? String(value)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') commit();
+        if (e.key === 'Escape') setDraft(null);
+      }}
+    />
+  );
+}
 
 interface ProfilesPanelProps {
   activeProfile: TuningProfile;
@@ -412,18 +444,11 @@ export function ProfilesPanel({
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <span className="kd-label">Target FPS ({activeProfile.targetFps} FPS)</span>
-                <input
-                  type="number"
-                  aria-label="Target FPS"
-                  min={1}
-                  max={1000}
-                  step={1}
+                <TargetFpsField
                   value={activeProfile.targetFps}
-                  onChange={(e) => {
-                    const fps = Math.round(Number(e.target.value));
-                    if (!Number.isFinite(fps) || fps < 1 || fps > 1000) return;
-                    onChangeProfile({ ...activeProfile, targetFps: fps, targetFrameMs: Number((1000 / fps).toFixed(2)) });
-                  }}
+                  onCommit={(fps) =>
+                    onChangeProfile({ ...activeProfile, targetFps: fps, targetFrameMs: Number((1000 / fps).toFixed(2)) })
+                  }
                 />
               </label>
 
