@@ -22,8 +22,9 @@
 //! Settings, read once at start (the Control Deck sends them):
 //! `LARP_OVERLAY=off|fps|simple|detailed|custom:<item,item,...>` (FPS if
 //! unset), `LARP_OVERLAY_POS=top-left|top-right|bottom-left|bottom-right`
-//! (top-left), `LARP_OVERLAY_SCALE=100|125|150|200` (by the output's
-//! height if unset: 100 to 1080 lines, 150 to 1440, 200 above) and
+//! (top-left), `LARP_OVERLAY_SCALE=auto|100|125|150|200` (`auto`, as when
+//! unset: by the output's height, 100 to 1080 lines, 150 to 1440, 200
+//! above) and
 //! `LARP_OVERLAY_KEYS=<toggle>,<cycle>` (`rshift+f12,rshift+f11`). The
 //! toggle key turns the overlay off and back to the level it had; the
 //! cycle key steps Off, FPS, Simple, Detailed (and Custom, when one is
@@ -179,12 +180,20 @@ pub struct Setting {
     pub custom: Items,
 }
 
+/// [`read_level`] without its warning.
+pub fn parse_level(value: &str) -> Result<Setting, String> {
+    read_level(value).map(|(setting, _)| setting)
+}
+
 /// Reads `LARP_OVERLAY`'s value: `off`, `fps`, `simple`, `detailed` or
 /// `custom:<item,item,...>` (the ids of [`ITEMS`], in any order; case and
-/// spaces do not matter). Err: why the value is not one.
-pub fn parse_level(value: &str) -> Result<Setting, String> {
+/// spaces do not matter). An id the Runtime does not know (a newer
+/// Deck's) is skipped and the rest kept, with one warning naming every id
+/// skipped; a list with none it knows is not taken. Err: why the value is
+/// not one.
+pub fn read_level(value: &str) -> Result<(Setting, Option<String>), String> {
     let v = value.trim().to_ascii_lowercase();
-    let level = |level| Ok(Setting { level, custom: Items::NONE });
+    let level = |level| Ok((Setting { level, custom: Items::NONE }, None));
     match v.as_str() {
         "off" | "0" | "false" | "none" => level(Level::Off),
         "fps" | "1" | "on" | "true" => level(Level::Fps),
@@ -198,6 +207,7 @@ pub fn parse_level(value: &str) -> Result<Setting, String> {
                 ));
             };
             let mut custom = Items::NONE;
+            let mut unknown = Vec::new();
             for name in list.split(',') {
                 let name = name.trim();
                 if name.is_empty() {
@@ -205,16 +215,18 @@ pub fn parse_level(value: &str) -> Result<Setting, String> {
                 }
                 match ITEMS.iter().find(|(_, id, _)| *id == name) {
                     Some(&(item, _, _)) => custom = custom.with(item),
-                    None => {
-                        let known: Vec<&str> = ITEMS.iter().map(|(_, id, _)| *id).collect();
-                        return Err(format!("`{name}` is not an item; the items are {}", known.join(", ")));
-                    }
+                    None => unknown.push(format!("`{name}`")),
                 }
             }
+            let known = || ITEMS.iter().map(|(_, id, _)| *id).collect::<Vec<_>>().join(", ");
+            let unknown = (!unknown.is_empty()).then(|| {
+                let (them, are) = if unknown.len() == 1 { ("it", "is not an item") } else { ("them", "are not items") };
+                format!("{} {are}; skipped {them} (the items are {})", unknown.join(", "), known())
+            });
             if custom.is_empty() {
-                return Err("custom: names no item".to_owned());
+                return Err(unknown.unwrap_or_else(|| "custom: names no item".to_owned()));
             }
-            Ok(Setting { level: Level::Custom, custom })
+            Ok((Setting { level: Level::Custom, custom }, unknown))
         }
     }
 }
@@ -440,10 +452,12 @@ impl KeyFilter {
 
     /// A window message: whether it is the overlay's (and goes no further),
     /// and the action a press asks for. `held(modifier)` says whether that
-    /// modifier is down as the message is handled. A press of a chord's key
-    /// with its modifier held is taken, its first message acting and its
-    /// repeats not; the key's release is taken with it. Focus lost forgets
-    /// what was taken.
+    /// modifier is down as the message is handled. A first press of a
+    /// chord's key with its modifier held is taken and acts; its repeats
+    /// are taken and do not act, and its release is taken with it. A repeat
+    /// of a key pressed before its modifier (F12 held, then Right Shift) is
+    /// no press: it neither acts nor is taken, and goes on as its press did.
+    /// Focus lost forgets what was taken.
     pub fn message(
         &mut self,
         keys: &Keys,
@@ -455,12 +469,13 @@ impl KeyFilter {
         match message {
             WM_KEYDOWN | WM_SYSKEYDOWN if wparam < 256 => {
                 let vk = wparam as u8;
+                if lparam & REPEAT != 0 {
+                    return (self.taken(vk), None);
+                }
                 for (chord, action) in [(keys.toggle, Action::Toggle), (keys.cycle, Action::Cycle)] {
                     if chord.key == vk && (chord.modifier == Modifier::None || held(chord.modifier)) {
-                        let repeat = lparam & REPEAT != 0;
-                        let first = !(repeat && self.taken(vk));
                         self.set(vk, true);
-                        return (true, first.then_some(action));
+                        return (true, Some(action));
                     }
                 }
                 (self.taken(vk), None)
@@ -544,13 +559,15 @@ pub struct ShaderLine {
 impl ShaderLine {
     /// The line while `left` pipelines wait to be made (made at `rate` a
     /// second): shown while any do, and for [`SHADERS_HOLD`] after the
-    /// queue is empty; none before any were.
-    pub fn line(&mut self, left: u64, rate: f32, now: Instant) -> Option<(u64, f32)> {
+    /// queue is empty (from `emptied`, when the queue last emptied, where
+    /// that is after the last look that saw it busy); none before any were.
+    pub fn line(&mut self, left: u64, rate: f32, now: Instant, emptied: Option<Instant>) -> Option<(u64, f32)> {
         if left > 0 {
             self.busy_at = Some(now);
             return Some((left, rate));
         }
-        let at = self.busy_at?;
+        let seen = self.busy_at?;
+        let at = emptied.filter(|&e| e > seen && e <= now).unwrap_or(seen);
         if now.saturating_duration_since(at) < SHADERS_HOLD {
             Some((0, rate))
         } else {
@@ -560,11 +577,10 @@ impl ShaderLine {
     }
 }
 
-/// The frame rate's colour against the target, by the rate as it shows
-/// (to a whole frame): green at or above the target, amber below, red under
-/// half of it (the Control Deck's `fpsTone`).
+/// The frame rate's colour against the target, by the rate as measured
+/// (not as shown, to a whole frame): green at or above the target, amber
+/// below, red under half of it (the Control Deck's `fpsTone`).
 pub fn fps_colour(fps: f32, target: f32) -> [u8; 3] {
-    let fps = fps.round();
     if fps >= target {
         GREEN
     } else if fps >= target / 2.0 {
@@ -1030,7 +1046,13 @@ fn config() -> &'static Config {
         let read = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let warn = |name: &str, e: String| tracing::warn!("performance overlay: {name} not taken: {e}");
         let start = read("LARP_OVERLAY")
-            .and_then(|v| parse_level(&v).map_err(|e| warn("LARP_OVERLAY", e)).ok())
+            .and_then(|v| read_level(&v).map_err(|e| warn("LARP_OVERLAY", e)).ok())
+            .map(|(setting, skipped)| {
+                if let Some(skipped) = skipped {
+                    tracing::warn!("performance overlay: LARP_OVERLAY: {skipped}");
+                }
+                setting
+            })
             .unwrap_or(Setting { level: Level::Fps, custom: Items::NONE });
         let corner = read("LARP_OVERLAY_POS")
             .and_then(|v| parse_corner(&v).map_err(|e| warn("LARP_OVERLAY_POS", e)).ok())
@@ -1077,11 +1099,17 @@ pub(crate) fn on() -> bool {
 }
 
 /// Sets the level; a level that is not off shows its name for a second.
+/// On again after Off, the frames are counted anew: the time it was off is
+/// no frame (nor a stall), and the figures before it are gone.
 pub fn set_level(new: Level) {
     let was = level();
     LEVEL.store(new as u8, Ordering::Release);
     if new != Level::Off {
         LAST_ON.store(new as u8, Ordering::Relaxed);
+        if was == Level::Off {
+            // After the store: a frame noted between the two is dropped too.
+            lock(&SAMPLER).restart();
+        }
     }
     if new != was {
         tracing::info!(level = new.name(), "performance overlay: level");
@@ -1225,9 +1253,24 @@ pub(crate) fn frame() {
         crate::texevents::drain_us_now(),
         crate::host::card_wait_us_now(),
     ];
-    {
-        let mut s = lock(&SAMPLER);
-        let now = started;
+    lock(&SAMPLER).note(started, waits);
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+    PRESENT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+impl Sampler {
+    /// Counts the frames anew, from the next: no last frame, none kept, no
+    /// usual time. The last stall stays (it was one).
+    fn restart(&mut self) {
+        self.last = None;
+        self.frames.clear();
+        self.usual_ms = 0.0;
+    }
+
+    /// A frame ended at `now`, the waits counted elsewhere standing at
+    /// `waits` ([`Sampler::seen`]).
+    fn note(&mut self, now: Instant, waits: [u64; 3]) {
+        let s = self;
         // A count taken back to 0 since it was read starts over.
         let mut delta = [0u64; 3];
         for i in 0..3 {
@@ -1255,8 +1298,6 @@ pub(crate) fn frame() {
         }
         s.last = Some(now);
     }
-    FRAMES.fetch_add(1, Ordering::Relaxed);
-    PRESENT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// The last frames for the graph, at most `n`, oldest first.
@@ -1399,6 +1440,9 @@ impl Maker {
             _ => Items::ALL,
         };
         let mut f = Figures { target: target(), ..Figures::default() };
+        // The 1% low's frame times, copied under the sampler's lock (which
+        // the present takes each frame) and sorted after it is let go.
+        let mut times = Vec::new();
         {
             let s = lock(&SAMPLER);
             // The last second's frames.
@@ -1414,10 +1458,12 @@ impl Maker {
                 f.frame_ms = Some(sum / n as f32);
             }
             if items.has(Item::Low) {
-                let times: Vec<f32> = s.frames.iter().map(|x| x.1).collect();
-                f.low = one_percent_low(&times);
+                times.extend(s.frames.iter().map(|x| x.1));
             }
             f.stall = s.stall.map(|(at, ms, cause)| (ms, cause, now.duration_since(at).as_secs() as u32));
+        }
+        if items.has(Item::Low) {
+            f.low = one_percent_low(&times);
         }
         f.flash = lock(&FLASH).filter(|&(_, until)| now < until).map(|(l, _)| l);
         // Pipelines: those made a second over the last second, and the queue.
@@ -1426,22 +1472,16 @@ impl Maker {
         keep_second(&mut self.made, now);
         let made_rate = per_second(&self.made).unwrap_or(0.0);
         if items.has(Item::Shaders) {
-            f.shaders = self.shaders.line(waiting, made_rate, now);
+            f.shaders = self.shaders.line(waiting, made_rate, now, crate::pipeline::emptied_at());
         }
         // Frame generation: the rate the swap chain shows, by the presents
         // counted (Streamline's own count of what it showed included).
         self.presents.push_back((now, super::perf::presents()));
         keep_second(&mut self.presents, now);
-        if let Some(generator) = crate::dlssfg::running() {
-            let multiple = match generator {
-                crate::dlssfg::Generator::Dlss => crate::dlssfg::dlss_shown_each(),
-                crate::dlssfg::Generator::Fsr => crate::dlssfg::generated_each() + 1,
-            };
-            if multiple > 1
-                && let Some(shown) = per_second(&self.presents)
-            {
-                f.generation = Some((generator.name(), shown, multiple));
-            }
+        if let Some((generator, multiple)) = crate::dlssfg::overlay_generation()
+            && let Some(shown) = per_second(&self.presents)
+        {
+            f.generation = Some((generator.name(), shown, multiple));
         }
         if level == Level::Fps || level == Level::Simple {
             return f;
