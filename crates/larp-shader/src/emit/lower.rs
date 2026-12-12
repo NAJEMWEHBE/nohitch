@@ -87,6 +87,8 @@ pub(crate) struct Lowered {
     pub(super) plan: super::uniform::ExchangePlan,
     #[cfg(test)]
     pub(super) emitted_sites: Vec<super::uniform::SiteKey>,
+    #[cfg(test)]
+    pub(super) mask_dword_reads: Vec<Value>,
 }
 
 #[cfg(test)]
@@ -461,13 +463,10 @@ struct Lower<'a> {
     /// of two exchange dwords per console wave (halves-exchange capability and convergence come
     /// from [`Self::uniformity`]).
     exchange: Option<u32>,
-    /// With `exchange`: nothing is exchanged, each host wave acts as a wave
-    /// of its own ([`with_local_waves`]).
-    local: bool,
     /// The instruction being lowered may read a lane mask as a number under
-    /// `local` (a bit count, a first set bit, `v_mbcnt`).
+    /// `plan.local` (a bit count, a first set bit, `v_mbcnt`).
     local_ok: bool,
-    /// With `local`: every mask read and lane read is taken per host wave
+    /// With `plan.local`: every mask read and lane read is taken per host wave
     /// ([`with_local_waves_any`]).
     local_any: bool,
     /// Shared 3-level uniformity and convergence analysis ([`super::uniform::Uniformity`]).
@@ -477,6 +476,12 @@ struct Lower<'a> {
     /// Test hook recording every site where lowering emitted an exchange or `split_lds` barrier.
     #[cfg(test)]
     emitted_sites: Vec<super::uniform::SiteKey>,
+    /// Test hook: low dwords of tracked lane masks collected by `resolve_exchange_plan`.
+    #[cfg(test)]
+    collected_mask_reads: HashSet<Value>,
+    /// Test hook recording every tracked mask low dword passed to `mask_dword`.
+    #[cfg(test)]
+    mask_dword_reads: Vec<Value>,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -1014,78 +1019,261 @@ fn is_vector_readlane(i: &Inst) -> bool {
         )
 }
 
-/// Visits the low dword `lo` (`st.masks.contains_key(&lo)`) of every tracked lane mask read
-/// as data by instruction `i`.
-///
-/// Covers:
-/// - SOP sources that are not mask writes;
-/// - VALU data sources including `v_cndmask_b32` / `*_co_ci_*` `src[0..2]` (never `src[2]`
-///   predicate / carry-in);
-/// - every dword `code..code+dwords`, covering `st.highs`;
-/// - SMEM / Buffer / Image / Flat scalar data sources.
-fn collect_inst_mask_data_reads(st: &Structured, i: &Inst, mut visit: impl FnMut(Value)) {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut check_op = |op: &Operand| {
-        if let Operand::Scalar { code, dwords } = *op
-            && code != NULL
-        {
-            for k in 0..dwords {
-                if let Some(v) = i.read(Reg::S(code.wrapping_add(k))) {
-                    let lo = st.highs.get(&v).copied().unwrap_or(v);
-                    if st.masks.contains_key(&lo) {
-                        visit(lo);
-                    }
-                }
-            }
-        }
+/// Shared classification of whether a `Fields::Sop` writes a lane mask (`EXEC` or a tracked
+/// destination mask), so `Lower::sop` returns `Err(LANE_MASK)` without reading operands as data.
+fn sop_writes_mask(st: &Structured, inst: &Inst) -> bool {
+    let dst_lo = match &inst.fields {
+        Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } => inst.write(Reg::S(*code)),
+        _ => None,
     };
-    match &i.fields {
-        // A mask operation (its result a tracked mask) is no data use.
-        Fields::Sop { .. }
-            if i.writes
-                .iter()
-                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) => {}
-        Fields::Sop { dst, src, .. } => {
-            for op in src {
-                check_op(op);
-            }
-            if let Some(op) = dst {
-                check_op(op);
-            }
-        }
-        Fields::Valu(v) => {
-            let data_srcs = if i.name() == "v_cndmask_b32" || i.name().contains("_co_ci_") {
-                &v.src[..v.src.len().min(2)]
-            } else {
-                &v.src[..]
+    inst.write(Reg::S(EXEC)).is_some()
+        || inst.write(Reg::S(EXEC + 1)).is_some()
+        || dst_lo.is_some_and(|w| st.masks.contains_key(&w))
+}
+
+/// Shared check for `Fields::Sop` no-op/control instructions that `Lower::sop` ignores without
+/// reading any operand as data.
+fn sop_ignored(name: &str) -> bool {
+    matches!(
+        name,
+        "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version"
+    ) || name.starts_with("s_waitcnt")
+}
+
+/// Shared classification of VALU instructions with a dedicated lane-boolean mask operand, used by
+/// both `Lower::valu` and [`collect_inst_mask_data_reads`] so lowering and the exchange plan never
+/// disagree on whether a mask operand is consumed as a lane boolean or read as integer data.
+#[derive(Clone, Copy)]
+enum ValuMaskOperand {
+    /// Instruction has no dedicated lane-boolean mask operand.
+    None,
+    /// Tracked lane mask consumed via `Lower::boolean` (`v_cndmask_b32` tracked `src[2]`,
+    /// `*_co_ci_*` tracked `src[2]`, `v_div_fmas_*` tracked implicit `VCC`).
+    Tracked {
+        val: Value,
+        mask: Bool,
+        reg_start: u8,
+        reg_count: u8,
+        data_src_limit: usize,
+    },
+    /// `v_cndmask_b32` whose `src[2]` is NOT a tracked mask: `Lower::valu` falls back to reading
+    /// `src[2]` (and `code + 1` on wave64) as integer data via `i32_of` -> `mask_dword`.
+    UntrackedCndmask(Option<Value>),
+    /// `*_co_ci_*` or `v_div_fmas_*` whose mask operand is untracked: `Lower::valu` refuses without
+    /// calling `i32_of` on that mask operand.
+    UntrackedBooleanOnly {
+        reg_start: u8,
+        reg_count: u8,
+        data_src_limit: usize,
+    },
+}
+
+fn valu_mask_operand(st: &Structured, inst: &Inst) -> ValuMaskOperand {
+    let Fields::Valu(v) = &inst.fields else {
+        return ValuMaskOperand::None;
+    };
+    let name = inst.name();
+    if name == "v_cndmask_b32" {
+        let (code, dwords, val) = match v.src.get(2) {
+            Some(&Operand::Scalar { code, dwords }) => (code, dwords, inst.read(Reg::S(code))),
+            _ => return ValuMaskOperand::UntrackedCndmask(None),
+        };
+        if let Some(val) = val
+            && let Some(&mask) = st.masks.get(&val)
+        {
+            return ValuMaskOperand::Tracked {
+                val,
+                mask,
+                reg_start: code,
+                reg_count: dwords,
+                data_src_limit: 2,
             };
-            for op in data_srcs {
-                check_op(op);
-            }
         }
-        Fields::Smem { data, base, soffset, .. } => {
-            check_op(base);
-            check_op(soffset);
-            if let Some(op) = data {
-                check_op(op);
+        return ValuMaskOperand::UntrackedCndmask(val);
+    }
+    if matches!(
+        name,
+        "v_add_co_ci_u32" | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32"
+    ) {
+        let (code, dwords, val) = match v.src.get(2) {
+            Some(&Operand::Scalar { code, dwords }) => (code, dwords, inst.read(Reg::S(code))),
+            _ => {
+                return ValuMaskOperand::UntrackedBooleanOnly {
+                    reg_start: 0,
+                    reg_count: 0,
+                    data_src_limit: 2,
+                };
             }
+        };
+        if let Some(val) = val
+            && let Some(&mask) = st.masks.get(&val)
+        {
+            return ValuMaskOperand::Tracked {
+                val,
+                mask,
+                reg_start: code,
+                reg_count: dwords,
+                data_src_limit: 2,
+            };
+        }
+        return ValuMaskOperand::UntrackedBooleanOnly {
+            reg_start: code,
+            reg_count: dwords,
+            data_src_limit: 2,
+        };
+    }
+    if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64") {
+        let reg_count = 2;
+        if let Some(val) = inst.read(Reg::S(crate::ir::VCC))
+            && let Some(&mask) = st.masks.get(&val)
+        {
+            return ValuMaskOperand::Tracked {
+                val,
+                mask,
+                reg_start: crate::ir::VCC,
+                reg_count,
+                data_src_limit: v.src.len(),
+            };
+        }
+        return ValuMaskOperand::UntrackedBooleanOnly {
+            reg_start: crate::ir::VCC,
+            reg_count,
+            data_src_limit: v.src.len(),
+        };
+    }
+    ValuMaskOperand::None
+}
+
+/// Shared mapping from `Atom::Opaque(lo, hi)` to the scalar SSA dword(s) read by `Lower::atom`.
+fn opaque_mask_dwords(wave64: bool, lo: Value, hi: Value) -> (Value, Option<Value>) {
+    (lo, wave64.then_some(hi))
+}
+
+/// Whether `op` explicitly names SGPR `target` (covering `code..code+dwords`, excluding `NULL`).
+fn operand_mentions_sgpr(op: &Operand, target: u8) -> bool {
+    matches!(
+        *op,
+        Operand::Scalar { code, dwords }
+            if code != NULL && target >= code && target < code.saturating_add(dwords)
+    )
+}
+
+/// Whether `inst` explicitly names SGPR `target` in a scalar data operand (for `Fields::Valu`,
+/// inspecting only `src[..valu_src_limit]`).
+fn explicit_scalar_reads_reg(inst: &Inst, target: u8, valu_src_limit: usize) -> bool {
+    match &inst.fields {
+        Fields::Sop { dst, src, .. } => {
+            src.iter().any(|o| operand_mentions_sgpr(o, target))
+                || dst.as_ref().is_some_and(|o| operand_mentions_sgpr(o, target))
+        }
+        Fields::Valu(v) => v.src[..v.src.len().min(valu_src_limit)]
+            .iter()
+            .any(|o| operand_mentions_sgpr(o, target)),
+        Fields::Smem { data, base, soffset, .. } => {
+            operand_mentions_sgpr(base, target)
+                || operand_mentions_sgpr(soffset, target)
+                || data.as_ref().is_some_and(|o| operand_mentions_sgpr(o, target))
         }
         Fields::Buffer { rsrc, soffset, .. } => {
-            check_op(rsrc);
-            check_op(soffset);
+            operand_mentions_sgpr(rsrc, target) || operand_mentions_sgpr(soffset, target)
         }
         Fields::Image { rsrc, sampler, .. } => {
-            check_op(rsrc);
-            if let Some(op) = sampler {
-                check_op(op);
-            }
+            operand_mentions_sgpr(rsrc, target)
+                || sampler.as_ref().is_some_and(|o| operand_mentions_sgpr(o, target))
         }
         Fields::Flat { saddr, .. } => {
-            if let Some(op) = saddr {
-                check_op(op);
-            }
+            saddr.as_ref().is_some_and(|o| operand_mentions_sgpr(o, target))
         }
-        Fields::Sopp { .. } | Fields::Vintrp { .. } | Fields::Ds { .. } | Fields::Exp { .. } => {}
+        Fields::Sopp { .. } | Fields::Vintrp { .. } | Fields::Ds { .. } | Fields::Exp { .. } => {
+            false
+        }
+    }
+}
+
+/// Whether `inst` carries `Operand::Const(target_const)` among its explicit source operands.
+fn has_special_const_operand(inst: &Inst, target_const: u8) -> bool {
+    let has = |op: &Operand| matches!(*op, Operand::Const(c) if c == target_const);
+    match &inst.fields {
+        Fields::Sop { src, .. } => src.iter().any(has),
+        Fields::Valu(v) => v.src.iter().any(has),
+        Fields::Smem { base, soffset, data, .. } => {
+            has(base) || has(soffset) || data.as_ref().is_some_and(has)
+        }
+        Fields::Buffer { rsrc, soffset, .. } => has(rsrc) || has(soffset),
+        Fields::Image { rsrc, sampler, .. } => has(rsrc) || sampler.as_ref().is_some_and(has),
+        Fields::Flat { saddr, .. } => saddr.as_ref().is_some_and(has),
+        Fields::Sopp { .. } | Fields::Vintrp { .. } | Fields::Ds { .. } | Fields::Exp { .. } => {
+            false
+        }
+    }
+}
+
+/// Visits the low dword `lo` (`st.masks.contains_key(&lo)`) of every tracked lane mask read
+/// as integer data by instruction `i`.
+///
+/// Derived directly from `i.reads` (which `ir::effects` populates exhaustively for explicit
+/// sources, read-modify-write destinations, and implicit registers such as `M0`), subtracting
+/// only the closed set of lane-boolean mask consumers shared with `Lower` (`sop_writes_mask`,
+/// `valu_mask_operand`, `Fields::Sopp`, `Const(251/252/254)`-only special operands, and the
+/// implicit vector `EXEC` guard when `EXEC` is not named explicitly).
+fn collect_inst_mask_data_reads(st: &Structured, i: &Inst, mut visit: impl FnMut(Value)) {
+    if matches!(i.fields, Fields::Sopp { .. } | Fields::Vintrp { .. }) {
+        return;
+    }
+    if matches!(i.fields, Fields::Sop { .. })
+        && (sop_writes_mask(st, i) || sop_ignored(i.name()))
+    {
+        return;
+    }
+    if matches!(i.fields, Fields::Valu(_)) && i.name().starts_with("v_interp_") {
+        return;
+    }
+    let vector = !matches!(
+        i.fields,
+        Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
+    );
+    let mask_op = valu_mask_operand(st, i);
+    let (bool_start, bool_count, data_src_limit) = match mask_op {
+        ValuMaskOperand::Tracked {
+            reg_start,
+            reg_count,
+            data_src_limit,
+            ..
+        }
+        | ValuMaskOperand::UntrackedBooleanOnly {
+            reg_start,
+            reg_count,
+            data_src_limit,
+        } => (reg_start, reg_count, data_src_limit),
+        ValuMaskOperand::None | ValuMaskOperand::UntrackedCndmask(_) => (0, 0, usize::MAX),
+    };
+    for &(reg, val) in &i.reads {
+        let Reg::S(code) = reg else { continue };
+        if vector
+            && (code == EXEC || code == EXEC + 1)
+            && !explicit_scalar_reads_reg(i, code, data_src_limit)
+        {
+            continue;
+        }
+        if bool_count > 0
+            && code >= bool_start
+            && code < bool_start.saturating_add(bool_count)
+            && !explicit_scalar_reads_reg(i, code, data_src_limit)
+        {
+            continue;
+        }
+        if ((code == crate::ir::VCC || code == crate::ir::VCC + 1)
+            && has_special_const_operand(i, 251)
+            || (code == EXEC || code == EXEC + 1) && has_special_const_operand(i, 252)
+            || code == crate::ir::M0 && has_special_const_operand(i, 254))
+            && !explicit_scalar_reads_reg(i, code, data_src_limit)
+        {
+            continue;
+        }
+        let lo = st.highs.get(&val).copied().unwrap_or(val);
+        if st.masks.contains_key(&lo) {
+            visit(lo);
+        }
     }
 }
 
@@ -1099,31 +1287,80 @@ pub(super) fn inst_reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 }
 
 /// Low dwords `lo` (`st.masks.contains_key(&lo)`) of all tracked lane masks read as integer
-/// data across reachable blocks of `p` (instructions and non-mask phis).
+/// data across reachable blocks of `p` (instructions via `inst.reads`, non-mask phis, and
+/// `Atom::Opaque` inside reachable `st.bools` BDDs).
 fn mask_data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut out = HashSet::new();
+    let mut bool_work: Vec<Bool> = Vec::new();
+    let record_val = |out: &mut HashSet<Value>, bool_work: &mut Vec<Bool>, v: Value| {
+        let lo = st.highs.get(&v).copied().unwrap_or(v);
+        if let Some(&m) = st.masks.get(&lo)
+            && out.insert(lo)
+        {
+            bool_work.push(m);
+        }
+    };
     for &b in &order {
         let block = &p.blocks[b];
         for phi in &block.phis {
-            if phi.reg == Reg::Scc
-                || matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+            if phi.reg == Reg::Scc {
+                for &arg in &phi.args {
+                    if let Some(&m) = st.scc_some.get(&arg) {
+                        bool_work.push(m);
+                    }
+                }
+                continue;
+            }
+            if matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
                 || st.masks.contains_key(&phi.value)
                 || st.highs.contains_key(&phi.value)
             {
                 continue;
             }
             for &arg in &phi.args {
-                let lo = st.highs.get(&arg).copied().unwrap_or(arg);
-                if st.masks.contains_key(&lo) {
-                    out.insert(lo);
-                }
+                record_val(&mut out, &mut bool_work, arg);
             }
         }
+        if let Some(guards) = st.guards.get(b) {
+            bool_work.extend(guards.iter().flatten().copied());
+        }
+        if let Some(LaneExit::Branch { when, .. }) = st.exits.get(b).copied() {
+            bool_work.push(when);
+        }
+        if let Some(&left) = st.left.get(&b) {
+            bool_work.push(left);
+        }
         for inst in &block.insts {
+            if let ValuMaskOperand::Tracked { mask, .. } = valu_mask_operand(st, inst) {
+                bool_work.push(mask);
+            }
             collect_inst_mask_data_reads(st, inst, |lo| {
-                out.insert(lo);
+                record_val(&mut out, &mut bool_work, lo);
             });
+        }
+    }
+    let (mut seen_bools, mut seen_phis) = (HashSet::new(), HashSet::new());
+    while let Some(b) = bool_work.pop() {
+        if !seen_bools.insert(b) {
+            continue;
+        }
+        for a in st.bools.support(b) {
+            match a {
+                Atom::Opaque(o_lo, o_hi) => {
+                    let (lo_v, hi_v) = opaque_mask_dwords(p.wave64, o_lo, o_hi);
+                    record_val(&mut out, &mut bool_work, lo_v);
+                    if let Some(h) = hi_v {
+                        record_val(&mut out, &mut bool_work, h);
+                    }
+                }
+                Atom::Phi(id) if seen_phis.insert(id) => {
+                    if let Some(edges) = st.phi_masks.get(&id) {
+                        bool_work.extend(edges.iter().copied());
+                    }
+                }
+                _ => {}
+            }
         }
     }
     out
@@ -1214,6 +1451,8 @@ struct ResolvedPlan {
     lds_needs: Vec<usize>,
     #[cfg(test)]
     plan_iters: usize,
+    #[cfg(test)]
+    collected_mask_reads: HashSet<Value>,
 }
 
 /// Single step of [`resolve_exchange_plan`]'s inflationary fixed point.
@@ -1274,6 +1513,8 @@ fn resolve_exchange_plan_inner(
                 lds_needs: Vec::new(),
                 #[cfg(test)]
                 plan_iters: 0,
+                #[cfg(test)]
+                collected_mask_reads: HashSet::new(),
             });
         }
         _ => {
@@ -1286,6 +1527,8 @@ fn resolve_exchange_plan_inner(
                 lds_needs: Vec::new(),
                 #[cfg(test)]
                 plan_iters: 0,
+                #[cfg(test)]
+                collected_mask_reads: HashSet::new(),
             });
         }
     };
@@ -1463,6 +1706,8 @@ fn resolve_exchange_plan_inner(
             lds_needs: Vec::new(),
             #[cfg(test)]
             plan_iters: 0,
+            #[cfg(test)]
+            collected_mask_reads: mask_reads,
         });
     };
 
@@ -1953,6 +2198,27 @@ fn resolve_exchange_plan_inner(
             } else {
                 Vec::new()
             };
+            let lds_left = if final_plan.split_lds && !step.lds_blocked_no_crosses {
+                let once: Vec<bool> = (0..p.blocks.len()).map(|b| u.once_barrier(b)).collect();
+                lds_left_out(p, st, &once, step.lds_meet.as_deref())
+            } else {
+                LdsLeft::default()
+            };
+            // Prune transient `DsReadBlock(b)` sites latched on earlier iterations from an
+            // `lds_meet` that disappeared (or was fully elided by `lds_left`) once uniformity
+            // converged: if `b` has no `lds_op` (in particular no `ds_read*`) and no emitted
+            // `lds_meet` barrier, neither analysis nor lowering uses `DsReadBlock(b)`.
+            final_plan.sites.retain(|&key, _| match key {
+                SiteKey::DsReadBlock(b) => {
+                    let has_lds_op = p.blocks[b].insts.iter().any(lds_op);
+                    let has_emitted_meet = step.lds_meet.as_ref().is_some_and(|mt| {
+                        (mt[b].start && !lds_left.start.get(b).copied().unwrap_or(false))
+                            || (mt[b].exit && !lds_left.exit.get(b).copied().unwrap_or(false))
+                    });
+                    has_lds_op || has_emitted_meet
+                }
+                _ => true,
+            });
             if let Err(why) = final_plan.verify_against(&u) {
                 let fallback = phase1_u.or(Some(u));
                 return Err(Box::new(PlanError {
@@ -1961,12 +2227,6 @@ fn resolve_exchange_plan_inner(
                     lds_needs: Vec::new(),
                 }));
             }
-            let lds_left = if final_plan.split_lds {
-                let once: Vec<bool> = (0..p.blocks.len()).map(|b| u.once_barrier(b)).collect();
-                lds_left_out(p, st, &once, step.lds_meet.as_deref())
-            } else {
-                LdsLeft::default()
-            };
             #[cfg(not(test))]
             let _ = plan_iters;
             return Ok(ResolvedPlan {
@@ -1978,6 +2238,8 @@ fn resolve_exchange_plan_inner(
                 lds_needs,
                 #[cfg(test)]
                 plan_iters,
+                #[cfg(test)]
+                collected_mask_reads: mask_reads,
             });
         }
 
@@ -3487,6 +3749,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             pre_own_bits,
+            #[cfg(test)]
+            collected_mask_reads,
             ..
         } = resolve_exchange_plan(
             p,
@@ -3643,13 +3907,16 @@ impl<'a> Lower<'a> {
             lds_left,
             lds_counts: [0; 2],
             cmp_mip0_shortcuts: CmpMip0Shortcuts::default(),
-            local: exchange.is_some() && local_waves,
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniformity,
             plan,
             #[cfg(test)]
             emitted_sites: Vec::new(),
+            #[cfg(test)]
+            collected_mask_reads,
+            #[cfg(test)]
+            mask_dword_reads: Vec::new(),
             batch_slots,
             lane_batch: HashMap::new(),
             own_bits,
@@ -3945,7 +4212,7 @@ impl<'a> Lower<'a> {
             super::uniform::SiteMode::HalvesExchange,
             "lowering emitted exchange/split_lds barrier for {key:?}, but plan mode is {:?} (local={}, split_lds={})",
             self.plan.mode(key),
-            self.local,
+            self.plan.local,
             self.plan.split_lds,
         );
         self.emitted_sites.push(key);
@@ -3953,6 +4220,21 @@ impl<'a> Lower<'a> {
 
     #[cfg(not(test))]
     fn record_emitted_site(&mut self, _key: super::uniform::SiteKey) {}
+
+    #[cfg(test)]
+    fn record_mask_dword_read(&mut self, lo: Value) {
+        if self.mask_data == MaskData::Console {
+            assert!(
+                self.collected_mask_reads.contains(&lo),
+                "lowering called mask_dword for tracked mask {lo:?} not collected by the exchange plan (collected={:?})",
+                self.collected_mask_reads,
+            );
+        }
+        self.mask_dword_reads.push(lo);
+    }
+
+    #[cfg(not(test))]
+    fn record_mask_dword_read(&mut self, _lo: Value) {}
 
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
@@ -4093,15 +4375,20 @@ impl<'a> Lower<'a> {
             }
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
-        let r = if self.exchange.is_some() {
+        let r = if self.mask_data == MaskData::Console
+            && (self.exchange.is_some() || self.plan.split_wave())
+        {
             let bits = |l: &mut Self, v: V| if float { l.as_int(v) } else { v };
             let back = |l: &mut Self, v: V| if float { l.as_float(v) } else { v };
             if prefix.is_some() {
-                if self.plan.one_host_wave() || self.local {
+                if self.plan.one_host_wave() || self.plan.local {
                     r
                 } else if self.plan.split_wave()
                     && self.uniformity.as_ref().is_some_and(|u| u.once_barrier(self.cur_ir))
                 {
+                    if self.exchange.is_none() {
+                        return Err(EXCHANGE_TGSM);
+                    }
                     // the upper half adds the lower half's total to its prefix
                     let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
                     let total = self.s.op(
@@ -4135,6 +4422,9 @@ impl<'a> Lower<'a> {
                         r
                     }
                     super::uniform::SiteMode::HalvesExchange => {
+                        if self.exchange.is_none() {
+                            return Err(EXCHANGE_TGSM);
+                        }
                         self.record_emitted_site(key);
                         let rb = bits(self, r);
                         let c = self.cur;
@@ -4167,7 +4457,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                     super::uniform::SiteMode::None => {
-                        if self.local {
+                        if self.plan.local {
                             // this host wave's own result (and prefix): each wave on its own
                             r
                         } else if own
@@ -4238,11 +4528,16 @@ impl<'a> Lower<'a> {
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
-        if self.exchange.is_some() {
+        if self.mask_data == MaskData::Console
+            && (self.exchange.is_some() || self.plan.split_wave())
+        {
             let key = super::uniform::SiteKey::WaveReduction(out);
             match self.plan.mode(key) {
                 super::uniform::SiteMode::OneHostWave => {}
                 super::uniform::SiteMode::HalvesExchange => {
+                    if self.exchange.is_none() {
+                        return Err(EXCHANGE_TGSM);
+                    }
                     self.record_emitted_site(key);
                     let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
                     let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
@@ -4261,7 +4556,7 @@ impl<'a> Lower<'a> {
                     r_hi = self.s.m.extract(c, split, 1);
                 }
                 super::uniform::SiteMode::None => {
-                    if self.local {
+                    if self.plan.local {
                         if !self.local_any {
                             return Err("a wave reduction in a half-wave");
                         }
@@ -4308,14 +4603,19 @@ impl<'a> Lower<'a> {
         if threads.iter().product::<u32>() % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
         }
-        if self.local {
+        if self.plan.local && self.plan.console_wave > self.plan.host_wave {
             return Err("a wave sum of 16-bit floats in a half-wave");
         }
         // two host waves of 32 that exchange, or one host wave of 64 lanes
-        let halves = if self.exchange.is_some() {
+        let halves = if self.mask_data == MaskData::Console
+            && (self.exchange.is_some() || self.plan.split_wave())
+        {
             let key = super::uniform::SiteKey::HalfSum(out);
             match self.plan.mode(key) {
                 super::uniform::SiteMode::HalvesExchange => {
+                    if self.exchange.is_none() {
+                        return Err(EXCHANGE_TGSM);
+                    }
                     self.record_emitted_site(key);
                     true
                 }
@@ -4552,6 +4852,8 @@ impl<'a> Lower<'a> {
             plan: self.plan,
             #[cfg(test)]
             emitted_sites: self.emitted_sites,
+            #[cfg(test)]
+            mask_dword_reads: self.mask_dword_reads,
         })
     }
 
@@ -5430,6 +5732,7 @@ impl<'a> Lower<'a> {
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        self.record_mask_dword_read(lo);
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
@@ -5438,7 +5741,7 @@ impl<'a> Lower<'a> {
         let key = super::uniform::SiteKey::Ballot(lo);
         let whole = !self.plan.local && self.plan.is_wave_wide(key);
         if !self.x.st.active.contains(&lo) && !whole {
-            if self.exchange.is_some() && !self.local {
+            if (self.exchange.is_some() || self.plan.split_wave()) && !self.plan.local {
                 need(def_b);
             }
             return Err(MASK_ELSEWHERE);
@@ -5465,7 +5768,9 @@ impl<'a> Lower<'a> {
                     .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
                 self.s.flags |= flags::WAVE_OPS;
                 let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
-                if self.exchange.is_some() {
+                if self.mask_data == MaskData::Console
+                    && (self.exchange.is_some() || self.plan.console_wave > self.plan.host_wave)
+                {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     match self.plan.mode(key) {
                         super::uniform::SiteMode::OneHostWave => {
@@ -5473,17 +5778,28 @@ impl<'a> Lower<'a> {
                             xy = (xy.0, z);
                         }
                         super::uniform::SiteMode::HalvesExchange => {
+                            if self.exchange.is_none() {
+                                return Err(EXCHANGE_TGSM);
+                            }
                             self.record_emitted_site(key);
                             xy = self.exchange_halves(at, xy.0);
                         }
                         super::uniform::SiteMode::None => {
-                            if self.local {
+                            if self.plan.local {
                                 if !self.local_ok && !self.local_any {
+                                    return Err("a lane mask read as data in a half-wave");
+                                }
+                                if !self.plan.one_host_wave()
+                                    && self.exchange.is_none()
+                                    && self.halves.is_none()
+                                {
                                     return Err("a lane mask read as data in a half-wave");
                                 }
                                 xy = self.exchange_halves(at, xy.0);
                             } else {
-                                need(def_b);
+                                if !self.plan.one_host_wave() {
+                                    need(def_b);
+                                }
                                 return Err("a lane mask exchanged where not every lane runs");
                             }
                         }
@@ -6030,8 +6346,12 @@ impl<'a> Lower<'a> {
                     Val::I32(x) => Ok(x),
                     _ => Err("an opaque lane mask"),
                 };
-                let lo = word(self, lo)?;
-                let hi = if self.x.native.wave64 { Some(word(self, hi)?) } else { None };
+                let (lo_v, hi_v) = opaque_mask_dwords(self.x.native.wave64, lo, hi);
+                let lo = word(self, lo_v)?;
+                let hi = match hi_v {
+                    Some(h) => Some(word(self, h)?),
+                    None => None,
+                };
                 Ok(self.lane_bit(at, lo, hi))
             }
             Atom::Constant(k) if self.console_lanes => {
@@ -6090,9 +6410,9 @@ impl<'a> Lower<'a> {
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// wave holds a 32-aligned run of console lanes. Without `exchange` or `halves`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -6130,15 +6450,11 @@ impl<'a> Lower<'a> {
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
-        let Some(slot) = self.exchange else {
-            let z = self.s.m.i32(0);
-            return (mine, z);
-        };
         if self.plan.one_host_wave() {
             let z = self.s.m.i32(0);
             return (mine, z);
         }
-        if self.local {
+        if self.plan.local {
             // each host wave on its own: its half holds `mine`, the other nothing
             let cl = self.console_lane();
             let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
@@ -6147,6 +6463,10 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        let Some(slot) = self.exchange else {
+            let z = self.s.m.i32(0);
+            return (mine, z);
+        };
         // the pair of dwords of this thread's console wave: its half's, then both
         let pair = self.exchange_pair(slot);
         let cl = self.console_lane();
@@ -6200,7 +6520,10 @@ impl<'a> Lower<'a> {
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
         // (not for a console wave cut into host waves that do not exchange)
-        if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
+        if !self.console_lanes
+            || (self.plan.local && self.plan.console_wave > self.plan.host_wave)
+            || (self.exchange.is_none() && self.halves.is_some())
+        {
             return Err(LANE_MASK);
         }
         let made = self.def_block.get(&scc).copied();
@@ -6214,17 +6537,24 @@ impl<'a> Lower<'a> {
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
-        if self.exchange.is_none() {
+        if !(self.mask_data == MaskData::Console
+            && (self.exchange.is_some() || self.plan.console_wave > self.plan.host_wave))
+        {
             return Ok(some);
         }
         let key = super::uniform::SiteKey::SccWaveTest(scc);
         match self.plan.mode(key) {
             super::uniform::SiteMode::OneHostWave => return Ok(some),
             super::uniform::SiteMode::HalvesExchange => {
+                if self.exchange.is_none() {
+                    return Err(EXCHANGE_TGSM);
+                }
                 self.record_emitted_site(key);
             }
             super::uniform::SiteMode::None => {
-                need(def_b);
+                if !self.plan.one_host_wave() {
+                    need(def_b);
+                }
                 return Err("a lane mask exchanged where not every lane runs");
             }
         }
@@ -6238,7 +6568,12 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
+        if self.plan.console_wave <= self.plan.host_wave
+            && self.exchange.is_none()
+            && self.halves.is_none()
+            && self.console_lanes
+            && self.mask_data == MaskData::Console
+        {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
@@ -6259,8 +6594,8 @@ impl<'a> Lower<'a> {
             }
             super::uniform::SiteMode::OneHostWave | super::uniform::SiteMode::None => {
                 // `WideBranch` is absent on one-host-wave groups (`group <= host_wave`) as well as
-                // non-`once_barrier` blocks; only request widening when `!one_host_wave()` and `!local`.
-                if !self.local && !self.plan.one_host_wave() {
+                // non-`once_barrier` blocks; only request widening when `!one_host_wave()` and `!plan.local`.
+                if !self.plan.local && !self.plan.one_host_wave() {
                     need(b);
                 }
                 return Err(WHY);
@@ -6944,7 +7279,9 @@ impl<'a> Lower<'a> {
         if self.s.threads.is_none() && !(quad && self.s.pixel) {
             return Err("a cross-lane operation outside compute");
         }
-        debug_assert!(self.s.threads.is_none() || self.console_lanes);
+        if self.s.threads.is_some() && !self.console_lanes {
+            return Err("a cross-lane operation without console lanes");
+        }
         self.s.flags |= flags::WAVE_OPS;
         Ok(())
     }
@@ -8287,10 +8624,6 @@ impl<'a> Lower<'a> {
             })
     }
 
-    fn is_mask(&self, v: Option<Value>) -> bool {
-        v.is_some_and(|v| self.x.st.masks.contains_key(&v))
-    }
-
     fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
@@ -8302,17 +8635,10 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some()
-            || inst.write(Reg::S(EXEC + 1)).is_some()
-            || self.is_mask(lo)
-        {
+        if sop_writes_mask(self.x.st, inst) {
             return Err(LANE_MASK);
         }
-        if matches!(
-            name,
-            "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version"
-        ) || name.starts_with("s_waitcnt")
-        {
+        if sop_ignored(name) {
             // shortcut: of the float MODE register only the round mode of 16-bit results
             // is followed ([`round16`]); s_swappc_b64 is the vertex fetch call, whose
             // results arrive as inputs.
@@ -10930,10 +11256,10 @@ impl<'a> Lower<'a> {
             }
             "v_div_fmas_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = inst
-                    .read(Reg::S(crate::ir::VCC))
-                    .and_then(|v| self.x.st.masks.get(&v).copied())
-                    .ok_or("v_div_fmas_f32 without VCC")?;
+                let ValuMaskOperand::Tracked { mask: m, .. } = valu_mask_operand(self.x.st, inst)
+                else {
+                    return Err("v_div_fmas_f32 without VCC");
+                };
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fmad(a, bb, cc);
                 let ci = self.as_int(cc);
@@ -11272,8 +11598,10 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cndmask_b32" => {
-                let mask = match v.src.get(2) {
-                    Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
+                let mask_op = valu_mask_operand(self.x.st, inst);
+                let mask = match mask_op {
+                    ValuMaskOperand::Tracked { val, .. } => Some(val),
+                    ValuMaskOperand::UntrackedCndmask(val) => val,
                     _ => None,
                 };
                 const UNTRACKED: Why = "a select on an untracked mask";
@@ -11286,21 +11614,30 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let cond = match mask_op {
                     _ if answer.is_some() => answer.expect("checked"),
-                    Some(m) => self.boolean(m, c)?,
+                    ValuMaskOperand::Tracked { mask: m, .. } => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
                     // pattern: every other lane, every other pair...):
                     // this lane's bit of it. Exact where host lanes are
                     // the console's.
-                    None if self.mask_data == MaskData::Console => {
+                    ValuMaskOperand::UntrackedCndmask(mask) if self.mask_data == MaskData::Console => {
                         // Each host wave taken as a wave of its own has no
                         // console lane numbers to pick the bits by.
-                        if self.local {
+                        if self.plan.local && self.plan.console_wave > self.plan.host_wave {
                             return Err("a constant lane mask in a half-wave");
                         }
                         let m = mask.ok_or(UNTRACKED)?;
-                        let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
+                        let read_word = |l: &mut Self, val: Value| -> Result<V, Why> {
+                            let is_mask =
+                                l.x.st.masks.contains_key(&val) || l.x.st.highs.contains_key(&val);
+                            match l.i32_of(val) {
+                                Ok(x) => Ok(x),
+                                Err(why) if is_mask => Err(why),
+                                Err(_) => Err(UNTRACKED),
+                            }
+                        };
+                        let lo = read_word(self, m)?;
                         // wave64: the register after it holds lanes 32-63.
                         let high = match v.src.get(2) {
                             Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
@@ -11309,13 +11646,13 @@ impl<'a> Lower<'a> {
                             _ => None,
                         };
                         let hi = match high {
-                            Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
+                            Some(h) => Some(read_word(self, h)?),
                             None => None,
                         };
                         self.cross_lane(false)?;
                         self.lane_bit(c, lo, hi)
                     }
-                    None => return Err(UNTRACKED),
+                    _ => return Err(UNTRACKED),
                 };
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
@@ -11334,13 +11671,11 @@ impl<'a> Lower<'a> {
                     std::mem::swap(&mut a, &mut bb);
                 }
                 let cin = if name.ends_with("_ci_u32") {
-                    let m = match v.src.get(2) {
-                        Some(&Operand::Scalar { code, .. }) => inst.read(Reg::S(code)),
-                        _ => None,
+                    let ValuMaskOperand::Tracked { mask: m, .. } =
+                        valu_mask_operand(self.x.st, inst)
+                    else {
+                        return Err("a carry-in from an untracked mask");
                     };
-                    let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
-                        .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {
                     None
@@ -11372,7 +11707,9 @@ impl<'a> Lower<'a> {
                 } else {
                     self.cross_lane(false)?;
                 }
-                if let Some(slot) = self.exchange {
+                if self.mask_data == MaskData::Console
+                    && (self.exchange.is_some() || self.plan.console_wave > self.plan.host_wave)
+                {
                     let key = super::uniform::SiteKey::ReadLane(self.cur_ir, self.cur_inst);
                     match self.plan.mode(key) {
                         super::uniform::SiteMode::OneHostWave => {
@@ -11381,6 +11718,9 @@ impl<'a> Lower<'a> {
                             return int(self, r);
                         }
                         super::uniform::SiteMode::HalvesExchange => {
+                            let Some(slot) = self.exchange else {
+                                return Err(EXCHANGE_TGSM);
+                            };
                             // the lane that holds it may be in the other host wave: through LDS
                             self.record_emitted_site(key);
                             if self.batch_slots.is_some() {
@@ -11403,14 +11743,14 @@ impl<'a> Lower<'a> {
                             return int(self, r);
                         }
                         super::uniform::SiteMode::None => {
-                            if self.local && self.local_any {
+                            if self.plan.local && self.local_any {
                                 // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                                 let k31 = self.s.m.i32(31);
                                 let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
                                 let r = self.read_lane(a, here);
                                 return int(self, r);
                             }
-                            if self.local {
+                            if self.plan.local {
                                 return Err("a lane read in a half-wave");
                             }
                             if self.uniformity.as_ref().is_some_and(|u| u.once_barrier(self.cur_ir)) {
@@ -11435,7 +11775,8 @@ impl<'a> Lower<'a> {
                     None => self.s.m.i32(0),
                 };
                 self.cross_lane(false)?;
-                if self.local && !self.local_any {
+                if self.plan.local && self.plan.console_wave > self.plan.host_wave && !self.local_any
+                {
                     return Err("a lane write in a half-wave");
                 }
                 let me = self.console_lane();
@@ -11508,7 +11849,7 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 let halves = self.exchange.is_some()
-                    && !self.local
+                    && !self.plan.local
                     && !self.plan.one_host_wave();
                 if alike && halves && super::by_hash::current_lowering().alike {
                     // Every lane of the console wave holds the same there, inside
@@ -11556,7 +11897,7 @@ impl<'a> Lower<'a> {
                         super::uniform::SiteMode::None => {
                             if self.local_any {
                                 mine
-                            } else if self.local {
+                            } else if self.plan.local {
                                 return Err("a first-lane read in a half-wave");
                             } else if self.uniformity.is_none() {
                                 return Err("a first-lane read where uniformity cannot be proven");
@@ -21540,6 +21881,416 @@ mod wave64_barrier_gating_tests {
             assert!(l.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
             assert!(l.emitted_sites.contains(&SiteKey::ReadLane(rl_b, rl_i)));
             validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_1a_cndmask_src2_high_dword_with_dpp_must_exchange() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_b32_dpp(code, 2, 0, 0x00B1, 0xF, 0xF, true);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] tracked mask
+                push_s_mov_lit(code, 22, 0); // s22 plain scalar
+                push_v_cndmask_b32_vop3(code, 10, 256 + 2, 129, 21); // src[2] = s[21:22] (high dword)
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let and_b = block_of_inst(&run.p, "s_and_b64");
+            let s20_lo = run.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20 tracked mask");
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("probe 1a: must lower Ok with exchange: {e}"));
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert!(
+                l.emitted_sites.contains(&SiteKey::Ballot(s20_lo)),
+                "probe 1a: must emit Ballot HalvesExchange, never silent half-wave ballot"
+            );
+            assert!(
+                mask_data_reads(&run.p, &run.st).contains(&s20_lo),
+                "probe 1a: cndmask src[2] high-dword mask read must be collected"
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_1b_cndmask_src2_high_dword_without_dpp_no_panic_and_exchanges() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] tracked mask
+                push_s_mov_lit(code, 22, 0); // s22 plain scalar
+                push_v_cndmask_b32_vop3(code, 10, 256, 129, 21); // src[2] = s[21:22], no DPP
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let and_b = block_of_inst(&run.p, "s_and_b64");
+            let s20_lo = run.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20 tracked mask");
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("probe 1b: must lower Ok with exchange, no panic: {e}"));
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert!(l.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_1c_cndmask_src2_high_dword_with_readlane_no_spurious_refusal() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_readlane_b32(code, 6, 0, 128);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] tracked mask
+                push_s_mov_lit(code, 22, 0);
+                push_v_cndmask_b32_vop3(code, 10, 6, 129, 21); // src[2] = s[21:22]
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let and_b = block_of_inst(&run.p, "s_and_b64");
+            let s20_lo = run.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20 tracked mask");
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("probe 1c: must not spuriously refuse: {e}"));
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert!(l.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_1d_atom_opaque_exec_and_high_dword_no_spurious_refusal() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] tracked mask
+                push_s_mov_lit(code, 22, 0);
+                push_s_and_b64(code, crate::ir::EXEC, crate::ir::EXEC, 21); // exec &= s[21:22] -> Atom::Opaque
+                push_v_mov_src(code, 10, 256);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let and_b = block_of_inst(&run.p, "s_and_b64");
+            let s20_lo = run.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64" && i.write(Reg::S(20)).is_some())
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20 tracked mask");
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("probe 1d: Atom::Opaque must lower Ok with exchange: {e}"));
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert!(l.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
+            assert!(
+                mask_data_reads(&run.p, &run.st).contains(&s20_lo),
+                "probe 1d: Atom::Opaque reading s21 must collect s20_lo"
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_1e_movrel_m0_tracked_mask_wave32_no_spurious_refusal() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_mov_src(code, 4, 129);
+                push_v_mov_src(code, 5, 130);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_saveexec_b32(code, 20, 106); // narrow EXEC so !vcc has lanes outside EXEC
+                push_s_not_b32(code, crate::ir::M0, 106); // M0 = !vcc (tracked mask, !st.active)
+                push_v_movrelsd_b32(code, 4, 4); // implicit M0 read
+                push_image_store_2d(code, 4, 0, 12);
+            });
+            let run = lower_once(&native);
+            let movrel_b = block_of_inst(&run.p, "v_movrelsd_b32");
+            let m0_lo = run.p.blocks[movrel_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_movrelsd_b32")
+                .unwrap()
+                .read(Reg::S(crate::ir::M0))
+                .expect("movrel reads M0");
+            assert!(
+                run.st.masks.contains_key(&m0_lo) && !run.st.active.contains(&m0_lo),
+                "probe 1e setup: M0 must be a tracked non-active mask"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("probe 1e: movrel M0 tracked mask must lower Ok: {e}"));
+            assert_eq!(l.plan.mode(SiteKey::Ballot(m0_lo)), SiteMode::OneHostWave);
+            assert!(
+                mask_data_reads(&run.p, &run.st).contains(&m0_lo),
+                "probe 1e: movrel implicit M0 mask read must be collected"
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_2_local_waves_group32_readfirstlane_no_spurious_exchange_tgsm() {
+        with_host_max_wave(32, || {
+            let native = build_cs([32, 1, 1], 0, |code| {
+                push_v_readfirstlane_b32(code, 10, 0);
+                push_v_mov_src(code, 10, 10);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = with_local_waves(|| lower_once(&native));
+            match run.result {
+                Err(ShaderError::Unsupported { what, .. }) => {
+                    assert_ne!(
+                        what, EXCHANGE_TGSM,
+                        "probe 2: 0-LDS group=32 local_waves readfirstlane must NOT return spurious EXCHANGE_TGSM"
+                    );
+                    assert_eq!(
+                        what, "a first-lane read in a half-wave",
+                        "probe 2: expected local half-wave refusal, got {what:?}"
+                    );
+                }
+                other => panic!("probe 2: expected clean half-wave refusal, got {:?}", other.map(|l| l.wave_size)),
+            }
+        });
+    }
+
+    #[test]
+    fn probe_2b_local_waves_cndmask_constant_mask_must_refuse() {
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_b32_dpp(code, 2, 0, 0x00B1, 0xF, 0xF, true);
+                push_s_mov_lit(code, 20, 0x5555_5555);
+                push_s_mov_lit(code, 21, 0x5555_5555);
+                push_v_cndmask_b32_vop3(code, 10, 256 + 2, 129, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = with_local_waves(|| lower_once(&native));
+            match run.result {
+                Err(ShaderError::Unsupported { what, .. }) => {
+                    assert_eq!(
+                        what, "a constant lane mask in a half-wave",
+                        "probe 2b: expected constant lane mask refusal in local_waves, got {what:?}"
+                    );
+                }
+                other => panic!(
+                    "probe 2b: local_waves must refuse constant-mask v_cndmask_b32 (not bypass), got {:?}",
+                    other.map(|l| l.wave_size)
+                ),
+            }
+        });
+    }
+
+    #[test]
+    fn probe_3_latched_dead_ds_read_block_pruned_at_convergence() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0); // v4 = v0 << 2
+                push_v_mov_src(code, 2, 128); // v2 = 0
+                push_v_mov_src(code, 7, 128); // v7 = 0
+                push_ds_write_b32(code, 4, 0); // block 0: ds_write
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] tracked mask
+                push_s_cmp_eq_u32(code, 20, 128); // branch on ballot s20: PerLane at iter 0, WaveUniform at iter 1
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
+                push_ds_read_b32(code, 7, 2); // block 1: ds_read
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x004, skip);
+                push_image_store_2d(code, 7, 0, 12); // block 2 (join): NO ds_op
+            });
+            let run = lower_once(&native);
+            let join_b = block_of_inst(&run.p, "image_store");
+            assert!(
+                !run.p.blocks[join_b]
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.fields, Fields::Ds { .. })),
+                "probe 3 setup: join block must have no ds_op"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("probe 3: must lower Ok: {e}"));
+            assert_eq!(
+                l.plan.mode(SiteKey::DsReadBlock(join_b)),
+                SiteMode::None,
+                "probe 3: dead latched DsReadBlock({join_b}) must be pruned at convergence"
+            );
+            for (&key, &mode) in &l.plan.sites {
+                if mode == SiteMode::HalvesExchange {
+                    assert!(
+                        l.emitted_sites.contains(&key),
+                        "probe 3: Lemma 3 reverse check failed: planned {key:?} not in emitted {:?}",
+                        l.emitted_sites
+                    );
+                }
+            }
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn fail_closed_mask_dword_without_plan_site_and_cross_lane_without_console_lanes() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) Tracked mask defined in a divergent block (!once_barrier) read by cndmask src[2]
+            // with a DPP op: collected by plan, mode == None, must refuse cleanly (never emit
+            // silent half-wave ballot).
+            let native_div = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_b32_dpp(code, 2, 0, 0x00B1, 0xF, 0xF, true);
+                push_s_mov_lit(code, 20, 0);
+                push_s_mov_lit(code, 21, 0);
+                push_s_mov_lit(code, 22, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccz skip
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // tracked mask defined in !once_barrier block
+                push_v_cndmask_b32_vop3(code, 10, 256 + 2, 129, 21); // reads s21 as data
+                push_image_store_2d(code, 10, 0, 12);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+            });
+            let run_div = lower_once(&native_div);
+            let and_b = block_of_inst(&run_div.p, "s_and_b64");
+            let s20_lo = run_div.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20 tracked mask");
+            assert!(
+                mask_data_reads(&run_div.p, &run_div.st).contains(&s20_lo),
+                "divergent cndmask src[2] read must still be collected"
+            );
+            assert!(
+                matches!(&run_div.result, Err(ShaderError::Unsupported { what, .. }) if needs_every_lane(what)),
+                "fail-closed: Ballot with SiteMode::None on split wave must refuse cleanly; got {:?}",
+                run_div.result.as_ref().map(|l| (l.wave_size, l.plan.mode(SiteKey::Ballot(s20_lo))))
+            );
+
+            // (b) Constant untracked cndmask src[2] with NO DPP / NO other console-lanes op:
+            // must refuse cleanly in cross_lane (never hit debug_assert! panic).
+            let native_const = build_cs([64, 1, 1], 0, |code| {
+                push_s_mov_lit(code, 20, 0x5555_5555);
+                push_s_mov_lit(code, 21, 0x5555_5555);
+                push_v_cndmask_b32_vop3(code, 10, 256, 129, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_const = lower_once(&native_const);
+            assert!(
+                matches!(
+                    run_const.result,
+                    Err(ShaderError::Unsupported {
+                        what: "a cross-lane operation without console lanes",
+                        ..
+                    })
+                ),
+                "fail-closed: cross_lane without console_lanes must refuse cleanly, not panic; got {:?}",
+                run_const.result.as_ref().map(|l| l.wave_size)
+            );
+            assert_eq!(
+                resolve_exchange_plan(
+                    &run_const.p,
+                    &run_const.st,
+                    &run_const.io,
+                    &native_const,
+                    &run_const.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .expect("resolve plan")
+                .plan
+                .mode(SiteKey::Ballot(Value(0))),
+                SiteMode::None
+            );
+        });
+    }
+
+    #[test]
+    fn mask_dword_hook_records_all_collected_reads_and_catches_uncollected() {
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106);
+                push_s_mov_lit(code, 22, 0);
+                push_v_cndmask_b32_vop3(code, 10, 256, 129, 21);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let and_b = block_of_inst(&run.p, "s_and_b64");
+            let s20_lo = run.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20");
+            let l = run.result.expect("must lower Ok");
+            assert!(
+                l.mask_dword_reads.contains(&s20_lo),
+                "mask_dword_reads hook must record s20_lo; got {:?}",
+                l.mask_dword_reads
+            );
+
+            // Negative check: calling Lower::mask_dword with a key omitted from
+            // collected_mask_reads must panic in tests.
+            let parts = Parts {
+                native: &native,
+                p: &run.p,
+                st: &run.st,
+                io: &run.io,
+                res: &run.res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let bad = HashMap::new();
+            let empty = HashSet::new();
+            let mut lower_state =
+                Lower::new(&parts, &bad, &empty, &empty, &empty).ok().expect("Lower::new");
+            lower_state.collected_mask_reads.clear();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = lower_state.mask_dword(s20_lo);
+            }))
+            .is_err();
+            assert!(
+                panicked,
+                "record_mask_dword_read hook must panic when mask_dword is called for an uncollected key"
+            );
         });
     }
 }
