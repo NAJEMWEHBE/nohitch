@@ -332,6 +332,35 @@ fn parse_bind_cache_env(value: Option<&str>) -> bool {
     })
 }
 
+/// Parses `LARP_HEAP_PASS_EVERY_LIST` as [`parse_bind_cache_env`] does:
+/// off by default.
+fn parse_heap_pass_every_list(value: Option<&str>) -> bool {
+    parse_bind_cache_env(value)
+}
+
+/// Diagnostic switch `LARP_HEAP_PASS_EVERY_LIST=1` (default off): the pass
+/// over the heap's buffer views picked by index ([`State::heap_buffers`])
+/// runs for every list that needs it, not once a frame, to test the
+/// shortcut that sees title writes between lists of one frame a frame late.
+fn heap_pass_every_list() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_PASS_EVERY_LIST").ok();
+        let on = parse_heap_pass_every_list(value.as_deref());
+        if on {
+            tracing::info!("heap buffer-view pass: at every list (LARP_HEAP_PASS_EVERY_LIST)");
+        }
+        on
+    })
+}
+
+/// The heap pass's frame gate: whether this list skips the pass because
+/// it ran in `frame` already (`last` holds the frame it last ran in).
+/// `every_list`: [`heap_pass_every_list`].
+fn heap_pass_frame_gate_skips(last: &AtomicU64, frame: u64, every_list: bool) -> bool {
+    last.swap(frame, Ordering::Relaxed) == frame && !every_list
+}
+
 /// Whether the per-pipeline bind cache fast path is enabled (default off;
 /// `LARP_BIND_CACHE=1` opts in for A/B comparison).
 fn bind_cache_enabled() -> bool {
@@ -1947,6 +1976,106 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Indexes of [`HEAP_PASS_STATS`].
+mod heap_stat {
+    /// Passes counted since the last line.
+    pub(super) const PASSES: usize = 0;
+    /// Slots named because the title wrote them.
+    pub(super) const WRITTEN: usize = 1;
+    /// Slots named by a release that ended their view.
+    pub(super) const RELEASED: usize = 2;
+    /// Slots named by a change of the host copies of their memory.
+    pub(super) const CHANGED: usize = 3;
+    /// Slots looked at by a pass over every slot.
+    pub(super) const ALL: usize = 4;
+    /// Full rebuilds of the watch index ([`super::WatchIndex`]).
+    pub(super) const REBUILDS: usize = 5;
+    /// Sorts of newly added watch keys into the index's small part.
+    pub(super) const MERGES: usize = 6;
+    /// Copy-change ranges the pass was told, before and after [`super::joined`].
+    pub(super) const CHANGES_RAW: usize = 7;
+    pub(super) const CHANGES_JOINED: usize = 8;
+    /// Index entries the change lookups looked at.
+    pub(super) const SCANNED: usize = 9;
+    /// Looked-at slots whose kept record came out identical.
+    pub(super) const SAME: usize = 10;
+    /// Nanoseconds inside `HostHeap::mirror` and inside
+    /// `descriptor::host::buffer_copy_watched`.
+    pub(super) const MIRROR_NS: usize = 11;
+    pub(super) const COPY_NS: usize = 12;
+    pub(super) const COUNT: usize = 13;
+}
+
+/// LARP_FRAME_TIMELINE: what the pass over the buffer views picked by index
+/// ([`State::heap_buffers`]) spends its time on, by [`heap_stat`]. Apart
+/// from [`HEAP_PASS_WHY`] (the frame line swaps that one): the pass says
+/// these itself every [`HEAP_PASS_STATS_EVERY`] passes and starts them over.
+static HEAP_PASS_STATS: [AtomicU64; heap_stat::COUNT] =
+    [const { AtomicU64::new(0) }; heap_stat::COUNT];
+/// Passes between two lines of [`HEAP_PASS_STATS`].
+const HEAP_PASS_STATS_EVERY: u64 = 256;
+
+/// The band of a watched range's width: under 64 KiB, under 1 MiB, under
+/// 16 MiB, larger.
+fn watch_width_band((start, end): (u64, u64)) -> usize {
+    match end.saturating_sub(start) {
+        w if w < 64 << 10 => 0,
+        w if w < 1 << 20 => 1,
+        w if w < 16 << 20 => 2,
+        _ => 3,
+    }
+}
+
+/// The line [`HEAP_PASS_STATS`] are said in: per pass over the passes
+/// counted, with the watch keys by [`watch_width_band`] as they are now.
+fn heap_pass_stats_line(stats: &[u64; heap_stat::COUNT], bands: [u64; 4]) -> String {
+    use heap_stat::*;
+    let passes = stats[PASSES];
+    let per = |i: usize| stats[i] as f64 / passes.max(1) as f64;
+    format!(
+        "heap pass, per pass over {passes} passes: named {:.1} written, {:.1} released, {:.1} by copy changes, {:.1} in \
+         all-slot passes; watch keys by width {} under 64 KiB, {} under 1 MiB, {} under 16 MiB, {} larger; index {:.2} \
+         full rebuilds, {:.2} merges; changes {:.1} before joining, {:.1} after; index entries scanned {:.1}; records \
+         unchanged {:.1}; inside mirror {:.0} us, inside buffer_copy_watched {:.0} us",
+        per(WRITTEN),
+        per(RELEASED),
+        per(CHANGED),
+        per(ALL),
+        bands[0],
+        bands[1],
+        bands[2],
+        bands[3],
+        per(REBUILDS),
+        per(MERGES),
+        per(CHANGES_RAW),
+        per(CHANGES_JOINED),
+        per(SCANNED),
+        per(SAME),
+        per(MIRROR_NS) / 1e3,
+        per(COPY_NS) / 1e3,
+    )
+}
+
+#[inline]
+fn heap_stat_add(timeline: bool, index: usize, n: u64) {
+    if timeline && n != 0 {
+        HEAP_PASS_STATS[index].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// [`HEAP_PASS_STATS`] as they are, started over.
+fn take_heap_pass_stats() -> [u64; heap_stat::COUNT] {
+    HEAP_PASS_STATS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// Nanoseconds since `since`, if timed.
+#[inline]
+fn nanos_since(since: Option<std::time::Instant>) -> u64 {
+    since.map_or(0, |t| t.elapsed().as_nanos() as u64)
+}
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -1960,11 +2089,12 @@ pub(crate) static HEAP_SWEEP_FOUND: [AtomicU64; 5] = [const { AtomicU64::new(0) 
 const SWEEP_PASSES: usize = 16;
 
 /// What the pass over the buffer views shaders pick by index
-/// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
-struct Picked {
+/// ([`State::heap_buffers`]) keeps of a title slot from pass to pass. `S`
+/// is the host copy's type (a stand-in in tests).
+struct Picked<S = crate::shadow::Shadow> {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
-    copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    copy: PickedCopy<S>,
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
@@ -1972,43 +2102,163 @@ struct Picked {
     entry: Option<u32>,
 }
 
-/// Sorted prefix-max index over [`Picks::by_watch`] keys so change-range
-/// lookups avoid scanning every watched range on every pass.
+/// [`Picked::copy`].
+type PickedCopy<S> = Option<(std::sync::Arc<S>, u64, u64)>;
+
+impl<S> Picked<S> {
+    /// Whether two records are both there and say the same: the same copy
+    /// object and range, watched range and entry.
+    fn same(a: Option<&Picked<S>>, b: Option<&Picked<S>>) -> bool {
+        let (Some(a), Some(b)) = (a, b) else {
+            return false;
+        };
+        same_copy(&a.copy, &b.copy) && a.watch == b.watch && a.entry == b.entry
+    }
+}
+
+/// Whether two [`Picked::copy`]s are the same copy object and range.
+fn same_copy<S>(a: &PickedCopy<S>, b: &PickedCopy<S>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::sync::Arc::ptr_eq(&x.0, &y.0) && (x.1, x.2) == (y.1, y.2),
+        _ => false,
+    }
+}
+
+/// Watched ranges this wide or wider are kept apart from the sorted parts of
+/// [`WatchIndex`] and looked at one by one: in a sorted part one of them
+/// would raise the prefix maximum for every range after it, and a lookup
+/// would walk from it to the change. (Provisional: the frame timeline's
+/// `heap pass` line counts the keys by width.)
+const WIDE_WATCH: u64 = 1 << 20;
+
+/// `(start, prefix_max_end, watch)` sorted ascending by `start` (then
+/// `end`): a part of [`WatchIndex`].
+type WatchPart = Vec<(u64, u64, (u64, u64))>;
+
+/// Interval index over [`Picks::by_watch`] keys, so change-range lookups
+/// avoid scanning every watched range on every pass, and that is not
+/// rebuilt when a key comes or goes.
+///
+/// A key added goes to `pending` (or `wide`); a lookup first sorts
+/// `pending` into `recent`. A key removed stays listed and is counted in
+/// `stale`: lookups skip keys `by_watch` no longer has. It is all rebuilt
+/// from `by_watch` only when `recent` outgrows a quarter of `main` (plus
+/// 64) or `stale` half of it. It may so list a key no longer watched, or
+/// one twice (removed and added again); it never leaves out a watched one,
+/// since every key added to `by_watch` goes through [`WatchIndex::added`].
 #[derive(Default)]
 struct WatchIndex {
-    /// `(start, prefix_max_end, watch)` sorted ascending by `start` (then `end`).
-    entries: Vec<(u64, u64, (u64, u64))>,
-    dirty: bool,
-    #[cfg(test)]
+    /// Narrower keys as of the last full rebuild, sorted with prefix max.
+    main: WatchPart,
+    /// Narrower keys added since, of the same shape.
+    recent: WatchPart,
+    /// Narrower keys added since `recent` was sorted.
+    pending: Vec<(u64, u64)>,
+    /// Keys [`WIDE_WATCH`] wide or wider, looked at one by one.
+    wide: Vec<(u64, u64)>,
+    /// Keys removed since the last full rebuild (still listed).
+    stale: usize,
+    /// Sorts of the index (full rebuilds and sorts of `pending` into
+    /// `recent`), full rebuilds alone, and the entries lookups looked at
+    /// ([`heap_stat`]).
     rebuilds: u64,
+    full_rebuilds: u64,
+    scanned: u64,
 }
 
 impl WatchIndex {
+    /// A key `by_watch` did not have, now there.
     #[inline]
-    fn mark_dirty(&mut self) {
-        self.dirty = true;
+    fn added(&mut self, watch: (u64, u64)) {
+        if watch.1.saturating_sub(watch.0) >= WIDE_WATCH {
+            self.wide.push(watch);
+        } else {
+            self.pending.push(watch);
+        }
     }
 
-    fn ensure_built(&mut self, by_watch: &crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>) {
-        if !self.dirty {
-            return;
+    /// A key gone from `by_watch`.
+    #[inline]
+    fn removed(&mut self) {
+        self.stale += 1;
+    }
+
+    /// Ready for lookups: `pending` sorted into `recent`, or all rebuilt
+    /// from `by_watch` past the thresholds.
+    fn ensure_built(&mut self, by_watch: &WatchSlots) {
+        let quarter = self.main.len() / 4 + 64;
+        if self.stale > self.main.len() / 2 || self.recent.len() + self.pending.len() > quarter {
+            self.rebuild(by_watch);
+        } else if !self.pending.is_empty() {
+            self.recent
+                .extend(self.pending.drain(..).map(|watch| (watch.0, 0, watch)));
+            Self::sort_part(&mut self.recent);
+            self.rebuilds += 1;
         }
-        self.entries.clear();
-        self.entries.reserve(by_watch.len());
+    }
+
+    /// Once a pass, lookup or not: rebuilt when `pending` alone is past the
+    /// lookups' threshold, or more keys are stale than watched (plus 64), so
+    /// keys that come and go while no lookup comes do not pile up.
+    fn bound(&mut self, by_watch: &WatchSlots) {
+        if self.pending.len() > self.main.len() / 4 + 64 || self.stale > by_watch.len() + 64 {
+            self.rebuild(by_watch);
+        }
+    }
+
+    fn rebuild(&mut self, by_watch: &WatchSlots) {
+        self.main.clear();
+        self.recent.clear();
+        self.pending.clear();
+        self.wide.clear();
+        self.stale = 0;
+        self.main.reserve(by_watch.len());
         for &watch in by_watch.keys() {
-            self.entries.push((watch.0, watch.1, watch));
+            if watch.1.saturating_sub(watch.0) >= WIDE_WATCH {
+                self.wide.push(watch);
+            } else {
+                self.main.push((watch.0, 0, watch));
+            }
         }
-        self.entries.sort_unstable_by_key(|e| (e.0, e.2.1));
+        Self::sort_part(&mut self.main);
+        self.rebuilds += 1;
+        self.full_rebuilds += 1;
+    }
+
+    fn sort_part(part: &mut WatchPart) {
+        part.sort_unstable_by_key(|e| (e.0, e.2.1));
         let mut max_end = 0u64;
-        for entry in &mut self.entries {
+        for entry in part {
             max_end = max_end.max(entry.2.1);
             entry.1 = max_end;
         }
-        self.dirty = false;
-        #[cfg(test)]
-        {
-            self.rebuilds += 1;
+    }
+
+    /// Appends to `out` every listed key that meets one of `changes`
+    /// (sorted and joined, [`joined`]), counting the entries looked at.
+    fn meeting(&mut self, changes: &[(u64, u64)], out: &mut Vec<(u64, u64)>) {
+        for part in [&self.main, &self.recent] {
+            for &(a, b) in changes {
+                let start_idx = part.partition_point(|e| e.1 <= a);
+                for &(start, _, watch) in &part[start_idx..] {
+                    if start >= b {
+                        break;
+                    }
+                    self.scanned += 1;
+                    if watch.1 > a {
+                        out.push(watch);
+                    }
+                }
+            }
         }
+        self.scanned += self.wide.len() as u64;
+        out.extend(
+            self.wide
+                .iter()
+                .copied()
+                .filter(|&watch| meets(changes, watch)),
+        );
     }
 }
 
@@ -2118,8 +2368,7 @@ impl<P: Clone> SpanBook<P> {
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
-#[derive(Default)]
-struct Picks {
+struct Picks<S = crate::shadow::Shadow> {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -2128,96 +2377,152 @@ struct Picks {
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
-    slots: crate::host::FastMap<u32, Picked>,
+    slots: crate::host::FastMap<u32, Picked<S>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: WatchSlots,
     /// Prefix-max interval index over `by_watch` keys.
     watch_index: WatchIndex,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it, with a cached snapshot reused across unchanged passes.
-    spans: SpanBook<std::sync::Arc<crate::shadow::Shadow>>,
+    spans: SpanBook<std::sync::Arc<S>>,
+    /// The asks of `spans`' last snapshot ([`AskPlan`]): replaced in the
+    /// pass that takes a new one, so it holds no copy the snapshot does not.
+    plan: Option<std::sync::Arc<AskPlan<S>>>,
 }
 
-impl Picks {
-    fn take(&mut self, slot: u32) -> Option<Picked> {
+/// [`Picks::by_watch`].
+type WatchSlots = crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>;
+
+impl<S> Default for Picks<S> {
+    fn default() -> Self {
+        Self {
+            passes: 0,
+            seq: 0,
+            ended: 0,
+            #[cfg(feature = "diagnostics")]
+            cursor: 0,
+            slots: Default::default(),
+            by_entry: Default::default(),
+            by_watch: Default::default(),
+            watch_index: Default::default(),
+            spans: Default::default(),
+            plan: None,
+        }
+    }
+}
+
+impl<S> Picks<S> {
+    fn take(&mut self, slot: u32) -> Option<Picked<S>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
-        if let Some((shadow, from, to)) = &was.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            self.spans.remove(key, *from, *to);
-        }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-                self.watch_index.mark_dirty();
-            }
-        }
+        Self::copy_out(&mut self.spans, &was.copy);
+        Self::watch_out(&mut self.by_watch, &mut self.watch_index, slot, was.watch);
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked) {
+    fn put(&mut self, slot: u32, picked: Picked<S>) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
-        if let Some((shadow, from, to)) = &picked.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            self.spans.add(key, shadow.clone(), *from, *to);
+        Self::copy_in(&mut self.spans, &picked.copy);
+        Self::watch_in(
+            &mut self.by_watch,
+            &mut self.watch_index,
+            slot,
+            picked.watch,
+        );
+        self.slots.insert(slot, picked);
+    }
+
+    /// What [`Picks::take`] and then, if `now` is there, [`Picks::put`] of
+    /// it would leave, touching only what moved: the entry, the copy or
+    /// the watched range. A copy that stayed keeps [`SpanBook`]'s cached
+    /// snapshot, and a watched range that stayed keeps the [`WatchIndex`].
+    /// The record that was there.
+    fn replace(&mut self, slot: u32, now: Option<Picked<S>>) -> Option<Picked<S>> {
+        let Some(now) = now else {
+            return self.take(slot);
+        };
+        let Some(was) = self.slots.get_mut(&slot) else {
+            self.put(slot, now);
+            return None;
+        };
+        if was.entry != now.entry {
+            if let Some(entry) = was.entry {
+                self.by_entry.remove(&(entry, slot));
+            }
+            if let Some(entry) = now.entry {
+                self.by_entry.insert((entry, slot));
+            }
         }
-        match self.by_watch.entry(picked.watch) {
+        if !same_copy(&was.copy, &now.copy) {
+            Self::copy_out(&mut self.spans, &was.copy);
+            Self::copy_in(&mut self.spans, &now.copy);
+        }
+        if was.watch != now.watch {
+            Self::watch_out(&mut self.by_watch, &mut self.watch_index, slot, was.watch);
+            Self::watch_in(&mut self.by_watch, &mut self.watch_index, slot, now.watch);
+        }
+        Some(std::mem::replace(was, now))
+    }
+
+    fn copy_out(spans: &mut SpanBook<std::sync::Arc<S>>, copy: &PickedCopy<S>) {
+        if let Some((shadow, from, to)) = copy {
+            spans.remove(std::sync::Arc::as_ptr(shadow) as usize, *from, *to);
+        }
+    }
+
+    fn copy_in(spans: &mut SpanBook<std::sync::Arc<S>>, copy: &PickedCopy<S>) {
+        if let Some((shadow, from, to)) = copy {
+            spans.add(
+                std::sync::Arc::as_ptr(shadow) as usize,
+                shadow.clone(),
+                *from,
+                *to,
+            );
+        }
+    }
+
+    fn watch_out(by_watch: &mut WatchSlots, index: &mut WatchIndex, slot: u32, watch: (u64, u64)) {
+        if let Some(at) = by_watch.get_mut(&watch) {
+            at.remove(&slot);
+            if at.is_empty() {
+                by_watch.remove(&watch);
+                index.removed();
+            }
+        }
+    }
+
+    fn watch_in(by_watch: &mut WatchSlots, index: &mut WatchIndex, slot: u32, watch: (u64, u64)) {
+        match by_watch.entry(watch) {
             std::collections::hash_map::Entry::Occupied(mut e) => {
                 e.get_mut().insert(slot);
             }
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(std::collections::BTreeSet::from([slot]));
-                self.watch_index.mark_dirty();
+                index.added(watch);
             }
         }
-        self.slots.insert(slot, picked);
     }
 
     /// Appends every slot whose watched range meets any range in `changes`
     /// (already sorted and joined via [`joined`]), using [`WatchIndex`].
+    /// Each slot once: the keys the index lists are deduplicated, and those
+    /// `by_watch` no longer has skipped.
     fn named_by_changes(&mut self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
         if changes.is_empty() || self.by_watch.is_empty() {
             return;
         }
         self.watch_index.ensure_built(&self.by_watch);
-        if changes.len() == 1 {
-            let (a, b) = changes[0];
-            let start_idx = self.watch_index.entries.partition_point(|e| e.1 <= a);
-            for &(start, _, watch) in &self.watch_index.entries[start_idx..] {
-                if start >= b {
-                    break;
-                }
-                if watch.1 > a
-                    && let Some(at) = self.by_watch.get(&watch)
-                {
-                    out.extend(at.iter().copied());
-                }
-            }
-            return;
-        }
-        let mut matched: Vec<usize> = Vec::new();
-        for &(a, b) in changes {
-            let start_idx = self.watch_index.entries.partition_point(|e| e.1 <= a);
-            for (offset, &(start, _, watch)) in self.watch_index.entries[start_idx..].iter().enumerate() {
-                if start >= b {
-                    break;
-                }
-                if watch.1 > a {
-                    matched.push(start_idx + offset);
-                }
-            }
-        }
+        let mut matched: Vec<(u64, u64)> = Vec::new();
+        self.watch_index.meeting(changes, &mut matched);
         matched.sort_unstable();
         matched.dedup();
-        for idx in matched {
-            let watch = self.watch_index.entries[idx].2;
+        for watch in matched {
             if let Some(at) = self.by_watch.get(&watch) {
                 out.extend(at.iter().copied());
             }
@@ -2238,7 +2543,7 @@ impl Picks {
     /// [`HEAP_SWEEP_FOUND`]: `before` and `now` what was kept of the slot
     /// and what is, `alive` whether its record names a view now.
     #[cfg(feature = "diagnostics")]
-    fn unheard(before: Option<&Picked>, alive: bool, now: Option<&Picked>) -> Option<usize> {
+    fn unheard(before: Option<&Picked<S>>, alive: bool, now: Option<&Picked<S>>) -> Option<usize> {
         let had = before.and_then(|p| p.copy.as_ref());
         let has = now.and_then(|p| p.copy.as_ref());
         match (had, has) {
@@ -2249,6 +2554,78 @@ impl Picks {
             (Some(a), Some(b)) if (a.1, a.2) != (b.1, b.2) => Some(4),
             _ => None,
         }
+    }
+}
+
+/// What the heap pass asks of a host copy to refresh it that cannot change
+/// while the copy lives: `owned`, `start` and `len` of a
+/// [`crate::shadow::Shadow`] are set before it is shared and never written
+/// after. (Whether its memory is write-watched can, and is asked each pass.)
+trait AskCopy {
+    /// [`crate::shadow::Shadow::only_held`].
+    fn only_held(&self) -> bool;
+    /// [`crate::shadow::Shadow::clamp_refresh_len`].
+    fn clamp_refresh_len(&self, address: u64, len: u64) -> u64;
+}
+
+impl AskCopy for crate::shadow::Shadow {
+    #[inline]
+    fn only_held(&self) -> bool {
+        crate::shadow::Shadow::only_held(self)
+    }
+    #[inline]
+    fn clamp_refresh_len(&self, address: u64, len: u64) -> u64 {
+        crate::shadow::Shadow::clamp_refresh_len(self, address, len)
+    }
+}
+
+/// The heap pass's ask of one copy of a span snapshot ([`SpanBook`]): the
+/// range it covers, its length clamped to the copy, and whether the copy is
+/// only held ([`AskCopy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AskStep {
+    from: u64,
+    len: u64,
+    clamped: u64,
+    only_held: bool,
+}
+
+/// The asks of a span snapshot, made once per snapshot: one [`AskStep`]
+/// per entry, in its order. Holds the snapshot, so it is used again only
+/// for that very snapshot (`Arc::ptr_eq`), never for another of the same
+/// length at the same address.
+struct AskPlan<S> {
+    snapshot: std::sync::Arc<[(std::sync::Arc<S>, u64, u64)]>,
+    steps: Vec<AskStep>,
+}
+
+impl<S: AskCopy> AskPlan<S> {
+    /// The plan of `snapshot`: the one `kept` if made for it, else a new
+    /// one, kept in its place.
+    fn for_snapshot(
+        kept: &mut Option<std::sync::Arc<AskPlan<S>>>,
+        snapshot: &std::sync::Arc<[(std::sync::Arc<S>, u64, u64)]>,
+    ) -> std::sync::Arc<AskPlan<S>> {
+        if let Some(plan) = kept
+            && std::sync::Arc::ptr_eq(&plan.snapshot, snapshot)
+        {
+            return std::sync::Arc::clone(plan);
+        }
+        let steps = snapshot
+            .iter()
+            .map(|(copy, from, to)| AskStep {
+                from: *from,
+                len: to - from,
+                clamped: copy.clamp_refresh_len(*from, to - from),
+                only_held: copy.only_held(),
+            })
+            .collect();
+        let plan = std::sync::Arc::new(AskPlan {
+            snapshot: std::sync::Arc::clone(snapshot),
+            steps,
+        });
+        *kept = Some(std::sync::Arc::clone(&plan));
+        plan
     }
 }
 
@@ -2266,7 +2643,6 @@ fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
-#[cfg(any(test, feature = "diagnostics"))]
 fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
     // The first that ends past `start`: they are apart, so in order by
     // their ends too.
@@ -4182,10 +4558,11 @@ impl State {
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
         // shortcut: what the title writes into such buffers between lists
-        // of one frame is seen a frame late.
+        // of one frame is seen a frame late (LARP_HEAP_PASS_EVERY_LIST=1
+        // runs it at every list instead, to test that).
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if heap_pass_frame_gate_skips(&FRAME, frame, heap_pass_every_list()) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -4215,6 +4592,8 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let index = &picks.watch_index;
+        let index_before = (index.rebuilds, index.full_rebuilds, index.scanned);
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -4223,7 +4602,9 @@ impl State {
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
+                    heap_stat_add(timeline, heap_stat::CHANGES_RAW, changes.len() as u64);
                     let changes = joined(changes);
+                    heap_stat_add(timeline, heap_stat::CHANGES_JOINED, changes.len() as u64);
                     picks.named_by_changes(&changes, &mut slots);
                 }
                 why[0] = written as u64;
@@ -4273,13 +4654,24 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        for (index, n) in [
+            heap_stat::WRITTEN,
+            heap_stat::RELEASED,
+            heap_stat::CHANGED,
+            heap_stat::ALL,
+        ]
+        .into_iter()
+        .zip(why)
+        {
+            heap_stat_add(timeline, index, n);
+        }
+        let (mut mirror_ns, mut copy_ns, mut same) = (0u64, 0u64, 0u64);
         let t1 = timeline.then(std::time::Instant::now);
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4287,7 +4679,9 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let timed = timeline.then(std::time::Instant::now);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            mirror_ns += nanos_since(timed);
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4307,7 +4701,10 @@ impl State {
                     }
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    let timed = timeline.then(std::time::Instant::now);
+                    let found = crate::descriptor::host::buffer_copy_watched(view);
+                    copy_ns += nanos_since(timed);
+                    found.map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
@@ -4320,22 +4717,30 @@ impl State {
                 }
                 _ => None,
             };
+            // What was kept of the slot until now; [`Picks::replace`] below
+            // brings it up to date.
+            if timeline && Picked::same(picks.slots.get(&index), now.as_ref()) {
+                same += 1;
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let before = picks.slots.get(&index)
+                && let Some(what) = Picks::unheard(before, view.is_some(), now.as_ref())
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
-                let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
-                    let told = joined(told);
-                    watches.iter().flatten().any(|watch| meets(&told, *watch))
-                });
+                let watches = [before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let changed =
+                    crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
+                        let told = joined(told);
+                        watches.iter().flatten().any(|watch| meets(&told, *watch))
+                    });
                 let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+                    before
+                        .and_then(|p| p.entry)
+                        .is_some_and(|entry| gone.contains(&entry))
                 });
                 if !changed && !released {
                     HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
@@ -4353,8 +4758,8 @@ impl State {
                         tracing::warn!(
                             slot = index,
                             found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
+                            watched = ?before.map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                            entry = ?before.and_then(|p| p.entry),
                             view = %text,
                             "buffer views picked by index: the sweep found a slot changed that no event had named (the \
                              first 32 are said)"
@@ -4362,14 +4767,39 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
+            picks.replace(index, now);
+        }
+        // Keys that came and went while no change asked the index must not
+        // pile up in it.
+        picks.watch_index.bound(&picks.by_watch);
+        {
+            use heap_stat::*;
+            let index = &picks.watch_index;
+            let full = index.full_rebuilds - index_before.1;
+            heap_stat_add(timeline, REBUILDS, full);
+            heap_stat_add(timeline, MERGES, index.rebuilds - index_before.0 - full);
+            heap_stat_add(timeline, SCANNED, index.scanned - index_before.2);
         }
         let t2 = timeline.then(std::time::Instant::now);
         // Per host copy, the span its picked views cover ([`SpanBook`]'s cached snapshot).
         let views = picks.spans.views();
         let spans = picks.spans.snapshot();
+        // Its asks, made again only when the snapshot is another one.
+        let plan = AskPlan::for_snapshot(&mut picks.plan, &spans);
+        if timeline {
+            heap_stat_add(timeline, heap_stat::MIRROR_NS, mirror_ns);
+            heap_stat_add(timeline, heap_stat::COPY_NS, copy_ns);
+            heap_stat_add(timeline, heap_stat::SAME, same);
+            let passes = HEAP_PASS_STATS[heap_stat::PASSES].fetch_add(1, Ordering::Relaxed) + 1;
+            if passes >= HEAP_PASS_STATS_EVERY {
+                let stats = take_heap_pass_stats();
+                let mut bands = [0u64; 4];
+                for &watch in picks.by_watch.keys() {
+                    bands[watch_width_band(watch)] += 1;
+                }
+                tracing::info!("{}", heap_pass_stats_line(&stats, bands));
+            }
+        }
         drop(kept);
         let t3 = timeline.then(std::time::Instant::now);
         // Memory that is not write-watched is copied whole by every refresh.
@@ -4393,7 +4823,14 @@ impl State {
                 .map(|_| unreachable!("stored refresh batch is always empty"))
                 .collect();
         batch.reserve(spans.len());
-        for (shadow, from, to) in spans.iter() {
+        for ((shadow, _, _), step) in plan.snapshot.iter().zip(&plan.steps) {
+            let AskStep {
+                from,
+                len,
+                clamped,
+                only_held,
+            } = *step;
+            // Whether the memory is write-watched can change: asked each pass.
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -4409,17 +4846,15 @@ impl State {
                         whole_state.frames.insert(key, frame);
                     }
                 }
-                record_heap_unwatched_asked(timeline, shadow.only_held(), to - from, || {
+                record_heap_unwatched_asked(timeline, only_held, len, || {
                     shadow.mark_heap_asked(frame);
                 });
             }
-            let len = to - from;
             let ask = Ask::sized(Who::HeapViews, len);
-            if shadow.only_held() {
-                shadow.refresh(list, *from, len, ask);
+            if only_held {
+                shadow.refresh(list, from, len, ask);
             } else {
-                let clamped = shadow.clamp_refresh_len(*from, len);
-                batch.push((shadow, *from as usize, clamped as usize, ask));
+                batch.push((shadow, from as usize, clamped as usize, ask));
             }
         }
         list.defer_refresh_many(&batch);
@@ -8888,6 +9323,595 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&snap10, &snap11));
         assert_eq!(snap11.as_ref(), &[(10, 100, 900)]);
         assert_eq!(book.views(), 2);
+    }
+
+    /// A host copy stand-in for the heap pass's [`Picks`] tests.
+    #[derive(Debug)]
+    struct FakeCopy {
+        owned: bool,
+        start: u64,
+        len: u64,
+    }
+
+    impl FakeCopy {
+        fn new() -> std::sync::Arc<FakeCopy> {
+            std::sync::Arc::new(FakeCopy {
+                owned: false,
+                start: 0,
+                len: 1 << 20,
+            })
+        }
+    }
+
+    impl AskCopy for FakeCopy {
+        fn only_held(&self) -> bool {
+            self.owned
+        }
+        fn clamp_refresh_len(&self, address: u64, len: u64) -> u64 {
+            len.min(self.start + self.len - address)
+        }
+    }
+
+    /// Xorshift, seeded.
+    struct PickRng(u64);
+    impl PickRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    type CopyKey = Option<(usize, u64, u64)>;
+    type SlotRow = (u32, CopyKey, (u64, u64), Option<u32>);
+    type SpanRow = (usize, usize, Vec<(u64, u32)>, Vec<(u64, u32)>);
+    type PicksState = (
+        Vec<SlotRow>,
+        Vec<(u32, u32)>,
+        Vec<((u64, u64), Vec<u32>)>,
+        Vec<SpanRow>,
+        u32,
+    );
+
+    fn copy_key<S>(picked: &Picked<S>) -> CopyKey {
+        picked
+            .copy
+            .as_ref()
+            .map(|(c, from, to)| (std::sync::Arc::as_ptr(c) as usize, *from, *to))
+    }
+
+    fn row<S>(slot: u32, picked: &Picked<S>) -> SlotRow {
+        (slot, copy_key(picked), picked.watch, picked.entry)
+    }
+
+    /// Everything [`Picks::take`] and [`Picks::put`] keep, in order.
+    fn picks_state<S>(picks: &Picks<S>) -> PicksState {
+        let mut slots: Vec<_> = picks.slots.iter().map(|(&slot, p)| row(slot, p)).collect();
+        slots.sort_unstable();
+        let by_entry = picks.by_entry.iter().copied().collect();
+        let mut by_watch: Vec<_> = picks
+            .by_watch
+            .iter()
+            .map(|(&w, at)| (w, at.iter().copied().collect()))
+            .collect();
+        by_watch.sort_unstable();
+        let mut spans: Vec<_> = picks
+            .spans
+            .spans
+            .iter()
+            .map(|(&key, span)| {
+                let payload = std::sync::Arc::as_ptr(&span.payload) as usize;
+                let from = span.from.iter().map(|(&k, &n)| (k, n)).collect();
+                let to = span.to.iter().map(|(&k, &n)| (k, n)).collect();
+                (key, payload, from, to)
+            })
+            .collect();
+        spans.sort_unstable();
+        (slots, by_entry, by_watch, spans, picks.spans.views())
+    }
+
+    /// Slots [`Picks::named_by_changes`] names for `changes`, and the
+    /// reference scan's, each sorted.
+    fn named_both<S>(picks: &mut Picks<S>, changes: &[(u64, u64)]) -> (Vec<u32>, Vec<u32>) {
+        let (mut fast, mut slow) = (Vec::new(), Vec::new());
+        picks.named_by_changes(changes, &mut fast);
+        picks.named_by_changes_scan(changes, &mut slow);
+        fast.sort_unstable();
+        slow.sort_unstable();
+        (fast, slow)
+    }
+
+    /// Watched ranges for the fuzz tests: narrow ones, shared ones, and a
+    /// few of 1 MiB and more.
+    fn fuzz_watch(rng: &mut PickRng) -> (u64, u64) {
+        match rng.below(16) {
+            0 => (0, 100 << 20),
+            1 => (rng.below(64) << 20, (rng.below(64) << 20) + (2 << 20)),
+            2 => (4096, 4096),
+            3..=6 => {
+                let at = rng.below(16) << 12;
+                (at, at + 4096)
+            }
+            _ => {
+                let at = rng.below(1 << 30);
+                (at, at + 1 + rng.below(64 << 10))
+            }
+        }
+    }
+
+    fn fuzz_changes(rng: &mut PickRng) -> Vec<(u64, u64)> {
+        let n = 1 + rng.below(6);
+        let raw = (0..n)
+            .map(|_| {
+                let at = if rng.below(4) == 0 {
+                    rng.below(16) << 12
+                } else {
+                    rng.below(1 << 30)
+                };
+                (at, at + rng.below(1 << 16))
+            })
+            .collect();
+        joined(raw)
+    }
+
+    #[test]
+    fn replace_equals_take_put() {
+        let pool: Vec<std::sync::Arc<FakeCopy>> = (0..4).map(|_| FakeCopy::new()).collect();
+        for seed in 1u64..=200 {
+            let mut rng = PickRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let mut reference: Picks<FakeCopy> = Picks::default();
+            let mut replaced: Picks<FakeCopy> = Picks::default();
+            for op in 0..400 {
+                let slot = rng.below(48) as u32;
+                let make = |rng: &mut PickRng,
+                            before: Option<&Picked<FakeCopy>>|
+                 -> Option<Picked<FakeCopy>> {
+                    if rng.below(6) == 0 {
+                        return None;
+                    }
+                    // Often the same record again, or one field moved.
+                    let keep = before.filter(|_| rng.below(2) == 0);
+                    let copy = match (keep, rng.below(4)) {
+                        (Some(b), 0..=1) => b.copy.clone(),
+                        _ if rng.below(5) == 0 => None,
+                        _ => {
+                            let from = rng.below(8) * 64;
+                            Some((
+                                pool[rng.below(4) as usize].clone(),
+                                from,
+                                from + 64 + rng.below(4) * 64,
+                            ))
+                        }
+                    };
+                    let watch = match keep {
+                        Some(b) if rng.below(3) != 0 => b.watch,
+                        _ => fuzz_watch(rng),
+                    };
+                    let entry = match keep {
+                        Some(b) if rng.below(3) != 0 => b.entry,
+                        _ => (rng.below(3) != 0).then(|| rng.below(8) as u32),
+                    };
+                    Some(Picked { copy, watch, entry })
+                };
+                let now = make(&mut rng, replaced.slots.get(&slot));
+                let twin = now.as_ref().map(|p| Picked {
+                    copy: p.copy.clone(),
+                    watch: p.watch,
+                    entry: p.entry,
+                });
+                let was_reference = reference.take(slot);
+                if let Some(now) = twin {
+                    reference.put(slot, now);
+                }
+                let was_replaced = replaced.replace(slot, now);
+                assert_eq!(
+                    was_reference.as_ref().map(|p| row(slot, p)),
+                    was_replaced.as_ref().map(|p| row(slot, p)),
+                    "seed {seed} op {op}: the record replaced"
+                );
+                assert_eq!(
+                    picks_state(&reference),
+                    picks_state(&replaced),
+                    "seed {seed} op {op}"
+                );
+                if op % 8 == 7 {
+                    let changes = fuzz_changes(&mut rng);
+                    let (fast, slow) = named_both(&mut replaced, &changes);
+                    assert_eq!(fast, slow, "seed {seed} op {op}: changes {changes:?}");
+                    let (fast_ref, _) = named_both(&mut reference, &changes);
+                    assert_eq!(fast, fast_ref, "seed {seed} op {op}: changes {changes:?}");
+                }
+            }
+            let mut a: Vec<_> = reference
+                .spans
+                .snapshot()
+                .iter()
+                .map(|s| (std::sync::Arc::as_ptr(&s.0), s.1, s.2))
+                .collect();
+            let mut b: Vec<_> = replaced
+                .spans
+                .snapshot()
+                .iter()
+                .map(|s| (std::sync::Arc::as_ptr(&s.0), s.1, s.2))
+                .collect();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "seed {seed}: snapshots");
+        }
+    }
+
+    #[test]
+    fn replace_unchanged_keeps_snapshot() {
+        let copy = FakeCopy::new();
+        let record = |copy: &std::sync::Arc<FakeCopy>| Picked {
+            copy: Some((copy.clone(), 256, 1024)),
+            watch: (0, 1 << 16),
+            entry: Some(3),
+        };
+        let mut picks: Picks<FakeCopy> = Picks::default();
+        picks.put(7, record(&copy));
+        let snapshot = picks.spans.snapshot();
+        assert_eq!(named_both(&mut picks, &[(10, 20)]).0, vec![7]);
+        let rebuilds = picks.watch_index.rebuilds;
+
+        // The same record again: the cached snapshot and the index survive.
+        let was = picks.replace(7, Some(record(&copy)));
+        assert!(Picked::same(was.as_ref(), Some(&record(&copy))));
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &picks.spans.snapshot()));
+        assert_eq!(named_both(&mut picks, &[(10, 20)]).0, vec![7]);
+        assert_eq!(picks.watch_index.rebuilds - rebuilds, 0);
+
+        // Only the entry moved: still no new snapshot and no rebuild.
+        let mut moved = record(&copy);
+        moved.entry = Some(4);
+        picks.replace(7, Some(moved));
+        assert!(std::sync::Arc::ptr_eq(&snapshot, &picks.spans.snapshot()));
+        assert_eq!(
+            picks.by_entry.iter().copied().collect::<Vec<_>>(),
+            vec![(4, 7)]
+        );
+        assert_eq!(named_both(&mut picks, &[(10, 20)]).0, vec![7]);
+        assert_eq!(picks.watch_index.rebuilds - rebuilds, 0);
+
+        // What take and put did for the same record: a new snapshot, and
+        // (the slot alone on its watch) the index sorted again.
+        let was = picks.take(7).unwrap();
+        picks.put(7, was);
+        assert!(!std::sync::Arc::ptr_eq(&snapshot, &picks.spans.snapshot()));
+        assert_eq!(named_both(&mut picks, &[(10, 20)]).0, vec![7]);
+        assert!(picks.watch_index.rebuilds > rebuilds);
+    }
+
+    /// Every watched range [`Picks::by_watch`] holds is listed by the
+    /// [`WatchIndex`] somewhere: in `main`, `recent`, `pending` or `wide`.
+    fn assert_index_lists_every_key<S>(picks: &Picks<S>, what: &str) {
+        let index = &picks.watch_index;
+        let listed: std::collections::HashSet<(u64, u64)> = index
+            .main
+            .iter()
+            .chain(&index.recent)
+            .map(|e| e.2)
+            .chain(index.pending.iter().copied())
+            .chain(index.wide.iter().copied())
+            .collect();
+        for watch in picks.by_watch.keys() {
+            assert!(
+                listed.contains(watch),
+                "{what}: watch {watch:?} is not in the index"
+            );
+        }
+    }
+
+    #[test]
+    fn index_overlay_matches_linear_scan() {
+        let picked = |watch| Picked::<FakeCopy> {
+            copy: None,
+            watch,
+            entry: None,
+        };
+        for seed in 1u64..=200 {
+            let mut rng = PickRng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+            let mut picks: Picks<FakeCopy> = Picks::default();
+            // Watches that come back: a key removed and added again.
+            let keys: Vec<(u64, u64)> = (0..96).map(|_| fuzz_watch(&mut rng)).collect();
+            for op in 0..1_500 {
+                let slot = rng.below(160) as u32;
+                match rng.below(8) {
+                    0 | 1 => {
+                        picks.take(slot);
+                    }
+                    // `put` is for a slot not there (as in the pass).
+                    2 | 3 => {
+                        picks.take(slot);
+                        picks.put(slot, picked(keys[rng.below(96) as usize]));
+                    }
+                    4 => {
+                        picks.take(slot);
+                        picks.put(slot, picked(fuzz_watch(&mut rng)));
+                    }
+                    _ => {
+                        picks.replace(slot, Some(picked(keys[rng.below(96) as usize])));
+                    }
+                }
+                assert_index_lists_every_key(&picks, &format!("seed {seed} op {op}"));
+                if rng.below(4) == 0 {
+                    let changes = fuzz_changes(&mut rng);
+                    let mut raw = Vec::new();
+                    picks.named_by_changes(&changes, &mut raw);
+                    let mut fast = raw.clone();
+                    fast.sort_unstable();
+                    fast.dedup();
+                    assert_eq!(
+                        fast.len(),
+                        raw.len(),
+                        "seed {seed} op {op}: a slot named twice"
+                    );
+                    let (_, slow) = named_both(&mut picks, &changes);
+                    assert_eq!(fast, slow, "seed {seed} op {op}: changes {changes:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_watch_scan_is_bounded() {
+        let mut picks: Picks<FakeCopy> = Picks::default();
+        for slot in 0..10_000u32 {
+            let at = u64::from(slot) << 12;
+            picks.put(
+                slot,
+                Picked {
+                    copy: None,
+                    watch: (at, at + 4096),
+                    entry: None,
+                },
+            );
+        }
+        // One watch of 100 MiB over all of them, from the lowest address.
+        picks.put(
+            10_000,
+            Picked {
+                copy: None,
+                watch: (0, 100 << 20),
+                entry: None,
+            },
+        );
+        let change = [(39 << 20, (39 << 20) + 16)];
+        let (fast, slow) = named_both(&mut picks, &change);
+        assert_eq!(fast, slow);
+        assert_eq!(fast, vec![(39 << 20 >> 12) as u32, 10_000]);
+        let scanned = picks.watch_index.scanned;
+        let (fast, _) = named_both(&mut picks, &change);
+        assert_eq!(fast, vec![(39 << 20 >> 12) as u32, 10_000]);
+        let per_lookup = picks.watch_index.scanned - scanned;
+        assert!(
+            per_lookup <= 8,
+            "{per_lookup} index entries scanned for one small change"
+        );
+    }
+
+    #[test]
+    fn full_rebuild_thresholds() {
+        let picked = |at: u64| Picked::<FakeCopy> {
+            copy: None,
+            watch: (at, at + 64),
+            entry: None,
+        };
+        let mut picks: Picks<FakeCopy> = Picks::default();
+        let change = [(0, u64::MAX)];
+        // An empty main part: 64 new keys are sorted in as recent ones...
+        for slot in 0..64u32 {
+            picks.put(slot, picked(u64::from(slot) << 8));
+        }
+        assert_eq!(named_both(&mut picks, &change).0.len(), 64);
+        assert_eq!(picks.watch_index.full_rebuilds, 0);
+        assert_eq!(picks.watch_index.recent.len(), 64);
+        // ...and the 65th makes them the main part.
+        picks.put(64, picked(64 << 8));
+        assert_eq!(named_both(&mut picks, &change).0.len(), 65);
+        assert_eq!(picks.watch_index.full_rebuilds, 1);
+        assert_eq!(
+            (picks.watch_index.main.len(), picks.watch_index.recent.len()),
+            (65, 0)
+        );
+
+        // Main 200 keys: up to 200 / 4 + 64 = 114 recent ones, rebuilt at 115.
+        for slot in 65..200u32 {
+            picks.put(slot, picked(u64::from(slot) << 8));
+        }
+        named_both(&mut picks, &change);
+        assert_eq!(picks.watch_index.full_rebuilds, 2);
+        assert_eq!(picks.watch_index.main.len(), 200);
+        for slot in 200..314u32 {
+            picks.put(slot, picked(u64::from(slot) << 8));
+            assert_eq!(named_both(&mut picks, &change).0.len(), slot as usize + 1);
+        }
+        assert_eq!(picks.watch_index.full_rebuilds, 2);
+        assert_eq!(picks.watch_index.recent.len(), 114);
+        picks.put(314, picked(314 << 8));
+        named_both(&mut picks, &change);
+        assert_eq!(picks.watch_index.full_rebuilds, 3);
+        assert_eq!(
+            (picks.watch_index.main.len(), picks.watch_index.recent.len()),
+            (315, 0)
+        );
+
+        // Main 315 keys: up to 157 removed ones stay listed, rebuilt at 158.
+        for slot in 0..157u32 {
+            picks.take(slot);
+            assert_eq!(named_both(&mut picks, &change).0.len(), 314 - slot as usize);
+        }
+        assert_eq!(picks.watch_index.full_rebuilds, 3);
+        assert_eq!(picks.watch_index.stale, 157);
+        picks.take(157);
+        assert_eq!(named_both(&mut picks, &change).0.len(), 157);
+        assert_eq!(picks.watch_index.full_rebuilds, 4);
+        assert_eq!(
+            (picks.watch_index.main.len(), picks.watch_index.stale),
+            (157, 0)
+        );
+
+        // A watch of 1 MiB or more goes to the wide list, not into main.
+        picks.put(
+            1_000,
+            Picked {
+                copy: None,
+                watch: (0, 1 << 20),
+                entry: None,
+            },
+        );
+        assert_eq!(picks.watch_index.wide, vec![(0, 1 << 20)]);
+        assert_eq!(named_both(&mut picks, &[(5, 6)]).0, vec![1_000]);
+    }
+
+    #[test]
+    fn watch_index_pending_bounded_without_lookups() {
+        // Passes with no copy changes make no lookup; keys that come and go
+        // must not pile up in `pending` meanwhile.
+        let mut picks: Picks<FakeCopy> = Picks::default();
+        for round in 0..2_000u64 {
+            // Narrow and wide keys in turn.
+            let width = if round % 2 == 0 { 64 } else { 2 << 20 };
+            let watch = (round << 22, (round << 22) + width);
+            picks.replace(
+                7,
+                Some(Picked {
+                    copy: None,
+                    watch,
+                    entry: None,
+                }),
+            );
+            picks.watch_index.bound(&picks.by_watch);
+            let index = &picks.watch_index;
+            assert!(
+                index.pending.len() <= index.main.len() / 4 + 64,
+                "round {round}"
+            );
+            let listed =
+                index.main.len() + index.recent.len() + index.pending.len() + index.wide.len();
+            assert!(
+                listed <= 2 * picks.by_watch.len() + 2 * 64 + 2,
+                "round {round}: {listed} listed"
+            );
+        }
+        // A bound with little pending does nothing.
+        let rebuilds = picks.watch_index.rebuilds;
+        picks.watch_index.bound(&picks.by_watch);
+        assert_eq!(picks.watch_index.rebuilds, rebuilds);
+        assert_eq!(named_both(&mut picks, &[(0, u64::MAX)]).0, vec![7]);
+    }
+
+    #[test]
+    fn ask_plan_reused_only_for_same_snapshot() {
+        use std::sync::Arc;
+        type Snapshot = Arc<[(Arc<FakeCopy>, u64, u64)]>;
+        let owned = Arc::new(FakeCopy {
+            owned: true,
+            start: 0x1000,
+            len: 0x100,
+        });
+        let mirrored = Arc::new(FakeCopy {
+            owned: false,
+            start: 0x2000,
+            len: 0x100,
+        });
+        let snapshot: Snapshot = vec![(owned, 0x1000, 0x1080), (mirrored, 0x2080, 0x2200)].into();
+        let steps = [
+            AskStep {
+                from: 0x1000,
+                len: 0x80,
+                clamped: 0x80,
+                only_held: true,
+            },
+            AskStep {
+                from: 0x2080,
+                len: 0x180,
+                clamped: 0x80,
+                only_held: false,
+            },
+        ];
+        let mut kept = None;
+        let first = AskPlan::for_snapshot(&mut kept, &snapshot);
+        assert_eq!(first.steps, steps);
+        assert!(Arc::ptr_eq(&first.snapshot, &snapshot));
+
+        // The same snapshot: the same plan.
+        let again = AskPlan::for_snapshot(&mut kept, &Arc::clone(&snapshot));
+        assert!(Arc::ptr_eq(&first, &again));
+
+        // Another snapshot of the same copies, ranges and length: a new plan.
+        let equal: Snapshot = snapshot.to_vec().into();
+        let other = AskPlan::for_snapshot(&mut kept, &equal);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&other.snapshot, &equal));
+        assert_eq!(other.steps, steps);
+
+        // And back: the first snapshot is not the kept one any more.
+        let back = AskPlan::for_snapshot(&mut kept, &snapshot);
+        assert!(!Arc::ptr_eq(&back, &first) && !Arc::ptr_eq(&back, &other));
+        assert!(Arc::ptr_eq(&back.snapshot, &snapshot));
+    }
+
+    #[test]
+    fn parse_heap_pass_every_list_defaults_off() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("yes please"),
+        ] {
+            assert!(!parse_heap_pass_every_list(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" TRUE "), Some("on"), Some("On")] {
+            assert!(parse_heap_pass_every_list(on), "{on:?}");
+        }
+        // The frame gate: once a frame, or at every list with the flag.
+        let last = AtomicU64::new(u64::MAX);
+        assert!(!heap_pass_frame_gate_skips(&last, 7, false));
+        assert!(heap_pass_frame_gate_skips(&last, 7, false));
+        assert!(!heap_pass_frame_gate_skips(&last, 7, true));
+        assert!(!heap_pass_frame_gate_skips(&last, 8, false));
+        assert!(heap_pass_frame_gate_skips(&last, 8, false));
+    }
+
+    #[test]
+    fn heap_pass_stats_line_with_zero_passes() {
+        let stats = [0u64; heap_stat::COUNT];
+        assert_eq!(
+            heap_pass_stats_line(&stats, [0; 4]),
+            "heap pass, per pass over 0 passes: named 0.0 written, 0.0 released, 0.0 by copy changes, 0.0 in all-slot \
+             passes; watch keys by width 0 under 64 KiB, 0 under 1 MiB, 0 under 16 MiB, 0 larger; index 0.00 full \
+             rebuilds, 0.00 merges; changes 0.0 before joining, 0.0 after; index entries scanned 0.0; records unchanged \
+             0.0; inside mirror 0 us, inside buffer_copy_watched 0 us"
+        );
+        let mut stats = [0u64; heap_stat::COUNT];
+        stats[heap_stat::PASSES] = 2;
+        stats[heap_stat::WRITTEN] = 3;
+        stats[heap_stat::REBUILDS] = 1;
+        stats[heap_stat::SCANNED] = 10;
+        stats[heap_stat::MIRROR_NS] = 4_000;
+        let line = heap_pass_stats_line(&stats, [5, 6, 7, 8]);
+        let start = "heap pass, per pass over 2 passes: named 1.5 written,";
+        assert!(line.starts_with(start), "{line}");
+        let bands = "watch keys by width 5 under 64 KiB, 6 under 1 MiB, 7 under 16 MiB, 8 larger";
+        assert!(line.contains(bands), "{line}");
+        assert!(line.contains("index 0.50 full rebuilds"), "{line}");
+        assert!(line.contains("index entries scanned 5.0"), "{line}");
+        assert!(line.contains("inside mirror 2 us"), "{line}");
+        assert_eq!(watch_width_band((0, 0)), 0);
+        assert_eq!(watch_width_band((0, (64 << 10) - 1)), 0);
+        assert_eq!(watch_width_band((0, 64 << 10)), 1);
+        assert_eq!(watch_width_band((0, 1 << 20)), 2);
+        assert_eq!(watch_width_band((0, 16 << 20)), 3);
+        assert_eq!(watch_width_band((10, 5)), 0);
     }
 
     #[test]
