@@ -145,8 +145,11 @@ test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the 
         'try {',
         '  $entries = @($z.Entries | ForEach-Object { $_.FullName })',
         '  $manifestEntry = $z.GetEntry("NoHitch-0.2.0-win64/SHA256SUMS.txt")',
-        '  $sr = New-Object System.IO.StreamReader($manifestEntry.Open())',
-        '  try { $manifest = $sr.ReadToEnd() } finally { $sr.Dispose() }',
+        '  $manifest = $null',
+        '  if ($manifestEntry) {',
+        '    $sr = New-Object System.IO.StreamReader($manifestEntry.Open())',
+        '    try { $manifest = $sr.ReadToEnd() } finally { $sr.Dispose() }',
+        '  }',
         '  [pscustomobject]@{ entries = $entries; manifest = $manifest } | ConvertTo-Json -Compress',
         '} finally { $z.Dispose() }',
         '',
@@ -171,6 +174,7 @@ test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the 
       parsed.entries.includes('NoHitch-0.2.0-win64/third-party/D3D12MemoryAllocator/NOTICES.txt'),
       `ZIP missing NOTICES.txt: ${parsed.entries.join(', ')}`
     );
+    assert.ok(parsed.manifest, `ZIP has no NoHitch-0.2.0-win64/SHA256SUMS.txt: ${parsed.entries.join(', ')}`);
     assert.match(parsed.manifest, /third-party\/D3D12MemoryAllocator\/LICENSE\.txt/);
     assert.match(parsed.manifest, /third-party\/D3D12MemoryAllocator\/NOTICES\.txt/);
 
