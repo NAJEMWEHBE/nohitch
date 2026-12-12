@@ -2824,10 +2824,26 @@ mod threaded_retry_tests {
             assert!(ir::without_skips(&p, false).is_none());
             assert!(ir::without_skips(&p, true).is_none());
             assert!(lower::wave_local(&p, &st).is_err());
+            let (approx, wave) =
+                lower::with_local_waves(|| emit_program(&c, &local_waves_approx, &p, &st, &io, &res))
+                    .unwrap();
+            assert_eq!(wave, Some(32));
+            // The direct approximate half-wave lowering keeps unmodified dev/fps bytes, while
+            // `emit()` promotes this LDS-free shader to exact `LanePairs` before accepting an
+            // approximate half-wave form.
+            assert_eq!(approx.dxil.len(), 1808, "local_waves_approx direct w32 length mismatch");
             assert_eq!(
-                lower::with_local_waves(|| emit_program(&c, &local_waves_approx, &p, &st, &io, &res)).unwrap().1,
-                Some(32)
+                blake3::hash(&approx.dxil).to_hex().as_str(),
+                "373083b6baa97b485ae61a3e496e88850f41a0403dc97e16a7fec60168d1b4bf",
+                "local_waves_approx direct w32 bytes changed"
             );
+            let (paired, pair_wave) = lane_pairs(&c, &local_waves_approx, &p).unwrap();
+            assert_eq!(pair_wave, Some(32));
+            let emitted = emit(&c, &local_waves_approx, &p, &st, &io, &res).unwrap();
+            assert_eq!(emitted.wave64_form, Wave64Form::LanePairs);
+            assert!(!emitted.wave64_rule_fell_through);
+            assert_eq!(emitted.dxil, paired.dxil);
+            validate_dxil_container(&emitted.dxil);
         }
         {
             let (p, st, io, res) = prepare(&local_waves_any);
@@ -2839,10 +2855,25 @@ mod threaded_retry_tests {
             assert!(ir::without_skips(&p, false).is_none());
             assert!(ir::without_skips(&p, true).is_none());
             assert!(lower::with_local_waves(|| emit_program(&c, &local_waves_any, &p, &st, &io, &res)).is_err());
+            let (approx, wave) =
+                lower::with_local_waves_any(|| emit_program(&c, &local_waves_any, &p, &st, &io, &res))
+                    .unwrap();
+            assert_eq!(wave, Some(32));
+            // Same as `local_waves_approx`: direct approximate lowering keeps unmodified dev/fps
+            // bytes, while `emit()` promotes this LDS-free shader to exact `LanePairs`.
+            assert_eq!(approx.dxil.len(), 1668, "local_waves_any direct w32 length mismatch");
             assert_eq!(
-                lower::with_local_waves_any(|| emit_program(&c, &local_waves_any, &p, &st, &io, &res)).unwrap().1,
-                Some(32)
+                blake3::hash(&approx.dxil).to_hex().as_str(),
+                "be49b08547b49010bf7baef6f9072d0ca33cc1486d6b7c0db0d9ec507bd588ef",
+                "local_waves_any direct w32 bytes changed"
             );
+            let (paired, pair_wave) = lane_pairs(&c, &local_waves_any, &p).unwrap();
+            assert_eq!(pair_wave, Some(32));
+            let emitted = emit(&c, &local_waves_any, &p, &st, &io, &res).unwrap();
+            assert_eq!(emitted.wave64_form, Wave64Form::LanePairs);
+            assert!(!emitted.wave64_rule_fell_through);
+            assert_eq!(emitted.dxil, paired.dxil);
+            validate_dxil_container(&emitted.dxil);
         }
         {
             let (p, st, io, res) = prepare(&widen_lds);
@@ -2917,20 +2948,6 @@ mod threaded_retry_tests {
                 32,
                 1828,
                 "3a456b66b4722d12af42de09c66b2cfd91c965e529fc90f7a6bdbaa928c25364",
-            ),
-            (
-                "local_waves_approx",
-                &local_waves_approx,
-                32,
-                1808,
-                "373083b6baa97b485ae61a3e496e88850f41a0403dc97e16a7fec60168d1b4bf",
-            ),
-            (
-                "local_waves_any",
-                &local_waves_any,
-                32,
-                1668,
-                "be49b08547b49010bf7baef6f9072d0ca33cc1486d6b7c0db0d9ec507bd588ef",
             ),
             (
                 "widen_lds",
