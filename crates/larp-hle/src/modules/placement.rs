@@ -242,10 +242,17 @@ impl PlacementMasks {
     }
 }
 
-/// Counts logical CPUs left free for background pipeline tail workers outside
-/// the cores hosting title and pinned layer threads.
+/// Counts logical CPUs outside the title's bound core mask for background
+/// pipeline tail workers.
+///
+/// In split mode (`Mode::Fast` with `>= MIN_SPLIT_SECONDARY_CORES` secondary
+/// CPUs), the background layer service threads pinned to `masks.layer` mostly
+/// wait on fences and events, so excluding `masks.layer` would report `0` and
+/// starve the tail floor on hybrid CPUs. `inworld_tail_floor` halves this
+/// count and caps it at 4 workers. In `fast-shared` and below-floor modes,
+/// `masks.layer == masks.title`, so the count is unchanged.
 fn free_tail_cores(allowed: u64, masks: PlacementMasks) -> usize {
-    (allowed & !(masks.title as u64) & !(masks.layer as u64)).count_ones() as usize
+    (allowed & !(masks.title as u64)).count_ones() as usize
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -770,14 +777,15 @@ mod tests {
     }
 
     #[test]
-    fn free_tail_cores_excludes_cores_hosting_layer_threads() {
+    fn free_tail_cores_excludes_only_title_cores() {
         let fast = 0x000Fu64;
         let allowed = 0x00FFu64;
         let split = choose_masks(Mode::Fast, fast, allowed).expect("split masks");
         assert_eq!(
             free_tail_cores(allowed, split),
-            0,
-            "secondary cores hosting pinned layer threads must not be counted as free tail cores"
+            4,
+            "split mode counts secondary cores outside title placement because pinned layer service threads mostly \
+             wait on fences/events and inworld_tail_floor halves and caps the count"
         );
 
         let shared = choose_masks(Mode::FastShared, fast, allowed).expect("shared masks");
@@ -792,6 +800,24 @@ mod tests {
             free_tail_cores(0x1FFF, below_floor),
             1,
             "unsplit secondary core below floor remains free for background tail compiles"
+        );
+    }
+
+    #[test]
+    fn free_tail_cores_counts_secondary_cores_in_split_mode() {
+        let split_small = choose_masks(Mode::Fast, 0x000F, 0x00FF).expect("split masks for 4 fast + 4 secondary");
+        assert_eq!(
+            free_tail_cores(0x00FF, split_small),
+            4,
+            "split mode must count the 4 secondary logical CPUs outside title placement"
+        );
+
+        let split_wide =
+            choose_masks(Mode::Fast, 0xFFFF, 0xFFFF_FFFF).expect("split masks for 16 fast + 16 secondary");
+        assert_eq!(
+            free_tail_cores(0xFFFF_FFFF, split_wide),
+            16,
+            "split mode must count the 16 secondary logical CPUs outside title placement"
         );
     }
 

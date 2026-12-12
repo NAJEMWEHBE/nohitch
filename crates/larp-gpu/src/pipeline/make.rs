@@ -3575,6 +3575,15 @@ mod tests {
     }
 
     #[test]
+    fn inworld_tail_floor_halves_free_cores_and_caps_at_four() {
+        assert_eq!(inworld_tail_floor(0, 24), 2);
+        assert_eq!(inworld_tail_floor(4, 24), 2);
+        assert_eq!(inworld_tail_floor(8, 24), 4);
+        assert_eq!(inworld_tail_floor(16, 24), 4);
+        assert_eq!(inworld_tail_floor(16, 1), 1);
+    }
+
+    #[test]
     fn inworld_tail_floor_holds_at_50ms_frames_scales_to_free_cores_and_preserves_warm_unlock() {
         let reserve = 2 * GIB;
 
