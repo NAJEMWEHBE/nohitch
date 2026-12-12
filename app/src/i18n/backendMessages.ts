@@ -185,7 +185,7 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
     format: (locale, m) => translate(locale, 'backend.warnStallTimeoutInvalid', { value: m[1], max: m[2] }),
   },
   {
-    regex: /^Overlay hotkeys "([\s\S]+)" refused \((.+)\); LARP_OVERLAY_KEYS not sent\.$/,
+    regex: /^Overlay hotkeys "([\s\S]*)" refused \(([\s\S]+)\); LARP_OVERLAY_KEYS not sent\.$/,
     format: (locale, m) =>
       translate(locale, 'backend.warnOverlayKeysRefused', {
         value: m[1],
@@ -197,11 +197,13 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
     format: (locale, m) => translate(locale, 'backend.warnEnvAlreadySetOnPc', { varName: m[1], value: m[2] }),
   },
   {
-    regex: /^"(.+)" is not a valid modifier\.$/,
+    // `*`: a leading "+" (e.g. "+f12") names an empty modifier, "" is not a valid modifier.
+    // `[\s\S]`: the typed text may hold U+2028/U+2029, which `.` does not match.
+    regex: /^"([\s\S]*)" is not a valid modifier\.$/,
     format: (locale, m) => translate(locale, 'backend.hotkeyInvalidModifier', { modifier: m[1] }),
   },
   {
-    regex: /^"(.+)" is not a recognised key\.$/,
+    regex: /^"([\s\S]*)" is not a recognised key\.$/,
     format: (locale, m) => translate(locale, 'backend.hotkeyInvalidKey', { key: m[1] }),
   },
   {

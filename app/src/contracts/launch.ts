@@ -64,6 +64,15 @@ export const LAUNCHER_EXTRAS = [
   "LARP_DLSS_PATH=<the same folder, for NVIDIA's DLSS model (nvngx_dlss.dll)>",
 ] as const;
 
+/**
+ * The launcher extras that apply to this plan. Mirrors `build_launch_plan` in launcher.rs:
+ * a Deck-picked resolution (`LARP_RESOLUTION` sent) skips the `LARP_RESOLUTION_MAX` cap.
+ */
+export function launcherExtrasFor(set: ReadonlyArray<readonly [string, string]>): string[] {
+  const explicitResolution = set.some(([k]) => k === 'LARP_RESOLUTION');
+  return LAUNCHER_EXTRAS.filter((line) => !(explicitResolution && line.startsWith('LARP_RESOLUTION_MAX=')));
+}
+
 /** The Runtime's limits for the values the Deck sends. */
 const MAX_PIPELINE_WORKERS = 24;
 const MAX_FRAME_RATE = 1000;
@@ -538,8 +547,8 @@ export function launchSettingsFor(
     const num = Object.hasOwn(STALL_S_NUMBERS, raw) ? STALL_S_NUMBERS[raw] : Number(raw);
     if (Number.isFinite(num)) settings.stallSeconds = num;
   }
-  if (Object.hasOwn(overrides, 'overlay-keys') && overrides['overlay-keys'].trim().length > 0) {
-    settings.overlayKeys = overrides['overlay-keys'].trim();
+  if (Object.hasOwn(overrides, 'overlay-keys') && trimOverlayKeys(overrides['overlay-keys']).length > 0) {
+    settings.overlayKeys = trimOverlayKeys(overrides['overlay-keys']);
   }
 
   return settings;
@@ -950,8 +959,25 @@ function canonicalOverlayKey(name: string): string | null {
   return Object.hasOwn(OVERLAY_NAMED_KEYS, name) ? OVERLAY_NAMED_KEYS[name] : null;
 }
 
+/**
+ * Rust's `str::trim`: strips exactly the Unicode `White_Space` characters. Unlike JS
+ * `String.prototype.trim` it keeps U+FEFF (byte-order mark) and strips U+0085 (next line).
+ */
+const RUST_WHITE_SPACE = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
+const RUST_TRIM_RE = new RegExp(`^[${RUST_WHITE_SPACE}]+|[${RUST_WHITE_SPACE}]+$`, 'g');
+
+/** Trims overlay hotkey text the way the Rust launcher does (`str::trim`). */
+export function trimOverlayKeys(value: string): string {
+  return value.replace(RUST_TRIM_RE, '');
+}
+
+/** Rust's `str::to_ascii_lowercase`: only A-Z change (the Kelvin sign stays as it is). */
+function asciiLowercase(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
 function parseOverlayChord(text: string): { ok: true; canonical: string; key: string } | { ok: false; error: string } {
-  const cleaned = text.trim().toLowerCase().replace(/[ _-]+/g, '');
+  const cleaned = asciiLowercase(trimOverlayKeys(text)).replace(/[ _-]+/g, '');
   if (!cleaned) return { ok: false, error: 'Enter two keys split by a comma (for example rshift+f12,rshift+f11).' };
   const plus = cleaned.lastIndexOf('+');
   let mod = '';
@@ -969,7 +995,7 @@ function parseOverlayChord(text: string): { ok: true; canonical: string; key: st
   }
   const key = canonicalOverlayKey(keyPart);
   if (!key) {
-    return { ok: false, error: `"${keyPart || text.trim()}" is not a recognised key.` };
+    return { ok: false, error: `"${keyPart || trimOverlayKeys(text)}" is not a recognised key.` };
   }
   if (RESERVED_OVERLAY_KEYS.has(key)) {
     return { ok: false, error: `${key.toUpperCase()} is reserved for NoHitch (F1, F9, F10).` };
@@ -977,7 +1003,8 @@ function parseOverlayChord(text: string): { ok: true; canonical: string; key: st
   return { ok: true, canonical: mod ? `${mod}+${key}` : key, key };
 }
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+/** Rust's `char::is_control` (general category Cc): C0, DEL and the C1 range. */
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
 /**
  * Validates a custom `LARP_OVERLAY_KEYS` string (`<toggle>,<cycle>`).
@@ -990,7 +1017,7 @@ export function validateOverlayKeys(value: string): string | null {
   if (CONTROL_CHAR_RE.test(value)) {
     return 'Overlay hotkeys cannot contain tabs or control characters.';
   }
-  const trimmed = value.trim();
+  const trimmed = trimOverlayKeys(value);
   if (!trimmed) return null;
   const parts = trimmed.split(',');
   if (parts.length !== 2) {
@@ -1015,7 +1042,7 @@ export function planOverlayKeysEnv(
   userValue: (name: string) => string | undefined = () => undefined
 ): { set: Array<[string, string]>; warnings: string[] } {
   const raw = overlayKeys ?? '';
-  const trimmed = raw.trim();
+  const trimmed = trimOverlayKeys(raw);
   if (!trimmed && !CONTROL_CHAR_RE.test(raw)) return { set: [], warnings: [] };
   const shown = trimmed || raw;
   const err = validateOverlayKeys(raw);
@@ -1023,7 +1050,7 @@ export function planOverlayKeysEnv(
     return { set: [], warnings: [`Overlay hotkeys "${shown}" refused (${err}); LARP_OVERLAY_KEYS not sent.`] };
   }
   const own = userValue('LARP_OVERLAY_KEYS');
-  if (own !== undefined && own.trim() !== '') {
+  if (own !== undefined && trimOverlayKeys(own) !== '') {
     return {
       set: [],
       warnings: [

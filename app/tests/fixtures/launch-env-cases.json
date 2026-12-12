@@ -2127,6 +2127,69 @@
       ]
     },
     {
+      "name": "leading plus gives an empty modifier, refused",
+      "overlayKeys": "+f12,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "(\"\" is not a valid modifier.)"
+      ]
+    },
+    {
+      "name": "byte-order mark before the second chord is refused (Rust trim keeps it)",
+      "overlayKeys": "rshift+f12,﻿rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "is not a valid modifier."
+      ]
+    },
+    {
+      "name": "byte-order mark at the start of the value is refused (Rust trim keeps it)",
+      "overlayKeys": "﻿rshift+f12,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "is not a valid modifier."
+      ]
+    },
+    {
+      "name": "Kelvin sign is not lowercased to k (ASCII lowercasing only)",
+      "overlayKeys": "rshift+K,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "is not a recognised key."
+      ]
+    },
+    {
+      "name": "upper-case ASCII K is lowercased and accepted",
+      "overlayKeys": "RShift+K,rshift+f11",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "RShift+K,rshift+f11"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "C1 control character (next line) is refused as a control character",
+      "overlayKeys": "rshift+f12,rshift+f11\u0085",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "cannot contain tabs or control characters"
+      ]
+    },
+    {
       "name": "user PC env LARP_OVERLAY_KEYS wins over valid Deck choice",
       "overlayKeys": "rctrl+f,rctrl+g",
       "userSet": "f5,f6",

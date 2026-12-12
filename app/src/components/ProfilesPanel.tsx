@@ -21,7 +21,6 @@ import {
   FG_MULTIPLIER_DEFAULT,
   INPUT_MODE_DEFAULT,
   INPUT_MODE_OPTIONS,
-  LAUNCHER_EXTRAS,
   OUTPUT_RESOLUTION_DEFAULT,
   PREWARM_MODE_DEFAULT,
   REFLEX_DEFAULT,
@@ -33,6 +32,7 @@ import {
   UPSCALER_QUALITY_DEFAULT,
   WINDOW_MODE_DEFAULT,
   inputModeLabel,
+  launcherExtrasFor,
   launchSettingsFor,
   overlayKeysLaunchLines,
   parseInputModeLabel,
@@ -290,10 +290,13 @@ export function ProfilesPanel({
   const baselineRec = useMemo(() => autoDetectRecommended ?? recommendForHost(null, { t }), [autoDetectRecommended, t]);
 
   // Exactly what Launch sends (contracts/launch.ts mirrors the backend's launcher.rs).
-  const envPlan = planRuntimeEnv(launchSettingsFor(activeProfile, true, overrides));
+  const launchSettings = launchSettingsFor(activeProfile, true, overrides);
+  const envPlan = planRuntimeEnv(launchSettings);
+  // The field shows what was typed; checks and the preview use what Launch sends (trimmed).
   const overlayKeysValue = overrides['overlay-keys'] ?? '';
-  const overlayKeysPlan = planOverlayKeysEnv(overlayKeysValue);
-  const overlayKeysError = validateOverlayKeys(overlayKeysValue);
+  const overlayKeysSent = launchSettings.overlayKeys;
+  const overlayKeysPlan = planOverlayKeysEnv(overlayKeysSent);
+  const overlayKeysError = validateOverlayKeys(overlayKeysSent ?? '');
   const allWarnings = [...envPlan.warnings, ...overlayKeysPlan.warnings];
 
   const launchArgs = [
@@ -301,8 +304,8 @@ export function ProfilesPanel({
     t('launch.stateDirPlaceholder'),
     ...envPlan.set.map(([k, v]) => `${k}=${v}`),
     ...overlayLaunchLines(overlay),
-    ...overlayKeysLaunchLines(overlayKeysValue),
-    ...LAUNCHER_EXTRAS,
+    ...overlayKeysLaunchLines(overlayKeysSent),
+    ...launcherExtrasFor(envPlan.set),
   ];
 
   // Opening All settings re-reads the pre-compile status, so the count is current.
