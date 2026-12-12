@@ -1865,7 +1865,9 @@ fn eval_valu(
             let c_src = v.src.first().map_or(Class::PerLane, |op| {
                 operand_data_class(u, st, inst, op, b, small, local)
             });
-            let c = if c_src <= Class::WaveUniform {
+            let c = if !matches!(v.src.first(), Some(Operand::Vector { .. }))
+                || c_src <= Class::WaveUniform
+            {
                 c_src
             } else {
                 exch_class(u, b, small, local)
@@ -3086,6 +3088,10 @@ mod tests {
 
         fn v_readfirstlane_b32(&mut self, sdst: u8, vsrc0: u8) {
             self.vop1(0x002, sdst, 256 + u16::from(vsrc0));
+        }
+
+        fn v_readfirstlane_b32_src(&mut self, sdst: u8, src0: u16) {
+            self.vop1(0x002, sdst, src0);
         }
 
         fn v_cvt_f16_f32(&mut self, vdst: u8, src0: u16) {
@@ -5361,5 +5367,50 @@ mod tests {
             Stay::Mixed,
             "rank fallback from UniformOnly must advance to Mixed"
         );
+    }
+
+    #[test]
+    fn review_f1_readfirstlane_scalar_src_preserves_per_lane() {
+        // Per-lane SGPR s6 (1 in half 0, 2 in half 1) fed into v_readfirstlane_b32 s7, s6
+        // (Operand::Scalar src0, NOT a VGPR): lowering does not exchange scalar src0, so
+        // s7 must keep s6's PerLane class and branching on s7 must set once_barrier = false.
+        let mut a = Asm::new();
+        a.v_mov_b32(3, 160); // v3 = 32
+        a.v_cmp_lt_u32_vcc(256, 3); // vcc = (v0 < 32)
+        a.s_cbranch_vccz("arm2");
+        a.s_mov_b32(6, K1 as u8);
+        a.s_branch("join");
+        a.label("arm2");
+        a.s_mov_b32(6, 130); // s6 = 2
+        a.label("join");
+        a.v_readfirstlane_b32_src(7, 6); // scalar src0 = s6 (PerLane)
+        a.v_readfirstlane_b32_src(8, K42); // inline const src0 -> GroupUniform
+        a.v_readfirstlane_b32_src(9, 0); // uniform SGPR s0 -> GroupUniform
+        a.s_cmp_eq_u32(7, K1 as u8);
+        a.s_cbranch_scc0("skip");
+        a.v_readlane_b32(10, 0, K0);
+        a.label("skip");
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 4, a.finish());
+        let u = analyze_built(&b);
+        let rfls = find_all_insts(&b.p, "v_readfirstlane_b32");
+        assert_eq!(rfls.len(), 3);
+        let (join_b, idx_s7) = rfls[0];
+        let s7 = b.p.blocks[join_b].insts[idx_s7].write(Reg::S(7)).unwrap();
+        let s8 = b.p.blocks[rfls[1].0].insts[rfls[1].1].write(Reg::S(8)).unwrap();
+        let s9 = b.p.blocks[rfls[2].0].insts[rfls[2].1].write(Reg::S(9)).unwrap();
+        let (bar_b, _) = find_inst(&b.p, "v_readlane_b32");
+        assert_eq!(
+            u.use_class(s7, join_b),
+            Class::PerLane,
+            "v_readfirstlane_b32 of PerLane SGPR must stay PerLane"
+        );
+        assert!(
+            !u.once_barrier(bar_b),
+            "branch on v_readfirstlane_b32(PerLane SGPR) must mark inner block !once_barrier"
+        );
+        assert_eq!(u.use_class(s8, rfls[1].0), Class::GroupUniform);
+        assert_eq!(u.use_class(s9, rfls[2].0), Class::GroupUniform);
     }
 }
