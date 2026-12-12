@@ -464,7 +464,9 @@ describe('every tick combination gives a setup the Runtime takes whole', () => {
           if (sent.LARP_FRAME_GENERATION) expect(['dlss', 'fsr'], tag).toContain(sent.LARP_UPSCALER);
           expect(sent.LARP_UPSCALER ?? 'off', tag).not.toMatch(/xess|rr/i);
         }
-      });
+        // 2^13 tick combinations per case: under 1 s locally, but over the
+        // 5 s default on a shared CI runner. Same checks, longer limit.
+      }, 60_000);
     }
   }
 });
