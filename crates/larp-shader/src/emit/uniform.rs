@@ -7182,4 +7182,1069 @@ mod tests {
             }
         }
     }
+
+    // ---- ExchangePlan Spec Sec. 9 Item 1 Tests ----
+
+    struct All8Sites {
+        native: NativeProgram,
+        p: Program,
+        st: Structured,
+        io: Io,
+        res: Resources,
+        rfl: (usize, usize, Value),
+        rl: (usize, usize, Value),
+        ballot: (usize, Value, Value),
+        scc: (usize, Value),
+        ds: (usize, Value),
+        wave_red: (usize, Value),
+        half_sum: (usize, Value),
+        wide_branch: (usize, usize, Value),
+    }
+
+    fn build_all_8_sites_shader(group: u32) -> All8Sites {
+        let mut a = Asm::new();
+        // 1. ReadFirstLane (v0 -> s10)
+        a.v_readfirstlane_b32(10, 0);
+        // 2. ReadLane (v5 = v0 + 1, lane K0 -> s11)
+        a.v_add_nc_u32(5, K1, 0);
+        a.v_readlane_b32(11, 5, K0);
+        // 3. SccWaveTest + 4. Ballot (s[18:19] = exec & vcc -> scc_some + s_bcnt1 -> s12)
+        a.v_cmp_ne_u32_vcc(K0, 0);
+        a.s_and_b64(18, EXEC, VCC);
+        a.s_bcnt1_i32_b64(12, 18);
+        // 5. DsReadBlock (uniform addr v14 -> v15)
+        a.v_mov_b32(14, K0);
+        a.ds_read_b32(15, 14);
+        // 6. WaveReduction (Shape::Active(Op::AddU) -> v6)
+        a.s_or_saveexec_b64(2, K_NEG1);
+        a.v_cndmask_b32_vop3(1, K0, 256, 2);
+        a.v_add_nc_u32_dpp(1, 1, 1, 0x161);
+        a.v_add_nc_u32_dpp(1, 1, 1, 0x162);
+        a.v_add_nc_u32_dpp(1, 1, 1, 0x164);
+        a.v_add_nc_u32_dpp(1, 1, 1, 0x168);
+        a.v_permlanex16_b32(2, 1, K0, K0);
+        a.v_add_nc_u32(1, 256 + 2, 1);
+        a.v_readlane_b32(4, 1, K0);
+        a.v_readlane_b32(5, 1, K0 + 32);
+        a.v_mov_b32(2, 5);
+        a.v_add_nc_u32(6, 4, 2);
+        a.s_mov_b64(EXEC, 2);
+        // 7. HalfSum (Shape::Active(Op::AddH) -> v3)
+        a.s_or_saveexec_b64(2, K_NEG1);
+        a.v_cndmask_b32_vop3(1, K0, 256, 2);
+        a.v_add_f16_dpp(1, 1, 1, 0x161);
+        a.v_add_f16_dpp(1, 1, 1, 0x162);
+        a.v_add_f16_dpp(1, 1, 1, 0x164);
+        a.v_add_f16_dpp(1, 1, 1, 0x168);
+        a.v_permlanex16_b32(2, 1, K0, K0);
+        a.v_add_f16(1, 256 + 2, 1);
+        a.v_readlane_b32(4, 1, K0);
+        a.v_readlane_b32(5, 1, K0 + 32);
+        a.v_mov_b32(2, 5);
+        a.v_add_f16(3, 4, 2);
+        a.s_mov_b64(EXEC, 2);
+        // 8. WideBranch (st.wide branch at end of block 0 -> v9 phi at join)
+        a.v_and_b32(8, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 8);
+        a.s_cbranch_vccnz("arm2");
+        a.v_mov_b32(9, K1);
+        a.s_branch("join");
+        a.label("arm2");
+        a.v_mov_b32(9, K7);
+        a.label("join");
+        a.v_add_nc_u32(13, K0, 9);
+        a.s_endpgm();
+
+        let rsrc2 = (2 << 1) | (1 << 15);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2,
+                threads: [group, 1, 1],
+            }),
+            code: a.finish(),
+        };
+        let p = crate::spill::build(&native).expect("ir build");
+        let wide: HashSet<usize> = [0usize].into_iter().collect();
+        let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+        assert!(st.wide.contains(&0));
+        assert!(st.wave_any[0].is_some());
+        let io = crate::io::raise(&p, &native).expect("io raise");
+        let res =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+
+        let (rfl_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+        let rfl_w = p.blocks[rfl_b].insts[rfl_i].write(Reg::S(10)).unwrap();
+        let rls = find_all_insts(&p, "v_readlane_b32");
+        let (rl_b, rl_i) = rls[0];
+        let rl_w = p.blocks[rl_b].insts[rl_i].write(Reg::S(11)).unwrap();
+        let (and_b, and_i) = find_inst(&p, "s_and_b64");
+        let scc_w = p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap();
+        assert!(st.scc_some.contains_key(&scc_w));
+        let (bc_b, bc_i) = find_inst(&p, "s_bcnt1_i32_b64");
+        let mask_lo = p.blocks[bc_b].insts[bc_i].read(Reg::S(18)).unwrap();
+        let bc_w = p.blocks[bc_b].insts[bc_i].write(Reg::S(12)).unwrap();
+        let (ds_b, ds_i) = find_inst(&p, "ds_read_b32");
+        let ds_w = p.blocks[ds_b].insts[ds_i].write(Reg::V(15)).unwrap();
+
+        let secs = wave::sections(&p, 0);
+        let mut w_red = None;
+        let mut w_half = None;
+        for sec in secs.values() {
+            for (&w, sh) in &sec.shapes {
+                match sh {
+                    Shape::Active(wave::Op::AddU, ..) => w_red = Some(w),
+                    Shape::Active(wave::Op::AddH, ..) => w_half = Some(w),
+                    _ => {}
+                }
+            }
+        }
+        let w_red = w_red.expect("WaveReduction output");
+        let w_half = w_half.expect("HalfSum output");
+
+        let adds = find_all_insts(&p, "v_add_nc_u32");
+        let (join_b, join_add_i) = *adds.last().unwrap();
+        let v9_phi = p.blocks[join_b].insts[join_add_i].read(Reg::V(9)).unwrap();
+
+        All8Sites {
+            native,
+            p,
+            st,
+            io,
+            res,
+            rfl: (rfl_b, rfl_i, rfl_w),
+            rl: (rl_b, rl_i, rl_w),
+            ballot: (bc_b, mask_lo, bc_w),
+            scc: (and_b, scc_w),
+            ds: (ds_b, ds_w),
+            wave_red: (0, w_red),
+            half_sum: (0, w_half),
+            wide_branch: (0, join_b, v9_phi),
+        }
+    }
+
+    impl All8Sites {
+        fn analyze(&self, group: u32, plan: &ExchangePlan) -> Uniformity {
+            let ctx = Context {
+                io: Some(&self.io),
+                threads: Some([group, 1, 1]),
+                native: Some(&self.native),
+                res: Some(&self.res),
+                own_bits: None,
+                local: plan.local,
+            };
+            Uniformity::analyze(&self.p, &self.st, group, &ctx, plan).expect("analyze")
+        }
+
+        fn entries(&self) -> [(&'static str, SiteKey, Value, usize, Class); 8] {
+            [
+                (
+                    "ReadFirstLane",
+                    SiteKey::ReadFirstLane(self.rfl.0, self.rfl.1),
+                    self.rfl.2,
+                    self.rfl.0,
+                    Class::WaveUniform,
+                ),
+                (
+                    "ReadLane",
+                    SiteKey::ReadLane(self.rl.0, self.rl.1),
+                    self.rl.2,
+                    self.rl.0,
+                    Class::WaveUniform,
+                ),
+                (
+                    "Ballot",
+                    SiteKey::Ballot(self.ballot.1),
+                    self.ballot.2,
+                    self.ballot.0,
+                    Class::WaveUniform,
+                ),
+                (
+                    "SccWaveTest",
+                    SiteKey::SccWaveTest(self.scc.1),
+                    self.scc.1,
+                    self.scc.0,
+                    Class::WaveUniform,
+                ),
+                (
+                    "WaveReduction",
+                    SiteKey::WaveReduction(self.wave_red.1),
+                    self.wave_red.1,
+                    self.wave_red.0,
+                    Class::WaveUniform,
+                ),
+                (
+                    "HalfSum",
+                    SiteKey::HalfSum(self.half_sum.1),
+                    self.half_sum.1,
+                    self.half_sum.0,
+                    Class::WaveUniform,
+                ),
+                (
+                    "WideBranch",
+                    SiteKey::WideBranch(self.wide_branch.0),
+                    self.wide_branch.2,
+                    self.wide_branch.1,
+                    Class::WaveUniform,
+                ),
+                (
+                    "DsReadBlock",
+                    SiteKey::DsReadBlock(self.ds.0),
+                    self.ds.1,
+                    self.ds.0,
+                    Class::GroupUniform,
+                ),
+            ]
+        }
+    }
+
+    #[test]
+    fn plan_empty_gives_no_wave_wide_upgrades_under_split_wave() {
+        for group in [64u32, 128] {
+            let s = build_all_8_sites_shader(group);
+            let plan = ExchangePlan::empty(64, 32, group, false);
+            assert!(plan.split_wave());
+            assert!(!plan.one_host_wave());
+            let u = s.analyze(group, &plan);
+            assert!(plan.verify_against(&u).is_ok());
+            assert!(u.once_barrier(0));
+            for (label, key, val, blk, _) in s.entries() {
+                assert_eq!(plan.mode(key), SiteMode::None);
+                assert!(!plan.is_wave_wide(key));
+                assert!(!plan.is_halves_exchange(key));
+                assert_eq!(
+                    u.use_class(val, blk),
+                    Class::PerLane,
+                    "empty plan under split_wave (group={group}) must not upgrade {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan_adding_one_key_upgrades_only_that_site_all_8_kinds() {
+        // Under split_wave (group=64, 128): adding any single SiteKey with HalvesExchange
+        // upgrades only that site and leaves all other 7 sites PerLane.
+        for group in [64u32, 128] {
+            let s = build_all_8_sites_shader(group);
+            let entries = s.entries();
+            for (k, &(label_k, key_k, val_k, blk_k, exp_k)) in entries.iter().enumerate() {
+                let mut plan = ExchangePlan::empty(64, 32, group, false);
+                if matches!(key_k, SiteKey::DsReadBlock(_)) {
+                    plan.split_lds = true;
+                }
+                plan.sites.insert(key_k, SiteMode::HalvesExchange);
+                let u = s.analyze(group, &plan);
+                assert!(
+                    plan.verify_against(&u).is_ok(),
+                    "single-key plan for {label_k} (group={group}) must verify"
+                );
+                assert_eq!(
+                    u.use_class(val_k, blk_k),
+                    exp_k,
+                    "adding {label_k} (group={group}) must upgrade its own site to {exp_k:?}"
+                );
+                for (j, &(label_j, _, val_j, blk_j, _)) in entries.iter().enumerate() {
+                    if j != k {
+                        assert_eq!(
+                            u.use_class(val_j, blk_j),
+                            Class::PerLane,
+                            "adding {label_k} (group={group}) must not upgrade unrelated site {label_j}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Under OneHostWave (group=32): each of the 6 one-host-wave kinds upgrades only itself.
+        {
+            let s = build_all_8_sites_shader(32);
+            let entries = s.entries();
+            for (k, &(label_k, key_k, val_k, blk_k, exp_k)) in entries.iter().enumerate() {
+                if matches!(key_k, SiteKey::HalfSum(_) | SiteKey::WideBranch(_)) {
+                    continue;
+                }
+                let mut plan = ExchangePlan::empty(64, 32, 32, false);
+                plan.sites.insert(key_k, SiteMode::OneHostWave);
+                let u = s.analyze(32, &plan);
+                assert!(
+                    plan.verify_against(&u).is_ok(),
+                    "OneHostWave single-key plan for {label_k} must verify"
+                );
+                assert_eq!(u.use_class(val_k, blk_k), exp_k);
+                for (j, &(label_j, _, val_j, blk_j, _)) in entries.iter().enumerate() {
+                    if j != k {
+                        assert_eq!(
+                            u.use_class(val_j, blk_j),
+                            Class::PerLane,
+                            "OneHostWave {label_k} must not upgrade {label_j}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn once_barrier_wave32_uses_single_console_wave() {
+        let mut a = Asm::new();
+        // WaveUniform branch -> wave_b (once_wave = true, once_group = false)
+        a.s_get_waveid_in_workgroup(4);
+        a.s_cmp_eq_u32(4, K0 as u8);
+        a.s_cbranch_scc0("after_wave");
+        a.v_mov_b32(2, K7); // wave_b
+        a.label("after_wave");
+        // PerLane branch -> lane_b (once_wave = false, once_group = false)
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccz("after_lane");
+        a.v_mov_b32(3, K42); // lane_b
+        a.label("after_lane");
+        a.s_endpgm();
+        let code = a.finish();
+
+        // p.wave64 == false (console_wave = 32):
+        //   group=32 -> once_wave (true in wave_b)
+        //   group=64 -> once_group (false in wave_b; two console waves!)
+        //   group=0  -> once_group (false in wave_b; unknown group size)
+        for (group, expect_single, expect_wave_b_barrier) in [
+            (32u32, true, true),
+            (64u32, false, false),
+            (0u32, false, false),
+        ] {
+            let threads = if group == 0 { [64, 1, 1] } else { [group, 1, 1] };
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads,
+                }),
+                code: code.clone(),
+            };
+            let p = crate::spill::build(&native).expect("ir build");
+            assert!(!p.wave64);
+            let st = crate::structure::structure(&p).expect("structure");
+            let io = crate::io::raise(&p, &native).expect("io raise");
+            let res =
+                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let movs = find_all_insts(&p, "v_mov_b32");
+            assert_eq!(movs.len(), 2);
+            let wave_b = movs[0].0;
+            let lane_b = movs[1].0;
+
+            let plan = ExchangePlan::empty(32, 32, group, false);
+            assert_eq!(plan.single_console_wave(), expect_single);
+            assert!(!plan.split_wave());
+            let ctx = Context {
+                io: Some(&io),
+                threads: if group == 0 { None } else { Some(threads) },
+                native: Some(&native),
+                res: Some(&res),
+                own_bits: None,
+                local: false,
+            };
+            let u = Uniformity::analyze(&p, &st, group, &ctx, &plan).expect("analyze");
+            assert!(plan.verify_against(&u).is_ok());
+            assert_eq!(u.single_console_wave(), expect_single);
+            assert!(u.once_wave(0));
+            assert!(u.once_group(0));
+            assert!(u.once_barrier(0));
+            assert!(u.once_wave(wave_b));
+            assert!(!u.once_group(wave_b));
+            assert_eq!(
+                u.once_barrier(wave_b),
+                expect_wave_b_barrier,
+                "wave32 group={group}: once_barrier(wave_b) must be {expect_wave_b_barrier}"
+            );
+            assert!(!u.once_wave(lane_b));
+            assert!(!u.once_group(lane_b));
+            assert!(!u.once_barrier(lane_b));
+        }
+
+        // Cross-check p.wave64 == true with group=0 (unknown -> once_group) vs group=64 (once_wave)
+        for (group, expect_single, expect_wave_b_barrier) in [
+            (64u32, true, true),
+            (128u32, false, false),
+            (0u32, false, false),
+        ] {
+            let threads = if group == 0 { [64, 1, 1] } else { [group, 1, 1] };
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads,
+                }),
+                code: code.clone(),
+            };
+            let p = crate::spill::build(&native).expect("ir build");
+            let st = crate::structure::structure(&p).expect("structure");
+            let io = crate::io::raise(&p, &native).expect("io raise");
+            let res =
+                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let movs = find_all_insts(&p, "v_mov_b32");
+            let wave_b = movs[0].0;
+            let plan = ExchangePlan::empty(64, 32, group, false);
+            let ctx = Context {
+                io: Some(&io),
+                threads: if group == 0 { None } else { Some(threads) },
+                native: Some(&native),
+                res: Some(&res),
+                own_bits: None,
+                local: false,
+            };
+            let u = Uniformity::analyze(&p, &st, group, &ctx, &plan).expect("analyze");
+            assert_eq!(u.single_console_wave(), expect_single);
+            assert_eq!(
+                u.once_barrier(wave_b),
+                expect_wave_b_barrier,
+                "wave64 group={group}: once_barrier(wave_b) must be {expect_wave_b_barrier}"
+            );
+        }
+    }
+
+    fn assert_plan_monotone(
+        label: &str,
+        p_a: &ExchangePlan,
+        u_a: &Uniformity,
+        p_b: &ExchangePlan,
+        u_b: &Uniformity,
+    ) {
+        // Verify P_a ⊑ P_b
+        assert!(!p_a.split_lds || p_b.split_lds, "{label}: P_a.split_lds requires P_b.split_lds");
+        for (&k, &m) in &p_a.sites {
+            if m != SiteMode::None {
+                assert!(p_b.is_wave_wide(k), "{label}: P_a site {k:?} must be wave-wide in P_b");
+            }
+        }
+        assert_eq!(u_a.val_class.len(), u_b.val_class.len());
+        for (v, (&ca, &cb)) in u_a.val_class.iter().zip(&u_b.val_class).enumerate() {
+            assert!(
+                cb <= ca,
+                "{label}: val_class[{v}] regressed from {ca:?} to {cb:?}"
+            );
+        }
+        for (d, (&da, &db)) in u_a.branch_div.iter().zip(&u_b.branch_div).enumerate() {
+            assert!(
+                db <= da,
+                "{label}: branch_div[{d}] regressed from {da:?} to {db:?}"
+            );
+        }
+        for (l, (&la, &lb)) in u_a.loop_exit_div.iter().zip(&u_b.loop_exit_div).enumerate() {
+            assert!(
+                lb <= la,
+                "{label}: loop_exit_div[{l}] regressed from {la:?} to {lb:?}"
+            );
+        }
+        for b in 0..u_a.once_wave.len() {
+            assert!(
+                u_b.once_wave(b) >= u_a.once_wave(b),
+                "{label}: once_wave[{b}] regressed from true to false"
+            );
+            assert!(
+                u_b.once_group(b) >= u_a.once_group(b),
+                "{label}: once_group[{b}] regressed from true to false"
+            );
+            assert!(
+                u_b.once_barrier(b) >= u_a.once_barrier(b),
+                "{label}: once_barrier[{b}] regressed from true to false"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_monotonicity_across_structured_programs() {
+        // Program 1: all 8 site kinds under group=64 and group=128, growing chain P_0 ⊑ ... ⊑ P_8.
+        for group in [64u32, 128] {
+            let s = build_all_8_sites_shader(group);
+            let entries = s.entries();
+            let mut chain: Vec<(ExchangePlan, Uniformity)> = Vec::new();
+            let mut cur = ExchangePlan::empty(64, 32, group, false);
+            let u0 = s.analyze(group, &cur);
+            assert!(cur.verify_against(&u0).is_ok());
+            chain.push((cur.clone(), u0));
+            for &(_, key, _, _, _) in &entries {
+                if matches!(key, SiteKey::DsReadBlock(_)) {
+                    cur.split_lds = true;
+                }
+                cur.sites.insert(key, SiteMode::HalvesExchange);
+                let uk = s.analyze(group, &cur);
+                assert!(cur.verify_against(&uk).is_ok());
+                chain.push((cur.clone(), uk));
+            }
+            for i in 0..chain.len() {
+                for j in (i + 1)..chain.len() {
+                    assert_plan_monotone(
+                        &format!("prog1(group={group}, P_{i}<=P_{j})"),
+                        &chain[i].0,
+                        &chain[i].1,
+                        &chain[j].0,
+                        &chain[j].1,
+                    );
+                }
+            }
+            // Non-vacuous check: P_8 strictly improves val_class over P_0 on all 8 sites.
+            let (_, ref u_first) = chain[0];
+            let (_, ref u_last) = *chain.last().unwrap();
+            for (label, _, val, blk, exp) in entries {
+                assert_eq!(u_first.use_class(val, blk), Class::PerLane);
+                assert_eq!(u_last.use_class(val, blk), exp, "P_8 must upgrade {label}");
+            }
+        }
+
+        // Program 2: multi-stage chain (v_readfirstlane -> branch -> v_readlane -> branch -> ds_read)
+        // where upgrading earlier sites unlocks once_barrier in downstream blocks.
+        {
+            let mut a = Asm::new();
+            a.v_add_nc_u32(5, K1, 0); // PerLane VGPR v5
+            a.v_mov_b32(2, K0); // uniform LDS addr
+            a.v_readfirstlane_b32(4, 0);
+            a.s_cmp_eq_u32(4, K0 as u8);
+            a.s_cbranch_scc0("done");
+            // stage 1 block
+            a.v_readlane_b32(6, 5, K0);
+            a.s_cmp_eq_u32(6, K1 as u8);
+            a.s_cbranch_scc0("done");
+            // stage 2 block
+            a.ds_read_b32(3, 2);
+            a.label("done");
+            a.s_endpgm();
+
+            let rsrc2 = (2 << 1) | (1 << 15);
+            let b = build_cs([64, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
+            let (rfl_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+            let (rl_b, rl_i) = find_inst(&b.p, "v_readlane_b32");
+            let (ds_b, ds_i) = find_inst(&b.p, "ds_read_b32");
+            let ds_v3 = b.p.blocks[ds_b].insts[ds_i].write(Reg::V(3)).unwrap();
+
+            let p0 = ExchangePlan::empty(64, 32, 64, false);
+            let u0 = analyze_with_plan(&b, &p0);
+            assert!(p0.verify_against(&u0).is_ok());
+            assert!(!u0.once_barrier(rl_b));
+            assert!(!u0.once_barrier(ds_b));
+
+            let mut p1 = p0.clone();
+            p1.sites
+                .insert(SiteKey::ReadFirstLane(rfl_b, rfl_i), SiteMode::HalvesExchange);
+            let u1 = analyze_with_plan(&b, &p1);
+            assert!(p1.verify_against(&u1).is_ok());
+            assert!(u1.once_barrier(rl_b), "P_1 unlocks once_barrier at stage 1");
+            assert!(!u1.once_barrier(ds_b));
+
+            let mut p2 = p1.clone();
+            p2.sites
+                .insert(SiteKey::ReadLane(rl_b, rl_i), SiteMode::HalvesExchange);
+            let u2 = analyze_with_plan(&b, &p2);
+            assert!(p2.verify_against(&u2).is_ok());
+            assert!(u2.once_barrier(ds_b), "P_2 unlocks once_barrier at stage 2");
+            assert_eq!(u2.use_class(ds_v3, ds_b), Class::PerLane);
+
+            let mut p3 = p2.clone();
+            p3.split_lds = true;
+            p3.sites
+                .insert(SiteKey::DsReadBlock(ds_b), SiteMode::HalvesExchange);
+            let u3 = analyze_with_plan(&b, &p3);
+            assert!(p3.verify_against(&u3).is_ok());
+            assert_eq!(u3.use_class(ds_v3, ds_b), Class::WaveUniform);
+
+            let steps = [(&p0, &u0), (&p1, &u1), (&p2, &u2), (&p3, &u3)];
+            for i in 0..steps.len() {
+                for j in (i + 1)..steps.len() {
+                    assert_plan_monotone(
+                        &format!("prog2(P_{i}<=P_{j})"),
+                        steps[i].0,
+                        steps[i].1,
+                        steps[j].0,
+                        steps[j].1,
+                    );
+                }
+            }
+        }
+
+        // Program 3: ds_read -> v_readfirstlane loop (latching / diamond monotonicity).
+        for group in [64u32, 128] {
+            let mut a = Asm::new();
+            a.s_mov_b32(4, K0 as u8);
+            a.v_mov_b32(2, K0);
+            a.label("H");
+            a.ds_read_b32(3, 2);
+            a.v_readfirstlane_b32(5, 3);
+            a.s_add_u32(4, 4, K1 as u8);
+            a.s_cmp_lt_u32(4, K4 as u8);
+            a.s_cbranch_scc1("H");
+            a.s_endpgm();
+
+            let rsrc2 = (2 << 1) | (1 << 15);
+            let b = build_cs([group, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
+            let (h, ds_i) = find_inst(&b.p, "ds_read_b32");
+            let (_, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+            let s5 = b.p.blocks[h].insts[rfl_i].write(Reg::S(5)).unwrap();
+            let v3 = b.p.blocks[h].insts[ds_i].write(Reg::V(3)).unwrap();
+
+            let p0 = ExchangePlan::empty(64, 32, group, false);
+            let mut p_rfl = p0.clone();
+            p_rfl
+                .sites
+                .insert(SiteKey::ReadFirstLane(h, rfl_i), SiteMode::HalvesExchange);
+            let mut p_ds = p0.clone();
+            p_ds.split_lds = true;
+            p_ds.sites
+                .insert(SiteKey::DsReadBlock(h), SiteMode::HalvesExchange);
+            let mut p_both = p_rfl.clone();
+            p_both.split_lds = true;
+            p_both
+                .sites
+                .insert(SiteKey::DsReadBlock(h), SiteMode::HalvesExchange);
+
+            let u0 = analyze_with_plan(&b, &p0);
+            let u_rfl = analyze_with_plan(&b, &p_rfl);
+            let u_ds = analyze_with_plan(&b, &p_ds);
+            let u_both = analyze_with_plan(&b, &p_both);
+            assert!(p0.verify_against(&u0).is_ok());
+            assert!(p_rfl.verify_against(&u_rfl).is_ok());
+            assert!(p_ds.verify_against(&u_ds).is_ok());
+            assert!(p_both.verify_against(&u_both).is_ok());
+
+            assert_plan_monotone("prog3(p0<=p_rfl)", &p0, &u0, &p_rfl, &u_rfl);
+            assert_plan_monotone("prog3(p0<=p_ds)", &p0, &u0, &p_ds, &u_ds);
+            assert_plan_monotone("prog3(p_rfl<=p_both)", &p_rfl, &u_rfl, &p_both, &u_both);
+            assert_plan_monotone("prog3(p_ds<=p_both)", &p_ds, &u_ds, &p_both, &u_both);
+            assert_eq!(u0.use_class(s5, h), Class::PerLane);
+            assert_eq!(u_rfl.use_class(s5, h), Class::WaveUniform);
+            assert_eq!(u_both.use_class(v3, h), Class::GroupUniform);
+            assert_eq!(u_both.use_class(s5, h), Class::GroupUniform);
+        }
+
+        // Program 4: loop with widened latch (WideBranch lowers loop_exit_div and unlocks once_wave).
+        {
+            let mut a = Asm::new();
+            a.v_mov_b32(1, K0);
+            a.label("H");
+            a.v_add_nc_u32(1, K1, 1);
+            a.v_cmp_lt_u32_vcc(256 + 1, 0);
+            a.s_cbranch_vccnz("H");
+            a.v_readfirstlane_b32(4, 1);
+            a.s_endpgm();
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: a.finish(),
+            };
+            let p = crate::spill::build(&native).expect("ir build");
+            let (h, _) = find_inst(&p, "v_add_nc_u32");
+            let (exit_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+            let v1_at_exit = p.blocks[exit_b].insts[rfl_i].read(Reg::V(1)).unwrap();
+            let wide: HashSet<usize> = [h].into_iter().collect();
+            let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+            let io = crate::io::raise(&p, &native).expect("io raise");
+            let res =
+                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+            let ctx = Context {
+                io: Some(&io),
+                threads: Some([64, 1, 1]),
+                native: Some(&native),
+                res: Some(&res),
+                own_bits: None,
+                local: false,
+            };
+
+            let p0 = ExchangePlan::empty(64, 32, 64, false);
+            let mut p1 = p0.clone();
+            p1.sites.insert(SiteKey::WideBranch(h), SiteMode::HalvesExchange);
+            let u0 = Uniformity::analyze(&p, &st, 64, &ctx, &p0).expect("u0");
+            let u1 = Uniformity::analyze(&p, &st, 64, &ctx, &p1).expect("u1");
+            assert!(p0.verify_against(&u0).is_ok());
+            assert!(p1.verify_against(&u1).is_ok());
+            assert_plan_monotone("prog4(p0<=p1)", &p0, &u0, &p1, &u1);
+            assert!(!u0.once_barrier(h));
+            assert!(u1.once_barrier(h));
+            assert_eq!(u0.use_class(v1_at_exit, exit_b), Class::PerLane);
+            assert_eq!(u1.use_class(v1_at_exit, exit_b), Class::WaveUniform);
+        }
+    }
+
+    #[test]
+    fn plan_verify_against_rejects_inconsistent_plans() {
+        // 1. Geometry mismatches (console_wave, group, local) and local-mode wave-wide sites.
+        {
+            let s = build_all_8_sites_shader(64);
+            let p_ok = ExchangePlan::empty(64, 32, 64, false);
+            let u = s.analyze(64, &p_ok);
+            assert!(p_ok.verify_against(&u).is_ok());
+
+            // Explicit SiteMode::None entry is harmless and accepted.
+            let mut p_explicit_none = p_ok.clone();
+            p_explicit_none
+                .sites
+                .insert(SiteKey::ReadFirstLane(s.rfl.0, s.rfl.1), SiteMode::None);
+            assert!(p_explicit_none.verify_against(&u).is_ok());
+
+            // Mismatched console_wave / group / local.
+            let mut p_cw = p_ok.clone();
+            p_cw.console_wave = 32;
+            assert!(p_cw.verify_against(&u).is_err());
+
+            let mut p_grp = p_ok.clone();
+            p_grp.group = 128;
+            assert!(p_grp.verify_against(&u).is_err());
+
+            let mut p_loc = p_ok.clone();
+            p_loc.local = true;
+            assert!(p_loc.verify_against(&u).is_err());
+
+            // Wave-wide site when local == true.
+            let p_local_empty = ExchangePlan::empty(64, 32, 64, true);
+            let u_local = s.analyze(64, &p_local_empty);
+            assert!(p_local_empty.verify_against(&u_local).is_ok());
+            let mut p_local_bad = p_local_empty.clone();
+            p_local_bad
+                .sites
+                .insert(SiteKey::ReadFirstLane(s.rfl.0, s.rfl.1), SiteMode::HalvesExchange);
+            assert!(p_local_bad.verify_against(&u_local).is_err());
+
+            // OneHostWave under split_wave.
+            let mut p_ohw_split = p_ok.clone();
+            p_ohw_split
+                .sites
+                .insert(SiteKey::ReadFirstLane(s.rfl.0, s.rfl.1), SiteMode::OneHostWave);
+            assert!(p_ohw_split.verify_against(&u).is_err());
+
+            // Unknown / wrong-kind / out-of-range site targets.
+            let mut p_bad_rfl = p_ok.clone();
+            p_bad_rfl
+                .sites
+                .insert(SiteKey::ReadFirstLane(0, 999), SiteMode::HalvesExchange);
+            assert!(p_bad_rfl.verify_against(&u).is_err());
+
+            let mut p_bad_rl = p_ok.clone();
+            p_bad_rl
+                .sites
+                .insert(SiteKey::ReadLane(0, 999), SiteMode::HalvesExchange);
+            assert!(p_bad_rl.verify_against(&u).is_err());
+
+            let mut p_bad_bal = p_ok.clone();
+            p_bad_bal
+                .sites
+                .insert(SiteKey::Ballot(s.rfl.2), SiteMode::HalvesExchange);
+            assert!(p_bad_bal.verify_against(&u).is_err());
+
+            let mut p_bad_red = p_ok.clone();
+            p_bad_red
+                .sites
+                .insert(SiteKey::WaveReduction(s.half_sum.1), SiteMode::HalvesExchange);
+            assert!(p_bad_red.verify_against(&u).is_err());
+
+            let mut p_bad_half = p_ok.clone();
+            p_bad_half
+                .sites
+                .insert(SiteKey::HalfSum(s.wave_red.1), SiteMode::HalvesExchange);
+            assert!(p_bad_half.verify_against(&u).is_err());
+
+            let mut p_bad_ds = p_ok.clone();
+            p_bad_ds
+                .sites
+                .insert(SiteKey::DsReadBlock(999), SiteMode::HalvesExchange);
+            assert!(p_bad_ds.verify_against(&u).is_err());
+        }
+
+        // 2. HalvesExchange without split_wave (group=32, group=0, and wave32 group=64),
+        //    plus WideBranch on one host wave and HalfSum on wave32 / non-64-aligned group.
+        {
+            let s32 = build_all_8_sites_shader(32);
+            let p32 = ExchangePlan::empty(64, 32, 32, false);
+            let u32 = s32.analyze(32, &p32);
+            assert!(p32.verify_against(&u32).is_ok());
+
+            let mut p_he_on_32 = p32.clone();
+            p_he_on_32
+                .sites
+                .insert(SiteKey::ReadFirstLane(s32.rfl.0, s32.rfl.1), SiteMode::HalvesExchange);
+            assert!(p_he_on_32.verify_against(&u32).is_err());
+
+            let mut p_wb_on_32 = p32.clone();
+            p_wb_on_32
+                .sites
+                .insert(SiteKey::WideBranch(s32.wide_branch.0), SiteMode::OneHostWave);
+            assert!(p_wb_on_32.verify_against(&u32).is_err());
+
+            let mut p_hs_on_32 = p32.clone();
+            p_hs_on_32
+                .sites
+                .insert(SiteKey::HalfSum(s32.half_sum.1), SiteMode::OneHostWave);
+            assert!(p_hs_on_32.verify_against(&u32).is_err());
+
+            // group=0 with HalvesExchange
+            let p0 = ExchangePlan::empty(64, 32, 0, false);
+            let u0 = s32.analyze(0, &p0);
+            let mut p0_bad = p0.clone();
+            p0_bad
+                .sites
+                .insert(SiteKey::ReadFirstLane(s32.rfl.0, s32.rfl.1), SiteMode::HalvesExchange);
+            assert!(p0_bad.verify_against(&u0).is_err());
+            let mut p0_hs = p0.clone();
+            p0_hs
+                .sites
+                .insert(SiteKey::HalfSum(s32.half_sum.1), SiteMode::HalvesExchange);
+            assert!(p0_hs.verify_against(&u0).is_err());
+
+            // p.wave64 == false (console_wave=32, group=64): HalfSum and HalvesExchange rejected.
+            let mut a = Asm::new();
+            a.v_readfirstlane_b32(4, 0);
+            a.s_endpgm();
+            let native_w32 = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: a.finish(),
+            };
+            let pw32 = crate::spill::build(&native_w32).expect("ir");
+            let stw32 = crate::structure::structure(&pw32).expect("st");
+            let iow32 = crate::io::raise(&pw32, &native_w32).expect("io");
+            let resw32 = crate::resource::track(&pw32, &native_w32.layout, native_w32.stage, Some(&stw32))
+                .expect("res");
+            let ctx_w32 = Context {
+                io: Some(&iow32),
+                threads: Some([64, 1, 1]),
+                native: Some(&native_w32),
+                res: Some(&resw32),
+                own_bits: None,
+                local: false,
+            };
+            let plan_w32 = ExchangePlan::empty(32, 32, 64, false);
+            let uw32 = Uniformity::analyze(&pw32, &stw32, 64, &ctx_w32, &plan_w32).expect("uw32");
+            assert!(plan_w32.verify_against(&uw32).is_ok());
+
+            let mut p_w32_hs = plan_w32.clone();
+            p_w32_hs
+                .sites
+                .insert(SiteKey::HalfSum(Value(0)), SiteMode::OneHostWave);
+            assert!(p_w32_hs.verify_against(&uw32).is_err());
+
+            let (rfl_b, rfl_i) = find_inst(&pw32, "v_readfirstlane_b32");
+            let mut p_w32_he = plan_w32.clone();
+            p_w32_he
+                .sites
+                .insert(SiteKey::ReadFirstLane(rfl_b, rfl_i), SiteMode::HalvesExchange);
+            assert!(p_w32_he.verify_against(&uw32).is_err());
+        }
+
+        // 3. ReadLane with PerLane lane index is rejected.
+        {
+            let mut a = Asm::new();
+            a.v_and_b32(1, K1, 0);
+            a.v_cmp_ne_u32_vcc(K0, 1);
+            a.s_cbranch_vccnz("arm2");
+            a.s_mov_b32(4, K0 as u8);
+            a.s_branch("join");
+            a.label("arm2");
+            a.s_mov_b32(4, K1 as u8);
+            a.label("join");
+            a.v_readlane_b32(5, 0, 4); // PerLane lane index s4
+            a.s_endpgm();
+
+            let b = build_simple_cs([64, 1, 1], 2, a.finish());
+            let (rl_b, rl_i) = find_inst(&b.p, "v_readlane_b32");
+            let mut plan = ExchangePlan::empty(64, 32, 64, false);
+            plan.sites
+                .insert(SiteKey::ReadLane(rl_b, rl_i), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(
+                plan.verify_against(&u).is_err(),
+                "verify_against must reject ReadLane with PerLane lane index"
+            );
+        }
+
+        // 4. Every HalvesExchange site in a !once_barrier block is rejected (and DsReadBlock
+        //    in a !once_barrier block is rejected even under OneHostWave).
+        {
+            let mut a = Asm::new();
+            // Outer PerLane branch so inner_b has !once_barrier
+            a.v_and_b32(11, K2, 0);
+            a.v_cmp_ne_u32_vcc(K0, 11);
+            a.s_cbranch_vccz("outer_skip");
+            // inner_b: all 8 site kinds
+            a.v_readfirstlane_b32(10, 0);
+            a.v_add_nc_u32(5, K1, 0);
+            a.v_readlane_b32(11, 5, K0);
+            a.v_cmp_ne_u32_vcc(K0, 0);
+            a.s_and_b64(18, EXEC, VCC);
+            a.s_bcnt1_i32_b64(12, 18);
+            a.v_mov_b32(14, K0);
+            a.ds_read_b32(15, 14);
+            // WaveReduction
+            a.s_or_saveexec_b64(2, K_NEG1);
+            a.v_cndmask_b32_vop3(1, K0, 256, 2);
+            a.v_add_nc_u32_dpp(1, 1, 1, 0x161);
+            a.v_add_nc_u32_dpp(1, 1, 1, 0x162);
+            a.v_add_nc_u32_dpp(1, 1, 1, 0x164);
+            a.v_add_nc_u32_dpp(1, 1, 1, 0x168);
+            a.v_permlanex16_b32(2, 1, K0, K0);
+            a.v_add_nc_u32(1, 256 + 2, 1);
+            a.v_readlane_b32(4, 1, K0);
+            a.v_readlane_b32(5, 1, K0 + 32);
+            a.v_mov_b32(2, 5);
+            a.v_add_nc_u32(6, 4, 2);
+            a.s_mov_b64(EXEC, 2);
+            // HalfSum
+            a.s_or_saveexec_b64(2, K_NEG1);
+            a.v_cndmask_b32_vop3(1, K0, 256, 2);
+            a.v_add_f16_dpp(1, 1, 1, 0x161);
+            a.v_add_f16_dpp(1, 1, 1, 0x162);
+            a.v_add_f16_dpp(1, 1, 1, 0x164);
+            a.v_add_f16_dpp(1, 1, 1, 0x168);
+            a.v_permlanex16_b32(2, 1, K0, K0);
+            a.v_add_f16(1, 256 + 2, 1);
+            a.v_readlane_b32(4, 1, K0);
+            a.v_readlane_b32(5, 1, K0 + 32);
+            a.v_mov_b32(2, 5);
+            a.v_add_f16(3, 4, 2);
+            a.s_mov_b64(EXEC, 2);
+            // Inner st.wide branch
+            a.v_and_b32(8, K1, 0);
+            a.v_cmp_ne_u32_vcc(K0, 8);
+            a.s_cbranch_vccnz("arm2");
+            a.v_mov_b32(9, K1);
+            a.s_branch("inner_join");
+            a.label("arm2");
+            a.v_mov_b32(9, K7);
+            a.label("inner_join");
+            a.v_add_nc_u32(13, K0, 9);
+            a.label("outer_skip");
+            a.s_endpgm();
+            let code = a.finish();
+
+            let rsrc2 = (2 << 1) | (1 << 15);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 32,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2,
+                    threads: [64, 1, 1],
+                }),
+                code: code.clone(),
+            };
+            let p = crate::spill::build(&native).expect("ir");
+            let (inner_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+            let wide: HashSet<usize> = [inner_b].into_iter().collect();
+            let st = crate::structure::structure_wide(&p, &wide).expect("st");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let res =
+                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let ctx = Context {
+                io: Some(&io),
+                threads: Some([64, 1, 1]),
+                native: Some(&native),
+                res: Some(&res),
+                own_bits: None,
+                local: false,
+            };
+
+            let rls = find_all_insts(&p, "v_readlane_b32");
+            let (rl_b, rl_i) = rls[0];
+            let (and_b, and_i) = find_inst(&p, "s_and_b64");
+            let scc_w = p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap();
+            let (bc_b, bc_i) = find_inst(&p, "s_bcnt1_i32_b64");
+            let mask_lo = p.blocks[bc_b].insts[bc_i].read(Reg::S(18)).unwrap();
+            let secs = wave::sections(&p, inner_b);
+            let mut w_red = None;
+            let mut w_half = None;
+            for sec in secs.values() {
+                for (&w, sh) in &sec.shapes {
+                    match sh {
+                        Shape::Active(wave::Op::AddU, ..) => w_red = Some(w),
+                        Shape::Active(wave::Op::AddH, ..) => w_half = Some(w),
+                        _ => {}
+                    }
+                }
+            }
+
+            let bad_keys = [
+                SiteKey::ReadFirstLane(inner_b, rfl_i),
+                SiteKey::ReadLane(rl_b, rl_i),
+                SiteKey::Ballot(mask_lo),
+                SiteKey::SccWaveTest(scc_w),
+                SiteKey::WaveReduction(w_red.unwrap()),
+                SiteKey::HalfSum(w_half.unwrap()),
+                SiteKey::WideBranch(inner_b),
+                SiteKey::DsReadBlock(inner_b),
+            ];
+            let base = ExchangePlan::empty(64, 32, 64, false);
+            let u_base = Uniformity::analyze(&p, &st, 64, &ctx, &base).expect("u_base");
+            assert!(!u_base.once_barrier(inner_b));
+            for key in bad_keys {
+                let mut bad = base.clone();
+                bad.sites.insert(key, SiteMode::HalvesExchange);
+                let u_bad = Uniformity::analyze(&p, &st, 64, &ctx, &bad).expect("u_bad");
+                assert!(
+                    bad.verify_against(&u_bad).is_err(),
+                    "verify_against must reject HalvesExchange {key:?} in !once_barrier block"
+                );
+            }
+
+            // DsReadBlock in !once_barrier block is also rejected under OneHostWave (group=32).
+            let native32 = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 32,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2,
+                    threads: [32, 1, 1],
+                }),
+                code,
+            };
+            let p32 = crate::spill::build(&native32).expect("ir32");
+            let st32 = crate::structure::structure(&p32).expect("st32");
+            let io32 = crate::io::raise(&p32, &native32).expect("io32");
+            let res32 = crate::resource::track(&p32, &native32.layout, native32.stage, Some(&st32))
+                .expect("res32");
+            let ctx32 = Context {
+                io: Some(&io32),
+                threads: Some([32, 1, 1]),
+                native: Some(&native32),
+                res: Some(&res32),
+                own_bits: None,
+                local: false,
+            };
+            let mut bad_ds32 = ExchangePlan::empty(64, 32, 32, false);
+            bad_ds32
+                .sites
+                .insert(SiteKey::DsReadBlock(inner_b), SiteMode::OneHostWave);
+            let u32 = Uniformity::analyze(&p32, &st32, 32, &ctx32, &bad_ds32).expect("u32");
+            assert!(!u32.once_barrier(inner_b));
+            assert!(
+                bad_ds32.verify_against(&u32).is_err(),
+                "verify_against must reject OneHostWave DsReadBlock in !once_barrier block"
+            );
+        }
+    }
 }
