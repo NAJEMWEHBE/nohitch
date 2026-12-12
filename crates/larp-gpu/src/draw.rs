@@ -2198,6 +2198,15 @@ impl WatchIndex {
         }
     }
 
+    /// Once a pass, lookup or not: rebuilt when `pending` alone is past the
+    /// lookups' threshold, or more keys are stale than watched (plus 64), so
+    /// keys that come and go while no lookup comes do not pile up.
+    fn bound(&mut self, by_watch: &WatchSlots) {
+        if self.pending.len() > self.main.len() / 4 + 64 || self.stale > by_watch.len() + 64 {
+            self.rebuild(by_watch);
+        }
+    }
+
     fn rebuild(&mut self, by_watch: &WatchSlots) {
         self.main.clear();
         self.recent.clear();
@@ -4645,16 +4654,16 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        for (index, n) in [
+            heap_stat::WRITTEN,
+            heap_stat::RELEASED,
+            heap_stat::CHANGED,
+            heap_stat::ALL,
+        ]
+        .into_iter()
+        .zip(why)
         {
-            use heap_stat::*;
-            for (index, n) in [WRITTEN, RELEASED, CHANGED, ALL].into_iter().zip(why) {
-                heap_stat_add(timeline, index, n);
-            }
-            let index = &picks.watch_index;
-            let full = index.full_rebuilds - index_before.1;
-            heap_stat_add(timeline, REBUILDS, full);
-            heap_stat_add(timeline, MERGES, index.rebuilds - index_before.0 - full);
-            heap_stat_add(timeline, SCANNED, index.scanned - index_before.2);
+            heap_stat_add(timeline, index, n);
         }
         let (mut mirror_ns, mut copy_ns, mut same) = (0u64, 0u64, 0u64);
         let t1 = timeline.then(std::time::Instant::now);
@@ -4759,6 +4768,17 @@ impl State {
                 }
             }
             picks.replace(index, now);
+        }
+        // Keys that came and went while no change asked the index must not
+        // pile up in it.
+        picks.watch_index.bound(&picks.by_watch);
+        {
+            use heap_stat::*;
+            let index = &picks.watch_index;
+            let full = index.full_rebuilds - index_before.1;
+            heap_stat_add(timeline, REBUILDS, full);
+            heap_stat_add(timeline, MERGES, index.rebuilds - index_before.0 - full);
+            heap_stat_add(timeline, SCANNED, index.scanned - index_before.2);
         }
         let t2 = timeline.then(std::time::Instant::now);
         // Per host copy, the span its picked views cover ([`SpanBook`]'s cached snapshot).
@@ -9748,6 +9768,43 @@ mod tests {
         );
         assert_eq!(picks.watch_index.wide, vec![(0, 1 << 20)]);
         assert_eq!(named_both(&mut picks, &[(5, 6)]).0, vec![1_000]);
+    }
+
+    #[test]
+    fn watch_index_pending_bounded_without_lookups() {
+        // Passes with no copy changes make no lookup; keys that come and go
+        // must not pile up in `pending` meanwhile.
+        let mut picks: Picks<FakeCopy> = Picks::default();
+        for round in 0..2_000u64 {
+            // Narrow and wide keys in turn.
+            let width = if round % 2 == 0 { 64 } else { 2 << 20 };
+            let watch = (round << 22, (round << 22) + width);
+            picks.replace(
+                7,
+                Some(Picked {
+                    copy: None,
+                    watch,
+                    entry: None,
+                }),
+            );
+            picks.watch_index.bound(&picks.by_watch);
+            let index = &picks.watch_index;
+            assert!(
+                index.pending.len() <= index.main.len() / 4 + 64,
+                "round {round}"
+            );
+            let listed =
+                index.main.len() + index.recent.len() + index.pending.len() + index.wide.len();
+            assert!(
+                listed <= 2 * picks.by_watch.len() + 2 * 64 + 2,
+                "round {round}: {listed} listed"
+            );
+        }
+        // A bound with little pending does nothing.
+        let rebuilds = picks.watch_index.rebuilds;
+        picks.watch_index.bound(&picks.by_watch);
+        assert_eq!(picks.watch_index.rebuilds, rebuilds);
+        assert_eq!(named_both(&mut picks, &[(0, u64::MAX)]).0, vec![7]);
     }
 
     #[test]
