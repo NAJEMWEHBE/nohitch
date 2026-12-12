@@ -145,6 +145,10 @@ impl Asm {
     }
 
     // SOPK helpers
+    fn s_getreg_b32(&mut self, sdst: u32, hwreg: u16) {
+        self.push((0xB_u32 << 28) | (0x012 << 23) | (sdst << 16) | u32::from(hwreg));
+    }
+
     fn s_setreg_b32(&mut self, hwreg: u16, ssrc: u32) {
         self.push((0xB_u32 << 28) | (0x013 << 23) | (ssrc << 16) | u32::from(hwreg));
     }
@@ -229,6 +233,11 @@ impl Asm {
 
     fn s_memtime(&mut self, sdata: u32) {
         self.push((0x3D_u32 << 26) | (0x024 << 18) | (sdata << 6));
+        self.push(0x7D_u32 << 25);
+    }
+
+    fn s_memrealtime(&mut self, sdata: u32) {
+        self.push((0x3D_u32 << 26) | (0x025 << 18) | (sdata << 6));
         self.push(0x7D_u32 << 25);
     }
 
@@ -892,19 +901,39 @@ fn bug_c_multiwave_group_sync_under_wave_divergent_scalar_branch_is_refused() {
         let (st_s, io_s, res_s) = prepare_program(&stripped, &multi);
         let r = emit_program(&c, &multi, &stripped, &st_s, &io_s, &res_s);
         assert!(
-            matches!(r, Err(ShaderError::Unsupported { .. })),
+            matches!(
+                r,
+                Err(ShaderError::Unsupported {
+                    what: "a lane read where not every lane runs",
+                    ..
+                })
+            ),
             "group > 64 stripped skip inside wave-divergent scalar branch must be refused, got: {r:?}"
         );
     });
 
-    // Also verify other non-group-uniform scalar sources are refused in group > 64:
-    // s_bcnt1_i32_b64 of exec, s_get_waveid_in_workgroup, s_memtime.
-    let non_uniform_sources: &[(&str, &dyn Fn(&mut Asm))] = &[
-        ("s_bcnt1_exec", &|a| a.s_bcnt1_i32_b64(4, 126)),
-        ("s_get_waveid_in_workgroup", &|a| a.s_get_waveid_in_workgroup(4)),
-        ("s_memtime", &|a| a.s_memtime(4)),
+    // Also verify other non-group-uniform scalar sources are refused in group > 64 with
+    // exact refusal text per subcase (`s_bcnt1_exec` reaches the wave-divergent gate;
+    // `s_get_waveid_in_workgroup` and `s_memtime` stop earlier in `Lower::smem`, so their
+    // `all_group_blocks` behaviour is also unit-tested directly below).
+    let non_uniform_sources: &[(&str, &dyn Fn(&mut Asm), &str)] = &[
+        (
+            "s_bcnt1_exec",
+            &|a| a.s_bcnt1_i32_b64(4, 126),
+            "a lane read where not every lane runs",
+        ),
+        (
+            "s_get_waveid_in_workgroup",
+            &|a| a.s_get_waveid_in_workgroup(4),
+            "a scalar memory read as data",
+        ),
+        (
+            "s_memtime",
+            &|a| a.s_memtime(4),
+            "a scalar memory read as data",
+        ),
     ];
-    for &(label, emit_src) in non_uniform_sources {
+    for &(label, emit_src, expected_what) in non_uniform_sources {
         let mut a = Asm::new();
         emit_src(&mut a);
         a.s_cmp_eq_u32(4, 128);
@@ -930,8 +959,8 @@ fn bug_c_multiwave_group_sync_under_wave_divergent_scalar_branch_is_refused() {
             let (st_s, io_s, res_s) = prepare_program(&stripped, &prog);
             let r = emit_program(&c, &prog, &stripped, &st_s, &io_s, &res_s);
             assert!(
-                matches!(r, Err(ShaderError::Unsupported { .. })),
-                "{label}: group > 64 stripped skip behind non-group-uniform branch must be refused, got: {r:?}"
+                matches!(r, Err(ShaderError::Unsupported { what, .. }) if what == expected_what),
+                "{label}: expected Unsupported({expected_what:?}), got: {r:?}"
             );
         });
     }
@@ -985,8 +1014,14 @@ fn bug_c_multiwave_group_sync_under_wave_divergent_scalar_branch_is_refused() {
         let (st_s, io_s, res_s) = prepare_program(&stripped, &non_uniform_sload);
         let r = emit_program(&c, &non_uniform_sload, &stripped, &st_s, &io_s, &res_s);
         assert!(
-            matches!(r, Err(ShaderError::Unsupported { .. })),
-            "s_buffer_load_dword from non-uniform soffset must be refused in group > 64, got: {r:?}"
+            matches!(
+                r,
+                Err(ShaderError::Unsupported {
+                    what: "a lane read where not every lane runs",
+                    ..
+                })
+            ),
+            "s_buffer_load_dword from non-uniform soffset must be refused at lane-read gate in group > 64, got: {r:?}"
         );
     });
 
@@ -1000,6 +1035,220 @@ fn bug_c_multiwave_group_sync_under_wave_divergent_scalar_branch_is_refused() {
             .expect("group == 64 stripped skip under wave-uniform branch remains valid");
         assert_eq!(wave, Some(32));
         validate_dxil_container(&shader.dxil);
+    });
+}
+
+#[test]
+fn low_2_all_group_blocks_marks_non_uniform_scalar_sources_false() {
+    // Direct unit test on `all_group_blocks` for non-group-uniform scalar sources whose
+    // instructions may fail earlier during `Lower` (or be lowered directly):
+    // `s_get_waveid_in_workgroup`, `s_memtime`, `s_memrealtime`, `s_getreg_b32`, `s_bcnt1` of `exec`.
+    let sources: &[(&str, &dyn Fn(&mut Asm), bool)] = &[
+        (
+            "s_get_waveid_in_workgroup",
+            &|a| a.s_get_waveid_in_workgroup(4),
+            false,
+        ),
+        ("s_memtime", &|a| a.s_memtime(4), false),
+        ("s_memrealtime", &|a| a.s_memrealtime(4), false),
+        ("s_getreg_b32", &|a| a.s_getreg_b32(4, 0), false),
+        ("s_bcnt1_exec", &|a| a.s_bcnt1_i32_b64(4, 126), false),
+        // Positive control: group-uniform root constant `s0` copied into `s4`.
+        ("root_constant_control", &|a| a.s_mov_b32(4, 0), true),
+    ];
+
+    for &(label, emit_src, expected_body_uniform) in sources {
+        let mut a = Asm::new();
+        emit_src(&mut a);
+        a.s_cmp_eq_u32(4, 128);
+        let br_done = a.s_cbranch_scc1_placeholder();
+        let body_pos = a.pos();
+        a.s_nop();
+        let done = a.pos();
+        a.patch_sopp_branch(br_done, done);
+        a.s_endpgm();
+        let prog = cs_wave64_threads(a.into_bytes(), 1, [128, 1, 1]);
+        let (p, st, io, res) = prepare(&prog);
+        let gb = lower::all_group_blocks(&p, &st, &io, &res, &prog.io)
+            .expect("all_group_blocks");
+        let body_block = p
+            .blocks
+            .iter()
+            .position(|b| b.offset == body_pos * 4)
+            .expect("body block exists");
+        assert!(gb[0], "{label}: entry block must be group-uniform");
+        assert_eq!(
+            gb[body_block], expected_body_uniform,
+            "{label}: expected gb[body]={expected_body_uniform}, got gb={gb:?}"
+        );
+    }
+}
+
+#[test]
+fn low_3_all_group_blocks_treats_smem_inside_stripped_left_region_as_non_uniform_when_gone_on() {
+    let make_prog = |code: Vec<u8>| NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: Vec::new(),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (1 << 1) | (1 << 15),
+            threads: [128, 1, 1],
+        }),
+        code,
+    };
+
+    // 1. Probe: `s_buffer_load_dword s8, s[12:15], 0; s_cmp_eq_u32 s8, 0; s_cbranch_scc1`
+    // inside a stripped early-out (`left` region). When `gone_on()` is true, `Span` skips
+    // the SMEM load for inert waves and substitutes 0 via phi, so `s8` is not group-uniform.
+    let (buf_prog, buf_body_pos) = {
+        let mut a = Asm::new();
+        a.s_mov_b32(1, 128);
+        a.s_load_dwordx4(12, 0, 0);
+        a.v_mov_b32(2, 128);
+        a.v_cmp_eq_u32(256 + 2, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_end = a.s_cbranch_execz_placeholder();
+        // Inside stripped early-out (`left` region):
+        a.s_buffer_load_dword(8, 12, 0);
+        a.s_cmp_eq_u32(8, 128);
+        let br_skip = a.s_cbranch_scc1_placeholder();
+        let body_pos = a.pos();
+        a.v_mov_b32(4, 8);
+        let after_skip = a.pos();
+        a.patch_sopp_branch(br_skip, after_skip);
+        a.ds_write_b32(2, 4);
+        let end_pos = a.pos();
+        a.patch_sopp_branch(br_end, end_pos);
+        a.s_endpgm();
+        (make_prog(a.into_bytes()), body_pos)
+    };
+
+    let stripped_buf = ir::with_gone(true, || {
+        let p = ir::build(&buf_prog.code, true, buf_prog.vgprs).expect("ir::build");
+        let stripped = ir::without_skips(&p, true).expect("early-out should strip");
+        let sites = ir::left(&stripped);
+        assert!(!sites.is_empty(), "stripped early-out must produce a left site");
+        let (st, io, res) = prepare_program(&stripped, &buf_prog);
+        let gb = lower::all_group_blocks(&stripped, &st, &io, &res, &buf_prog.io)
+            .expect("all_group_blocks");
+        let body_block = stripped
+            .blocks
+            .iter()
+            .position(|b| b.offset == buf_body_pos * 4)
+            .expect("body block exists");
+        assert!(
+            sites.iter().any(|s| s.region[body_block]),
+            "body block must lie in stripped left region"
+        );
+        assert!(
+            !gb[body_block],
+            "s_buffer_load_dword inside stripped left region with gone_on() must not be group-uniform, got gb={gb:?}"
+        );
+        stripped
+    });
+
+    // Control A: with `gone_on() == false`, Span does not skip the SMEM load, so `gb[body]` stays true.
+    ir::with_gone(false, || {
+        let (st, io, res) = prepare_program(&stripped_buf, &buf_prog);
+        let gb = lower::all_group_blocks(&stripped_buf, &st, &io, &res, &buf_prog.io)
+            .expect("all_group_blocks");
+        let body_block = stripped_buf
+            .blocks
+            .iter()
+            .position(|b| b.offset == buf_body_pos * 4)
+            .expect("body block exists");
+        assert!(
+            gb[body_block],
+            "with gone_on() == false, uniform s_buffer_load_dword remains group-uniform, got gb={gb:?}"
+        );
+    });
+
+    // 2. `s_load_dwordx4` inside a stripped early-out (`left` region) with `gone_on() == true`.
+    let (sload_prog, sload_body_pos) = {
+        let mut a = Asm::new();
+        a.s_mov_b32(1, 128);
+        a.v_mov_b32(2, 128);
+        a.v_cmp_eq_u32(256 + 2, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_end = a.s_cbranch_execz_placeholder();
+        // Inside stripped early-out (`left` region):
+        a.s_load_dwordx4(12, 0, 0);
+        a.s_cmp_eq_u32(12, 128);
+        let br_skip = a.s_cbranch_scc1_placeholder();
+        let body_pos = a.pos();
+        a.v_mov_b32(4, 12);
+        let after_skip = a.pos();
+        a.patch_sopp_branch(br_skip, after_skip);
+        a.ds_write_b32(2, 4);
+        let end_pos = a.pos();
+        a.patch_sopp_branch(br_end, end_pos);
+        a.s_endpgm();
+        (make_prog(a.into_bytes()), body_pos)
+    };
+    ir::with_gone(true, || {
+        let p = ir::build(&sload_prog.code, true, sload_prog.vgprs).expect("ir::build");
+        let stripped = ir::without_skips(&p, true).expect("early-out should strip");
+        let (st, io, res) = prepare_program(&stripped, &sload_prog);
+        let gb = lower::all_group_blocks(&stripped, &st, &io, &res, &sload_prog.io)
+            .expect("all_group_blocks");
+        let body_block = stripped
+            .blocks
+            .iter()
+            .position(|b| b.offset == sload_body_pos * 4)
+            .expect("body block exists");
+        assert!(
+            !gb[body_block],
+            "s_load_dwordx4 inside stripped left region with gone_on() must not be group-uniform, got gb={gb:?}"
+        );
+    });
+
+    // Control B: `s_buffer_load_dword` defined BEFORE the stripped early-out (outside `left`)
+    // remains group-uniform even when `gone_on() == true`.
+    let (outside_prog, outside_body_pos) = {
+        let mut a = Asm::new();
+        a.s_mov_b32(1, 128);
+        a.s_load_dwordx4(12, 0, 0);
+        a.s_buffer_load_dword(8, 12, 0);
+        a.v_mov_b32(2, 128);
+        a.v_cmp_eq_u32(256 + 2, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_end = a.s_cbranch_execz_placeholder();
+        a.s_cmp_eq_u32(8, 128);
+        let br_skip = a.s_cbranch_scc1_placeholder();
+        let body_pos = a.pos();
+        a.v_mov_b32(4, 8);
+        let after_skip = a.pos();
+        a.patch_sopp_branch(br_skip, after_skip);
+        a.ds_write_b32(2, 4);
+        let end_pos = a.pos();
+        a.patch_sopp_branch(br_end, end_pos);
+        a.s_endpgm();
+        (make_prog(a.into_bytes()), body_pos)
+    };
+    ir::with_gone(true, || {
+        let p = ir::build(&outside_prog.code, true, outside_prog.vgprs).expect("ir::build");
+        let stripped = ir::without_skips(&p, true).expect("early-out should strip");
+        let (st, io, res) = prepare_program(&stripped, &outside_prog);
+        let gb = lower::all_group_blocks(&stripped, &st, &io, &res, &outside_prog.io)
+            .expect("all_group_blocks");
+        let body_block = stripped
+            .blocks
+            .iter()
+            .position(|b| b.offset == outside_body_pos * 4)
+            .expect("body block exists");
+        assert!(
+            gb[body_block],
+            "s_buffer_load_dword outside stripped left region must stay group-uniform, got gb={gb:?}"
+        );
     });
 }
 
@@ -1289,29 +1538,73 @@ fn medium_4_exchange_halves_and_split_lds_under_wave_divergent_scalar_branch() {
         validate_dxil_container(&fell.dxil);
     }
 
-    // 3. Direct `scc_some` (`s_and_b64` with EXEC + `s_cselect_b32` reading SCC) under wave-divergent branch.
-    let div_scc_some = {
+    // 3. Direct `scc_some` flowing through an SCC phi with `console_lanes == true`:
+    //    entry sets SCC via a scalar compare and branches around a body whose `s_and_b64`
+    //    writes `st.scc_some`; `join` consumes the SCC phi via `s_cselect_b32`, reaching
+    //    `Lower::scc_some` from `fill_phis`.
+    let build_scc_some = |wave_divergent: bool| {
         let mut a = Asm::new();
-        a.v_readfirstlane_b32(4, 0);
-        a.s_cmp_eq_u32(4, 128);
-        let br_done = a.s_cbranch_scc1_placeholder();
+        // Entry block (group-uniform): forces `console_lanes == true` and `exchange == Some`.
+        a.v_readlane_b32(10, 0, 33);
+        if wave_divergent {
+            a.v_readfirstlane_b32(4, 0);
+            a.s_cmp_eq_u32(4, 128);
+        } else {
+            a.s_cmp_eq_u32(0, 128); // root constant s0: group-uniform control
+        }
+        let br_join = a.s_cbranch_scc1_placeholder();
         a.v_cmp_eq_u32(128, 0);
-        a.s_and_b64(6, 126, 106); // s[6:7] = exec & vcc; SCC = (result != 0) -> scc_some
-        a.s_cselect_b32(8, 129, 128);
+        a.s_and_b64(6, 126, 106); // s[6:7] = exec & vcc; SCC = (result != 0) -> st.scc_some
+        let join = a.pos();
+        a.patch_sopp_branch(br_join, join);
+        a.s_cselect_b32(8, 129, 128); // reads SCC phi at `join` -> `fill_phis` -> `Lower::scc_some`
         a.v_mov_b32(2, 8);
         a.ds_write_b32(0, 2);
-        let done = a.pos();
-        a.patch_sopp_branch(br_done, done);
         a.s_endpgm();
         cs_wave64_threads(a.into_bytes(), 1, [128, 1, 1])
     };
     {
+        let div_scc_some = build_scc_some(true);
         let (p, st, io, res) = prepare(&div_scc_some);
+        assert!(
+            !st.scc_some.is_empty(),
+            "div_scc_some must populate st.scc_some"
+        );
+        assert!(
+            p.blocks
+                .iter()
+                .any(|b| b.phis.iter().any(|phi| phi.reg == ir::Reg::Scc)),
+            "div_scc_some must route SCC through an SCC phi to reach Lower::scc_some"
+        );
         let r = emit_program(&c, &div_scc_some, &p, &st, &io, &res);
         assert!(
-            matches!(r, Err(ShaderError::Unsupported { .. })),
-            "scc_some under wave-divergent scalar branch in group=128 must refuse exact form, got: {r:?}"
+            matches!(
+                r,
+                Err(ShaderError::Unsupported {
+                    what: "a lane mask exchanged where not every lane runs",
+                    ..
+                })
+            ),
+            "scc_some via SCC phi under wave-divergent scalar branch in group=128 must refuse at exchange gate, got: {r:?}"
         );
+    }
+    {
+        let uniform_scc_some = build_scc_some(false);
+        let (p, st, io, res) = prepare(&uniform_scc_some);
+        assert!(
+            !st.scc_some.is_empty(),
+            "uniform_scc_some must populate st.scc_some"
+        );
+        assert!(
+            p.blocks
+                .iter()
+                .any(|b| b.phis.iter().any(|phi| phi.reg == ir::Reg::Scc)),
+            "uniform_scc_some must route SCC through an SCC phi to reach Lower::scc_some"
+        );
+        let (shader, wave) = emit_program(&c, &uniform_scc_some, &p, &st, &io, &res)
+            .expect("group-uniform control for scc_some via SCC phi must lower Ok");
+        assert_eq!(wave, Some(32));
+        validate_dxil_container(&shader.dxil);
     }
 
     // 4. Direct `split_lds` (`ds_write_b32` + `ds_read_b32`) under wave-divergent scalar branch (128 threads).

@@ -744,9 +744,10 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// no per-lane branch, wave-wide branch, or wave-divergent scalar branch/loop separates it
 /// from entry. Uses a greatest-fixed-point group-uniformity analysis for scalars (uniform:
 /// constants, non-per-wave SGPR inputs, `tgid`, `s_load`/`s_buffer_load` from uniform
-/// addresses/offsets, SALU ops on uniform operands, and phis whose inputs and controlling
-/// branches are group-uniform, including constant-count loops). None with an indirect exit.
-fn all_group_blocks(
+/// addresses/offsets outside stripped `left` regions when `gone_on()`, SALU ops on uniform
+/// operands, and phis whose inputs and controlling branches are group-uniform, including
+/// constant-count loops). None with an indirect exit.
+pub(super) fn all_group_blocks(
     p: &Program,
     st: &Structured,
     io: &Io,
@@ -902,6 +903,20 @@ fn all_group_blocks(
             .any(|(&start, sec)| i >= start && i < sec.end)
     };
 
+    // When `gone_on()` is active, `Span` skips SMEM loads inside a stripped `left` region for
+    // inert waves and substitutes 0 through a phi, so their results can differ across waves.
+    let in_left: Vec<bool> = if crate::ir::gone_on() {
+        let mut mask = vec![false; n];
+        for site in crate::ir::left(p) {
+            for (m, &r) in mask.iter_mut().zip(&site.region) {
+                *m |= r;
+            }
+        }
+        mask
+    } else {
+        vec![false; n]
+    };
+
     // Optimistically seed reachable scalar/SCC phis and SOP/SMEM-load definitions.
     for (b, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
@@ -919,8 +934,10 @@ fn all_group_blocks(
                 && match &inst.fields {
                     Fields::Sop { .. } => true,
                     Fields::Smem { .. } => {
-                        let name = inst.name();
-                        name.starts_with("s_load_") || name.starts_with("s_buffer_load_")
+                        !in_left[b] && {
+                            let name = inst.name();
+                            name.starts_with("s_load_") || name.starts_with("s_buffer_load_")
+                        }
                     }
                     _ => false,
                 };
@@ -1037,7 +1054,9 @@ fn all_group_blocks(
                                 && reads_uniform()
                         }
                         Fields::Smem { .. } => {
-                            (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+                            !in_left[b]
+                                && (name.starts_with("s_load_")
+                                    || name.starts_with("s_buffer_load_"))
                                 && reads_uniform()
                         }
                         _ => false,
