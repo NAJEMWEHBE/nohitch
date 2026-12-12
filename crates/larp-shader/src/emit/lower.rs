@@ -730,7 +730,7 @@ pub(super) const EXCHANGE_TGSM: Why = "a wave exchange that exceeds group memory
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
-/// Per IR block: every lane of the wave that started the program runs it â€“ no per-lane branch
+/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
@@ -1257,6 +1257,8 @@ struct ResolvedPlan {
     lds_left: LdsLeft,
     pre_own_bits: Option<super::own_bits::OwnBits>,
     lds_needs: Vec<usize>,
+    #[cfg(test)]
+    plan_iters: usize,
 }
 
 /// Single step of [`resolve_exchange_plan`]'s inflationary fixed point.
@@ -1315,6 +1317,8 @@ fn resolve_exchange_plan_inner(
                 lds_left: LdsLeft::default(),
                 pre_own_bits: None,
                 lds_needs: Vec::new(),
+                #[cfg(test)]
+                plan_iters: 0,
             });
         }
         _ => {
@@ -1325,6 +1329,8 @@ fn resolve_exchange_plan_inner(
                 lds_left: LdsLeft::default(),
                 pre_own_bits: None,
                 lds_needs: Vec::new(),
+                #[cfg(test)]
+                plan_iters: 0,
             });
         }
     };
@@ -1469,6 +1475,8 @@ fn resolve_exchange_plan_inner(
             lds_left: LdsLeft::default(),
             pre_own_bits,
             lds_needs: Vec::new(),
+            #[cfg(test)]
+            plan_iters: 0,
         });
     };
 
@@ -1638,7 +1646,7 @@ fn resolve_exchange_plan_inner(
             None
         };
 
-        // P_{k+1} = P_k âˆª new_admissible(u_k)
+        // P_{k+1} = P_k ∪ new_admissible(u_k)
         let mut sites = latched_sites.clone();
         if !local {
             if !split_wave {
@@ -1880,8 +1888,9 @@ fn resolve_exchange_plan_inner(
     let mut latched_sites: HashMap<SiteKey, SiteMode> = HashMap::new();
     let mut latched_split_lds = false;
     let mut latched_crosses_firstlane = false;
+    let mut plan_iters = 0usize;
 
-    for _iter in 0..MAX_PLAN_ITERS {
+    for iter in 0..MAX_PLAN_ITERS {
         let step = match build_plan_step(
             &u,
             &plan,
@@ -1954,6 +1963,8 @@ fn resolve_exchange_plan_inner(
             } else {
                 LdsLeft::default()
             };
+            #[cfg(not(test))]
+            let _ = plan_iters;
             return Ok(ResolvedPlan {
                 plan: final_plan,
                 uniformity: Some(u),
@@ -1961,10 +1972,13 @@ fn resolve_exchange_plan_inner(
                 lds_left,
                 pre_own_bits,
                 lds_needs,
+                #[cfg(test)]
+                plan_iters,
             });
         }
 
         // Strict inflation: advance P_k -> P_{k+1} and re-analyse.
+        plan_iters = iter + 1;
         latched_sites = step.plan.sites.clone();
         latched_split_lds = step.plan.split_lds;
         latched_crosses_firstlane = step.crosses_firstlane;
@@ -3008,7 +3022,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -5865,7 +5879,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2Ï€ (a last-place difference).
+    /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -5883,7 +5897,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 Ã— 32-bit product.
+    /// The high dword of a 32 × 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -5897,12 +5911,12 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 Ã— anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+    /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
     /// and `b` as [`Self::fsrc`] reads them.
     ///
     /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (Â±0, and a denormal
-    /// where the host's compare flushes it), and there `x Ã— x` is +0 too (a denormal's
+    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
+    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
@@ -7643,7 +7657,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (Ã—64 for st64).
+        // offsets by the element size (×64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -7862,7 +7876,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as Â±0 first (MODE is not modelled).
+    // flushing them they would order as ±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -14100,7 +14114,7 @@ impl<'a> Lower<'a> {
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 Ã— the slice).
+    // operand adds 8 × the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -18798,6 +18812,12 @@ mod wave64_barrier_gating_tests {
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
+    fn push_v_add_co_ci_u32(code: &mut Vec<u8>, vdst: u8, src0: u32, vsrc1: u8) {
+        // VOP2 v_add_co_ci_u32 (op 0x28): vdst, vcc = src0 + vsrc1 + vcc.
+        let w0 = (0x28_u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
     fn build_cs_wave(
         wave64: bool,
         threads: [u32; 3],
@@ -19335,7 +19355,7 @@ mod wave64_barrier_gating_tests {
                 }
             }
 
-            // 6. HalfSum (Shape::Active(Op::AddH) â€” requires wave64 && group % 64 == 0)
+            // 6. HalfSum (Shape::Active(Op::AddH) — requires wave64 && group % 64 == 0)
             for &wave64 in &bools {
                 for &group in &groups {
                     for &want_once in &bools {
@@ -19664,6 +19684,672 @@ mod wave64_barrier_gating_tests {
                     run.result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
                 );
             }
+        });
+    }
+
+    #[test]
+    fn plan_regression_scc_wave_test_without_scc_some() {
+        use super::super::uniform::{Class, SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            for variant in ["s_add_u32", "s_and_b32", "s_lshl_b64"] {
+                let native = build_cs([64, 1, 1], 0, |code| {
+                    push_v_and_b32(code, 1, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 1);
+                    let to_arm2 = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_s_mov_src(code, 6, 129);
+                    let to_join = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    let arm2 = code.len();
+                    patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                    push_s_mov_src(code, 6, 130);
+                    let join = code.len();
+                    patch_s_cbranch(code, to_join, 0x002, join);
+                    push_v_mov_src(code, 10, 128);
+                    match variant {
+                        "s_add_u32" => push_s_add_u32(code, crate::ir::EXEC + 1, 6, 129),
+                        "s_and_b32" => push_s_and_b32(code, crate::ir::EXEC + 1, 6, 129),
+                        "s_lshl_b64" => push_s_lshl_b64(code, crate::ir::EXEC, 6, 129),
+                        _ => unreachable!(),
+                    }
+                    push_s_mov_b64(code, crate::ir::EXEC, 193);
+                    let to_skip = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_v_readfirstlane_b32(code, 8, 0);
+                    push_v_mov_src(code, 10, 8);
+                    let skip = code.len();
+                    patch_s_cbranch(code, to_skip, 0x004, skip);
+                    push_image_store_2d(code, 10, 0, 12);
+                });
+                let run = lower_once(&native);
+                let sop_b = block_of_inst(&run.p, variant);
+                let scc = run.p.blocks[sop_b]
+                    .insts
+                    .iter()
+                    .find(|i| i.name() == variant)
+                    .unwrap()
+                    .write(Reg::Scc)
+                    .expect("scc write");
+                assert!(!run.st.scc_some.contains_key(&scc), "{variant} must not be in st.scc_some");
+                let resolved = resolve_exchange_plan(
+                    &run.p,
+                    &run.st,
+                    &run.io,
+                    &native,
+                    &run.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .expect("resolve plan");
+                let u = resolved.uniformity.as_ref().expect("u");
+                assert_eq!(resolved.plan.mode(SiteKey::SccWaveTest(scc)), SiteMode::None);
+                assert_eq!(u.use_class(scc, sop_b), Class::PerLane);
+                assert!(run.result.is_err(), "{variant}: must refuse");
+            }
+        });
+    }
+
+    #[test]
+    fn plan_regression_wide_branch_without_wave_any() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 129);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 130);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_mov_src(code, 3, 128);
+                push_s_cmp_eq_u32(code, 6, 129);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readfirstlane_b32(code, 8, 0);
+                push_v_mov_src(code, 3, 8);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x004, skip);
+                push_image_store_2d(code, 3, 0, 12);
+            });
+            let p = crate::spill::build(&native).expect("ir");
+            let cmp_b = block_of_inst(&p, "s_cmp_eq_u32");
+            let body_b = block_of_inst(&p, "v_readfirstlane_b32");
+            let st = crate::structure::structure_wide(&p, &HashSet::from([cmp_b])).expect("wide");
+            assert!(st.wide.contains(&cmp_b));
+            assert!(st.wave_any[cmp_b].is_none());
+            let io = crate::io::raise(&p, &native).expect("io");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let resolved =
+                resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                    .ok()
+                    .expect("resolve plan");
+            let u = resolved.uniformity.as_ref().expect("u");
+            assert_eq!(resolved.plan.mode(SiteKey::WideBranch(cmp_b)), SiteMode::None);
+            assert!(!u.once_barrier(body_b));
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            assert!(lowered.is_err());
+        });
+    }
+
+    #[test]
+    fn plan_regression_wide_branch_at_group_le_32() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs([32, 1, 1], 0, |code| {
+                push_v_mov_src(code, 3, 128);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_mov_src(code, 3, 129);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_v_mov_src(code, 3, 135);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_image_store_2d(code, 3, 0, 12);
+            });
+            let p = crate::spill::build(&native).expect("ir");
+            let wide_d = block_of_inst(&p, "v_cmp_ne_u32");
+            let st = crate::structure::structure_wide(&p, &HashSet::from([wide_d])).expect("wide");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            let resolved =
+                resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                    .ok()
+                    .expect("resolve plan");
+            assert!(resolved.plan.one_host_wave());
+            assert_eq!(resolved.plan.mode(SiteKey::WideBranch(wide_d)), SiteMode::None);
+            take_needs();
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            });
+            assert!(lowered.is_err());
+            assert!(take_needs().is_empty(), "group <= 32 must not request widening");
+        });
+    }
+
+    #[test]
+    fn plan_regression_half_sum_non_multiple_of_64() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            for group in [32u32, 96] {
+                let native = build_cs([group, 1, 1], 0, |code| {
+                    push_s_or_saveexec_b64(code, 4, 193);
+                    push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x161);
+                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x162);
+                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x164);
+                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x168);
+                    push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                    push_v_add_f16(code, 2, 256 + 3, 2);
+                    push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+                    push_v_readlane_b32_src(code, 7, 256 + 2, 160);
+                    push_v_mov_src(code, 3, 7);
+                    push_v_add_f16(code, 8, 6, 3);
+                    push_s_mov_b64(code, crate::ir::EXEC, 4);
+                    push_image_store_2d(code, 8, 0, 12);
+                });
+                let run = lower_once(&native);
+                let site_b = block_of_inst(&run.p, "s_or_saveexec_b64");
+                let secs = super::super::wave::sections(&run.p, site_b);
+                let out_w = secs
+                    .values()
+                    .flat_map(|s| s.shapes.iter())
+                    .find_map(|(&w, sh)| {
+                        matches!(
+                            sh,
+                            super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..)
+                        )
+                        .then_some(w)
+                    })
+                    .expect("HalfSum output");
+                let resolved = resolve_exchange_plan(
+                    &run.p,
+                    &run.st,
+                    &run.io,
+                    &native,
+                    &run.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .expect("resolve plan");
+                assert_eq!(
+                    resolved.plan.mode(SiteKey::HalfSum(out_w)),
+                    SiteMode::None,
+                    "group={group} must not admit HalfSum"
+                );
+                assert!(run.result.is_err(), "group={group} HalfSum must refuse");
+            }
+        });
+    }
+
+    #[test]
+    fn plan_regression_ds_read_group_gt_64_without_split_lds() {
+        use super::super::uniform::{Class, SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Multi-wave (group = 128 > 64) LDS shader with no console_lanes: lowering does not
+            // enter split_lds, so DsReadBlock must NOT be in plan and ds_read stays PerLane.
+            let native = build_cs([128, 1, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0);
+                push_v_mov_src(code, 2, 128);
+                push_ds_write_b32(code, 4, 0);
+                push_ds_read_b32(code, 7, 2);
+                push_image_store_2d(code, 7, 0, 12);
+            });
+            let run = lower_once(&native);
+            let site_b = block_of_inst(&run.p, "ds_read_b32");
+            let v7 = run.p.blocks[site_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "ds_read_b32")
+                .unwrap()
+                .write(Reg::V(7))
+                .expect("v7");
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            let u = resolved.uniformity.as_ref().expect("u");
+            assert!(!resolved.plan.split_lds);
+            assert_eq!(resolved.plan.mode(SiteKey::DsReadBlock(site_b)), SiteMode::None);
+            assert_eq!(u.use_class(v7, site_b), Class::PerLane);
+            let l = run.result.expect("plain multi-wave LDS shader must lower");
+            assert!(l.emitted_sites.is_empty());
+            assert_eq!(l.lds_meetings, [0, 0]);
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_regression_ballot_cndmask_co_ci_and_high_dword_reads() {
+        use super::super::uniform::{Class, SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) v_cndmask_b32 with tracked mask s[20:21] in src[0] (data) and vcc in src[2] (predicate).
+            let native_cnd = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_src(code, 3, 136);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] = tracked mask
+                push_v_cmp_lt_u32_vcc(code, 256, 3); // new vcc predicate
+                push_v_cndmask_b32_vop3(code, 8, 20, 256, 106); // src[0]=s20 (data), src[2]=vcc (pred)
+                push_image_store_2d(code, 8, 0, 12);
+            });
+            let run_cnd = lower_once(&native_cnd);
+            let cnd_b = block_of_inst(&run_cnd.p, "v_cndmask_b32");
+            let cnd_inst = run_cnd.p.blocks[cnd_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_cndmask_b32")
+                .unwrap();
+            let s20_lo = cnd_inst.read(Reg::S(20)).expect("s20");
+            let vcc_lo = cnd_inst.read(Reg::S(106)).expect("vcc");
+            let reads_cnd = mask_data_reads(&run_cnd.p, &run_cnd.st);
+            assert!(reads_cnd.contains(&s20_lo), "v_cndmask src[0] must be a mask data read");
+            assert!(!reads_cnd.contains(&vcc_lo), "v_cndmask src[2] predicate must NOT be a mask data read");
+            let l_cnd = run_cnd.result.expect("v_cndmask data mask must lower");
+            assert_eq!(l_cnd.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert_eq!(l_cnd.plan.mode(SiteKey::Ballot(vcc_lo)), SiteMode::None);
+            assert!(l_cnd.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
+            validate_dxil(&l_cnd.dxil);
+
+            // (b) v_add_co_ci_u32 with tracked mask s[20:21] in src[0] (data) and implicit vcc carry-in.
+            let native_ci = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_src(code, 3, 136);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106);
+                push_v_cmp_lt_u32_vcc(code, 256, 3); // new vcc carry-in
+                push_v_add_co_ci_u32(code, 8, 20, 0); // src[0]=s20 (data), src[2]=vcc (carry-in)
+                push_image_store_2d(code, 8, 0, 12);
+            });
+            let run_ci = lower_once(&native_ci);
+            let ci_b = block_of_inst(&run_ci.p, "v_add_co_ci_u32");
+            let ci_inst = run_ci.p.blocks[ci_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_add_co_ci_u32")
+                .unwrap();
+            let ci_s20_lo = ci_inst.read(Reg::S(20)).expect("s20");
+            let ci_vcc_lo = ci_inst.read(Reg::S(106)).expect("vcc");
+            let reads_ci = mask_data_reads(&run_ci.p, &run_ci.st);
+            assert!(reads_ci.contains(&ci_s20_lo), "v_add_co_ci src[0] must be a mask data read");
+            assert!(!reads_ci.contains(&ci_vcc_lo), "v_add_co_ci src[2] carry-in must NOT be a mask data read");
+            let l_ci = run_ci.result.expect("v_add_co_ci data mask must lower");
+            assert_eq!(l_ci.plan.mode(SiteKey::Ballot(ci_s20_lo)), SiteMode::HalvesExchange);
+            assert_eq!(l_ci.plan.mode(SiteKey::Ballot(ci_vcc_lo)), SiteMode::None);
+            assert!(l_ci.emitted_sites.contains(&SiteKey::Ballot(ci_s20_lo)));
+            validate_dxil(&l_ci.dxil);
+
+            // (c) v_cndmask_b32 and v_add_co_ci_u32 using mask ONLY in src[2] trigger zero Ballot sites.
+            let native_pred_only = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_v_cndmask_b32_vop3(code, 8, 128, 256, 106);
+                push_v_add_co_ci_u32(code, 9, 129, 8);
+                push_image_store_2d(code, 9, 0, 12);
+            });
+            let run_po = lower_once(&native_pred_only);
+            assert!(mask_data_reads(&run_po.p, &run_po.st).is_empty());
+            let l_po = run_po.result.expect("predicate/carry-in only must lower");
+            assert!(l_po.plan.exchange_slot.is_none());
+            assert!(l_po.emitted_sites.is_empty());
+            assert_eq!(l_po.calls_to("dx.op.barrier").len(), 0);
+            validate_dxil(&l_po.dxil);
+
+            // (d) code+1 (st.highs) read of tracked mask s[20:21] via s_mov_b32 s8, s21.
+            let native_hi = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] tracked mask
+                push_s_mov_src(code, 8, 21); // reads ONLY high dword s21 (st.highs)!
+                push_v_mov_src(code, 10, 8);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_hi = lower_once(&native_hi);
+            let and_b = block_of_inst(&run_hi.p, "s_and_b64");
+            let and_inst = run_hi.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap();
+            let hi_lo = and_inst.write(Reg::S(20)).expect("s20 lo");
+            let hi_val = and_inst.write(Reg::S(21)).expect("s21 hi");
+            assert_eq!(run_hi.st.highs.get(&hi_val).copied(), Some(hi_lo));
+            let reads_hi = mask_data_reads(&run_hi.p, &run_hi.st);
+            assert!(reads_hi.contains(&hi_lo), "code+1 (st.highs) read must record lo in mask_data_reads");
+            let resolved_hi = resolve_exchange_plan(
+                &run_hi.p,
+                &run_hi.st,
+                &run_hi.io,
+                &native_hi,
+                &run_hi.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            let u_hi = resolved_hi.uniformity.as_ref().expect("u");
+            let s8_val = run_hi.p.blocks[and_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_mov_b32" && i.write(Reg::S(8)).is_some())
+                .unwrap()
+                .write(Reg::S(8))
+                .expect("s8");
+            assert_eq!(resolved_hi.plan.mode(SiteKey::Ballot(hi_lo)), SiteMode::HalvesExchange);
+            assert!(u_hi.use_class(s8_val, and_b) <= Class::WaveUniform);
+            let l_hi = run_hi.result.expect("st.highs ballot read must lower");
+            assert!(l_hi.emitted_sites.contains(&SiteKey::Ballot(hi_lo)));
+            validate_dxil(&l_hi.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_regression_once_barrier_wave32_group_64() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Wave32 program (p.wave64 == false) with a WaveUniform (not GroupUniform) branch
+            // guarding ds_read:
+            //   - group 32 (1 console wave): single_console_wave == true -> once_barrier == once_wave == true
+            //   - group 64 (2 console waves): single_console_wave == false -> once_barrier == once_group == false
+            for (group, exp_once) in [(32u32, true), (64u32, false)] {
+                let native = build_cs_wave(false, [group, 1, 1], 1, |code| {
+                    push_v_lshlrev_b32(code, 4, 130, 0);
+                    push_v_mov_src(code, 2, 128);
+                    push_v_mov_src(code, 7, 128);
+                    push_v_readfirstlane_b32(code, 6, 0); // WaveUniform (not GroupUniform)
+                    push_s_cmp_eq_u32(code, 6, 128);
+                    let to_skip = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_ds_write_b32(code, 4, 0);
+                    push_ds_read_b32(code, 7, 2);
+                    let skip = code.len();
+                    patch_s_cbranch(code, to_skip, 0x004, skip);
+                    push_image_store_2d(code, 7, 0, 12);
+                });
+                let run = lower_once(&native);
+                let body_b = block_of_inst(&run.p, "ds_read_b32");
+                let resolved = resolve_exchange_plan(
+                    &run.p,
+                    &run.st,
+                    &run.io,
+                    &native,
+                    &run.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .expect("resolve plan");
+                let u = resolved.uniformity.as_ref().expect("u");
+                assert_eq!(resolved.plan.console_wave, 32);
+                assert!(u.once_wave(body_b), "group={group}: branch is WaveUniform");
+                assert!(!u.once_group(body_b), "group={group}: branch is not GroupUniform");
+                assert_eq!(
+                    u.once_barrier(body_b),
+                    exp_once,
+                    "wave32 group={group}: once_barrier must use console_wave (32), not 64"
+                );
+                assert_eq!(
+                    resolved.plan.mode(SiteKey::DsReadBlock(body_b)),
+                    if exp_once { SiteMode::OneHostWave } else { SiteMode::None },
+                    "wave32 group={group}: DsReadBlock mode mismatch"
+                );
+                let l = run.result.expect("wave32 shader must lower");
+                validate_dxil(&l.dxil);
+            }
+        });
+    }
+
+    #[test]
+    fn plan_regression_readlane_per_lane_sgpr_source() {
+        use super::super::uniform::{Class, SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // v_readlane_b32 with a PerLane SGPR source s6 (1 in half 0, 2 in half 1):
+            // lowering does NOT exchange non-vector src0, so ReadLane must NOT enter the plan,
+            // s7 must remain PerLane, and branching on s7 around a barrier must refuse.
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_src(code, 3, 160); // v3 = 32
+                push_v_cmp_lt_u32_vcc(code, 256, 3);
+                let to_else = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 129); // s6 = 1
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let else_blk = code.len();
+                patch_s_cbranch(code, to_else, 0x006, else_blk);
+                push_s_mov_src(code, 6, 130); // s6 = 2
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                // Non-vector src0 = PerLane SGPR s6, lane = 0.
+                push_v_readlane_b32_src(code, 7, 6, 128);
+                push_s_mov_src(code, 8, 128);
+                push_s_cmp_eq_u32(code, 7, 129);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 8, 0, 128); // barrier inside half-only branch!
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x004, skip);
+                push_v_mov_src(code, 10, 8);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let (rl_b, rl_i) = run
+                .p
+                .blocks
+                .iter()
+                .enumerate()
+                .find_map(|(b, blk)| {
+                    blk.insts.iter().enumerate().find_map(|(i, inst)| {
+                        (inst.name() == "v_readlane_b32" && inst.write(Reg::S(7)).is_some())
+                            .then_some((b, i))
+                    })
+                })
+                .expect("scalar-src v_readlane_b32");
+            let s7 = run.p.blocks[rl_b].insts[rl_i]
+                .write(Reg::S(7))
+                .expect("s7");
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            let u = resolved.uniformity.as_ref().expect("u");
+            assert_eq!(resolved.plan.mode(SiteKey::ReadLane(rl_b, rl_i)), SiteMode::None);
+            assert_eq!(u.use_class(s7, rl_b), Class::PerLane);
+            assert!(
+                matches!(&run.result, Err(ShaderError::Unsupported { what, .. }) if needs_every_lane(what)),
+                "v_readlane_b32(PerLane SGPR) feeding branch around barrier must refuse; got {:?}",
+                run.result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+            );
+        });
+    }
+
+    #[test]
+    fn plan_multi_iteration_chain_converges_in_3_steps() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Chain: v_readfirstlane -> branch -> v_readlane (#1) -> branch -> v_readlane (#2).
+            // Step 1 admits ReadFirstLane (unlocking branch 1).
+            // Step 2 admits ReadLane #1 (unlocking branch 2).
+            // Step 3 admits ReadLane #2.
+            // Step 4 checks convergence (P_4 == P_3) -> 3 inflation steps total.
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_s_mov_src(code, 8, 128);
+                push_v_readfirstlane_b32(code, 6, 0);
+                push_s_cmp_eq_u32(code, 6, 128);
+                let to_end1 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 end1
+                push_v_readlane_b32(code, 7, 0, 128);
+                push_s_cmp_eq_u32(code, 7, 128);
+                let to_end2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 end2
+                push_v_readlane_b32(code, 8, 0, 129);
+                let end = code.len();
+                patch_s_cbranch(code, to_end1, 0x004, end);
+                patch_s_cbranch(code, to_end2, 0x004, end);
+                push_v_mov_src(code, 10, 8);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            assert_eq!(
+                resolved.plan_iters, 3,
+                "v_readfirstlane -> branch -> v_readlane -> branch -> v_readlane must converge in 3 steps"
+            );
+            let find_site = |name: &str, sdst: u8| -> (usize, usize) {
+                run.p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .find_map(|(b, blk)| {
+                        blk.insts.iter().enumerate().find_map(|(i, inst)| {
+                            (inst.name() == name && inst.write(Reg::S(sdst)).is_some())
+                                .then_some((b, i))
+                        })
+                    })
+                    .expect("site")
+            };
+            let s0 = SiteKey::ReadFirstLane(find_site("v_readfirstlane_b32", 6).0, find_site("v_readfirstlane_b32", 6).1);
+            let s1 = SiteKey::ReadLane(find_site("v_readlane_b32", 7).0, find_site("v_readlane_b32", 7).1);
+            let s2 = SiteKey::ReadLane(find_site("v_readlane_b32", 8).0, find_site("v_readlane_b32", 8).1);
+            assert_eq!(resolved.plan.mode(s0), SiteMode::HalvesExchange);
+            assert_eq!(resolved.plan.mode(s1), SiteMode::HalvesExchange);
+            assert_eq!(resolved.plan.mode(s2), SiteMode::HalvesExchange);
+            let l = run.result.expect("3-step chain must lower cleanly");
+            assert_eq!(l.wave_size, Some(32));
+            assert!(l.emitted_sites.contains(&s0));
+            assert!(l.emitted_sites.contains(&s1));
+            assert!(l.emitted_sites.contains(&s2));
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_ds_read_to_readfirstlane_converges_without_oscillation() {
+        use super::super::uniform::{Class, SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Multi-wave (group = 128 > 64) ds_read -> v_readfirstlane chain:
+            // P_0 leaves ds_read PerLane, triggering crosses_firstlane + split_lds in P_1.
+            // P_1 makes ds_read uniform; latching split_lds and ReadFirstLane prevents oscillating
+            // back to split_lds = false, converging cleanly in 1 step.
+            let native = build_cs([128, 1, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0);
+                push_v_mov_src(code, 2, 128);
+                push_ds_write_b32(code, 4, 0);
+                push_ds_read_b32(code, 7, 2);
+                push_v_readfirstlane_b32_src(code, 6, 256 + 7);
+                push_v_mov_src(code, 10, 6);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            assert_eq!(
+                resolved.plan_iters, 1,
+                "ds_read -> v_readfirstlane must converge in 1 step without oscillation"
+            );
+            assert!(resolved.plan.split_lds);
+            let site_b = block_of_inst(&run.p, "ds_read_b32");
+            let rfl_i = run.p.blocks[site_b]
+                .insts
+                .iter()
+                .position(|i| i.name() == "v_readfirstlane_b32")
+                .expect("rfl");
+            let v7 = run.p.blocks[site_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "ds_read_b32")
+                .unwrap()
+                .write(Reg::V(7))
+                .expect("v7");
+            let u = resolved.uniformity.as_ref().expect("u");
+            assert_eq!(resolved.plan.mode(SiteKey::DsReadBlock(site_b)), SiteMode::HalvesExchange);
+            assert_eq!(
+                resolved.plan.mode(SiteKey::ReadFirstLane(site_b, rfl_i)),
+                SiteMode::HalvesExchange
+            );
+            assert!(u.use_class(v7, site_b) <= Class::WaveUniform);
+            let l = run.result.expect("ds_read -> v_readfirstlane must lower");
+            assert_eq!(l.wave_size, Some(32));
+            assert!(l.emitted_sites.contains(&SiteKey::DsReadBlock(site_b)));
+            for &emitted in &l.emitted_sites {
+                assert_eq!(l.plan.mode(emitted), SiteMode::HalvesExchange);
+            }
+            validate_dxil(&l.dxil);
         });
     }
 }
