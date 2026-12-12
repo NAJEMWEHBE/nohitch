@@ -571,6 +571,10 @@ struct Lower<'a> {
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: Option<Vec<bool>>,
+    /// Per IR block: every thread of a multi-wave group reaches it (including across
+    /// wave-wide and uniform scalar branches, [`all_group_blocks`]); with `left` and
+    /// `group > 64` only.
+    every_group: Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
@@ -729,6 +733,19 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
+        for b in (0..n).filter(|&b| region[b]) {
+            all[b] = false;
+        }
+    }
+    Some(all)
+}
+
+/// Per IR block: every thread of a multi-wave group runs it – no branch (per-lane,
+/// wave-wide, or scalar/uniform) separates it from the entry. None with an indirect exit.
+fn all_group_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut all = vec![true; n];
+    for (_, region) in branch_regions(st, true)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -2922,6 +2939,17 @@ impl<'a> Lower<'a> {
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
+            every_group: if crate::ir::left(p).is_empty()
+                || match &x.native.io {
+                    StageIo::Cs(cs) => cs.threads.iter().product::<u32>(),
+                    StageIo::Ms(ms) => ms.threads,
+                    _ => 0,
+                } <= 64
+            {
+                None
+            } else {
+                all_group_blocks(x.st)
+            },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
@@ -5486,12 +5514,11 @@ impl<'a> Lower<'a> {
     ///   its ballot in its dword of group memory, the group meets, and every thread reads
     ///   back; the group meets again before the dwords are written anew. In a group of one
     ///   console wave that answer is the console's own test. In a group of several, each
-    ///   console wave reads its own two dwords where it ends at the branch (the threads that
-    ///   have not ended meet without it, as on the console) or where every meeting of the
-    ///   region lies on every way through it and in none of its loops (an inert wave meets
-    ///   as often as a live one); elsewhere every thread reads all of them, and a console
-    ///   wave with no lane left walks the region as before while another wave of its group
-    ///   has one: that case is not exact.
+    ///   console wave reads its own two dwords where every meeting of the region lies on
+    ///   every way through it and in none of its loops (an inert wave meets as often as a
+    ///   live one) and the group is a multiple of 64; early-outs before a group meeting,
+    ///   unsteady meetings, and sites behind wave-uniform branches are refused so the
+    ///   ladder falls back to a safe form.
     ///
     /// A branch nested in the region of another is gone where its own answer says so or
     /// the outer one's did.
@@ -5537,11 +5564,16 @@ impl<'a> Lower<'a> {
                 return Err("a branch left out before a meeting where not every lane runs");
             }
             let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
-            // Each console wave answers for itself (its two host waves' dwords) where its
-            // going differs from the group's in nothing another wave meets: it ends there,
-            // or the region's meetings are on every way through it ([`Self::settle_left`]).
-            // Else every host wave of the group answers together.
-            let console = group > 64 && group.is_multiple_of(64) && (ends || self.wavewise.contains(&site));
+            if group > 64 && !self.every_group.as_ref().is_some_and(|e| e[site]) {
+                return Err("a branch left out before a meeting where not every wave runs");
+            }
+            if group > 64 && ends {
+                return Err("a branch left out that ends a wave before a group meeting");
+            }
+            // Each console wave answers for itself (its two host waves' dwords) where the
+            // region's meetings are on every way through it ([`Self::settle_left`]).
+            // Single-wave groups (group <= 64) OR their own host waves together.
+            let console = group > 64 && group.is_multiple_of(64) && self.wavewise.contains(&site);
             let own = match self.gone_own {
                 Some(v) => v,
                 None => {
@@ -5741,11 +5773,42 @@ impl<'a> Lower<'a> {
         if !more.is_empty() || !held.is_empty() {
             return Err(Stop::Ask(more, held, Vec::new()));
         }
+        // In a multi-wave group, every site that asks the group must be reached by every
+        // console wave (not behind a wave-uniform branch), must not return per console wave
+        // before a group meeting, and must be steady on a 64-aligned group so each console
+        // wave answers for itself rather than ORing across waves.
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        if group > 64 {
+            for (k, site) in self.left.iter().enumerate() {
+                if !self.ask.contains(&site.block) {
+                    continue;
+                }
+                if self.gone_slot.is_some()
+                    && !self.every_group.as_ref().is_some_and(|e| e[site.block])
+                {
+                    return Err(unsupported(
+                        offset(site.block),
+                        "a branch left out before a meeting where not every wave runs",
+                    ));
+                }
+                if site.ends && !self.s.pixel {
+                    return Err(unsupported(
+                        offset(site.block),
+                        "a branch left out that ends a wave before a group meeting",
+                    ));
+                }
+                if !group.is_multiple_of(64) || !self.steady(k, &[]) {
+                    return Err(unsupported(
+                        offset(site.block),
+                        "a branch left out before an unsteady group meeting in a multi-wave group",
+                    ));
+                }
+            }
+        }
         // Branches that ask the group where each console wave may answer for itself: every
         // meeting of the region (its own included) lies on every way through it and in
         // none of its loops, so a console wave gone there, walking the region inert by the
         // ways of its own registers, meets the group as often as one that is not.
-        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
         let own: Vec<usize> = (0..self.left.len())
             .filter(|&k| {
                 let site = self.left[k].block;

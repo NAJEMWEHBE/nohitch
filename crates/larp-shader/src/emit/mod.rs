@@ -111,6 +111,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+#[cfg(test)]
+mod stripped_skip_tests;
 mod threading;
 pub mod validator;
 mod wave;
