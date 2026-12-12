@@ -15,7 +15,10 @@
 //! frame and what the stall most likely is), each replaced whole
 //! ([`write_atomic_snapshot`]), into `NOHITCH_STATE_DIR` or
 //! `%LOCALAPPDATA%\NoHitch`. When none came in (the ring idle: a title in a
-//! menu that does not present, a paused run) it writes nothing. At the
+//! menu that does not present, a paused run) it writes nothing, unless the
+//! input poll has published what it sees ([`publish_input`]): then the
+//! report is written each period with the window as it was and the
+//! optional `input` fields as they are now, frames or not. At the
 //! run's end [`shutdown`] wakes it at once for a last flush and joins it.
 //!
 //! On by default; `NOHITCH_TELEMETRY=0` turns it off (no producer is handed
@@ -28,10 +31,61 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+pub use larp_core::telemetry::{InputFamily, InputPad, InputTelemetry, SdlTypes};
 use larp_core::telemetry::{
     STALL_FILE, StallInputs, StallReport, TELEMETRY_FILE, TelemetryConsumer, TelemetryProducer, TelemetryRing,
     TelemetrySample, TelemetrySnapshot, WarningFlags, write_atomic_snapshot,
 };
+
+/// What the Runtime's input sees, for the reports: written by `larp-hle`'s
+/// input poll when it changes ([`publish_input`]), read by the reporting
+/// thread each period. `larp-gpu` does not depend on `larp-hle`; this cell
+/// is the bridge.
+pub struct InputCell(Mutex<Option<InputTelemetry>>);
+
+impl InputCell {
+    pub const fn new() -> Self {
+        InputCell(Mutex::new(None))
+    }
+
+    /// Stores `state` unless the reader holds the cell right now: never
+    /// waits. False when not stored (the caller tries again next poll).
+    pub fn publish(&self, state: InputTelemetry) -> bool {
+        match self.0.try_lock() {
+            Ok(mut cell) => {
+                *cell = Some(state);
+                true
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                *e.into_inner() = Some(state);
+                true
+            }
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
+    }
+
+    /// A copy of the newest state, the lock released before it is used.
+    pub fn read(&self) -> Option<InputTelemetry> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Default for InputCell {
+    fn default() -> Self {
+        InputCell::new()
+    }
+}
+
+static INPUT: InputCell = InputCell::new();
+
+/// The input poll's state for the reports (see [`InputCell::publish`]).
+pub fn publish_input(state: InputTelemetry) -> bool {
+    INPUT.publish(state)
+}
+
+fn live_input() -> Option<InputTelemetry> {
+    INPUT.read()
+}
 
 /// The ring's capacity: four seconds of frames at 240 Hz, sixteen at 60.
 pub(crate) const RING: usize = 1024;
@@ -334,11 +388,14 @@ pub(crate) struct Emitter<'a, const N: usize> {
     /// The latest telemetry and stall reports not written yet: tried again
     /// at every flush until written or replaced by a newer one.
     unwritten: [Option<String>; 2],
+    /// What input sees now, `None` until it has said: with a state, a
+    /// report is written every period, frames or not.
+    input: fn() -> Option<InputTelemetry>,
 }
 
 impl Emitter<'static, RING> {
     fn new(dir: PathBuf, rx: TelemetryConsumer<'static, RING>, start: Instant) -> Self {
-        Emitter::with_ring(dir, rx, &SAMPLES, start)
+        Emitter::with_ring(dir, rx, &SAMPLES, start).with_input(live_input)
     }
 }
 
@@ -354,19 +411,38 @@ impl<'a, const N: usize> Emitter<'a, N> {
             made_dir: false,
             warned: false,
             unwritten: [None, None],
+            input: || None,
         }
+    }
+
+    /// Reads the input state for each report from `input`.
+    pub(crate) fn with_input(mut self, input: fn() -> Option<InputTelemetry>) -> Self {
+        self.input = input;
+        self
     }
 
     /// Takes what came into the ring; with anything, writes the telemetry
     /// report, and the stall report for the longest frame over
     /// [`STALL_MS`] among them. A report that could not be written is
-    /// tried again at the next flush, new samples or not. Nothing at all
-    /// with nothing new and nothing left unwritten.
+    /// tried again at the next flush, new samples or not. With nothing new
+    /// and nothing left unwritten, nothing at all, unless input has said
+    /// what it sees: then the report is written again with the window's
+    /// frames as they were and the input as it is now (so the Control
+    /// Deck's device badge follows loading screens and pauses, and a
+    /// report exists before the first frame).
     pub(crate) fn flush(&mut self, context: &Context) -> Flushed {
         self.drained.clear();
         let samples = self.rx.drain_into(&mut self.drained);
+        let input = (self.input)();
         if samples == 0 {
-            if self.unwritten.iter().all(Option::is_none) {
+            if let Some(input) = input {
+                let taken_us = self.start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                let window: Vec<TelemetrySample> = self.window.iter().copied().collect();
+                let mut snapshot =
+                    TelemetrySnapshot::from_samples(&window, context.target_ms, self.ring.dropped_samples(), taken_us);
+                snapshot.input = Some(input);
+                self.unwritten[0] = Some(snapshot.to_json());
+            } else if self.unwritten.iter().all(Option::is_none) {
                 return Flushed::default();
             }
             let [telemetry_written, stall_written] = self.write_unwritten();
@@ -384,7 +460,9 @@ impl<'a, const N: usize> Emitter<'a, N> {
         }
         let taken_us = self.start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         let window: Vec<TelemetrySample> = self.window.iter().copied().collect();
-        let snapshot = TelemetrySnapshot::from_samples(&window, context.target_ms, self.ring.dropped_samples(), taken_us);
+        let mut snapshot =
+            TelemetrySnapshot::from_samples(&window, context.target_ms, self.ring.dropped_samples(), taken_us);
+        snapshot.input = input;
         self.unwritten[0] = Some(snapshot.to_json());
         if let Some(s) = longest {
             let report = StallReport {
@@ -534,6 +612,76 @@ mod tests {
         assert_eq!(e.flush(&calm()), Flushed::default());
         // Not even the folder.
         assert!(!dir.exists());
+    }
+
+    fn pad_input() -> InputTelemetry {
+        InputTelemetry {
+            active_family: InputFamily::PlayStation,
+            mode: "auto",
+            prompt_profile: "auto",
+            pads: vec![InputPad { family: InputFamily::PlayStation, name: "DualSense Wireless Controller".into() }],
+            sdl_types: SdlTypes::Ok,
+        }
+    }
+
+    #[test]
+    fn input_state_is_written_before_the_first_frame() {
+        let ring = TelemetryRing::<16>::new();
+        let (_tx, rx) = ring.split().unwrap();
+        let dir = temp_dir("input-first");
+        let mut e = Emitter::with_ring(dir.clone(), rx, &ring, Instant::now()).with_input(|| Some(pad_input()));
+        let f = e.flush(&calm());
+        assert_eq!(f, Flushed { samples: 0, telemetry_written: true, stall_written: false });
+        let json = std::fs::read_to_string(dir.join("telemetry.v1.json")).unwrap();
+        assert!(json.contains(r#""frames":0,"#) && json.contains(r#""last":null,"#), "{json}");
+        assert!(json.contains(r#""input":{"active_family":"playstation","#), "{json}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_period_with_no_frame_keeps_the_frames_and_updates_the_input() {
+        let ring = TelemetryRing::<16>::new();
+        let (mut tx, rx) = ring.split().unwrap();
+        let dir = temp_dir("input-idle");
+        static FAMILY: AtomicU32 = AtomicU32::new(0);
+        let read = || {
+            let mut s = pad_input();
+            if FAMILY.load(Relaxed) == 1 {
+                s.active_family = InputFamily::Xbox;
+            }
+            Some(s)
+        };
+        let mut e = Emitter::with_ring(dir.clone(), rx, &ring, Instant::now()).with_input(read);
+        for k in 1..=3 {
+            tx.push(timed(k, 16_667));
+        }
+        assert!(e.flush(&calm()).telemetry_written);
+        // No frame came in (a loading screen); the player picked up the Xbox pad.
+        FAMILY.store(1, Relaxed);
+        let f = e.flush(&calm());
+        assert_eq!(f, Flushed { samples: 0, telemetry_written: true, stall_written: false });
+        let json = std::fs::read_to_string(dir.join("telemetry.v1.json")).unwrap();
+        // The frames are those of the window, not a reset: the Deck's graph does not drop out.
+        assert!(json.contains(r#""frames":3,"#) && json.contains(r#""last":{"frame":3,"#), "{json}");
+        assert!(json.contains(r#""input":{"active_family":"xbox","#), "{json}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_input_cell_holds_the_newest_state() {
+        let cell = InputCell::new();
+        assert_eq!(cell.read(), None);
+        assert!(cell.publish(pad_input()));
+        assert_eq!(cell.read(), Some(pad_input()));
+        let mut xbox = pad_input();
+        xbox.active_family = InputFamily::Xbox;
+        // Held by the reader: the poll thread does not wait, and says so.
+        {
+            let _held = cell.0.lock().unwrap();
+            assert!(!cell.publish(xbox.clone()));
+        }
+        assert!(cell.publish(xbox.clone()));
+        assert_eq!(cell.read(), Some(xbox));
     }
 
     #[test]

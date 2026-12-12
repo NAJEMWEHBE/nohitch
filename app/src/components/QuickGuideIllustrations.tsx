@@ -600,6 +600,110 @@ function ModesSchematic() {
   );
 }
 
+function ControlsSchematic() {
+  return (
+    <>
+      <FrameChrome code="INPUT & PROMPT MATRIX" statusText="AUTO · F1 PEEK" statusColor="#2BD67B" />
+
+      {/* Bay 1: PlayStation (PS5) */}
+      <g>
+        <rect x="20" y="48" width="116" height="96" fill="#16181A" stroke="#2C3035" strokeWidth="1.2" />
+        <rect x="20" y="48" width="116" height="20" fill="#111315" />
+        <text x="28" y="61" fill="#3D8BFF" fontSize="9" fontWeight="700" letterSpacing="0.8" fontFamily="var(--kd-font-body)">
+          PS5 / PLAYSTATION
+        </text>
+        {/* Crisp PlayStation geometric glyphs: Triangle, Square, Circle, Cross */}
+        <g transform="translate(78, 104)" fill="none" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+          {/* Triangle (top) */}
+          <polygon points="0,-24 -7,-12 7,-12" stroke="#2BD67B" />
+          {/* Cross (bottom) */}
+          <line x1="-6" y1="12" x2="6" y2="24" stroke="#3D8BFF" />
+          <line x1="6" y1="12" x2="-6" y2="24" stroke="#3D8BFF" />
+          {/* Square (left) */}
+          <rect x="-28" y="-6" width="12" height="12" stroke="#D978B6" />
+          {/* Circle (right) */}
+          <circle cx="22" cy="0" r="6" stroke="#FF5E57" />
+        </g>
+      </g>
+
+      {/* Bay 2: Xbox */}
+      <g>
+        <rect x="152" y="48" width="116" height="96" fill="#16181A" stroke="#2C3035" strokeWidth="1.2" />
+        <rect x="152" y="48" width="116" height="20" fill="#111315" />
+        <text x="160" y="61" fill="#2BD67B" fontSize="9" fontWeight="700" letterSpacing="0.8" fontFamily="var(--kd-font-body)">
+          XBOX PAD
+        </text>
+        {/* Xbox A / B / X / Y diamond */}
+        <g transform="translate(210, 104)" fontFamily="var(--kd-font-body)" fontSize="9" fontWeight="800" textAnchor="middle">
+          <circle cx="0" cy="-18" r="9" fill="#0B0C0D" stroke="#FF9E1B" strokeWidth="1.4" />
+          <text x="0" y="-15" fill="#FF9E1B">Y</text>
+          <circle cx="0" cy="18" r="9" fill="#0B0C0D" stroke="#2BD67B" strokeWidth="1.4" />
+          <text x="0" y="21" fill="#2BD67B">A</text>
+          <circle cx="-22" cy="0" r="9" fill="#0B0C0D" stroke="#3D8BFF" strokeWidth="1.4" />
+          <text x="-22" y="3" fill="#3D8BFF">X</text>
+          <circle cx="22" cy="0" r="9" fill="#0B0C0D" stroke="#FF3B30" strokeWidth="1.4" />
+          <text x="22" y="3" fill="#FF3B30">B</text>
+        </g>
+      </g>
+
+      {/* Bay 3: PC Keyboard & Mouse */}
+      <g>
+        <rect x="284" y="48" width="116" height="96" fill="#16181A" stroke="#2C3035" strokeWidth="1.2" />
+        <rect x="284" y="48" width="116" height="20" fill="#111315" />
+        <text x="292" y="61" fill="#FF9E1B" fontSize="9" fontWeight="700" letterSpacing="0.8" fontFamily="var(--kd-font-body)">
+          PC KB + MOUSE
+        </text>
+        {/* WASD keycap cluster */}
+        <g fontFamily="var(--kd-font-body)" fontSize="8.5" fontWeight="700" textAnchor="middle">
+          <rect x="315" y="80" width="18" height="18" fill="#0B0C0D" stroke="#FF9E1B" strokeWidth="1.2" />
+          <text x="324" y="92" fill="#E8EAEC">W</text>
+          <rect x="294" y="102" width="18" height="18" fill="#0B0C0D" stroke="#2C3035" strokeWidth="1.2" />
+          <text x="303" y="114" fill="#E8EAEC">A</text>
+          <rect x="315" y="102" width="18" height="18" fill="#0B0C0D" stroke="#2C3035" strokeWidth="1.2" />
+          <text x="324" y="114" fill="#E8EAEC">S</text>
+          <rect x="336" y="102" width="18" height="18" fill="#0B0C0D" stroke="#2C3035" strokeWidth="1.2" />
+          <text x="345" y="114" fill="#E8EAEC">D</text>
+        </g>
+        {/* Compact mouse silhouette */}
+        <g transform="translate(364, 80)">
+          <rect x="0" y="0" width="24" height="40" rx="10" fill="#0B0C0D" stroke="#9AA0A6" strokeWidth="1.2" />
+          <line x1="12" y1="0" x2="12" y2="16" stroke="#2C3035" strokeWidth="1" />
+          <line x1="0" y1="16" x2="24" y2="16" stroke="#2C3035" strokeWidth="1" />
+          <rect x="10.5" y="5" width="3" height="6" rx="1" fill="#FF9E1B" />
+        </g>
+      </g>
+
+      {/* Animated amber auto-detect selector stepping across PS5 -> Xbox -> PC */}
+      <g className="qg-anim-controls-rail">
+        <rect x="18" y="46" width="120" height="100" fill="none" stroke="#FF9E1B" strokeWidth="1.8" />
+        <polygon points="18,46 30,46 18,58" fill="#FF9E1B" />
+        <polygon points="138,146 126,146 138,134" fill="#FF9E1B" />
+      </g>
+
+      {/* Bottom F1 Peek + Live Tester telemetry bar */}
+      <g transform="translate(20, 156)">
+        <rect x="0" y="0" width="380" height="24" fill="#16181A" stroke="#2C3035" strokeWidth="1" />
+        <rect x="8" y="5" width="26" height="14" fill="#0B0C0D" stroke="#FF9E1B" strokeWidth="1.2" />
+        <text x="21" y="15" textAnchor="middle" fill="#FF9E1B" fontSize="8.5" fontWeight="800" fontFamily="var(--kd-font-body)">
+          F1
+        </text>
+        <text x="42" y="15" fill="#E8EAEC" fontSize="9" fontWeight="700" letterSpacing="0.5" fontFamily="var(--kd-font-body)">
+          IN-GAME PEEK
+        </text>
+        <line x1="138" y1="5" x2="138" y2="19" stroke="#2C3035" strokeWidth="1" />
+        <circle cx="152" cy="12" r="4" fill="#2BD67B" className="qg-anim-lamp" />
+        <text x="163" y="15" fill="#9AA0A6" fontSize="9" fontWeight="700" letterSpacing="0.5" fontFamily="var(--kd-font-body)">
+          LIVE BUTTON TESTER IN CONTROLS TAB
+        </text>
+      </g>
+
+      <text x="20" y="205" fill="#9AA0A6" fontSize="9.5" fontWeight="600" fontFamily="var(--kd-font-body)">
+        AUTO DETECTS LAST DEVICE · LOCK PS5 / XBOX / PC ANYTIME
+      </text>
+    </>
+  );
+}
+
 export function QuickGuideIllustration({
   stepId,
   paused,
@@ -639,6 +743,7 @@ export function QuickGuideIllustration({
         {stepId === 'title' && <TitleSchematic titlePicked={titlePicked} />}
         {stepId === 'preflight' && <PreflightSchematic verdict={preflightVerdict} />}
         {stepId === 'modes' && <ModesSchematic />}
+        {stepId === 'controls' && <ControlsSchematic />}
       </svg>
     </div>
   );

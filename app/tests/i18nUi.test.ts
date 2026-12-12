@@ -3,7 +3,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
-import { ControlsList } from '../src/components/ControlsList';
+import { ControlsTab } from '../src/components/ControlsTab';
+import { DeviceBadge } from '../src/components/DeviceBadge';
+import { createDefaultKeymapViewState } from '../src/contracts/controls';
+import { describeDeviceBadge } from '../src/contracts/inputDevice';
 import { OverlaySection } from '../src/components/OverlaySection';
 import { PrewarmControl } from '../src/components/PrewarmControl';
 import { ProfilesPanel } from '../src/components/ProfilesPanel';
@@ -164,16 +167,45 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
     expect(oscilloscopeSrc).toContain("ctx.direction = 'ltr'");
   });
 
-  it('renders ControlsList with localized Arabic labels, mouse keys, and logical RTL spacing', () => {
+  it('renders ControlsTab and DeviceBadge with localized Arabic labels, mouse keys, and logical RTL spacing', () => {
     const html = renderToStaticMarkup(
-      createElement(I18nProvider, { initialLocale: 'ar', storage: null }, createElement(ControlsList))
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(ControlsTab, {
+          keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'pc' },
+          onSelectPromptProfile: () => {},
+        })
+      )
     );
-    expect(html).toContain('أزرار التحكم');
-    expect(html).toContain('عرض كل المفاتيح');
-    expect(html).toContain('الزناد الأيمن (إطلاق النار)');
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain('دليل التحكم وملف الأيقونات');
+    expect(html).toContain('إطلاق / هجوم (الزناد الأيمن)');
     expect(html).toContain('النقر الأيسر');
-    expect(html).toContain('margin-inline-end:8px');
     expect(html).not.toContain('margin-right:');
+
+    const badgeHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(DeviceBadge, {
+          badge: describeDeviceBadge(
+            {},
+            (key, params) => {
+              const template = LOCALE_DICTIONARIES.ar[key];
+              return params
+                ? template.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_, k) => String(params[k] ?? ''))
+                : template;
+            }
+          ),
+          onOpenControls: () => {},
+        })
+      )
+    );
+    expect(badgeHtml).toContain('جهاز الإدخال');
+    expect(badgeHtml).toContain('جارٍ البحث عن الأجهزة…');
+    expect(badgeHtml).toContain('margin-inline-end:8px');
+    expect(badgeHtml).not.toContain('margin-right:');
   });
 
   it('renders OverlaySection, PrewarmControl, and QuickGuidePanel in Arabic with bidi isolation and RTL hooks', () => {
@@ -244,6 +276,7 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
           onRunPreflight: async () => null,
           onOpenPreflightTab: () => {},
           onOpenAllSettingsTab: () => {},
+          onOpenControlsTab: () => {},
           onOpenCompactPlay: () => {},
           onOpenPitWall: () => {},
         })
@@ -301,12 +334,64 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
           onRunPreflight: async () => null,
           onOpenPreflightTab: () => {},
           onOpenAllSettingsTab: () => {},
+          onOpenControlsTab: () => {},
           onOpenCompactPlay: () => {},
           onOpenPitWall: () => {},
         })
       )
     );
     expect(guideGpuHtml).toContain('kd-arrow-dir');
+
+    const guideControlsHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(QuickGuidePanel, {
+          variant: 'page',
+          initialStep: 5,
+          isLiveDesktop: false,
+          paused: false,
+          hostProbe: null,
+          currentSettings: { profile: { ...STOCK_PROFILES[1] }, overrides: {} },
+          touchedSettings: [],
+          hardwareTier: 'nvidia-rtx',
+          titleExe: '',
+          preflightVerdict: 'READY',
+          preflightChecks: [],
+          onRunProbe: async () => null,
+          onApplyAutoDetect: () => {},
+          onPickTitle: async () => null,
+          onRunPreflight: async () => null,
+          onOpenPreflightTab: () => {},
+          onOpenAllSettingsTab: () => {},
+          onOpenControlsTab: () => {},
+          onOpenCompactPlay: () => {},
+          onOpenPitWall: () => {},
+        })
+      )
+    );
+    expect(guideControlsHtml).toContain(LOCALE_DICTIONARIES.ar['quickGuide.controls.cta']);
+    expect(guideControlsHtml).toContain(LOCALE_DICTIONARIES.ar['quickGuide.controls.badge']);
+
+    for (const meta of SUPPORTED_LOCALES) {
+      const tabHtml = renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { initialLocale: meta.code, storage: null },
+          createElement(ControlsTab, {
+            keymapState: { ...createDefaultKeymapViewState(), promptProfile: 'playstation' },
+            onSelectPromptProfile: () => {},
+          })
+        )
+      );
+      expect(tabHtml, `${meta.code} ControlsTab dir`).toContain(`dir="${meta.dir}"`);
+      expect(tabHtml, `${meta.code} ControlsTab title`).toContain(
+        LOCALE_DICTIONARIES[meta.code]['controls.title'].replace(/&/g, '&amp;')
+      );
+      if (meta.code !== 'en') {
+        expect(tabHtml, `${meta.code} leaked English Cross`).not.toContain('<span class="kd-controls-ps-name">Cross</span>');
+      }
+    }
   });
 
   it('defines locale font stacks in tokens.css and RTL/overflow rules in deck.css', () => {
