@@ -556,15 +556,41 @@ pub(crate) enum TailPriority {
     Lowest,
 }
 
-/// Active Background Tail policy: whether tail pops are allowed, max concurrent general
-/// tail workers, max concurrent `TAIL_WARM_GFX` hydration workers (capped at 6 pre-world
-/// on the menu), and the OS thread priority for popped tail work.
+/// Active Background Tail policy: whether tail pops are allowed, whether unplayed `TAIL`
+/// pops are allowed, max concurrent general tail workers, max concurrent `TAIL_WARM_GFX`
+/// hydration workers (capped at 6 pre-world on the menu), and the OS thread priority for
+/// popped tail work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TailPolicy {
     pub allow: bool,
+    pub allow_unplayed: bool,
     pub max_workers: usize,
     pub max_warm_gfx_workers: usize,
     pub priority: TailPriority,
+}
+
+/// Parses `LARP_INWORLD_TAIL_PAUSE`: strictly opt-in (`"1"`, `"true"`, `"on"`, trimmed,
+/// case-insensitive -> `true`; unset, empty, `"0"`, or any other value -> `false`).
+pub(crate) fn parse_inworld_tail_pause(value: Option<&str>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+}
+
+/// Whether `LARP_INWORLD_TAIL_PAUSE` is enabled for this process (strictly default OFF).
+pub(crate) fn inworld_tail_pause() -> bool {
+    static PAUSE: OnceLock<bool> = OnceLock::new();
+    *PAUSE.get_or_init(|| {
+        let on = parse_inworld_tail_pause(std::env::var("LARP_INWORLD_TAIL_PAUSE").ok().as_deref());
+        if on {
+            tracing::info!(
+                "host pipeline workers: LARP_INWORLD_TAIL_PAUSE=1 enabled (unplayed Background Tail paused during in-world gameplay)"
+            );
+        }
+        on
+    })
 }
 
 /// Pure policy deciding Background Tail concurrency and priority:
@@ -583,7 +609,9 @@ pub(crate) struct TailPolicy {
 ///   `inworld_tail_floor(free_cores, max_workers)` (`2..=4`) worker floor at
 ///   `TailPriority::BelowNormal` even when steady gameplay frame time exceeds 115% of
 ///   the frame-rate target (e.g. 20–25 fps / 40–50 ms frames) so the tail never stalls
-///   indefinitely while free cores sit idle.
+///   indefinitely while free cores sit idle. When `inworld_pause` (`LARP_INWORLD_TAIL_PAUSE=1`)
+///   is enabled, sets `allow_unplayed = false` so only warm Played hydration (`TAIL_WARM`,
+///   `TAIL_WARM_GFX`) runs alongside live `REQUESTED` and `QUEUED` work during gameplay.
 /// - During smooth animated menus (`!in_world`): caps general tail at `TAIL_MAX_WORKERS`
 ///   (2) and `TAIL_WARM_GFX` at `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) at
 ///   `TailPriority::Lowest`, pausing on frame spikes (`> 115%` of target).
@@ -600,9 +628,11 @@ pub(crate) fn tail_policy(
     target_frame_us: u32,
     avail_commit_bytes: u64,
     reserve_bytes: u64,
+    inworld_pause: bool,
 ) -> TailPolicy {
     let paused = TailPolicy {
         allow: false,
+        allow_unplayed: false,
         max_workers: 0,
         max_warm_gfx_workers: 0,
         priority: TailPriority::Lowest,
@@ -619,6 +649,7 @@ pub(crate) fn tail_policy(
             };
             return TailPolicy {
                 allow: true,
+                allow_unplayed: true,
                 max_workers,
                 max_warm_gfx_workers: max_warm_gfx,
                 priority: TailPriority::Normal,
@@ -636,6 +667,7 @@ pub(crate) fn tail_policy(
         let floor = inworld_tail_floor(free_cores, max_workers);
         return TailPolicy {
             allow: floor > 0,
+            allow_unplayed: !inworld_pause,
             max_workers: floor,
             max_warm_gfx_workers: floor,
             priority: TailPriority::BelowNormal,
@@ -652,6 +684,7 @@ pub(crate) fn tail_policy(
     let warm_gfx_cap = TAIL_WARM_GFX_MENU_MAX_WORKERS.min(max_workers);
     TailPolicy {
         allow: cap > 0,
+        allow_unplayed: true,
         max_workers: cap,
         max_warm_gfx_workers: warm_gfx_cap,
         priority: TailPriority::Lowest,
@@ -681,6 +714,7 @@ fn current_tail_policy() -> TailPolicy {
         TARGET_FRAME_TIME_US.load(Ordering::Relaxed),
         avail,
         commit_reserve_bytes(),
+        inworld_tail_pause(),
     )
 }
 
@@ -2311,12 +2345,17 @@ impl Queue {
     }
 
     /// Pops the highest-priority pending pipeline with independent gates for general tail
-    /// (`allow_tail`) and `TAIL_WARM_GFX` (`allow_warm_gfx`), preserving strict tier order:
-    /// Requested -> Essential -> warm Played compute -> warm Played graphics -> unplayed
-    /// compute -> unplayed graphics. When `tail_warm_gfx` is non-empty and `allow_warm_gfx`
-    /// is false (menu 6-worker cap reached), holds extra workers rather than jumping ahead
-    /// into unplayed tail.
-    fn pop_with_tail_limits(&mut self, allow_tail: bool, allow_warm_gfx: bool) -> Option<(Arc<Pending>, TailPop)> {
+    /// (`allow_tail`), `TAIL_WARM_GFX` (`allow_warm_gfx`), and unplayed tail (`allow_unplayed`),
+    /// preserving strict tier order: Requested -> Essential -> warm Played compute -> warm
+    /// Played graphics -> unplayed compute -> unplayed graphics. When `tail_warm_gfx` is
+    /// non-empty and `allow_warm_gfx` is false (menu 6-worker cap reached), holds extra
+    /// workers rather than jumping ahead into unplayed tail.
+    fn pop_with_tail_limits(
+        &mut self,
+        allow_tail: bool,
+        allow_warm_gfx: bool,
+        allow_unplayed: bool,
+    ) -> Option<(Arc<Pending>, TailPop)> {
         if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
         {
@@ -2347,7 +2386,7 @@ impl Queue {
                 }
                 return None;
             }
-            if allow_tail {
+            if allow_tail && allow_unplayed {
                 if let Some(p) = std::iter::from_fn(|| self.tail_compute.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == TAIL)
                 {
@@ -2368,7 +2407,7 @@ impl Queue {
     /// Convenience wrapper for tests that gate all tail tiers together.
     #[cfg(test)]
     fn pop_with_tail(&mut self, allow_tail: bool) -> Option<(Arc<Pending>, bool)> {
-        self.pop_with_tail_limits(allow_tail, allow_tail)
+        self.pop_with_tail_limits(allow_tail, allow_tail, true)
             .map(|(p, kind)| (p, kind != TailPop::NonTail))
     }
 
@@ -2532,7 +2571,7 @@ fn pop_work_with_tail<'b>(
         let allow_warm_gfx = policy.allow
             && gb < policy.max_warm_gfx_workers
             && total_tail < policy.max_workers.max(policy.max_warm_gfx_workers);
-        if let Some((p, pop)) = held.pop_with_tail_limits(allow_tail, allow_warm_gfx) {
+        if let Some((p, pop)) = held.pop_with_tail_limits(allow_tail, allow_warm_gfx, policy.allow_unplayed) {
             let guard = match pop {
                 TailPop::NonTail => None,
                 TailPop::Tail => {
@@ -2546,7 +2585,7 @@ fn pop_work_with_tail<'b>(
             };
             return (p, guard, policy.priority);
         }
-        if (!allow_tail || !allow_warm_gfx) && held.has_tail_work() {
+        if (!allow_tail || !allow_warm_gfx || !policy.allow_unplayed) && held.has_tail_work() {
             held = available.wait_timeout(held, TAIL_RECHECK).unwrap_or_else(|e| e.into_inner()).0;
         } else {
             held = available.wait(held).unwrap_or_else(|e| e.into_inner());
@@ -3510,67 +3549,71 @@ mod tests {
         let reserve = 4 * GIB;
         // Startup menu hold / pre-first-frame (pre-world): general tail ramps to 16, while
         // TAIL_WARM_GFX is capped at TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
-        let hold_p = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve);
+        let hold_p = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
         assert_eq!(
             hold_p,
             TailPolicy {
                 allow: true,
+                allow_unplayed: true,
                 max_workers: 16,
                 max_warm_gfx_workers: TAIL_WARM_GFX_MENU_MAX_WORKERS,
                 priority: TailPriority::Normal,
             }
         );
         // Occluded window while already in-world: full speed for both.
-        let occ_p = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve);
+        let occ_p = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false);
         assert_eq!(
             occ_p,
             TailPolicy {
                 allow: true,
+                allow_unplayed: true,
                 max_workers: 16,
                 max_warm_gfx_workers: 16,
                 priority: TailPriority::Normal,
             }
         );
         // Still respects reserve + 1 slot floor.
-        let oom_menu = tail_policy(true, false, false, 0, 16, 8, 0, 0, 16_667, reserve, reserve);
+        let oom_menu = tail_policy(true, false, false, 0, 16, 8, 0, 0, 16_667, reserve, reserve, false);
         assert!(!oom_menu.allow);
 
         // Any active title thread waiting on a missed pipeline (in_wait > 0) -> paused immediately,
         // even if bulk_building/occluded were set, so live REQUESTED work gets 100% of resources.
-        let wait_p = tail_policy(false, false, true, 1, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve);
+        let wait_p = tail_policy(false, false, true, 1, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
         assert!(!wait_p.allow);
 
         // Smooth animated menu (pre-world): general tail capped at 2, TAIL_WARM_GFX capped at 6.
-        let menu_p = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve);
+        let menu_p = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false);
         assert_eq!(
             menu_p,
             TailPolicy {
                 allow: true,
+                allow_unplayed: true,
                 max_workers: TAIL_MAX_WORKERS,
                 max_warm_gfx_workers: TAIL_WARM_GFX_MENU_MAX_WORKERS,
                 priority: TailPriority::Lowest,
             }
         );
         // Pre-world menu frame-time spike (> 115% of 16,667 us) -> auto-paused.
-        let menu_spike = tail_policy(false, false, false, 0, 16, 8, 22_000, 5_000, 16_667, 10 * GIB, reserve);
+        let menu_spike = tail_policy(false, false, false, 0, 16, 8, 22_000, 5_000, 16_667, 10 * GIB, reserve, false);
         assert!(!menu_spike.allow);
 
         // Active in-world gameplay with 0 reported free cores -> 2-worker guaranteed floor at BelowNormal.
-        let play_p = tail_policy(false, false, true, 0, 16, 0, 16_000, 8_000, 16_667, 10 * GIB, reserve);
+        let play_p = tail_policy(false, false, true, 0, 16, 0, 16_000, 8_000, 16_667, 10 * GIB, reserve, false);
         assert_eq!(
             play_p,
             TailPolicy {
                 allow: true,
+                allow_unplayed: true,
                 max_workers: TAIL_FLOOR_MIN_WORKERS,
                 max_warm_gfx_workers: TAIL_FLOOR_MIN_WORKERS,
                 priority: TailPriority::BelowNormal,
             }
         );
         // In-progress 300 ms gameplay hitch (no present for 300 ms after frames started) -> auto-paused, NEVER ramped!
-        let hitch_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 300_000, 16_667, 10 * GIB, reserve);
+        let hitch_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 300_000, 16_667, 10 * GIB, reserve, false);
         assert!(!hitch_p.allow && hitch_p.priority != TailPriority::Normal);
         // Tight commit (< reserve + 2 GiB) -> auto-paused.
-        let tight_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 8_000, 16_667, 5 * GIB, reserve);
+        let tight_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 8_000, 16_667, 5 * GIB, reserve, false);
         assert!(!tight_p.allow);
     }
 
@@ -3599,11 +3642,12 @@ mod tests {
 
         // Steady 20 fps (50 ms frames) in-world with 8 free cores -> guaranteed 4-worker
         // BelowNormal floor keeps running instead of pausing forever at >115% of 16.7 ms.
-        let floor_50ms = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve);
+        let floor_50ms = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
         assert_eq!(
             floor_50ms,
             TailPolicy {
                 allow: true,
+                allow_unplayed: true,
                 max_workers: 4,
                 max_warm_gfx_workers: 4,
                 priority: TailPriority::BelowNormal,
@@ -3611,20 +3655,23 @@ mod tests {
         );
 
         // Steady 20 fps (50 ms frames) with 6 free cores -> 3 workers; with 0 free cores -> 2 workers.
-        let floor_6 = tail_policy(false, false, true, 0, 18, 6, 50_000, 20_000, 16_667, 10 * GIB, reserve);
+        let floor_6 = tail_policy(false, false, true, 0, 18, 6, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
         assert_eq!(floor_6.max_workers, 3);
         assert_eq!(floor_6.priority, TailPriority::BelowNormal);
-        let floor_0 = tail_policy(false, false, true, 0, 18, 0, 50_000, 20_000, 16_667, 10 * GIB, reserve);
+        let floor_0 = tail_policy(false, false, true, 0, 18, 0, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
         assert_eq!(floor_0.max_workers, 2);
         assert_eq!(floor_0.priority, TailPriority::BelowNormal);
 
         // Safety guards still pause the floor immediately:
         // 1. Active in-progress freeze (>= 250 ms without a present).
-        assert!(!tail_policy(false, false, true, 0, 18, 8, 50_000, 250_000, 16_667, 10 * GIB, reserve).allow);
+        assert!(!tail_policy(false, false, true, 0, 18, 8, 50_000, 250_000, 16_667, 10 * GIB, reserve, false).allow);
         // 2. Active PipelineWait on any title thread.
-        assert!(!tail_policy(false, false, true, 1, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve).allow);
+        assert!(!tail_policy(false, false, true, 1, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false).allow);
         // 3. Tight commit headroom (< reserve + 2 GiB).
-        assert!(!tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, reserve + 2 * GIB - 1, reserve).allow);
+        assert!(
+            !tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, reserve + 2 * GIB - 1, reserve, false)
+                .allow
+        );
 
         // Warm menu unlock invariant is untouched: warm Played pipelines never count as essential,
         // so essential_queued remains 0 and hold_empty_duration stays HOLD_EMPTY_WARM (500 ms).
@@ -3717,7 +3764,7 @@ mod tests {
                     s.spawn(|| {
                         barrier.wait();
                         let policy =
-                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0);
+                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0, false);
                         let (_p, guard, prio) = pop_work_with_tail(&q, &cv, &busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::BelowNormal);
                         assert!(guard.is_some());
@@ -3760,7 +3807,7 @@ mod tests {
                         // Menu hold (bulk_building = true, in_world = false, 12 workers):
                         // TAIL_WARM_GFX must never exceed TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
                         let policy =
-                            || tail_policy(true, false, false, 0, THREADS, 8, 16_000, 0, 16_667, u64::MAX, 0);
+                            || tail_policy(true, false, false, 0, THREADS, 8, 16_000, 0, 16_667, u64::MAX, 0, false);
                         let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::Normal);
@@ -3808,7 +3855,7 @@ mod tests {
                     s.spawn(|| {
                         barrier.wait();
                         let policy =
-                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0);
+                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0, false);
                         let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::BelowNormal);
@@ -3854,7 +3901,7 @@ mod tests {
                     s.spawn(|| {
                         barrier.wait();
                         let policy =
-                            || tail_policy(false, false, true, 0, THREADS, 8, 50_000, 20_000, 16_667, u64::MAX, 0);
+                            || tail_policy(false, false, true, 0, THREADS, 8, 50_000, 20_000, 16_667, u64::MAX, 0, false);
                         let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::BelowNormal);
@@ -4181,5 +4228,201 @@ mod tests {
         });
         drop(first);
         assert_eq!(gate.busy(), 0);
+    }
+
+    #[test]
+    fn parse_inworld_tail_pause_accepts_only_on_values() {
+        for off in [None, Some(""), Some("   "), Some("0"), Some("false"), Some("off"), Some("yes"), Some("2"), Some("junk")] {
+            assert!(!parse_inworld_tail_pause(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some(" True "), Some("on"), Some("ON"), Some(" On\t")] {
+            assert!(parse_inworld_tail_pause(on), "expected true for {on:?}");
+        }
+    }
+
+    #[test]
+    fn tail_policy_inworld_pause_blocks_unplayed_only() {
+        let reserve = 2 * GIB;
+        let off = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
+        let on = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, true);
+        assert_eq!(
+            off,
+            TailPolicy {
+                allow: true,
+                allow_unplayed: true,
+                max_workers: 4,
+                max_warm_gfx_workers: 4,
+                priority: TailPriority::BelowNormal,
+            }
+        );
+        assert_eq!(
+            on,
+            TailPolicy {
+                allow: true,
+                allow_unplayed: false,
+                max_workers: 4,
+                max_warm_gfx_workers: 4,
+                priority: TailPriority::BelowNormal,
+            }
+        );
+    }
+
+    #[test]
+    fn tail_policy_inworld_pause_never_touches_menu_loading_or_occluded() {
+        let reserve = 2 * GIB;
+        // Startup menu hold (pre-world bulk build).
+        let menu_hold_off = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
+        let menu_hold_on = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true);
+        assert_eq!(menu_hold_on, menu_hold_off);
+        assert!(menu_hold_on.allow && menu_hold_on.allow_unplayed);
+
+        // World-load phase build while in-world.
+        let loading_off = tail_policy(true, false, true, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
+        let loading_on = tail_policy(true, false, true, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true);
+        assert_eq!(loading_on, loading_off);
+        assert!(loading_on.allow && loading_on.allow_unplayed);
+
+        // Occluded or pre-first-frame window (in-world and pre-world).
+        let occ_in_off = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false);
+        let occ_in_on = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true);
+        assert_eq!(occ_in_on, occ_in_off);
+        assert!(occ_in_on.allow && occ_in_on.allow_unplayed);
+
+        let pre_frame_off = tail_policy(false, true, false, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false);
+        let pre_frame_on = tail_policy(false, true, false, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true);
+        assert_eq!(pre_frame_on, pre_frame_off);
+        assert!(pre_frame_on.allow && pre_frame_on.allow_unplayed);
+
+        // Smooth animated menu (!in_world).
+        let menu_off = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false);
+        let menu_on = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, true);
+        assert_eq!(menu_on, menu_off);
+        assert!(menu_on.allow && menu_on.allow_unplayed);
+    }
+
+    #[test]
+    fn tail_policy_inworld_pause_still_yields_to_live_waits() {
+        let reserve = 2 * GIB;
+        let during_wait = tail_policy(false, false, true, 1, 18, 8, 16_000, 5_000, 16_667, 10 * GIB, reserve, true);
+        assert!(!during_wait.allow && !during_wait.allow_unplayed);
+        assert_eq!(during_wait.max_workers, 0);
+        assert_eq!(during_wait.max_warm_gfx_workers, 0);
+
+        let during_hitch = tail_policy(false, false, true, 0, 18, 8, 16_000, 250_000, 16_667, 10 * GIB, reserve, true);
+        assert!(!during_hitch.allow && !during_hitch.allow_unplayed);
+
+        let tight_commit =
+            tail_policy(false, false, true, 0, 18, 8, 16_000, 5_000, 16_667, reserve + 2 * GIB - 1, reserve, true);
+        assert!(!tight_commit.allow && !tight_commit.allow_unplayed);
+    }
+
+    #[test]
+    fn pop_with_unplayed_paused_serves_requested_essential_and_played_only() {
+        let cs = super::super::shader("compute", b"inworld-pause-cs");
+        let vs = super::super::shader("vertex", b"inworld-pause-vs");
+
+        let req = Arc::new(Pending::new(vec![vs.clone()], None));
+        let ess = Arc::new(Pending::new(vec![vs.clone()], None));
+        let warm_cs = Arc::new(Pending::new(vec![cs.clone()], None));
+        let warm_gfx = Arc::new(Pending::new(vec![vs.clone()], None));
+        let unplayed_cs = Arc::new(Pending::new(vec![cs], None));
+        let unplayed_gfx = Arc::new(Pending::new(vec![vs], None));
+
+        let mut q = Queue::new();
+        q.push(&unplayed_gfx, TAIL);
+        q.push(&unplayed_cs, TAIL);
+        q.push(&warm_gfx, TAIL_WARM_GFX);
+        q.push(&warm_cs, TAIL_WARM);
+        q.push(&ess, QUEUED);
+        q.push(&req, REQUESTED);
+
+        // With allow_unplayed = false: serves Requested -> Essential -> Played compute -> Played graphics,
+        // then returns None while unplayed compute & graphics remain queued.
+        let (p1, k1) = q.pop_with_tail_limits(true, true, false).unwrap();
+        assert!(Arc::ptr_eq(&p1, &req) && k1 == TailPop::NonTail);
+        let (p2, k2) = q.pop_with_tail_limits(true, true, false).unwrap();
+        assert!(Arc::ptr_eq(&p2, &ess) && k2 == TailPop::NonTail);
+        let (p3, k3) = q.pop_with_tail_limits(true, true, false).unwrap();
+        assert!(Arc::ptr_eq(&p3, &warm_cs) && k3 == TailPop::Tail);
+        let (p4, k4) = q.pop_with_tail_limits(true, true, false).unwrap();
+        assert!(Arc::ptr_eq(&p4, &warm_gfx) && k4 == TailPop::WarmGfx);
+        assert!(q.pop_with_tail_limits(true, true, false).is_none());
+        assert!(q.has_tail_work());
+
+        // Once allow_unplayed flips true: unplayed compute then unplayed graphics drain in order.
+        let (p5, k5) = q.pop_with_tail_limits(true, true, true).unwrap();
+        assert!(Arc::ptr_eq(&p5, &unplayed_cs) && k5 == TailPop::Tail);
+        let (p6, k6) = q.pop_with_tail_limits(true, true, true).unwrap();
+        assert!(Arc::ptr_eq(&p6, &unplayed_gfx) && k6 == TailPop::Tail);
+        assert!(q.pop_with_tail_limits(true, true, true).is_none());
+    }
+
+    #[test]
+    fn worker_wakes_when_unplayed_pause_lifts() {
+        let q = Mutex::new(Queue::new());
+        let cv = Condvar::new();
+        let tail_busy = AtomicUsize::new(0);
+        let warm_gfx_busy = AtomicUsize::new(0);
+        let unplayed = Arc::new(Pending::new(Vec::new(), None));
+        q.lock().unwrap().push(&unplayed, TAIL);
+
+        let in_world = AtomicBool::new(true);
+        let saw_paused = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|s| {
+            struct Unblock<'a>(&'a AtomicBool, &'a Condvar);
+            impl Drop for Unblock<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                    self.1.notify_all();
+                }
+            }
+            let _unblock = Unblock(&in_world, &cv);
+
+            s.spawn(|| {
+                let (p, guard, _prio) = pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, || {
+                    let policy = tail_policy(
+                        false,
+                        false,
+                        in_world.load(Ordering::SeqCst),
+                        0,
+                        8,
+                        8,
+                        16_000,
+                        5_000,
+                        16_667,
+                        u64::MAX,
+                        0,
+                        true,
+                    );
+                    if !policy.allow_unplayed {
+                        saw_paused.store(true, Ordering::SeqCst);
+                    }
+                    policy
+                });
+                drop(guard);
+                tx.send(p).unwrap();
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !saw_paused.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "worker never observed paused unplayed policy");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Still paused while in-world: unplayed item must not pop yet.
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(rx.try_recv().is_err(), "unplayed tail popped while in-world pause was active");
+
+            // Lift pause (e.g. gameplay returns to menu) WITHOUT notifying the condvar:
+            // worker must wake via TAIL_RECHECK timeout rather than parking forever.
+            in_world.store(false, Ordering::SeqCst);
+            let got = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker stayed parked indefinitely after unplayed pause lifted");
+            assert!(Arc::ptr_eq(&got, &unplayed));
+        });
+        assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+        assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
     }
 }

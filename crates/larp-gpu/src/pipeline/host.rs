@@ -868,6 +868,10 @@ impl HostPipeline {
                     host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
                 },
             );
+            if outcome(made.is_err(), super::blobs::passed_over()) == Outcome::PassedOver {
+                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                return None;
+            }
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -929,10 +933,13 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
+            let made = mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name);
+            if outcome(made.is_err(), super::blobs::passed_over()) == Outcome::PassedOver {
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                return None;
+            }
+            let pso = match made {
+                Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -1039,7 +1046,7 @@ impl HostPipeline {
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
         let mut made = make(&desc, &name(rect_gs.as_ref()));
-        if made.is_err() && super::blobs::passed_over() {
+        if outcome(made.is_err(), super::blobs::passed_over()) == Outcome::PassedOver {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
@@ -1050,6 +1057,9 @@ impl HostPipeline {
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
             made = make(&desc, &name(None));
+            if outcome(made.is_err(), super::blobs::passed_over()) == Outcome::PassedOver {
+                return None;
+            }
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -1325,6 +1335,26 @@ fn mesh_pipeline(
     }
 }
 
+/// Classification of a host pipeline creation attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Made,
+    PassedOver,
+    Refused,
+}
+
+/// Classifies a host pipeline creation result without treating an intentional
+/// warm-cache pass-over (`super::blobs::passed_over()`) as a driver refusal.
+pub(crate) fn outcome(is_err: bool, passed_over: bool) -> Outcome {
+    if !is_err {
+        Outcome::Made
+    } else if passed_over {
+        Outcome::PassedOver
+    } else {
+        Outcome::Refused
+    }
+}
+
 /// The bytes of shader code (none for an absent stage).
 fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     if code.pShaderBytecode.is_null() {
@@ -1332,4 +1362,18 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass_over_is_not_a_refusal() {
+        assert_eq!(outcome(false, false), Outcome::Made);
+        assert_eq!(outcome(false, true), Outcome::Made);
+        assert_eq!(outcome(true, true), Outcome::PassedOver);
+        assert_eq!(outcome(true, false), Outcome::Refused);
+        assert_ne!(outcome(true, true), Outcome::Refused);
+    }
 }
