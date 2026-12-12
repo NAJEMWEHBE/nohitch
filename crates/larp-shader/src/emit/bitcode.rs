@@ -37,7 +37,6 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
-#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -197,7 +196,6 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
-#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -209,7 +207,6 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
-#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -217,7 +214,6 @@ enum MdDef {
 }
 
 #[derive(Default)]
-#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -774,126 +770,6 @@ impl Module {
             }
         }
         out
-    }
-
-    /// Evaluates argument `arg_index` of the first `dx.op.textureStore.*` call
-    /// for a given 32-lane host wave ballot (`ballot_lo`), console-wave base
-    /// (`wave_base`: 0 for lower half, 32 for upper half), and host lane index.
-    #[cfg(test)]
-    pub(crate) fn eval_texture_store_u32(
-        &self,
-        arg_index: usize,
-        ballot_lo: u32,
-        wave_base: u32,
-        host_lane: u32,
-    ) -> Option<u32> {
-        let store_arg = self.insts.iter().find_map(|inst| {
-            let Op::Call(f, args) = &inst.op else {
-                return None;
-            };
-            if self.funcs[*f as usize].name.starts_with("dx.op.textureStore.") {
-                args.get(arg_index).copied()
-            } else {
-                None
-            }
-        })?;
-        fn eval(
-            m: &Module,
-            v: V,
-            ballot_lo: u32,
-            wave_base: u32,
-            host_lane: u32,
-        ) -> Option<u32> {
-            match v {
-                V::Const(i) => match m.consts[i as usize] {
-                    (ty, Const::Int(x)) => {
-                        if m.types[ty.0 as usize] == TypeDef::Int(1) {
-                            Some((x as u32) & 1)
-                        } else {
-                            Some(x as u32)
-                        }
-                    }
-                    (_, Const::Float(bits)) => Some(bits),
-                    _ => None,
-                },
-                V::Inst(id) => match &m.insts[id as usize].op {
-                    Op::Cast(Cast::Bitcast | Cast::ZExt | Cast::Trunc, x) => {
-                        eval(m, *x, ballot_lo, wave_base, host_lane)
-                    }
-                    Op::Bin(op, a, b) => {
-                        let x = eval(m, *a, ballot_lo, wave_base, host_lane)?;
-                        let y = eval(m, *b, ballot_lo, wave_base, host_lane)?;
-                        Some(match op {
-                            Bin::Add => x.wrapping_add(y),
-                            Bin::Sub => x.wrapping_sub(y),
-                            Bin::Mul => x.wrapping_mul(y),
-                            Bin::And => x & y,
-                            Bin::Or => x | y,
-                            Bin::Xor => x ^ y,
-                            Bin::Shl => x.wrapping_shl(y),
-                            Bin::LShr => x.wrapping_shr(y),
-                            Bin::UDiv if y != 0 => x / y,
-                            Bin::URem if y != 0 => x % y,
-                            _ => return None,
-                        })
-                    }
-                    Op::Cmp(p, a, b) => {
-                        let x = eval(m, *a, ballot_lo, wave_base, host_lane)?;
-                        let y = eval(m, *b, ballot_lo, wave_base, host_lane)?;
-                        let holds = match *p {
-                            pred::EQ => x == y,
-                            pred::NE => x != y,
-                            pred::IUGT => x > y,
-                            pred::IUGE => x >= y,
-                            pred::IULT => x < y,
-                            pred::IULE => x <= y,
-                            _ => return None,
-                        };
-                        Some(u32::from(holds))
-                    }
-                    Op::Select(c, t, f) => {
-                        let cond = eval(m, *c, ballot_lo, wave_base, host_lane)?;
-                        if cond != 0 {
-                            eval(m, *t, ballot_lo, wave_base, host_lane)
-                        } else {
-                            eval(m, *f, ballot_lo, wave_base, host_lane)
-                        }
-                    }
-                    Op::Phi(inc) => {
-                        let mut iter = inc.iter();
-                        let first = eval(m, iter.next()?.0, ballot_lo, wave_base, host_lane)?;
-                        if iter.all(|&(x, _)| eval(m, x, ballot_lo, wave_base, host_lane) == Some(first)) {
-                            Some(first)
-                        } else {
-                            None
-                        }
-                    }
-                    Op::Extract(V::Inst(src), idx) => {
-                        if let Op::Call(f, _) = &m.insts[*src as usize].op
-                            && m.funcs[*f as usize].name == "dx.op.waveActiveBallot"
-                        {
-                            Some(if *idx == 0 { ballot_lo } else { 0 })
-                        } else {
-                            None
-                        }
-                    }
-                    Op::AtomicRmw(..) => Some(wave_base),
-                    Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
-                        "dx.op.waveGetLaneIndex" => Some(host_lane),
-                        "dx.op.waveReadLaneFirst.i32" => {
-                            eval(m, *args.get(1)?, ballot_lo, wave_base, host_lane)
-                        }
-                        "dx.op.unaryBits.i32" if m.int_value(*args.first()?) == Some(31) => {
-                            Some(eval(m, *args.get(1)?, ballot_lo, wave_base, host_lane)?.count_ones())
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            }
-        }
-        eval(self, store_arg, ballot_lo, wave_base, host_lane)
     }
 
     pub fn write(&self) -> Vec<u8> {
