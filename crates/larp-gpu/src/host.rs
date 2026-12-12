@@ -136,287 +136,257 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
-/// Live count of entries in [`RETIRED`], paired with [`SUBMISSION_STATE`] via
-/// `SeqCst` ordering so [`start_submission`] and [`cancel_pending`] can skip
-/// locking `RETIRED` on the fast path without missing a concurrent [`retire`].
-static RETIRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Number of [`PendingSubmit`] tokens currently owned by `Held::Run` entries
-/// waiting in `queue.held` (which another queue's submission may overtake).
-static HELD_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Packed submission counter:
-/// - high 48 bits: host submissions started in [`Host::submit`] (`STARTED`).
-/// - low 16 bits: async `SubmitOp::Execute` submissions reserved at enqueue time
-///   on `larp-submit` that have not yet entered [`Host::submit`] (`PENDING`).
-///
-/// Packing both in one atomic lets [`start_submission`] increment `started`
-/// and decrement `pending` in a single atomic transition, so
-/// [`queued_or_started`] (`started + pending`) never dips or double-counts
-/// across the hand-off to `larp-submit`.
-const PENDING_BITS: u32 = 16;
-const PENDING_MASK: u64 = (1 << PENDING_BITS) - 1;
-const ONE_STARTED: u64 = 1 << PENDING_BITS;
-const ONE_PENDING: u64 = 1;
-static SUBMISSION_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Host submissions started and finished (waited for or landed).
+static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Monotonic lifetime epoch published by [`LIFETIME`] when `LARP_ASYNC_SUBMIT=1`:
+/// - `LIFETIME_ISSUED`: highest sequence number issued to any queued, held, or
+///   started submission.
+/// - `LIFETIME_FINISHED`: highest sequence number `k` such that every sequence
+///   `1..=k` has either finished on the GPU (`FINISHED >= sub`) or completed as
+///   a no-op (empty Execute, empty order, Queue release, or panic before submit).
+///
+/// Invariant (async submit enabled):
+/// 1. `LIFETIME_FINISHED <= LIFETIME_ISSUED`, and both are monotonically
+///    non-decreasing.
+/// 2. Every queued `SubmitOp::Execute`, `Held::Run`, active executing part, or
+///    in-flight GPU submission owns a reference on its `seq <= LIFETIME_ISSUED`
+///    in `LIFETIME.open`.
+/// 3. `LIFETIME_FINISHED == open.keys().next().map_or(issued, |&min| min - 1)`.
+///
+/// When `LARP_ASYNC_SUBMIT` is unset (the default), [`async_lifetime_active`]
+/// is `false`: `LIFETIME` is never locked or updated, and every stamp consumer
+/// reads `(STARTED, FINISHED)` directly, matching `dev/fps`.
+static LIFETIME_ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIFETIME_FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct LifetimeState {
+    issued: u64,
+    /// Open sequence numbers -> live reference count (> 0).
+    open: std::collections::BTreeMap<u64, u32>,
+    /// In-flight host submission number -> sequence number(s) bound to it.
+    bound_to_sub: std::collections::BTreeMap<u64, Vec<u64>>,
+    /// Highest `FINISHED` host submission already drained from `bound_to_sub`.
+    last_finished_sub: u64,
+}
+
+impl LifetimeState {
+    const fn new() -> Self {
+        Self {
+            issued: 0,
+            open: std::collections::BTreeMap::new(),
+            bound_to_sub: std::collections::BTreeMap::new(),
+            last_finished_sub: 0,
+        }
+    }
+
+    fn safe(&self) -> u64 {
+        match self.open.keys().next() {
+            Some(&min_open) => min_open.saturating_sub(1),
+            None => self.issued,
+        }
+    }
+
+    fn allocate_one(&mut self) -> u64 {
+        self.issued += 1;
+        let seq = self.issued;
+        self.open.insert(seq, 1);
+        LIFETIME_ISSUED.store(seq, Ordering::Release);
+        seq
+    }
+
+    fn add_ref(&mut self, seq: u64) {
+        *self.open.entry(seq).or_insert(0) += 1;
+    }
+
+    fn release_ref(&mut self, seq: u64) {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.open.entry(seq) {
+            let count = e.get_mut();
+            if *count <= 1 {
+                e.remove();
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+static LIFETIME: Mutex<LifetimeState> = Mutex::new(LifetimeState::new());
+
+#[cfg(test)]
+/// Test override for [`async_lifetime_active`]:
+/// 0 = follow `late() && async_submit_enabled()`, 1 = force off, 2 = force on.
+static TEST_ASYNC_LIFETIME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether async lifetime sequence tracking is active (`LARP_ASYNC_SUBMIT=1`
+/// with late submissions). Always `false` on the default-off path.
 #[inline]
-fn unpack_started(state: u64) -> u64 {
-    state >> PENDING_BITS
+pub(crate) fn async_lifetime_active() -> bool {
+    #[cfg(test)]
+    {
+        match TEST_ASYNC_LIFETIME.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    late() && crate::queue::async_submit_enabled()
 }
 
-#[inline]
-fn unpack_pending(state: u64) -> u64 {
-    state & PENDING_MASK
-}
-
-/// High-water submission number covering every submission already started
-/// plus every async submission queued on `larp-submit` (`started + pending`).
-/// What is noted or retired at this number is kept alive until every queued
-/// and running submission has finished.
-pub(crate) fn queued_or_started() -> u64 {
-    let s = SUBMISSION_STATE.load(Ordering::Acquire);
-    unpack_started(s).saturating_add(unpack_pending(s))
-}
-
-/// Host submissions started or queued so far, and the number up to which they
-/// have finished: what is noted at the first is read by no list the card may
-/// still run once the second has reached it.
+/// Host submissions started (or queued, when async submit is enabled) so far,
+/// and the number up to which they have finished: what is noted at the first is
+/// read by no list the card may still run once the second has reached it.
 pub(crate) fn submissions() -> (u64, u64) {
-    (queued_or_started(), FINISHED.load(Ordering::Acquire))
+    if !async_lifetime_active() {
+        return (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
+    }
+    let issued = LIFETIME_ISSUED.load(Ordering::Acquire);
+    let finished = LIFETIME_FINISHED.load(Ordering::Acquire);
+    (issued, finished.min(issued))
+}
+
+#[inline]
+fn lifetime_finished() -> u64 {
+    if !async_lifetime_active() {
+        return FINISHED.load(Ordering::Acquire);
+    }
+    LIFETIME_FINISHED.load(Ordering::Acquire)
 }
 
 thread_local! {
-    /// Pending submission tokens owned by the `SubmitOp::Execute` currently
-    /// running on this thread (consumed one by one as [`start_submission`] runs).
-    static ACTIVE_PENDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Sequence number owned by the currently executing async submission part
+    /// on this thread. Consumed by [`start_submission`] (moving the ref into
+    /// `bound_to_sub`) or completed as a no-op by [`ActiveSubmitTicket::drop`]
+    /// if the part returns without submitting (e.g. empty order).
+    static ACTIVE_TICKET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Reservation for queued or held submission(s) that have not yet entered
-/// [`Host::submit`] (either in `larp-submit` or waiting in `queue.held`).
-/// Dropping without consuming releases any unused tokens so `PENDING` never
-/// leaks on panic, empty submission, or queue release.
-pub(crate) struct PendingSubmit {
-    count: u64,
-    held: bool,
+/// Monotonic lifetime ticket for a queued or held async submission (or one
+/// part of a multi-part `SubmitOp::Execute`). Dropping an unconsumed ticket
+/// completes its sequence reference as a no-op so no consumer is ever stranded.
+pub(crate) struct SubmitTicket {
+    seq: Option<u64>,
 }
 
-impl PendingSubmit {
-    /// Reserves `count` pending submissions before enqueuing onto `larp-submit`.
-    pub(crate) fn reserve(count: usize) -> Self {
-        let count = (count as u64).min(PENDING_MASK / 2);
-        if count == 0 {
-            return Self { count: 0, held: false };
-        }
-        let mut cur = SUBMISSION_STATE.load(Ordering::Acquire);
-        loop {
-            let pending = unpack_pending(cur);
-            let add = count.min(PENDING_MASK.saturating_sub(pending));
-            if add == 0 {
-                return Self { count: 0, held: false };
-            }
-            match SUBMISSION_STATE.compare_exchange_weak(
-                cur,
-                cur + add,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Self { count: add, held: false },
-                Err(actual) => cur = actual,
-            }
-        }
+impl SubmitTicket {
+    /// Allocates a new monotonic sequence number before enqueuing onto `larp-submit`.
+    pub(crate) fn reserve() -> Self {
+        let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = state.allocate_one();
+        Self { seq: Some(seq) }
     }
 
-    /// Reserves a single pending submission token owned by a `Held::Run`
-    /// waiting in `queue.held`.
-    pub(crate) fn reserve_held() -> Self {
-        let mut s = Self::reserve(1);
-        if s.count > 0 {
-            HELD_PENDING.fetch_add(s.count, Ordering::AcqRel);
-            s.held = true;
-        }
-        s
+    /// Allocates a ticket only when async lifetime tracking is active; returns
+    /// `None` on the default-off path without locking or modifying counters.
+    pub(crate) fn reserve_if_active() -> Option<Self> {
+        async_lifetime_active().then(Self::reserve)
     }
 
-    /// Splits off one non-held pending token without dipping `PENDING`.
-    pub(crate) fn take_one(&mut self) -> Self {
-        if self.count > 0 {
-            self.count -= 1;
-            if self.held {
-                HELD_PENDING.fetch_sub(1, Ordering::AcqRel);
-            }
-            Self { count: 1, held: false }
+    /// Shares this ticket's sequence number with an additional part (e.g. an
+    /// immediate run or `Held::Run` split from a multi-part `SubmitOp::Execute`).
+    pub(crate) fn clone_part(&self) -> Self {
+        if let Some(seq) = self.seq {
+            let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+            state.add_ref(seq);
+            Self { seq: Some(seq) }
         } else {
-            Self::reserve(1)
+            Self { seq: None }
         }
     }
 
-    /// Transfers one pending token into a `Held::Run` without dipping `PENDING`.
-    pub(crate) fn take_one_held(&mut self) -> Self {
-        if self.count > 0 {
-            self.count -= 1;
-            if !self.held {
-                HELD_PENDING.fetch_add(1, Ordering::AcqRel);
-            }
-            Self { count: 1, held: true }
-        } else {
-            Self::reserve_held()
-        }
-    }
-
-    /// Activates this reservation on the current thread while executing a
-    /// queued or held submission. Each [`start_submission`] call on this
-    /// thread atomically converts one pending token into a started submission.
-    pub(crate) fn activate(mut self) -> ActivePendingSubmit {
-        let count = std::mem::replace(&mut self.count, 0);
-        if self.held && count > 0 {
-            self.held = false;
-            HELD_PENDING.fetch_sub(count, Ordering::AcqRel);
-        }
-        let prev = ACTIVE_PENDING.with(|cell| {
-            let prev = cell.get();
-            cell.set(prev.saturating_add(count));
-            prev
-        });
-        ActivePendingSubmit { prev, added: count }
+    /// Moves this ticket's reference into the calling thread's active slot
+    /// while executing the submission, keeping `seq` open without dipping until
+    /// [`start_submission`] binds it to the GPU submission or the scope drops.
+    pub(crate) fn activate(mut self) -> ActiveSubmitTicket {
+        let seq = self.seq.take();
+        let prev = ACTIVE_TICKET.with(|cell| cell.replace(seq));
+        ActiveSubmitTicket { prev }
     }
 }
 
-impl Drop for PendingSubmit {
+impl Drop for SubmitTicket {
     fn drop(&mut self) {
-        if self.count > 0 {
-            if self.held {
-                HELD_PENDING.fetch_sub(self.count, Ordering::AcqRel);
-                self.held = false;
-            }
-            cancel_pending(self.count);
-            self.count = 0;
+        if let Some(seq) = self.seq.take() {
+            cancel_lifetime_seq(seq);
         }
     }
 }
 
-/// Active thread-local scope for an executing submission's pending tokens.
-pub(crate) struct ActivePendingSubmit {
-    prev: u64,
-    added: u64,
+/// Active thread-local scope for an executing async submission part's ticket.
+pub(crate) struct ActiveSubmitTicket {
+    prev: Option<u64>,
 }
 
-impl Drop for ActivePendingSubmit {
+impl Drop for ActiveSubmitTicket {
     fn drop(&mut self) {
-        let leftover = ACTIVE_PENDING.with(|cell| {
-            let cur = cell.get();
-            let leftover = cur.saturating_sub(self.prev).min(self.added);
-            cell.set(self.prev);
-            leftover
-        });
-        if leftover > 0 {
-            cancel_pending(leftover);
+        let leftover = ACTIVE_TICKET.with(|cell| cell.replace(self.prev));
+        if let Some(seq) = leftover {
+            cancel_lifetime_seq(seq);
         }
     }
 }
 
-fn cancel_pending(count: u64) {
-    let mut cur = SUBMISSION_STATE.load(Ordering::Acquire);
-    let cancelled = loop {
-        let pending = unpack_pending(cur);
-        let sub = count.min(pending);
-        if sub == 0 {
-            break 0;
-        }
-        match SUBMISSION_STATE.compare_exchange_weak(
-            cur,
-            cur - sub,
-            Ordering::SeqCst,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break sub,
-            Err(actual) => cur = actual,
-        }
+fn cancel_lifetime_seq(seq: u64) {
+    let advanced = {
+        let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_safe = state.safe();
+        state.release_ref(seq);
+        let new_safe = state.safe();
+        LIFETIME_FINISHED.store(new_safe, Ordering::Release);
+        new_safe > prev_safe
     };
-    if cancelled > 0 && RETIRED_COUNT.load(Ordering::SeqCst) > 0 {
-        let done: Vec<(u64, Retired)> = {
-            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-            if retired.is_empty() {
-                Vec::new()
-            } else {
-                // Re-read the live ceiling under `RETIRED` so any still-live
-                // queued or `Held::Run` tokens keep their retired objects alive.
-                let ceiling = queued_or_started();
-                let finished = FINISHED.load(Ordering::Acquire);
-                for (at, _) in retired.iter_mut() {
-                    if *at > ceiling {
-                        *at = ceiling;
-                    }
-                }
-                let (done, keep) = std::mem::take(&mut *retired)
-                    .into_iter()
-                    .partition(|(at, _)| *at <= finished);
-                *retired = keep;
-                RETIRED_COUNT.store(retired.len(), Ordering::Release);
-                done
-            }
-        };
-        drop(done);
+    if advanced {
+        bury_finished();
     }
 }
 
-/// Advances `STARTED` by 1 and returns the new submission number, atomically
-/// consuming one reserved pending token from the calling thread's active
-/// submission if present.
+/// Advances `STARTED` by 1 and returns the new submission number. When async
+/// submit is enabled, binds the calling thread's active [`SubmitTicket`] (or a
+/// freshly allocated sequence for direct/present submissions) to
+/// `this_submission` until `FINISHED` reaches it.
 pub(crate) fn start_submission() -> u64 {
-    let has_token = ACTIVE_PENDING.with(|cell| {
-        let cur = cell.get();
-        if cur > 0 {
-            cell.set(cur - 1);
-            true
-        } else {
-            false
-        }
-    });
-    let (this_submission, pending_after) = if has_token {
-        let mut cur = SUBMISSION_STATE.load(Ordering::Acquire);
-        loop {
-            let next = if unpack_pending(cur) > 0 {
-                cur.wrapping_add(ONE_STARTED - ONE_PENDING)
-            } else {
-                cur.wrapping_add(ONE_STARTED)
-            };
-            match SUBMISSION_STATE.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::SeqCst,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break (unpack_started(next), unpack_pending(next)),
-                Err(actual) => cur = actual,
-            }
+    if !async_lifetime_active() {
+        return STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    }
+    let ticket_seq = ACTIVE_TICKET.with(|cell| cell.take());
+    let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    if this_submission <= state.last_finished_sub {
+        if let Some(seq) = ticket_seq {
+            state.release_ref(seq);
+            LIFETIME_FINISHED.store(state.safe(), Ordering::Release);
         }
     } else {
-        let prev = SUBMISSION_STATE.fetch_add(ONE_STARTED, Ordering::SeqCst);
-        (unpack_started(prev) + 1, unpack_pending(prev))
-    };
-    // If another submission (e.g. a `Held::Run` on another queue, or any pending
-    // op when this caller ran synchronously without a token) may have been
-    // overtaken by `this_submission`, raise retired stamps at `this_submission`
-    // to at least `STARTED + 1` so finishing `this_submission` cannot bury
-    // objects still needed by the unstarted submission.
-    if pending_after > 0
-        && (!has_token || HELD_PENDING.load(Ordering::SeqCst) > 0)
-        && RETIRED_COUNT.load(Ordering::SeqCst) > 0
-    {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if !retired.is_empty() {
-            let state = SUBMISSION_STATE.load(Ordering::Acquire);
-            if unpack_pending(state) > 0 {
-                let floor = unpack_started(state) + 1;
-                for (at, _) in retired.iter_mut() {
-                    if *at >= this_submission && *at < floor {
-                        *at = floor;
-                    }
-                }
-            }
-        }
+        let seq = match ticket_seq {
+            Some(seq) => seq,
+            None => state.allocate_one(),
+        };
+        state.bound_to_sub.entry(this_submission).or_default().push(seq);
     }
     this_submission
+}
+
+/// Records that host submissions up to `last` have finished on the GPU,
+/// advancing [`LIFETIME_FINISHED`] when async submit is enabled.
+fn finish_submission(last: u64) {
+    FINISHED.store(last, Ordering::Release);
+    if !async_lifetime_active() {
+        return;
+    }
+    let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    if last > state.last_finished_sub {
+        state.last_finished_sub = last;
+    }
+    let cutoff = state.last_finished_sub + 1;
+    let remaining = state.bound_to_sub.split_off(&cutoff);
+    let completed = std::mem::replace(&mut state.bound_to_sub, remaining);
+    for (_sub, seqs) in completed {
+        for seq in seqs {
+            state.release_ref(seq);
+        }
+    }
+    LIFETIME_FINISHED.store(state.safe(), Ordering::Release);
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -992,17 +962,74 @@ pub(crate) fn finished() -> u64 {
 
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
-    unpack_started(SUBMISSION_STATE.load(Ordering::Acquire))
+    STARTED.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
 pub(crate) static SUBMISSION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
+pub(crate) struct AsyncLifetimeTestGuard {
+    prev: u8,
+    expect_empty: bool,
+}
+
+#[cfg(test)]
+impl Drop for AsyncLifetimeTestGuard {
+    fn drop(&mut self) {
+        if self.expect_empty && !std::thread::panicking() {
+            let state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                state.open.is_empty() && state.bound_to_sub.is_empty(),
+                "async lifetime test leaked open sequence numbers: open={:?}, bound={:?}",
+                state.open,
+                state.bound_to_sub
+            );
+        }
+        TEST_ASYNC_LIFETIME.store(self.prev, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_enable_async_lifetime() -> AsyncLifetimeTestGuard {
+    let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        state.open.is_empty() && state.bound_to_sub.is_empty(),
+        "previous test left open async lifetime entries: open={:?}, bound={:?}",
+        state.open,
+        state.bound_to_sub
+    );
+    let started = STARTED.load(Ordering::Acquire);
+    let finished = FINISHED.load(Ordering::Acquire);
+    assert_eq!(
+        started, finished,
+        "test_enable_async_lifetime requires idle submissions (started={started}, finished={finished})"
+    );
+    state.issued = state.issued.max(started);
+    state.last_finished_sub = finished;
+    LIFETIME_ISSUED.store(state.issued, Ordering::Release);
+    LIFETIME_FINISHED.store(state.issued, Ordering::Release);
+    drop(state);
+    let prev = TEST_ASYNC_LIFETIME.swap(2, Ordering::AcqRel);
+    AsyncLifetimeTestGuard { prev, expect_empty: true }
+}
+
+#[cfg(test)]
+pub(crate) fn test_force_default_lifetime() -> AsyncLifetimeTestGuard {
+    let prev = TEST_ASYNC_LIFETIME.swap(1, Ordering::AcqRel);
+    AsyncLifetimeTestGuard { prev, expect_empty: false }
+}
+
+#[cfg(test)]
+pub(crate) fn lifetime_open_count() -> usize {
+    LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).open.len()
+}
+
+#[cfg(test)]
 pub(crate) fn test_advance_idle_submission() -> u64 {
     let n = start_submission();
-    FINISHED.store(n, Ordering::Release);
-    bury(n);
+    finish_submission(n);
+    bury_finished();
     n
 }
 
@@ -1013,8 +1040,8 @@ pub(crate) fn test_start_submission() -> u64 {
 
 #[cfg(test)]
 pub(crate) fn test_finish_submission(n: u64) {
-    FINISHED.store(n, Ordering::Release);
-    bury(n);
+    finish_submission(n);
+    bury_finished();
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -1282,11 +1309,11 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running or queued now has finished:
-/// at once if none is.
+/// Drops `object` once every submission running (or queued, when async submit
+/// is enabled) now has finished: at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let stamp = queued_or_started();
-    if stamp <= FINISHED.load(Ordering::Acquire) {
+    let (stamp, done) = submissions();
+    if stamp <= done {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -1295,26 +1322,18 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let mut drop_now = None;
     {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        // Speculatively publish non-zero count before loading SUBMISSION_STATE
-        // (SeqCst Dekker pair with `start_submission` and `cancel_pending`).
-        RETIRED_COUNT.store(retired.len() + 1, Ordering::SeqCst);
-        let state = SUBMISSION_STATE.load(Ordering::SeqCst);
-        let started_now = unpack_started(state);
-        let pending_now = unpack_pending(state);
-        let ceiling = started_now.saturating_add(pending_now);
-        let stamp = if pending_now > 0 {
-            stamp.min(ceiling).max(started_now + 1)
-        } else {
-            stamp.min(started_now)
-        };
-        if stamp <= FINISHED.load(Ordering::Acquire) {
-            RETIRED_COUNT.store(retired.len(), Ordering::Release);
+        if stamp <= lifetime_finished() {
             drop_now = Some(object);
         } else {
             retired.push((stamp, Retired(Box::new(object))));
         }
     }
     drop(drop_now);
+}
+
+/// Drops what waited for submissions up to the current finished watermark.
+fn bury_finished() {
+    bury(lifetime_finished());
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -1324,11 +1343,11 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
+        let cut = finished.max(lifetime_finished());
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|(at, _)| *at <= finished);
+            .partition(|(at, _)| *at <= cut);
         *retired = keep;
-        RETIRED_COUNT.store(retired.len(), Ordering::Release);
         done
     };
     drop(done);
@@ -8840,7 +8859,7 @@ impl Host {
             }
         }
         if last > 0 {
-            FINISHED.store(last, Ordering::Release);
+            finish_submission(last);
             presents_landed(last);
         }
         self.log_messages();
@@ -8904,7 +8923,7 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            bury_finished();
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -10188,7 +10207,7 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::Release);
+        finish_submission(this_submission);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -10278,7 +10297,7 @@ impl Host {
         // need wait for them), and still before the caller hears that the
         // submission is done.
         drop(submitted);
-        bury(this_submission);
+        bury_finished();
         working(was_working);
         None
     }
