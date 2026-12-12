@@ -93,6 +93,8 @@ pub(crate) struct Lowered {
     pub(super) mask_learning_retries: usize,
     #[cfg(test)]
     pub(super) code_table_sources: super::bitcode::CodeTableSources,
+    #[cfg(test)]
+    pub(super) code_table_const_indices: Vec<Option<u32>>,
 }
 
 #[cfg(test)]
@@ -4804,6 +4806,8 @@ impl<'a> Lower<'a> {
         let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
         #[cfg(test)]
         let code_table_sources = self.s.m.code_table_sources();
+        #[cfg(test)]
+        let code_table_const_indices = self.s.m.code_table_const_indices();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4840,6 +4844,8 @@ impl<'a> Lower<'a> {
             mask_learning_retries: 0,
             #[cfg(test)]
             code_table_sources,
+            #[cfg(test)]
+            code_table_const_indices,
         })
     }
 
@@ -9823,6 +9829,219 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn def_inst(&self, v: Value) -> Option<&'a Inst> {
+        let &b = self.def_block.get(&v)?;
+        self.x.p.blocks[b]
+            .insts
+            .iter()
+            .find(|inst| inst.writes.iter().any(|w| w.1 == v))
+    }
+
+    fn value_reg(&self, v: Value) -> Option<Reg> {
+        if let Some(&(reg, _)) = self.x.p.inputs.iter().find(|&&(_, x)| x == v) {
+            return Some(reg);
+        }
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            return Some(self.x.p.blocks[b].phis[i].reg);
+        }
+        self.def_inst(v)
+            .and_then(|inst| inst.writes.iter().find(|w| w.1 == v))
+            .map(|w| w.0)
+    }
+
+    /// A constant lane operand for `v_readlane_b32` / `v_writelane_b32`.
+    fn parked_lane_of(op: Operand) -> Option<u32> {
+        match op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    }
+
+    /// If `inst` is a plain `v_readlane_b32` of a constant lane whose VGPR traces back
+    /// through `v_writelane_b32` writes (and agreeing VGPR phis) to a single scalar or
+    /// constant, returns that parked value. Never unwraps `v_readfirstlane_b32`.
+    fn parked_scalar(&self, inst: &Inst) -> Option<Result<Value, u32>> {
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        if inst.name() != "v_readlane_b32"
+            || v.abs != 0
+            || v.neg != 0
+            || v.opsel != 0
+            || v.clamp
+            || v.omod != 0
+            || v.sdwa.is_some()
+            || v.dpp.is_some()
+        {
+            return None;
+        }
+        let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
+            return None;
+        };
+        let lane_mask = if self.x.p.wave64 { 63 } else { 31 };
+        let lane = Self::parked_lane_of(lane)? & lane_mask;
+        self.spilled_lane(inst.read(Reg::V(reg))?, lane, lane_mask, &mut Vec::new())
+            .ok()
+            .flatten()
+    }
+
+    /// What constant lane `lane` (masked by `lane_mask`) of VGPR value `v` holds when it was
+    /// parked there by `v_writelane_b32`: `Ok(None)` for a cycle phi in `seen`, `Err(())` if
+    /// not a single parked scalar/constant across all paths.
+    fn spilled_lane(
+        &self,
+        v: Value,
+        lane: u32,
+        lane_mask: u32,
+        seen: &mut Vec<Value>,
+    ) -> Result<Option<Result<Value, u32>>, ()> {
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            if seen.contains(&v) {
+                return Ok(None);
+            }
+            seen.push(v);
+            let mut found = None;
+            for &arg in &self.x.p.blocks[b].phis[i].args {
+                if let Some(m) = self.spilled_lane(arg, lane, lane_mask, seen)? {
+                    if found.is_some_and(|f| f != m) {
+                        return Err(());
+                    }
+                    found = Some(m);
+                }
+            }
+            return Ok(found);
+        }
+        let inst = self.def_inst(v).ok_or(())?;
+        let Fields::Valu(w) = &inst.fields else {
+            return Err(());
+        };
+        if inst.name() != "v_writelane_b32"
+            || w.abs != 0
+            || w.neg != 0
+            || w.opsel != 0
+            || w.clamp
+            || w.omod != 0
+            || w.sdwa.is_some()
+            || w.dpp.is_some()
+        {
+            return Err(());
+        }
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+            return Err(());
+        };
+        let at_lane = Self::parked_lane_of(*at).ok_or(())? & lane_mask;
+        if at_lane != lane {
+            return self.spilled_lane(inst.read(Reg::V(reg)).ok_or(())?, lane, lane_mask, seen);
+        }
+        match *value {
+            Operand::Scalar { code, .. } if code != NULL => {
+                inst.read(Reg::S(code)).map(Ok)
+            }
+            Operand::Scalar { .. } => Some(Err(0)),
+            Operand::Literal(x) => Some(Err(x)),
+            Operand::Const(c) => crate::resource::inline(c).map(Err),
+            _ => None,
+        }
+        .map(Some)
+        .ok_or(())
+    }
+
+    /// Re-evaluate a constant-table SMEM scalar address value when lowering failed because a
+    /// parked offset (`v_writelane_b32` -> `v_readlane_b32`) was not unspilled by `ir::unspill`.
+    /// Follows only parked `v_readlane_b32` restores, scalar copies, uniform single-arg phis,
+    /// and `s_add_u32`/`s_add_i32`; never unwraps `v_readfirstlane_b32` and never swallows
+    /// `LEARNED_MASK`. Records every lowered scalar leaf in `leaves` for uniformity gating.
+    fn code_smem_parked_scalar(
+        &mut self,
+        v: Value,
+        depth: u8,
+        leaves: &mut Vec<Value>,
+        unwrapped: &mut bool,
+    ) -> Result<V, Why> {
+        match self.i32_of(v) {
+            Ok(x) => {
+                leaves.push(v);
+                Ok(x)
+            }
+            Err(why) => {
+                if why == LEARNED_MASK || !self.learned_masks.is_empty() || depth == 0 {
+                    return Err(why);
+                }
+                if let Some(&(b, i)) = self.phi_at.get(&v) {
+                    let mut single = None;
+                    for &arg in &self.x.p.blocks[b].phis[i].args {
+                        if arg == v {
+                            continue;
+                        }
+                        if single.is_some_and(|s| s != arg) {
+                            return Err(why);
+                        }
+                        single = Some(arg);
+                    }
+                    let Some(arg) = single else {
+                        return Err(why);
+                    };
+                    return self.code_smem_parked_scalar(arg, depth - 1, leaves, unwrapped);
+                }
+                let Some(def) = self.def_inst(v) else {
+                    return Err(why);
+                };
+                if let Some(parked) = self.parked_scalar(def) {
+                    *unwrapped = true;
+                    return match parked {
+                        Ok(s) => self.code_smem_parked_scalar(s, depth - 1, leaves, unwrapped),
+                        Err(k) => Ok(self.s.m.i32(k)),
+                    };
+                }
+                let Fields::Sop { src, .. } = &def.fields else {
+                    return Err(why);
+                };
+                let name = def.name();
+                if matches!(name, "s_mov_b32" | "s_mov_b64")
+                    && let Some(k) = def.writes.iter().position(|w| w.1 == v)
+                    && let Some(&Operand::Scalar { code, .. }) = src.first()
+                    && code != NULL
+                {
+                    let sv = def.read(Reg::S(code + k as u8)).ok_or(why)?;
+                    return self.code_smem_parked_scalar(sv, depth - 1, leaves, unwrapped);
+                }
+                if matches!(name, "s_add_u32" | "s_add_i32")
+                    && def.writes.first().is_some_and(|w| w.1 == v)
+                    && let [op0, op1] = src.as_slice()
+                {
+                    let lhs = self.code_smem_parked_op(def, *op0, depth - 1, leaves, unwrapped, why)?;
+                    let rhs = self.code_smem_parked_op(def, *op1, depth - 1, leaves, unwrapped, why)?;
+                    return Ok(self.s.m.bin(self.cur, Bin::Add, lhs, rhs));
+                }
+                Err(why)
+            }
+        }
+    }
+
+    fn code_smem_parked_op(
+        &mut self,
+        def: &Inst,
+        op: Operand,
+        depth: u8,
+        leaves: &mut Vec<Value>,
+        unwrapped: &mut bool,
+        fallback_err: Why,
+    ) -> Result<V, Why> {
+        match op {
+            Operand::Scalar { code: NULL, .. } => Ok(self.s.m.i32(0)),
+            Operand::Scalar { code, .. } => {
+                let sv = def.read(Reg::S(code)).ok_or(fallback_err)?;
+                self.code_smem_parked_scalar(sv, depth, leaves, unwrapped)
+            }
+            Operand::Const(c) => crate::resource::inline(c)
+                .map(|k| self.s.m.i32(k))
+                .ok_or(fallback_err),
+            Operand::Literal(x) => Ok(self.s.m.i32(x)),
+            _ => Err(fallback_err),
+        }
+    }
+
     /// `s_load_dword*` from the program's constant table.
     fn code_smem(&mut self, inst: &Inst, a: Address) -> Result<(), Why> {
         let Fields::Smem {
@@ -9850,7 +10069,10 @@ impl<'a> Lower<'a> {
             // Evaluate the SMEM instruction's actual scalar address operands rather than
             // `a.dynamic`, which `resource::track` unwraps through `v_readfirstlane_b32`
             // (bypassing any LDS halves exchange or EXEC-guarded first-lane read already lowered
-            // for that instruction).
+            // for that instruction). When an operand failed to lower only because a scalar was
+            // parked in a VGPR lane (`v_writelane_b32` -> `v_readlane_b32`, kept by `ir::unspill`
+            // due to another VGPR write), resolve strictly through that parking while enforcing
+            // the same uniformity gate on every resulting scalar leaf.
             let Operand::Scalar { code: base_code, .. } = base else {
                 return Err("a scalar load without a scalar base");
             };
@@ -9865,17 +10087,68 @@ impl<'a> Lower<'a> {
             };
             // Lower operands before uniformity rejection so an uncollected tracked lane mask in
             // `soffset` still triggers `LEARNED_MASK` retry via `mask_dword`.
-            let mut addr = self.i32_of(base_val)?;
+            let mut leaves: Vec<Value> = Vec::new();
+            let mut addr = match self.i32_of(base_val) {
+                Ok(v) => {
+                    leaves.push(base_val);
+                    v
+                }
+                Err(why) => {
+                    if why == LEARNED_MASK || !self.learned_masks.is_empty() {
+                        return Err(why);
+                    }
+                    let mut unwrapped = false;
+                    let mut fb_leaves = Vec::new();
+                    match self.code_smem_parked_scalar(base_val, 16, &mut fb_leaves, &mut unwrapped) {
+                        Ok(v) if unwrapped => {
+                            leaves.extend(fb_leaves);
+                            v
+                        }
+                        Err(w) if w == LEARNED_MASK || !self.learned_masks.is_empty() => {
+                            return Err(w);
+                        }
+                        _ => return Err(why),
+                    }
+                }
+            };
             if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-                let so = self.operand(inst, &soffset)?;
+                let so = match self.operand(inst, &soffset) {
+                    Ok(v) => {
+                        if let Some((_, sv)) = soff_val {
+                            leaves.push(sv);
+                        }
+                        v
+                    }
+                    Err(why) => {
+                        if why == LEARNED_MASK || !self.learned_masks.is_empty() {
+                            return Err(why);
+                        }
+                        let Some((_, sv)) = soff_val else {
+                            return Err(why);
+                        };
+                        let mut unwrapped = false;
+                        let mut fb_leaves = Vec::new();
+                        match self.code_smem_parked_scalar(sv, 16, &mut fb_leaves, &mut unwrapped) {
+                            Ok(v) if unwrapped => {
+                                leaves.extend(fb_leaves);
+                                v
+                            }
+                            Err(w) if w == LEARNED_MASK || !self.learned_masks.is_empty() => {
+                                return Err(w);
+                            }
+                            _ => return Err(why),
+                        }
+                    }
+                };
                 addr = self.s.m.bin(c, Bin::Add, addr, so);
             }
             if offset != 0 {
                 let off = self.s.m.i32(offset as u32);
                 addr = self.s.m.bin(c, Bin::Add, addr, off);
             }
-            let val_wave_uniform = |u: &super::uniform::Uniformity, reg_code: u8, v: Value| {
-                let is_exec = reg_code == EXEC || reg_code == EXEC + 1;
+            let val_wave_uniform = |u: &super::uniform::Uniformity, v: Value| {
+                let is_exec =
+                    matches!(self.value_reg(v), Some(Reg::S(rc)) if rc == EXEC || rc == EXEC + 1);
                 let is_mask = is_exec
                     || self.x.st.masks.contains_key(&v)
                     || self.x.st.highs.contains_key(&v);
@@ -9891,10 +10164,9 @@ impl<'a> Lower<'a> {
             let wave_uniform = if soff_special {
                 Some(false)
             } else {
-                self.uniformity.as_ref().map(|u| {
-                    val_wave_uniform(u, base_code, base_val)
-                        && soff_val.is_none_or(|(sc, sv)| val_wave_uniform(u, sc, sv))
-                })
+                self.uniformity
+                    .as_ref()
+                    .map(|u| leaves.iter().all(|&v| val_wave_uniform(u, v)))
             };
             let split_cs = matches!(self.x.native.io, StageIo::Cs(_)) && self.plan.split_wave();
             if split_cs {
@@ -24513,6 +24785,579 @@ mod wave64_barrier_gating_tests {
             assert!(!l_root.code_table_sources.direct_wave_read_first);
             assert!(!l_root.code_table_sources.direct_thread_id);
             validate_dxil(&l_root.dxil);
+        });
+    }
+
+    fn push_v_writelane_b32(code: &mut Vec<u8>, vdst: u8, src0: u32, lane_src: u32) {
+        let w0 = (0x35_u32 << 26) | (0x361 << 16) | u32::from(vdst);
+        let w1 = (src0 & 0x1FF) | ((lane_src & 0x1FF) << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn build_ps_code_table_helper(body: impl FnOnce(&mut Vec<u8>) -> (usize, usize)) -> NativeProgram {
+        let mut code = Vec::new();
+        let (getpc_next, smem_pos) = body(&mut code);
+        // exp mrt0 v10, v10, v10, v10 done
+        let exp_w0 = (0x3E_u32 << 26) | (1 << 11) | 0xF;
+        let exp_w1 = 10u32 | (10u32 << 8) | (10u32 << 16) | (10u32 << 24);
+        code.extend_from_slice(&exp_w0.to_le_bytes());
+        code.extend_from_slice(&exp_w1.to_le_bytes());
+        push_s_endpgm(&mut code);
+        let table_start = code.len();
+        for k in 0u32..16 {
+            code.extend_from_slice(&(0x3f80_0000 + k).to_le_bytes());
+        }
+        patch_smem_offset(&mut code, smem_pos, (table_start - getpc_next) as u32);
+        NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 8, // POS_X_FLOAT in v0
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code,
+        }
+    }
+
+    fn lower_ps_code_table(native: &NativeProgram) -> Result<(Resources, Lowered), ShaderError> {
+        let p = crate::spill::build(native).expect("PS IR");
+        let st = crate::structure::structure(&p).expect("PS st");
+        let io = crate::io::raise(&p, native).expect("PS io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("PS res");
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![super::super::container::SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            }],
+            outputs: vec![super::super::container::SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            }],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = lower(&parts)?;
+        Ok((res, lowered))
+    }
+
+    #[test]
+    fn review_parked_table_offset_still_lowers() {
+        with_host_max_wave(32, || {
+            // (1) Pixel shader: computed offset s4 = 3 << 2 (index 3) parked in v3 lane 0
+            //     (v3 has another VGPR write so ir::unspill keeps the parking) and restored to s5.
+            let ps_native = build_ps_code_table_helper(|code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12 (table index 3)
+                push_v_mov_src(code, 3, 256); // v3 = v0 (prevents ir::unspill)
+                push_v_writelane_b32(code, 3, 4, 128); // park s4 in v3 lane 0
+                push_v_readlane_b32(code, 5, 3, 128); // restore s5 from v3 lane 0
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                push_s_add_u32(code, 20, 20, 5);
+                push_s_addc_u32(code, 21, 21, 128);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                (getpc_next, smem_pos)
+            });
+            let ps_res = lower_ps_code_table(&ps_native);
+
+            // (2) Partial-lane split-wave compute shader: same parked offset restored inside
+            //     a divergent branch where not every lane runs.
+            let cs_native = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12 (table index 3)
+                push_v_mov_src(code, 3, 256); // v3 = v0 (prevents ir::unspill)
+                push_v_writelane_b32(code, 3, 4, 128); // park s4 in v3 lane 0
+                // Divergent partial-lane block: only lanes with (v0 & 1) != 0 enter.
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106); // s[8:9] = exec; exec &= vcc
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_execz join
+                push_v_readlane_b32(code, 5, 3, 128); // restore s5 in partial-lane block
+                let patch = emit_code_table_load_add(code, 5);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x008, join);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            let cs_run = lower_once(&cs_native);
+            assert_has_dynamic_code_smem(&cs_run, "review_parked CS");
+
+            assert!(
+                ps_res.is_ok() && cs_run.result.is_ok(),
+                "parked table offset must lower cleanly: PS={:?} CS={:?}",
+                ps_res.as_ref().err(),
+                cs_run.result.as_ref().err(),
+            );
+            let (ps_tracked, l_ps) = ps_res.unwrap();
+            assert!(
+                ps_tracked
+                    .scalar
+                    .iter()
+                    .any(|(_, a)| a.param == CODE && a.dynamic.is_some()),
+                "PS must have dynamic CODE address"
+            );
+            assert_eq!(l_ps.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_ps.dxil);
+
+            let l_cs = cs_run.result.unwrap();
+            assert!(
+                !l_cs.code_table_sources.from_lds
+                    && !l_cs.code_table_sources.direct_read_lane
+                    && !l_cs.code_table_sources.direct_wave_read_first,
+                "partial-lane CS parked uniform offset must resolve directly to scalar: {:?}",
+                l_cs.code_table_sources
+            );
+            assert_eq!(l_cs.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_cs.dxil);
+        });
+    }
+
+    #[test]
+    fn review_parked_table_offset_soffset_and_whole_base_still_lowers() {
+        with_host_max_wave(32, || {
+            // (a) Parked offset feeding `soffset` in PS
+            let ps_soff = build_ps_code_table_helper(|code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128);
+                push_v_readlane_b32(code, 5, 3, 128);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 5, 0);
+                push_v_mov_src(code, 10, 22);
+                (getpc_next, smem_pos)
+            });
+            let (ps_soff_res, l_ps_soff) =
+                lower_ps_code_table(&ps_soff).expect("PS parked soffset must lower Ok");
+            assert!(ps_soff_res
+                .scalar
+                .iter()
+                .any(|(_, a)| a.param == CODE && a.dynamic.is_some()));
+            assert_eq!(l_ps_soff.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_ps_soff.dxil);
+
+            // (b) Parked offset feeding `soffset` in partial-lane split-wave CS
+            let cs_soff = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 5, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x008, join);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some((getpc_next, smem_pos))
+            });
+            let run_cs_soff = lower_once(&cs_soff);
+            assert_has_dynamic_code_smem(&run_cs_soff, "parked soffset CS");
+            let l_cs_soff = run_cs_soff
+                .result
+                .expect("partial-lane CS parked soffset must lower Ok");
+            assert!(
+                !l_cs_soff.code_table_sources.from_lds
+                    && !l_cs_soff.code_table_sources.direct_read_lane
+                    && !l_cs_soff.code_table_sources.direct_wave_read_first,
+                "partial-lane CS parked soffset must resolve directly: {:?}",
+                l_cs_soff.code_table_sources
+            );
+            assert_eq!(l_cs_soff.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_cs_soff.dxil);
+
+            // (c) Whole base low dword (pc_lo + s4) parked and restored in partial-lane split-wave CS
+            let cs_base_parked = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                push_s_add_u32(code, 20, 20, 4);
+                push_s_addc_u32(code, 21, 21, 128);
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 20, 128);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 20, 3, 128);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x008, join);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some((getpc_next, smem_pos))
+            });
+            let run_base_parked = lower_once(&cs_base_parked);
+            assert_has_dynamic_code_smem(&run_base_parked, "parked whole base CS");
+            let l_base_parked = run_base_parked
+                .result
+                .expect("partial-lane CS parked whole base must lower Ok");
+            assert!(
+                !l_base_parked.code_table_sources.from_lds
+                    && !l_base_parked.code_table_sources.direct_read_lane
+                    && !l_base_parked.code_table_sources.direct_wave_read_first,
+                "partial-lane CS parked whole base must resolve directly: {:?}",
+                l_base_parked.code_table_sources
+            );
+            assert_eq!(l_base_parked.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_base_parked.dxil);
+
+            // (d) Convergent exchanged v_readfirstlane_b32(v0) parked in entry block and restored
+            //     in partial-lane block: must preserve the LDS-exchanged value (never unwrap v_readfirstlane).
+            let cs_rfl_parked = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_readfirstlane_b32(code, 4, 0); // exchanged via HalvesExchange in entry block
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x008, join);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            let run_rfl_parked = lower_once(&cs_rfl_parked);
+            assert_has_dynamic_code_smem(&run_rfl_parked, "parked exchanged rfl CS");
+            let l_rfl_parked = run_rfl_parked
+                .result
+                .expect("parked convergent HalvesExchange readfirstlane must lower Ok");
+            assert!(
+                l_rfl_parked.code_table_sources.from_lds
+                    && !l_rfl_parked.code_table_sources.direct_wave_read_first
+                    && !l_rfl_parked.code_table_sources.direct_thread_id,
+                "parked exchanged readfirstlane must preserve LDS exchange: {:?}",
+                l_rfl_parked.code_table_sources
+            );
+            validate_dxil(&l_rfl_parked.dxil);
+
+            // (e) Parked tracked lane mask in `soffset`: must still trigger LEARNED_MASK retry
+            //     and exchange Ballot via LDS in normal mode, and refuse under with_local_waves_any.
+            let cs_mask_parked = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 4, crate::ir::EXEC, 106);
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 6, 3, 128);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 6, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x008, join);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some((getpc_next, smem_pos))
+            });
+            let run_mask_parked = lower_once(&cs_mask_parked);
+            let l_mask_parked = run_mask_parked
+                .result
+                .expect("parked tracked lane mask must trigger LEARNED_MASK retry and lower Ok");
+            assert!(
+                l_mask_parked.code_table_sources.from_lds
+                    && !l_mask_parked.code_table_sources.direct_ballot,
+                "parked tracked lane mask must exchange via LDS: {:?}",
+                l_mask_parked.code_table_sources
+            );
+            validate_dxil(&l_mask_parked.dxil);
+            assert!(
+                with_local_waves_any(|| lower_once(&cs_mask_parked)).result.is_err(),
+                "parked tracked lane mask under with_local_waves_any must refuse"
+            );
+        });
+    }
+
+    #[test]
+    fn review_parked_per_lane_offset_must_still_refuse_on_split_wave() {
+        with_host_max_wave(32, || {
+            // (a) PerLane divergent SGPR phi s6 parked via v_writelane_b32 and restored in a
+            //     partial-lane split-wave CS block -> MUST still fail closed (base path).
+            let cs_div_base = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                // Divergent SGPR phi s6 (0 vs 4 depending on v0 & 1) -> PerLane.
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                // Park PerLane s6 in v3 lane 0 (with another write so ir::unspill keeps it).
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 6, 128);
+                // Enter partial-lane block and restore s5.
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x008, end);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            let run_div_base = lower_once(&cs_div_base);
+            assert_has_dynamic_code_smem(&run_div_base, "parked PerLane base");
+            assert!(
+                run_div_base.result.is_err(),
+                "parking PerLane SGPR phi and restoring in partial-lane CS (base) MUST fail closed; got Ok({:?})",
+                run_div_base.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+            assert!(
+                with_local_waves(|| lower_once(&cs_div_base)).result.is_err(),
+                "parked PerLane SGPR phi under with_local_waves MUST fail closed"
+            );
+            assert!(
+                with_local_waves_any(|| lower_once(&cs_div_base)).result.is_err(),
+                "parked PerLane SGPR phi under with_local_waves_any MUST fail closed"
+            );
+
+            // (a2) Same PerLane parked scalar restored behind a non-skip divergent branch
+            //      (`s_cbranch_vccnz`, which `without_skips` cannot strip) -> `emit_full` MUST also refuse!
+            let cs_div_nonskip = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 6, 128);
+                // Non-skip divergent branch via s_cbranch_vccnz:
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x007, end);
+                Some(patch)
+            });
+            assert!(
+                lower_once(&cs_div_nonskip).result.is_err(),
+                "non-skip divergent parked PerLane SGPR phi MUST fail closed"
+            );
+            assert!(
+                emit_full(&cs_div_nonskip).is_err(),
+                "emit_full MUST NOT allow non-skip parked PerLane SGPR phi via any fallback form"
+            );
+
+            // (d) Parked WaveUniform scalar restored with a non-constant (PerLane) lane index -> MUST refuse!
+            let cs_dyn_lane = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 129);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_s_lshl_b32(code, 4, 131, 130);
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128);
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 6); // PerLane lane index s6!
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x008, end);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            assert!(
+                lower_once(&cs_dyn_lane).result.is_err(),
+                "v_readlane_b32 with PerLane lane index MUST NOT unwrap parked scalar"
+            );
+
+            // (e) v_writelane_b32 under only one branch of a divergent VGPR phi -> MUST refuse!
+            let cs_half_parked = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130);
+                push_v_mov_src(code, 3, 256);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_writelane_b32(code, 3, 4, 128); // only written on one path!
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x007, join);
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x008, end);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            assert!(
+                lower_once(&cs_half_parked).result.is_err(),
+                "conditionally parked VGPR lane (only one phi arm) MUST NOT unwrap"
+            );
+
+            // (b) Same PerLane divergent SGPR phi parked and restored into `soffset`.
+            let cs_div_soff = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 6, 128);
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 5, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x008, end);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some((getpc_next, smem_pos))
+            });
+            let run_div_soff = lower_once(&cs_div_soff);
+            assert_has_dynamic_code_smem(&run_div_soff, "parked PerLane soffset");
+            assert!(
+                run_div_soff.result.is_err(),
+                "parking PerLane SGPR phi and restoring in partial-lane CS (soffset) MUST fail closed; got Ok({:?})",
+                run_div_soff.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+
+            // (c) Unparked VGPR v_readlane_b32 in partial-lane CS and PS MUST still refuse.
+            let cs_unparked = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_mov_src(code, 3, 256); // v3 = v0 (NOT v_writelane_b32)
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x008, end);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            assert!(
+                lower_once(&cs_unparked).result.is_err(),
+                "unparked v_readlane_b32 in partial-lane CS MUST still refuse"
+            );
+
+            let ps_unparked = build_ps_code_table_helper(|code| {
+                push_v_mov_src(code, 3, 256);
+                push_v_readlane_b32(code, 5, 3, 128);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                push_s_add_u32(code, 20, 20, 5);
+                push_s_addc_u32(code, 21, 21, 128);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                (getpc_next, smem_pos)
+            });
+            assert!(
+                lower_ps_code_table(&ps_unparked).is_err(),
+                "unparked v_readlane_b32 in PS MUST still refuse"
+            );
+
+            // (f) Unexchanged v_readfirstlane_b32 in partial-lane CS parked and restored -> MUST refuse
+            //     (never unwrap v_readfirstlane_b32 through the parked-scalar fallback!).
+            let cs_unexchanged_rfl_parked = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_mov_src(code, 3, 256);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readfirstlane_b32(code, 4, 0); // fails in partial-lane block
+                push_v_writelane_b32(code, 3, 4, 128);
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x008, end);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                Some(patch)
+            });
+            assert!(
+                lower_once(&cs_unexchanged_rfl_parked).result.is_err(),
+                "parking a failed partial-lane v_readfirstlane_b32 MUST still refuse"
+            );
         });
     }
 }

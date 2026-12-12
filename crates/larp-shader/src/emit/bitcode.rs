@@ -897,6 +897,84 @@ impl Module {
         out
     }
 
+    #[cfg(test)]
+    pub(crate) fn code_table_const_indices(&self) -> Vec<Option<u32>> {
+        let Some(code_gid) = self
+            .globals
+            .iter()
+            .position(|g| g.name == "code")
+            .map(|i| i as u32)
+        else {
+            return Vec::new();
+        };
+
+        fn eval(m: &Module, v: V, depth: u8) -> Option<u32> {
+            if depth == 0 {
+                return None;
+            }
+            match v {
+                V::Const(cid) => match m.consts.get(cid as usize)? {
+                    (_, Const::Int(x)) => Some(*x as u32),
+                    _ => None,
+                },
+                V::Inst(id) => match &m.insts.get(id as usize)?.op {
+                    Op::Bin(op, a, b) => {
+                        let (x, y) = (eval(m, *a, depth - 1)?, eval(m, *b, depth - 1)?);
+                        match op {
+                            Bin::Add => Some(x.wrapping_add(y)),
+                            Bin::Sub => Some(x.wrapping_sub(y)),
+                            Bin::Mul => Some(x.wrapping_mul(y)),
+                            Bin::Shl => Some(x.wrapping_shl(y & 31)),
+                            Bin::LShr => Some(x.wrapping_shr(y & 31)),
+                            Bin::And => Some(x & y),
+                            Bin::Or => Some(x | y),
+                            Bin::Xor => Some(x ^ y),
+                            _ => None,
+                        }
+                    }
+                    Op::Cmp(p, a, b) => {
+                        let (x, y) = (eval(m, *a, depth - 1)?, eval(m, *b, depth - 1)?);
+                        match *p {
+                            pred::EQ => Some(u32::from(x == y)),
+                            pred::NE => Some(u32::from(x != y)),
+                            pred::IUGT => Some(u32::from(x > y)),
+                            pred::IUGE => Some(u32::from(x >= y)),
+                            pred::IULT => Some(u32::from(x < y)),
+                            pred::IULE => Some(u32::from(x <= y)),
+                            _ => None,
+                        }
+                    }
+                    Op::Select(cond, a, b) => {
+                        if let Some(c) = eval(m, *cond, depth - 1) {
+                            eval(m, if c != 0 { *a } else { *b }, depth - 1)
+                        } else {
+                            let va = eval(m, *a, depth - 1)?;
+                            let vb = eval(m, *b, depth - 1)?;
+                            (va == vb).then_some(va)
+                        }
+                    }
+                    Op::Call(f, args)
+                        if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32" =>
+                    {
+                        eval(m, *args.get(1)?, depth - 1)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        let mut out = Vec::new();
+        for inst in &self.insts {
+            if let Op::Gep(_, V::Global(gid), idxs) = &inst.op
+                && *gid == code_gid
+            {
+                out.push(idxs.last().and_then(|&idx| eval(self, idx, 32)));
+            }
+        }
+        out
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
