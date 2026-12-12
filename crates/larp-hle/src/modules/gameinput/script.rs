@@ -243,16 +243,23 @@ impl Scripted {
 }
 
 impl Source for Scripted {
-    fn pad(&mut self, slot: usize) -> Option<PadState> {
+    fn pad(&mut self, slot: usize) -> Option<(super::tracker::PadFamily, PadState)> {
         let host = self.host.pad(slot);
         if slot != 0 {
             return host;
         }
         self.advance();
-        Some(self.over(host.unwrap_or_default()))
+        let (family, pad) = host.unwrap_or_default();
+        Some((family, self.over(pad)))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
+    }
+    fn name(&self, slot: usize) -> Option<String> {
+        self.host.name(slot)
+    }
+    fn sdl_types(&self) -> larp_gpu::livetelemetry::SdlTypes {
+        self.host.sdl_types()
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()

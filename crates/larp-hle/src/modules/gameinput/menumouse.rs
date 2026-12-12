@@ -49,6 +49,7 @@ pub struct DragStep {
     pub dy_px: i32,
 }
 
+static ALLOWED: AtomicBool = AtomicBool::new(false);
 static CURSOR_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +62,35 @@ fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Live gate for menu and map mouse (`Keymap` loaded, `InputMode != Controller`,
+/// and `MenuMouse = on`). Disabling flushes all pending hover, drag, wheel,
+/// and click state immediately.
+pub(crate) fn set_allowed(on: bool) {
+    ALLOWED.store(on, Ordering::Release);
+    if !on {
+        clear_all();
+    }
+}
+
+/// Whether menu/map mouse is currently allowed by `InputMode` and `MenuMouse`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn allowed() -> bool {
+    ALLOWED.load(Ordering::Acquire)
+}
+
+fn clear_hover() {
+    let seq = HOVER_SEQ.load(Ordering::Acquire);
+    HOVER_TAKEN.store(seq, Ordering::Release);
+}
+
+/// Clears all menu/map mouse hover, click, drag, and scroll state.
+pub(crate) fn clear_all() {
+    lock(&UI).sync(UiMode::None);
+    clear_map_inputs();
+    clear_hover();
+    set_map_cursor_active(false);
+}
+
 /// The cursor, normalized to the client area (0..1 each way).
 pub fn cursor_norm() -> [f32; 2] {
     [f32::from_bits(CURSOR_X.load(Ordering::Relaxed)), f32::from_bits(CURSOR_Y.load(Ordering::Relaxed))]
@@ -68,13 +98,17 @@ pub fn cursor_norm() -> [f32; 2] {
 
 /// The cursor, if it moved since a menu last took it.
 pub fn take_hover_if_moved() -> Option<[f32; 2]> {
+    if !ALLOWED.load(Ordering::Acquire) {
+        clear_hover();
+        return None;
+    }
     let seq = HOVER_SEQ.load(Ordering::Acquire);
     (HOVER_TAKEN.swap(seq, Ordering::AcqRel) != seq).then(cursor_norm)
 }
 
 /// The map's cursor follows the mouse (it moved, clicked or scrolled on the map).
 pub fn map_cursor_active() -> bool {
-    MAP_CURSOR_ACTIVE.load(Ordering::Relaxed)
+    ALLOWED.load(Ordering::Acquire) && MAP_CURSOR_ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn set_map_cursor_active(on: bool) {
@@ -83,11 +117,19 @@ pub fn set_map_cursor_active(on: bool) {
 
 /// The wheel's delta on the map since it was last taken (positive: in).
 pub fn take_zoom_wheel() -> i32 {
+    if !ALLOWED.load(Ordering::Acquire) {
+        ZOOM_WHEEL.store(0, Ordering::Relaxed);
+        return 0;
+    }
     ZOOM_WHEEL.swap(0, Ordering::AcqRel)
 }
 
 /// The drag since it was last taken.
 pub fn take_drag() -> Option<DragStep> {
+    if !ALLOWED.load(Ordering::Acquire) {
+        *lock(&DRAG) = None;
+        return None;
+    }
     lock(&DRAG).take()
 }
 
@@ -135,6 +177,7 @@ impl Held {
 #[derive(Debug, Default)]
 struct Ui {
     mode: UiMode,
+    last_cursor_px: Option<(i32, i32)>,
     lmb: Held,
     mmb: Held,
     rmb: bool,
@@ -150,6 +193,7 @@ struct Ui {
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
     mode: UiMode::None,
+    last_cursor_px: None,
     lmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     mmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     rmb: false,
@@ -174,6 +218,7 @@ impl Ui {
         if self.mode != mode {
             *self = Ui { mode, ..Default::default() };
             clear_map_inputs();
+            clear_hover();
             if mode != UiMode::Map {
                 set_map_cursor_active(false);
             }
@@ -196,27 +241,43 @@ fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
 /// the cursor's position, clicks, drags and the wheel. Returns whether it
 /// was taken (the bindings do not see it).
 pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    window_message_with_size(mode, client(hwnd), message, wparam, lparam)
+}
+
+fn window_message_with_size(mode: UiMode, size: Option<(i32, i32)>, message: u32, wparam: usize, lparam: isize) -> bool {
+    let mode = if ALLOWED.load(Ordering::Acquire) { mode } else { UiMode::None };
     let mut ui = lock(&UI);
     ui.sync(mode);
     if mode == UiMode::None {
         return false;
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
-    let size = client(hwnd);
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
-    let place = |norm: [f32; 2]| {
+    let place = |norm: [f32; 2]| -> bool {
         let moved = cursor_norm() != norm;
         CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
         CURSOR_Y.store(norm[1].to_bits(), Ordering::Relaxed);
         if moved {
             HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
         }
+        moved
     };
     let map = mode == UiMode::Map;
     match message {
         wm::WM_MOUSEMOVE => {
-            if size.is_some() {
-                place(norm);
+            let prev_px = ui.last_cursor_px.replace(at);
+            let moved = if size.is_some() { place(norm) } else { false };
+            match prev_px {
+                Some(prev) if prev != at => {
+                    let dx = at.0 - prev.0;
+                    let dy = at.1 - prev.1;
+                    let mag = u64::from(dx.unsigned_abs()).saturating_add(u64::from(dy.unsigned_abs()));
+                    super::tracker::MENU_MOUSE.motion(mag);
+                }
+                None if moved => {
+                    super::tracker::MENU_MOUSE.motion(1);
+                }
+                _ => {}
             }
             if map {
                 set_map_cursor_active(true);
@@ -237,6 +298,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
         wm::WM_LBUTTONDOWN => {
             place(norm);
             ui.lmb.press(at, norm);
+            super::tracker::MENU_MOUSE.click();
             if map {
                 set_map_cursor_active(true);
             } else {
@@ -253,6 +315,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             place(norm);
             set_map_cursor_active(true);
             ui.mmb.press(at, norm);
+            super::tracker::MENU_MOUSE.click();
         }
         wm::WM_MBUTTONUP if map => {
             let was = std::mem::take(&mut ui.mmb);
@@ -260,13 +323,17 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 ui.pulse(X);
             }
         }
-        wm::WM_MBUTTONDOWN | wm::WM_MBUTTONUP => {}
+        wm::WM_MBUTTONDOWN => {
+            super::tracker::MENU_MOUSE.click();
+        }
+        wm::WM_MBUTTONUP => {}
         wm::WM_RBUTTONDOWN => {
             if map {
                 set_map_cursor_active(true);
             }
             ui.rmb = true;
             ui.pulse(B);
+            super::tracker::MENU_MOUSE.click();
         }
         wm::WM_RBUTTONUP => ui.rmb = false,
         wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
@@ -276,10 +343,14 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
             *held = down;
             if down {
                 ui.pulse(button);
+                super::tracker::MENU_MOUSE.click();
             }
         }
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from((wparam >> 16) as u16 as i16);
+            if delta != 0 {
+                super::tracker::MENU_MOUSE.wheel(u64::from(delta.unsigned_abs() / 120));
+            }
             if map && crate::mouselook::map_zoom_hooked() {
                 set_map_cursor_active(true);
                 ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
@@ -299,6 +370,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
 /// held now (bits by virtual key, as `GetAsyncKeyState` has them), so a
 /// release the window missed lets go.
 pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
+    let mode = if ALLOWED.load(Ordering::Acquire) { mode } else { UiMode::None };
     let mut ui = lock(&UI);
     ui.sync(mode);
     if mode == UiMode::None {
@@ -362,4 +434,127 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
         }
     }
     pad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lparam_xy(x: i16, y: i16) -> isize {
+        ((u32::from(y as u16) << 16) | u32::from(x as u16)) as isize
+    }
+
+    fn wparam_wheel(delta: i16) -> usize {
+        (usize::from(delta as u16)) << 16
+    }
+
+    #[test]
+    fn controller_mode_blocks_menu_and_map_hover_drag_wheel_and_clicks() {
+        use super::super::tracker::MENU_MOUSE;
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = MENU_MOUSE.read();
+
+        // Enabled: menu hover, click, and wheel all work and publish mouse activity.
+        set_allowed(true);
+        assert!(allowed());
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(200, 300)));
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(250, 320)));
+        assert!(take_hover_if_moved().is_some());
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(250, 320)));
+        let menu_pad = pad(UiMode::Menu, 1 << 1);
+        assert_ne!(menu_pad.buttons & A, 0, "left click must press A on menu when allowed");
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(120), 0));
+        let wheel_pad = pad(UiMode::Menu, 0);
+        assert_ne!(wheel_pad.buttons & UP, 0, "wheel up must scroll menu up when allowed");
+        let after = MENU_MOUSE.read();
+        assert!(after.motion - before.motion >= 70, "expected pixel motion >= 70, got {before:?} -> {after:?}");
+        assert_eq!(after.clicks - before.clicks, 1);
+        assert_eq!(after.wheel - before.wheel, 1);
+
+        // Map drag & cursor active work when allowed.
+        assert!(window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(400, 400)));
+        assert!(window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(430, 440)));
+        assert!(map_cursor_active());
+        assert!(take_drag().is_some());
+
+        // Switch to Controller Only (menumouse disallowed): everything clears & blocks.
+        assert!(window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(460, 470)));
+        set_allowed(false);
+        assert!(!allowed());
+        assert!(!map_cursor_active());
+        assert!(take_hover_if_moved().is_none());
+        assert!(take_drag().is_none());
+        assert_eq!(take_zoom_wheel(), 0);
+        assert_eq!(pad(UiMode::Menu, 1 << 1), PadState::default());
+        let blocked_before = MENU_MOUSE.read();
+
+        // Further mouse messages in Menu or Map mode are ignored when disallowed.
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(100, 100)));
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(100, 100)));
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(-120), 0));
+        assert!(!window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(200, 200)));
+        assert!(!window_message_with_size(UiMode::Map, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(260, 260)));
+        assert!(take_hover_if_moved().is_none());
+        assert!(take_drag().is_none());
+        assert!(!map_cursor_active());
+        assert_eq!(pad(UiMode::Menu, 1 << 1), PadState::default());
+        assert_eq!(pad(UiMode::Map, 1 << 1), PadState::default());
+        assert_eq!(MENU_MOUSE.read(), blocked_before);
+    }
+
+    #[test]
+    fn menu_mouse_move_click_and_wheel_switch_tracker_to_pc() {
+        use super::super::tracker::{HOLD_US, MENU_MOUSE, Mice, PadFamily, Tracker};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_allowed(true);
+
+        let mut tracker = Tracker::new();
+        let ps_pressed = [Some((PadFamily::PlayStation, PadState { buttons: A, ..Default::default() })), None, None, None];
+        let ps_idle = [Some((PadFamily::PlayStation, PadState::default())), None, None, None];
+        let xbox_pressed = [Some((PadFamily::Xbox, PadState { buttons: A, ..Default::default() })), None, None, None];
+        let xbox_idle = [Some((PadFamily::Xbox, PadState::default())), None, None, None];
+        let menu_mice = || Mice { menu_mouse: MENU_MOUSE.read(), ..Mice::default() };
+
+        // Start on PlayStation, then left-click on menu -> immediate switch to PC.
+        assert_eq!(tracker.observe(0, &ps_pressed, &[], &menu_mice()), InputFamily::PlayStation);
+        assert_eq!(tracker.observe(20_000, &ps_idle, &[], &menu_mice()), InputFamily::PlayStation);
+        let clicks_before = MENU_MOUSE.read().clicks;
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(300, 300)));
+        assert_eq!(MENU_MOUSE.read().clicks, clicks_before + 1);
+        assert_eq!(tracker.observe(30_000, &ps_idle, &[], &menu_mice()), InputFamily::Pc);
+
+        // Switch to Xbox, then scroll wheel on menu -> immediate switch to PC.
+        assert_eq!(tracker.observe(50_000, &xbox_pressed, &[], &menu_mice()), InputFamily::Xbox);
+        assert_eq!(tracker.observe(70_000, &xbox_idle, &[], &menu_mice()), InputFamily::Xbox);
+        let wheel_before = MENU_MOUSE.read().wheel;
+        assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(120), 0));
+        assert_eq!(MENU_MOUSE.read().wheel, wheel_before + 1);
+        assert_eq!(tracker.observe(80_000, &xbox_idle, &[], &menu_mice()), InputFamily::Pc);
+
+        // Switch back to PlayStation, then move cursor continuously past HOLD_US -> switches to PC.
+        assert_eq!(tracker.observe(100_000, &ps_pressed, &[], &menu_mice()), InputFamily::PlayStation);
+        assert_eq!(tracker.observe(120_000, &ps_idle, &[], &menu_mice()), InputFamily::PlayStation);
+        let motion_before = MENU_MOUSE.read().motion;
+        let mut now = 120_000u64;
+        let mut active = InputFamily::PlayStation;
+        for step in 1..=6 {
+            now += 25_000;
+            let x = 300 + step * 15;
+            let y = 300 + step * 10;
+            assert!(window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEMOVE, 0, lparam_xy(x, y)));
+            active = tracker.observe(now, &ps_idle, &[], &menu_mice());
+        }
+        assert!(now - 120_000 >= HOLD_US);
+        assert!(MENU_MOUSE.read().motion > motion_before);
+        assert_eq!(active, InputFamily::Pc, "sustained menu mouse movement must switch tracker to PC");
+
+        // Disallow menu mouse (Controller Only): events must no longer advance MENU_MOUSE.
+        set_allowed(false);
+        let gated_before = MENU_MOUSE.read();
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_LBUTTONDOWN, 0, lparam_xy(100, 100)));
+        assert!(!window_message_with_size(UiMode::Menu, Some((1000, 1000)), wm::WM_MOUSEWHEEL, wparam_wheel(120), 0));
+        assert_eq!(MENU_MOUSE.read(), gated_before);
+    }
 }

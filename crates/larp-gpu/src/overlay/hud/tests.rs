@@ -137,13 +137,16 @@ fn the_keys_are_right_shift_f12_and_f11_unless_named() {
     assert_eq!(keys.toggle, Chord { modifier: Modifier::RightShift, key: 0x7B });
     assert_eq!(keys.cycle, Chord { modifier: Modifier::RightShift, key: 0x7A });
     assert_eq!(parse_keys("rshift+f12,rshift+f11"), Ok(keys));
-    let other = parse_keys("rctrl+home, f9").expect("keys");
+    let other = parse_keys("rctrl+home, f6").expect("keys");
     assert_eq!(other.toggle, Chord { modifier: Modifier::RightCtrl, key: 0x24 });
-    assert_eq!(other.cycle, Chord { modifier: Modifier::None, key: 0x78 });
+    assert_eq!(other.cycle, Chord { modifier: Modifier::None, key: 0x75 });
     assert!(parse_keys("shift+f12,rshift+f11").unwrap_err().contains("side"));
     assert!(parse_keys("rshift+f12").is_err());
     assert!(parse_keys("rshift+f12,rshift+f12").is_err());
     assert!(parse_keys("rshift+f25,rshift+f11").is_err());
+    for bad in ["f1,rshift+f11", "rshift+f12,f9", "rshift+f10,rshift+f11", "rctrl+f1,rshift+f11", "rshift+f9,rshift+f11"] {
+        assert!(parse_keys(bad).unwrap_err().contains("reserved"), "{bad} must be refused");
+    }
 }
 
 /// Whether the Control Deck's contract files must be there. The Deck's side
@@ -326,7 +329,10 @@ fn taken(name: &str, value: &str) -> Result<(), String> {
 #[test]
 fn each_variable_is_checked_by_the_runtimes_parser() {
     assert_eq!(taken("LARP_OVERLAY_KEYS", "rshift+f12,rshift+f11"), Ok(()));
-    assert_eq!(taken("LARP_OVERLAY_KEYS", "rctrl+home, f9"), Ok(()));
+    assert_eq!(taken("LARP_OVERLAY_KEYS", "rctrl+home, f6"), Ok(()));
+    assert!(taken("LARP_OVERLAY_KEYS", "rctrl+home, f9").is_err(), "F9 is reserved");
+    assert!(taken("LARP_OVERLAY_KEYS", "f1, rshift+f11").is_err(), "F1 is reserved");
+    assert!(taken("LARP_OVERLAY_KEYS", "rshift+f10, rshift+f11").is_err(), "F10 is reserved");
     assert!(taken("LARP_OVERLAY_KEYS", "rshift+f12").is_err(), "one key is not two");
     assert!(taken("LARP_OVERLAY_KEYS", "shift+f12,rshift+f11").is_err(), "a modifier with no side");
     assert_eq!(taken("LARP_OVERLAY", "custom:fps"), Ok(()));
