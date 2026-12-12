@@ -503,6 +503,11 @@ pub(super) fn find(p: &Program, st: &Structured, u: &super::uniform::Uniformity)
                 continue;
             };
             let Some(w) = inst.read(Reg::V(reg)) else { continue };
+            // Uniformity is the single authority: never skip an exchange unless
+            // Uniformity proves the read source is wave-uniform at this read site.
+            if u.use_class(w, b) > super::uniform::Class::WaveUniform {
+                continue;
+            }
             let guard = st.guards[b][i];
             let mut facts = vec![(st.reach[b], true)];
             facts.extend(guard.map(|g| (g, true)));
@@ -534,13 +539,10 @@ pub(super) fn find(p: &Program, st: &Structured, u: &super::uniform::Uniformity)
             }
             // What the read is made of, and whether every lane of the console wave that
             // holds it holds the same: see [`alike`].
-            match alike(p, &def, &regions, w, b) {
-                Ok((needed, compares)) => {
-                    made.reads.insert((b, i));
-                    made.needed.extend(needed);
-                    made.compares.extend(compares);
-                }
-                Err(_) => {}
+            if let Ok((needed, compares)) = alike(p, &def, &regions, u, w, b) {
+                made.reads.insert((b, i));
+                made.needed.extend(needed);
+                made.compares.extend(compares);
             }
         }
     }
@@ -562,6 +564,7 @@ fn alike(
     p: &Program,
     def: &HashMap<Value, (usize, Option<usize>)>,
     regions: &[(usize, Vec<bool>)],
+    uniformity: &super::uniform::Uniformity,
     w: Value,
     at: usize,
 ) -> Result<(HashSet<Value>, HashSet<(usize, usize)>), usize> {
@@ -586,6 +589,9 @@ fn alike(
         if !seen.insert((v, u)) {
             continue;
         }
+        if uniformity.use_class(v, u) > super::uniform::Class::WaveUniform {
+            return Err(p.blocks[u].offset);
+        }
         needed.insert(v);
         let Some(&(b, i)) = def.get(&v) else { continue };
         if apart(b, u) {
@@ -605,7 +611,9 @@ fn alike(
                 if let Some(Kind::Select(_, m)) = kind(&p.blocks[b].insts[i])
                     && let Some(&(cb, Some(ci))) = def.get(&m)
                 {
-                    if apart(cb, b) {
+                    if apart(cb, b)
+                        || uniformity.use_class(m, b) > super::uniform::Class::WaveUniform
+                    {
                         return Err(p.blocks[b].offset);
                     }
                     compares.insert((cb, ci));

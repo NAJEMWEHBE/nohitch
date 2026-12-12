@@ -772,6 +772,11 @@ impl Module {
         out
     }
 
+    #[cfg(test)]
+    pub(crate) fn ret_count(&self) -> usize {
+        self.blocks.iter().filter(|b| matches!(b.term, Some(Term::Ret))).count()
+    }
+
     pub fn write(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
