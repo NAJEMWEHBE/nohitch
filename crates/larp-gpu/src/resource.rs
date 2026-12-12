@@ -1857,38 +1857,35 @@ pub(crate) fn census() -> Census {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The bytes `texture`'s owning device allocates for a texture described by
-/// `desc`. Querying `texture.GetDevice` avoids lazily initializing the global
-/// host device singleton when unit tests construct a `HostTexture` on a
-/// standalone test device.
+/// The bytes `device` allocates for a texture described by `desc`.
 fn host_bytes(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    device: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Device>,
     desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> u64 {
-    let mut device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
-    // SAFETY: plain queries on a live resource and its owning device.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            return device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
-        }
-    }
-    0
+    let Some(device) = device else {
+        return 0;
+    };
+    // SAFETY: plain allocation-info query on the texture's owning device.
+    unsafe { device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let bytes = host_bytes(&texture, desc);
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain query on a live resource for its owning device; avoids
+        // lazily initializing the global host singleton in standalone tests.
+        let device = unsafe { texture.GetDevice(&mut device).ok().and(device) };
+        let bytes = host_bytes(device.as_ref(), desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
-            shape: shape_of(&texture, &desc),
+            shape: shape_of(device.as_ref(), &desc),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -2064,28 +2061,24 @@ impl Drop for HostTexture {
     }
 }
 
-/// The mips, array slices (one for a volume) and planes of host texture
-/// `texture`, of description `desc`.
+/// The mips, array slices (one for a volume) and planes of a host texture
+/// of description `desc` on `device`.
 fn shape_of(
-    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    device: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Device>,
     desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
 ) -> [u32; 3] {
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
+        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
     };
     let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain queries: the texture's device, and a format's planes
-    // into a structure of the given size.
-    unsafe {
-        if texture.GetDevice(&mut device).is_ok()
-            && let Some(device) = &device
-        {
-            let asked =
-                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
-            if asked.is_err() {
-                info.PlaneCount = 1;
-            }
+    if let Some(device) = device {
+        // SAFETY: plain query for a format's planes into a structure of the
+        // given size on the texture's owning device.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32)
+        };
+        if asked.is_err() {
+            info.PlaneCount = 1;
         }
     }
     let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
@@ -3520,10 +3513,38 @@ mod tests {
 
     #[test]
     fn host_texture_test_helpers_do_not_initialize_host_device() {
+        const CHILD_ENV: &str = "LARP_TEST_HOST_TEXTURE_NO_INIT_CHILD";
+        const TEST_NAME: &str = "resource::tests::host_texture_test_helpers_do_not_initialize_host_device";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Run in an isolated child test process so global HOST OnceLock state
+            // initialized by earlier unrelated tests (e.g. draw/pipeline tests
+            // under --test-threads=1) cannot make the assertion fail or pass
+            // vacuously.
+            let exe = std::env::current_exe().expect("current test executable");
+            let output = std::process::Command::new(exe)
+                .args(["--exact", TEST_NAME, "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated child test `{TEST_NAME}` failed (status={}):\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        assert!(
+            !crate::host::host_initialized(),
+            "fresh test process must not have created a host D3D12 device"
+        );
 
         let device: Option<ID3D12Device> = (|| {
             if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }
@@ -3578,21 +3599,22 @@ mod tests {
         }
         let tex = tex.unwrap();
 
-        let initialized_before = crate::host::host_initialized();
+        assert!(
+            !crate::host::host_initialized(),
+            "standalone test device setup must not initialize the global host D3D12 device"
+        );
 
         let with_layout = HostTexture::test_with_layout(tex.clone(), crate::barriers::LAYOUT_COMMON);
         assert!(with_layout.bytes > 0, "host_bytes should report non-zero allocation size from the texture's device");
-        assert_eq!(
-            crate::host::host_initialized(),
-            initialized_before,
+        assert!(
+            !crate::host::host_initialized(),
             "HostTexture::test_with_layout must not initialize the global host D3D12 device"
         );
 
         let own = HostTexture::test_own(tex, 0);
         assert!(own.bytes > 0, "host_bytes should report non-zero allocation size for own textures");
-        assert_eq!(
-            crate::host::host_initialized(),
-            initialized_before,
+        assert!(
+            !crate::host::host_initialized(),
             "HostTexture::test_own must not initialize the global host D3D12 device"
         );
     }
