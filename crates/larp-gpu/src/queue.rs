@@ -3295,6 +3295,12 @@ mod tests {
 
     #[test]
     fn probe_43_worker_panic_drains_queued_signal_and_wakes_fence_waiter() {
+        // `fence::signal` runs `release_held` over the process-wide `WAITING`
+        // list, so it must not interleave with tests that park synthetic
+        // entries there.
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -4430,6 +4436,15 @@ mod tests {
             run_submit_op(op);
         })
         .expect("worker should spawn");
+        // Declared after `worker`, so it drops first: a failed assertion below
+        // opens the gate before `SubmitWorker::drop` joins the worker.
+        struct OpenGateOnDrop(Arc<AtomicBool>);
+        impl Drop for OpenGateOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _open_gate = OpenGateOnDrop(release_gate.clone());
 
         // Block the worker so queued Wait and Signal ops stay pending while the title releases fences.
         worker.enqueue(SubmitOp::Signal {
@@ -4484,25 +4499,36 @@ mod tests {
         let mut q_sig: This = std::ptr::null_mut();
         assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q_sig), S_OK);
         {
-            let mut held = lock(&queue(q_sig).held);
-            held.push(Held::Signal(FenceRef::new(out), 7));
+            // Hold `RELEASING` while `q_sig` carries synthetic entries in
+            // `WAITING`, so no `release_held` pass (a fence signal, the late
+            // helper, the value watcher) can run them; `held_report` only
+            // try-locks `WAITING`. Take `q_sig` back off before letting go.
+            let _one = releasing(Releaser::Queue);
+            {
+                let mut held = lock(&queue(q_sig).held);
+                held.push(Held::Signal(FenceRef::new(out), 7));
+            }
+            lock(&WAITING).push(q_sig as usize);
+            let report_sig = held_report_with_worker(None);
+            let report_run = {
+                {
+                    let mut held = lock(&queue(q_sig).held);
+                    held.clear();
+                    held.push(Held::Run(Vec::new(), vec![0], [0; 2], None));
+                }
+                held_report_with_worker(None)
+            };
+            lock(&queue(q_sig).held).clear();
+            lock(&WAITING).retain(|&w| w != q_sig as usize);
+            assert!(
+                report_sig.iter().any(|l| l.contains("stands at a signal of the fence") && l.contains("to 7")),
+                "expected held_report to format leading Held::Signal(FenceRef); got {report_sig:?}"
+            );
+            assert!(
+                report_run.iter().any(|l| l.contains("stands at a submission of 1 lists")),
+                "expected held_report to format leading 4-field Held::Run; got {report_run:?}"
+            );
         }
-        lock(&WAITING).push(q_sig as usize);
-        let report_sig = held_report_with_worker(None);
-        assert!(
-            report_sig.iter().any(|l| l.contains("stands at a signal of the fence") && l.contains("to 7")),
-            "expected held_report to format leading Held::Signal(FenceRef); got {report_sig:?}"
-        );
-        {
-            let mut held = lock(&queue(q_sig).held);
-            held.clear();
-            held.push(Held::Run(Vec::new(), vec![0], [0; 2], None));
-        }
-        let report_run = held_report_with_worker(None);
-        assert!(
-            report_run.iter().any(|l| l.contains("stands at a submission of 1 lists")),
-            "expected held_report to format leading 4-field Held::Run; got {report_run:?}"
-        );
         assert_eq!(release(q_sig), 0);
 
         // Delivering gate = 1 sets both held signals and releases their FenceRefs cleanly.
