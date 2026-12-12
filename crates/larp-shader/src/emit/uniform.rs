@@ -33,6 +33,9 @@ pub(super) enum Class {
     PerLane = 2,
 }
 
+/// Reason an [`ExchangePlan`] failed consistency verification.
+pub(super) type Why = &'static str;
+
 /// Optional contextual inputs for [`Uniformity::analyze`].
 #[derive(Default, Clone, Copy)]
 pub(super) struct Context<'a> {
@@ -42,74 +45,230 @@ pub(super) struct Context<'a> {
     pub res: Option<&'a Resources>,
     pub own_bits: Option<&'a OwnBits>,
     pub local: bool,
-    /// Whether lowering has exchange storage available for 2-half wave64 exchanges
-    /// (fits within the 32 KiB TGSM cap and `lds_ok` / LDS barrier placement permits
-    /// exchanging halves). Conservative default is `false` so callers that have not
-    /// validated TGSM/LDS availability never assume an exchange lowering may disable.
-    pub exchange_storage: bool,
 }
 
-/// Source operand kind for cross-lane ops whose exchange behavior depends on
-/// whether `src0` is a vector register (e.g. `v_readfirstlane_b32`, where lowering
-/// never exchanges scalar or constant sources).
+/// Site key in an [`ExchangePlan`] identifying one wave-wide operation or block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum ExchangeSrc {
-    /// VGPR source (`Operand::Vector`).
-    Vector,
-    /// SGPR source (`Operand::Scalar` with `code != NULL`).
-    Scalar,
-    /// Inline constant, literal, or `NULL`.
-    Const,
+pub(super) enum SiteKey {
+    /// `v_readfirstlane_b32` at `(block, inst)`.
+    ReadFirstLane(usize, usize),
+    /// `v_readlane_b32` at `(block, inst)`.
+    ReadLane(usize, usize),
+    /// Low dword `lo` of a tracked lane mask read as data (`mask_dword`).
+    Ballot(Value),
+    /// Mask-SOP `scc` output in `st.scc_some`.
+    SccWaveTest(Value),
+    /// Whole-wave section output (`Shape::Active` with `op != Op::AddH`, `Shape::ActiveF64`).
+    WaveReduction(Value),
+    /// Whole-wave 16-bit float sum output (`Shape::Active(Op::AddH)`).
+    HalfSum(Value),
+    /// `st.wide` branch block with `st.wave_any[b].is_some()`.
+    WideBranch(usize),
+    /// Block where `ds_read*` sees barrier-synchronised LDS across the console wave.
+    DsReadBlock(usize),
 }
 
-impl ExchangeSrc {
-    /// Classifies a GFX10 source [`Operand`] for [`ExchangeKind`].
-    pub(super) fn of(op: Option<&Operand>) -> Self {
-        match op {
-            Some(Operand::Vector { .. }) => Self::Vector,
-            Some(Operand::Scalar { code, .. }) if *code != NULL => Self::Scalar,
-            _ => Self::Const,
+/// How lowering achieves wave-wide agreement for a [`SiteKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum SiteMode {
+    /// Absent / no wave-wide guarantee.
+    None,
+    /// One host wave holds the console wave (no LDS halves exchange).
+    OneHostWave,
+    /// Two host halves exchange and synchronise through LDS plus a group barrier.
+    HalvesExchange,
+}
+
+/// Explicit lowering plan driving [`Uniformity::analyze`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExchangePlan {
+    pub console_wave: u32,
+    pub host_wave: u32,
+    pub group: u32,
+    pub local: bool,
+    pub wave_size: Option<u32>,
+    pub console_lanes: bool,
+    pub split_lds: bool,
+    pub exchange_slot: Option<u32>,
+    pub halves_slot: Option<u32>,
+    pub batch_slots: Option<(u32, u32)>,
+    pub gone_slot: Option<u32>,
+    pub lds_dwords: u32,
+    pub sites: HashMap<SiteKey, SiteMode>,
+}
+
+impl ExchangePlan {
+    /// Empty plan: no wave-wide sites, `split_lds = false`, no reserved slots.
+    pub(super) fn empty(console_wave: u32, host_wave: u32, group: u32, local: bool) -> Self {
+        Self {
+            console_wave,
+            host_wave,
+            group,
+            local,
+            wave_size: None,
+            console_lanes: false,
+            split_lds: false,
+            exchange_slot: None,
+            halves_slot: None,
+            batch_slots: None,
+            gone_slot: None,
+            lds_dwords: 0,
+            sites: HashMap::new(),
         }
     }
-}
 
-/// Site kind that relies on wave-wide agreement across a console wave64's two
-/// 32-lane host halves (or on a single host wave holding a `group <= 32` group).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum ExchangeKind {
-    /// `v_readfirstlane_b32` with its `src0` operand kind. Only `ExchangeSrc::Vector`
-    /// participates in a wave-wide exchange; `Scalar` and `Const` sources keep their
-    /// own input class (ISA meaning; lowering never exchanges non-vector `src0`).
-    ReadFirstLane(ExchangeSrc),
-    /// `v_readlane_b32` with its `src0` operand kind (for a `<= WaveUniform` lane
-    /// index; a `PerLane` lane index always stays `PerLane`). Only `ExchangeSrc::Vector`
-    /// upgrades `PerLane -> WaveUniform`.
-    ReadLane(ExchangeSrc),
-    /// Reading a tracked lane mask as integer data (`mask_dword` / ballot).
-    Ballot,
-    /// SCC written by a mask-producing SOP (`st.scc_some` / `waveAnyTrue`).
-    SccWaveTest,
-    /// Whole-wave reduction (`Shape::Active(op != Op::AddH)` / `Shape::ActiveF64`).
-    WaveReduction,
-    /// Whole-wave 16-bit float balanced-tree sum (`Shape::Active(Op::AddH)` / `half_sum`),
-    /// which requires a full 64-lane multiple (`group % 64 == 0`).
-    HalfSum,
-    /// Wave-wide branch (`st.wide` / `wave_wide`; requires `group > 32` and `st.wave_any[b].is_some()`).
-    WideBranch,
-    /// `ds_read*` synchronizing with prior LDS writes across console-wave halves.
-    DsRead,
-}
+    /// Mode for `key` (`SiteMode::None` when absent).
+    pub(super) fn mode(&self, key: SiteKey) -> SiteMode {
+        self.sites.get(&key).copied().unwrap_or(SiteMode::None)
+    }
 
-/// How lowering achieves wave-wide agreement at a site `(b, kind)` on a 32-lane host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum ExchangeMode {
-    /// Cannot achieve wave-wide agreement here (keep `PerLane` / source class).
-    None,
-    /// One 32-lane host wave holds the entire thread group (`1 <= group <= 32`):
-    /// wave-wide without any LDS + group-barrier halves exchange.
-    OneHostWave,
-    /// Two 32-lane host halves exchange/synchronize via LDS + group barrier at `b`.
-    HalvesExchange,
+    /// Whether `key` has a wave-wide guarantee (`OneHostWave` or `HalvesExchange`).
+    pub(super) fn is_wave_wide(&self, key: SiteKey) -> bool {
+        self.mode(key) != SiteMode::None
+    }
+
+    /// Whether `key` performs a two-half LDS + group-barrier exchange.
+    pub(super) fn is_halves_exchange(&self, key: SiteKey) -> bool {
+        self.mode(key) == SiteMode::HalvesExchange
+    }
+
+    /// Whether the thread group fits in one console wave (`group > 0 && group <= console_wave`).
+    pub(super) fn single_console_wave(&self) -> bool {
+        self.group > 0 && self.group <= self.console_wave
+    }
+
+    /// Whether the thread group fits in one host wave (`group > 0 && group <= host_wave`).
+    pub(super) fn one_host_wave(&self) -> bool {
+        self.group > 0 && self.group <= self.host_wave
+    }
+
+    /// Whether each console wave is split across two host waves
+    /// (`console_wave > host_wave && !one_host_wave()`).
+    pub(super) fn split_wave(&self) -> bool {
+        self.console_wave > self.host_wave && !self.one_host_wave()
+    }
+
+    /// Verifies that every active site in `self` is consistent with the converged
+    /// [`Uniformity`] analysis `u`.
+    pub(super) fn verify_against(&self, u: &Uniformity) -> Result<(), Why> {
+        if self.console_wave != u.console_wave {
+            return Err("exchange plan console_wave disagrees with analysis");
+        }
+        if self.group != u.group {
+            return Err("exchange plan group size disagrees with analysis");
+        }
+        if self.local != u.local {
+            return Err("exchange plan local mode disagrees with analysis");
+        }
+        for (&key, &mode) in &self.sites {
+            if mode == SiteMode::None {
+                continue;
+            }
+            if self.local {
+                return Err("exchange plan has a wave-wide site in local mode");
+            }
+            if mode == SiteMode::OneHostWave && self.split_wave() {
+                return Err("exchange plan uses OneHostWave under split_wave");
+            }
+            if mode == SiteMode::HalvesExchange && (!self.split_wave() || self.group == 0) {
+                return Err("exchange plan uses HalvesExchange without a split console wave");
+            }
+            match key {
+                SiteKey::ReadFirstLane(b, i) => {
+                    if !u.readfirstlane_sites.contains(&(b, i)) {
+                        return Err("ReadFirstLane site is not a reachable v_readfirstlane_b32");
+                    }
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(b) {
+                        return Err("ReadFirstLane halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::ReadLane(b, i) => {
+                    let Some(&c_lane) = u.readlane_lane_class.get(&(b, i)) else {
+                        return Err("ReadLane site is not a reachable v_readlane_b32");
+                    };
+                    if c_lane > Class::WaveUniform {
+                        return Err("ReadLane site has a per-lane lane index");
+                    }
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(b) {
+                        return Err("ReadLane halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::Ballot(lo) => {
+                    if !u.ballot_masks.contains(&lo) {
+                        return Err("Ballot site is not a tracked mask low dword");
+                    }
+                    let def_b = u
+                        .def_block
+                        .get(lo.0 as usize)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(0);
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(def_b) {
+                        return Err("Ballot halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::SccWaveTest(w) => {
+                    if !u.scc_some_vals.contains(&w) {
+                        return Err("SccWaveTest site is not in st.scc_some");
+                    }
+                    let Some(def_b) = u.def_block.get(w.0 as usize).copied().flatten() else {
+                        return Err("SccWaveTest value has no defining block");
+                    };
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(def_b) {
+                        return Err("SccWaveTest halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::WaveReduction(w) => {
+                    if !u.wave_reduction_vals.contains(&w) {
+                        return Err("WaveReduction site is not a whole-wave reduction output");
+                    }
+                    let Some(def_b) = u.def_block.get(w.0 as usize).copied().flatten() else {
+                        return Err("WaveReduction value has no defining block");
+                    };
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(def_b) {
+                        return Err("WaveReduction halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::HalfSum(w) => {
+                    if self.console_wave != 64
+                        || self.group == 0
+                        || !self.group.is_multiple_of(64)
+                    {
+                        return Err("HalfSum site requires wave64 and a group multiple of 64");
+                    }
+                    if !u.half_sum_vals.contains(&w) {
+                        return Err("HalfSum site is not a Shape::Active(Op::AddH) output");
+                    }
+                    let Some(def_b) = u.def_block.get(w.0 as usize).copied().flatten() else {
+                        return Err("HalfSum value has no defining block");
+                    };
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(def_b) {
+                        return Err("HalfSum halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::WideBranch(b) => {
+                    if self.one_host_wave() {
+                        return Err("WideBranch site is not valid on one host wave");
+                    }
+                    if !u.valid_wide_branches.contains(&b) {
+                        return Err("WideBranch site is not a st.wide branch with wave_any");
+                    }
+                    if mode == SiteMode::HalvesExchange && !u.once_barrier(b) {
+                        return Err("WideBranch halves exchange site is not once_barrier");
+                    }
+                }
+                SiteKey::DsReadBlock(b) => {
+                    if b >= u.once_wave.len() {
+                        return Err("DsReadBlock index is out of range");
+                    }
+                    if !u.once_barrier(b) {
+                        return Err("DsReadBlock site is not once_barrier");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Canonical value number assigned by [`VnTable`].
@@ -219,9 +378,9 @@ impl Stay {
 /// Result of [`Uniformity::analyze`].
 #[derive(Debug)]
 pub(super) struct Uniformity {
+    console_wave: u32,
     group: u32,
     local: bool,
-    exchange_storage: bool,
     val_class: Vec<Class>,
     def_block: Vec<Option<usize>>,
     loops: Vec<NaturalLoop>,
@@ -236,10 +395,18 @@ pub(super) struct Uniformity {
     once_group: Vec<bool>,
     bool_support: HashMap<Bool, Vec<Atom>>,
     vn: VnTable,
+    readfirstlane_sites: HashSet<(usize, usize)>,
+    readlane_lane_class: HashMap<(usize, usize), Class>,
+    ballot_masks: HashSet<Value>,
+    scc_some_vals: HashSet<Value>,
+    wave_reduction_vals: HashSet<Value>,
+    half_sum_vals: HashSet<Value>,
+    valid_wide_branches: HashSet<usize>,
 }
 
 impl Uniformity {
-    /// Analyzes `p` as structured by `st` for a thread group of `group` threads.
+    /// Analyzes `p` as structured by `st` for a thread group of `group` threads under
+    /// the explicit lowering [`ExchangePlan`] `plan`.
     /// Returns `None` if any block has an indirect exit (`Exit::Indirect` / `LaneExit::Indirect`)
     /// or if the CFG is irreducible.
     pub(super) fn analyze(
@@ -247,7 +414,15 @@ impl Uniformity {
         st: &Structured,
         group: u32,
         ctx: &Context<'_>,
+        plan: &ExchangePlan,
     ) -> Option<Self> {
+        let console_wave = if p.wave64 { 64 } else { 32 };
+        assert_eq!(
+            console_wave, plan.console_wave,
+            "ExchangePlan::console_wave ({}) must match p.wave64 ({console_wave})",
+            plan.console_wave
+        );
+
         let n = p.blocks.len();
         if st.exits.len() != n {
             return None;
@@ -660,9 +835,9 @@ impl Uniformity {
         seed_entry_inputs(p, ctx, &mut val_class);
 
         let mut u = Uniformity {
+            console_wave,
             group,
             local: ctx.local,
-            exchange_storage: ctx.exchange_storage,
             val_class,
             def_block,
             loops,
@@ -677,6 +852,13 @@ impl Uniformity {
             once_group: (0..n).map(&reached).collect(),
             bool_support,
             vn,
+            readfirstlane_sites: HashSet::new(),
+            readlane_lane_class: HashMap::new(),
+            ballot_masks: HashSet::new(),
+            scc_some_vals: HashSet::new(),
+            wave_reduction_vals: HashSet::new(),
+            half_sum_vals: HashSet::new(),
+            valid_wide_branches: HashSet::new(),
         };
         let n_loops = u.loops.len();
         u.loop_uniform_wave = vec![true; n_loops];
@@ -697,10 +879,7 @@ impl Uniformity {
                     } => {
                         if taken == not_taken {
                             Class::GroupUniform
-                        } else if st.wide.contains(&d)
-                            && st.wave_any.get(d).copied().flatten().is_some()
-                            && u.wave_wide_at(d, ExchangeKind::WideBranch)
-                        {
+                        } else if plan.is_wave_wide(SiteKey::WideBranch(d)) {
                             u.bool_class_cached(when, d).min(Class::WaveUniform)
                         } else {
                             u.bool_class_cached(when, d)
@@ -805,7 +984,7 @@ impl Uniformity {
                     if u.val_class[phi.value.0 as usize] == Class::PerLane {
                         continue;
                     }
-                    let new_c = eval_phi(&u, st, block, b, phi, &phi_ctrl[b], &reached);
+                    let new_c = eval_phi(&u, plan, st, block, b, phi, &phi_ctrl[b], &reached);
                     raise(&mut u.val_class, phi.value, new_c, &mut changed);
                 }
 
@@ -829,13 +1008,13 @@ impl Uniformity {
                                 Some(&Shape::K(_)) => Class::GroupUniform,
                                 Some(&Shape::Value(v)) => u.use_class(v, b),
                                 Some(&Shape::Active(op, ..)) => {
-                                    let kind = if op == wave::Op::AddH {
-                                        ExchangeKind::HalfSum
+                                    let key = if op == wave::Op::AddH {
+                                        SiteKey::HalfSum(w)
                                     } else {
-                                        ExchangeKind::WaveReduction
+                                        SiteKey::WaveReduction(w)
                                     };
                                     if (own_totals.contains(&w) && !u.once_barrier(b))
-                                        || !u.wave_wide_at(b, kind)
+                                        || !plan.is_wave_wide(key)
                                     {
                                         Class::PerLane
                                     } else {
@@ -844,7 +1023,7 @@ impl Uniformity {
                                 }
                                 Some(&Shape::ActiveF64(..)) => {
                                     if (own_totals.contains(&w) && !u.once_barrier(b))
-                                        || !u.wave_wide_at(b, ExchangeKind::WaveReduction)
+                                        || !plan.is_wave_wide(SiteKey::WaveReduction(w))
                                     {
                                         Class::PerLane
                                     } else {
@@ -862,6 +1041,7 @@ impl Uniformity {
                         p,
                         st,
                         ctx,
+                        plan,
                         desc_map: &desc_map,
                         scalar_addr: &scalar_addr,
                         own_reads: &own_reads,
@@ -876,6 +1056,59 @@ impl Uniformity {
 
             if !changed {
                 break;
+            }
+        }
+
+        // ---- 9. Record site metadata for ExchangePlan::verify_against ----
+        u.ballot_masks = st.masks.keys().copied().collect();
+        u.scc_some_vals = st.scc_some.keys().copied().collect();
+        for &d in &order {
+            if matches!(
+                st.exits[d],
+                LaneExit::Branch {
+                    taken, not_taken, ..
+                } if taken != not_taken
+            ) && st.wide.contains(&d)
+                && st.wave_any.get(d).copied().flatten().is_some()
+            {
+                u.valid_wide_branches.insert(d);
+            }
+            for sec in sections[d].values() {
+                for (&w, shape) in &sec.shapes {
+                    match shape {
+                        Shape::Active(wave::Op::AddH, ..) => {
+                            u.half_sum_vals.insert(w);
+                        }
+                        Shape::Active(..) | Shape::ActiveF64(..) => {
+                            u.wave_reduction_vals.insert(w);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (i, inst) in p.blocks[d].insts.iter().enumerate() {
+                match inst.name() {
+                    "v_readfirstlane_b32" => {
+                        u.readfirstlane_sites.insert((d, i));
+                    }
+                    "v_readlane_b32" => {
+                        let c_lane = match &inst.fields {
+                            Fields::Valu(v)
+                                if !has_special_const_src(&v.src)
+                                    && !has_exec_src(&v.src)
+                                    && v.dpp.is_none()
+                                    && v.sdwa.is_none() =>
+                            {
+                                v.src.get(1).map_or(Class::PerLane, |op| {
+                                    operand_data_class(&u, plan, st, inst, op, d)
+                                })
+                            }
+                            _ => Class::PerLane,
+                        };
+                        u.readlane_lane_class.insert((d, i), c_lane);
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -968,157 +1201,20 @@ impl Uniformity {
         self.once_group.get(b).copied().unwrap_or(false)
     }
 
+    /// Whether the thread group fits in one console wave (`group > 0 && group <= console_wave`).
+    pub(super) fn single_console_wave(&self) -> bool {
+        self.group > 0 && self.group <= self.console_wave
+    }
+
     /// Whether every thread required for a group barrier executes block `b` together:
-    /// `once_group` when `group > 64`, `once_wave` otherwise.
+    /// `once_wave` when the group fits in one console wave (`group > 0 && group <= console_wave`),
+    /// `once_group` otherwise (including unknown `group == 0`).
     pub(super) fn once_barrier(&self, b: usize) -> bool {
-        if self.group > 64 {
-            self.once_group(b)
-        } else {
+        if self.single_console_wave() {
             self.once_wave(b)
-        }
-    }
-
-    /// Whether the entire thread group fits in one 32-lane host wave (`1 <= group <= 32`).
-    ///
-    /// A one-host-wave ("small") group has no upper 32-lane half, so wave-wide ops run
-    /// directly on the single host wave without an LDS + group-barrier halves exchange.
-    pub(super) fn one_host_wave(&self) -> bool {
-        self.group > 0 && self.group <= 32
-    }
-
-    /// Single source of truth for whether and how lowering achieves wave-wide agreement
-    /// at block `b` for `kind` on a 32-lane host.
-    ///
-    /// Every [`ExchangeKind`] mirrors the exact condition checked by its lowering in
-    /// `emit/lower.rs` (reference `dev/uniformity-barrier-gating` `a258409`): where
-    /// lowering can never perform an exchange or wave-wide host op, this returns
-    /// [`ExchangeMode::None`].
-    ///
-    /// Common preconditions:
-    /// - `self.local`: in local half-wave mode (`LOCAL_WAVES`), no site exchanges halves
-    ///   or upgrades to `WaveUniform` -> [`ExchangeMode::None`].
-    /// - `self.group == 0`: unknown group size -> [`ExchangeMode::None`].
-    /// - `self.exchange_storage`: for `group > 32`, lowering must have exchange/LDS
-    ///   storage available (within the 32 KiB / 8192-dword TGSM cap and `lds_ok`),
-    ///   decided before analysis and passed in [`Context::exchange_storage`]
-    ///   (conservative default `false`).
-    /// - [`Self::once_barrier`]: every thread required by a group barrier reaches `b`
-    ///   together (`once_group` if `group > 64`, `once_wave` otherwise; stored in
-    ///   `exchange.2` and checked by `Lower::all_lanes`).
-    ///
-    /// Per-kind lowering correspondence (`lower.rs` at `a258409`):
-    /// - [`ExchangeKind::ReadFirstLane`]: `raw_firstlane` (`Lower::new`),
-    ///   `crosses_firstlane`, `Lower::valu_op` `"v_readfirstlane_b32"`, `Lower::first_lane`.
-    ///   Checks `!local`, `src == ExchangeSrc::Vector` (scalar/const `src0` sets
-    ///   `alike = true`, never exchanges, preserves source class; call site also
-    ///   excludes `waterfall.reads` and `own_bits.alike`); `group <= 32` (`one_host_wave`)
-    ///   runs `first_lane` on the single host wave (`OneHostWave`); `group > 32`
-    ///   requires `exchange_storage && once_barrier(b)` (`HalvesExchange`).
-    /// - [`ExchangeKind::ReadLane`]: `core_crosses`, `Lower::valu_op` `"v_readlane_b32"`,
-    ///   `Lower::read_lane`. Checks `!local`, `src == ExchangeSrc::Vector` (non-vector
-    ///   keeps its input class per ISA; call site also requires `c_lane <= WaveUniform`,
-    ///   matching `lane_uniform` in `"v_readlane_b32"`); `group <= 32` (`exchange.1 == true`)
-    ///   runs `read_lane` directly on the single host wave (`OneHostWave`); `group > 32`
-    ///   requires `exchange_storage && once_barrier(b)` (`HalvesExchange`).
-    /// - [`ExchangeKind::Ballot`]: `core_crosses` (`reads_mask_as_data`),
-    ///   `Lower::mask_dword`, `Lower::exchange_halves`. Checks `!local`, tracked mask
-    ///   in `st.masks` (call site `mask_data_class` also requires
-    ///   `st.active.contains(&lo) || once_barrier(def_b)` matching `MASK_ELSEWHERE`);
-    ///   `group <= 32` (`exchange.1 == true`) runs `waveActiveBallot` +
-    ///   `exchange_halves(small=true) -> (mine, 0)` (`OneHostWave`); `group > 32`
-    ///   requires `exchange_storage && once_barrier(def_b)` (`HalvesExchange`).
-    /// - [`ExchangeKind::SccWaveTest`]: `Lower::scc_some`. Checks `!local` and (at the
-    ///   `Fields::Sop` call site) `st.scc_some.contains_key(&w)` (non-`scc_some` SOPs
-    ///   writing `EXEC`/`EXEC+1` emit plain per-lane ops with no exchange); `group <= 32`
-    ///   (`!exchange.as_ref().is_some_and(|e| !e.1)`) returns `waveAnyTrue` directly
-    ///   (`OneHostWave`); `group > 32` requires `exchange_storage && once_barrier(def_b)`
-    ///   (`HalvesExchange`).
-    /// - [`ExchangeKind::WaveReduction`]: `Lower::shape` (`op != Op::AddH`),
-    ///   `Lower::active_f64_sum`. Checks `!local` (call site keeps
-    ///   `own_totals.contains(&w) && !once_barrier(b)` per-lane for per-half OR);
-    ///   `group <= 32` (`exchange.1 == true`) uses the single host wave's `waveActiveOp` /
-    ///   `waveActiveBit` / `waveActiveOp.f64` (`OneHostWave`); `group > 32` requires
-    ///   `exchange_storage && once_barrier(b)` (`HalvesExchange`).
-    /// - [`ExchangeKind::HalfSum`]: `Lower::half_sum` (from `Lower::shape` on
-    ///   `Shape::Active(Op::AddH, ..)`). Checks `!local`, `group % 64 == 0` (refuses
-    ///   `"in a wave that is not full"` for `group <= 32`, `group == 96`, etc., and
-    ///   requires `exchange == Some((_, false, _))`), `exchange_storage`, and
-    ///   `once_barrier(b)` (`HalvesExchange` only; never `OneHostWave`).
-    /// - [`ExchangeKind::WideBranch`]: `Lower::wave_wide` (called on `st.wide.contains(&b)`).
-    ///   Checks `!local`, `group > 32` (`!one_host_wave()`: refuses when `exchange.1` is
-    ///   true), `exchange_storage`, `once_barrier(b)`, and (at the `branch_div` call
-    ///   site) `st.wave_any.get(d).copied().flatten().is_some()` (refuses
-    ///   `"a wave-wide branch on a scalar condition"`) (`HalvesExchange` only; never
-    ///   `OneHostWave`).
-    /// - [`ExchangeKind::DsRead`]: `split_lds` (`Lower::new`), `lds_meetings`,
-    ///   `lds_barrier` (`Lower::inst`), `Lower::ds`. Checks `!local` (`!own_barriers`)
-    ///   and `once_barrier(b)` always (divergent LDS reads stay `PerLane`, and
-    ///   `lds_meetings` regions with `!all[b]` omit per-access `lds_barrier`);
-    ///   `group <= 32` (`split == false`) needs no halves barrier (`OneHostWave` iff
-    ///   `once_barrier(b)`); `group > 32` requires `exchange_storage` (`lds_ok`) and
-    ///   `once_barrier(b)` (`HalvesExchange`).
-    pub(super) fn exchange_mode(&self, b: usize, kind: ExchangeKind) -> ExchangeMode {
-        if self.local || self.group == 0 {
-            return ExchangeMode::None;
-        }
-        match kind {
-            ExchangeKind::ReadFirstLane(src) | ExchangeKind::ReadLane(src)
-                if src != ExchangeSrc::Vector =>
-            {
-                return ExchangeMode::None;
-            }
-            ExchangeKind::HalfSum => {
-                if !self.group.is_multiple_of(64) {
-                    return ExchangeMode::None;
-                }
-                return if self.exchange_storage && self.once_barrier(b) {
-                    ExchangeMode::HalvesExchange
-                } else {
-                    ExchangeMode::None
-                };
-            }
-            ExchangeKind::WideBranch => {
-                if self.one_host_wave() {
-                    return ExchangeMode::None;
-                }
-                return if self.exchange_storage && self.once_barrier(b) {
-                    ExchangeMode::HalvesExchange
-                } else {
-                    ExchangeMode::None
-                };
-            }
-            _ => {}
-        }
-        if self.one_host_wave() {
-            if matches!(kind, ExchangeKind::DsRead) && !self.once_barrier(b) {
-                return ExchangeMode::None;
-            }
-            return ExchangeMode::OneHostWave;
-        }
-        if self.exchange_storage && self.once_barrier(b) {
-            ExchangeMode::HalvesExchange
         } else {
-            ExchangeMode::None
+            self.once_group(b)
         }
-    }
-
-    /// Whether lowering will perform a 2-half LDS + group-barrier exchange at `(b, kind)`.
-    ///
-    /// Returns `false` for one-host-wave groups (`group <= 32`), which never need a
-    /// halves exchange, as well as whenever `local`, missing `exchange_storage`,
-    /// `!once_barrier(b)`, or a non-exchanging operand kind prevents exchanging halves.
-    pub(super) fn exchange_at(&self, b: usize, kind: ExchangeKind) -> bool {
-        self.exchange_mode(b, kind) == ExchangeMode::HalvesExchange
-    }
-
-    /// Whether `(b, kind)` achieves wave-wide agreement on a 32-lane host — either
-    /// directly in one host wave ([`ExchangeMode::OneHostWave`]) or via a halves
-    /// exchange ([`ExchangeMode::HalvesExchange`]).
-    ///
-    /// Every `PerLane -> WaveUniform` upgrade in this module that relies on wave-wide
-    /// host execution or halves exchange goes through this check.
-    pub(super) fn wave_wide_at(&self, b: usize, kind: ExchangeKind) -> bool {
-        self.exchange_mode(b, kind) != ExchangeMode::None
     }
 
     /// `PerLane` branches (by block) whose region contains a block of `needs`, or that
@@ -1333,15 +1429,18 @@ fn seed_entry_inputs(p: &Program, ctx: &Context<'_>, val_class: &mut [Class]) {
 
 /// Role B: reading a lane mask dword `v` as integer data at block `at`.
 /// Never produces `GroupUniform`.
-fn mask_data_class(u: &Uniformity, st: &Structured, v: Value, at: usize) -> Class {
+fn mask_data_class(
+    u: &Uniformity,
+    plan: &ExchangePlan,
+    st: &Structured,
+    v: Value,
+    at: usize,
+) -> Class {
     let lo = st.highs.get(&v).copied().unwrap_or(v);
     if !st.masks.contains_key(&lo) {
         return Class::PerLane;
     }
-    let def_b = u.def_block.get(lo.0 as usize).copied().flatten().unwrap_or(0);
-    let base = if (st.active.contains(&lo) || u.once_barrier(def_b))
-        && u.wave_wide_at(def_b, ExchangeKind::Ballot)
-    {
+    let base = if plan.is_wave_wide(SiteKey::Ballot(lo)) {
         Class::WaveUniform
     } else {
         Class::PerLane
@@ -1352,6 +1451,7 @@ fn mask_data_class(u: &Uniformity, st: &Structured, v: Value, at: usize) -> Clas
 #[allow(clippy::too_many_arguments)]
 fn eval_phi(
     u: &Uniformity,
+    plan: &ExchangePlan,
     st: &Structured,
     block: &crate::ir::Block,
     b: usize,
@@ -1415,7 +1515,7 @@ fn eval_phi(
             continue;
         }
         if any_mask {
-            c = c.max(mask_data_class(u, st, arg, b));
+            c = c.max(mask_data_class(u, plan, st, arg, b));
         } else {
             c = c.max(u.use_class(arg, b));
         }
@@ -1437,6 +1537,7 @@ struct TransferEnv<'a> {
     p: &'a Program,
     st: &'a Structured,
     ctx: &'a Context<'a>,
+    plan: &'a ExchangePlan,
     desc_map: &'a HashMap<Site, &'a Source>,
     scalar_addr: &'a HashMap<Site, Address>,
     own_reads: &'a HashSet<Value>,
@@ -1655,22 +1756,16 @@ fn pair_mask_bool(st: &Structured, wave64: bool, inst: &Inst, code: u8, write: b
     }
 }
 
-fn reads_mask_as_data_local(st: &Structured, inst: &Inst) -> bool {
-    match &inst.fields {
-        Fields::Sop { src, .. } => src.iter().any(|op| match *op {
-            Operand::Scalar { code, dwords } if code != NULL => (0..dwords).any(|k| {
-                let r = Reg::S(code + k);
-                is_exec_reg(r) || inst.read(r).is_some_and(|v| is_mask_value(st, v))
-            }),
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-fn read_data_class(u: &Uniformity, st: &Structured, reg: Reg, v: Value, at: usize) -> Class {
+fn read_data_class(
+    u: &Uniformity,
+    plan: &ExchangePlan,
+    st: &Structured,
+    reg: Reg,
+    v: Value,
+    at: usize,
+) -> Class {
     if is_exec_reg(reg) || is_mask_value(st, v) {
-        mask_data_class(u, st, v, at)
+        mask_data_class(u, plan, st, v, at)
     } else {
         u.use_class(v, at)
     }
@@ -1678,6 +1773,7 @@ fn read_data_class(u: &Uniformity, st: &Structured, reg: Reg, v: Value, at: usiz
 
 fn operand_data_class(
     u: &Uniformity,
+    plan: &ExchangePlan,
     st: &Structured,
     inst: &Inst,
     op: &Operand,
@@ -1698,7 +1794,7 @@ fn operand_data_class(
                 let r = Reg::S(code + k);
                 let rc = inst
                     .read(r)
-                    .map_or(Class::PerLane, |v| read_data_class(u, st, r, v, at));
+                    .map_or(Class::PerLane, |v| read_data_class(u, plan, st, r, v, at));
                 c = c.max(rc);
             }
             c
@@ -1761,7 +1857,7 @@ fn eval_inst(
             if is_exec_reg(r) || !regs.contains(&r) {
                 continue;
             }
-            c = c.max(read_data_class(u, st, r, v, b));
+            c = c.max(read_data_class(u, env.plan, st, r, v, b));
         }
         c
     };
@@ -1808,9 +1904,7 @@ fn eval_inst(
                         let c = if is_exec_reg(r) {
                             exec_c
                         } else if r == Reg::Scc {
-                            if st.scc_some.contains_key(&w)
-                                && u.wave_wide_at(b, ExchangeKind::SccWaveTest)
-                            {
+                            if env.plan.is_wave_wide(SiteKey::SccWaveTest(w)) {
                                 Class::WaveUniform
                             } else {
                                 Class::PerLane
@@ -1827,15 +1921,6 @@ fn eval_inst(
                     .collect();
             }
 
-            // Mask-as-data SOP (ballots, bit counts, compares on masks, copying a mask dword as data).
-            if reads_mask_as_data_local(st, inst) {
-                let mut c = Class::WaveUniform;
-                for &(r, v) in &inst.reads {
-                    c = c.max(read_data_class(u, st, r, v, b));
-                }
-                return inst.writes.iter().map(|&(_, w)| (w, c)).collect();
-            }
-
             // Non-mask s_mov_b64: preserve per-dword precision.
             if name == "s_mov_b64"
                 && let (Some(&Operand::Scalar { code: dcode, dwords: 2 }), Some(s0)) =
@@ -1844,10 +1929,12 @@ fn eval_inst(
             {
                 let (c_lo, c_hi) = match *s0 {
                     Operand::Scalar { code: scode, dwords: 2 } if scode != NULL => (
-                        inst.read(Reg::S(scode))
-                            .map_or(Class::PerLane, |v| u.use_class(v, b)),
-                        inst.read(Reg::S(scode + 1))
-                            .map_or(Class::PerLane, |v| u.use_class(v, b)),
+                        inst.read(Reg::S(scode)).map_or(Class::PerLane, |v| {
+                            read_data_class(u, env.plan, st, Reg::S(scode), v, b)
+                        }),
+                        inst.read(Reg::S(scode + 1)).map_or(Class::PerLane, |v| {
+                            read_data_class(u, env.plan, st, Reg::S(scode + 1), v, b)
+                        }),
                     ),
                     Operand::Scalar { code: NULL, .. } | Operand::Literal(_) => {
                         (Class::GroupUniform, Class::GroupUniform)
@@ -1876,7 +1963,7 @@ fn eval_inst(
             // Plain SALU.
             let mut c = Class::GroupUniform;
             for &(r, v) in &inst.reads {
-                c = c.max(read_data_class(u, st, r, v, b));
+                c = c.max(read_data_class(u, env.plan, st, r, v, b));
             }
             inst.writes.iter().map(|&(_, w)| (w, c)).collect()
         }
@@ -1906,7 +1993,7 @@ fn eval_inst(
                 }
                 let mut c = Class::GroupUniform;
                 for &(r, v) in &inst.reads {
-                    c = c.max(read_data_class(u, st, r, v, b));
+                    c = c.max(read_data_class(u, env.plan, st, r, v, b));
                 }
                 inst.writes.iter().map(|&(_, w)| (w, c)).collect()
             }
@@ -1934,7 +2021,7 @@ fn eval_inst(
                 return all_per_lane();
             }
             if name.starts_with("ds_read") {
-                if !u.wave_wide_at(b, ExchangeKind::DsRead) {
+                if !env.plan.is_wave_wide(SiteKey::DsReadBlock(b)) {
                     return all_per_lane();
                 }
                 let ops = ops_class();
@@ -2112,7 +2199,7 @@ fn eval_valu(
     u: &Uniformity,
     env: &TransferEnv<'_>,
     b: usize,
-    _i: usize,
+    i: usize,
     inst: &Inst,
     v: &Valu,
     guard_eff: &dyn Fn(u8) -> Class,
@@ -2160,11 +2247,10 @@ fn eval_valu(
             let c_src = v
                 .src
                 .first()
-                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
-            let src_kind = ExchangeSrc::of(v.src.first());
+                .map_or(Class::PerLane, |op| operand_data_class(u, env.plan, st, inst, op, b));
             let c = if c_src <= Class::WaveUniform {
                 c_src
-            } else if u.wave_wide_at(b, ExchangeKind::ReadFirstLane(src_kind)) {
+            } else if env.plan.is_wave_wide(SiteKey::ReadFirstLane(b, i)) {
                 Class::WaveUniform
             } else {
                 c_src
@@ -2178,17 +2264,16 @@ fn eval_valu(
             let c_src = v
                 .src
                 .first()
-                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+                .map_or(Class::PerLane, |op| operand_data_class(u, env.plan, st, inst, op, b));
             let c_lane = v
                 .src
                 .get(1)
-                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
-            let src_kind = ExchangeSrc::of(v.src.first());
+                .map_or(Class::PerLane, |op| operand_data_class(u, env.plan, st, inst, op, b));
             let c = if c_lane == Class::PerLane {
                 Class::PerLane
             } else if c_src <= Class::WaveUniform {
                 c_src.max(c_lane)
-            } else if u.wave_wide_at(b, ExchangeKind::ReadLane(src_kind)) {
+            } else if env.plan.is_wave_wide(SiteKey::ReadLane(b, i)) {
                 Class::WaveUniform
             } else {
                 Class::PerLane
@@ -2250,11 +2335,11 @@ fn eval_valu(
             let c0 = v
                 .src
                 .first()
-                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+                .map_or(Class::PerLane, |op| operand_data_class(u, env.plan, st, inst, op, b));
             let c1 = v
                 .src
                 .get(1)
-                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+                .map_or(Class::PerLane, |op| operand_data_class(u, env.plan, st, inst, op, b));
             let cond_div = match v.src.get(2) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     pair_mask_bool(st, p.wave64, inst, code, false)
@@ -2336,7 +2421,7 @@ fn eval_valu(
         };
         let mut ops_non_mask = Class::GroupUniform;
         for op in data_srcs {
-            ops_non_mask = ops_non_mask.max(operand_data_class(u, st, inst, op, b));
+            ops_non_mask = ops_non_mask.max(operand_data_class(u, env.plan, st, inst, op, b));
         }
         let combined = ops_non_mask.max(cin_div);
         let carry_tracked = match v.carry {
@@ -2798,7 +2883,6 @@ fn build_vn_table(
                         || writes_mask
                         || has_special_const_src(src)
                         || has_exec_src(src)
-                        || reads_mask_as_data_local(st, inst)
                     {
                         mark_all_leaf(&mut vn);
                         continue;
@@ -3500,6 +3584,15 @@ mod tests {
             self.vop2(0x025, vdst, src0, vsrc1);
         }
 
+        fn v_add_nc_u32_dpp(&mut self, vdst: u8, vsrc0: u8, vsrc1: u8, ctrl: u16) {
+            self.vop2(0x025, vdst, 0xFA, vsrc1);
+            let ext = u32::from(vsrc0)
+                | (u32::from(ctrl & 0x1FF) << 8)
+                | (0xF_u32 << 24)
+                | (0xF_u32 << 28);
+            self.push32(ext);
+        }
+
         fn v_fmac_f32(&mut self, vdst: u8, src0: u16, vsrc1: u8) {
             self.vop2(0x02B, vdst, src0, vsrc1);
         }
@@ -3700,7 +3793,7 @@ mod tests {
         build_cs(threads, rsrc2, 32, Vec::new(), Vec::new(), code)
     }
 
-    fn analyze_built(b: &Built) -> Uniformity {
+    fn analyze_with_plan(b: &Built, plan: &ExchangePlan) -> Uniformity {
         let StageIo::Cs(cs) = b.native.io else { unreachable!() };
         let group = cs.threads.iter().product::<u32>();
         let ctx = Context {
@@ -3709,10 +3802,20 @@ mod tests {
             native: Some(&b.native),
             res: Some(&b.res),
             own_bits: None,
-            local: false,
-            exchange_storage: true,
+            local: plan.local,
         };
-        Uniformity::analyze(&b.p, &b.st, group, &ctx).expect("Uniformity::analyze must succeed")
+        Uniformity::analyze(&b.p, &b.st, group, &ctx, plan)
+            .expect("Uniformity::analyze must succeed")
+    }
+
+    fn analyze_built(b: &Built) -> Uniformity {
+        let StageIo::Cs(cs) = b.native.io else { unreachable!() };
+        let group = cs.threads.iter().product::<u32>();
+        let console_wave = if b.p.wave64 { 64 } else { 32 };
+        let plan = ExchangePlan::empty(console_wave, 32, group, false);
+        let u = analyze_with_plan(b, &plan);
+        assert!(plan.verify_against(&u).is_ok());
+        u
     }
 
     fn find_inst(p: &Program, name: &str) -> (usize, usize) {
@@ -3756,8 +3859,12 @@ mod tests {
         // 63 * 512 = 32256 bytes LDS (near 32 KiB)
         let rsrc2 = (2 << 1) | (63 << 15);
         let b = build_cs([128, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
-        let u = analyze_built(&b);
         let (blk, idx) = find_inst(&b.p, "v_readfirstlane_b32");
+        let mut plan = ExchangePlan::empty(64, 32, 128, false);
+        plan.sites
+            .insert(SiteKey::ReadFirstLane(blk, idx), SiteMode::HalvesExchange);
+        let u = analyze_with_plan(&b, &plan);
+        assert!(plan.verify_against(&u).is_ok());
         let v0 = b.p.blocks[blk].insts[idx].read(Reg::V(0)).unwrap();
         let s4 = b.p.blocks[blk].insts[idx].write(Reg::S(4)).unwrap();
         assert_eq!(u.use_class(v0, blk), Class::PerLane);
@@ -3832,8 +3939,13 @@ mod tests {
             a.s_endpgm();
             let rsrc2 = (2 << 1) | (1 << 15);
             let b = build_cs([group, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
-            let u = analyze_built(&b);
             let (h, ds_i) = find_inst(&b.p, "ds_read_b32");
+            let mut plan = ExchangePlan::empty(64, 32, group, false);
+            plan.split_lds = true;
+            plan.sites
+                .insert(SiteKey::DsReadBlock(h), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let v1_phi = find_phi(&b.p, h, Reg::V(1));
             let ds_dst = b.p.blocks[h].insts[ds_i].write(Reg::V(3)).unwrap();
             assert_eq!(u.use_class(v1_phi, h), Class::GroupUniform);
@@ -3868,8 +3980,12 @@ mod tests {
             a.label("exit");
             a.s_endpgm();
             let b = build_simple_cs([group, 1, 1], 2, a.finish());
-            let u = analyze_built(&b);
             let (h, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+            let mut plan = ExchangePlan::empty(64, 32, group, false);
+            plan.sites
+                .insert(SiteKey::ReadFirstLane(h, rfl_i), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let s2_phi = find_phi(&b.p, h, Reg::S(2));
             let adds = find_all_insts(&b.p, "s_add_u32");
             assert_eq!(adds.len(), 2);
@@ -3934,8 +4050,13 @@ mod tests {
             a.s_endpgm();
             let rsrc2 = (2 << 1) | (1 << 15);
             let b = build_cs([64, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
-            let u = analyze_built(&b);
             let (blk, idx) = find_inst(&b.p, "ds_read_u16_d16");
+            let mut plan = ExchangePlan::empty(64, 32, 64, false);
+            plan.split_lds = true;
+            plan.sites
+                .insert(SiteKey::DsReadBlock(blk), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             assert!(keeps_dst(&b.p.blocks[blk].insts[idx]));
             let v2 = b.p.blocks[blk].insts[idx].write(Reg::V(2)).unwrap();
             assert_eq!(u.use_class(v2, blk), Class::PerLane);
@@ -4359,10 +4480,14 @@ mod tests {
         a.v_readlane_b32(6, 0, K0); // positive control: uniform lane 0 -> WaveUniform
         a.s_endpgm();
         let b = build_simple_cs([64, 1, 1], 2, a.finish());
-        let u = analyze_built(&b);
         let rls = find_all_insts(&b.p, "v_readlane_b32");
         assert_eq!(rls.len(), 2);
         let (join_b, rl0) = rls[0];
+        let mut plan = ExchangePlan::empty(64, 32, 64, false);
+        plan.sites
+            .insert(SiteKey::ReadLane(rls[1].0, rls[1].1), SiteMode::HalvesExchange);
+        let u = analyze_with_plan(&b, &plan);
+        assert!(plan.verify_against(&u).is_ok());
         let s_idx = b.p.blocks[join_b].insts[rl0].read(Reg::S(4)).unwrap();
         let s_out = b.p.blocks[join_b].insts[rl0].write(Reg::S(5)).unwrap();
         let s_uni = b.p.blocks[join_b].insts[rls[1].1].write(Reg::S(6)).unwrap();
@@ -4457,7 +4582,13 @@ mod tests {
             a.label("skip");
             a.s_endpgm();
             let b = build_simple_cs([128, 1, 1], 2, a.finish());
-            let u = analyze_built(&b);
+            let (and_b, and_i) = find_inst(&b.p, "s_and_b64");
+            let scc = b.p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap();
+            let mut plan = ExchangePlan::empty(64, 32, 128, false);
+            plan.sites
+                .insert(SiteKey::SccWaveTest(scc), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let (site, _) = find_inst(&b.p, "v_mov_b32");
             assert!(!u.once_group(site), "T18(a): scc_some branch must clear once_group");
             assert!(!u.once_barrier(site));
@@ -4473,7 +4604,12 @@ mod tests {
             a.label("skip");
             a.s_endpgm();
             let b = build_simple_cs([128, 1, 1], 2, a.finish());
-            let u = analyze_built(&b);
+            let (rfl_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+            let mut plan = ExchangePlan::empty(64, 32, 128, false);
+            plan.sites
+                .insert(SiteKey::ReadFirstLane(rfl_b, rfl_i), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let (site, _) = find_inst(&b.p, "v_mov_b32");
             assert!(u.once_wave(site), "T18(b): readfirstlane is WaveUniform");
             assert!(!u.once_group(site), "T18(b): readfirstlane must clear once_group");
@@ -4491,7 +4627,12 @@ mod tests {
             a.label("skip");
             a.s_endpgm();
             let b = build_simple_cs([128, 1, 1], 2, a.finish());
-            let u = analyze_built(&b);
+            let (rl_b, rl_i) = find_inst(&b.p, "v_readlane_b32");
+            let mut plan = ExchangePlan::empty(64, 32, 128, false);
+            plan.sites
+                .insert(SiteKey::ReadLane(rl_b, rl_i), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let (site, _) = find_inst(&b.p, "v_mov_b32");
             assert!(u.once_wave(site));
             assert!(!u.once_group(site), "T18(c): readlane must clear once_group");
@@ -4508,7 +4649,13 @@ mod tests {
             a.label("skip");
             a.s_endpgm();
             let b = build_simple_cs([128, 1, 1], 2, a.finish());
-            let u = analyze_built(&b);
+            let (bc_b, bc_i) = find_inst(&b.p, "s_bcnt1_i32_b64");
+            let exec_lo = b.p.blocks[bc_b].insts[bc_i].read(Reg::S(EXEC)).unwrap();
+            let mut plan = ExchangePlan::empty(64, 32, 128, false);
+            plan.sites
+                .insert(SiteKey::Ballot(exec_lo), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let (site, _) = find_inst(&b.p, "v_mov_b32");
             assert!(u.once_wave(site));
             assert!(!u.once_group(site), "T18(d): ballot must clear once_group");
@@ -4563,9 +4710,9 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
-            exchange_storage: true,
         };
-        assert!(Uniformity::analyze(&b.p, &b.st, 64, &ctx).is_none());
+        let plan = ExchangePlan::empty(64, 32, 64, false);
+        assert!(Uniformity::analyze(&b.p, &b.st, 64, &ctx, &plan).is_none());
     }
 
     // ---- Extra E2: v_cmp pair s[8:9] with s_mov_b32 s9 overwritten is NOT a lane-mask pair ----
@@ -4598,12 +4745,16 @@ mod tests {
             a.s_mov_b64(10, 8); // reads (lo_from_vcmp, hi_from_smov)
             a.s_endpgm();
             let b = build_simple_cs([64, 1, 1], 2, a.finish());
-            let u = analyze_built(&b);
             let (blk, mov_i) = find_inst(&b.p, "s_mov_b64");
             let mov = &b.p.blocks[blk].insts[mov_i];
             let lo = mov.read(Reg::S(8)).unwrap();
             let hi = mov.read(Reg::S(9)).unwrap();
             assert!(!is_mask_pair(&b.st, true, lo, Some(hi)));
+            let mut plan = ExchangePlan::empty(64, 32, 64, false);
+            plan.sites
+                .insert(SiteKey::Ballot(lo), SiteMode::HalvesExchange);
+            let u = analyze_with_plan(&b, &plan);
+            assert!(plan.verify_against(&u).is_ok());
             let s10 = mov.write(Reg::S(10)).unwrap();
             assert_ne!(u.use_class(s10, blk), Class::GroupUniform);
         }
@@ -5434,9 +5585,10 @@ mod tests {
             res: Some(&res),
             own_bits: None,
             local: true,
-            exchange_storage: true,
         };
-        let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+        let plan = ExchangePlan::empty(64, 32, 64, true);
+        let u = Uniformity::analyze(&p, &st, 64, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
         let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
         let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
         assert_eq!(
@@ -5499,9 +5651,10 @@ mod tests {
             res: Some(&res),
             own_bits: None,
             local: false,
-            exchange_storage: true,
         };
-        let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+        let plan = ExchangePlan::empty(64, 32, 64, false);
+        let u = Uniformity::analyze(&p, &st, 64, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
         let (h, _) = find_inst(&p, "v_readfirstlane_b32");
         assert!(
             !u.once_wave(h),
@@ -5638,9 +5791,10 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
-            exchange_storage: true,
         };
-        let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx).expect("analyze");
+        let plan = ExchangePlan::empty(64, 32, 64, false);
+        let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
         let (blk, idx) = find_inst(&b.p, "s_add_u32");
         let s2 = b.p.blocks[blk].insts[idx].read(Reg::S(2)).unwrap();
         let s4 = b.p.blocks[blk].insts[idx].write(Reg::S(4)).unwrap();
@@ -5730,8 +5884,9 @@ mod tests {
             not_taken: 3,
         };
         let ctx = Context::default();
+        let plan = ExchangePlan::empty(64, 32, 64, false);
         assert!(
-            Uniformity::analyze(&b.p, &b.st, 64, &ctx).is_none(),
+            Uniformity::analyze(&b.p, &b.st, 64, &ctx, &plan).is_none(),
             "irreducible CFG must return None from Uniformity::analyze"
         );
     }
@@ -5935,7 +6090,6 @@ mod tests {
                     res: Some(&b.res),
                     own_bits: None,
                     local: false,
-                    exchange_storage: true,
                 },
             ),
             (
@@ -5947,14 +6101,14 @@ mod tests {
                     res: None,
                     own_bits: None,
                     local: false,
-                    exchange_storage: true,
                 },
             ),
             ("default", Context::default()),
         ];
 
+        let plan = ExchangePlan::empty(64, 32, 64, false);
         for (label, ctx) in cases {
-            let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx).expect("analyze");
+            let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx, &plan).expect("analyze");
             assert_eq!(
                 u.use_class(s20, sb_b),
                 Class::PerLane,
@@ -6023,9 +6177,10 @@ mod tests {
                 res: Some(&res),
                 own_bits: None,
                 local: false,
-                exchange_storage: true,
             };
-            let u = Uniformity::analyze(&p, &st, 128, &ctx).expect("analyze");
+            let plan = ExchangePlan::empty(64, 32, 128, false);
+            let u = Uniformity::analyze(&p, &st, 128, &ctx, &plan).expect("analyze");
+            assert!(plan.verify_against(&u).is_ok());
             let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
             let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
             assert!(!u.once_barrier(inner_d));
@@ -6084,9 +6239,10 @@ mod tests {
                 res: Some(&res),
                 own_bits: None,
                 local: false,
-                exchange_storage: true,
             };
-            let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+            let plan = ExchangePlan::empty(64, 32, 64, false);
+            let u = Uniformity::analyze(&p, &st, 64, &ctx, &plan).expect("analyze");
+            assert!(plan.verify_against(&u).is_ok());
             let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
             let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
             assert!(!u.once_barrier(inner_d));
@@ -6199,8 +6355,8 @@ mod tests {
 
     #[test]
     fn review_r2_storage_false_blocks_exchange_upgrade() {
-        // PR #75 round-1 HIGH-2: when TGSM budget or !lds_ok leaves exchange_storage=false
-        // (also Context::default()), no group > 32 site may upgrade PerLane -> WaveUniform.
+        // PR #75 round-1 HIGH-2: when TGSM budget or !lds_ok leaves an empty ExchangePlan,
+        // no group > 32 site may upgrade PerLane -> WaveUniform.
         let mut a = Asm::new();
         a.v_add_nc_u32(1, K1, 0);
         a.v_readfirstlane_b32(4, 0);
@@ -6221,10 +6377,10 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
-            exchange_storage: false,
         };
-        assert!(!Context::default().exchange_storage);
-        let u = Uniformity::analyze(&b.p, &b.st, 128, &ctx).expect("analyze");
+        let plan = ExchangePlan::empty(64, 32, 128, false);
+        let u = Uniformity::analyze(&b.p, &b.st, 128, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
         let (rfl_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
         let (rl_b, rl_i) = find_inst(&b.p, "v_readlane_b32");
         let (bc_b, bc_i) = find_inst(&b.p, "s_bcnt1_i32_b64");
@@ -6232,7 +6388,7 @@ mod tests {
         let (ds_b, ds_i) = find_inst(&b.p, "ds_read_b32");
 
         assert!(u.once_barrier(0));
-        assert!(!u.exchange_at(0, ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)));
+        assert!(!plan.is_halves_exchange(SiteKey::ReadFirstLane(rfl_b, rfl_i)));
         assert_eq!(
             u.use_class(b.p.blocks[rfl_b].insts[rfl_i].write(Reg::S(4)).unwrap(), rfl_b),
             Class::PerLane
@@ -6258,14 +6414,14 @@ mod tests {
     #[test]
     fn review_r2_small_group_32_needs_no_halves_exchange() {
         // PR #75 round-1 LOW: a group <= 32 fits in one 32-lane host wave (one_host_wave == true).
-        // exchange_at returns false (never forces a halves exchange), exchange_mode returns
-        // OneHostWave, and per-lane v_readfirstlane_b32 still yields WaveUniform even when
-        // exchange_storage == false.
+        // is_halves_exchange returns false (never forces a halves exchange), mode returns
+        // OneHostWave, and per-lane v_readfirstlane_b32 yields WaveUniform without exchange slots.
         let mut a = Asm::new();
         a.v_readfirstlane_b32(4, 0);
         a.s_endpgm();
 
         let b = build_simple_cs([32, 1, 1], 2, a.finish());
+        let (blk, idx) = find_inst(&b.p, "v_readfirstlane_b32");
         let ctx = Context {
             io: Some(&b.io),
             threads: Some([32, 1, 1]),
@@ -6273,18 +6429,21 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
-            exchange_storage: false,
         };
-        let u = Uniformity::analyze(&b.p, &b.st, 32, &ctx).expect("analyze");
-        let (blk, idx) = find_inst(&b.p, "v_readfirstlane_b32");
+        let mut plan = ExchangePlan::empty(64, 32, 32, false);
+        plan.sites
+            .insert(SiteKey::ReadFirstLane(blk, idx), SiteMode::OneHostWave);
+        let u = Uniformity::analyze(&b.p, &b.st, 32, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
         let s4 = b.p.blocks[blk].insts[idx].write(Reg::S(4)).unwrap();
-        assert!(u.one_host_wave());
+        assert!(plan.one_host_wave());
+        assert!(!plan.split_wave());
         assert_eq!(
-            u.exchange_mode(blk, ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)),
-            ExchangeMode::OneHostWave
+            plan.mode(SiteKey::ReadFirstLane(blk, idx)),
+            SiteMode::OneHostWave
         );
         assert!(
-            !u.exchange_at(blk, ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)),
+            !plan.is_halves_exchange(SiteKey::ReadFirstLane(blk, idx)),
             "group <= 32 must not request a halves exchange"
         );
         assert_eq!(
@@ -6296,101 +6455,66 @@ mod tests {
 
     #[test]
     fn exchange_capability_matrix() {
-        // Table-driven test enumerating:
-        //   site kind x (local: false/true) x (group: 32/64/96/128/256)
-        //             x (once_barrier: true/false) x (storage: true/false)
-        //             x (src: Vector/Scalar/Const)
-        // Pins both exchange_mode / exchange_at and the real analyzed Uniformity class,
-        // naming for each row the exact lowering behaviour in emit/lower.rs (a258409) it mirrors.
+        // Plan-lookup matrix enumerating all 8 SiteKey kinds across:
+        //   (group: 32/64/96/128/256) x (once_barrier: true/false)
+        //   x (local: false/true) x (storage: true/false)
+        // Builds the explicit ExchangePlan lowering would construct for each row and pins
+        // plan.mode / plan.is_wave_wide / plan.is_halves_exchange, plan.verify_against(&u),
+        // and the analyzed Uniformity class on real assembled shaders for every kind.
         let groups = [32u32, 64, 96, 128, 256];
         let bools = [false, true];
-        let srcs = [ExchangeSrc::Vector, ExchangeSrc::Scalar, ExchangeSrc::Const];
 
-        let lowering_mirror = |kind: ExchangeKind| -> &'static str {
-            match kind {
-                ExchangeKind::ReadFirstLane(ExchangeSrc::Vector) => {
-                    "raw_firstlane / v_readfirstlane_b32 (Vector: OneHostWave <=32, HalvesExchange >32 w/ storage+once_barrier)"
-                }
-                ExchangeKind::ReadFirstLane(ExchangeSrc::Scalar | ExchangeSrc::Const) => {
-                    "raw_firstlane / v_readfirstlane_b32 (non-Vector: alike=true, never exchanges, keeps src class)"
-                }
-                ExchangeKind::ReadLane(ExchangeSrc::Vector) => {
-                    "v_readlane_b32 (Vector: read_lane <=32, single-slot LDS exchange >32 w/ storage+once_barrier)"
-                }
-                ExchangeKind::ReadLane(ExchangeSrc::Scalar | ExchangeSrc::Const) => {
-                    "v_readlane_b32 (non-Vector: never exchanges, keeps src class)"
-                }
-                ExchangeKind::Ballot => {
-                    "mask_dword (waveActiveBallot <=32 w/ small=true, exchange_halves >32 w/ storage+once_barrier)"
-                }
-                ExchangeKind::SccWaveTest => {
-                    "scc_some (waveAnyTrue <=32, exchange_halves >32 w/ storage+once_barrier; requires st.scc_some)"
-                }
-                ExchangeKind::WaveReduction => {
-                    "shape / active_f64_sum (single host wave <=32, exchange_halves >32 w/ storage+once_barrier)"
-                }
-                ExchangeKind::HalfSum => {
-                    "half_sum (refuses group % 64 != 0 incl. 32/96; HalvesExchange only when group%64==0 + storage + once_barrier)"
-                }
-                ExchangeKind::WideBranch => {
-                    "wave_wide (refuses group <= 32 where exchange.1==true and scalar wave_any==None; HalvesExchange >32 w/ storage+once_barrier)"
-                }
-                ExchangeKind::DsRead => {
-                    "split_lds / lds_meetings / ds_read (requires once_barrier always; OneHostWave <=32, HalvesExchange >32 w/ lds_ok/storage)"
-                }
-            }
-        };
-
-        let expected_mode = |kind: ExchangeKind,
-                             local: bool,
+        let plan_mode_for = |local: bool,
                              group: u32,
                              once_barrier: bool,
-                             storage: bool|
-         -> ExchangeMode {
+                             storage: bool,
+                             kind: &str|
+         -> SiteMode {
             if local || group == 0 {
-                return ExchangeMode::None;
+                return SiteMode::None;
             }
-            if matches!(
-                kind,
-                ExchangeKind::ReadFirstLane(ExchangeSrc::Scalar | ExchangeSrc::Const)
-                    | ExchangeKind::ReadLane(ExchangeSrc::Scalar | ExchangeSrc::Const)
-            ) {
-                return ExchangeMode::None;
-            }
-            if matches!(kind, ExchangeKind::HalfSum) {
-                return if group.is_multiple_of(64) && storage && once_barrier {
-                    ExchangeMode::HalvesExchange
-                } else {
-                    ExchangeMode::None
-                };
-            }
-            if matches!(kind, ExchangeKind::WideBranch) {
-                return if group > 32 && storage && once_barrier {
-                    ExchangeMode::HalvesExchange
-                } else {
-                    ExchangeMode::None
-                };
-            }
-            if group <= 32 {
-                if matches!(kind, ExchangeKind::DsRead) && !once_barrier {
-                    ExchangeMode::None
-                } else {
-                    ExchangeMode::OneHostWave
+            match kind {
+                "HalfSum" => {
+                    if group.is_multiple_of(64) && storage && once_barrier {
+                        SiteMode::HalvesExchange
+                    } else {
+                        SiteMode::None
+                    }
                 }
-            } else if storage && once_barrier {
-                ExchangeMode::HalvesExchange
-            } else {
-                ExchangeMode::None
+                "WideBranch" => {
+                    if group > 32 && storage && once_barrier {
+                        SiteMode::HalvesExchange
+                    } else {
+                        SiteMode::None
+                    }
+                }
+                "DsReadBlock" => {
+                    if !once_barrier {
+                        SiteMode::None
+                    } else if group <= 32 {
+                        SiteMode::OneHostWave
+                    } else if storage {
+                        SiteMode::HalvesExchange
+                    } else {
+                        SiteMode::None
+                    }
+                }
+                _ => {
+                    if group <= 32 {
+                        SiteMode::OneHostWave
+                    } else if storage && once_barrier {
+                        SiteMode::HalvesExchange
+                    } else {
+                        SiteMode::None
+                    }
+                }
             }
         };
 
         // 1. Real assembled shaders covering ReadFirstLane(Vector/Scalar/Const),
-        //    ReadLane(Vector/Scalar/Const), Ballot, SccWaveTest, DsRead, and WaveReduction API.
+        //    ReadLane(Vector/Scalar/Const), Ballot, SccWaveTest, DsReadBlock.
         for &group in &groups {
             for &want_once_barrier in &bools {
-                // Build a shader with a PerLane SGPR s6 (via divergent branch) and a target block
-                // where once_barrier == want_once_barrier (for !want_once_barrier, wrap in a
-                // PerLane branch v0 & 2 != 0 so once_wave == once_group == once_barrier == false).
                 let mut a = Asm::new();
                 // Create PerLane SGPR s6 (1 in arm1, 2 in arm2)
                 a.v_and_b32(1, K1, 0);
@@ -6411,11 +6535,11 @@ mod tests {
                 }
                 // Target site instructions (all in the same block `site_b`):
                 a.v_readfirstlane_b32_src(10, 256); // Vector v0 (PerLane)
-                a.v_readfirstlane_b32_src(11, 6); // Scalar s6 (PerLane)
-                a.v_readfirstlane_b32_src(12, K42); // Const 42 (GroupUniform)
+                a.v_readfirstlane_b32_src(11, 6); // Scalar s6 (PerLane; omitted by lowering)
+                a.v_readfirstlane_b32_src(12, K42); // Const 42 (GroupUniform; omitted by lowering)
                 a.v_readlane_b32_src(13, 256 + 5, K0); // Vector v5 (PerLane), lane 0
-                a.v_readlane_b32_src(14, 6, K0); // Scalar s6 (PerLane), lane 0
-                a.v_readlane_b32_src(15, K42, K0); // Const 42 (GroupUniform), lane 0
+                a.v_readlane_b32_src(14, 6, K0); // Scalar s6 (PerLane; omitted by lowering)
+                a.v_readlane_b32_src(15, K42, K0); // Const 42 (GroupUniform; omitted by lowering)
                 a.v_cmp_ne_u32_vcc(K0, 0);
                 a.s_and_b64(18, EXEC, VCC); // SccWaveTest (SCC written) + mask defined in site_b
                 a.s_bcnt1_i32_b64(16, 18); // Ballot (reads mask s[18:19] defined in site_b)
@@ -6440,8 +6564,35 @@ mod tests {
                 assert_eq!(bc_b, site_b);
                 assert_eq!(and_b, site_b);
 
+                let mask_lo = b.p.blocks[bc_b].insts[bc_i].read(Reg::S(18)).unwrap();
+                let scc = b.p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap();
+                assert!(b.st.scc_some.contains_key(&scc));
+
                 for &local in &bools {
                     for &storage in &bools {
+                        let mut plan = ExchangePlan::empty(64, 32, group, local);
+                        let m_rfl = plan_mode_for(local, group, want_once_barrier, storage, "ReadFirstLane");
+                        let m_rl = plan_mode_for(local, group, want_once_barrier, storage, "ReadLane");
+                        let m_bal = plan_mode_for(local, group, want_once_barrier, storage, "Ballot");
+                        let m_scc = plan_mode_for(local, group, want_once_barrier, storage, "SccWaveTest");
+                        let m_ds = plan_mode_for(local, group, want_once_barrier, storage, "DsReadBlock");
+                        if m_rfl != SiteMode::None {
+                            plan.sites.insert(SiteKey::ReadFirstLane(site_b, rfls[0].1), m_rfl);
+                        }
+                        if m_rl != SiteMode::None {
+                            plan.sites.insert(SiteKey::ReadLane(site_b, rls[0].1), m_rl);
+                        }
+                        if m_bal != SiteMode::None {
+                            plan.sites.insert(SiteKey::Ballot(mask_lo), m_bal);
+                        }
+                        if m_scc != SiteMode::None {
+                            plan.sites.insert(SiteKey::SccWaveTest(scc), m_scc);
+                        }
+                        if m_ds != SiteMode::None {
+                            plan.split_lds = m_ds == SiteMode::HalvesExchange;
+                            plan.sites.insert(SiteKey::DsReadBlock(site_b), m_ds);
+                        }
+
                         let ctx = Context {
                             io: Some(&b.io),
                             threads: Some([group, 1, 1]),
@@ -6449,186 +6600,193 @@ mod tests {
                             res: Some(&b.res),
                             own_bits: None,
                             local,
-                            exchange_storage: storage,
                         };
-                        let u = Uniformity::analyze(&b.p, &b.st, group, &ctx).expect("analyze");
-                        assert_eq!(
-                            u.once_barrier(site_b),
-                            want_once_barrier,
-                            "group={group} local={local} storage={storage}: once_barrier mismatch"
+                        let u = Uniformity::analyze(&b.p, &b.st, group, &ctx, &plan).expect("analyze");
+                        assert!(
+                            plan.verify_against(&u).is_ok(),
+                            "plan must verify for group={group} local={local} once={want_once_barrier} storage={storage}"
                         );
-                        assert_eq!(u.one_host_wave(), group <= 32);
+                        assert_eq!(u.once_barrier(site_b), want_once_barrier);
+                        assert_eq!(plan.one_host_wave(), group <= 32);
+                        assert_eq!(plan.split_wave(), group > 32);
 
-                        // Row 1: ReadFirstLane x src — mirrors raw_firstlane / v_readfirstlane_b32
-                        for (idx, &src) in srcs.iter().enumerate() {
-                            let kind = ExchangeKind::ReadFirstLane(src);
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(u.exchange_mode(site_b, kind), exp_m, "{mirror}");
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                            let dst = b.p.blocks[site_b].insts[rfls[idx].1].writes[0].1;
-                            let exp_c = match src {
-                                ExchangeSrc::Const => Class::GroupUniform,
-                                ExchangeSrc::Scalar => Class::PerLane,
-                                ExchangeSrc::Vector => {
-                                    if exp_m != ExchangeMode::None {
-                                        Class::WaveUniform
-                                    } else {
-                                        Class::PerLane
-                                    }
-                                }
-                            };
-                            assert_eq!(
-                                u.use_class(dst, site_b),
-                                exp_c,
-                                "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
-                            );
-                        }
+                        // ReadFirstLane: vector in plan, scalar & const omitted
+                        assert_eq!(plan.mode(SiteKey::ReadFirstLane(site_b, rfls[0].1)), m_rfl);
+                        assert_eq!(
+                            plan.is_halves_exchange(SiteKey::ReadFirstLane(site_b, rfls[0].1)),
+                            m_rfl == SiteMode::HalvesExchange
+                        );
+                        assert_eq!(plan.mode(SiteKey::ReadFirstLane(site_b, rfls[1].1)), SiteMode::None);
+                        assert_eq!(plan.mode(SiteKey::ReadFirstLane(site_b, rfls[2].1)), SiteMode::None);
+                        let d_rfl_vec = b.p.blocks[site_b].insts[rfls[0].1].writes[0].1;
+                        let d_rfl_scl = b.p.blocks[site_b].insts[rfls[1].1].writes[0].1;
+                        let d_rfl_cst = b.p.blocks[site_b].insts[rfls[2].1].writes[0].1;
+                        assert_eq!(
+                            u.use_class(d_rfl_vec, site_b),
+                            if m_rfl != SiteMode::None { Class::WaveUniform } else { Class::PerLane }
+                        );
+                        assert_eq!(u.use_class(d_rfl_scl, site_b), Class::PerLane);
+                        assert_eq!(u.use_class(d_rfl_cst, site_b), Class::GroupUniform);
 
-                        // Row 2: ReadLane x src — mirrors v_readlane_b32
-                        for (idx, &src) in srcs.iter().enumerate() {
-                            let kind = ExchangeKind::ReadLane(src);
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(u.exchange_mode(site_b, kind), exp_m, "{mirror}");
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                            let dst = b.p.blocks[site_b].insts[rls[idx].1].writes[0].1;
-                            let exp_c = match src {
-                                ExchangeSrc::Const => Class::GroupUniform,
-                                ExchangeSrc::Scalar => Class::PerLane,
-                                ExchangeSrc::Vector => {
-                                    if exp_m != ExchangeMode::None {
-                                        Class::WaveUniform
-                                    } else {
-                                        Class::PerLane
-                                    }
-                                }
-                            };
-                            assert_eq!(
-                                u.use_class(dst, site_b),
-                                exp_c,
-                                "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
-                            );
-                        }
+                        // ReadLane: vector in plan, scalar & const omitted
+                        assert_eq!(plan.mode(SiteKey::ReadLane(site_b, rls[0].1)), m_rl);
+                        assert_eq!(
+                            plan.is_halves_exchange(SiteKey::ReadLane(site_b, rls[0].1)),
+                            m_rl == SiteMode::HalvesExchange
+                        );
+                        assert_eq!(plan.mode(SiteKey::ReadLane(site_b, rls[1].1)), SiteMode::None);
+                        assert_eq!(plan.mode(SiteKey::ReadLane(site_b, rls[2].1)), SiteMode::None);
+                        let d_rl_vec = b.p.blocks[site_b].insts[rls[0].1].writes[0].1;
+                        let d_rl_scl = b.p.blocks[site_b].insts[rls[1].1].writes[0].1;
+                        let d_rl_cst = b.p.blocks[site_b].insts[rls[2].1].writes[0].1;
+                        assert_eq!(
+                            u.use_class(d_rl_vec, site_b),
+                            if m_rl != SiteMode::None { Class::WaveUniform } else { Class::PerLane }
+                        );
+                        assert_eq!(u.use_class(d_rl_scl, site_b), Class::PerLane);
+                        assert_eq!(u.use_class(d_rl_cst, site_b), Class::GroupUniform);
 
-                        // Row 3: Ballot (s_bcnt1_i32_b64 on mask s[18:19] defined in site_b) — mirrors mask_dword
-                        {
-                            let kind = ExchangeKind::Ballot;
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(u.exchange_mode(site_b, kind), exp_m, "{mirror}");
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                            let s16 = b.p.blocks[bc_b].insts[bc_i].write(Reg::S(16)).unwrap();
-                            let exp_ballot_c = if exp_m != ExchangeMode::None {
-                                Class::WaveUniform
-                            } else {
-                                Class::PerLane
-                            };
-                            assert_eq!(
-                                u.use_class(s16, site_b),
-                                exp_ballot_c,
-                                "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
-                            );
-                        }
+                        // Ballot
+                        assert_eq!(plan.mode(SiteKey::Ballot(mask_lo)), m_bal);
+                        assert_eq!(
+                            plan.is_halves_exchange(SiteKey::Ballot(mask_lo)),
+                            m_bal == SiteMode::HalvesExchange
+                        );
+                        let s16 = b.p.blocks[bc_b].insts[bc_i].write(Reg::S(16)).unwrap();
+                        assert_eq!(
+                            u.use_class(s16, site_b),
+                            if m_bal != SiteMode::None { Class::WaveUniform } else { Class::PerLane }
+                        );
 
-                        // Row 4: SccWaveTest (s_and_b64 SCC in st.scc_some) — mirrors scc_some
-                        {
-                            let kind = ExchangeKind::SccWaveTest;
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(u.exchange_mode(site_b, kind), exp_m, "{mirror}");
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                            let scc = b.p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap();
-                            assert!(b.st.scc_some.contains_key(&scc));
-                            let exp_c = if exp_m != ExchangeMode::None {
-                                Class::WaveUniform
-                            } else {
-                                Class::PerLane
-                            };
-                            assert_eq!(
-                                u.use_class(scc, site_b),
-                                exp_c,
-                                "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
-                            );
-                        }
+                        // SccWaveTest
+                        assert_eq!(plan.mode(SiteKey::SccWaveTest(scc)), m_scc);
+                        assert_eq!(
+                            plan.is_halves_exchange(SiteKey::SccWaveTest(scc)),
+                            m_scc == SiteMode::HalvesExchange
+                        );
+                        assert_eq!(
+                            u.use_class(scc, site_b),
+                            if m_scc != SiteMode::None { Class::WaveUniform } else { Class::PerLane }
+                        );
 
-                        // Row 5: DsRead — mirrors split_lds / lds_meetings / ds_read
-                        {
-                            let kind = ExchangeKind::DsRead;
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(u.exchange_mode(site_b, kind), exp_m, "{mirror}");
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                            let v7 = b.p.blocks[ds_b].insts[ds_i].write(Reg::V(7)).unwrap();
-                            let exp_c = if exp_m == ExchangeMode::None {
-                                Class::PerLane
-                            } else if u.once_group(site_b) {
-                                Class::GroupUniform
-                            } else {
-                                Class::WaveUniform
-                            };
-                            assert_eq!(
-                                u.use_class(v7, site_b),
-                                exp_c,
-                                "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
-                            );
-                        }
-
-                        // Row 6: WaveReduction — mirrors shape (op != Op::AddH) / active_f64_sum
-                        {
-                            let kind = ExchangeKind::WaveReduction;
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(u.exchange_mode(site_b, kind), exp_m, "{mirror}");
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                        }
-
-                        // Row 7: HalfSum — mirrors half_sum (Shape::Active(Op::AddH), requires group % 64 == 0)
-                        {
-                            let kind = ExchangeKind::HalfSum;
-                            let mirror = lowering_mirror(kind);
-                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                            assert_eq!(
-                                u.exchange_mode(site_b, kind),
-                                exp_m,
-                                "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
-                            );
-                            assert_eq!(
-                                u.exchange_at(site_b, kind),
-                                exp_m == ExchangeMode::HalvesExchange,
-                                "{mirror}"
-                            );
-                        }
+                        // DsReadBlock
+                        assert_eq!(plan.mode(SiteKey::DsReadBlock(site_b)), m_ds);
+                        assert_eq!(
+                            plan.is_halves_exchange(SiteKey::DsReadBlock(site_b)),
+                            m_ds == SiteMode::HalvesExchange
+                        );
+                        let v7 = b.p.blocks[ds_b].insts[ds_i].write(Reg::V(7)).unwrap();
+                        let exp_ds = if m_ds == SiteMode::None {
+                            Class::PerLane
+                        } else if u.once_group(site_b) {
+                            Class::GroupUniform
+                        } else {
+                            Class::WaveUniform
+                        };
+                        assert_eq!(u.use_class(v7, site_b), exp_ds);
                     }
                 }
             }
         }
 
-        // 2. Real assembled shaders covering WideBranch across all (group, local, once_barrier, storage)
+        // 2. Real assembled shaders covering WaveReduction and HalfSum across all
+        //    (group, local, once_barrier, storage).
+        for &group in &groups {
+            for &want_once_barrier in &bools {
+                let mut a = Asm::new();
+                if !want_once_barrier {
+                    a.v_and_b32(4, K2, 0);
+                    a.v_cmp_ne_u32_vcc(K0, 4);
+                    a.s_cbranch_vccz("skip");
+                }
+                // Whole-wave WaveReduction (Op::AddU)
+                a.s_or_saveexec_b64(2, K_NEG1);
+                a.v_cndmask_b32_vop3(1, K0, 256, 2);
+                a.v_add_nc_u32_dpp(1, 1, 1, 0x161);
+                a.v_add_nc_u32_dpp(1, 1, 1, 0x162);
+                a.v_add_nc_u32_dpp(1, 1, 1, 0x164);
+                a.v_add_nc_u32_dpp(1, 1, 1, 0x168);
+                a.v_permlanex16_b32(2, 1, K0, K0);
+                a.v_add_nc_u32(1, 256 + 2, 1);
+                a.v_readlane_b32(4, 1, K0);
+                a.v_readlane_b32(5, 1, K0 + 32);
+                a.v_mov_b32(2, 5);
+                a.v_add_nc_u32(6, 4, 2);
+                a.s_mov_b64(EXEC, 2);
+                // Whole-wave HalfSum (Op::AddH)
+                a.s_or_saveexec_b64(2, K_NEG1);
+                a.v_cndmask_b32_vop3(1, K0, 256, 2);
+                a.v_add_f16_dpp(1, 1, 1, 0x161);
+                a.v_add_f16_dpp(1, 1, 1, 0x162);
+                a.v_add_f16_dpp(1, 1, 1, 0x164);
+                a.v_add_f16_dpp(1, 1, 1, 0x168);
+                a.v_permlanex16_b32(2, 1, K0, K0);
+                a.v_add_f16(1, 256 + 2, 1);
+                a.v_readlane_b32(4, 1, K0);
+                a.v_readlane_b32(5, 1, K0 + 32);
+                a.v_mov_b32(2, 5);
+                a.v_add_f16(3, 4, 2);
+                a.s_mov_b64(EXEC, 2);
+                if !want_once_barrier {
+                    a.label("skip");
+                }
+                a.s_endpgm();
+
+                let b = build_simple_cs([group, 1, 1], 2, a.finish());
+                let (sec_b, _) = find_inst(&b.p, "v_add_f16");
+                let secs = wave::sections(&b.p, sec_b);
+                let mut w_red = None;
+                let mut w_half = None;
+                for sec in secs.values() {
+                    for (&w, sh) in &sec.shapes {
+                        match sh {
+                            Shape::Active(wave::Op::AddU, ..) => w_red = Some(w),
+                            Shape::Active(wave::Op::AddH, ..) => w_half = Some(w),
+                            _ => {}
+                        }
+                    }
+                }
+                let w_red = w_red.expect("WaveReduction AddU output");
+                let w_half = w_half.expect("HalfSum AddH output");
+
+                for &local in &bools {
+                    for &storage in &bools {
+                        let m_red = plan_mode_for(local, group, want_once_barrier, storage, "WaveReduction");
+                        let m_half = plan_mode_for(local, group, want_once_barrier, storage, "HalfSum");
+                        let mut plan = ExchangePlan::empty(64, 32, group, local);
+                        if m_red != SiteMode::None {
+                            plan.sites.insert(SiteKey::WaveReduction(w_red), m_red);
+                        }
+                        if m_half != SiteMode::None {
+                            plan.sites.insert(SiteKey::HalfSum(w_half), m_half);
+                        }
+                        let ctx = Context {
+                            io: Some(&b.io),
+                            threads: Some([group, 1, 1]),
+                            native: Some(&b.native),
+                            res: Some(&b.res),
+                            own_bits: None,
+                            local,
+                        };
+                        let u = Uniformity::analyze(&b.p, &b.st, group, &ctx, &plan).expect("analyze");
+                        assert!(plan.verify_against(&u).is_ok());
+                        assert_eq!(u.once_barrier(sec_b), want_once_barrier);
+                        assert_eq!(plan.mode(SiteKey::WaveReduction(w_red)), m_red);
+                        assert_eq!(
+                            u.use_class(w_red, sec_b),
+                            if m_red != SiteMode::None { Class::WaveUniform } else { Class::PerLane }
+                        );
+                        assert_eq!(plan.mode(SiteKey::HalfSum(w_half)), m_half);
+                        assert_eq!(
+                            u.use_class(w_half, sec_b),
+                            if m_half != SiteMode::None { Class::WaveUniform } else { Class::PerLane }
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Real assembled shaders covering WideBranch across all (group, local, once_barrier, storage)
         for &group in &groups {
             for &want_once_barrier in &bools {
                 let mut a = Asm::new();
@@ -6677,6 +6835,11 @@ mod tests {
 
                 for &local in &bools {
                     for &storage in &bools {
+                        let m_wb = plan_mode_for(local, group, want_once_barrier, storage, "WideBranch");
+                        let mut plan = ExchangePlan::empty(64, 32, group, local);
+                        if m_wb != SiteMode::None {
+                            plan.sites.insert(SiteKey::WideBranch(wide_d), m_wb);
+                        }
                         let ctx = Context {
                             io: Some(&io),
                             threads: Some([group, 1, 1]),
@@ -6684,21 +6847,16 @@ mod tests {
                             res: Some(&res),
                             own_bits: None,
                             local,
-                            exchange_storage: storage,
                         };
-                        let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
+                        let u = Uniformity::analyze(&p, &st, group, &ctx, &plan).expect("analyze");
+                        assert!(plan.verify_against(&u).is_ok());
                         assert_eq!(u.once_barrier(wide_d), want_once_barrier);
-                        // Row 8: WideBranch — mirrors wave_wide (refuses group <= 32 where exchange.1 == true)
-                        let kind = ExchangeKind::WideBranch;
-                        let mirror = lowering_mirror(kind);
-                        let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
-                        assert_eq!(u.exchange_mode(wide_d, kind), exp_m, "{mirror}");
+                        assert_eq!(plan.mode(SiteKey::WideBranch(wide_d)), m_wb);
                         assert_eq!(
-                            u.exchange_at(wide_d, kind),
-                            exp_m == ExchangeMode::HalvesExchange,
-                            "{mirror}"
+                            plan.is_halves_exchange(SiteKey::WideBranch(wide_d)),
+                            m_wb == SiteMode::HalvesExchange
                         );
-                        let exp_v3 = if exp_m != ExchangeMode::None {
+                        let exp_v3 = if m_wb != SiteMode::None {
                             Class::WaveUniform
                         } else {
                             Class::PerLane
@@ -6706,7 +6864,7 @@ mod tests {
                         assert_eq!(
                             u.use_class(v3, join_b),
                             exp_v3,
-                            "{mirror} | group={group} local={local} once={want_once_barrier} storage={storage}"
+                            "WideBranch | group={group} local={local} once={want_once_barrier} storage={storage}"
                         );
                     }
                 }
@@ -6762,9 +6920,10 @@ mod tests {
                 res: Some(&b.res),
                 own_bits: None,
                 local: false,
-                exchange_storage: true,
             };
-            let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx).expect("analyze");
+            let plan = ExchangePlan::empty(64, 32, 64, false);
+            let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx, &plan).expect("analyze");
+            assert!(plan.verify_against(&u).is_ok());
             assert_eq!(
                 u.use_class(scc, sop_b),
                 Class::PerLane,
@@ -6773,6 +6932,14 @@ mod tests {
             assert!(
                 !u.once_barrier(body_b),
                 "{variant} exec_hi: body behind PerLane s_cbranch_scc0 must have once_barrier == false"
+            );
+            let mut bad_plan = plan.clone();
+            bad_plan
+                .sites
+                .insert(SiteKey::SccWaveTest(scc), SiteMode::HalvesExchange);
+            assert!(
+                bad_plan.verify_against(&u).is_err(),
+                "{variant} exec_hi: verify_against must reject SccWaveTest not in st.scc_some"
             );
         }
     }
@@ -6832,19 +6999,28 @@ mod tests {
             res: Some(&res),
             own_bits: None,
             local: false,
-            exchange_storage: true,
         };
-        let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+        let plan = ExchangePlan::empty(64, 32, 64, false);
+        let u = Uniformity::analyze(&p, &st, 64, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
         assert!(
             !u.once_barrier(body_b),
             "scalar branch in st.wide with wave_any == None must NOT clamp to WaveUniform"
+        );
+        let mut bad_plan = plan.clone();
+        bad_plan
+            .sites
+            .insert(SiteKey::WideBranch(cmp_b), SiteMode::HalvesExchange);
+        assert!(
+            bad_plan.verify_against(&u).is_err(),
+            "verify_against must reject WideBranch on scalar branch without wave_any"
         );
     }
 
     #[test]
     fn review_r3_2b_wide_branch_group_32_diverges_from_lower_wave_wide() {
         // Round-3 MED-2b: lowering's `wave_wide` (lower.rs:5377) refuses when `exchange.1` is true
-        // (group <= 32). WideBranch must return ExchangeMode::None for group <= 32, and must not
+        // (group <= 32). WideBranch must be absent (SiteMode::None) for group <= 32, and must not
         // clamp branch_div to WaveUniform.
         let mut a = Asm::new();
         a.v_and_b32(1, K1, 0);
@@ -6882,39 +7058,46 @@ mod tests {
         let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
         let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
 
-        for storage in [false, true] {
-            let ctx = Context {
-                io: Some(&io),
-                threads: Some([32, 1, 1]),
-                native: Some(&native),
-                res: Some(&res),
-                own_bits: None,
-                local: false,
-                exchange_storage: storage,
-            };
-            let u = Uniformity::analyze(&p, &st, 32, &ctx).expect("analyze");
-            assert!(u.one_host_wave());
-            assert_eq!(
-                u.exchange_mode(wide_d, ExchangeKind::WideBranch),
-                ExchangeMode::None,
-                "WideBranch must return None for group=32 (storage={storage})"
-            );
-            assert!(!u.wave_wide_at(wide_d, ExchangeKind::WideBranch));
-            assert!(!u.exchange_at(wide_d, ExchangeKind::WideBranch));
-            assert_eq!(
-                u.use_class(v3, join_b),
-                Class::PerLane,
-                "WideBranch at group=32 must not clamp branch_div (storage={storage})"
-            );
-        }
+        let ctx = Context {
+            io: Some(&io),
+            threads: Some([32, 1, 1]),
+            native: Some(&native),
+            res: Some(&res),
+            own_bits: None,
+            local: false,
+        };
+        let plan = ExchangePlan::empty(64, 32, 32, false);
+        let u = Uniformity::analyze(&p, &st, 32, &ctx, &plan).expect("analyze");
+        assert!(plan.verify_against(&u).is_ok());
+        assert!(plan.one_host_wave());
+        assert_eq!(
+            plan.mode(SiteKey::WideBranch(wide_d)),
+            SiteMode::None,
+            "WideBranch must be absent for group=32"
+        );
+        assert!(!plan.is_wave_wide(SiteKey::WideBranch(wide_d)));
+        assert!(!plan.is_halves_exchange(SiteKey::WideBranch(wide_d)));
+        assert_eq!(
+            u.use_class(v3, join_b),
+            Class::PerLane,
+            "WideBranch at group=32 must not clamp branch_div"
+        );
+        let mut bad_plan = plan.clone();
+        bad_plan
+            .sites
+            .insert(SiteKey::WideBranch(wide_d), SiteMode::OneHostWave);
+        assert!(
+            bad_plan.verify_against(&u).is_err(),
+            "verify_against must reject WideBranch on one host wave"
+        );
     }
 
     #[test]
     fn review_r3_4_half_sum_non_multiple_of_64_is_per_lane() {
         // Round-3 LOW-4: Shape::Active(Op::AddH) (`half_sum`) refuses whenever group % 64 != 0
-        // (e.g. group 32 and group 96). Analysis must yield PerLane (and ExchangeMode::None) for
-        // non-64-aligned groups, and WaveUniform (HalvesExchange) for 64-aligned groups when
-        // exchange_storage && once_barrier hold.
+        // (e.g. group 32 and group 96). Analysis yields PerLane (SiteMode::None) for
+        // non-64-aligned groups, and WaveUniform (SiteMode::HalvesExchange) for 64-aligned groups
+        // when the plan admits HalfSum.
         let mut a = Asm::new();
         a.s_or_saveexec_b64(2, K_NEG1);
         a.v_cndmask_b32_vop3(1, K0, 256, 2); // v1 = saved ? v0 : 0
@@ -6951,34 +7134,52 @@ mod tests {
                 res: Some(&b.res),
                 own_bits: None,
                 local: false,
-                exchange_storage: true,
             };
-            let u = Uniformity::analyze(&b.p, &b.st, group, &ctx).expect("analyze");
+            let mut plan = ExchangePlan::empty(64, 32, group, false);
+            if expect_uniform {
+                plan.sites
+                    .insert(SiteKey::HalfSum(w_sum), SiteMode::HalvesExchange);
+            }
+            let u = Uniformity::analyze(&b.p, &b.st, group, &ctx, &plan).expect("analyze");
+            assert!(plan.verify_against(&u).is_ok());
             let exp_c = if expect_uniform {
                 Class::WaveUniform
             } else {
                 Class::PerLane
             };
             let exp_mode = if expect_uniform {
-                ExchangeMode::HalvesExchange
+                SiteMode::HalvesExchange
             } else {
-                ExchangeMode::None
+                SiteMode::None
             };
             assert_eq!(
-                u.exchange_mode(0, ExchangeKind::HalfSum),
+                plan.mode(SiteKey::HalfSum(w_sum)),
                 exp_mode,
-                "HalfSum exchange_mode for group={group} must be {exp_mode:?}"
+                "HalfSum mode for group={group} must be {exp_mode:?}"
             );
             assert_eq!(
-                u.exchange_at(0, ExchangeKind::HalfSum),
+                plan.is_halves_exchange(SiteKey::HalfSum(w_sum)),
                 expect_uniform,
-                "HalfSum exchange_at for group={group}"
+                "HalfSum is_halves_exchange for group={group}"
             );
             assert_eq!(
                 u.use_class(w_sum, 0),
                 exp_c,
                 "Shape::Active(Op::AddH) for group={group} must be {exp_c:?}"
             );
+            if !expect_uniform {
+                let mut bad_plan = plan.clone();
+                let bad_mode = if plan.split_wave() {
+                    SiteMode::HalvesExchange
+                } else {
+                    SiteMode::OneHostWave
+                };
+                bad_plan.sites.insert(SiteKey::HalfSum(w_sum), bad_mode);
+                assert!(
+                    bad_plan.verify_against(&u).is_err(),
+                    "verify_against must reject HalfSum for group={group}"
+                );
+            }
         }
     }
 }
