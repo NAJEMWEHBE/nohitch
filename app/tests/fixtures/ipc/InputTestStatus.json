@@ -1,0 +1,28 @@
+{
+  "state": "live",
+  "backend": "sdl3",
+  "pads_open": true,
+  "held": [
+    {
+      "family": "playstation",
+      "input": "A"
+    },
+    {
+      "family": "playstation",
+      "input": "LS Up"
+    }
+  ],
+  "pressed": [
+    {
+      "family": "playstation",
+      "input": "A"
+    }
+  ],
+  "pads": [
+    {
+      "family": "playstation",
+      "name": "PlayStation controller"
+    }
+  ],
+  "hint": "sdl_missing"
+}

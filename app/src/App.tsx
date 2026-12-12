@@ -26,34 +26,46 @@ import {
 } from './services/telemetryFeed';
 import {
   clearDerivedShaderCache,
+  getNvidiaFrameGenFiles,
+  getNvidiaFrameGenStatus,
+  getPrewarmStatus,
   getRuntimeStatusResult,
   isTauriDesktop,
   launchRuntime,
-  getNvidiaFrameGenStatus,
-  getNvidiaFrameGenFiles,
-  getPrewarmStatus,
-  startPrewarm,
-  stopPrewarm,
+  listInputDevices,
   persistTuningProfile,
   pickTitleExeResult,
   probeHostEnvironment,
   probeHostEnvironmentResult,
+  readInputMode,
+  readKeymap,
+  readLiveInputSnapshot,
   readStallFeed,
   readTelemetryFeed,
+  resetKeymap,
+  startPrewarm,
+  stopPrewarm,
   stopRuntimeResult,
+  writeInputMode,
+  writeKeymapLines,
+  writePromptProfile,
   type HostProbeReport,
+  type InputModeState,
 } from './services/tauriBridge';
 import { shouldShowCompactPrewarm, type PrewarmStatus } from './contracts/prewarm';
 import { PrewarmControl } from './components/PrewarmControl';
 import {
   deckLaunchRequest,
   executeUserStop,
+  INPUT_MODE_DEFAULT,
   isRuntimeErrorStatus,
   launchSettingsFor,
   listUnwiredProfileFields,
+  parseInputModeLabel,
   planRuntimeEnv,
   resolvePrimaryControls,
   validateTitleExePath,
+  type InputModeValue,
   type PrimaryControlAction,
   type RuntimeProcessStatus,
 } from './contracts/launch';
@@ -64,6 +76,8 @@ import { ProfilesPanel } from './components/ProfilesPanel';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import {
   choicesToSave,
+  dropLegacyInputModeFromStorage,
+  extractLegacyInputMode,
   loadDeckChoices,
   openingOverlay,
   revertedChoices,
@@ -77,14 +91,38 @@ import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId
 import { hardwareChanged, type ApplyResult } from './contracts/setupSheet';
 import { markQuickGuideSeen, shouldAutoOpenQuickGuide } from './contracts/quickGuide';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
-import { ControlsList } from './components/ControlsList';
+import { ControlsTab } from './components/ControlsTab';
+import { DeviceBadge } from './components/DeviceBadge';
+import {
+  DEVICE_BADGE_POLL_MS,
+  describeDeviceBadge,
+  resolveDetectedInputFamily,
+  shouldPollDeviceBadge,
+  type DeviceBadgeView,
+  type InputDevices,
+  type InputFamily,
+  type RuntimeInput,
+} from './contracts/inputDevice';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
 import { QuickGuidePanel } from './components/QuickGuidePanel';
-import { IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
+import { IconControls, IconDeck, IconPreflight, IconProfiles, IconSetup, IconShaders, IconStall } from './components/Icons';
+import {
+  createDefaultKeymapViewState,
+  mergeKeymapUpdate,
+  type KeymapState,
+  type KeymapViewState,
+  type PromptProfileValue,
+} from './contracts/controls';
+import {
+  applyPatchesToKeymapView,
+  createResetKeymapState,
+  type KeymapPatchInput,
+} from './contracts/keymapEditor';
 import { CURRENT_APP_VERSION, RELEASES_PAGE_URL, checkForUpdates, type UpdateCheckResult } from './services/updateCheck';
 import { useI18n } from './i18n/context';
 import {
+  defaultTranslate,
   formatCommit,
   formatMetricMsLocalized,
   formatPrimaryControlLabels,
@@ -95,11 +133,12 @@ import {
   formatVerdict,
   formatVram,
   localizeStall,
+  type TranslateFn,
 } from './i18n/formatters';
 
 const TITLE_EXE_STORAGE_KEY = 'nohitch.titleExe';
 
-type NavTab = 'deck' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
+type NavTab = 'deck' | 'controls' | 'setup' | 'preflight' | 'profiles' | 'shaders' | 'stalls';
 type DeckMode = 'compact' | 'pitwall';
 type PreflightTimestampState =
   | { kind: 'initial' }
@@ -123,7 +162,40 @@ function readSavedChoices(): DeckChoices | null {
   }
 }
 
-export function App() {
+/** Polls live Runtime input telemetry first, falling back to the local Deck device probe. */
+export async function pollInputDeviceState(t: TranslateFn = defaultTranslate): Promise<{
+  badge: DeviceBadgeView;
+  detectedFamily: InputFamily | null;
+  runtime: RuntimeInput | null;
+  probe: InputDevices | null;
+}> {
+  const runtime = await readLiveInputSnapshot();
+  const probe = runtime ? null : await listInputDevices();
+  return {
+    badge: describeDeviceBadge({ runtime, probe }, t),
+    detectedFamily: resolveDetectedInputFamily({ runtime, probe }),
+    runtime,
+    probe,
+  };
+}
+
+/** Resets the per-user Keymap to shipped defaults and refreshes Input Mode from disk. */
+export async function resetKeymapAndRefreshInputMode(): Promise<{
+  keymap: KeymapState | null;
+  inputMode: InputModeState | null;
+}> {
+  const keymap = await resetKeymap();
+  const inputMode = await readInputMode();
+  return { keymap, inputMode };
+}
+
+export interface AppProps {
+  initialTab?: NavTab;
+  initialDetectedFamily?: InputFamily | null;
+}
+
+export function App(props: AppProps) {
+  const { initialTab = 'deck', initialDetectedFamily = null } = props;
   const { locale, dir, t, tBackend } = useI18n();
   const isLiveDesktop = isTauriDesktop();
   // Read before saveDeckChoices runs so only a brand-new install auto-opens the Quick Guide modal.
@@ -137,7 +209,7 @@ export function App() {
   const showSimControls = allowSimulatedControls(isLiveDesktop, import.meta.env.DEV);
   const [savedChoices] = useState(readSavedChoices);
   const [deckMode, setDeckMode] = useState<DeckMode>('compact');
-  const [activeTab, setActiveTab] = useState<NavTab>('deck');
+  const [activeTab, setActiveTab] = useState<NavTab>(initialTab);
   const [hardwareTier, setHardwareTier] = useState<HardwareVendor>(savedChoices?.hardwareTier ?? 'nvidia-rtx');
   const [activeProfile, setActiveProfile] = useState<TuningProfile>(() =>
     savedChoices
@@ -145,6 +217,178 @@ export function App() {
       : { ...STOCK_PROFILES[1] }
   );
   const [settingsOverrides, setSettingsOverrides] = useState<Record<string, string>>(savedChoices?.overrides ?? {});
+  const [inputMode, setInputMode] = useState<InputModeValue>(INPUT_MODE_DEFAULT);
+  const [inputModeReadOnly, setInputModeReadOnly] = useState(false);
+  const [inputModePath, setInputModePath] = useState<string | null>(null);
+  const [inputModeError, setInputModeError] = useState<string | null>(null);
+  const [keymapView, setKeymapView] = useState<KeymapViewState>(createDefaultKeymapViewState);
+
+  const applyInputModeState = (state: InputModeState | null) => {
+    if (!state) return;
+    setInputMode(parseInputModeLabel(state.mode));
+    setInputModeReadOnly(state.read_only);
+    setInputModePath(state.keymap_path || null);
+    setInputModeError(state.error);
+  };
+
+  useEffect(() => {
+    if (!isLiveDesktop) return;
+    let cancelled = false;
+    const syncKeymap = () => {
+      if (document.hidden) return;
+      void readKeymap().then((state) => {
+        if (!cancelled && state) {
+          setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        }
+      });
+    };
+    syncKeymap();
+    document.addEventListener('visibilitychange', syncKeymap);
+    window.addEventListener('focus', syncKeymap);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', syncKeymap);
+      window.removeEventListener('focus', syncKeymap);
+    };
+  }, [isLiveDesktop]);
+
+  useEffect(() => {
+    if (!isLiveDesktop || activeTab !== 'controls') return;
+    let cancelled = false;
+    void readKeymap().then((state) => {
+      if (!cancelled && state) {
+        setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isLiveDesktop, activeTab]);
+
+  const handleSelectPromptProfile = (nextProfile: PromptProfileValue) => {
+    setKeymapView((prev) => ({ ...prev, promptProfile: nextProfile, error: null, errorLine: null, errorLineText: null }));
+    if (!isLiveDesktop) return;
+    void writePromptProfile(nextProfile)
+      .then((state) => {
+        if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setKeymapView((prev) => ({ ...prev, error: message }));
+        void readKeymap().then((state) => {
+          if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        });
+      });
+  };
+
+  const handlePatchKeymap = (patches: KeymapPatchInput[]) => {
+    if (patches.length === 0) return;
+    setKeymapView((prev) => applyPatchesToKeymapView(prev, patches));
+    if (!isLiveDesktop) return;
+    void writeKeymapLines(patches)
+      .then((state) => {
+        if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setKeymapView((prev) => ({ ...prev, error: message }));
+        void readKeymap().then((state) => {
+          if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        });
+      });
+  };
+
+  const handleResetKeymap = () => {
+    setKeymapView((prev) => createResetKeymapState(prev.keymapPath));
+    setInputMode(INPUT_MODE_DEFAULT);
+    setInputModeError(null);
+    if (!isLiveDesktop) return;
+    void resetKeymapAndRefreshInputMode()
+      .then(({ keymap, inputMode: modeState }) => {
+        if (keymap) setKeymapView((prev) => mergeKeymapUpdate(prev, keymap));
+        applyInputModeState(modeState);
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        setKeymapView((prev) => ({ ...prev, error: message }));
+        void readKeymap().then((state) => {
+          if (state) setKeymapView((prev) => mergeKeymapUpdate(prev, state));
+        });
+        void readInputMode().then((modeState) => applyInputModeState(modeState));
+      });
+  };
+
+  // One-time migration of legacy input-mode values in Deck storage -> Keymap `auto`,
+  // plus syncing with the Keymap whenever the Deck opens or returns to the front (e.g. after F10 edits).
+  useEffect(() => {
+    let cancelled = false;
+    const migrateAndLoad = async () => {
+      let legacy = null;
+      try {
+        legacy = extractLegacyInputMode(window.localStorage);
+      } catch {
+        legacy = null;
+      }
+
+      if (legacy) {
+        if (isLiveDesktop) {
+          try {
+            const migrated = await writeInputMode(legacy.migratedMode);
+            if (!cancelled) applyInputModeState(migrated);
+          } catch {
+            // Read-only user override or I/O error: still drop legacy Deck copy and show real Keymap state.
+            const current = await readInputMode();
+            if (!cancelled) applyInputModeState(current);
+          }
+        }
+        try {
+          dropLegacyInputModeFromStorage(window.localStorage);
+        } catch {
+          // Storage unavailable: safe to ignore.
+        }
+        return;
+      }
+
+      if (isLiveDesktop) {
+        const current = await readInputMode();
+        if (!cancelled) applyInputModeState(current);
+      }
+    };
+
+    void migrateAndLoad();
+
+    if (!isLiveDesktop) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const refresh = () => {
+      if (document.hidden) return;
+      void readInputMode().then((state) => {
+        if (!cancelled) applyInputModeState(state);
+      });
+    };
+    document.addEventListener('visibilitychange', refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [isLiveDesktop]);
+
+  const handleChangeInputMode = (nextMode: InputModeValue) => {
+    setInputMode(nextMode);
+    setInputModeError(null);
+    if (!isLiveDesktop) return;
+    void writeInputMode(nextMode)
+      .then((state) => applyInputModeState(state))
+      .catch((err) => {
+        setInputModeError(err instanceof Error ? err.message : String(err));
+        void readInputMode().then((state) => applyInputModeState(state));
+      });
+  };
   // Launch settings the user set by hand (Auto-Detect leaves them unticked) and the hardware
   // fingerprint of the last Auto-Detect.
   const [touchedSettings, setTouchedSettings] = useState<LaunchSettingId[]>(savedChoices?.touched ?? []);
@@ -250,6 +494,39 @@ export function App() {
     query.addEventListener('change', onChange);
     return () => query.removeEventListener('change', onChange);
   }, []);
+
+  // The live device badge: the Runtime's input report when fresh, else the backend's
+  // non-locking probe (before a launch, or with telemetry off). ADR 0003: it polls only
+  // while the Deck is visible and the title is not in front; otherwise no timer runs.
+  const [deviceInputSource, setDeviceInputSource] = useState<{
+    runtime?: RuntimeInput | null;
+    probe?: InputDevices | null;
+  }>({});
+  const deviceBadge = useMemo(() => describeDeviceBadge(deviceInputSource, t), [deviceInputSource, t]);
+  const [detectedInputFamily, setDetectedInputFamily] = useState<InputFamily | null>(initialDetectedFamily);
+  const [deckVisible, setDeckVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
+  useEffect(() => {
+    const onVisibility = () => setDeckVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+  useEffect(() => {
+    if (!isLiveDesktop || !shouldPollDeviceBadge({ documentHidden: !deckVisible, launchState })) return;
+    let cancelled = false;
+    let timer = 0;
+    const tick = async () => {
+      const { detectedFamily, runtime, probe } = await pollInputDeviceState();
+      if (cancelled) return;
+      setDeviceInputSource({ runtime, probe });
+      setDetectedInputFamily(detectedFamily);
+      timer = window.setTimeout(() => void tick(), DEVICE_BADGE_POLL_MS);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isLiveDesktop, deckVisible, launchState]);
 
   const simRef = useRef<TelemetrySimulatorState | null>(null);
   const liveCursorRef = useRef<LivePollCursor>(createInitialLiveCursor());
@@ -981,6 +1258,7 @@ export function App() {
           {(
             [
               ['deck', t('nav.deck'), <IconDeck key="i" />],
+              ['controls', t('nav.controls'), <IconControls key="i" />],
               ['setup', t('nav.setup'), <IconSetup key="i" />],
               ['preflight', t('nav.preflight'), <IconPreflight key="i" />],
               ['profiles', t('nav.profiles'), <IconProfiles key="i" />],
@@ -1152,7 +1430,7 @@ export function App() {
                 ) : null}
               </div>
             </div>
-            <ControlsList />
+            <DeviceBadge badge={deviceBadge} onOpenControls={() => setActiveTab('controls')} />
             {launchError ? (
               <div role="alert" style={{ color: 'var(--kd-flag-red)', fontSize: 13 }}>
                 {tBackend(launchError)}
@@ -1625,6 +1903,17 @@ export function App() {
           </section>
         )}
 
+        {activeTab === 'controls' && (
+          <ControlsTab
+            keymapState={keymapView}
+            detectedFamily={detectedInputFamily ?? undefined}
+            onSelectPromptProfile={handleSelectPromptProfile}
+            onPatchKeymap={handlePatchKeymap}
+            onResetKeymap={handleResetKeymap}
+            liveInputTest={isLiveDesktop}
+          />
+        )}
+
         {activeTab === 'setup' && (
           <section style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="kd-section-head">
@@ -1651,6 +1940,7 @@ export function App() {
               onRunPreflight={runRealHostProbe}
               onOpenPreflightTab={() => setActiveTab('preflight')}
               onOpenAllSettingsTab={() => setActiveTab('profiles')}
+              onOpenControlsTab={() => setActiveTab('controls')}
               onOpenCompactPlay={() => {
                 setDeckMode('compact');
                 setActiveTab('deck');
@@ -1721,6 +2011,11 @@ export function App() {
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
+              inputMode={inputMode}
+              inputModeReadOnly={inputModeReadOnly}
+              inputModePath={inputModePath}
+              inputModeError={inputModeError}
+              onChangeInputMode={handleChangeInputMode}
               overlay={overlayChoice}
               onChangeOverlay={setOverlayChoice}
               onChangeOverrides={(next) => {
@@ -1809,6 +2104,7 @@ export function App() {
           onRunPreflight={runRealHostProbe}
           onOpenPreflightTab={() => setActiveTab('preflight')}
           onOpenAllSettingsTab={() => setActiveTab('profiles')}
+          onOpenControlsTab={() => setActiveTab('controls')}
           onOpenCompactPlay={() => {
             setDeckMode('compact');
             setActiveTab('deck');

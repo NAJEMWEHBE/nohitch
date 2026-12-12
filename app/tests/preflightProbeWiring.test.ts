@@ -74,6 +74,10 @@ vi.mock('../src/services/tauriBridge', async (importOriginal) => {
     readTelemetryFeed: vi.fn(async () => ({ status: 'empty' as const, frame: null, ageMs: null, error: null })),
     readStallFeed: vi.fn(async () => ({ status: 'empty' as const, stall: null, ageMs: null, error: null })),
     persistTuningProfile: vi.fn(async () => null),
+    readLiveInputSnapshot: vi.fn(async () => null),
+    listInputDevices: vi.fn(async () => null),
+    readInputMode: vi.fn(async () => null),
+    readKeymap: vi.fn(async () => null),
   };
 });
 
@@ -119,12 +123,12 @@ const textOf = (node: ReactNode): string =>
         ? String(node)
         : '';
 
-let App: () => ReactNode;
+let App: (props: Record<string, never>) => ReactNode;
 
 function render(): Element[] {
   hooks.next = 0;
   hooks.effects = [];
-  return elements(App());
+  return elements(App({}));
 }
 
 function runEffects() {
@@ -148,6 +152,8 @@ beforeEach(async () => {
     },
     setInterval: () => 1,
     clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
     addEventListener: () => {},
     removeEventListener: () => {},
   });

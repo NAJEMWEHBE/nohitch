@@ -14,6 +14,7 @@ import {
   type GuideStorage,
 } from '../src/contracts/quickGuide';
 import { recommendForHost } from '../src/contracts/autoDetect';
+import { QUICK_GUIDE_CONTROLS_CARD, getQuickGuideControlsCard } from '../src/contracts/controlsStrings';
 import { DECK_CHOICES_STORAGE_KEY } from '../src/contracts/deckChoices';
 import { LAUNCH_SETTING_IDS } from '../src/contracts/settingOrigins';
 import { applyTicked } from '../src/contracts/setupSheet';
@@ -158,10 +159,33 @@ describe('Quick Guide first-run auto-open logic', () => {
 });
 
 describe('Quick Guide steps, upscaler labels, and quick-fix catalog', () => {
-  it('defines the 5 ordered cards with clean-room paths and honest copy', () => {
-    expect(QUICK_GUIDE_STEPS.map((s) => s.id)).toEqual(['folder', 'gpu', 'title', 'preflight', 'modes']);
+  it('defines the 6 ordered cards with clean-room paths, Controls card contract, and honest copy', () => {
+    expect(QUICK_GUIDE_STEPS.map((s) => s.id)).toEqual([
+      'folder',
+      'gpu',
+      'title',
+      'preflight',
+      'modes',
+      'controls',
+    ]);
+    const controlsStep = QUICK_GUIDE_STEPS[5];
+    const controlsCard = getQuickGuideControlsCard('en');
+    expect(controlsStep.id).toBe(QUICK_GUIDE_CONTROLS_CARD.id);
+    expect(controlsStep.stepNumber).toBe(6);
+    expect(controlsStep.title).toBe(controlsCard.title);
+    expect(controlsStep.headline).toBe('Your Controls: PS5, Xbox & PC');
+    expect(controlsStep.summary).toBe(controlsCard.summary);
+    expect(controlsStep.bullets).toEqual(controlsCard.highlights);
+    const controlsText = `${controlsStep.headline} ${controlsStep.summary} ${controlsStep.bullets.join(' ')}`;
+    expect(controlsText).toMatch(/Auto/i);
+    expect(controlsText).toMatch(/PlayStation/i);
+    expect(controlsText).toMatch(/Xbox/i);
+    expect(controlsText).toMatch(/\bPC\b/);
+    expect(controlsText).toMatch(/\bF1\b/);
+    expect(controlsText).toMatch(/button test/i);
+
     const allText = [
-      ...QUICK_GUIDE_STEPS.map((s) => `${s.title} ${s.summary} ${s.bullets.join(' ')}`),
+      ...QUICK_GUIDE_STEPS.map((s) => `${s.title} ${s.headline} ${s.summary} ${s.bullets.join(' ')}`),
       ...QUICK_GUIDE_FIXES.map((f) => `${f.title} ${f.symptom} ${f.fix}`),
     ].join(' ');
     expect(allText).toContain('C:\\Games\\NoHitch');
@@ -269,6 +293,7 @@ describe('Quick Guide real Auto-Detect recommendation pipeline', () => {
       onRunPreflight: async () => rtx4090Probe,
       onOpenPreflightTab: () => {},
       onOpenAllSettingsTab: () => {},
+      onOpenControlsTab: () => {},
       onOpenCompactPlay: () => {},
       onOpenPitWall: () => {},
       onDismiss: () => {},
@@ -390,6 +415,7 @@ describe('QuickGuidePanel interactive actions (every control wired and verified)
       onRunPreflight: vi.fn(),
       onOpenPreflightTab: vi.fn(),
       onOpenAllSettingsTab: vi.fn(),
+      onOpenControlsTab: vi.fn(),
       onOpenCompactPlay: vi.fn(),
       onOpenPitWall: vi.fn(),
       onToggleFixes: vi.fn(),
@@ -580,6 +606,27 @@ describe('QuickGuidePanel interactive actions (every control wired and verified)
     expect(fixesOpen).toBe(false);
   });
 
+  it('Card 6: renders Your Controls: PS5, Xbox & PC and clicking the Controls button opens the Controls tab', () => {
+    const onOpenControlsTab = vi.fn();
+    const controlsCard = getQuickGuideControlsCard('en');
+    const props = makeViewProps({
+      stepIndex: 5,
+      onOpenControlsTab,
+    });
+    const html = renderToStaticMarkup(createElement(QuickGuideView, props));
+    expect(html).toContain('Step 6 of 6');
+    expect(html).toContain('Your Controls: PS5, Xbox &amp; PC');
+    expect(html).toContain('PlayStation');
+    expect(html).toContain('Xbox');
+    expect(html).toContain('F1');
+    expect(html).toMatch(/button test/i);
+    expect(html).toContain(controlsCard.cta);
+
+    const tree = QuickGuideView(props);
+    clickButton(tree, controlsCard.cta);
+    expect(onOpenControlsTab).toHaveBeenCalledTimes(1);
+  });
+
   it('Modal dismiss: Skip, × (Close), focus-once on open, and Escape via latest onDismissRef across 60 Hz renders', () => {
     const store = memoryStorage();
     const onDismiss = vi.fn(() => markQuickGuideSeen(store));
@@ -683,6 +730,7 @@ describe('QuickGuidePanel and QuickGuideIllustration rendering & honesty checks'
     onRunPreflight: async () => null,
     onOpenPreflightTab: noop,
     onOpenAllSettingsTab: noop,
+    onOpenControlsTab: noop,
     onOpenCompactPlay: noop,
     onOpenPitWall: noop,
     onDismiss: noop,
@@ -702,7 +750,7 @@ describe('QuickGuidePanel and QuickGuideIllustration rendering & honesty checks'
     expect(pageHtml).toContain('Skip to Compact Play');
   });
 
-  it('keeps all 5 cards honest across modal & page variants (no 0 Hz, no zero-overhead, no raw dlss_sr)', () => {
+  it('keeps all 6 cards honest across modal & page variants (no 0 Hz, no zero-overhead, no raw dlss_sr)', () => {
     for (const variant of ['modal', 'page'] as const) {
       for (const probe of [null, sampleProbe]) {
         for (let step = 0; step < QUICK_GUIDE_STEPS.length; step += 1) {
@@ -756,8 +804,8 @@ describe('QuickGuidePanel and QuickGuideIllustration rendering & honesty checks'
     expect(svg60).not.toMatch(/fill="#FF9E1B"[^>]*>144 HZ</);
   });
 
-  it('renders all 5 bespoke SVG schematics with 420x220 viewBox and paused class support', () => {
-    for (const stepId of ['folder', 'gpu', 'title', 'preflight', 'modes'] as const) {
+  it('renders all 6 bespoke SVG schematics with 420x220 viewBox and paused class support', () => {
+    for (const stepId of ['folder', 'gpu', 'title', 'preflight', 'modes', 'controls'] as const) {
       const svg = renderToStaticMarkup(
         createElement(QuickGuideIllustration, {
           stepId,
@@ -772,6 +820,11 @@ describe('QuickGuidePanel and QuickGuideIllustration rendering & honesty checks'
       );
       expect(svg, stepId).toContain('viewBox="0 0 420 220"');
       expect(svg, stepId).toContain('is-paused');
+      if (stepId === 'controls') {
+        expect(svg).toContain('PS5');
+        expect(svg).toContain('XBOX');
+        expect(svg).toContain('F1');
+      }
     }
   });
 });

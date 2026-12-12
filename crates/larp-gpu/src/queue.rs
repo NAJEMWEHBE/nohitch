@@ -396,7 +396,7 @@ fn any_value_wait_met() -> bool {
 /// (five runs, the first frame of the world at a cap of
 /// 60).
 fn watch_values() {
-    crate::host::frame_thread();
+    crate::host::background_frame_thread();
     loop {
         {
             let mut stands = lock(&STANDS_AT_VALUE.0);

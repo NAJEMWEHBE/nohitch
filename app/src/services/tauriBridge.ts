@@ -1,5 +1,12 @@
 import type { StallDiagnostic, TelemetryFrame, TuningProfile } from '../contracts/telemetry';
-import type { RuntimeLaunchRequest, RuntimeLaunchResult, RuntimeProcessStatus } from '../contracts/launch';
+import type { KeymapState, PromptProfileValue } from '../contracts/controls';
+import type { KeymapPatchInput } from '../contracts/keymapEditor';
+import type {
+  InputModeValue,
+  RuntimeLaunchRequest,
+  RuntimeLaunchResult,
+  RuntimeProcessStatus,
+} from '../contracts/launch';
 import {
   interpretStallEnvelope,
   interpretTelemetryEnvelope,
@@ -11,6 +18,8 @@ import {
   type TelemetryFeedRead,
 } from '../contracts/runtimeFeed';
 import { describeClearCacheResult, type ClearCacheResult } from '../contracts/cacheClear';
+import { unwrapRuntimeInput, type InputDevices, type RuntimeInput } from '../contracts/inputDevice';
+import type { InputTestStatus } from '../contracts/inputTest';
 import type { NvidiaFilesStatus } from '../contracts/nvidiaFiles';
 import { parsePrewarmStatus, type PrewarmStatus } from '../contracts/prewarm';
 
@@ -150,6 +159,27 @@ export async function readLiveStallSnapshot(): Promise<StallDiagnostic | null> {
   }
 }
 
+/** The Runtime's input fields from a fresh, connected report (written even with no frame), or null. */
+export async function readLiveInputSnapshot(): Promise<RuntimeInput | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    const env = await window.__TAURI_INTERNALS__!.invoke<TelemetryEnvelope>('read_live_telemetry');
+    return unwrapRuntimeInput(env);
+  } catch {
+    return null;
+  }
+}
+
+/** The connected input devices from the backend's non-locking Raw Input + XInput probe, or null. */
+export async function listInputDevices(): Promise<InputDevices | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputDevices>('list_input_devices');
+  } catch {
+    return null;
+  }
+}
+
 /** Opens the desktop file dialog; returns path and any desktop IPC error. */
 export async function pickTitleExeResult(): Promise<{ path: string | null; error: string | null }> {
   if (!isTauriDesktop()) return { path: null, error: null };
@@ -243,6 +273,114 @@ export async function clearDerivedShaderCache(dirs: ClearCacheDirs = {}): Promis
     return describeClearCacheResult(result);
   } catch (err) {
     return `Cache clear refused: ${String(err)}`;
+  }
+}
+
+/** What `read_input_mode` / `write_input_mode` return (Rust `InputModeState`). */
+export interface InputModeState {
+  mode: string;
+  keymap_path: string;
+  read_only: boolean;
+  error: string | null;
+}
+
+/** Reads the active Input Mode from the per-user Keymap (or player-set LARP_MNK_BINDINGS). */
+export async function readInputMode(): Promise<InputModeState | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputModeState>('read_input_mode');
+  } catch {
+    return null;
+  }
+}
+
+/** Writes `mode` (`auto` | `controller` | `kbm`) into the per-user Keymap via the locked atomic writer. */
+export async function writeInputMode(mode: InputModeValue): Promise<InputModeState | null> {
+  if (!isTauriDesktop()) return null;
+  return await window.__TAURI_INTERNALS__!.invoke<InputModeState>('write_input_mode', { mode });
+}
+
+export type { ActionBindingSlots, KeymapState } from '../contracts/controls';
+
+/** Reads the active Keymap bindings, Prompt Profile, settings, and any broken-line diagnostic. */
+export async function readKeymapState(): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('read_keymap_state');
+  } catch {
+    return null;
+  }
+}
+
+/** Writes `PromptProfile` (`auto` | `playstation` | `xbox` | `pc`) to the per-user Keymap atomically. */
+export async function writePromptProfile(profile: PromptProfileValue): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_prompt_profile', { profile });
+}
+
+/** Reads the active Keymap (`read_keymap` canonical command). */
+export async function readKeymap(): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('read_keymap');
+  } catch {
+    return null;
+  }
+}
+
+/** Applies validated action-slot and setting patches atomically under `LockFileEx`. */
+export async function writeKeymapLines(
+  patches: KeymapPatchInput[],
+  options?: { diagnosticsBuild?: boolean; autoSwap?: boolean }
+): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  if (options && (options.diagnosticsBuild !== undefined || options.autoSwap !== undefined)) {
+    return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_keymap_lines', {
+      patches,
+      diagnosticsBuild: options.diagnosticsBuild,
+      autoSwap: options.autoSwap,
+    });
+  }
+  return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('write_keymap_lines', {
+    patches,
+  });
+}
+
+/** Restores the per-user Keymap to shipped defaults atomically under lock. */
+export async function resetKeymap(): Promise<KeymapState | null> {
+  if (!isTauriDesktop()) return null;
+  return await window.__TAURI_INTERNALS__!.invoke<KeymapState>('reset_keymap');
+}
+
+/**
+ * The Controls tab's live test strip (ADR 0007). `start` opens pads only when no Runtime
+ * runs (else it reports the paused state); `poll` reads what is down; `stop` closes every
+ * pad and quits SDL's gamepads. Null outside the desktop app or on a failed call.
+ */
+export async function startInputTest(): Promise<InputTestStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('start_input_test');
+  } catch {
+    return null;
+  }
+}
+
+export async function pollInputTest(): Promise<InputTestStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('poll_input_test');
+  } catch {
+    return null;
+  }
+}
+
+export async function stopInputTest(): Promise<InputTestStatus | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await window.__TAURI_INTERNALS__!.invoke<InputTestStatus>('stop_input_test');
+  } catch {
+    return null;
   }
 }
 

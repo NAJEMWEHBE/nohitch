@@ -14,7 +14,9 @@ use nohitch_control_deck_lib::launcher::{LaunchOutcome, RuntimeProcessStatus};
 use nohitch_control_deck_lib::nvidia_files::NvidiaFilesStatus;
 use nohitch_control_deck_lib::prewarm::{PrewarmStage, PrewarmState, PrewarmStatus};
 use nohitch_control_deck_lib::{
-    ClearCacheResult, HostProbeReport, SaveProfileResult, StallEnvelope, TelemetryEnvelope,
+    ActionBindingSlots, ClearCacheResult, HostProbeReport, InputDevices, InputModeState,
+    InputPadInfo, InputTestPress, InputTestStatus, KeymapState, SaveProfileResult, StallEnvelope,
+    TelemetryEnvelope,
     HOST_PROBE_SCHEMA_VERSION, STALL_SCHEMA_VERSION, TELEMETRY_SCHEMA_VERSION,
 };
 use serde::Serialize;
@@ -100,6 +102,44 @@ fn telemetry_envelope() -> TelemetryEnvelope {
     }
 }
 
+fn input_devices() -> InputDevices {
+    InputDevices {
+        pads: vec![
+            InputPadInfo {
+                family: "playstation".into(),
+                name: "PlayStation controller".into(),
+            },
+            InputPadInfo {
+                family: "xbox".into(),
+                name: "Xbox controller".into(),
+            },
+        ],
+        keyboard: true,
+        mouse: true,
+        remote_desktop: false,
+        likely_family: "playstation".into(),
+        source: "raw_input+xinput".into(),
+    }
+}
+
+fn input_test_status() -> InputTestStatus {
+    InputTestStatus {
+        state: "live".into(),
+        backend: "sdl3".into(),
+        pads_open: true,
+        held: vec![
+            InputTestPress { family: "playstation".into(), input: "A".into() },
+            InputTestPress { family: "playstation".into(), input: "LS Up".into() },
+        ],
+        pressed: vec![InputTestPress { family: "playstation".into(), input: "A".into() }],
+        pads: vec![InputPadInfo {
+            family: "playstation".into(),
+            name: "PlayStation controller".into(),
+        }],
+        hint: Some("sdl_missing".into()),
+    }
+}
+
 fn stall_envelope() -> StallEnvelope {
     StallEnvelope {
         present: true,
@@ -149,6 +189,41 @@ fn save_profile_result() -> SaveProfileResult {
     }
 }
 
+fn input_mode_state() -> InputModeState {
+    InputModeState {
+        mode: "auto".into(),
+        keymap_path: format!(r"{STATE_DIR}\bindings.ini"),
+        read_only: false,
+        error: Some("sample error text".into()),
+    }
+}
+
+fn keymap_state() -> KeymapState {
+    KeymapState {
+        keymap_path: format!(r"{STATE_DIR}\bindings.ini"),
+        exists: true,
+        read_only: false,
+        input_mode: "auto".into(),
+        prompt_profile: "auto".into(),
+        profile_indicator: true,
+        menu_mouse: true,
+        sensitivity: 0.045,
+        aim_sensitivity: Some(0.0025),
+        native_aim: true,
+        invert_y: false,
+        sprint_mode: "click".into(),
+        bindings: vec![ActionBindingSlots {
+            output: "A".into(),
+            primary: Some("Enter".into()),
+            secondary: Some("Space".into()),
+            extra_count: 0,
+        }],
+        error_line: Some(2),
+        error_line_text: Some("BadAction = ???".into()),
+        error: Some("Keymap line 2 is invalid: BadAction = ???".into()),
+    }
+}
+
 fn nvidia_files_status() -> NvidiaFilesStatus {
     NvidiaFilesStatus {
         ready: false,
@@ -192,6 +267,10 @@ fn samples() -> Vec<(&'static str, String)> {
         ("LaunchOutcome", pretty(&launch_outcome())),
         ("ClearCacheResult", pretty(&clear_cache_result())),
         ("SaveProfileResult", pretty(&save_profile_result())),
+        ("InputModeState", pretty(&input_mode_state())),
+        ("KeymapState", pretty(&keymap_state())),
+        ("InputDevices", pretty(&input_devices())),
+        ("InputTestStatus", pretty(&input_test_status())),
         ("NvidiaFilesStatus", pretty(&nvidia_files_status())),
         ("PrewarmStatus", pretty(&prewarm_status())),
     ]

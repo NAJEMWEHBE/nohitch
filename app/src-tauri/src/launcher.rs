@@ -518,6 +518,32 @@ pub fn output_size_for(display: Option<(u32, u32)>, user_value: Option<OsString>
         .map(|&(w, h)| format!("{w}x{h}"))
 }
 
+/// Seeds or updates `<state_dir>/bindings.ini` from `<runtime_dir>/bindings.ini`
+/// unless the user already set `LARP_MNK_BINDINGS`, and returns the per-user Keymap path
+/// to send to the Runtime.
+pub fn mnk_bindings_in(
+    runtime_dir: &Path,
+    state_dir: &Path,
+    user_value: Option<OsString>,
+) -> Option<PathBuf> {
+    if user_value.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let user_keymap = larp_keymap::default_keymap_path(state_dir);
+    let shipped = runtime_dir.join(BINDINGS_FILE_NAME);
+    let shipped_opt = shipped.is_file().then_some(shipped.as_path());
+    if user_keymap.is_file() || shipped_opt.is_some() {
+        let _ = larp_keymap::seed_or_merge_user_keymap(&user_keymap, shipped_opt);
+        if user_keymap.is_file() {
+            return Some(user_keymap);
+        }
+        if shipped.is_file() {
+            return Some(shipped);
+        }
+    }
+    None
+}
+
 /// The layout to send as `LARP_MNK_BINDINGS`: `bindings.ini` next to the Runtime,
 /// unless the user already names a layout of his own in that variable (it reaches
 /// the Runtime through the inherited environment). Without it, mouse and keyboard
@@ -707,7 +733,7 @@ pub fn build_launch_plan(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    if let Some(layout) = mnk_bindings(&cwd, std::env::var_os("LARP_MNK_BINDINGS")) {
+    if let Some(layout) = mnk_bindings_in(&cwd, state_dir, std::env::var_os("LARP_MNK_BINDINGS")) {
         env.push(("LARP_MNK_BINDINGS".to_string(), layout.to_string_lossy().into_owned()));
     }
     if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
@@ -1178,6 +1204,9 @@ pub fn find_running_runtime_pid_by_name(exe_name: &str) -> Option<u32> {
         .map(|p| p.pid)
 }
 
+/// How long [`Launcher::try_running`] waits out a short status call before it says "unknown".
+const TRY_RUNNING_WAIT: Duration = Duration::from_millis(50);
+
 /// Exit code given to every process Stop ends (the same code `Child::kill` uses).
 const STOP_EXIT_CODE: u32 = 1;
 /// How long Stop waits for the job's processes to be gone.
@@ -1201,19 +1230,53 @@ struct Tracked {
     log_path: PathBuf,
 }
 
+/// Run right before the Runtime spawns, and waited for.
+type BeforeSpawn = Box<dyn Fn() + Send + Sync>;
+
 /// Holds at most one Runtime process tree.
 #[derive(Default)]
 pub struct Launcher {
     inner: Mutex<Option<Tracked>>,
     /// The Runtime exe and its launch log, to find a Runtime an earlier Deck started.
     runtime: Option<(PathBuf, PathBuf)>,
+    /// ADR 0007: the live button test closes every pad here, before the Runtime exists.
+    before_spawn: Option<BeforeSpawn>,
 }
 
 impl Launcher {
     /// A launcher that also finds a Runtime started by an earlier Deck: before any
     /// status, start or stop, a live process running `runtime_exe` is taken over.
     pub fn with_runtime(runtime_exe: PathBuf, log_path: PathBuf) -> Launcher {
-        Launcher { inner: Mutex::new(None), runtime: Some((runtime_exe, log_path)) }
+        Launcher { inner: Mutex::new(None), runtime: Some((runtime_exe, log_path)), before_spawn: None }
+    }
+
+    /// Runs `hook` on every start right before the Runtime spawns, and waits for it. It
+    /// runs while the launcher is held: it must not call back into this launcher.
+    pub fn with_before_spawn(mut self, hook: impl Fn() + Send + Sync + 'static) -> Launcher {
+        self.before_spawn = Some(Box::new(hook));
+        self
+    }
+
+    /// Whether a Runtime runs (this Deck's child or one an earlier Deck started), waiting at
+    /// most [`TRY_RUNNING_WAIT`] for the launcher: `None` while a start, status or stop holds
+    /// it longer (a start waits in the pre-spawn hook, so this must never block on it).
+    pub fn try_running(&self) -> Option<bool> {
+        self.try_running_excluding(Vec::new)
+    }
+
+    /// Like [`Self::try_running`], ignoring PIDs returned by `excluded_pids` during adoption.
+    pub fn try_running_excluding(&self, excluded_pids: impl Fn() -> Vec<u32>) -> Option<bool> {
+        let deadline = Instant::now() + TRY_RUNNING_WAIT;
+        let mut guard = loop {
+            match self.inner.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        self.adopt_running(&mut guard, excluded_pids);
+        Some(guard.as_mut().is_some_and(is_running))
     }
 
     /// When nothing tracked is running, takes over a Runtime an earlier Deck started.
@@ -1295,6 +1358,11 @@ impl Launcher {
         }
 
         let job = job::Job::new().map_err(|e| format!("Could not set up Runtime tracking: {e}"))?;
+        // ADR 0007: every pad the Deck holds is closed, and SDL's gamepads stopped, before the
+        // Runtime exists (no Bluetooth pad held twice, no press reaching the title).
+        if let Some(hook) = &self.before_spawn {
+            hook();
+        }
         let launched_at = SystemTime::now();
         let mut child = cmd.spawn().map_err(|e| format!("Could not start the Runtime: {e}"))?;
         // Assign at once, before the Runtime gets far enough to relaunch itself: its
@@ -1569,6 +1637,64 @@ mod tests {
     }
 
     #[test]
+    fn mnk_bindings_seeds_per_user_keymap_from_shipped_and_merges_updates() {
+        let runtime_dir = temp_dir("mnk-shipped");
+        let state_dir = temp_dir("mnk-state");
+
+        // Neither shipped nor per-user exists -> nothing sent.
+        assert_eq!(mnk_bindings_in(&runtime_dir, &state_dir, None), None);
+        assert!(!state_dir.join(BINDINGS_FILE_NAME).exists());
+
+        // Shipped exists -> seeded into per-user state folder, and state folder path is returned.
+        fs::write(runtime_dir.join(BINDINGS_FILE_NAME), "A = Enter, Space\r\nB = Backspace\r\n").unwrap();
+        let seeded = mnk_bindings_in(&runtime_dir, &state_dir, None);
+        assert_eq!(seeded, Some(state_dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(
+            fs::read_to_string(state_dir.join(BINDINGS_FILE_NAME)).unwrap(),
+            "A = Enter, Space\r\nB = Backspace\r\n"
+        );
+
+        // Player rebinds A and clears B; shipped update adds X = R -> X is merged, A and cleared B stay.
+        larp_keymap::patch_file_locked(
+            &state_dir.join(BINDINGS_FILE_NAME),
+            &[
+                larp_keymap::Patch::ActionSlots {
+                    action: "A".into(),
+                    primary: Some("F".into()),
+                    secondary: None,
+                },
+                larp_keymap::Patch::ActionSlots {
+                    action: "B".into(),
+                    primary: None,
+                    secondary: None,
+                },
+            ],
+        )
+        .unwrap();
+        fs::write(
+            runtime_dir.join(BINDINGS_FILE_NAME),
+            "A = Enter, Space\r\nB = Backspace\r\nX = R\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mnk_bindings_in(&runtime_dir, &state_dir, Some(OsString::new())),
+            Some(state_dir.join(BINDINGS_FILE_NAME))
+        );
+        let parsed = larp_keymap::parse_keymap(&fs::read_to_string(state_dir.join(BINDINGS_FILE_NAME)).unwrap()).unwrap();
+        assert_eq!(parsed.buttons[0], vec![b'F']);
+        assert!(parsed.buttons[1].is_empty());
+        assert_eq!(parsed.buttons[2], vec![b'R']);
+
+        // User-set LARP_MNK_BINDINGS wins: returns None and never touches state dir.
+        let other_state = temp_dir("mnk-user-override");
+        assert_eq!(
+            mnk_bindings_in(&runtime_dir, &other_state, Some(OsString::from("D:\\mine.ini"))),
+            None
+        );
+        assert!(!other_state.join(BINDINGS_FILE_NAME).exists());
+    }
+
+    #[test]
     fn mouse_and_keyboard_layout_next_to_the_runtime_is_sent() {
         let dir = temp_dir("mnk");
         // No layout file: nothing sent.
@@ -1586,15 +1712,19 @@ mod tests {
             return; // A layout of the user's own: the Deck sends nothing (the test above).
         }
         let dir = temp_dir("plan mnk \u{0644}\u{0639}\u{0628}\u{0629}");
-        let runtime = dir.join(RUNTIME_EXE_NAME);
+        let runtime_dir = dir.join("runtime");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let runtime = runtime_dir.join(RUNTIME_EXE_NAME);
         fs::copy(system32("where.exe"), &runtime).unwrap();
         let s = LaunchSettings { telemetry: true, ..Default::default() };
-        let without = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
+        let without = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &state_dir).unwrap();
         assert!(without.env.iter().all(|(k, _)| k != "LARP_MNK_BINDINGS"));
-        fs::write(dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
-        let plan = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &dir).unwrap();
+        fs::write(runtime_dir.join(BINDINGS_FILE_NAME), "A = Enter\n").unwrap();
+        let plan = build_launch_plan(&runtime, &system32("hostname.exe"), &s, &state_dir).unwrap();
         let sent = plan.env.iter().find(|(k, _)| k == "LARP_MNK_BINDINGS").map(|(_, v)| PathBuf::from(v));
-        assert_eq!(sent, Some(dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(sent, Some(state_dir.join(BINDINGS_FILE_NAME)));
+        assert_eq!(fs::read_to_string(state_dir.join(BINDINGS_FILE_NAME)).unwrap(), "A = Enter\n");
     }
 
     /// `name` beside `dir`, made with its folders.
@@ -2107,6 +2237,70 @@ mod tests {
         let again = l.start(&plan).unwrap();
         assert!(again.running);
         l.stop();
+    }
+
+    /// ADR 0007: the Deck's live button test closes every pad before the Runtime spawns.
+    /// The hook runs before `spawn`: a spawn that fails has still run it.
+    #[test]
+    fn the_pre_spawn_hook_runs_before_the_runtime_is_spawned() {
+        let state = temp_dir("hook");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let l = Launcher::default().with_before_spawn(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        let plan = LaunchPlan {
+            program: state.join("no-such-runtime.exe"),
+            args: vec![],
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        let err = l.start(&plan).unwrap_err();
+        assert!(err.contains("Could not start the Runtime"), "{err}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "the hook did not run before spawn");
+
+        // A real start runs it once more, and only once.
+        let ping = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            ..plan
+        };
+        assert!(l.start(&ping).unwrap().running);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // A refused start (already running) spawns nothing and needs no close.
+        assert!(l.start(&ping).is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        l.stop();
+    }
+
+    /// The input test asks "is a Runtime running?" from any thread, also while a launch holds
+    /// the launcher (and waits in the pre-spawn hook for the pads to close): it must never
+    /// block there, and a busy launcher counts as running.
+    #[test]
+    fn try_running_never_blocks_and_a_busy_launcher_is_unknown() {
+        let state = temp_dir("try");
+        let l = Launcher::default();
+        assert_eq!(l.try_running(), Some(false));
+        {
+            let _launching = l.inner.lock().unwrap();
+            assert_eq!(l.try_running(), None);
+        }
+        let plan = LaunchPlan {
+            program: system32("PING.EXE"),
+            args: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+            env: vec![],
+            env_remove: vec![],
+            warnings: vec![],
+            cwd: state.to_path_buf(),
+            log_path: state.join(LAUNCH_LOG_NAME),
+        };
+        l.start(&plan).unwrap();
+        assert_eq!(l.try_running(), Some(true));
+        l.stop();
+        assert_eq!(l.try_running(), Some(false));
     }
 
     /// Every process on the machine, read with a Toolhelp snapshot (independent of the
