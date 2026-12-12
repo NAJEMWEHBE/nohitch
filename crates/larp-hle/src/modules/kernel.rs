@@ -448,10 +448,9 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
-/// `VirtualFree`: runs the host `VirtualFree` and updates tracked
-/// `XMemVirtualAlloc` ranges inside one `xmem` critical section so another
-/// thread cannot reuse the freed address before our bookkeeping removes the
-/// old entry.
+/// `VirtualFree`: runs the host `VirtualFree` under a per-range in-flight lock
+/// and updates tracked `XMemVirtualAlloc` ranges so overlapping allocations or
+/// frees serialize cleanly without holding `VIRTUAL_STATE` across syscalls.
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
     crate::modules::xmem::virtual_free_tracked(address, size, free_type, host::virtual_free)
 }
