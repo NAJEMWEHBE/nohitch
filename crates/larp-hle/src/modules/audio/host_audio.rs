@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Once, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -633,6 +633,12 @@ impl Controller {
     /// only when every `SetMute(false)` succeeded and no tracked muted session
     /// (or pending crash-marker recovery) is left over; otherwise the marker
     /// stays so the next launch's startup recovery unmutes them.
+    ///
+    /// That includes a session muted while unfocused that never reappeared
+    /// (its endpoint went away): even on an otherwise clean exit the marker is
+    /// kept, because Windows may restore that session's mute when the title
+    /// next opens audio, and only the marker tells the next launch to undo it.
+    /// The next launch heals it and removes the marker.
     pub(super) fn shutdown(&mut self, backend: &mut impl CoreAudioBackend) {
         if !self.muted_by_focus && self.muted_sessions.is_empty() && !self.flag_written {
             return;
@@ -1461,7 +1467,10 @@ fn resolve_configured_device_path() -> Option<String> {
 }
 
 /// Export hook for `xaudio2_9.dll` (`XAudio2Create` and ordinal `#1`), registered
-/// only when `LARP_AUDIO_DEVICE` is set and non-empty.
+/// only when `LARP_AUDIO_DEVICE` is set and non-empty, like
+/// `XAudio2CreateWithVersionInfo` below. The other `XAudio2Create*` exports
+/// have no public SDK declaration, so they stay with the host and
+/// `note_host_resolution` warns about them.
 pub(super) extern "system" fn XAudio2Create(
     pp_xaudio2: *mut *mut c_void,
     flags: u32,
@@ -1477,20 +1486,137 @@ pub(super) extern "system" fn XAudio2Create(
         unsafe { std::mem::transmute(host_addr) };
     // SAFETY: forwarding caller's arguments to the host `XAudio2Create`.
     let hr = unsafe { host_fn(pp_xaudio2, flags, xaudio2_processor) };
+    // SAFETY: `pp_xaudio2` is the caller's out pointer the host just filled.
+    unsafe { route_created(hr, pp_xaudio2, resolve_configured_device_path) }
+}
+
+/// After a host creation export returned `hr`, swaps the engine in
+/// `*pp_xaudio2` for the device shim when `device_path()` names a device.
+/// A failed call, a null out pointer or a null engine is left as is, and
+/// `device_path` is then never called.
+///
+/// # Safety
+/// `pp_xaudio2` is null or valid for a read and a write of one pointer.
+unsafe fn route_created(
+    hr: HRESULT,
+    pp_xaudio2: *mut *mut c_void,
+    device_path: impl FnOnce() -> Option<String>,
+) -> HRESULT {
     if hr < 0 || pp_xaudio2.is_null() {
         return hr;
     }
-    // SAFETY: `pp_xaudio2` is non-null and host `XAudio2Create` succeeded.
+    // SAFETY: `pp_xaudio2` is non-null and the host call succeeded.
     let inner = unsafe { *pp_xaudio2 };
     if inner.is_null() {
         return hr;
     }
-    if let Some(device_path) = resolve_configured_device_path() {
+    if let Some(device_path) = device_path() {
         let wrapped = wrap_xaudio2(inner, Some(&device_path));
         // SAFETY: `pp_xaudio2` is valid and non-null.
         unsafe { pp_xaudio2.write(wrapped) };
     }
     hr
+}
+
+/// `xaudio2_9.dll` creation exports that `LARP_AUDIO_DEVICE` routes.
+pub(super) const ROUTED_CREATE_EXPORTS: &[&str] = &["XAudio2Create", "XAudio2CreateWithVersionInfo"];
+
+/// Host `XAudio2CreateWithVersionInfo`, as the public Windows SDK `xaudio2.h`
+/// declares it: `(IXAudio2**, UINT32 Flags, XAUDIO2_PROCESSOR, DWORD ntddiVersion)`.
+type CreateWithVersionInfoFn = unsafe extern "system" fn(*mut *mut c_void, u32, u32, u32) -> HRESULT;
+
+/// Export hook for `xaudio2_9.dll!XAudio2CreateWithVersionInfo`, which the
+/// SDK's inline `XAudio2Create` calls first when built for Windows 10 RS5 or
+/// later. Registered only when `LARP_AUDIO_DEVICE` is set and non-empty.
+pub(super) extern "system" fn XAudio2CreateWithVersionInfo(
+    pp_xaudio2: *mut *mut c_void,
+    flags: u32,
+    xaudio2_processor: u32,
+    ntddi_version: u32,
+) -> HRESULT {
+    ensure_started();
+    let Some(host_addr) = crate::host::function("xaudio2_9.dll", "XAudio2CreateWithVersionInfo")
+    else {
+        tracing::error!(
+            "host audio: host xaudio2_9.dll!XAudio2CreateWithVersionInfo could not be resolved"
+        );
+        return E_FAIL;
+    };
+    // SAFETY: `host_addr` is the exact `XAudio2CreateWithVersionInfo` export
+    // from System32 `xaudio2_9.dll`; `CreateWithVersionInfoFn` is its SDK signature.
+    let host_fn: CreateWithVersionInfoFn = unsafe { std::mem::transmute(host_addr) };
+    // SAFETY: forwarding the caller's arguments unchanged to the host export.
+    unsafe {
+        create_with_version_info_via(
+            host_fn,
+            pp_xaudio2,
+            flags,
+            xaudio2_processor,
+            ntddi_version,
+            resolve_configured_device_path,
+        )
+    }
+}
+
+/// Calls `host_fn` with the caller's arguments unchanged, then routes the
+/// created engine to `device_path()`.
+///
+/// # Safety
+/// `host_fn` must be an `XAudio2CreateWithVersionInfo`-compatible function and
+/// `pp_xaudio2` valid for it.
+pub(super) unsafe fn create_with_version_info_via(
+    host_fn: CreateWithVersionInfoFn,
+    pp_xaudio2: *mut *mut c_void,
+    flags: u32,
+    xaudio2_processor: u32,
+    ntddi_version: u32,
+    device_path: impl FnOnce() -> Option<String>,
+) -> HRESULT {
+    // SAFETY: the caller guarantees `host_fn` and `pp_xaudio2` match.
+    let hr = unsafe { host_fn(pp_xaudio2, flags, xaudio2_processor, ntddi_version) };
+    // SAFETY: `pp_xaudio2` is the out pointer the host just filled.
+    unsafe { route_created(hr, pp_xaudio2, device_path) }
+}
+
+/// True when `symbol` of `dll` is an `xaudio2_9.dll` creation export that
+/// device routing does not cover.
+pub(super) fn is_unrouted_create_export(dll: &str, symbol: &str) -> bool {
+    dll.eq_ignore_ascii_case("xaudio2_9.dll")
+        && symbol.starts_with("XAudio2Create")
+        && !ROUTED_CREATE_EXPORTS.contains(&symbol)
+}
+
+/// True the first time (per export name) an unrouted creation export is
+/// resolved while `LARP_AUDIO_DEVICE` is active: the caller warns then.
+pub(super) fn unrouted_warning_due(
+    seen: &Mutex<HashSet<String>>,
+    device_active: bool,
+    dll: &str,
+    symbol: &str,
+) -> bool {
+    if !device_active || !is_unrouted_create_export(dll, symbol) {
+        return false;
+    }
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(symbol.to_string())
+}
+
+/// Warns once per export when a title resolves an `xaudio2_9.dll` creation
+/// export that `LARP_AUDIO_DEVICE` does not route: engines it creates play on
+/// the default output device.
+pub(super) fn note_host_resolution(dll: &str, symbol: &str) {
+    static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+    // Cheap name check first: this runs on every host `GetProcAddress`.
+    if is_unrouted_create_export(dll, symbol)
+        && unrouted_warning_due(&SEEN, device_env_active(), dll, symbol)
+    {
+        tracing::warn!(
+            export = symbol,
+            "host audio: LARP_AUDIO_DEVICE routing does not cover this xaudio2_9.dll export; \
+             engines it creates use the default output device"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2087,6 +2213,46 @@ mod tests {
         assert!(backend2.flag_exists, "unreachable muted session must leave the marker");
     }
 
+    /// Contract: a session muted while unfocused that never reappears keeps
+    /// `audio-muted.flag` through an otherwise clean exit (no unmute failed),
+    /// and the next launch's startup recovery unmutes the title's sessions and
+    /// removes the marker.
+    #[test]
+    fn muted_session_that_never_returns_keeps_marker_through_clean_exit_and_next_launch_heals_it() {
+        let t0 = Instant::now();
+        let mut backend = FakeBackend::new(&["sess-gone"]);
+        let mut ctrl = mute_unfocused_controller();
+        backend.focused = false;
+        ctrl.tick(&mut backend, t0);
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(250));
+        assert!(backend.flag_exists);
+
+        // The muted session's endpoint goes away and never comes back; the
+        // title then exits cleanly with no session left to unmute.
+        backend.sessions.clear();
+        backend.events.clear();
+        ctrl.shutdown(&mut backend);
+        assert_eq!(backend.events, vec![Event::ListSessions]);
+        assert!(backend.flag_exists, "the marker outlives a clean exit");
+
+        // Next launch: the marker is on disk and the title's audio session is
+        // back, so startup recovery unmutes it and only then drops the marker.
+        backend.sessions = vec!["sess-next".into()];
+        backend.focused = true;
+        backend.events.clear();
+        let mut next = Controller::new(EnvConfig::default(), AudioIni::default());
+        next.tick(&mut backend, t0 + Duration::from_secs(60));
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::ListSessions,
+                Event::SetMute("sess-next".into(), false),
+                Event::RemoveFlag,
+            ]
+        );
+        assert!(!backend.flag_exists);
+    }
+
     // --- audio.ini live-reload watcher tests ---
 
     fn ini_test_dir(tag: &str) -> PathBuf {
@@ -2456,5 +2622,180 @@ mod tests {
             *fake_fail.mastering_device_calls.lock().unwrap(),
             vec![Some(target), None]
         );
+    }
+
+    // --- XAudio2CreateWithVersionInfo forwarding and unrouted variants ---
+
+    fn new_fake_xaudio2() -> FakeXAudio2 {
+        FakeXAudio2 {
+            vtable: &FAKE_VTBL,
+            ref_count: AtomicU32::new(1),
+            fail_non_null_device: false,
+            mastering_device_calls: Mutex::new(Vec::new()),
+            start_calls: AtomicU32::new(0),
+            stop_calls: AtomicU32::new(0),
+            commit_sets: Mutex::new(Vec::new()),
+            released_to_zero: AtomicBool::new(false),
+        }
+    }
+
+    /// What the fake host `XAudio2CreateWithVersionInfo` saw and returns.
+    struct FakeHostCreate {
+        calls: Mutex<Vec<(usize, u32, u32, u32)>>,
+        engine: std::sync::atomic::AtomicUsize,
+        result: std::sync::atomic::AtomicI32,
+    }
+
+    static FAKE_HOST_CREATE: FakeHostCreate = FakeHostCreate {
+        calls: Mutex::new(Vec::new()),
+        engine: std::sync::atomic::AtomicUsize::new(0),
+        result: std::sync::atomic::AtomicI32::new(S_OK),
+    };
+
+    unsafe extern "system" fn fake_host_create_with_version_info(
+        pp: *mut *mut c_void,
+        flags: u32,
+        processor: u32,
+        ntddi: u32,
+    ) -> HRESULT {
+        FAKE_HOST_CREATE
+            .calls
+            .lock()
+            .unwrap()
+            .push((pp as usize, flags, processor, ntddi));
+        let hr = FAKE_HOST_CREATE.result.load(Ordering::SeqCst);
+        if hr >= 0 {
+            // SAFETY: the test passes a valid out pointer.
+            unsafe { pp.write(FAKE_HOST_CREATE.engine.load(Ordering::SeqCst) as *mut c_void) };
+        }
+        hr
+    }
+
+    #[test]
+    fn create_with_version_info_forwards_all_four_arguments_and_routes_the_engine() {
+        let target = format_xaudio2_device_path("{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}");
+        let mut fake = new_fake_xaudio2();
+        let fake_ptr = (&mut fake as *mut FakeXAudio2).cast::<c_void>();
+        FAKE_HOST_CREATE.engine.store(fake_ptr as usize, Ordering::SeqCst);
+
+        // 1) Success with a configured device: every argument reaches the host
+        //    unchanged and the caller gets the shim, which targets the device.
+        FAKE_HOST_CREATE.result.store(S_OK, Ordering::SeqCst);
+        let mut engine: *mut c_void = std::ptr::null_mut();
+        let pp = &mut engine as *mut *mut c_void;
+        let hr = unsafe {
+            create_with_version_info_via(
+                fake_host_create_with_version_info,
+                pp,
+                0x8000,
+                0x0000_0001,
+                0x0A00_000C,
+                || Some(target.clone()),
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(
+            *FAKE_HOST_CREATE.calls.lock().unwrap(),
+            vec![(pp as usize, 0x8000, 0x0000_0001, 0x0A00_000C)]
+        );
+        assert!(!engine.is_null());
+        assert_ne!(engine, fake_ptr, "a configured device must hand back the shim");
+        let vtbl = unsafe { inner_vtbl(engine) };
+        let mut voice = std::ptr::null_mut();
+        let hr = unsafe {
+            (vtbl.create_mastering_voice)(
+                engine,
+                &mut voice,
+                2,
+                48_000,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                6,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(*fake.mastering_device_calls.lock().unwrap(), vec![Some(target.clone())]);
+        assert_eq!(unsafe { (vtbl.release)(engine) }, 0);
+        assert!(fake.released_to_zero.load(Ordering::Acquire));
+
+        // 2) No device resolved: the host engine is handed back untouched.
+        let mut fake2 = new_fake_xaudio2();
+        let fake2_ptr = (&mut fake2 as *mut FakeXAudio2).cast::<c_void>();
+        FAKE_HOST_CREATE.engine.store(fake2_ptr as usize, Ordering::SeqCst);
+        let mut engine2: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            create_with_version_info_via(
+                fake_host_create_with_version_info,
+                &mut engine2,
+                0,
+                0x0000_0001,
+                0x0A00_000F,
+                || None,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        assert_eq!(engine2, fake2_ptr);
+
+        // 3) Host failure: its HRESULT passes through, nothing is wrapped and
+        //    the device is never looked up.
+        FAKE_HOST_CREATE.result.store(E_FAIL, Ordering::SeqCst);
+        let mut engine3: *mut c_void = std::ptr::null_mut();
+        let looked_up = AtomicBool::new(false);
+        let hr = unsafe {
+            create_with_version_info_via(
+                fake_host_create_with_version_info,
+                &mut engine3,
+                0,
+                0,
+                0,
+                || {
+                    looked_up.store(true, Ordering::SeqCst);
+                    Some(target.clone())
+                },
+            )
+        };
+        assert_eq!(hr, E_FAIL);
+        assert!(engine3.is_null());
+        assert!(!looked_up.load(Ordering::SeqCst));
+        assert_eq!(FAKE_HOST_CREATE.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn unrouted_xaudio2_create_variants_warn_once_each_only_while_device_routing_is_on() {
+        // Not in the public SDK `xaudio2.h`, so their arguments cannot be
+        // forwarded faithfully: left to the host, and flagged.
+        assert!(is_unrouted_create_export("xaudio2_9.dll", "XAudio2CreateWithSharedContexts"));
+        assert!(is_unrouted_create_export("XAudio2_9.DLL", "XAudio2CreateV2_9"));
+        for routed in ROUTED_CREATE_EXPORTS {
+            assert!(!is_unrouted_create_export("xaudio2_9.dll", routed));
+        }
+        assert!(!is_unrouted_create_export("xaudio2_9.dll", "#1"));
+        assert!(!is_unrouted_create_export("xaudio2_9.dll", "CreateAudioReverb"));
+        assert!(!is_unrouted_create_export("xaudio2_8.dll", "XAudio2CreateV2_9"));
+        assert!(!is_unrouted_create_export("kernel32.dll", "XAudio2CreateWithSharedContexts"));
+
+        let seen = Mutex::new(HashSet::new());
+        // Routing off: never a warning, and nothing is remembered.
+        assert!(!unrouted_warning_due(&seen, false, "xaudio2_9.dll", "XAudio2CreateV2_9"));
+        // Routing on: once per variant.
+        assert!(unrouted_warning_due(&seen, true, "xaudio2_9.dll", "XAudio2CreateV2_9"));
+        assert!(!unrouted_warning_due(&seen, true, "xaudio2_9.dll", "XAudio2CreateV2_9"));
+        assert!(!unrouted_warning_due(&seen, true, "XAUDIO2_9.dll", "XAudio2CreateV2_9"));
+        assert!(unrouted_warning_due(
+            &seen,
+            true,
+            "xaudio2_9.dll",
+            "XAudio2CreateWithSharedContexts"
+        ));
+        assert!(!unrouted_warning_due(
+            &seen,
+            true,
+            "xaudio2_9.dll",
+            "XAudio2CreateWithSharedContexts"
+        ));
+        // Routed exports never warn.
+        assert!(!unrouted_warning_due(&seen, true, "xaudio2_9.dll", "XAudio2CreateWithVersionInfo"));
+        assert!(!unrouted_warning_due(&seen, true, "xaudio2_9.dll", "XAudio2Create"));
     }
 }

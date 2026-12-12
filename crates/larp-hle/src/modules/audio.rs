@@ -1688,8 +1688,19 @@ fn xaudio2_module() -> HleModule {
                 address,
             },
             crate::HleExport { name: "#1", address },
+            crate::HleExport {
+                name: "XAudio2CreateWithVersionInfo",
+                address: host_audio::XAudio2CreateWithVersionInfo as *const () as usize,
+            },
         ],
     }
+}
+
+/// Called when the host itself answers `symbol` of `dll` (import binding or
+/// `GetProcAddress`): warns once if it is an `xaudio2_9.dll` creation export
+/// that `LARP_AUDIO_DEVICE` routing does not cover.
+pub(crate) fn note_host_resolution(dll: &str, symbol: &str) {
+    host_audio::note_host_resolution(dll, symbol);
 }
 
 /// `acphal.dll`, plus `xaudio2_9.dll` only when `hook_xaudio2`.
@@ -2299,8 +2310,9 @@ mod tests {
         contexts.xma.disable(0);
     }
 
-    /// With `LARP_AUDIO_DEVICE` set, `xaudio2_9.dll` answers only
-    /// `XAudio2Create` / `#1` and `acphal.dll` only its own exports.
+    /// With `LARP_AUDIO_DEVICE` set, `xaudio2_9.dll` answers only its
+    /// creation exports (`XAudio2Create` / `#1` here) and `acphal.dll` only
+    /// its own exports.
     #[test]
     fn xaudio2_and_acphal_exports_are_scoped_to_their_own_dll() {
         use crate::registry::lookup_in;
@@ -2316,6 +2328,33 @@ mod tests {
         assert_eq!(lookup_in(&hooked, "acphal.dll", "XAudio2Create"), None);
         assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "AcpHalCreate"), None);
         assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "ApuAlloc"), None);
+    }
+
+    /// With `LARP_AUDIO_DEVICE` set, `XAudio2CreateWithVersionInfo` (public
+    /// SDK signature, all four arguments forwardable) is routed too; the
+    /// variants without a public declaration stay with the host.
+    #[test]
+    fn device_routing_covers_create_with_version_info_but_not_undeclared_variants() {
+        use crate::registry::lookup_in;
+        let hooked = modules_with_device(true);
+        let with_version =
+            host_audio::XAudio2CreateWithVersionInfo as *const () as usize;
+        assert_eq!(
+            lookup_in(&hooked, "xaudio2_9.dll", "XAudio2CreateWithVersionInfo"),
+            Some(with_version)
+        );
+        for name in host_audio::ROUTED_CREATE_EXPORTS {
+            assert!(
+                lookup_in(&hooked, "xaudio2_9.dll", name).is_some(),
+                "{name} is routed"
+            );
+        }
+        assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "XAudio2CreateWithSharedContexts"), None);
+        assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "XAudio2CreateV2_9"), None);
+        assert_eq!(lookup_in(&hooked, "acphal.dll", "XAudio2CreateWithVersionInfo"), None);
+
+        let plain = modules_with_device(false);
+        assert_eq!(lookup_in(&plain, "xaudio2_9.dll", "XAudio2CreateWithVersionInfo"), None);
     }
 
     /// When `LARP_AUDIO_DEVICE` is unset, `audio::modules()` must not register
