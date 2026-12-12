@@ -1,4 +1,4 @@
-import { WIRED_OVERRIDE_VALUES } from './launch';
+import { WIRED_OVERRIDE_VALUES, type InputModeValue } from './launch';
 import { OVERLAY_DEFAULTS, restoreOverlayChoice, type OverlayChoice } from './overlay';
 import { LAUNCH_SETTING_IDS, type LaunchSettingId } from './settingOrigins';
 import { STOCK_PROFILES, type HardwareVendor, type TuningProfile } from './telemetry';
@@ -70,7 +70,7 @@ const PRESENT_MODES: TuningProfile['presentMode'][] = [
   'frame_gen_dlss_g',
   'frame_gen_fsr',
 ];
-/** Catalog rows whose choice is kept; anything else in storage is dropped. */
+/** Catalog rows whose choice is kept in Deck storage; `input-mode` is owned by the Keymap. */
 const KEPT_OVERRIDE_IDS = new Set([
   'window-mode',
   'ultrawide-aspect',
@@ -81,10 +81,49 @@ const KEPT_OVERRIDE_IDS = new Set([
   'shader-prewarm',
   'dstorage-stream',
   'audio-engine',
-  'input-mode',
   'dred-mode',
   'cache-cap',
 ]);
+
+/** Legacy `input-mode` value found in `nohitch.deck-choices.v1`, always migrated to `auto`. */
+export interface LegacyInputModeMigration {
+  legacyValue: string;
+  migratedMode: InputModeValue;
+}
+
+/**
+ * Inspects stored Deck choices for a legacy `input-mode` override (`'Auto (KBM + Gamepad)'`,
+ * `'Controller Priority'`, `'Raw Mouse Priority'`, etc.) so it can be migrated once into
+ * the per-user Keymap as `auto` without silently locking anyone out.
+ */
+export function extractLegacyInputMode(storage: ChoiceStorage): LegacyInputModeMigration | null {
+  try {
+    const text = storage.getItem(DECK_CHOICES_STORAGE_KEY);
+    if (!text) return null;
+    const raw: unknown = JSON.parse(text);
+    if (!isObject(raw) || !isObject(raw.overrides)) return null;
+    const legacy = raw.overrides['input-mode'];
+    if (typeof legacy !== 'string' || legacy.trim().length === 0) return null;
+    return { legacyValue: legacy, migratedMode: 'auto' };
+  } catch {
+    return null;
+  }
+}
+
+/** Removes any legacy `input-mode` key from `nohitch.deck-choices.v1` after migration. */
+export function dropLegacyInputModeFromStorage(storage: ChoiceStorage): void {
+  try {
+    const text = storage.getItem(DECK_CHOICES_STORAGE_KEY);
+    if (!text) return;
+    const raw: unknown = JSON.parse(text);
+    if (!isObject(raw) || !isObject(raw.overrides) || !('input-mode' in raw.overrides)) return;
+    const nextOverrides = { ...raw.overrides };
+    delete nextOverrides['input-mode'];
+    storage.setItem(DECK_CHOICES_STORAGE_KEY, JSON.stringify({ ...raw, overrides: nextOverrides }));
+  } catch {
+    // Storage unavailable or malformed: ignored safely.
+  }
+}
 
 /** Runtime ranges (launcher.rs / planRuntimeEnv). */
 const RANGES = {

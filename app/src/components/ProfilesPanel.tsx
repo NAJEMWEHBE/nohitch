@@ -10,14 +10,19 @@ import {
 import {
   DRED_MODE_ALWAYS_ON,
   DRED_MODE_DEFAULT,
+  INPUT_MODE_DEFAULT,
+  INPUT_MODE_OPTIONS,
   LAUNCHER_EXTRAS,
   PREWARM_MODE_DEFAULT,
   RUNTIME_WIRED_CATALOG_IDS,
   UPSCALER_QUALITY_DEFAULT,
+  inputModeLabel,
   launchSettingsFor,
   listUnwiredProfileFields,
+  parseInputModeLabel,
   parseTargetFps,
   planRuntimeEnv,
+  type InputModeValue,
 } from '../contracts/launch';
 import { useI18n } from '../i18n/context';
 import {
@@ -28,15 +33,16 @@ import {
 } from '../i18n/formatters';
 import type { TranslationKey } from '../i18n/types';
 import { LanguageSwitcher } from './LanguageSwitcher';
-import { overlayLaunchLines, overlayPreviewOptions, type OverlayChoice } from '../contracts/overlay';
+import { OVERLAY_DEFAULTS, overlayLaunchLines, overlayPreviewOptions, type OverlayChoice } from '../contracts/overlay';
 import { OverlaySection } from './OverlaySection';
 import type { PrewarmStatus } from '../contracts/prewarm';
 import { isTauriDesktop } from '../services/tauriBridge';
 import { PrewarmControl } from './PrewarmControl';
 
-/** The Runtime variable key each wired catalog row reaches (see contracts/launch.ts). */
+/** The Runtime variable or Keymap key each wired catalog row reaches (see contracts/launch.ts). */
 const CATALOG_RUNTIME_VAR_KEYS: Readonly<Record<string, TranslationKey>> = {
   'upscaler-quality': 'settings.wired.upscaler-quality',
+  'input-mode': 'settings.wired.input-mode',
   'shader-prewarm': 'settings.wired.shader-prewarm',
   'dred-mode': 'settings.wired.dred-mode',
 };
@@ -79,8 +85,13 @@ interface ProfilesPanelProps {
   hardwareTier: HardwareVendor;
   overrides: Record<string, string>;
   onChangeOverrides: (next: Record<string, string>) => void;
-  overlay: OverlayChoice;
-  onChangeOverlay: (next: OverlayChoice) => void;
+  inputMode?: InputModeValue;
+  inputModeReadOnly?: boolean;
+  inputModePath?: string | null;
+  inputModeError?: string | null;
+  onChangeInputMode?: (mode: InputModeValue) => void;
+  overlay?: OverlayChoice;
+  onChangeOverlay?: (next: OverlayChoice) => void;
   onSelectHardwareTier: (tier: HardwareVendor) => void;
   onChangeProfile: (profile: TuningProfile) => void;
   onRevertStock: () => void;
@@ -281,18 +292,23 @@ const DEFAULT_SETTINGS_CATALOG: SettingCatalogRow[] = [
   {
     id: 'input-mode',
     group: 'Audio & Input',
-    name: 'Input & 1:1 mouse/controller',
+    name: 'Input Mode',
     nameKey: 'settings.item.input-mode.name',
-    impact: 'Seamless switching between Xbox/DualSense controllers and raw 1:1 mouse look.',
+    impact:
+      'Auto keeps controllers and keyboard & mouse live; Controller Only blocks KB+M; Keyboard & Mouse Only blocks pads. NoHitch hotkeys always work.',
     impactKey: 'settings.item.input-mode.impact',
-    safeDefault: 'Auto (KBM + Gamepad)',
-    value: 'Auto (KBM + Gamepad)',
+    safeDefault: inputModeLabel(INPUT_MODE_DEFAULT),
+    value: inputModeLabel(INPUT_MODE_DEFAULT),
     tag: 'All',
-    options: [
-      { value: 'Auto (KBM + Gamepad)', labelKey: 'settings.item.input-mode.opt.auto' },
-      { value: 'Controller Priority', labelKey: 'settings.item.input-mode.opt.controller' },
-      { value: 'Raw Mouse Priority', labelKey: 'settings.item.input-mode.opt.rawMouse' },
-    ],
+    options: INPUT_MODE_OPTIONS.map((o) => ({
+      value: o.label,
+      labelKey:
+        o.value === 'controller'
+          ? ('settings.item.input-mode.opt.controller' as const)
+          : o.value === 'kbm'
+            ? ('settings.item.input-mode.opt.kbm' as const)
+            : ('settings.item.input-mode.opt.auto' as const),
+    })),
   },
   {
     id: 'dred-mode',
@@ -332,8 +348,13 @@ export function ProfilesPanel({
   hardwareTier,
   overrides,
   onChangeOverrides,
-  overlay,
-  onChangeOverlay,
+  inputMode = INPUT_MODE_DEFAULT,
+  inputModeReadOnly = false,
+  inputModePath = null,
+  inputModeError = null,
+  onChangeInputMode,
+  overlay = OVERLAY_DEFAULTS,
+  onChangeOverlay = () => {},
   onSelectHardwareTier,
   onChangeProfile,
   onRevertStock,
@@ -843,8 +864,10 @@ export function ProfilesPanel({
             </thead>
             <tbody>
               {visibleSettings.map((row) => {
-                const current = overrides[row.id] ?? row.value;
+                const isInputMode = row.id === 'input-mode';
+                const current = isInputMode ? inputModeLabel(inputMode) : (overrides[row.id] ?? row.value);
                 const modified = current !== row.safeDefault;
+                const readOnly = isInputMode && inputModeReadOnly;
                 const rowName = t(row.nameKey);
                 const wiredBadge = Object.hasOwn(CATALOG_RUNTIME_VAR_KEYS, row.id)
                   ? t(CATALOG_RUNTIME_VAR_KEYS[row.id])
@@ -863,6 +886,18 @@ export function ProfilesPanel({
                       >
                         {wiredBadge}
                       </div>
+                      {readOnly && (
+                        <div style={{ fontSize: 11, color: 'var(--kd-kerosene)', marginTop: 2 }}>
+                          {inputModePath
+                            ? t('settings.item.input-mode.readOnlyPath', { path: inputModePath })
+                            : t('settings.item.input-mode.readOnly')}
+                        </div>
+                      )}
+                      {isInputMode && inputModeError && (
+                        <div style={{ fontSize: 11, color: 'var(--kd-flag-red)', marginTop: 2 }}>
+                          {tBackend(inputModeError)}
+                        </div>
+                      )}
                     </td>
                     <td style={{ color: 'var(--kd-text-mid)' }}>
                       {formatSettingsGroupLabel(row.group, hardwareTier, t)}
@@ -887,8 +922,15 @@ export function ProfilesPanel({
                         className="kd-input"
                         style={{ height: 30, fontSize: 13 }}
                         aria-label={rowName}
+                        disabled={readOnly}
                         value={current}
-                        onChange={(e) => onChangeOverrides({ ...overrides, [row.id]: e.target.value })}
+                        onChange={(e) => {
+                          if (isInputMode) {
+                            onChangeInputMode?.(parseInputModeLabel(e.target.value));
+                          } else {
+                            onChangeOverrides({ ...overrides, [row.id]: e.target.value });
+                          }
+                        }}
                       >
                         {row.options.map((opt) => (
                           <option key={opt.value} value={opt.value}>
@@ -902,11 +944,15 @@ export function ProfilesPanel({
                         type="button"
                         className="kd-key is-muted"
                         style={{ height: 30, padding: '0 10px' }}
-                        disabled={!modified}
+                        disabled={!modified || readOnly}
                         onClick={() => {
-                          const next = { ...overrides };
-                          delete next[row.id];
-                          onChangeOverrides(next);
+                          if (isInputMode) {
+                            onChangeInputMode?.(INPUT_MODE_DEFAULT);
+                          } else {
+                            const next = { ...overrides };
+                            delete next[row.id];
+                            onChangeOverrides(next);
+                          }
                         }}
                       >
                         {t('settings.resetButton')}
