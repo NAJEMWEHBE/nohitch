@@ -2,6 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
+    // A transmission mip-prefilter pass: a mip chain reduced within the wave. Each lane's quad
     // result goes up through `ds_swizzle` with xor 4, 8 and 16 (0x6d4-0x748, 0x884-0x8a8) under
     // EXEC = the lanes inside the image (0xe8). One of the registers swizzled, v0 at 0x748,
     // holds the thread index in a lane outside the image (no instruction after 0xe8 writes
@@ -10,11 +11,13 @@
     // written after 0xe8 and read 0 in such a lane either way.)
     (
         0xcdbe_f7a4_c5a6_bfb2,
+        "2da4beb386509b77 transmission mip prefilter",
         Rules {
             swizzle_exec: true,
             unread: &[],
         },
     ),
+    // The two forms of a material-layer resolve: the layers
     // of a surface's material, each as the console compiler laid out
     //     valid = false;
     //     if (index >= 0) { record = layer[index]; valid = (record.a | record.b) != 0; }
@@ -41,6 +44,7 @@
     // in, with the branch's target.
     (
         0x1009_d116_6a92_7375,
+        "0ae69044bfd15035 material-layer resolve, first form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -56,6 +60,7 @@
     // (the same layer code 8 bytes on)
     (
         0x49d4_2693_dffe_5a15,
+        "be85f65a58656cec material-layer resolve, first form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -72,6 +77,7 @@
     // second as above)
     (
         0xc025_2be5_3697_3bb0,
+        "4e69dc8770bf27fc material-layer resolve, first form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -92,6 +98,7 @@
     ),
     (
         0x3e83_7834_7ebf_d6ef,
+        "a73284b60aa303ed material-layer resolve, first form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -112,6 +119,7 @@
     ),
     (
         0x2888_ef21_2561_3a27,
+        "f018c205b5199d39 material-layer resolve, first form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -132,6 +140,7 @@
     ),
     (
         0xf2e4_d715_aed9_aaa5,
+        "203f78efece5bbdf material-layer resolve, second form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -152,6 +161,7 @@
     ),
     (
         0x3c89_2f75_2a0e_c7b1,
+        "52ab310c43b9f99c material-layer resolve, second form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -172,6 +182,7 @@
     ),
     (
         0xa9b1_6f07_d49b_0865,
+        "a1266cc7391ae0d6 material-layer resolve, second form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -195,6 +206,7 @@
     // 0x2470 there, or a mask, and the layer reads it at 0x2870)
     (
         0x21f4_14fc_a24d_aada,
+        "3d10c5ac254b9a3d material-layer resolve, second form",
         Rules {
             swizzle_exec: false,
             unread: &[
@@ -207,6 +219,7 @@
             ],
         },
     ),
+    // A light-loop pass: per pixel a bit mask per depth bin, an array of 12 dwords in
     // v3..v14, filled in the loop 0x2c8-0x484 over the bins v28 = v21 .. v19, both clamped to 0 ..
     // 11 (`v_med3_u32 .., 0, 11` 0x234, 0x23c), through `v_movrels_b32 v31, v3` (0x434) and
     // `v_movreld_b32 v3, v29` (0x464) with M0 = v28 (a waterfall over the lanes' values,
@@ -220,6 +233,7 @@
     // was 0 before the lowering looked at edges, and no lane read it.)
     (
         0x7dbc_0571_bb32_c1b7,
+        "11eeb27c2d15980d light-loop pass",
         Rules {
             swizzle_exec: false,
             unread: &[Unread {

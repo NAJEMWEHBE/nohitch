@@ -4,6 +4,7 @@
 //! (`frame_end`): its back buffer, and, where its video settings ask for a
 //! user interface of its own size (its Series S preset does), a second
 //! back buffer that its HUD phase draws the whole interface into: start
+//! screen, menus, map, HUD (its HUD post-processing phase; with one plane it
 //! draws the interface into a target of its own and lays that over its
 //! back buffer itself). Each plane covers the whole screen (the placement
 //! it passes is the constant 0, 0, 1, 1) whatever its size, and the

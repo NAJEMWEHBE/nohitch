@@ -8,8 +8,9 @@
 //! by byte offset (`larp_gpu` `byteviews`): the system's runtime of
 //! Windows 11 24H2 has no `ID3D12Device15`.
 //!
-//! With the exports and no such folder the loader makes no device, so the
-//! two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
+//! With the exports and no such folder the loader falls back to the
+//! system's runtime, and makes no device where that is older than the
+//! exported version, so the two files (the package `Microsoft.Direct3D.D3D12` on nuget.org, its
 //! `build/native/bin/x64`; both redistributable) go into `D3D12\` beside
 //! `larp.exe`. vkd3d-proton reads neither export.
 

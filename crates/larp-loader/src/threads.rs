@@ -164,7 +164,7 @@ fn end_other_threads(keep: &[u32]) {
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
+        GetCurrentProcessId, GetCurrentThreadId, THREAD_TERMINATE, TerminateThread,
         THREAD_QUERY_INFORMATION,
     };
     // SAFETY: plain queries of the calling process and thread.
@@ -200,17 +200,42 @@ fn end_other_threads(keep: &[u32]) {
             break;
         }
         for id in new {
+            // Only a thread still of this process: an id from the snapshot
+            // can have gone to another process's thread since.
+            let Some(thread) = open_own_thread(id, THREAD_TERMINATE | THREAD_QUERY_INFORMATION) else {
+                continue;
+            };
             // SAFETY: a thread of this process, which is exiting.
             unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
-                if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
-                    }
-                    CloseHandle(thread);
+                if !starts_in(thread, c"ntdll.dll") {
+                    TerminateThread(thread, 0);
                 }
+                CloseHandle(thread);
             }
         }
+    }
+}
+
+/// Opens thread `id` with `access` only if it is a thread of this process:
+/// an id taken from a snapshot can have ended and gone to another
+/// process's thread, which Windows would open as well.
+pub(crate) fn open_own_thread(id: u32, access: u32) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetProcessIdOfThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: opens a handle by id and asks its process; the handle is
+    // closed unless returned.
+    unsafe {
+        let thread = OpenThread(access | THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if thread.is_null() {
+            return None;
+        }
+        if GetProcessIdOfThread(thread) != GetCurrentProcessId() {
+            CloseHandle(thread);
+            return None;
+        }
+        Some(thread)
     }
 }
 
@@ -370,4 +395,83 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         } != 0
         // SAFETY: a module handle by name (or our exe's); no reference taken.
         && found == unsafe { GetModuleHandleA(name) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+
+    /// A thread of another process, by id, and the process (killed on drop).
+    struct Other(std::process::Child, u32);
+    impl Other {
+        fn start() -> Other {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let child = std::process::Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            // SAFETY: a snapshot walked with a sized entry.
+            let thread = unsafe {
+                let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                assert_ne!(snapshot, INVALID_HANDLE_VALUE);
+                let mut entry = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..std::mem::zeroed() };
+                let mut found = None;
+                let mut more = Thread32First(snapshot, &mut entry) != 0;
+                while more && found.is_none() {
+                    if entry.th32OwnerProcessID == pid {
+                        found = Some(entry.th32ThreadID);
+                    }
+                    more = Thread32Next(snapshot, &mut entry) != 0;
+                }
+                CloseHandle(snapshot);
+                found
+            };
+            Other(child, thread.expect("a thread of the child"))
+        }
+    }
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A thread id from a snapshot opens only while it is still a thread of
+    /// this process: one reused by another process's thread is refused,
+    /// though Windows would open it.
+    #[test]
+    fn only_threads_of_this_process_are_opened() {
+        let other = Other::start();
+        // SAFETY: opens and closes a handle; nothing else.
+        unsafe {
+            let raw = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, other.1);
+            assert!(!raw.is_null(), "Windows opens another process's thread by id");
+            CloseHandle(raw);
+        }
+        assert!(open_own_thread(other.1, THREAD_QUERY_LIMITED_INFORMATION).is_none());
+        let (sent, ready) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let mine = std::thread::spawn(move || {
+            // SAFETY: a plain query.
+            sent.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }).unwrap();
+            let _ = stopped.recv();
+        });
+        let id = ready.recv().unwrap();
+        let thread = open_own_thread(id, THREAD_QUERY_LIMITED_INFORMATION).expect("a thread of ours");
+        // SAFETY: our handle.
+        unsafe { CloseHandle(thread) };
+        stop.send(()).unwrap();
+        mine.join().unwrap();
+    }
 }
