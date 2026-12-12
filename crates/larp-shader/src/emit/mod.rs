@@ -629,14 +629,44 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    // (what an earlier program's lowering on this thread left behind)
-    lower::take_needs();
-    lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let original = emit_form_ladder(c, native, p, st, io, res);
+    // Retry unsupported programs only. Threading can separate an unknown
+    // register value from its apparent use on a mutually exclusive path.
+    if !matches!(original, Err(ShaderError::Unsupported { .. })) {
+        return original;
+    }
+    let edges = threading::constant_edges(p, st);
+    if edges.is_empty() {
+        return original;
+    }
+    let p = ir::thread_edges(p, &edges)?;
+    let st = structure::structure(&p)?;
+    let io = io::raise(&p, native)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    // Run the threaded program through the same wave64->wave32 form ladder once
+    // (no second threading retry), so a 32-lane host neither receives a
+    // WaveSize(64) shader nor misses a required wave64 form.
+    emit_form_ladder(c, native, &p, &st, &io, &res)
+}
+
+/// Runs the wave64->wave32 form ladder and `LANE_MASK` widening on one IR form
+/// (either the original program or its jump-threaded retry).
+fn emit_form_ladder(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    // (what an earlier program's lowering on this thread left behind)
+    lower::take_needs();
+    lower::take_live_quads();
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -871,27 +901,7 @@ fn emit_forms(
             },
         ),
     };
-    let original = original.map(|(shader, _)| with_form(shader, form, rule_fell_through));
-    // Retry unsupported programs only. Threading can separate an unknown
-    // register value from its apparent use on a mutually exclusive path.
-    if !matches!(original, Err(ShaderError::Unsupported { .. })) {
-        return original;
-    }
-    let edges = threading::constant_edges(p, st);
-    if edges.is_empty() {
-        return original;
-    }
-    let p = ir::thread_edges(p, &edges)?;
-    let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
-    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    let retry_form = if wave64_on_32 {
-        Wave64Form::Original
-    } else {
-        Wave64Form::NotApplicable
-    };
-    emit_program(c, native, &p, &st, &io, &res)
-        .map(|(shader, _)| with_form(shader, retry_form, rule_fell_through))
+    original.map(|(shader, _)| with_form(shader, form, rule_fell_through))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1430,5 +1440,1138 @@ mod signature_tests {
         let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
         assert_eq!(shader_w64.wave64_form, Wave64Form::NotApplicable);
         assert!(!shader_w64.wave64_rule_fell_through);
+    }
+}
+
+#[cfg(test)]
+mod threaded_retry_tests {
+    use super::*;
+    use crate::native::{ComputeIo, RootParam};
+    use std::sync::{Mutex, MutexGuard};
+
+    static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct HostWaveGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl HostWaveGuard {
+        fn new(lanes: u32) -> Self {
+            let lock = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            set_host_max_wave(lanes);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for HostWaveGuard {
+        fn drop(&mut self) {
+            set_host_max_wave(0);
+        }
+    }
+
+    fn empty_dxbc() -> Vec<u8> {
+        let mut raw = Vec::with_capacity(0x20);
+        raw.extend_from_slice(b"DXBC");
+        raw.extend_from_slice(&[0u8; 16]);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&0x20u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw
+    }
+
+    /// Reads the fixed `WaveSize` recorded in the emitted container's `PSV0` part.
+    fn emitted_wave_size(dxil: &[u8]) -> Option<u32> {
+        let parsed = Container::parse(dxil).expect("emitted DXIL container");
+        let psv = parsed.part(FourCC::PSV0).expect("emitted PSV0 part").data;
+        let min = crate::dxbc::u32_at(psv, 4 + 16).expect("PSV0 min wave size");
+        let max = crate::dxbc::u32_at(psv, 4 + 20).expect("PSV0 max wave size");
+        if min == 0 && max == u32::MAX {
+            None
+        } else {
+            assert_eq!(min, max, "expected matching min/max WaveSize in PSV0");
+            Some(min)
+        }
+    }
+
+    fn validate_dxil_container(dxil: &[u8]) {
+        let loaded = match validator::Validator::default_path() {
+            Some(path) => validator::Validator::load(Some(&path)),
+            None => validator::Validator::load(None),
+        };
+        match loaded {
+            Ok(mut v) => {
+                let mut container = dxil.to_vec();
+                v.validate(&mut container)
+                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+            }
+            Err(why) => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("DXIL validation cannot be skipped in CI: dxil.dll unavailable ({why})");
+                }
+                eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {why})");
+            }
+        }
+    }
+
+    struct Asm {
+        words: Vec<u32>,
+    }
+
+    impl Asm {
+        fn new() -> Self {
+            Self { words: Vec::new() }
+        }
+
+        fn pos(&self) -> usize {
+            self.words.len()
+        }
+
+        fn push(&mut self, w: u32) {
+            self.words.push(w);
+        }
+
+        fn patch_sopp_branch(&mut self, at: usize, target: usize) {
+            let delta = (target as isize - at as isize - 1) as i16 as u16;
+            self.words[at] = (self.words[at] & 0xFFFF_0000) | u32::from(delta);
+        }
+
+        fn into_bytes(self) -> Vec<u8> {
+            let mut out = Vec::with_capacity(self.words.len() * 4);
+            for w in self.words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out
+        }
+
+        // SOPC: s_cmp_eq_u32 ssrc0, ssrc1
+        fn s_cmp_eq_u32(&mut self, ssrc0: u32, ssrc1: u32) {
+            self.push((0x17E_u32 << 23) | (0x006 << 16) | (ssrc1 << 8) | ssrc0);
+        }
+
+        // SOPP: s_endpgm / s_branch / s_cbranch_scc1 / s_cbranch_vccz / s_cbranch_execz
+        fn s_endpgm(&mut self) {
+            self.push((0x17F_u32 << 23) | (0x001 << 16));
+        }
+
+        fn s_branch_placeholder(&mut self) -> usize {
+            let at = self.pos();
+            self.push((0x17F_u32 << 23) | (0x002 << 16));
+            at
+        }
+
+        fn s_cbranch_scc1_placeholder(&mut self) -> usize {
+            let at = self.pos();
+            self.push((0x17F_u32 << 23) | (0x005 << 16));
+            at
+        }
+
+        fn s_cbranch_vccz_placeholder(&mut self) -> usize {
+            let at = self.pos();
+            self.push((0x17F_u32 << 23) | (0x006 << 16));
+            at
+        }
+
+        fn s_cbranch_execz_placeholder(&mut self) -> usize {
+            let at = self.pos();
+            self.push((0x17F_u32 << 23) | (0x008 << 16));
+            at
+        }
+
+        // SOP1: s_not_b64 / s_bcnt1_i32_b64 / s_ff1_i32_b64
+        fn s_not_b64(&mut self, sdst: u32, ssrc0: u32) {
+            self.push((0x17D_u32 << 23) | (sdst << 16) | (0x008 << 8) | ssrc0);
+        }
+
+        fn s_bcnt1_i32_b64(&mut self, sdst: u32, ssrc0: u32) {
+            self.push((0x17D_u32 << 23) | (sdst << 16) | (0x010 << 8) | ssrc0);
+        }
+
+        fn s_ff1_i32_b64(&mut self, sdst: u32, ssrc0: u32) {
+            self.push((0x17D_u32 << 23) | (sdst << 16) | (0x014 << 8) | ssrc0);
+        }
+
+        // SOP1: s_and_saveexec_b64 sdst, ssrc0 (vcc = 106)
+        fn s_and_saveexec_b64_vcc(&mut self, sdst: u32) {
+            self.push((0x17D_u32 << 23) | (sdst << 16) | (0x024 << 8) | 106);
+        }
+
+        // SOP1: s_mov_b64 exec, ssrc0 (exec = 126)
+        fn s_mov_b64_exec(&mut self, ssrc0: u32) {
+            self.push((0x17D_u32 << 23) | (126 << 16) | (0x004 << 8) | ssrc0);
+        }
+
+        // VOP1: v_mov_b32 vdst, src0 (src0: 0..105 sgpr, 128+k inline int, 256+v vgpr)
+        fn v_mov_b32(&mut self, vdst: u32, src0: u32) {
+            self.push((0x3F_u32 << 25) | (vdst << 17) | (0x001 << 9) | src0);
+        }
+
+        // VOPC: v_cmp_eq_u32 vcc, src0, vsrc1
+        fn v_cmp_eq_u32(&mut self, src0: u32, vsrc1: u32) {
+            self.push((0x3E_u32 << 25) | (0x0c2 << 17) | (vsrc1 << 9) | src0);
+        }
+
+        // VOP3: v_readlane_b32 sdst, vsrc, lane_inline (0..=63)
+        fn v_readlane_b32(&mut self, sdst: u32, vsrc: u32, lane: u32) {
+            self.push((0x35_u32 << 26) | (0x360 << 16) | sdst);
+            self.push((256 + vsrc) | ((128 + lane) << 9));
+        }
+
+        // DS: ds_write_b32 addr_v, data_v
+        fn ds_write_b32(&mut self, addr_v: u32, data_v: u32) {
+            self.push((0x36_u32 << 26) | (0x00d << 18));
+            self.push(addr_v | (data_v << 8));
+        }
+
+        // DS: ds_read_b32 dst_v, addr_v
+        fn ds_read_b32(&mut self, dst_v: u32, addr_v: u32) {
+            self.push((0x36_u32 << 26) | (0x036 << 18));
+            self.push(addr_v | (dst_v << 24));
+        }
+    }
+
+    /// Emits a uniform diamond on `s0 == 0` where `arm_b` puts unmapped `s1` into `v2`
+    /// (`Val::Missing`) and `v1 = 0`, while `arm_a` puts `0` into `v2` and `v1 = 1`.
+    /// The join branches to `done_a` when `v1 != 1`, falling through to `taken` where
+    /// the caller builds the body. Returns the branch index targeting `done_a`.
+    fn push_threading_diamond(a: &mut Asm) -> usize {
+        a.s_cmp_eq_u32(0, 128); // s0 == 0
+        let br_arm_a = a.s_cbranch_scc1_placeholder();
+        // arm_b: v1 = 0, v2 = s1 (unmapped -> Val::Missing)
+        a.v_mov_b32(1, 128);
+        a.v_mov_b32(2, 1);
+        let br_join = a.s_branch_placeholder();
+        // arm_a: v1 = 1, v2 = 0
+        let arm_a = a.pos();
+        a.patch_sopp_branch(br_arm_a, arm_a);
+        a.v_mov_b32(1, 129);
+        a.v_mov_b32(2, 128);
+        // join: branch to done_a if v1 != 1
+        let join = a.pos();
+        a.patch_sopp_branch(br_join, join);
+        a.v_cmp_eq_u32(129, 1);
+        a.s_and_saveexec_b64_vcc(4);
+        a.s_cbranch_execz_placeholder()
+    }
+
+    fn cs_wave64(code: Vec<u8>, lds_granules: u32) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(ComputeIo {
+                rsrc2: (2 << 1) | (lds_granules << 15),
+                threads: [64, 1, 1],
+            }),
+            code,
+        }
+    }
+
+    fn prepare(native: &NativeProgram) -> (ir::Program, structure::Structured, io::Io, resource::Resources) {
+        let p = crate::spill::build(native).expect("IR build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, native).expect("io");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+        (p, st, io, res)
+    }
+
+    fn thread_once(
+        native: &NativeProgram,
+        p: &ir::Program,
+        st: &structure::Structured,
+    ) -> (ir::Program, structure::Structured, io::Io, resource::Resources) {
+        let edges = threading::constant_edges(p, st);
+        assert!(!edges.is_empty(), "expected constant edges for jump threading");
+        let pt = ir::thread_edges(p, &edges).expect("thread_edges");
+        let st_t = structure::structure(&pt).expect("threaded structure");
+        let io_t = io::raise(&pt, native).expect("threaded io");
+        let res_t = resource::track(&pt, &native.layout, native.stage, Some(&st_t)).expect("threaded resource");
+        (pt, st_t, io_t, res_t)
+    }
+
+    /// Failure mode 1: threaded `emit_program` returns `Ok((_, Some(64)))` because LDS
+    /// read+write sits behind a per-lane early-out. On a 32-lane host, `emit` must run
+    /// the threaded program through the wave64->wave32 form ladder and never return a
+    /// `WaveSize(64)` shader.
+    #[test]
+    fn threaded_retry_on_wave32_host_does_not_return_wave64_lds_shader() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        let mut a = Asm::new();
+        let br_done_a = push_threading_diamond(&mut a);
+        // taken: per-lane early-out comparing v2 (0 after threading, Missing before) with v0
+        a.v_cmp_eq_u32(256 + 2, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_done_b = a.s_cbranch_execz_placeholder();
+        // body behind early-out: LDS write + read in a non-all-lane region
+        a.ds_write_b32(2, 0);
+        a.ds_read_b32(3, 2);
+        a.v_mov_b32(4, 256 + 3);
+        a.s_endpgm();
+        let done_a = a.pos();
+        a.patch_sopp_branch(br_done_a, done_a);
+        a.s_endpgm();
+        let done_b = a.pos();
+        a.patch_sopp_branch(br_done_b, done_b);
+        a.s_endpgm();
+
+        let native = cs_wave64(a.into_bytes(), 1);
+        let (p, st, io, res) = prepare(&native);
+
+        // Preconditions: unthreaded fails Unsupported; threaded plain emit_program asks for WaveSize(64).
+        assert!(
+            matches!(emit_program(&c, &native, &p, &st, &io, &res), Err(ShaderError::Unsupported { .. })),
+            "unthreaded emit_program must fail with Unsupported"
+        );
+        let (pt, st_t, io_t, res_t) = thread_once(&native, &p, &st);
+        let (_, plain_wave) = emit_program(&c, &native, &pt, &st_t, &io_t, &res_t)
+            .expect("threaded plain emit_program should emit WaveSize(64)");
+        assert_eq!(plain_wave, Some(64), "precondition: plain threaded emit_program returns Some(64)");
+
+        let shader = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave32 host");
+        assert_ne!(
+            emitted_wave_size(&shader.dxil),
+            Some(64),
+            "wave32 host must never receive a WaveSize(64) shader from threaded retry"
+        );
+        assert_eq!(emitted_wave_size(&shader.dxil), Some(32));
+        validate_dxil_container(&shader.dxil);
+
+        // Must match the exact bytes the non-threaded ladder produces on the threaded IR.
+        let direct = emit(&c, &native, &pt, &st_t, &io_t, &res_t).expect("non-threaded ladder on threaded IR");
+        assert_eq!(shader.dxil, direct.dxil, "threaded retry must pick the same form as the non-threaded ladder");
+
+        // On a 64-lane host, WaveSize(64) stays native.
+        set_host_max_wave(64);
+        let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
+        assert_eq!(emitted_wave_size(&shader_w64.dxil), Some(64));
+        validate_dxil_container(&shader_w64.dxil);
+    }
+
+    /// Failure mode 2: threaded `emit_program` fails with a `needs_every_lane` error
+    /// (`v_readlane_b32` crossing halves behind a per-lane early-out). On a 32-lane host,
+    /// `emit` must apply the wave64->wave32 ladder instead of failing outright.
+    #[test]
+    fn threaded_retry_on_wave32_host_applies_ladder_for_cross_lane_behind_early_out() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        let mut a = Asm::new();
+        let br_done_a = push_threading_diamond(&mut a);
+        a.v_cmp_eq_u32(256 + 2, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_done_b = a.s_cbranch_execz_placeholder();
+        // Cross-half lane read behind early-out: needs every lane to exchange between wave32 halves.
+        // Branch on s8 so the result is live and lowering must materialize it.
+        a.v_readlane_b32(8, 0, 33);
+        a.s_cmp_eq_u32(8, 128);
+        let br_used = a.s_cbranch_scc1_placeholder();
+        a.s_endpgm();
+        let done_a = a.pos();
+        a.patch_sopp_branch(br_done_a, done_a);
+        a.s_endpgm();
+        let done_b = a.pos();
+        a.patch_sopp_branch(br_done_b, done_b);
+        a.patch_sopp_branch(br_used, done_b);
+        a.s_endpgm();
+
+        let native = cs_wave64(a.into_bytes(), 0);
+        let (p, st, io, res) = prepare(&native);
+
+        assert!(
+            matches!(emit_program(&c, &native, &p, &st, &io, &res), Err(ShaderError::Unsupported { .. })),
+            "unthreaded emit_program must fail with Unsupported"
+        );
+        let (pt, st_t, io_t, res_t) = thread_once(&native, &p, &st);
+        let plain_res = emit_program(&c, &native, &pt, &st_t, &io_t, &res_t);
+        assert!(
+            matches!(
+                &plain_res,
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ),
+            "precondition: plain threaded emit_program must fail with needs_every_lane, got {plain_res:?}"
+        );
+
+        let shader = emit(&c, &native, &p, &st, &io, &res)
+            .expect("threaded retry must succeed via wave64->wave32 form ladder");
+        assert_eq!(emitted_wave_size(&shader.dxil), Some(32));
+        validate_dxil_container(&shader.dxil);
+
+        let direct = emit(&c, &native, &pt, &st_t, &io_t, &res_t).expect("non-threaded ladder on threaded IR");
+        assert_eq!(shader.dxil, direct.dxil);
+    }
+
+    /// Deeper ladder rungs: cross-half lane read behind an interior per-lane skip (not an
+    /// early-out), so `without_early_outs` does not resolve it and the ladder must advance
+    /// to `without_skips` / later wave64 forms.
+    #[test]
+    fn threaded_retry_on_wave32_host_reaches_deeper_ladder_forms() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        let mut a = Asm::new();
+        let br_done_a = push_threading_diamond(&mut a);
+        // Initialize v4 before the interior skip so the post-if phi is well-defined.
+        a.v_mov_b32(4, 128);
+        // Interior per-lane skip that restores EXEC before storing to LDS and ending.
+        a.v_cmp_eq_u32(256 + 2, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_after_if = a.s_cbranch_execz_placeholder();
+        a.v_readlane_b32(8, 0, 33);
+        a.v_mov_b32(4, 8);
+        let after_if = a.pos();
+        a.patch_sopp_branch(br_after_if, after_if);
+        a.s_mov_b64_exec(6);
+        // Side-effecting LDS store in an all-lane block keeps v4 (and v_readlane_b32) live
+        // even after `without_early_outs`.
+        a.ds_write_b32(2, 4);
+        a.s_endpgm();
+        let done_a = a.pos();
+        a.patch_sopp_branch(br_done_a, done_a);
+        a.s_endpgm();
+
+        let native = cs_wave64(a.into_bytes(), 1);
+        let (p, st, io, res) = prepare(&native);
+
+        assert!(
+            matches!(emit_program(&c, &native, &p, &st, &io, &res), Err(ShaderError::Unsupported { .. })),
+            "unthreaded emit_program must fail with Unsupported"
+        );
+        let (pt, st_t, io_t, res_t) = thread_once(&native, &p, &st);
+        let plain_res = emit_program(&c, &native, &pt, &st_t, &io_t, &res_t);
+        assert!(
+            matches!(
+                &plain_res,
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ),
+            "precondition: plain threaded emit_program must fail with needs_every_lane, got {plain_res:?}"
+        );
+        if let Some(no_eo) = ir::without_early_outs(&pt) {
+            let st_eo = structure::structure(&no_eo).expect("structure");
+            let io_eo = io::raise(&no_eo, &native).expect("io");
+            let res_eo = resource::track(&no_eo, &native.layout, native.stage, Some(&st_eo)).expect("res");
+            let eo_res = emit_program(&c, &native, &no_eo, &st_eo, &io_eo, &res_eo);
+            assert!(
+                matches!(
+                    &eo_res,
+                    Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+                ),
+                "precondition: without_early_outs alone must not resolve the interior skip, got {eo_res:?}"
+            );
+        }
+
+        let shader = emit(&c, &native, &p, &st, &io, &res)
+            .expect("threaded retry must succeed via deeper wave64->wave32 ladder forms");
+        assert_eq!(emitted_wave_size(&shader.dxil), Some(32));
+        validate_dxil_container(&shader.dxil);
+
+        let direct = emit(&c, &native, &pt, &st_t, &io_t, &res_t).expect("non-threaded ladder on threaded IR");
+        assert_eq!(shader.dxil, direct.dxil);
+    }
+
+    /// Both ladders run in sequence: unthreaded `original` hits `needs_every_lane` (so the
+    /// unthreaded ladder runs and fails on the unthreaded missing-register phi in every form),
+    /// then jump threading resolves the phi and the threaded ladder succeeds at WaveSize(32).
+    #[test]
+    fn threaded_retry_succeeds_after_unthreaded_ladder_exhausts_on_missing_reg() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        let mut a = Asm::new();
+        let br_done_a = push_threading_diamond(&mut a);
+        // Per-lane early-out on v0 == 0 (independent of v2), so unthreaded hits needs_every_lane first.
+        a.v_cmp_eq_u32(128, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_done_b = a.s_cbranch_execz_placeholder();
+        // Cross-half lane read first (triggers needs_every_lane on original), then store v2
+        // to LDS (side effect keeps v2 live across without_early_outs/without_skips so every
+        // unthreaded ladder form still fails on arm_b's Val::Missing).
+        a.v_readlane_b32(8, 0, 33);
+        a.s_cmp_eq_u32(8, 128);
+        let br_used = a.s_cbranch_scc1_placeholder();
+        a.v_mov_b32(3, 128);
+        a.ds_write_b32(3, 2);
+        a.s_endpgm();
+        let done_a = a.pos();
+        a.patch_sopp_branch(br_done_a, done_a);
+        a.s_endpgm();
+        let done_b = a.pos();
+        a.patch_sopp_branch(br_done_b, done_b);
+        a.patch_sopp_branch(br_used, done_b);
+        a.s_endpgm();
+
+        let native = cs_wave64(a.into_bytes(), 1);
+        let (p, st, io, res) = prepare(&native);
+
+        let orig = emit_program(&c, &native, &p, &st, &io, &res);
+        assert!(
+            matches!(&orig, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)),
+            "precondition: unthreaded original must hit needs_every_lane, got {orig:?}"
+        );
+        let (pt, st_t, io_t, res_t) = thread_once(&native, &p, &st);
+
+        let shader = emit(&c, &native, &p, &st, &io, &res)
+            .expect("threaded retry must succeed after unthreaded ladder fails");
+        assert_eq!(emitted_wave_size(&shader.dxil), Some(32));
+        validate_dxil_container(&shader.dxil);
+
+        let direct = emit(&c, &native, &pt, &st_t, &io_t, &res_t).expect("non-threaded ladder on threaded IR");
+        assert_eq!(shader.dxil, direct.dxil);
+    }
+
+    /// Guard against infinite retries: a program that still fails `Unsupported` after
+    /// jump threading terminates cleanly with `Err(ShaderError::Unsupported)` instead of looping.
+    #[test]
+    fn threaded_retry_terminates_when_still_unsupported() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        let mut a = Asm::new();
+        let br_done_a = push_threading_diamond(&mut a);
+        // Even after threading resolves v2, unconditionally reading unmapped s1 stays Unsupported.
+        a.v_mov_b32(3, 1);
+        a.v_cmp_eq_u32(256 + 3, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_done_b = a.s_cbranch_execz_placeholder();
+        a.s_endpgm();
+        let done_a = a.pos();
+        a.patch_sopp_branch(br_done_a, done_a);
+        a.s_endpgm();
+        let done_b = a.pos();
+        a.patch_sopp_branch(br_done_b, done_b);
+        a.s_endpgm();
+
+        let native = cs_wave64(a.into_bytes(), 0);
+        let (p, st, io, res) = prepare(&native);
+        assert!(!threading::constant_edges(&p, &st).is_empty());
+        assert!(matches!(
+            emit(&c, &native, &p, &st, &io, &res),
+            Err(ShaderError::Unsupported { .. })
+        ));
+    }
+
+    /// Regression for jump-threaded `s_cbranch_execz` copies under `ir::with_gone(true)`:
+    /// when `arm_a` precedes `arm_b`, `constant_edges` threads `(1, 3, 4)` (the not-taken
+    /// arm of `s_cbranch_execz`). If the threaded copy kept its trailing `s_cbranch_execz`,
+    /// `ir::left` misread it as a stripped branch, causing `ir::unfit` to reject every
+    /// stripped form under `gone_on()`. Even when the taken arm is threaded, a trailing
+    /// `s_cbranch_execz` produced a phantom 0-block `ir::left` entry.
+    #[test]
+    fn threaded_not_taken_execz_copy_is_not_misread_as_stripped_branch() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        // Diamond where arm_a (block 1) precedes arm_b (block 2):
+        //   arm_a: v1 = 1, v2 = s1 (unmapped -> Val::Missing; never reaches done_a)
+        //   arm_b: v1 = 0, v2 = 0 (reaches done_a)
+        //   join (block 3): s_cbranch_execz done_a when v1 != 1; falls through to taken (block 4)
+        //   taken (block 4): interior per-lane skip with cross-half v_readlane_b32 + LDS store
+        //   done_a: restores exec and stores v2 to LDS (fails unthreaded due to arm_a's s1)
+        let mut a = Asm::new();
+        a.s_cmp_eq_u32(0, 128); // s0 == 0
+        let br_arm_b = a.s_cbranch_scc1_placeholder();
+        // block 1 (arm_a): v1 = 1, v2 = s1 (unmapped)
+        a.v_mov_b32(1, 129);
+        a.v_mov_b32(2, 1);
+        let br_join = a.s_branch_placeholder();
+        // block 2 (arm_b): v1 = 0, v2 = 0
+        let arm_b = a.pos();
+        a.patch_sopp_branch(br_arm_b, arm_b);
+        a.v_mov_b32(1, 128);
+        a.v_mov_b32(2, 128);
+        // block 3 (join): branch to done_a if v1 != 1, else fall through to block 4 (taken)
+        let join = a.pos();
+        a.patch_sopp_branch(br_join, join);
+        a.v_cmp_eq_u32(129, 1);
+        a.s_and_saveexec_b64_vcc(4);
+        let br_done_a = a.s_cbranch_execz_placeholder();
+        // block 4 (taken): interior per-lane skip + cross-half v_readlane_b32
+        a.v_mov_b32(4, 128);
+        a.v_mov_b32(5, 128);
+        a.v_cmp_eq_u32(128, 0);
+        a.s_and_saveexec_b64_vcc(6);
+        let br_after_if = a.s_cbranch_execz_placeholder();
+        a.v_readlane_b32(8, 0, 33);
+        a.v_mov_b32(4, 8);
+        let after_if = a.pos();
+        a.patch_sopp_branch(br_after_if, after_if);
+        a.s_mov_b64_exec(6);
+        a.ds_write_b32(5, 4);
+        a.s_endpgm();
+        // done_a: restore EXEC and read v2 (unmapped on arm_a, 0 on arm_b)
+        let done_a = a.pos();
+        a.patch_sopp_branch(br_done_a, done_a);
+        a.s_mov_b64_exec(4);
+        a.ds_write_b32(2, 0);
+        a.s_endpgm();
+
+        let native = cs_wave64(a.into_bytes(), 1);
+        let (p, st, io, res) = prepare(&native);
+
+        let edges = threading::constant_edges(&p, &st);
+        assert_eq!(edges, vec![(1, 3, 4)], "precondition: arm_a must thread (1, 3, 4) to taken");
+
+        let gone_off = ir::with_gone(false, || emit_forms(&c, &native, &p, &st, &io, &res))
+            .expect("with_gone(false) must succeed at WaveSize(32)");
+        assert_eq!(emitted_wave_size(&gone_off.dxil), Some(32));
+        validate_dxil_container(&gone_off.dxil);
+
+        let gone_on = ir::with_gone(true, || emit_forms(&c, &native, &p, &st, &io, &res))
+            .expect("with_gone(true) must succeed at WaveSize(32)");
+        assert_eq!(emitted_wave_size(&gone_on.dxil), Some(32));
+        validate_dxil_container(&gone_on.dxil);
+
+        let (pt, st_t, io_t, res_t) = thread_once(&native, &p, &st);
+        let direct_gone_on = ir::with_gone(true, || emit_forms(&c, &native, &pt, &st_t, &io_t, &res_t))
+            .expect("direct ladder on threaded IR with_gone(true)");
+        assert_eq!(gone_on.dxil, direct_gone_on.dxil);
+        assert!(
+            ir::left(&pt).is_empty(),
+            "threaded copy must not be misread as a stripped s_cbranch_execz, got {:?}",
+            ir::left(&pt)
+        );
+        let copy = pt.blocks.last().expect("threaded copy block");
+        assert_eq!(copy.offset, p.blocks[3].offset, "threaded copy keeps join offset");
+        assert!(
+            !copy.insts.last().is_some_and(|i| i.name().starts_with("s_cbranch_")),
+            "threaded copy must not end in a conditional branch instruction"
+        );
+
+        // Taken-edge threading (arm_b before arm_a): no phantom 0-block ir::left entry
+        // and no unused gone_slot LDS dwords when gone_on() is enabled without stripping.
+        let mut b = Asm::new();
+        let br = push_threading_diamond(&mut b);
+        b.v_mov_b32(3, 256 + 2);
+        b.ds_write_b32(3, 0);
+        b.s_endpgm();
+        let end = b.pos();
+        b.patch_sopp_branch(br, end);
+        b.s_endpgm();
+        let taken_native = cs_wave64(b.into_bytes(), 1);
+        let (tp, tst, tio, tres) = prepare(&taken_native);
+        let tedges = threading::constant_edges(&tp, &tst);
+        assert!(!tedges.is_empty());
+        let tpt = ir::thread_edges(&tp, &tedges).expect("taken-edge thread_edges");
+        assert!(
+            ir::left(&tpt).is_empty(),
+            "taken-edge threaded copy must not create a phantom ir::left entry, got {:?}",
+            ir::left(&tpt)
+        );
+        let t_gone_off = ir::with_gone(false, || emit_forms(&c, &taken_native, &tp, &tst, &tio, &tres))
+            .expect("taken-edge with_gone(false)");
+        let t_gone_on = ir::with_gone(true, || emit_forms(&c, &taken_native, &tp, &tst, &tio, &tres))
+            .expect("taken-edge with_gone(true)");
+        assert_eq!(
+            t_gone_off.dxil, t_gone_on.dxil,
+            "taken-edge threading with no stripped branch must not allocate unused gone_slot LDS dwords"
+        );
+        validate_dxil_container(&t_gone_on.dxil);
+
+        // Non-execz join (`s_cbranch_vccz`): threaded copy also drops its trailing conditional branch.
+        let mut v = Asm::new();
+        v.s_cmp_eq_u32(0, 128);
+        let br_arm_b = v.s_cbranch_scc1_placeholder();
+        v.v_mov_b32(1, 129);
+        let br_join = v.s_branch_placeholder();
+        let arm_b = v.pos();
+        v.patch_sopp_branch(br_arm_b, arm_b);
+        v.v_mov_b32(1, 128);
+        let join = v.pos();
+        v.patch_sopp_branch(br_join, join);
+        v.v_cmp_eq_u32(129, 1);
+        let br_end = v.s_cbranch_vccz_placeholder();
+        v.s_endpgm();
+        let end = v.pos();
+        v.patch_sopp_branch(br_end, end);
+        v.s_endpgm();
+        let vcc_native = cs_wave64(v.into_bytes(), 0);
+        let (vp, vst, _, _) = prepare(&vcc_native);
+        let vedges = threading::constant_edges(&vp, &vst);
+        assert!(!vedges.is_empty());
+        let vpt = ir::thread_edges(&vp, &vedges).expect("vccz thread_edges");
+        let vcopy = vpt.blocks.last().expect("vccz threaded copy");
+        assert!(
+            !vcopy.insts.last().is_some_and(|i| i.name().starts_with("s_cbranch_")),
+            "threaded copy must drop trailing s_cbranch_vccz too"
+        );
+    }
+
+    /// Byte-identity for shaders that do not hit the threaded retry path across every
+    /// wave64->wave32 ladder rung: Original, `without_early_outs`, `without_skips(false)`,
+    /// `without_skips(true)`, `with_local_waves` (exact and approx), `with_local_waves_any`,
+    /// `widen` (both LDS and `MASK_ELSEWHERE`), and wave64 native host.
+    #[test]
+    fn non_retry_shaders_emit_identical_bytes() {
+        let _guard = HostWaveGuard::new(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC");
+
+        // 1. Plain wave64 CS (no cross-lane ops, no LDS)
+        let plain = {
+            let mut a = Asm::new();
+            a.v_mov_b32(1, 128);
+            a.v_cmp_eq_u32(256 + 1, 0);
+            a.s_and_saveexec_b64_vcc(4);
+            let br = a.s_cbranch_execz_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // 2. Non-threaded wave64 CS with LDS write+read behind early-out (hits without_early_outs on wave32)
+        let lds_early_out = {
+            let mut a = Asm::new();
+            a.v_mov_b32(2, 128);
+            a.v_cmp_eq_u32(256 + 2, 0);
+            a.s_and_saveexec_b64_vcc(4);
+            let br = a.s_cbranch_execz_placeholder();
+            a.ds_write_b32(2, 0);
+            a.ds_read_b32(3, 2);
+            a.v_mov_b32(4, 256 + 3);
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 1)
+        };
+
+        // 3. Non-threaded wave64 CS with v_readlane_b32 behind early-out
+        let readlane_early_out = {
+            let mut a = Asm::new();
+            a.v_cmp_eq_u32(128, 0);
+            a.s_and_saveexec_b64_vcc(4);
+            let br = a.s_cbranch_execz_placeholder();
+            a.v_readlane_b32(8, 0, 33);
+            a.s_cmp_eq_u32(8, 128);
+            let br2 = a.s_cbranch_scc1_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br, end);
+            a.patch_sopp_branch(br2, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // 4. Non-threaded wave64 CS with v_readlane_b32 behind interior skip + LDS store (without_skips(false))
+        let readlane_skip = {
+            let mut a = Asm::new();
+            a.v_mov_b32(2, 128);
+            a.v_mov_b32(4, 128);
+            a.v_cmp_eq_u32(256 + 2, 0);
+            a.s_and_saveexec_b64_vcc(6);
+            let br = a.s_cbranch_execz_placeholder();
+            a.v_readlane_b32(8, 0, 33);
+            a.v_mov_b32(4, 8);
+            let after = a.pos();
+            a.patch_sopp_branch(br, after);
+            a.s_mov_b64_exec(6);
+            a.ds_write_b32(2, 4);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 1)
+        };
+
+        // 5. Non-threaded wave64 CS with all-lane v_readlane_b32 (direct exchange in original)
+        let readlane_direct = {
+            let mut a = Asm::new();
+            // Use v0 as a real VGPR so `ir::unspill` does not treat it as an SGPR spill slot.
+            a.v_mov_b32(3, 256);
+            a.v_readlane_b32(8, 0, 33);
+            a.s_cmp_eq_u32(8, 128);
+            let br = a.s_cbranch_scc1_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // 6. Nested interior skips sharing the join block: reaches `without_skips(true)` (deep).
+        let readlane_deep_skip = {
+            let mut a = Asm::new();
+            a.v_mov_b32(2, 128);
+            a.v_mov_b32(4, 128);
+            a.v_cmp_eq_u32(128, 0);
+            a.s_and_saveexec_b64_vcc(6);
+            let br_outer = a.s_cbranch_execz_placeholder();
+            a.v_cmp_eq_u32(129, 0);
+            a.s_and_saveexec_b64_vcc(8);
+            let br_inner = a.s_cbranch_execz_placeholder();
+            a.v_readlane_b32(10, 0, 33);
+            a.v_mov_b32(4, 10);
+            let after = a.pos();
+            a.patch_sopp_branch(br_outer, after);
+            a.patch_sopp_branch(br_inner, after);
+            a.s_mov_b64_exec(6);
+            a.ds_write_b32(2, 4);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 1)
+        };
+
+        // 7. `s_ff1_i32_b64` used only to select the first lane behind non-strippable `s_cbranch_vccz`:
+        // reaches `with_local_waves` (exact: `wave_local == Ok(())`).
+        let local_waves_exact = {
+            let mut a = Asm::new();
+            a.v_cmp_eq_u32(128, 0);
+            let br_end1 = a.s_cbranch_vccz_placeholder();
+            a.v_cmp_eq_u32(129, 0);
+            a.s_ff1_i32_b64(8, 106);
+            a.v_cmp_eq_u32(8, 0);
+            let br_end2 = a.s_cbranch_vccz_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br_end1, end);
+            a.patch_sopp_branch(br_end2, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // 8. `s_bcnt1_i32_b64` used as scalar data behind non-strippable `s_cbranch_vccz`:
+        // fails `wave_local`, reaches `with_local_waves` (approx).
+        let local_waves_approx = {
+            let mut a = Asm::new();
+            a.v_cmp_eq_u32(128, 0);
+            let br_end1 = a.s_cbranch_vccz_placeholder();
+            a.v_cmp_eq_u32(129, 0);
+            a.s_bcnt1_i32_b64(8, 106);
+            a.s_cmp_eq_u32(8, 128);
+            let br_end2 = a.s_cbranch_scc1_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br_end1, end);
+            a.patch_sopp_branch(br_end2, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // 9. `v_readlane_b32` behind non-strippable `s_cbranch_vccz`:
+        // fails `with_local_waves`, reaches `with_local_waves_any`.
+        let local_waves_any = {
+            let mut a = Asm::new();
+            a.v_cmp_eq_u32(128, 0);
+            let br_end1 = a.s_cbranch_vccz_placeholder();
+            a.v_readlane_b32(8, 0, 33);
+            a.s_cmp_eq_u32(8, 128);
+            let br_end2 = a.s_cbranch_scc1_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br_end1, end);
+            a.patch_sopp_branch(br_end2, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // 10. LDS write+read behind non-strippable `s_cbranch_vccz`:
+        // stays WaveSize(64) through `with_local_waves` and `with_local_waves_any`, reaches `widen`.
+        let widen_lds = {
+            let mut a = Asm::new();
+            a.v_mov_b32(2, 128);
+            a.v_cmp_eq_u32(256 + 2, 0);
+            let br_end = a.s_cbranch_vccz_placeholder();
+            a.ds_write_b32(2, 0);
+            a.ds_read_b32(3, 2);
+            a.v_mov_b32(4, 256 + 3);
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br_end, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 1)
+        };
+
+        // 11. Complement mask (`s_not_b64`) under narrowed EXEC behind non-strippable `s_cbranch_vccz`:
+        // triggers `MASK_ELSEWHERE` (`exact_only`), skips local-waves rungs, reaches `widen`.
+        let widen_mask_elsewhere = {
+            let mut a = Asm::new();
+            a.v_cmp_eq_u32(128, 0);
+            a.s_and_saveexec_b64_vcc(4);
+            let br_end1 = a.s_cbranch_vccz_placeholder();
+            a.v_cmp_eq_u32(129, 0);
+            a.s_not_b64(8, 106);
+            a.s_bcnt1_i32_b64(10, 8);
+            a.s_cmp_eq_u32(10, 128);
+            let br_end2 = a.s_cbranch_scc1_placeholder();
+            a.s_endpgm();
+            let end = a.pos();
+            a.patch_sopp_branch(br_end1, end);
+            a.patch_sopp_branch(br_end2, end);
+            a.s_endpgm();
+            cs_wave64(a.into_bytes(), 0)
+        };
+
+        // Prove each extended case reaches its exact target ladder rung on a 32-lane host.
+        {
+            let (p, st, io, res) = prepare(&readlane_deep_skip);
+            assert!(matches!(
+                emit_program(&c, &readlane_deep_skip, &p, &st, &io, &res),
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ));
+            assert!(ir::without_early_outs(&p).is_none());
+            let ws = ir::without_skips(&p, false).expect("shallow skip strips outer only");
+            let st_ws = structure::structure(&ws).expect("structure");
+            let io_ws = io::raise(&ws, &readlane_deep_skip).expect("io");
+            let res_ws = resource::track(&ws, &readlane_deep_skip.layout, readlane_deep_skip.stage, Some(&st_ws)).expect("res");
+            assert!(matches!(
+                emit_program(&c, &readlane_deep_skip, &ws, &st_ws, &io_ws, &res_ws),
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ));
+            assert!(lower::with_local_waves(|| emit_program(&c, &readlane_deep_skip, &p, &st, &io, &res)).is_err());
+            let deep = ir::without_skips(&p, true).expect("deep skip strips both");
+            let st_d = structure::structure(&deep).expect("structure");
+            let io_d = io::raise(&deep, &readlane_deep_skip).expect("io");
+            let res_d = resource::track(&deep, &readlane_deep_skip.layout, readlane_deep_skip.stage, Some(&st_d)).expect("res");
+            assert_eq!(emit_program(&c, &readlane_deep_skip, &deep, &st_d, &io_d, &res_d).unwrap().1, Some(32));
+        }
+        {
+            let (p, st, io, res) = prepare(&local_waves_exact);
+            assert!(matches!(
+                emit_program(&c, &local_waves_exact, &p, &st, &io, &res),
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ));
+            assert!(ir::without_early_outs(&p).is_none());
+            assert!(ir::without_skips(&p, false).is_none());
+            assert!(ir::without_skips(&p, true).is_none());
+            assert!(lower::wave_local(&p, &st).is_ok());
+            assert_eq!(
+                lower::with_local_waves(|| emit_program(&c, &local_waves_exact, &p, &st, &io, &res)).unwrap().1,
+                Some(32)
+            );
+        }
+        {
+            let (p, st, io, res) = prepare(&local_waves_approx);
+            assert!(matches!(
+                emit_program(&c, &local_waves_approx, &p, &st, &io, &res),
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ));
+            assert!(ir::without_early_outs(&p).is_none());
+            assert!(ir::without_skips(&p, false).is_none());
+            assert!(ir::without_skips(&p, true).is_none());
+            assert!(lower::wave_local(&p, &st).is_err());
+            assert_eq!(
+                lower::with_local_waves(|| emit_program(&c, &local_waves_approx, &p, &st, &io, &res)).unwrap().1,
+                Some(32)
+            );
+        }
+        {
+            let (p, st, io, res) = prepare(&local_waves_any);
+            assert!(matches!(
+                emit_program(&c, &local_waves_any, &p, &st, &io, &res),
+                Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+            ));
+            assert!(ir::without_early_outs(&p).is_none());
+            assert!(ir::without_skips(&p, false).is_none());
+            assert!(ir::without_skips(&p, true).is_none());
+            assert!(lower::with_local_waves(|| emit_program(&c, &local_waves_any, &p, &st, &io, &res)).is_err());
+            assert_eq!(
+                lower::with_local_waves_any(|| emit_program(&c, &local_waves_any, &p, &st, &io, &res)).unwrap().1,
+                Some(32)
+            );
+        }
+        {
+            let (p, st, io, res) = prepare(&widen_lds);
+            assert_eq!(emit_program(&c, &widen_lds, &p, &st, &io, &res).unwrap().1, Some(64));
+            assert!(ir::without_early_outs(&p).is_none());
+            assert!(ir::without_skips(&p, false).is_none());
+            assert!(ir::without_skips(&p, true).is_none());
+            assert_eq!(lower::with_local_waves(|| emit_program(&c, &widen_lds, &p, &st, &io, &res)).unwrap().1, Some(64));
+            assert_eq!(lower::with_local_waves_any(|| emit_program(&c, &widen_lds, &p, &st, &io, &res)).unwrap().1, Some(64));
+            assert_eq!(widen(&c, &widen_lds, &p, false).unwrap().1, Some(32));
+        }
+        {
+            let (p, st, io, res) = prepare(&widen_mask_elsewhere);
+            assert!(matches!(
+                emit_program(&c, &widen_mask_elsewhere, &p, &st, &io, &res),
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE
+            ));
+            assert!(ir::without_early_outs(&p).is_none());
+            assert!(ir::without_skips(&p, false).is_none());
+            assert!(ir::without_skips(&p, true).is_none());
+            assert_eq!(widen(&c, &widen_mask_elsewhere, &p, false).unwrap().1, Some(32));
+        }
+
+        // Expected (len, blake3) recorded from unmodified dev/fps (824db8a) before factoring
+        // the threaded retry ladder, proving non-retry shaders emit identical bytes.
+        let expected: &[(&str, &NativeProgram, u32, usize, &str)] = &[
+            (
+                "plain",
+                &plain,
+                32,
+                1332,
+                "b8aee3527d4addd5fdfff25c9f043823bc1c3262550d30c14206d37e8c51548e",
+            ),
+            (
+                "lds_early_out",
+                &lds_early_out,
+                32,
+                1460,
+                "3b7208297386e8c440f3be946cad52350c0f8b62da84f1860ae876fdc9cfa62d",
+            ),
+            (
+                "readlane_early_out",
+                &readlane_early_out,
+                32,
+                1668,
+                "7c8e324d5350d9a9d1b11d7285b5c21f03fa0a2b0e5d6aa90ee618e1e7026daf",
+            ),
+            (
+                "readlane_skip",
+                &readlane_skip,
+                32,
+                1708,
+                "732444dedbc3fe18d317cb747b58e130d916eff504d989ce97b9a126bfe7d557",
+            ),
+            (
+                "readlane_direct",
+                &readlane_direct,
+                32,
+                1664,
+                "285f85776355f5af116500bfe43df7a481e3f163e45e1b170dcc8e23466a95ac",
+            ),
+            (
+                "readlane_deep_skip",
+                &readlane_deep_skip,
+                32,
+                1720,
+                "0a4b2c9972442a9f6aaeb17cdae7a0db3214083cc30a15211a692b36797a1ae1",
+            ),
+            (
+                "local_waves_exact",
+                &local_waves_exact,
+                32,
+                1828,
+                "3a456b66b4722d12af42de09c66b2cfd91c965e529fc90f7a6bdbaa928c25364",
+            ),
+            (
+                "local_waves_approx",
+                &local_waves_approx,
+                32,
+                1808,
+                "373083b6baa97b485ae61a3e496e88850f41a0403dc97e16a7fec60168d1b4bf",
+            ),
+            (
+                "local_waves_any",
+                &local_waves_any,
+                32,
+                1668,
+                "be49b08547b49010bf7baef6f9072d0ca33cc1486d6b7c0db0d9ec507bd588ef",
+            ),
+            (
+                "widen_lds",
+                &widen_lds,
+                32,
+                1824,
+                "1beefa19869ad06f466f8da3d557cafac7ec37ea6982bbdeedd3455bbce88e48",
+            ),
+            (
+                "widen_mask_elsewhere",
+                &widen_mask_elsewhere,
+                32,
+                2024,
+                "f9ff556d9582c1c981085a08ceeb6817c64ee70a4a9d6f2c29e3339009da3ceb",
+            ),
+            (
+                "plain",
+                &plain,
+                64,
+                1332,
+                "b8aee3527d4addd5fdfff25c9f043823bc1c3262550d30c14206d37e8c51548e",
+            ),
+            (
+                "lds_early_out",
+                &lds_early_out,
+                64,
+                1384,
+                "b1fdb4b443ba1b8da5e0b1baadbde5f9d01ac4b09b4bae10f2a0866daa7634c5",
+            ),
+            (
+                "readlane_early_out",
+                &readlane_early_out,
+                64,
+                1628,
+                "d1f3f2b5cbc6df56581882591c4fcb030888cefb12c5f40d57f8a42e73d629bc",
+            ),
+            (
+                "readlane_skip",
+                &readlane_skip,
+                64,
+                1664,
+                "2b601259f42cb69bc5b667218cc05c399e912ec86197b2af9e59ea6ad3bd162c",
+            ),
+            (
+                "readlane_direct",
+                &readlane_direct,
+                64,
+                1612,
+                "2f600d310ff7e47678aac2032d7193a6e12a9eef91ae0ea5c25b60fdfa3d02af",
+            ),
+            (
+                "readlane_deep_skip",
+                &readlane_deep_skip,
+                64,
+                1676,
+                "ad22faef841c73a63559f09f3f493c27086b28a7c960c68ba7e75234365579fb",
+            ),
+            (
+                "local_waves_exact",
+                &local_waves_exact,
+                64,
+                1748,
+                "91b276a7a8556bf096870ebfa2dfd6cb46fd823a021fa152e03c6e3ecc933049",
+            ),
+            (
+                "local_waves_approx",
+                &local_waves_approx,
+                64,
+                1732,
+                "736e007e3380fb2e5ddf450edb1463f5d907fa692a7b369be17ed400a3c4cb79",
+            ),
+            (
+                "local_waves_any",
+                &local_waves_any,
+                64,
+                1628,
+                "d1f3f2b5cbc6df56581882591c4fcb030888cefb12c5f40d57f8a42e73d629bc",
+            ),
+            (
+                "widen_lds",
+                &widen_lds,
+                64,
+                1384,
+                "b1fdb4b443ba1b8da5e0b1baadbde5f9d01ac4b09b4bae10f2a0866daa7634c5",
+            ),
+        ];
+
+        for &(name, native, host_wave, want_len, want_hash) in expected {
+            set_host_max_wave(host_wave);
+            let (p, st, io, res) = prepare(native);
+            assert!(
+                threading::constant_edges(&p, &st).is_empty(),
+                "{name}: non-retry case must have no constant threading edges"
+            );
+            let shader = emit(&c, native, &p, &st, &io, &res).expect("non-retry emit");
+            assert_eq!(shader.dxil.len(), want_len, "{name} w{host_wave} length mismatch");
+            assert_eq!(
+                blake3::hash(&shader.dxil).to_hex().as_str(),
+                want_hash,
+                "{name} w{host_wave} bytes changed"
+            );
+            validate_dxil_container(&shader.dxil);
+        }
     }
 }
