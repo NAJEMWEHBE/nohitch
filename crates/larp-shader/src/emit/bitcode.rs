@@ -37,6 +37,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -196,6 +197,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -207,6 +209,7 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -214,6 +217,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -770,6 +774,143 @@ impl Module {
             }
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_u32_with_wave(&self, v: V, wave_base: u32, host_lane: u32) -> Option<u32> {
+        match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match c {
+                    Const::Int(x) if self.types[ty.0 as usize] == TypeDef::Int(1) => {
+                        Some(u32::from(*x != 0))
+                    }
+                    Const::Int(x) => Some(*x as u32),
+                    _ => None,
+                }
+            }
+            V::Inst(id) => match &self.insts[id as usize].op {
+                Op::Bin(op, a, b) => {
+                    let a = self.eval_u32_with_wave(*a, wave_base, host_lane)?;
+                    let b = self.eval_u32_with_wave(*b, wave_base, host_lane)?;
+                    Some(match op {
+                        Bin::Add => a.wrapping_add(b),
+                        Bin::Sub => a.wrapping_sub(b),
+                        Bin::Mul => a.wrapping_mul(b),
+                        Bin::UDiv => a.checked_div(b)?,
+                        Bin::URem => a.checked_rem(b)?,
+                        Bin::Shl => a.wrapping_shl(b),
+                        Bin::LShr => a.wrapping_shr(b),
+                        Bin::AShr => (a as i32).wrapping_shr(b) as u32,
+                        Bin::And => a & b,
+                        Bin::Or => a | b,
+                        Bin::Xor => a ^ b,
+                        Bin::SDiv => return None,
+                    })
+                }
+                Op::Cmp(p, a, b) => {
+                    let a = self.eval_u32_with_wave(*a, wave_base, host_lane)?;
+                    let b = self.eval_u32_with_wave(*b, wave_base, host_lane)?;
+                    let r = match *p {
+                        pred::EQ => a == b,
+                        pred::NE => a != b,
+                        pred::IUGT => a > b,
+                        pred::IUGE => a >= b,
+                        pred::IULT => a < b,
+                        pred::IULE => a <= b,
+                        pred::SGT => (a as i32) > (b as i32),
+                        pred::SGE => (a as i32) >= (b as i32),
+                        pred::SLT => (a as i32) < (b as i32),
+                        pred::SLE => (a as i32) <= (b as i32),
+                        _ => return None,
+                    };
+                    Some(u32::from(r))
+                }
+                Op::Select(c, t, f) => {
+                    let c = self.eval_u32_with_wave(*c, wave_base, host_lane)?;
+                    self.eval_u32_with_wave(if c != 0 { *t } else { *f }, wave_base, host_lane)
+                }
+                Op::Cast(Cast::ZExt | Cast::Trunc, x) => {
+                    self.eval_u32_with_wave(*x, wave_base, host_lane)
+                }
+                Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                    "dx.op.waveGetLaneIndex" => Some(host_lane),
+                    "dx.op.waveReadLaneFirst.i32" => match args.get(1) {
+                        Some(&V::Inst(src))
+                            if matches!(self.insts[src as usize].op, Op::AtomicRmw(Rmw::Add, _, _)) =>
+                        {
+                            Some(wave_base)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_conds_for_false_const(&self, false_val: u32) -> Vec<V> {
+        let target = i64::from(false_val as i32);
+        self.insts
+            .iter()
+            .filter_map(|inst| match inst.op {
+                Op::Select(c, _, f) if self.int_value(f) == Some(target) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wave_read_lane_at_zero_guarded(&self) -> Vec<bool> {
+        self.insts
+            .iter()
+            .enumerate()
+            .filter_map(|(id, inst)| match &inst.op {
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.waveReadLaneAt.i32" =>
+                {
+                    let call_val = V::Inst(id as u32);
+                    let guarded = match args.get(1) {
+                        Some(&V::Inst(src)) => match self.insts[src as usize].op {
+                            Op::Select(cond, _, z) if self.int_value(z) == Some(0) => {
+                                // Verify the select condition is the same (uninverted) guard
+                                // used for the destination write of this call's result, so
+                                // `select(!g, x, 0)` fails.
+                                self.insts.iter().any(|use_inst| {
+                                    matches!(
+                                        use_inst.op,
+                                        Op::Select(write_cond, t, _)
+                                            if t == call_val && write_cond == cond
+                                    )
+                                })
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    Some(guarded)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_wave_base_atomic(&self) -> bool {
+        self.insts.iter().any(|inst| {
+            matches!(
+                &inst.op,
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+                        && matches!(
+                            args.get(1),
+                            Some(&V::Inst(src)) if matches!(self.insts[src as usize].op, Op::AtomicRmw(Rmw::Add, _, _))
+                        )
+            )
+        })
     }
 
     pub fn write(&self) -> Vec<u8> {

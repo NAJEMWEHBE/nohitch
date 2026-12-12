@@ -81,6 +81,8 @@ pub(crate) struct Lowered {
     pub sample_cmp_extracts: Vec<u32>,
     #[cfg(test)]
     pub cmp_mip0_shortcuts: CmpMip0Shortcuts,
+    #[cfg(test)]
+    pub module: super::bitcode::Module,
 }
 
 #[cfg(test)]
@@ -2577,6 +2579,7 @@ impl<'a> Lower<'a> {
                 implicit_derivatives(n)
                     || n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
@@ -3406,7 +3409,7 @@ impl<'a> Lower<'a> {
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
-        if self.exchange.is_some() {
+        if !self.local && self.exchange.as_ref().is_some_and(|e| !e.1) {
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
@@ -3668,6 +3671,8 @@ impl<'a> Lower<'a> {
         };
         #[cfg(test)]
         let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
+        #[cfg(test)]
+        let module = self.s.m.clone();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3692,6 +3697,8 @@ impl<'a> Lower<'a> {
             sample_cmp_extracts,
             #[cfg(test)]
             cmp_mip0_shortcuts,
+            #[cfg(test)]
+            module,
         })
     }
 
@@ -5218,17 +5225,16 @@ impl<'a> Lower<'a> {
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// wave holds a 32-aligned run of console lanes. Without `halves`: the host lane.
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.halves.is_none() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
             return v;
         }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let e = self.s.entry;
         let f = self.console_thread();
-        let _ = i32t;
         let k63 = self.s.m.i32(63);
         let cl = self.s.m.bin(e, Bin::And, f, k63);
         self.s.flags |= flags::WAVE_OPS;
@@ -5408,12 +5414,8 @@ impl<'a> Lower<'a> {
     /// (`console_thread`), not 0..31.
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() {
+        let lane = if self.halves.is_some() {
             self.console_lane()
-        } else if self.halves.is_some() {
-            let f = self.console_thread();
-            let k63 = self.s.m.i32(63);
-            self.s.m.bin(self.s.entry, Bin::And, f, k63)
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
         };
@@ -6597,15 +6599,16 @@ impl<'a> Lower<'a> {
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            // A source lane outside EXEC gives 0. The guard is each lane's own EXEC bit, so
-            // this is right where every lane of the wave is at this instruction; a lane that
+            // A source lane outside EXEC gives 0, matching the console ISA and
+            // `ds_bpermute_b32`. The guard is each lane's own EXEC bit, so this is
+            // right where every lane of the wave is at this instruction; a lane that
             // left through a branch is read as the host gives it, as before.
             let x = match guard {
-                Some(g) if self.rules.swizzle_exec => {
+                Some(g) => {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
                 }
-                _ => x,
+                None => x,
             };
             if self.s.pixel && quad {
                 // the quad position each position reads: the 2-bit selectors, or the
@@ -9660,8 +9663,16 @@ impl<'a> Lower<'a> {
         }
         if let Some((rows, banks)) = masks {
             // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // With `halves`, console rows 2 and 3 live in the upper 32-lane host wave
+            // (console lanes 32..63), so `row_mask` indexes by console lane; `bank_mask`
+            // only uses bits 2..3, which match host lanes.
+            let row_lane = if self.halves.is_some() && rows != 0xF {
+                self.console_lane()
+            } else {
+                lane
+            };
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -14545,6 +14556,51 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 #[cfg(test)]
+static DXIL_VALIDATED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DXIL_SKIPPED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn handle_missing_dxil_validator(
+    reason: &str,
+    in_ci: bool,
+    skipped_counter: &std::sync::atomic::AtomicUsize,
+) -> Result<usize, String> {
+    if in_ci {
+        return Err(format!(
+            "DXIL validation cannot be skipped in CI: dxil.dll unavailable ({reason})"
+        ));
+    }
+    let n = skipped_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {reason}; skipped={n})");
+    Ok(n)
+}
+
+#[cfg(test)]
+fn validate_dxil_container(dxil: &[u8]) {
+    let loaded = match crate::emit::validator::Validator::default_path() {
+        Some(path) => crate::emit::validator::Validator::load(Some(&path)),
+        None => crate::emit::validator::Validator::load(None),
+    };
+    match loaded {
+        Ok(mut v) => {
+            let mut container = dxil.to_vec();
+            v.validate(&mut container)
+                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+            DXIL_VALIDATED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(why) => {
+            let in_ci = std::env::var_os("CI").is_some();
+            if let Err(msg) = handle_missing_dxil_validator(&why, in_ci, &DXIL_SKIPPED_COUNT) {
+                panic!("{msg}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod shadow_lowering_tests {
     use super::*;
     use crate::native::{ComputeIo, RootParam};
@@ -14735,47 +14791,6 @@ mod shadow_lowering_tests {
         let lowered = lower(&parts)?;
         validate_dxil_container(&lowered.dxil);
         Ok(lowered)
-    }
-
-    static DXIL_VALIDATED_COUNT: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-    static DXIL_SKIPPED_COUNT: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    fn handle_missing_dxil_validator(
-        reason: &str,
-        in_ci: bool,
-        skipped_counter: &std::sync::atomic::AtomicUsize,
-    ) -> Result<usize, String> {
-        if in_ci {
-            return Err(format!(
-                "DXIL validation cannot be skipped in CI: dxil.dll unavailable ({reason})"
-            ));
-        }
-        let n = skipped_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {reason}; skipped={n})");
-        Ok(n)
-    }
-
-    fn validate_dxil_container(dxil: &[u8]) {
-        let loaded = match crate::emit::validator::Validator::default_path() {
-            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
-            None => crate::emit::validator::Validator::load(None),
-        };
-        match loaded {
-            Ok(mut v) => {
-                let mut container = dxil.to_vec();
-                v.validate(&mut container)
-                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
-                DXIL_VALIDATED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            Err(why) => {
-                let in_ci = std::env::var_os("CI").is_some();
-                if let Err(msg) = handle_missing_dxil_validator(&why, in_ci, &DXIL_SKIPPED_COUNT) {
-                    panic!("{msg}");
-                }
-            }
-        }
     }
 
     #[test]
@@ -15294,5 +15309,531 @@ mod tests {
         // A documented limit: each constant's bit 15 is not read.
         let chosen = Source::Phi { block: 0, args: vec![immediate(true), immediate(true)] };
         assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &chosen), Ok(false));
+    }
+}
+
+#[cfg(test)]
+mod wave64_lane_tests {
+    use super::*;
+    use crate::native::{ComputeIo, RootParam};
+    use std::sync::Mutex;
+
+    static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
+
+    #[must_use]
+    struct HostWaveGuard {
+        prev: u32,
+        // Drop::drop runs before field drops, so HOST_MAX_WAVE is restored while the lock is held.
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl HostWaveGuard {
+        fn set(lanes: u32) -> Self {
+            let lock = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for HostWaveGuard {
+        fn drop(&mut self) {
+            HOST_MAX_WAVE.store(self.prev, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn push_sop1(code: &mut Vec<u8>, op: u8, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (u32::from(op) << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_mov_lit(code: &mut Vec<u8>, sdst: u8, lit: u32) {
+        push_sop1(code, 0x003, sdst, 0xFF);
+        code.extend_from_slice(&lit.to_le_bytes());
+    }
+
+    fn push_sopp(code: &mut Vec<u8>, op: u8, imm: i16) {
+        let w0 = (0x17F_u32 << 23) | (u32::from(op) << 16) | u32::from(imm as u16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_load_dwordx8(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
+        let w0 = (0x3D_u32 << 26)
+            | (0x003 << 18)
+            | (u32::from(sdst) << 6)
+            | u32::from(sbase >> 1);
+        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_v_mov_lit(code: &mut Vec<u8>, vdst: u8, lit: u32) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFF;
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&lit.to_le_bytes());
+    }
+
+    fn push_v_mov_src(code: &mut Vec<u8>, vdst: u8, src0: u16) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | u32::from(src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_mov_dpp(
+        code: &mut Vec<u8>,
+        vdst: u8,
+        vsrc0: u8,
+        ctrl: u16,
+        row_mask: u8,
+        bank_mask: u8,
+        bound_ctrl: bool,
+    ) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFA;
+        let w1 = (u32::from(row_mask & 0xF) << 28)
+            | (u32::from(bank_mask & 0xF) << 24)
+            | (u32::from(bound_ctrl) << 19)
+            | (u32::from(ctrl & 0x1FF) << 8)
+            | u32::from(vsrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_vopc(code: &mut Vec<u8>, op: u8, src0: u16, vsrc1: u8) {
+        let w0 = (0x3E_u32 << 25)
+            | (u32::from(op) << 17)
+            | (u32::from(vsrc1) << 9)
+            | u32::from(src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_vop3(code: &mut Vec<u8>, op: u16, dst: u8, src0: u16, src1: u16, src2: u16) {
+        let w0 = (0x35_u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(dst);
+        let w1 = u32::from(src0 & 0x1FF)
+            | (u32::from(src1 & 0x1FF) << 9)
+            | (u32::from(src2 & 0x1FF) << 18);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_ds_swizzle(code: &mut Vec<u8>, vdst: u8, vaddr: u8, offset: u16) {
+        let w0 = (0x36_u32 << 26) | (0x035 << 18) | u32::from(offset);
+        let w1 = (u32::from(vdst) << 24) | u32::from(vaddr);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_image_store_2d(code: &mut Vec<u8>, vdata: u8, vaddr: u8, srsrc: u8) {
+        // MIMG image_store (op 0x008), dmask=0xF, dim=1 (2D)
+        let w0 = (0x3C_u32 << 26) | (0x008 << 18) | (0xF << 8) | (1 << 3);
+        let w1 = u32::from(vaddr) | (u32::from(vdata) << 8) | (u32::from(srsrc >> 2) << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn lower_compute(
+        wave64: bool,
+        threads: [u32; 3],
+        body: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<Lowered, ShaderError> {
+        let mut code = Vec::new();
+        // Load 2D UAV descriptor into s[20:27] from UAV table at s2 (high half s3 = 0).
+        push_s_mov_lit(&mut code, 3, 0);
+        push_s_load_dwordx8(&mut code, 20, 2, 0);
+        body(&mut code);
+        push_sopp(&mut code, 1, 0); // s_endpgm
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 2,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 3 << 1, // 3 user SGPRs (s2 UAV table), thread-id X in v0
+                threads,
+            }),
+            code,
+        };
+
+        let p = crate::spill::build(&native)?;
+        let st = crate::structure::structure(&p)?;
+        let io = crate::io::raise(&p, &native)?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = lower(&parts)?;
+        validate_dxil_container(&lowered.dxil);
+        Ok(lowered)
+    }
+
+    fn push_wave64_f64_sum_section(code: &mut Vec<u8>) {
+        // Whole-wave f64 sum of (v2, v3) across all 64 lanes into (v4, v5).
+        push_sop1(code, 0x025, 6, 193); // s_or_saveexec_b64 s[6:7], -1
+        push_vop3(code, 0x101, 4, 128, 258, 6); // v_cndmask_b32 v4, 0, v2, s[6:7]
+        push_vop3(code, 0x101, 5, 128, 259, 6); // v_cndmask_b32 v5, 0, v3, s[6:7]
+        for xmask in [1u16, 2, 4, 8] {
+            push_v_mov_dpp(code, 6, 4, 0x160 | xmask, 0xF, 0xF, false);
+            push_v_mov_dpp(code, 7, 5, 0x160 | xmask, 0xF, 0xF, false);
+            push_vop3(code, 0x164, 4, 260, 262, 0); // v_add_f64 v[4:5], v[4:5], v[6:7]
+        }
+        push_vop3(code, 0x378, 6, 260, 128, 128); // v_permlanex16_b32 v6, v4, 0, 0
+        push_vop3(code, 0x378, 7, 261, 128, 128); // v_permlanex16_b32 v7, v5, 0, 0
+        push_vop3(code, 0x164, 4, 260, 262, 0); // v_add_f64 v[4:5], v[4:5], v[6:7]
+        push_vop3(code, 0x360, 10, 260, 128, 0); // v_readlane_b32 s10, v4, 0
+        push_vop3(code, 0x360, 11, 261, 128, 0); // v_readlane_b32 s11, v5, 0
+        push_vop3(code, 0x360, 12, 260, 160, 0); // v_readlane_b32 s12, v4, 32
+        push_vop3(code, 0x360, 13, 261, 160, 0); // v_readlane_b32 s13, v5, 32
+        push_v_mov_src(code, 6, 12); // v_mov_b32 v6, s12
+        push_v_mov_src(code, 7, 13); // v_mov_b32 v7, s13
+        push_vop3(code, 0x164, 4, 10, 262, 0); // v_add_f64 v[4:5], s[10:11], v[6:7]
+        push_sop1(code, 0x004, crate::ir::EXEC, 6); // s_mov_b64 exec, s[6:7]
+    }
+
+    #[test]
+    fn wave64_dpp_row_mask_uses_console_lane_in_upper_host_wave() {
+        let _guard = HostWaveGuard::set(32);
+        const SENTINEL: u32 = 0x1357_9BDF;
+
+        for (row_mask, bank_mask) in [(0xCu8, 0xFu8), (0xE, 0xF), (0x5, 0xA)] {
+            // DPP-only wave64 compute shader (16x16 group, no LDS, no cross-half ops):
+            // runs as 32-lane host waves with `halves` set and `exchange == None`.
+            let lowered = lower_compute(true, [16, 16, 1], |code| {
+                push_v_mov_lit(code, 10, SENTINEL);
+                push_v_mov_src(code, 11, 256); // v11 = v0 (thread id X)
+                push_v_mov_dpp(code, 10, 11, 0x161, row_mask, bank_mask, false);
+                push_v_mov_lit(code, 12, 0);
+                push_v_mov_lit(code, 13, 0);
+                push_v_mov_lit(code, 20, 0);
+                push_v_mov_lit(code, 21, 0);
+                push_image_store_2d(code, 10, 20, 20);
+            })
+            .expect("DPP-only wave64 compute shader must lower on a 32-lane host");
+
+            assert_eq!(lowered.wave_size, Some(32));
+            assert!(
+                lowered.module.has_wave_base_atomic(),
+                "wave64 compute shader on wave32 host must relabel threads via wave_base"
+            );
+
+            let conds = lowered.module.select_conds_for_false_const(SENTINEL);
+            assert_eq!(
+                conds.len(),
+                1,
+                "expected 1 DPP write-enable select for row_mask={row_mask:#x} bank_mask={bank_mask:#x}"
+            );
+            let cond = conds[0];
+            for wave_base in [0u32, 32, 64, 96] {
+                for host_lane in 0..32u32 {
+                    let console_lane = (wave_base + host_lane) & 63;
+                    let expected = ((row_mask >> ((console_lane >> 4) & 3)) & 1 != 0)
+                        && ((bank_mask >> ((console_lane >> 2) & 3)) & 1 != 0);
+                    let actual = lowered
+                        .module
+                        .eval_u32_with_wave(cond, wave_base, host_lane)
+                        .expect("row/bank mask predicate must evaluate from wave_base and lane");
+                    assert_eq!(
+                        actual != 0,
+                        expected,
+                        "row_mask={row_mask:#x} bank_mask={bank_mask:#x} wave_base={wave_base} host_lane={host_lane} (console_lane={console_lane})"
+                    );
+                }
+            }
+        }
+
+        // Also when thread_id (v0) is never read: dpp() itself must lazily emit wave_base
+        // through console_lane() and still validate cleanly.
+        let no_tid = lower_compute(true, [16, 16, 1], |code| {
+            push_v_mov_lit(code, 10, SENTINEL);
+            push_v_mov_lit(code, 11, 7);
+            push_v_mov_dpp(code, 10, 11, 0x161, 0xE, 0xF, false);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_image_store_2d(code, 10, 20, 20);
+        })
+        .expect("DPP-only wave64 shader without thread_id read must lower");
+        assert_eq!(no_tid.wave_size, Some(32));
+        assert!(no_tid.module.has_wave_base_atomic());
+        let cond = no_tid.module.select_conds_for_false_const(SENTINEL)[0];
+        assert_eq!(no_tid.module.eval_u32_with_wave(cond, 0, 0), Some(0)); // row 0 off
+        assert_eq!(no_tid.module.eval_u32_with_wave(cond, 0, 16), Some(1)); // row 1 on
+        assert_eq!(no_tid.module.eval_u32_with_wave(cond, 32, 0), Some(1)); // row 2 on
+        assert_eq!(no_tid.module.eval_u32_with_wave(cond, 32, 16), Some(1)); // row 3 on
+    }
+
+    #[test]
+    fn dpp_unaffected_paths_do_not_require_console_lane_relabel() {
+        const SENTINEL: u32 = 0x2468_ACE0;
+
+        // Wave32 native with asymmetric row_mask: no halves/wave_base.
+        {
+            let _guard = HostWaveGuard::set(32);
+            let lowered = lower_compute(false, [8, 8, 1], |code| {
+                push_v_mov_lit(code, 10, SENTINEL);
+                push_v_mov_lit(code, 11, 7);
+                push_v_mov_dpp(code, 10, 11, 0x161, 0x2, 0xF, false);
+                push_v_mov_lit(code, 12, 0);
+                push_v_mov_lit(code, 13, 0);
+                push_v_mov_lit(code, 20, 0);
+                push_v_mov_lit(code, 21, 0);
+                push_image_store_2d(code, 10, 20, 20);
+            })
+            .expect("wave32 DPP shader must lower");
+            assert_eq!(lowered.wave_size, Some(32));
+            assert!(!lowered.module.has_wave_base_atomic());
+        }
+
+        // Wave64 on wave32 host with row_mask=0xF, bank_mask=0x5 and no thread_id read:
+        // row_mask is all-ones, so bank_mask alone stays on host lane without wave_base.
+        {
+            let _guard = HostWaveGuard::set(32);
+            let lowered = lower_compute(true, [16, 16, 1], |code| {
+                push_v_mov_lit(code, 10, SENTINEL);
+                push_v_mov_lit(code, 11, 7);
+                push_v_mov_dpp(code, 10, 11, 0x161, 0xF, 0x5, false);
+                push_v_mov_lit(code, 12, 0);
+                push_v_mov_lit(code, 13, 0);
+                push_v_mov_lit(code, 20, 0);
+                push_v_mov_lit(code, 21, 0);
+                push_image_store_2d(code, 10, 20, 20);
+            })
+            .expect("wave64 bank_mask-only DPP shader must lower");
+            assert_eq!(lowered.wave_size, Some(32));
+            assert!(
+                !lowered.module.has_wave_base_atomic(),
+                "row_mask=0xF must not introduce wave_base when thread_id is unused"
+            );
+        }
+
+        // Wave64 on wave64 host: native 64-lane waves, no wave_base.
+        {
+            let _guard = HostWaveGuard::set(64);
+            let lowered = lower_compute(true, [16, 16, 1], |code| {
+                push_v_mov_lit(code, 10, SENTINEL);
+                push_v_mov_lit(code, 11, 7);
+                push_v_mov_dpp(code, 10, 11, 0x161, 0xC, 0xF, false);
+                push_v_mov_lit(code, 12, 0);
+                push_v_mov_lit(code, 13, 0);
+                push_v_mov_lit(code, 20, 0);
+                push_v_mov_lit(code, 21, 0);
+                push_image_store_2d(code, 10, 20, 20);
+            })
+            .expect("wave64 DPP shader on wave64 host must lower");
+            assert_eq!(lowered.wave_size, Some(64));
+            assert!(!lowered.module.has_wave_base_atomic());
+        }
+    }
+
+    #[test]
+    fn standalone_permlane16_and_permlanex16_set_console_lanes() {
+        for (op, label) in [(0x377u16, "v_permlane16_b32"), (0x378u16, "v_permlanex16_b32")] {
+            // Wave32 compute shader with ONLY v_permlane*: must not hit debug_assert!(console_lanes).
+            {
+                let _guard = HostWaveGuard::set(32);
+                let lowered = lower_compute(false, [8, 8, 1], |code| {
+                    push_vop3(code, op, 10, 256, 128, 128);
+                    push_v_mov_lit(code, 11, 0);
+                    push_v_mov_lit(code, 12, 0);
+                    push_v_mov_lit(code, 13, 0);
+                    push_v_mov_lit(code, 20, 0);
+                    push_v_mov_lit(code, 21, 0);
+                    push_image_store_2d(code, 10, 20, 20);
+                })
+                .unwrap_or_else(|e| panic!("wave32 standalone {label} failed: {e}"));
+                assert_eq!(lowered.wave_size, Some(32), "wave32 {label} must set WaveSize(32)");
+                assert_eq!(lowered.calls_to("dx.op.waveReadLaneAt.i32").len(), 1);
+            }
+
+            // Wave64 on wave32 host with ONLY v_permlane*: must get WaveSize(32) and halves relabelling.
+            {
+                let _guard = HostWaveGuard::set(32);
+                let lowered = lower_compute(true, [8, 8, 1], |code| {
+                    push_vop3(code, op, 10, 256, 128, 128);
+                    push_v_mov_lit(code, 11, 0);
+                    push_v_mov_lit(code, 12, 0);
+                    push_v_mov_lit(code, 13, 0);
+                    push_v_mov_lit(code, 20, 0);
+                    push_v_mov_lit(code, 21, 0);
+                    push_image_store_2d(code, 10, 20, 20);
+                })
+                .unwrap_or_else(|e| panic!("wave64-on-wave32 standalone {label} failed: {e}"));
+                assert_eq!(lowered.wave_size, Some(32), "wave64-on-wave32 {label} must set WaveSize(32)");
+                assert!(
+                    lowered.module.has_wave_base_atomic(),
+                    "wave64-on-wave32 {label} must relabel thread ids via wave_base"
+                );
+            }
+
+            // Wave64 on wave64 host with ONLY v_permlane*: must get WaveSize(64).
+            {
+                let _guard = HostWaveGuard::set(64);
+                let lowered = lower_compute(true, [8, 8, 1], |code| {
+                    push_vop3(code, op, 10, 256, 128, 128);
+                    push_v_mov_lit(code, 11, 0);
+                    push_v_mov_lit(code, 12, 0);
+                    push_v_mov_lit(code, 13, 0);
+                    push_v_mov_lit(code, 20, 0);
+                    push_v_mov_lit(code, 21, 0);
+                    push_image_store_2d(code, 10, 20, 20);
+                })
+                .unwrap_or_else(|e| panic!("wave64 standalone {label} failed: {e}"));
+                assert_eq!(lowered.wave_size, Some(64), "wave64 {label} must set WaveSize(64)");
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_ds_swizzle_zeroes_inactive_source_lanes() {
+        let _guard = HostWaveGuard::set(32);
+
+        // Guarded ds_swizzle_b32 (wave32, no by_hash rule): EXEC narrowed without branching,
+        // so inactive lanes reach the instruction and must contribute 0 per the console ISA.
+        let guarded = lower_compute(false, [8, 8, 1], |code| {
+            push_v_mov_lit(code, 10, 0);
+            push_vopc(code, 0x0c4, 128 + 16, 0); // v_cmp_gt_u32 vcc, 16, v0 (v0 < 16)
+            push_sop1(code, 0x03c, 4, crate::ir::VCC); // s_and_saveexec_b32 s4, vcc
+            push_ds_swizzle(code, 10, 0, 0x401f); // xor 16 across lanes 0..31
+            push_sop1(code, 0x003, crate::ir::EXEC, 4); // s_mov_b32 exec_lo, s4
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_image_store_2d(code, 10, 20, 20);
+        })
+        .expect("guarded ds_swizzle_b32 must lower");
+        assert_eq!(
+            guarded.module.wave_read_lane_at_zero_guarded(),
+            vec![true],
+            "guarded ds_swizzle_b32 must zero inactive source lanes via select(guard, x, 0)"
+        );
+
+        // Guarded ds_swizzle_b32 in wave64 on wave32 host (s_and_saveexec_b64): same ISA rule.
+        let guarded_w64 = lower_compute(true, [8, 8, 1], |code| {
+            push_v_mov_lit(code, 10, 0);
+            push_vopc(code, 0x0c4, 128 + 16, 0); // v_cmp_gt_u32 vcc, 16, v0 (v0 < 16)
+            push_sop1(code, 0x024, 4, crate::ir::VCC); // s_and_saveexec_b64 s[4:5], vcc
+            push_ds_swizzle(code, 10, 0, 0x401f);
+            push_sop1(code, 0x004, crate::ir::EXEC, 4); // s_mov_b64 exec, s[4:5]
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_image_store_2d(code, 10, 20, 20);
+        })
+        .expect("wave64 guarded ds_swizzle_b32 must lower");
+        assert_eq!(guarded_w64.wave_size, Some(32));
+        assert_eq!(guarded_w64.module.wave_read_lane_at_zero_guarded(), vec![true]);
+
+        // Unguarded ds_swizzle_b32: no select emitted.
+        let unguarded = lower_compute(false, [8, 8, 1], |code| {
+            push_ds_swizzle(code, 10, 0, 0x401f);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_image_store_2d(code, 10, 20, 20);
+        })
+        .expect("unguarded ds_swizzle_b32 must lower");
+        assert_eq!(
+            unguarded.module.wave_read_lane_at_zero_guarded(),
+            vec![false],
+            "unguarded ds_swizzle_b32 must not wrap source in a zero-select"
+        );
+    }
+
+    #[test]
+    fn active_f64_sum_respects_small_group_and_local_waves() {
+        let _guard = HostWaveGuard::set(32);
+
+        let build_branched_f64_sum = |code: &mut Vec<u8>| {
+            push_v_mov_src(code, 2, 256); // v2 = v0
+            push_v_mov_lit(code, 3, 0x3FF0_0000); // v3 = hi word of 1.0f64
+            push_v_mov_lit(code, 4, 0);
+            push_v_mov_lit(code, 5, 0);
+            push_vopc(code, 0x0c4, 128 + 8, 0); // v_cmp_gt_u32 vcc, 8, v0 (v0 < 8)
+            push_sop1(code, 0x024, 4, crate::ir::VCC); // s_and_saveexec_b64 s[4:5], vcc
+            let branch_at = code.len();
+            push_sopp(code, 8, 0); // s_cbranch_execz +delta (patched below)
+            let after_branch = code.len();
+            push_wave64_f64_sum_section(code);
+            let skip_target = code.len();
+            let delta = ((skip_target - after_branch) / 4) as i16;
+            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+            push_sop1(code, 0x004, crate::ir::EXEC, 4); // s_mov_b64 exec, s[4:5]
+            push_v_mov_src(code, 10, 260); // v10 = v4
+            push_v_mov_src(code, 11, 261); // v11 = v5
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_image_store_2d(code, 10, 20, 20);
+        };
+
+        // Small group (32 threads <= 32): whole group fits in one host wave, so a branched
+        // ActiveF64 reduction needs no cross-half exchange and must succeed just like shape().
+        // Both lo and hi words are read, so pre-opt emits 2 reductions (1 makeDouble + 1 splitDouble each).
+        let small = lower_compute(true, [32, 1, 1], build_branched_f64_sum)
+            .expect("ActiveF64 inside a branch must succeed for a small (<=32) group");
+        assert_eq!(small.wave_size, Some(32));
+        assert_eq!(small.calls_to("dx.op.waveActiveOp.f64").len(), 2);
+        assert_eq!(small.calls_to("dx.op.makeDouble.f64").len(), 2);
+        assert_eq!(small.calls_to("dx.op.splitDouble.f64").len(), 2);
+
+        // Local waves (64 threads, with_local_waves): each host wave reduces its own 32 lanes
+        // without exchange, so a branched ActiveF64 reduction must succeed just like shape().
+        let local = with_local_waves(|| lower_compute(true, [64, 1, 1], build_branched_f64_sum))
+            .expect("ActiveF64 inside a branch must succeed under with_local_waves");
+        assert_eq!(local.wave_size, Some(32));
+        assert_eq!(local.calls_to("dx.op.waveActiveOp.f64").len(), 2);
+        assert_eq!(local.calls_to("dx.op.makeDouble.f64").len(), 2);
+        assert_eq!(local.calls_to("dx.op.splitDouble.f64").len(), 2);
+
+        // Control: 64-thread non-local unbranched ActiveF64 still exchanges across both halves
+        // (3 makeDouble + 2 splitDouble per lo/hi word).
+        let exchanged = lower_compute(true, [64, 1, 1], |code| {
+            push_v_mov_src(code, 2, 256);
+            push_v_mov_lit(code, 3, 0x3FF0_0000);
+            push_wave64_f64_sum_section(code);
+            push_v_mov_src(code, 10, 260);
+            push_v_mov_src(code, 11, 261);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_image_store_2d(code, 10, 20, 20);
+        })
+        .expect("unbranched 64-lane ActiveF64 must exchange across halves");
+        assert_eq!(exchanged.wave_size, Some(32));
+        assert_eq!(exchanged.calls_to("dx.op.waveActiveOp.f64").len(), 2);
+        assert_eq!(exchanged.calls_to("dx.op.makeDouble.f64").len(), 6);
+        assert_eq!(exchanged.calls_to("dx.op.splitDouble.f64").len(), 4);
     }
 }
