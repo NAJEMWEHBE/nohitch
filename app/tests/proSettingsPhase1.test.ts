@@ -13,6 +13,7 @@ import {
   planRuntimeEnv,
   validateOverlayKeys,
 } from '../src/contracts/launch';
+import { I18nProvider } from '../src/i18n/context';
 import { OVERLAY_DEFAULTS, overlayPreviewOptions } from '../src/contracts/overlay';
 import { STOCK_PROFILES } from '../src/contracts/telemetry';
 import deckCss from '../src/styles/deck.css?raw';
@@ -58,7 +59,7 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
       'shader-prewarm': 'Full Pre-warm',
       'cache-cap': '64 GB cap',
       'dstorage-cache': '8 GB',
-      'cpu-cores': 'Split',
+      'cpu-cores': 'Fast Shared',
       'exp-async-submit': 'On',
       'exp-bind-cache': 'On',
       'exp-lockfree-views': 'On',
@@ -93,7 +94,7 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
     expect(env.LARP_PREWARM_MODE).toBe('full');
     expect(env.LARP_PIPELINE_CACHE_CAP_GB).toBe('64');
     expect(env.LARP_DSTORAGE_CACHE_GB).toBe('8');
-    expect(env.LARP_CORES).toBe('split');
+    expect(env.LARP_CORES).toBe('fast-shared');
     expect(env.LARP_ASYNC_SUBMIT).toBe('1');
     expect(env.LARP_BIND_CACHE).toBe('1');
     expect(env.LARP_LOCKFREE_VIEWS).toBe('1');
@@ -122,9 +123,13 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
 
   it('validates and plans LARP_OVERLAY_KEYS cleanly without ever adding it to DECK_RUNTIME_VARS', () => {
     expect(DECK_RUNTIME_VARS).not.toContain('LARP_OVERLAY_KEYS');
+    expect(DECK_RUNTIME_VARS).not.toContain('LARP_RESOLUTION');
     expect(validateOverlayKeys('')).toBeNull();
     expect(validateOverlayKeys('rshift+f12,rshift+f11')).toBeNull();
+    expect(validateOverlayKeys('rctrl+f,rctrl+g')).toBeNull();
     expect(validateOverlayKeys('f8,f7')).toBeNull();
+    expect(validateOverlayKeys('rctrl+\tf,rctrl+g')).not.toBeNull();
+    expect(validateOverlayKeys('rshift+f12,\trshift+f11')).not.toBeNull();
     expect(validateOverlayKeys('rshift+f12')).not.toBeNull();
     expect(validateOverlayKeys('rshift+f12,rshift+f12')).not.toBeNull();
     expect(validateOverlayKeys('shift+f12,rshift+f11')).not.toBeNull();
@@ -164,6 +169,7 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
         'dstorage-stream': 'Balanced (2x Queue)',
         'upscaler-quality': 'Ultra Performance',
         'cache-cap': '32 GB cap',
+        'cpu-cores': 'Split',
       },
       touched: ['upscaler'],
       hardwareFingerprint: null,
@@ -172,9 +178,16 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
     expect(restored!.overrides['window-mode']).toBeUndefined();
     expect(restored!.overrides['upscaler-quality']).toBe('Ultra Performance');
     expect(restored!.overrides['cache-cap']).toBe('32 GB cap');
+    // Legacy duplicate CPU placement 'Split' migrates cleanly to 'Fast'.
+    expect(restored!.overrides['cpu-cores']).toBe('Fast');
     // Unwired legacy overrides remain harmlessly preserved in storage and never emit warnings on launch.
     const plan = planRuntimeEnv(launchSettingsFor(restored!.profile, true, restored!.overrides));
     expect(plan.warnings).toEqual([]);
+    expect(Object.fromEntries(plan.set).LARP_CORES).toBe('fast');
+    // Direct legacy 'Split' override or 'split' token also falls back to 'fast' with zero warnings.
+    const splitFallbackPlan = planRuntimeEnv(launchSettingsFor(restored!.profile, true, { 'cpu-cores': 'Split' }));
+    expect(splitFallbackPlan.warnings).toEqual([]);
+    expect(Object.fromEntries(splitFallbackPlan.set).LARP_CORES).toBe('fast');
   });
 
   it('Auto-Detect recommends reflex, anisotropy, textureDetail, and cores accurately', () => {
@@ -242,13 +255,25 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
     expect(html).toContain('Advanced Performance &amp; Experimental');
     expect(html).toContain('Diagnostics');
 
-    // Apply-timing, origin, and experimental badges
+    // Honest apply-timing, origin, and experimental badges:
+    // Every env-var setting uses Next Launch (never Frame Reset); only real live controls use Live.
     expect(html).toContain('>Live<');
-    expect(html).toContain('>Frame Reset<');
+    expect(html).not.toContain('>Frame Reset<');
     expect(html).toContain('>Next Launch<');
     expect(html).toContain('>Auto-Detect<');
     expect(html).toContain('>Custom<');
     expect(html).toContain('>Experimental<');
+    expect(html).toContain('Sets upscaler sharpening at launch from Off (0%) to 100%.');
+    expect(html).not.toContain('Adjusts live upscaler sharpness');
+    // Only the 2 real live controls (Input Mode + Pause graphs while hidden) carry the Live timing badge.
+    expect(html.match(/is-timing-live/g)?.length).toBe(2);
+    // Dead duplicate CPU placement option 'Split' is removed from dropdown.
+    expect(html).not.toContain('value="Split"');
+    // Target FPS, compile workers, commit reserve, and subrender workers each have their own concise row description.
+    expect(html).toContain('Caps the Runtime frame-rate target');
+    expect(html).toContain('Caps background shader compile worker threads');
+    expect(html).toContain('Sets the Windows virtual commit reserve');
+    expect(html).toContain('Sets command-list recording threads');
 
     // Honest 1-line post-FX note
     expect(html).toContain(
@@ -340,5 +365,30 @@ describe('Pro-Tier Control Deck Settings — Phase 1', () => {
     expect(rustVars).toEqual([...DECK_RUNTIME_VARS]);
     expect(launcherRs).toContain('pub fn overlay_keys_env(');
     expect(launcherRs).toContain('pub fn validate_overlay_keys(');
+  });
+
+  it('localizes invalid overlay hotkey errors in ProfilesPanel for Arabic instead of showing raw English', () => {
+    const arHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { initialLocale: 'ar', storage: null },
+        createElement(ProfilesPanel, {
+          activeProfile: { ...STOCK_PROFILES[1] },
+          hardwareTier: 'nvidia-rtx',
+          overrides: { 'overlay-keys': 'shift+f12,rshift+f11' },
+          overlay: OVERLAY_DEFAULTS,
+          onChangeOverlay: () => {},
+          onChangeOverrides: () => {},
+          onSelectHardwareTier: () => {},
+          onChangeProfile: () => {},
+          onRevertStock: () => {},
+          onCacheReset: () => {},
+          cacheResetMessage: null,
+        })
+      )
+    );
+    expect(arHtml).not.toContain('Name the side of the modifier');
+    expect(arHtml).not.toContain('Overlay hotkeys &quot;shift+f12,rshift+f11&quot; refused');
+    expect(arHtml).toMatch(/[\u0600-\u06FF]/);
   });
 });

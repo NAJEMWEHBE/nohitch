@@ -233,6 +233,48 @@ describe('backend message translation', () => {
         expect(localized, `${meta.code} must be translated`).not.toBe(subrenderWarning);
       }
     }
+
+    const phase1WarningsAndErrors = [
+      'FSR Frame Generation supports 2x only (3x needs DLSS); LARP_FRAME_GENERATION held to 2x.',
+      'Frame generation multiplier 8x is not one the Runtime takes (2x, 3x or 4x); LARP_FRAME_GENERATION held to 2x.',
+      'Window mode fullscreen is not one the Runtime takes (borderless or windowed); LARP_BORDERLESS not sent.',
+      'Output resolution 800x600 is not one the Runtime takes (auto, 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160); LARP_RESOLUTION not sent.',
+      'DPI awareness maybe is not one the Runtime takes (off or on); LARP_EDGE_DPI_AWARE not sent.',
+      'Edge scaling fit is not one the Runtime takes (stretch or none); LARP_EDGE_SCALING not sent.',
+      'NVIDIA Reflex ultra is not one the Runtime takes (off, on or boost); LARP_REFLEX not sent.',
+      'Upscaler sharpening 2.0 is not one the Runtime takes (off or 0.1 to 1.0); LARP_SHARPENING not sent.',
+      'Anisotropic filtering 32 is not one the Runtime takes (auto, 4, 8 or 16); LARP_ANISOTROPY not sent.',
+      'Sampler mip bias -5.0 is not one the Runtime takes (auto, off, -0.5, -1.0 or -1.5); LARP_SAMPLER_MIP_BIAS not sent.',
+      'Texture detail 3 is not one the Runtime takes (full, 0, 1 or 2); LARP_TEXTURE_DETAIL not sent.',
+      'DLSS preset Z is not one the Runtime takes (auto, E, F, J, K, L or M); LARP_DLSS_PRESET not sent.',
+      'VRAM alias sharing 2 is not one the Runtime takes (auto, 1 or 0); LARP_ALIAS_SHARE not sent.',
+      'Pipeline cache cap 128 GiB: the Runtime takes 1 to 64 GiB, held to 64.',
+      'Pipeline cache cap 1.5 is not a whole number; LARP_PIPELINE_CACHE_CAP_GB not sent.',
+      'DirectStorage cache 64 is not one the Runtime takes (auto, 2, 4, 8 or 16); LARP_DSTORAGE_CACHE_GB not sent.',
+      'CPU core placement turbo is not one the Runtime takes (fast, fast-shared, title or free); LARP_CORES not sent.',
+      'Stall timeout -5 is not a whole number from 0 to 300; LARP_STALL_S not sent.',
+      "LARP_OVERLAY_KEYS is already set on this PC, so the Runtime uses that value; the Deck's choice (rctrl+f,rctrl+g) is not sent.",
+      'Overlay hotkeys "shift+f12,rshift+f11" refused (Name the side of the modifier (rshift, lshift, rctrl, lctrl, ralt, lalt).); LARP_OVERLAY_KEYS not sent.',
+      'Overlay hotkeys "rctrl+\tf,rctrl+g" refused (Overlay hotkeys cannot contain tabs or control characters.); LARP_OVERLAY_KEYS not sent.',
+      'Overlay hotkeys cannot contain tabs or control characters.',
+      'Enter two keys split by a comma (toggle,cycle), for example rshift+f12,rshift+f11.',
+      'Enter two keys split by a comma (for example rshift+f12,rshift+f11).',
+      'Name the side of the modifier (rshift, lshift, rctrl, lctrl, ralt, lalt).',
+      'The toggle key and cycle key cannot be the same.',
+      '"super" is not a valid modifier.',
+      '"f25" is not a recognised key.',
+      'F10 is reserved for NoHitch (F1, F9, F10).',
+    ];
+    for (const msg of phase1WarningsAndErrors) {
+      expect(translateBackendMessage('en', msg)).toBe(msg);
+      for (const meta of SUPPORTED_LOCALES) {
+        if (meta.code === 'en') continue;
+        const localized = translateBackendMessage(meta.code, msg);
+        expect(localized, `${meta.code} backend translation missing for: ${msg}`).not.toBe(msg);
+      }
+      const ar = translateBackendMessage('ar', msg);
+      expect(ar, `ar translation missing Arabic text for: ${msg}`).toMatch(/[\u0600-\u06FF]/);
+    }
   });
 
   it('actually translates matched backend templates when a non-English dictionary provides them', () => {

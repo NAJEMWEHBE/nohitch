@@ -264,6 +264,12 @@ describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', (
     expect(arDict['shaders.heroInterfacesLabel']).toBe('واجهات غير محوّلة');
     expect(arDict['shaders.searchPlaceholder']).toBe('ابحث ببصمة المظلّل…');
     expect(arDict['quickGuide.fixes.heading']).not.toContain('WINDOWS');
+    // PR #91 Arabic wording polish regressions.
+    expect(arDict['settings.item.nvidia-reflex.name']).toContain('تقليل زمن الاستجابة');
+    expect(arDict['settings.item.dstorage-cache.name']).toContain('فك ضغط');
+    expect(arDict['settings.item.dstorage-cache.name']).not.toContain('فك التشفير');
+    expect(arDict['settings.item.exp-lockfree-views.name']).not.toContain('مناظر');
+    expect(arDict['settings.item.upscaler-sharpening.impact']).not.toContain('مباشرةً');
   });
 
   it('autoDetect and profile descriptions leak zero raw English values or ASCII list commas into non-en locales', () => {

@@ -77,7 +77,10 @@ const MAX_STALL_SECONDS: f64 = 300.0;
 /// Every Runtime variable the Deck decides. Each launch either sets it or removes it
 /// from the child's environment, so a value left in the Deck's own environment never
 /// reaches the Runtime by accident (DRED is on for any value at all, even `0`).
-pub const DECK_RUNTIME_VARS: [&str; 30] = [
+/// `LARP_RESOLUTION` is intentionally excluded: on Auto, a user-set `LARP_RESOLUTION`
+/// passes through untouched (and suppresses `LARP_RESOLUTION_MAX`), while an explicit
+/// Deck resolution sets `LARP_RESOLUTION` directly.
+pub const DECK_RUNTIME_VARS: [&str; 29] = [
     "LARP_PIPELINE_WORKERS",
     "LARP_FRAME_RATE",
     "LARP_UPSCALER",
@@ -89,7 +92,6 @@ pub const DECK_RUNTIME_VARS: [&str; 30] = [
     "LARP_PREWARM_MODE",
     "LARP_COMMIT_RESERVE_GB",
     "LARP_BORDERLESS",
-    "LARP_RESOLUTION",
     "LARP_EDGE_DPI_AWARE",
     "LARP_EDGE_SCALING",
     "LARP_REFLEX",
@@ -194,7 +196,7 @@ pub struct LaunchSettings {
     /// DirectStorage decode cache cap: `auto`, `2`, `4`, `8`, or `16` (`LARP_DSTORAGE_CACHE_GB`).
     #[serde(default)]
     pub dstorage_cache_gb: Option<String>,
-    /// Thread CPU core placement: `fast`, `split`, `fast-shared`, `title`, or `free` (`LARP_CORES`).
+    /// Thread CPU core placement: `fast`, `fast-shared`, `title`, or `free` (`LARP_CORES`; legacy `split` maps to `fast`).
     #[serde(default)]
     pub cores: Option<String>,
     /// Experimental async submit worker (`LARP_ASYNC_SUBMIT=1`).
@@ -655,11 +657,12 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
 
     match s.cores.as_deref() {
         None => {}
-        Some(v @ ("fast" | "split" | "fast-shared" | "title" | "free")) => {
+        Some("fast" | "split") => put(&mut set, "LARP_CORES", "fast".to_string()),
+        Some(v @ ("fast-shared" | "title" | "free")) => {
             put(&mut set, "LARP_CORES", v.to_string());
         }
         Some(other) => warnings.push(format!(
-            "CPU core placement {other} is not one the Runtime takes (fast, split, fast-shared, title or free); LARP_CORES not sent."
+            "CPU core placement {other} is not one the Runtime takes (fast, fast-shared, title or free); LARP_CORES not sent."
         )),
     }
 
@@ -697,13 +700,15 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
 }
 
 fn canonical_overlay_key(name: &str) -> Option<String> {
-    if let Some(rest) = name.strip_prefix('f') {
-        if let Ok(n) = rest.parse::<u8>() {
-            if (1..=24).contains(&n) {
-                return Some(format!("f{n}"));
-            }
+    if name.len() >= 2 && name.starts_with('f') {
+        let rest = &name[1..];
+        if rest.bytes().all(|b| b.is_ascii_digit()) {
+            return rest
+                .parse::<u8>()
+                .ok()
+                .filter(|n| (1..=24).contains(n))
+                .map(|n| format!("f{n}"));
         }
-        return None;
     }
     if let Some(rest) = name.strip_prefix("numpad") {
         if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
@@ -735,7 +740,7 @@ fn parse_overlay_chord(text: &str) -> Result<String, String> {
         .trim()
         .to_ascii_lowercase()
         .chars()
-        .filter(|c| !matches!(c, ' ' | '\t' | '-' | '_'))
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
         .collect();
     if cleaned.is_empty() {
         return Err("Enter two keys split by a comma (for example rshift+f12,rshift+f11).".to_string());
@@ -775,7 +780,12 @@ fn parse_overlay_chord(text: &str) -> Result<String, String> {
 
 /// Validates a custom `LARP_OVERLAY_KEYS` string (`<toggle>,<cycle>`).
 /// Empty or spaces-only is valid (means Runtime default `rshift+f12,rshift+f11`).
+/// Control characters (including tabs and newlines) are rejected so pasted tabs never
+/// fail silently in the Runtime's chord parser.
 pub fn validate_overlay_keys(value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err("Overlay hotkeys cannot contain tabs or control characters.".to_string());
+    }
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(());
@@ -800,13 +810,15 @@ pub fn overlay_keys_env(
     user_value: impl Fn(&'static str) -> Option<OsString>,
 ) -> OverlayEnv {
     let mut out = OverlayEnv::default();
-    let trimmed = overlay_keys.map(str::trim).unwrap_or("");
-    if trimmed.is_empty() {
+    let raw = overlay_keys.unwrap_or("");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() && !raw.chars().any(|c| c.is_control()) {
         return out;
     }
-    if let Err(err) = validate_overlay_keys(trimmed) {
+    let shown = if trimmed.is_empty() { raw } else { trimmed };
+    if let Err(err) = validate_overlay_keys(raw) {
         out.warnings.push(format!(
-            "Overlay hotkeys \"{trimmed}\" refused ({err}); LARP_OVERLAY_KEYS not sent."
+            "Overlay hotkeys \"{shown}\" refused ({err}); LARP_OVERLAY_KEYS not sent."
         ));
         return out;
     }
@@ -907,6 +919,24 @@ pub fn output_size_for(display: Option<(u32, u32)>, user_value: Option<OsString>
         .iter()
         .find(|&&(w, h)| w <= dw && h <= dh)
         .map(|&(w, h)| format!("{w}x{h}"))
+}
+
+/// Plans the automatic `LARP_RESOLUTION_MAX` display cap. Returns `None` when the Deck
+/// sent an explicit `LARP_RESOLUTION` or when the user already set `LARP_RESOLUTION` or
+/// `LARP_RESOLUTION_MAX` in their PC environment.
+pub fn plan_resolution_cap(
+    explicit_resolution: bool,
+    display: Option<(u32, u32)>,
+    user_resolution: Option<OsString>,
+    user_resolution_max: Option<OsString>,
+) -> Option<String> {
+    if explicit_resolution {
+        return None;
+    }
+    let user_size = user_resolution
+        .filter(|v| !v.is_empty())
+        .or_else(|| user_resolution_max.filter(|v| !v.is_empty()));
+    output_size_for(display, user_size)
 }
 
 /// Seeds or updates `<state_dir>/bindings.ini` from `<runtime_dir>/bindings.ini`
@@ -1137,10 +1167,13 @@ pub fn build_launch_plan(
         env.push(("LARP_MNK_BINDINGS".to_string(), layout.to_string_lossy().into_owned()));
     }
     let explicit_resolution = env.iter().any(|(k, _)| k == "LARP_RESOLUTION");
-    if !explicit_resolution {
-        if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
-            env.push(("LARP_RESOLUTION_MAX".to_string(), size));
-        }
+    if let Some(size) = plan_resolution_cap(
+        explicit_resolution,
+        crate::dxgi_probe::primary_display_size(),
+        std::env::var_os("LARP_RESOLUTION"),
+        std::env::var_os("LARP_RESOLUTION_MAX"),
+    ) {
+        env.push(("LARP_RESOLUTION_MAX".to_string(), size));
     }
     // The vendors' runtimes for upscaling and frame generation (ADR 0006).
     let user_fsr = std::env::var_os("LARP_FSR_PATH");
@@ -2557,7 +2590,7 @@ mod tests {
             "aliasShare": "1",
             "pipelineCacheCapGb": 32,
             "dstorageCacheGb": "8",
-            "cores": "split",
+            "cores": "fast-shared",
             "asyncSubmit": true,
             "bindCache": true,
             "lockfreeViews": true,
@@ -2586,7 +2619,7 @@ mod tests {
             ("LARP_ALIAS_SHARE", "1"),
             ("LARP_PIPELINE_CACHE_CAP_GB", "32"),
             ("LARP_DSTORAGE_CACHE_GB", "8"),
-            ("LARP_CORES", "split"),
+            ("LARP_CORES", "fast-shared"),
             ("LARP_ASYNC_SUBMIT", "1"),
             ("LARP_BIND_CACHE", "1"),
             ("LARP_LOCKFREE_VIEWS", "1"),
@@ -2638,6 +2671,113 @@ mod tests {
         let sideless = overlay_keys_env(Some("shift+f12,rshift+f11"), |_| None);
         assert!(sideless.set.is_empty());
         assert_eq!(sideless.warnings.len(), 1);
+
+        // Legacy "split" CPU core placement falls back cleanly to "fast" with zero warnings.
+        let legacy_split = settings_env(&LaunchSettings {
+            telemetry: true,
+            cores: Some("split".into()),
+            ..Default::default()
+        });
+        assert!(legacy_split.warnings.is_empty(), "{:?}", legacy_split.warnings);
+        assert!(legacy_split.set.contains(&("LARP_CORES".into(), "fast".into())));
+    }
+
+    #[test]
+    fn overlay_keys_match_the_cases_shared_with_the_ui() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/launch-env-cases.json")).unwrap();
+        let cases = fixture["overlayKeysCases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for c in cases {
+            let name = c["name"].as_str().unwrap();
+            let raw = c["overlayKeys"].as_str().unwrap();
+            let valid = c["valid"].as_bool().unwrap();
+            let user_set = c["userSet"].as_str().map(OsString::from);
+            assert_eq!(
+                validate_overlay_keys(raw).is_ok(),
+                valid,
+                "{name}: validate_overlay_keys({raw:?}) -> {:?}",
+                validate_overlay_keys(raw)
+            );
+            let out = overlay_keys_env(Some(raw), |k| {
+                if k == "LARP_OVERLAY_KEYS" {
+                    user_set.clone()
+                } else {
+                    None
+                }
+            });
+            let want_env: Vec<(String, String)> = serde_json::from_value(c["env"].clone()).unwrap();
+            assert_eq!(out.set, want_env, "{name}");
+            let want_warnings: Vec<String> = serde_json::from_value(c["warnings"].clone()).unwrap();
+            assert_eq!(out.warnings.len(), want_warnings.len(), "{name}: {:?}", out.warnings);
+            for w in &want_warnings {
+                let hits = out.warnings.iter().filter(|x| x.contains(w.as_str())).count();
+                assert_eq!(hits, 1, "{name}: {w} in {:?}", out.warnings);
+            }
+        }
+    }
+
+    #[test]
+    fn auto_resolution_preserves_user_env_and_caps_when_unset() {
+        let state = temp_dir("auto-res");
+        let runtime = system32("where.exe");
+        let title = system32("hostname.exe");
+
+        // Deck resolution Auto (both None and Some("auto")) must NEVER put LARP_RESOLUTION into env_remove.
+        for auto_res in [None, Some("auto".to_string())] {
+            let s = LaunchSettings { telemetry: true, resolution: auto_res.clone(), ..Default::default() };
+            let plan = build_launch_plan(&runtime, &title, &s, &state).unwrap();
+            assert!(
+                !plan.env_remove.iter().any(|k| k == "LARP_RESOLUTION"),
+                "Auto resolution ({auto_res:?}) must not remove user LARP_RESOLUTION: {:?}",
+                plan.env_remove
+            );
+
+            // Real child env check: inherited PC LARP_RESOLUTION=1920x1080 survives apply_env on Auto.
+            let mut cmd = Command::new(system32("cmd.exe"));
+            cmd.args(["/d", "/c", "set", "LARP_"]);
+            cmd.env("LARP_RESOLUTION", "1920x1080");
+            apply_env(&mut cmd, &plan);
+            let out = String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned();
+            assert!(
+                out.lines().any(|l| l.trim() == "LARP_RESOLUTION=1920x1080"),
+                "Auto resolution ({auto_res:?}) deleted user's inherited LARP_RESOLUTION: {out}"
+            );
+        }
+
+        // When PC env has LARP_RESOLUTION=1920x1080 and Deck is Auto -> LARP_RESOLUTION_MAX is NOT set.
+        assert_eq!(
+            plan_resolution_cap(false, Some((2560, 1440)), Some(OsString::from("1920x1080")), None),
+            None
+        );
+        // When PC env has NO LARP_RESOLUTION and Deck is Auto -> LARP_RESOLUTION_MAX IS set to display fit.
+        assert_eq!(
+            plan_resolution_cap(false, Some((2560, 1440)), None, None).as_deref(),
+            Some("2560x1440")
+        );
+        // When Deck picked an explicit resolution -> LARP_RESOLUTION overrides inherited PC env and skips LARP_RESOLUTION_MAX.
+        assert_eq!(
+            plan_resolution_cap(true, Some((2560, 1440)), None, None),
+            None
+        );
+        let explicit = build_launch_plan(
+            &runtime,
+            &title,
+            &LaunchSettings { telemetry: true, resolution: Some("2560x1440".into()), ..Default::default() },
+            &state,
+        )
+        .unwrap();
+        assert!(explicit.env.contains(&("LARP_RESOLUTION".into(), "2560x1440".into())));
+        assert!(explicit.env.iter().all(|(k, _)| k != "LARP_RESOLUTION_MAX"));
+        let mut cmd = Command::new(system32("cmd.exe"));
+        cmd.args(["/d", "/c", "set", "LARP_"]);
+        cmd.env("LARP_RESOLUTION", "1920x1080");
+        apply_env(&mut cmd, &explicit);
+        let out = String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned();
+        assert!(
+            out.lines().any(|l| l.trim() == "LARP_RESOLUTION=2560x1440"),
+            "Explicit Deck resolution must override inherited LARP_RESOLUTION: {out}"
+        );
     }
 
     #[test]

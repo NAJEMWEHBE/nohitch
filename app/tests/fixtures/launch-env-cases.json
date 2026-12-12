@@ -24,7 +24,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -108,7 +107,6 @@
       ],
       "unset": [
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -172,7 +170,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -226,7 +223,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -279,7 +275,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -332,7 +327,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -380,7 +374,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -429,7 +422,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -481,7 +473,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -543,7 +534,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -599,7 +589,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -649,7 +638,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -700,7 +688,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -751,7 +738,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -806,7 +792,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -858,7 +843,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -908,7 +892,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -957,7 +940,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1009,7 +991,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1064,7 +1045,6 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1117,7 +1097,6 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1170,7 +1149,6 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1216,7 +1194,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1267,7 +1244,6 @@
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1318,7 +1294,6 @@
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1366,7 +1341,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1422,7 +1396,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1479,7 +1452,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1538,7 +1510,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1651,7 +1622,6 @@
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1731,7 +1701,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_PIPELINE_CACHE_CAP_GB",
@@ -1788,7 +1757,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_ANISOTROPY",
@@ -1812,7 +1780,7 @@
         "telemetry": true,
         "pipelineCacheCapGb": 32,
         "dstorageCacheGb": "8",
-        "cores": "split",
+        "cores": "fast-shared",
         "asyncSubmit": true,
         "bindCache": true,
         "lockfreeViews": true,
@@ -1835,7 +1803,7 @@
         ],
         [
           "LARP_CORES",
-          "split"
+          "fast-shared"
         ],
         [
           "LARP_ASYNC_SUBMIT",
@@ -1875,7 +1843,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1942,7 +1909,6 @@
         "LARP_PREWARM_MODE",
         "LARP_COMMIT_RESERVE_GB",
         "LARP_BORDERLESS",
-        "LARP_RESOLUTION",
         "LARP_EDGE_DPI_AWARE",
         "LARP_EDGE_SCALING",
         "LARP_REFLEX",
@@ -1960,6 +1926,214 @@
         "LARP_FRAME_TIMELINE",
         "LARP_PERF_OVERLAY",
         "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "legacy split CPU core placement falls back cleanly to fast with no warning",
+      "settings": {
+        "telemetry": true,
+        "cores": "split"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_CORES",
+          "fast"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    }
+  ],
+  "overlayKeysCases": [
+    {
+      "name": "empty string uses Runtime defaults",
+      "overlayKeys": "",
+      "userSet": null,
+      "valid": true,
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "spaces-only string uses Runtime defaults",
+      "overlayKeys": "   ",
+      "userSet": null,
+      "valid": true,
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "single-letter f and g with modifier (rctrl+f,rctrl+g) are accepted identically in TS and Rust",
+      "overlayKeys": "rctrl+f,rctrl+g",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "rctrl+f,rctrl+g"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "bare single-letter keys (f,g) are accepted",
+      "overlayKeys": "f,g",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "f,g"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "standard F-key chords (rshift+f12,rshift+f11) are accepted",
+      "overlayKeys": "rshift+f12,rshift+f11",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "rshift+f12,rshift+f11"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "named key and numpad key (rctrl+home,numpad0) are accepted",
+      "overlayKeys": "rctrl+home,numpad0",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "rctrl+home,numpad0"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "tab inside chord is rejected in both TS and Rust",
+      "overlayKeys": "rctrl+\tf,rctrl+g",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "tabs or control characters"
+      ]
+    },
+    {
+      "name": "tab after comma is rejected in both TS and Rust",
+      "overlayKeys": "rshift+f12,\trshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "tabs or control characters"
+      ]
+    },
+    {
+      "name": "newline control character is rejected in both TS and Rust",
+      "overlayKeys": "rshift+f12,rshift+f11\n",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "tabs or control characters"
+      ]
+    },
+    {
+      "name": "reserved NoHitch hotkey F10 is rejected",
+      "overlayKeys": "rshift+f10,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "reserved for NoHitch"
+      ]
+    },
+    {
+      "name": "sideless modifier is rejected",
+      "overlayKeys": "shift+f12,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "Name the side of the modifier"
+      ]
+    },
+    {
+      "name": "duplicate toggle and cycle chords are rejected",
+      "overlayKeys": "rshift+f12,right_shift+f12",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "cannot be the same"
+      ]
+    },
+    {
+      "name": "out-of-range F25 key is rejected",
+      "overlayKeys": "rshift+f25,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "not a recognised key"
+      ]
+    },
+    {
+      "name": "single chord without comma is rejected",
+      "overlayKeys": "rshift+f12",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "two keys split by a comma"
+      ]
+    },
+    {
+      "name": "user PC env LARP_OVERLAY_KEYS wins over valid Deck choice",
+      "overlayKeys": "rctrl+f,rctrl+g",
+      "userSet": "f5,f6",
+      "valid": true,
+      "env": [],
+      "warnings": [
+        "already set on this PC"
       ]
     }
   ]

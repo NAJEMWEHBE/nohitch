@@ -136,7 +136,7 @@ const TEXTURE_DETAIL_WORD_KEYS: Record<string, TranslationKey> = {
 
 const CORES_WORD_KEYS: Record<string, TranslationKey> = {
   Fast: 'settings.item.cpu-cores.opt.fast',
-  Split: 'settings.item.cpu-cores.opt.split',
+  Split: 'settings.item.cpu-cores.opt.fast',
   'Fast Shared': 'settings.item.cpu-cores.opt.fastShared',
   Title: 'settings.item.cpu-cores.opt.title',
   Free: 'settings.item.cpu-cores.opt.free',

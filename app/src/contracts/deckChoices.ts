@@ -196,6 +196,11 @@ export function restoreDeckChoices(raw: unknown): DeckChoices | null {
   if (isObject(raw.overrides)) {
     for (const [k, v] of Object.entries(raw.overrides)) {
       if (!KEPT_OVERRIDE_IDS.has(k) || typeof v !== 'string' || v.length > 80) continue;
+      // Legacy duplicate CPU core placement 'Split' maps cleanly to 'Fast' (identical in Runtime placement.rs).
+      if (k === 'cpu-cores' && (v === 'Split' || v === 'split')) {
+        overrides[k] = 'Fast';
+        continue;
+      }
       // A setting sent at launch keeps only a value the launch can send.
       if (Object.hasOwn(WIRED_OVERRIDE_VALUES, k) && !WIRED_OVERRIDE_VALUES[k].includes(v)) continue;
       overrides[k] = v;

@@ -9,7 +9,9 @@ import {
   buildRuntimeLaunchRequest,
   listUnwiredCatalogIds,
   listUnwiredProfileFields,
+  planOverlayKeysEnv,
   planRuntimeEnv,
+  validateOverlayKeys,
   type RuntimeLaunchSettings,
 } from '../src/contracts/launch';
 import { launchRuntime } from '../src/services/tauriBridge';
@@ -29,11 +31,32 @@ describe('launch settings -> Runtime environment (shared cases with the Rust lau
     });
   }
 
-  it('owns exactly the Runtime variables it can set: each one is either sent or removed', () => {
+  it('owns exactly the Runtime variables it can set: each one is either sent or removed (except user-inheritable LARP_RESOLUTION)', () => {
+    expect(DECK_RUNTIME_VARS).not.toContain('LARP_RESOLUTION');
     for (const c of cases.cases) {
       const plan = planRuntimeEnv(c.settings as RuntimeLaunchSettings);
-      const larpSet = plan.set.map(([k]) => k).filter((k) => k.startsWith('LARP_'));
+      expect(plan.unset, c.name).not.toContain('LARP_RESOLUTION');
+      const larpSet = plan.set
+        .map(([k]) => k)
+        .filter((k) => k.startsWith('LARP_') && k !== 'LARP_RESOLUTION');
       expect([...larpSet, ...plan.unset].sort()).toEqual([...DECK_RUNTIME_VARS].sort());
+    }
+  });
+
+  describe('overlay hotkeys (shared cases with the Rust launcher)', () => {
+    for (const c of cases.overlayKeysCases) {
+      it(c.name, () => {
+        const err = validateOverlayKeys(c.overlayKeys);
+        expect(err === null, `validateOverlayKeys(${JSON.stringify(c.overlayKeys)}) -> ${err}`).toBe(c.valid);
+        const plan = planOverlayKeysEnv(c.overlayKeys, (name) =>
+          name === 'LARP_OVERLAY_KEYS' && c.userSet !== null ? c.userSet : undefined
+        );
+        expect(plan.set).toEqual(c.env);
+        expect(plan.warnings).toHaveLength(c.warnings.length);
+        for (const w of c.warnings) {
+          expect(plan.warnings.filter((x) => x.includes(w)), `${w} in ${plan.warnings.join(' | ')}`).toHaveLength(1);
+        }
+      });
     }
   });
 

@@ -399,7 +399,10 @@ export function ProfilesPanel({
   const shaderPrewarm = overrides['shader-prewarm'] ?? PREWARM_MODE_DEFAULT;
   const cacheCap = overrides['cache-cap'] ?? CACHE_CAP_DEFAULT;
   const dstorageCache = overrides['dstorage-cache'] ?? DSTORAGE_CACHE_DEFAULT;
-  const cpuCores = overrides['cpu-cores'] ?? CPU_CORES_DEFAULT;
+  const cpuCores =
+    overrides['cpu-cores'] === 'Split' || overrides['cpu-cores'] === 'split'
+      ? CPU_CORES_DEFAULT
+      : (overrides['cpu-cores'] ?? CPU_CORES_DEFAULT);
   const expAsyncSubmit = (overrides['exp-async-submit'] ?? TOGGLE_OFF_DEFAULT) === 'On';
   const expBindCache = (overrides['exp-bind-cache'] ?? TOGGLE_OFF_DEFAULT) === 'On';
   const expLockfreeViews = (overrides['exp-lockfree-views'] ?? TOGGLE_OFF_DEFAULT) === 'On';
@@ -594,7 +597,7 @@ export function ProfilesPanel({
 
               <SettingRowShell
                 title={t('profiles.targetFpsLabel', { fps: activeProfile.targetFps })}
-                description={t('settings.tabDesc.display')}
+                description={t('settings.item.target-fps.impact')}
                 timing="next-launch"
                 origin={originForAutoSetting('target-fps')}
                 wiringText={t('settings.wired.targetFpsVar')}
@@ -675,7 +678,7 @@ export function ProfilesPanel({
               <SettingRowShell
                 title={t('profiles.upscalerModeLabel')}
                 description={t('settings.item.upscaler-quality.impact')}
-                timing="frame-reset"
+                timing="next-launch"
                 origin={originForAutoSetting('upscaler')}
                 wiringText={t('settings.wired.upscalerVar')}
               >
@@ -698,7 +701,7 @@ export function ProfilesPanel({
               <SettingRowShell
                 title={t('settings.item.upscaler-quality.name')}
                 description={t('settings.item.upscaler-quality.impact')}
-                timing="frame-reset"
+                timing="next-launch"
                 origin={originForAutoSetting('upscaler-quality')}
                 wiringText={t('settings.wired.upscaler-quality')}
               >
@@ -719,7 +722,7 @@ export function ProfilesPanel({
               <SettingRowShell
                 title={t('settings.item.fg-mode.name')}
                 description={t('settings.item.fg-mode.impact')}
-                timing="frame-reset"
+                timing="next-launch"
                 origin={
                   originForAutoSetting('frame-generation') === 'custom' || fgMultiplier !== FG_MULTIPLIER_DEFAULT
                     ? 'custom'
@@ -799,7 +802,7 @@ export function ProfilesPanel({
               <SettingRowShell
                 title={t('settings.item.upscaler-sharpening.name')}
                 description={t('settings.item.upscaler-sharpening.impact')}
-                timing="live"
+                timing="next-launch"
                 origin={originForDefault(sharpening, SHARPENING_DEFAULT)}
                 wiringText={t('settings.wired.genericVar', { varName: 'LARP_SHARPENING' })}
               >
@@ -1008,7 +1011,7 @@ export function ProfilesPanel({
                     </button>
                   </div>
                   {overlayKeysError && (
-                    <div style={{ fontSize: 12, color: 'var(--kd-kerosene)' }}>{overlayKeysError}</div>
+                    <div style={{ fontSize: 12, color: 'var(--kd-kerosene)' }}>{tBackend(overlayKeysError)}</div>
                   )}
                 </div>
               </SettingRowShell>
@@ -1054,7 +1057,7 @@ export function ProfilesPanel({
 
               <SettingRowShell
                 title={t('profiles.compileWorkersLabel', { count: activeProfile.compileWorkersCap })}
-                description={t('settings.tabDesc.performance')}
+                description={t('settings.item.compile-workers.impact')}
                 timing="next-launch"
                 origin={originForAutoSetting('compile-workers')}
                 wiringText={t('settings.wired.compileWorkersVar')}
@@ -1078,7 +1081,7 @@ export function ProfilesPanel({
 
               <SettingRowShell
                 title={t('profiles.commitReserveLabel', { gb: activeProfile.commitReserveGb })}
-                description={t('settings.tabDesc.performance')}
+                description={t('settings.item.commit-reserve.impact')}
                 timing="next-launch"
                 origin={originForAutoSetting('commit-reserve')}
                 wiringText={t('settings.wired.commitReserveVar')}
@@ -1102,7 +1105,7 @@ export function ProfilesPanel({
 
               <SettingRowShell
                 title={t('profiles.subrenderWorkersLabel', { count: activeProfile.subrenderWorkers })}
-                description={t('settings.tabDesc.performance')}
+                description={t('settings.item.subrender-workers.impact')}
                 timing="next-launch"
                 origin={originForAutoSetting('subrender-workers')}
                 wiringText={t('settings.wired.subrenderWorkersVar')}
@@ -1183,7 +1186,6 @@ export function ProfilesPanel({
                       onChange={(e) => setOverride('cpu-cores', e.target.value, CPU_CORES_DEFAULT)}
                     >
                       <option value="Fast">{t('settings.item.cpu-cores.opt.fast')}</option>
-                      <option value="Split">{t('settings.item.cpu-cores.opt.split')}</option>
                       <option value="Fast Shared">{t('settings.item.cpu-cores.opt.fastShared')}</option>
                       <option value="Title">{t('settings.item.cpu-cores.opt.title')}</option>
                       <option value="Free">{t('settings.item.cpu-cores.opt.free')}</option>

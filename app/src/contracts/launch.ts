@@ -14,7 +14,12 @@ import type { TuningProfile } from './telemetry';
  * really decides); both are checked against `tests/fixtures/launch-env-cases.json`.
  */
 
-/** Every Runtime variable the Deck decides: sent, or removed from the child's environment. */
+/**
+ * Every Runtime variable the Deck decides: sent, or removed from the child's environment.
+ * `LARP_RESOLUTION` is intentionally excluded: on Auto, a user-set `LARP_RESOLUTION`
+ * passes through untouched (and suppresses `LARP_RESOLUTION_MAX`), while an explicit
+ * Deck resolution sets `LARP_RESOLUTION` directly.
+ */
 export const DECK_RUNTIME_VARS = [
   'LARP_PIPELINE_WORKERS',
   'LARP_FRAME_RATE',
@@ -27,7 +32,6 @@ export const DECK_RUNTIME_VARS = [
   'LARP_PREWARM_MODE',
   'LARP_COMMIT_RESERVE_GB',
   'LARP_BORDERLESS',
-  'LARP_RESOLUTION',
   'LARP_EDGE_DPI_AWARE',
   'LARP_EDGE_SCALING',
   'LARP_REFLEX',
@@ -301,7 +305,6 @@ const DSTORAGE_CACHE_TOKENS: Record<string, string> = {
 export const CPU_CORES_DEFAULT = 'Fast';
 const CPU_CORES_TOKENS: Record<string, string> = {
   Fast: 'fast',
-  Split: 'split',
   'Fast Shared': 'fast-shared',
   Title: 'title',
   Free: 'free',
@@ -391,7 +394,7 @@ export interface RuntimeLaunchSettings {
   pipelineCacheCapGb?: number;
   /** Performance: `auto`, `2`, `4`, `8`, or `16` (`LARP_DSTORAGE_CACHE_GB`). */
   dstorageCacheGb?: string;
-  /** Performance advanced: `fast`, `split`, `fast-shared`, `title`, or `free` (`LARP_CORES`). */
+  /** Performance advanced: `fast`, `fast-shared`, `title`, or `free` (`LARP_CORES`; legacy `split` maps to `fast`). */
   cores?: string;
   /** Experimental CPU booster: `LARP_ASYNC_SUBMIT=1`. */
   asyncSubmit?: boolean;
@@ -522,7 +525,8 @@ export function launchSettingsFor(
     settings.dstorageCacheGb = mapToken(DSTORAGE_CACHE_TOKENS, overrides['dstorage-cache']);
   }
   if (Object.hasOwn(overrides, 'cpu-cores')) {
-    settings.cores = mapToken(CPU_CORES_TOKENS, overrides['cpu-cores']);
+    const raw = overrides['cpu-cores'];
+    settings.cores = raw === 'Split' || raw === 'split' ? 'fast' : mapToken(CPU_CORES_TOKENS, raw);
   }
   if (overrides['exp-async-submit'] === 'On') settings.asyncSubmit = true;
   if (overrides['exp-bind-cache'] === 'On') settings.bindCache = true;
@@ -578,7 +582,7 @@ const VALID_ANISOTROPY = new Set(['4', '8', '16']);
 const VALID_MIP_BIAS = new Set(['off', '-0.5', '-1.0', '-1.5']);
 const VALID_DLSS_PRESETS = new Set(['E', 'F', 'J', 'K', 'L', 'M']);
 const VALID_DSTORAGE_CACHE = new Set(['2', '4', '8', '16']);
-const VALID_CORES = new Set(['fast', 'split', 'fast-shared', 'title', 'free']);
+const VALID_CORES = new Set(['fast', 'fast-shared', 'title', 'free']);
 const VALID_FG_MULTIPLIERS = new Set(['2x', '3x', '4x']);
 
 const PRESENT_MODES_WITHOUT_KNOB = new Set(['vsync', 'tearing_vrr', 'mailbox', 'immediate', 'unknown']);
@@ -864,11 +868,13 @@ export function planRuntimeEnv(s: RuntimeLaunchSettings): RuntimeEnvPlan {
   }
 
   if (s.cores !== undefined) {
-    if (VALID_CORES.has(s.cores)) {
+    if (s.cores === 'split') {
+      set.push(['LARP_CORES', 'fast']);
+    } else if (VALID_CORES.has(s.cores)) {
       set.push(['LARP_CORES', s.cores]);
     } else {
       warnings.push(
-        `CPU core placement ${s.cores} is not one the Runtime takes (fast, split, fast-shared, title or free); LARP_CORES not sent.`
+        `CPU core placement ${s.cores} is not one the Runtime takes (fast, fast-shared, title or free); LARP_CORES not sent.`
       );
     }
   }
@@ -945,7 +951,7 @@ function canonicalOverlayKey(name: string): string | null {
 }
 
 function parseOverlayChord(text: string): { ok: true; canonical: string; key: string } | { ok: false; error: string } {
-  const cleaned = text.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  const cleaned = text.trim().toLowerCase().replace(/[ _-]+/g, '');
   if (!cleaned) return { ok: false, error: 'Enter two keys split by a comma (for example rshift+f12,rshift+f11).' };
   const plus = cleaned.lastIndexOf('+');
   let mod = '';
@@ -971,12 +977,19 @@ function parseOverlayChord(text: string): { ok: true; canonical: string; key: st
   return { ok: true, canonical: mod ? `${mod}+${key}` : key, key };
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
 /**
  * Validates a custom `LARP_OVERLAY_KEYS` string (`<toggle>,<cycle>`).
- * Empty string is valid (means Runtime default `rshift+f12,rshift+f11`).
+ * Empty or spaces-only string is valid (means Runtime default `rshift+f12,rshift+f11`).
+ * Control characters (including tabs and newlines) are rejected so pasted tabs never
+ * fail silently in the Runtime's chord parser.
  * Returns null when valid, otherwise a plain-English error.
  */
 export function validateOverlayKeys(value: string): string | null {
+  if (CONTROL_CHAR_RE.test(value)) {
+    return 'Overlay hotkeys cannot contain tabs or control characters.';
+  }
   const trimmed = value.trim();
   if (!trimmed) return null;
   const parts = trimmed.split(',');
@@ -1001,11 +1014,13 @@ export function planOverlayKeysEnv(
   overlayKeys: string | undefined,
   userValue: (name: string) => string | undefined = () => undefined
 ): { set: Array<[string, string]>; warnings: string[] } {
-  const trimmed = overlayKeys?.trim() ?? '';
-  if (!trimmed) return { set: [], warnings: [] };
-  const err = validateOverlayKeys(trimmed);
+  const raw = overlayKeys ?? '';
+  const trimmed = raw.trim();
+  if (!trimmed && !CONTROL_CHAR_RE.test(raw)) return { set: [], warnings: [] };
+  const shown = trimmed || raw;
+  const err = validateOverlayKeys(raw);
   if (err) {
-    return { set: [], warnings: [`Overlay hotkeys "${trimmed}" refused (${err}); LARP_OVERLAY_KEYS not sent.`] };
+    return { set: [], warnings: [`Overlay hotkeys "${shown}" refused (${err}); LARP_OVERLAY_KEYS not sent.`] };
   }
   const own = userValue('LARP_OVERLAY_KEYS');
   if (own !== undefined && own.trim() !== '') {
