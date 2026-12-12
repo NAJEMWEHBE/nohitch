@@ -1366,7 +1366,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     let mut drop_now = None;
     {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::descriptor::lockrank::lock(
+            &RETIRED,
+            crate::descriptor::lockrank::RETIRED,
+            "RETIRED",
+        );
         if stamp <= lifetime_finished() {
             drop_now = Some(object);
         } else {
@@ -1384,7 +1388,11 @@ fn bury_finished() {
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::descriptor::lockrank::lock(
+            &RETIRED,
+            crate::descriptor::lockrank::RETIRED,
+            "RETIRED",
+        );
         if retired.is_empty() {
             return;
         }
@@ -14576,6 +14584,12 @@ impl Meter {
                         heap_unwatched_asked,
                     )
                 );
+            }
+            if crate::frametime::enabled()
+                && crate::descriptor::lockfree_views()
+                && let Some(line) = crate::descriptor::lockfree_stats_line(frames)
+            {
+                tracing::info!("{line}");
             }
             crate::cardzones::report();
             crate::sampler::log_comparison_samplers_if_changed();
