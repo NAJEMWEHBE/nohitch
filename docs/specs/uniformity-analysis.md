@@ -59,7 +59,7 @@ Inputs are seeded once before iteration from `io::Io` (`crates/larp-shader/src/i
 | Entry Input | Class | Rationale |
 |---|---|---|
 | Compute `Input::GroupId(0..=2)` (`io.rs:238-242`, `lower.rs:3764-3772`) | `GroupUniform` | Same workgroup ID for all threads in the group. |
-| Compute user-data SGPRs (`Reg::S(c)` with `c < initialized_sgprs`, not `GroupInfo`/`EXEC`/`VCC`/`M0`/`TTMP`, or in `res.params`) | `GroupUniform` | Root constants / descriptor table bases are dispatch-wide. |
+| Compute user-data SGPRs (`Reg::S(c)` with `c < cs.user_sgprs()` when `ComputeIo` is present, not `GroupInfo`/`EXEC`/`VCC`/`M0`/`TTMP`, or in `res.params`) | `GroupUniform` | Root constants / descriptor table bases are dispatch-wide. When `ComputeIo` is absent, `io.initialized_sgprs` is NOT used because it includes the per-wave scratch offset SGPR (`rsrc2` bit 0); unmapped SGPRs stay `PerLane`. |
 | Compute `Input::GroupInfo` (`io.rs:243`, `lower.rs:3773`) | `WaveUniform` | Encodes wave index within the group; differs across waves. |
 | Compute `Input::ThreadIdInGroup(c)` (`v0..v2`, `io.rs:235-237`, `lower.rs:3763`) | `GroupUniform` if `cs.threads[c] == 1`; else `PerLane` | Exact when a dimension is 1; conservative `PerLane` otherwise. (Optional refinement: `WaveUniform` for `c == 1` when `tx % 64 == 0`, or `c == 2` when `(tx * ty) % 64 == 0`.) |
 | Mesh `Input::MeshGroup` (`v5`, `io.rs:301`) | `GroupUniform` | Group ID × stride. |
@@ -79,7 +79,7 @@ Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-sha
 - `guard_eff(r)` = if `st.guards[b][i] == Some(g)` then `bool_class(g, b) ⊔ use(old_v(r))` else `GroupUniform`.
 - `old(r)` = `inst.read(Reg::V(r)).map_or(PerLane, use)`.
 - `exch(at)` = if `!local && (small || once_barrier[at])` then `WaveUniform` else `PerLane` (where `small` means `group <= 32`, `once_barrier` is `once_group` if `group > 64` else `once_wave`).
-- `is_uav_or_glc` = `cache.glc || used_kind(site) == Some(ResourceType::Uav)` (plus `used_kind(site).is_none() && writes_uavs` for vector `Buffer`/`Image` loads; see Section 8 Risk 2).
+- `is_uav_or_glc` = `cache.glc || scalar_addr[site].param == MEMORY || used_kind(site) == Some(ResourceType::Uav)` (plus `used_kind(site).is_none() && writes_uavs` for vector `Buffer`/`Image` loads, where `used_kind` returns `Some(Uav)` if any arm of `Source::Phi`/`Select`/`Lanes`/`LanePhi` is a UAV and `None` if any arm is unknown; see Section 8 Risk 2).
 
 | Opcode Class (`ir.rs` / `opcodes.rs`) | Condition / Subclass | Result Class per Written Value | Notes & `dev/fps` Reference |
 |---|---|---|---|
@@ -99,7 +99,7 @@ Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-sha
 | **SMEM** (`Fields::Smem`, `ir.rs:1593-1617`) | `s_memtime`, `s_memrealtime` | `PerLane` | Wall-clock differs across waves and 32-lane host halves (`ir.rs:1599`). |
 | | `s_get_waveid_in_workgroup` | `WaveUniform` | Same across all 64 lanes of one console wave; differs across waves (`ir.rs:1599`). |
 | | `s_scratch_load_*` | `PerLane` | Private scratch; unmodeled in `lower.rs`. |
-| | `s_load_dword*`, `s_buffer_load_dword*` | If `cache.glc \|\| used_kind == Some(Uav)` → `PerLane`; else `use(base) ⊔ use(soffset)` | Read-only CBV/SRV/table/code loads at uniform addresses stay `GroupUniform` (`lower.rs:7881-8101`). |
+| | `s_load_dword*`, `s_buffer_load_dword*` | If `ctx.res.is_none() \|\| cache.glc \|\| scalar_addr[site].param == MEMORY \|\| used_kind == Some(Uav)` → `PerLane`; else `use(base) ⊔ use(soffset)` | Read-only CBV/SRV/table/code loads at uniform addresses stay `GroupUniform` (`lower.rs:7881-8101`); `MEMORY` lowers as `rawBufferLoad` from the writable memory UAV (`lower.rs:4506`). |
 | | `s_store_*`, `s_buffer_store_*`, `s_gl1_inv`, `s_dcache_*` | *(no register writes)* | — |
 | **VALU — lane / cross-lane** (`Fields::Valu`, `ir.rs:1618-1675`) | `v_mbcnt_lo_u32_b32`, `v_mbcnt_hi_u32_b32` | `PerLane` | Depends on `console_lane` (`lower.rs:11705-11753`). |
 | | `v_writelane_b32` | `PerLane` | Writes one lane, leaves other 63 lanes at `old(dst)` (`lower.rs:10471-10489`). |
@@ -144,12 +144,12 @@ Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-sha
 
 1. **Structured CFG with virtual `EXIT`:**
    - Build post-dominators on the `Structured` CFG (`st.exits`) with a **single virtual `EXIT` node** receiving edges from every `LaneExit::End` block.
-   - If any block has `LaneExit::Indirect`, `Uniformity::analyze` returns `None` (cannot prove convergence or uniformity across unknown targets).
+   - If any block has `LaneExit::Indirect` / `Exit::Indirect`, or if `ir::irreducible_edge` finds an irreducible edge, `Uniformity::analyze` returns `None` (cannot prove convergence or uniformity across unknown targets or irreducible loops).
    - **Infinite-loop handling:** Compute reverse-reachability from `EXIT` first; any block that cannot reach `EXIT` has `pdom[b] = {b}` (so nothing falsely post-dominates a branch into an infinite loop).
 2. **Branch divergence (`branch_div[d]`):**
    - For `LaneExit::Branch { when, taken, not_taken }`:
      - If `taken == not_taken`: `GroupUniform`.
-     - Else if `st.wide.contains(&d)`: `WaveUniform` (all 64 lanes of a console wave vote via `wave_wide`, `lower.rs:5358-5399`; different console waves in `group > 64` can still disagree).
+     - Else if `!local && st.wide.contains(&d)`: `bool_class(when, d).min(WaveUniform)` (all 64 lanes of a console wave vote via `wave_wide`, `lower.rs:5358-5399`; different console waves in `group > 64` can still disagree; in `local == true` mode half-waves do not exchange, so no clamping applies).
      - Else: `bool_class(when, d)`.
    - Non-branch blocks have `branch_div[d] = GroupUniform`.
 3. **Branch region `R(d)`:**
@@ -206,13 +206,18 @@ Before the uniformity fixpoint, run a single forward RPO pass to assign every SS
 ```rust
 enum VnKey {
     Leaf(Value),                                // unique nominal identity (never merges)
-    Const(u32),                                 // pure 32-bit constant
-    Op { name: &'static str, out_idx: u8, imm: Option<u16>, mods: u32, args: SmallVec<[Vn; 4]> },
+    Const(u32),                                 // exact 32-bit constant materialized in a register
+    InlineConst(u8),                            // direct Operand::Const(c) op operand (width/type-sensitive)
+    Literal(u32),                               // direct Operand::Literal(x) op operand (width/type-sensitive)
+    Null(u8),                                   // direct Operand::Scalar { code: NULL, dwords } op operand
+    Op { name: &'static str, out_idx: u8, imm: Option<u16>, mods: u32, fp_epoch: u32, args: Vec<Vn> },
 }
 ```
 
 **Exact equality rule — two expressions get the same `Vn` ONLY when:**
-1. **Constants:** `Operand::Const(128..=208 | 240..=248)` (via `resource::inline`), `Operand::Literal(x)`, `Operand::Scalar { code: NULL } => 0`, or `s_movk_i32` (sign-extended `imm`) → `VnKey::Const(bits)`.
+1. **Constants:**
+   - Exact 32-bit register materializations (`s_mov_b32`, `s_movk_i32`, `s_mov_b64` per-half with sign-extended `128..=208` / zero-extended `Literal`, or unguarded modifier-free `v_mov_b32`) → `VnKey::Const(bits)`.
+   - Direct op operands keep `Operand::Const(128..=208 | 240..=248)` (`VnKey::InlineConst(c)`), `Operand::Literal(x)` (`VnKey::Literal(x)`), and `NULL` (`VnKey::Null(dwords)`) distinct from each other and from register `VnKey::Const`, so 64-bit integer sign-extension (`Const(193)` `-1` vs `Literal(0xFFFF_FFFF)`), f16 (`Const(240..=248)` vs `Literal`), and f64 operands never collide in GVN. `out_idx` tags `Reg::Scc` and scalar vs vector outputs distinctly so `dst == NULL` writes never collide with register results.
 2. **Copies:** `s_mov_b32` (non-mask), `s_mov_b64` per-half (non-mask), or unguarded modifier-free `v_mov_b32` (source not `EXEC`/`Const(251..=254)`) → inherits source operand's `Vn`.
 3. **Pure deterministic ALU ops:**
    - **SALU:** pure arithmetic/bitwise/shift/BFE/BFM/sext/pack/compare (`s_cmp_*`, `s_cmpk_*`, `s_bitcmp*`), `s_cselect_*`, `s_cmov*`, `s_bitset*`, `s_addk_i32`, `s_mulk_i32`, `s_addc_u32`, `s_subb_u32` — **excluding** `s_getpc_b64`, `s_getreg_b32`, `s_setreg_*`, mask-writing SOPs, and `reads_mask_as_data`.
@@ -227,16 +232,17 @@ enum VnKey {
 - **All** cross-lane ops, ballots, `scc_some`, `v_readfirstlane`, `v_readlane`, `v_writelane`, DPP, SDWA, `v_movrel*`, `v_swaprel`, whole-wave sections, and guarded VGPR writes.
 
 **Branch condition VN (`cond_vn(b)`):** for `LaneExit::Branch { when, .. }`:
-- If `st.bools.node(when)` is `(Atom::Uniform(v), FALSE, TRUE)` → `Some((vn[v], false))` (and flipped for `(TRUE, FALSE)`).
-- Same for `(Atom::Lane(v), FALSE/TRUE)` when `v` is an unguarded pure `v_cmp_*`.
+- If `st.wide.contains(&b)` → `None` (`wave_wide` reduces `waveAnyTrue`/`waveAllTrue` over the active lanes reaching `b`, which differs across divergent arms even for identical per-lane predicates).
+- Else if `st.bools.node(when)` is `(Atom::Uniform(v), FALSE, TRUE)` → `Some((vn[v], false))` (and flipped for `(TRUE, FALSE)`).
+- Same for `(Atom::Lane(v), FALSE/TRUE)` when `v` is an unguarded pure `v_cmp_*` (only consulted in `Stay` when `branch_div[b] <= scope`, i.e., non-per-lane).
 - Otherwise `None` (cannot match across divergent arms).
 
 **Phi transfer rule at block `b`:**
-Precompute for each join block `b` its controlling branches `phi_ctrl[b]`:
-- If `b` is **not** a loop header: every branch `d` such that `b ∉ R(d)` and at least one predecessor `q ∈ preds(b)` satisfies `q == d || q ∈ R(d)`, paired with the list of predecessor indices `{ k | preds[k] == d || preds[k] ∈ R(d) }`.
+Precompute for each join block `b` its controlling branches `phi_ctrl[b]` (do **not** skip when `b ∈ R(d)`, because a side exit such as `s_endpgm` prevents `b` from post-dominating `d` while both arms still reach `b`):
+- If `b` is **not** a loop header: every branch `d` (`taken != not_taken`) whose two successors each reach at least one reachable predecessor of `b` along edges in `R(d) ∪ {d}` without passing through `b` (a direct edge `d -> b` counts `preds[k] == d` for that successor), and whose union covers `> 1` predecessor indices.
 - If `b` **is** the header of loop $L$:
-  - Entry edges (`preds[k]` not dominated by `b`): controlled by `d ∉ L` with `b ∉ R(d)` reaching an entry pred.
-  - Latch edges (`preds[k]` dominated by `b`): if `latches.len() > 1`, controlled by each branch `d ∈ L` reaching a latch pred (paired with the latch predecessor indices reachable from `d` inside $L$).
+  - Entry edges (`preds[k]` not dominated by `b`): same two-successor reachability test in `R(d) ∪ {d}` without passing through `b`, over `d ∉ L` and `entry_idxs` (not skipping `b ∈ R(d)`).
+  - Latch edges (`preds[k]` dominated by `b`): if `latches.len() > 1`, same two-successor reachability test inside `L` without passing through `b`, over `d ∈ L` and `latch_idxs`.
 
 For each `phi` in `b` (for mask phis `Atom::Phi(id)`, check `st.phi_masks[id]`):
 ```
