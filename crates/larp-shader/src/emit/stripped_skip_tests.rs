@@ -3,7 +3,7 @@
 use super::*;
 use crate::dxbc::Container;
 use crate::gfx10;
-use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
 
 fn empty_dxbc() -> Vec<u8> {
     let mut raw = Vec::with_capacity(32);
@@ -1415,7 +1415,16 @@ fn bug_c_group_uniform_scalar_branches_and_loops_stay_exact_multiwave() {
                 user_data: 0,
                 slot: 0,
             }],
-            used: Vec::new(),
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: (1 << 1) | (1 << 15),
                 threads: [128, 1, 1],
@@ -2232,7 +2241,16 @@ fn untouched_shaders_emit_identical_dxil_bytes() {
                 user_data: 0,
                 slot: 0,
             }],
-            used: Vec::new(),
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: (1 << 1) | (1 << 15),
                 threads: [128, 1, 1],
@@ -2413,7 +2431,7 @@ fn untouched_shaders_emit_identical_dxil_bytes() {
         cases.iter().zip(expected)
     {
         assert_eq!(*name, ename);
-        set_host_max_wave(*host_wave);
+        let _wave = HostWaveGuard::set(*host_wave);
         let (p, st, io, res) = prepare(native);
         let shader = ir::with_gone(*gone, || emit_forms(&c, native, &p, &st, &io, &res))
             .unwrap_or_else(|e| panic!("{name}: emit_forms failed: {e}"));

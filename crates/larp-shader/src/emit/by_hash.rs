@@ -292,12 +292,10 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
-/// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
-/// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
-/// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
-/// `lower::all_lane_blocks`. A first-lane read of a value alike in every lane is then the
-/// lane's own value (no exchange), and a branch on such values is one the wave takes
-/// together (the two host waves can meet behind it).
+/// Programs that are one console wave per group and keep wave-uniform data in VGPRs:
+/// when [`super::uniform::Uniformity`] proves a `v_readfirstlane_b32` operand is alike in
+/// every lane of the console wave, lowering returns this lane's own value directly (no
+/// wave op and no exchange).
 const ALIKE: &[u64] = include!("by_hash/alike.rs");
 
 /// Programs whose LDS is read and written in one lane-branch region that only lanes of one

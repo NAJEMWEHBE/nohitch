@@ -945,42 +945,53 @@ fn writelane_skip_shader(threads: [u32; 3], extra_non_wavewise_barrier: bool) ->
 fn split_halves_writelane_stripped_skips_gone_on_byte_identical_to_dev_fps() {
     let _guard = HostWaveGuard::set(32);
 
-    // Baseline BLAKE3 digests computed on dev/fps (824db8a) for split-halves
-    // without_skips with gone_on = true. Because `self.guard()` already includes
-    // `stays` (which implies `live` in `gone_site`), emitting an extra `and i1 ..., live`
-    // is redundant and must not alter DXIL bytes outside LanePairs.
-    const DEV_FPS_SPLIT_64_GONE_ON: &str =
-        "95a7017120dc9f3190d280f69ff715df19f205b4973fb538a1675b2cb47f390d";
-    const DEV_FPS_SPLIT_128_BARRIER_FREE_GONE_ON: &str =
-        "835882d35aa812c7f843ab46ae6a37b173ad4f1c53e5ec521dd2f2dc6c98d8df";
+    // PR #89 fixed `ir::without_skips` to refuse stripping any skip whose region writes a live
+    // VGPR via `v_writelane_b32` (since hardware `v_writelane_b32` ignores EXEC), and PR #72
+    // refuses skip regions containing `s_barrier` (`ir::unskippable`). Verify all three skip
+    // shaders are kept unstripped by `without_skips`.
+    for (threads, extra_barrier, label) in [
+        ([16, 4, 1], false, "64-thread live v_writelane_b32 skip"),
+        ([16, 8, 1], true, "128-thread barrier + v_writelane_b32 skip"),
+        ([16, 8, 1], false, "128-thread live v_writelane_b32 skip"),
+    ] {
+        let shader = writelane_skip_shader(threads, extra_barrier);
+        let p = crate::spill::build(&shader).expect("writelane skip IR");
+        assert!(
+            crate::ir::without_skips(&p, false).is_none(),
+            "without_skips must refuse to strip {label}"
+        );
+    }
 
-    let s64 = writelane_skip_shader([16, 4, 1], false);
-    let l64 = lower_stripped(&s64, false, true, false).expect("skip [16,4,1] gone_on=true must lower");
-    assert_eq!(l64.wave_size, Some(32));
-    let h64 = blake3::hash(&l64.dxil).to_hex().to_string();
+    // `without_early_outs` still strips early-outs (`s_cbranch_execz -> s_endpgm`) containing
+    // `v_writelane_b32`: verify split-halves `gone_on = true` keeps the per-lane guard without
+    // adding a redundant `gone.live` AND.
+    let eo64 = build_wave64_compute([16, 4, 1], |code| {
+        push_s_mov_lit(code, 8, 0xCAFE_BABE);
+        push_vop2(code, 0x01a, 3, 128 + 4, 1);
+        push_vop2(code, 0x01c, 5, 256, 3);
+        push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+        push_v_mov_lit(code, 11, 0);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        push_vop2(code, 0x01b, 4, 128 + 1, 0);
+        push_vopc(code, 0x0c2, 128, 4);
+        push_sop1(code, 0x024, 4, crate::ir::VCC);
+        let branch_at = code.len();
+        push_sopp(code, 8, 0);
+        let after_branch = code.len();
+        push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0);
+        push_image_store_2d(code, 10, 0, 20);
+        let end_target = code.len();
+        let delta = ((end_target - after_branch) / 4) as i16;
+        let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+        code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+    });
+    let l_eo = lower_stripped(&eo64, true, true, false).expect("early_out [16,4,1] gone_on=true must lower");
+    assert_eq!(l_eo.wave_size, Some(32));
     assert_eq!(
-        h64, DEV_FPS_SPLIT_64_GONE_ON,
-        "split-halves [16,4,1] without_skips gone_on=true v_writelane_b32 must emit byte-identical DXIL to dev/fps (824db8a)"
-    );
-
-    // 128-thread [16, 8, 1] skip containing s_barrier is now refused by without_skips (PR #72,
-    // ir::unskippable; multi-wave unsteady meetings are also refused by lower::settle_left).
-    let s128_barrier = writelane_skip_shader([16, 8, 1], true);
-    let p128_barrier = crate::spill::build(&s128_barrier).expect("128-thread barrier skip IR");
-    assert!(
-        crate::ir::without_skips(&p128_barrier, false).is_none(),
-        "without_skips must refuse to strip a skip region containing s_barrier"
-    );
-
-    // 128-thread [16, 8, 1] barrier-free split-halves skip with gone_on = true must emit
-    // byte-identical DXIL to dev/fps (824db8a).
-    let s128 = writelane_skip_shader([16, 8, 1], false);
-    let l128 = lower_stripped(&s128, false, true, false).expect("skip [16,8,1] gone_on=true must lower");
-    assert_eq!(l128.wave_size, Some(32));
-    let h128 = blake3::hash(&l128.dxil).to_hex().to_string();
-    assert_eq!(
-        h128, DEV_FPS_SPLIT_128_BARRIER_FREE_GONE_ON,
-        "split-halves [16,8,1] barrier-free without_skips gone_on=true v_writelane_b32 must emit byte-identical DXIL to dev/fps (824db8a)"
+        l_eo.module.writelane_guard_summary(0xCAFE_BABE),
+        Some((true, false, true)),
+        "split-halves early_out gone_on=true must keep per-lane select guard without redundant gone.live AND"
     );
 }
 
@@ -1013,28 +1024,21 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
         })
     };
 
-    // 1. 32-lane host (split halves without LanePairs): keep dev/fps per-lane guard (no regression).
+    // 1. 32-lane host (split halves without LanePairs):
+    // Skips with live `v_writelane_b32` (and skips with `s_barrier`) are kept unstripped by
+    // `ir::without_skips` (PR #89 / PR #72); `without_early_outs` still strips early-outs and
+    // keeps the per-lane guard.
     {
         let _guard = HostWaveGuard::set(32);
 
-        // Reviewer's probe: [16, 4, 1] without_skips with gone_on = false.
-        let s64 = skip_shader([16, 4, 1], false);
-        let l_skip_off = lower_stripped(&s64, false, false, false).expect("skip gone_on=false must lower");
-        assert_eq!(l_skip_off.wave_size, Some(32));
-        assert_eq!(
-            l_skip_off.module.writelane_guard_summary(0xCAFE_BABE),
-            Some((true, false, true)),
-            "[16,4,1] split-halves without_skips (gone_on=false) must keep per-lane select guard"
-        );
-
-        // [16, 4, 1] without_skips with gone_on = true.
-        let l_skip_on = lower_stripped(&s64, false, true, false).expect("skip gone_on=true must lower");
-        assert_eq!(l_skip_on.wave_size, Some(32));
-        assert_eq!(
-            l_skip_on.module.writelane_guard_summary(0xCAFE_BABE),
-            Some((true, false, true)),
-            "[16,4,1] split-halves without_skips (gone_on=true) must keep per-lane select guard (guard already includes stays)"
-        );
+        for (threads, extra_barrier) in [([16, 4, 1], false), ([16, 8, 1], true), ([16, 8, 1], false)] {
+            let s = skip_shader(threads, extra_barrier);
+            let p = crate::spill::build(&s).expect("skip IR");
+            assert!(
+                crate::ir::without_skips(&p, false).is_none(),
+                "without_skips must refuse to strip live v_writelane_b32 skip (threads={threads:?}, barrier={extra_barrier})"
+            );
+        }
 
         // [16, 4, 1] without_early_outs with gone_on = false and gone_on = true.
         let eo64 = early_out_shader([16, 4, 1]);
@@ -1053,32 +1057,19 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
             "[16,4,1] split-halves without_early_outs (gone_on=true) must keep per-lane select guard"
         );
 
-        // 128-thread [16, 8, 1] skip containing s_barrier is now refused by without_skips (PR #72).
-        let s128_barrier = skip_shader([16, 8, 1], true);
-        let p128_barrier = crate::spill::build(&s128_barrier).expect("128-thread barrier skip IR");
-        assert!(
-            crate::ir::without_skips(&p128_barrier, false).is_none(),
-            "without_skips must refuse to strip a skip region containing s_barrier"
-        );
-        // 128-thread [16, 8, 1] barrier-free skip with gone_on = false and gone_on = true.
-        let s128 = skip_shader([16, 8, 1], false);
-        let l128_off = lower_stripped(&s128, false, false, false).expect("128-thread gone_on=false must lower");
-        assert_eq!(l128_off.wave_size, Some(32));
+        // 2. LanePairs (one host wave holds all 64 console lanes via pairs): exact waveAnyTrue
+        // over both halves (verified on early-out and via full 64-lane execution on the skip
+        // shaders, which `without_skips` refuses to strip per PR #89).
+        let eo_lp = lower_stripped(&eo64, true, false, true).expect("LanePairs early_out must lower");
+        assert_eq!(eo_lp.wave_size, Some(32));
         assert_eq!(
-            l128_off.module.writelane_guard_summary(0xCAFE_BABE),
-            Some((true, false, true)),
-            "128-thread split-halves (gone_on=false) must keep per-lane select guard"
-        );
-        let l128_on = lower_stripped(&s128, false, true, false).expect("128-thread gone_on=true must lower");
-        assert_eq!(l128_on.wave_size, Some(32));
-        assert_eq!(
-            l128_on.module.writelane_guard_summary(0xCAFE_BABE),
-            Some((true, false, true)),
-            "128-thread split-halves (gone_on=true) must keep per-lane guard"
+            eo_lp.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, true, false)),
+            "LanePairs v_writelane_b32 behind stripped early-out must guard with exact waveAnyTrue over both halves"
         );
 
-        // 2. LanePairs (one host wave holds all 64 console lanes via pairs): exact waveAnyTrue over both halves.
-        // (a) Dead wave (all 64 lanes inactive behind stripped skip): MUST NOT write lane 5!
+        // (a) Dead wave (all 64 lanes inactive): `without_skips` refuses to strip, and LanePairs
+        // MUST NOT write lane 5!
         let dead_wave = build_wave64_compute([16, 4, 1], |code| {
             push_s_mov_lit(code, 8, 0xCAFE_BABE);
             push_vop2(code, 0x01a, 3, 128 + 4, 1);
@@ -1091,7 +1082,7 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
             push_vopc(code, 0x0c4, 128, 5); // v_cmp_gt_u32 vcc, 0, v5
             push_sop1(code, 0x024, 4, crate::ir::VCC);
             let branch_at = code.len();
-            push_sopp(code, 8, 0); // s_cbranch_execz +delta (stripped by without_skips)
+            push_sopp(code, 8, 0); // s_cbranch_execz +delta
             let after_branch = code.len();
             push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
             let skip_target = code.len();
@@ -1101,13 +1092,12 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
             push_sop1(code, 0x004, crate::ir::EXEC, 4);
             push_image_store_2d(code, 10, 0, 20);
         });
-        let dead_lp = lower_stripped(&dead_wave, false, false, true).expect("LanePairs dead-wave stripped skip must lower");
-        assert_eq!(dead_lp.wave_size, Some(32));
-        assert_eq!(
-            dead_lp.module.writelane_guard_summary(0xCAFE_BABE),
-            Some((true, true, false)),
-            "LanePairs v_writelane_b32 must guard with exact waveAnyTrue over both halves"
+        assert!(
+            crate::ir::without_skips(&crate::spill::build(&dead_wave).expect("ir"), false).is_none(),
+            "without_skips must refuse to strip dead_wave live v_writelane_b32 skip"
         );
+        let dead_lp = lower_as_lane_pairs(&dead_wave).expect("LanePairs dead-wave skip must lower");
+        assert_eq!(dead_lp.wave_size, Some(32));
         let dead_out = eval_64_lanes(&dead_lp);
         for lane in 0..64u32 {
             assert_eq!(
@@ -1139,7 +1129,11 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
             push_sop1(code, 0x004, crate::ir::EXEC, 4);
             push_image_store_2d(code, 10, 0, 20);
         });
-        let upper_lp = lower_stripped(&upper_only, false, false, true).expect("LanePairs upper-half-only active must lower");
+        assert!(
+            crate::ir::without_skips(&crate::spill::build(&upper_only).expect("ir"), false).is_none(),
+            "without_skips must refuse to strip upper_only live v_writelane_b32 skip"
+        );
+        let upper_lp = lower_as_lane_pairs(&upper_only).expect("LanePairs upper-half-only active must lower");
         let upper_out = eval_64_lanes(&upper_lp);
         for lane in 0..64u32 {
             let expected = if lane == 5 { 0xCAFE_BABE } else { 0xDEAD_0000 + lane };
@@ -1172,7 +1166,11 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
             push_sop1(code, 0x004, crate::ir::EXEC, 4);
             push_image_store_2d(code, 10, 0, 20);
         });
-        let lower_lp = lower_stripped(&lower_only, false, false, true).expect("LanePairs lower-half-only active must lower");
+        assert!(
+            crate::ir::without_skips(&crate::spill::build(&lower_only).expect("ir"), false).is_none(),
+            "without_skips must refuse to strip lower_only live v_writelane_b32 skip"
+        );
+        let lower_lp = lower_as_lane_pairs(&lower_only).expect("LanePairs lower-half-only active must lower");
         let lower_out = eval_64_lanes(&lower_lp);
         for lane in 0..64u32 {
             let expected = if lane == 37 { 0xCAFE_BABE } else { 0xDEAD_0000 + lane };
@@ -1187,14 +1185,6 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
     // 3. 64-lane host (one 64-lane host wave holds the whole console wave): exact waveAnyTrue over guard.
     {
         let _guard = HostWaveGuard::set(64);
-        let s64 = skip_shader([16, 4, 1], false);
-        let l_w64_skip = lower_stripped(&s64, false, false, false).expect("w64 host skip must lower");
-        assert_eq!(l_w64_skip.wave_size, Some(64));
-        assert_eq!(
-            l_w64_skip.module.writelane_guard_summary(0xCAFE_BABE),
-            Some((true, true, false)),
-            "64-lane host without_skips (gone_on=false) must guard v_writelane_b32 with exact waveAnyTrue"
-        );
         let eo64 = early_out_shader([16, 4, 1]);
         let l_w64_eo = lower_stripped(&eo64, true, false, false).expect("w64 host early_out must lower");
         assert_eq!(l_w64_eo.wave_size, Some(64));

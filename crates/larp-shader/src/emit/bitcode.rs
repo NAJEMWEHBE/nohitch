@@ -56,6 +56,22 @@ enum Const {
     Aggregate(Vec<u32>),
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CodeTableSources {
+    pub geps: usize,
+    /// Code-table index depends on `dx.op.waveReadLaneFirst.*` without passing through an LDS load.
+    pub direct_wave_read_first: bool,
+    /// Code-table index depends on a thread-id intrinsic without passing through `waveReadLaneFirst` or LDS.
+    pub direct_thread_id: bool,
+    /// Code-table index depends on `dx.op.waveActiveBallot` without passing through an LDS load.
+    pub direct_ballot: bool,
+    /// Code-table index depends on `dx.op.waveReadLaneAt.*` without passing through an LDS load.
+    pub direct_read_lane: bool,
+    /// Code-table index passes through a load from LDS (addrspace 3).
+    pub from_lds: bool,
+}
+
 /// Simplified operand view for test assertions on emitted `dx.op.*` calls.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1075,6 +1091,193 @@ impl Module {
             }
         }
         Some((mask, ri_uses_wave_base))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ret_count(&self) -> usize {
+        self.blocks.iter().filter(|b| matches!(b.term, Some(Term::Ret))).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_table_sources(&self) -> CodeTableSources {
+        let mut out = CodeTableSources::default();
+        let code_gid = self
+            .globals
+            .iter()
+            .position(|g| g.name == "code")
+            .map(|i| i as u32);
+        let Some(code_gid) = code_gid else {
+            return out;
+        };
+
+        let is_lds_ptr = |v: V| -> bool {
+            let mut cur = v;
+            let mut steps = 0;
+            while steps < 16 {
+                steps += 1;
+                match cur {
+                    V::Global(g) => return self.globals[g as usize].space == 3,
+                    V::Inst(id) => match &self.insts[id as usize].op {
+                        Op::Gep(_, base, _) => cur = *base,
+                        Op::Cast(_, inner) => cur = *inner,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        let mut stack = Vec::new();
+        for inst in &self.insts {
+            if let Op::Gep(_, V::Global(gid), idxs) = &inst.op
+                && *gid == code_gid
+            {
+                out.geps += 1;
+                if let Some(&idx) = idxs.last() {
+                    stack.push(idx);
+                }
+            }
+        }
+        let mut visited = std::collections::HashSet::new();
+        while let Some(v) = stack.pop() {
+            let V::Inst(id) = v else { continue };
+            if !visited.insert(id) {
+                continue;
+            }
+            match &self.insts[id as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) => {
+                    stack.push(*a);
+                }
+                Op::Select(c, a, b) => {
+                    stack.push(*c);
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::Phi(args) => {
+                    for &(a, _) in args {
+                        stack.push(a);
+                    }
+                }
+                Op::Gep(_, base, idxs) => {
+                    stack.push(*base);
+                    for &idx in idxs {
+                        stack.push(idx);
+                    }
+                }
+                Op::Load(ptr) => {
+                    if is_lds_ptr(*ptr) {
+                        out.from_lds = true;
+                    } else {
+                        stack.push(*ptr);
+                    }
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLaneFirst.") {
+                        out.direct_wave_read_first = true;
+                    } else if name == "dx.op.waveActiveBallot" {
+                        out.direct_ballot = true;
+                    } else if name.starts_with("dx.op.waveReadLaneAt.") {
+                        out.direct_read_lane = true;
+                    } else if name.starts_with("dx.op.threadIdInGroup.")
+                        || name.starts_with("dx.op.flattenedThreadIdInGroup.")
+                        || name.starts_with("dx.op.threadId.")
+                        || name == "dx.op.waveGetLaneIndex"
+                    {
+                        out.direct_thread_id = true;
+                    } else {
+                        for &a in args {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {}
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_table_const_indices(&self) -> Vec<Option<u32>> {
+        let Some(code_gid) = self
+            .globals
+            .iter()
+            .position(|g| g.name == "code")
+            .map(|i| i as u32)
+        else {
+            return Vec::new();
+        };
+
+        fn eval(m: &Module, v: V, depth: u8) -> Option<u32> {
+            if depth == 0 {
+                return None;
+            }
+            match v {
+                V::Const(cid) => match m.consts.get(cid as usize)? {
+                    (_, Const::Int(x)) => Some(*x as u32),
+                    _ => None,
+                },
+                V::Inst(id) => match &m.insts.get(id as usize)?.op {
+                    Op::Bin(op, a, b) => {
+                        let (x, y) = (eval(m, *a, depth - 1)?, eval(m, *b, depth - 1)?);
+                        match op {
+                            Bin::Add => Some(x.wrapping_add(y)),
+                            Bin::Sub => Some(x.wrapping_sub(y)),
+                            Bin::Mul => Some(x.wrapping_mul(y)),
+                            Bin::Shl => Some(x.wrapping_shl(y & 31)),
+                            Bin::LShr => Some(x.wrapping_shr(y & 31)),
+                            Bin::And => Some(x & y),
+                            Bin::Or => Some(x | y),
+                            Bin::Xor => Some(x ^ y),
+                            _ => None,
+                        }
+                    }
+                    Op::Cmp(p, a, b) => {
+                        let (x, y) = (eval(m, *a, depth - 1)?, eval(m, *b, depth - 1)?);
+                        match *p {
+                            pred::EQ => Some(u32::from(x == y)),
+                            pred::NE => Some(u32::from(x != y)),
+                            pred::IUGT => Some(u32::from(x > y)),
+                            pred::IUGE => Some(u32::from(x >= y)),
+                            pred::IULT => Some(u32::from(x < y)),
+                            pred::IULE => Some(u32::from(x <= y)),
+                            _ => None,
+                        }
+                    }
+                    Op::Select(cond, a, b) => {
+                        if let Some(c) = eval(m, *cond, depth - 1) {
+                            eval(m, if c != 0 { *a } else { *b }, depth - 1)
+                        } else {
+                            let va = eval(m, *a, depth - 1)?;
+                            let vb = eval(m, *b, depth - 1)?;
+                            (va == vb).then_some(va)
+                        }
+                    }
+                    Op::Call(f, args)
+                        if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32" =>
+                    {
+                        eval(m, *args.get(1)?, depth - 1)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        let mut out = Vec::new();
+        for inst in &self.insts {
+            if let Op::Gep(_, V::Global(gid), idxs) = &inst.op
+                && *gid == code_gid
+            {
+                out.push(idxs.last().and_then(|&idx| eval(self, idx, 32)));
+            }
+        }
+        out
     }
 
     pub fn write(&self) -> Vec<u8> {

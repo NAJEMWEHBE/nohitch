@@ -96,7 +96,6 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
-mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
@@ -117,6 +116,7 @@ mod shader;
 #[cfg(test)]
 mod stripped_skip_tests;
 mod threading;
+mod uniform;
 pub mod validator;
 mod wave;
 
@@ -701,7 +701,9 @@ fn emit_form_ladder(
     // body from being a block every lane runs.
     let stuck = match &original {
         Ok((_, wave)) => *wave == Some(64),
-        Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::EXCHANGE_TGSM
+        }
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
@@ -966,8 +968,10 @@ fn widen(
             }
         };
         lower::take_needs();
+        lower::take_learned_masks();
         let r = emit_program(c, native, p, &st, &io, res);
         let needs = lower::take_needs();
+        let learned = lower::take_learned_masks();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
@@ -989,7 +993,8 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> =
+            lower::branches_around_of(native, p, &st, &io, res, &needs, &learned)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -1038,8 +1043,10 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     lower::take_needs();
+    lower::take_learned_masks();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
+    lower::take_learned_masks();
     r
 }
 
@@ -1551,7 +1558,7 @@ mod signature_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
 
         // Confirm the test actually exercises the threaded retry path.
-        set_host_max_wave(32);
+        let _w32 = HostWaveGuard::set(32);
         assert!(
             matches!(emit_program(&c, &native, &p, &st, &io, &res), Err(ShaderError::Unsupported { .. })),
             "unthreaded emit_program must fail with Unsupported"
@@ -1565,7 +1572,7 @@ mod signature_tests {
         assert_eq!(shader_w32.wave64_form, Wave64Form::Original);
         assert!(!shader_w32.wave64_rule_fell_through);
 
-        set_host_max_wave(64);
+        let _w64 = HostWaveGuard::set(64);
         let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
         assert_eq!(shader_w64.wave64_form, Wave64Form::NotApplicable);
         assert!(!shader_w64.wave64_rule_fell_through);
@@ -2101,7 +2108,7 @@ mod threaded_retry_tests {
         assert_eq!(shader.dxil, direct.dxil, "threaded retry must pick the same form as the non-threaded ladder");
 
         // On a 64-lane host, WaveSize(64) stays native.
-        set_host_max_wave(64);
+        let _w64 = HostWaveGuard::set(64);
         let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
         assert_eq!(emitted_wave_size(&shader_w64.dxil), Some(64));
         validate_dxil_container(&shader_w64.dxil);
@@ -2906,7 +2913,7 @@ mod threaded_retry_tests {
         ];
 
         for &(name, native, host_wave, want_len, want_hash) in expected {
-            set_host_max_wave(host_wave);
+            let _wave = HostWaveGuard::set(host_wave);
             let (p, st, io, res) = prepare(native);
             assert!(
                 threading::constant_edges(&p, &st).is_empty(),
