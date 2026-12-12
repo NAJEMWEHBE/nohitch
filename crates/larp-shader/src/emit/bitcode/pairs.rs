@@ -1042,11 +1042,16 @@ impl Module {
                                     }
                                 }
                                 super::Cast::SExt => {
-                                    if src_bits > 0 && src_bits < 32 {
+                                    let extended = if src_bits > 0 && src_bits < 32 {
                                         let shift = 32 - src_bits;
                                         (((vx[lane] << shift) as i32) >> shift) as u32
                                     } else {
                                         vx[lane]
+                                    };
+                                    if dst_bits > 0 && dst_bits < 32 {
+                                        extended & ((1u32 << dst_bits) - 1)
+                                    } else {
+                                        extended
                                     }
                                 }
                                 _ => return Err(format!("unsupported cast {cast:?}")),
@@ -1101,7 +1106,13 @@ impl Module {
                                     if (active >> lane) & 1 == 0 {
                                         continue;
                                     }
-                                    let src = (vl[lane] & 31) as usize;
+                                    if vl[lane] >= 32 {
+                                        return Err(format!(
+                                            "WAVE_READ_AT out-of-range host lane {} by lane {lane}",
+                                            vl[lane]
+                                        ));
+                                    }
+                                    let src = vl[lane] as usize;
                                     if (active >> src) & 1 == 0 {
                                         return Err(format!(
                                             "WAVE_READ_AT from inactive host lane {src} by lane {lane} (active={active:#010x})"
