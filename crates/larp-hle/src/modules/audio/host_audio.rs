@@ -225,20 +225,86 @@ fn should_start_control_thread(ini_path: Option<&Path>, flag_path: Option<&Path>
     should_start_from(has_env, ini_exists, flag_exists)
 }
 
-fn read_audio_ini_bounded(path: &Path) -> Option<AudioIni> {
-    let file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
+/// Why `audio.ini` could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IniReadError {
+    /// I/O failure such as a sharing violation while an editor writes the
+    /// file: retried on the next poll even if the stat is unchanged.
+    Transient,
+    /// The content itself is unusable (oversized or not UTF-8): ignored and
+    /// warned about once until the file's stat changes.
+    Invalid,
+}
+
+fn read_audio_ini_bounded(path: &Path) -> Result<AudioIni, IniReadError> {
+    let file = File::open(path).map_err(|_| IniReadError::Transient)?;
+    let meta = file.metadata().map_err(|_| IniReadError::Transient)?;
     if meta.len() > MAX_AUDIO_INI_BYTES {
         tracing::warn!(bytes = meta.len(), "host audio: ignoring oversized audio.ini");
-        return None;
+        return Err(IniReadError::Invalid);
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_AUDIO_INI_BYTES + 1).read_to_end(&mut buf).ok()?;
+    file.take(MAX_AUDIO_INI_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| IniReadError::Transient)?;
     if buf.len() as u64 > MAX_AUDIO_INI_BYTES {
-        return None;
+        tracing::warn!(bytes = buf.len(), "host audio: ignoring oversized audio.ini");
+        return Err(IniReadError::Invalid);
     }
-    let text = String::from_utf8(buf).ok()?;
-    Some(parse_audio_ini(&text))
+    let Ok(text) = String::from_utf8(buf) else {
+        tracing::warn!("host audio: ignoring audio.ini that is not valid UTF-8");
+        return Err(IniReadError::Invalid);
+    };
+    Ok(parse_audio_ini(&text))
+}
+
+/// `audio.ini` size and modification time, the key for live reload.
+type IniStat = (u64, Option<SystemTime>);
+
+/// Polls `audio.ini` and re-reads it only when its stat changes.
+#[derive(Debug, Default)]
+struct IniWatcher {
+    last_stat: Option<IniStat>,
+    #[cfg(test)]
+    reads: u32,
+}
+
+impl IniWatcher {
+    /// Returns the overrides to apply: the parsed file after a change, the
+    /// defaults after it was deleted, or `None` when nothing new applies.
+    fn poll(&mut self, path: &Path) -> Option<AudioIni> {
+        match fs::metadata(path) {
+            Ok(meta) => {
+                let stat = Some((meta.len(), meta.modified().ok()));
+                if stat == self.last_stat {
+                    return None;
+                }
+                #[cfg(test)]
+                {
+                    self.reads += 1;
+                }
+                match read_audio_ini_bounded(path) {
+                    Ok(parsed) => {
+                        self.last_stat = stat;
+                        Some(parsed)
+                    }
+                    // Bad content: remember the stat so an unchanged file is
+                    // not re-read and re-warned every second; the overrides
+                    // already applied stay in force.
+                    Err(IniReadError::Invalid) => {
+                        self.last_stat = stat;
+                        None
+                    }
+                    // Transient I/O: keep the old stat so the next poll retries.
+                    Err(IniReadError::Transient) => None,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.last_stat.take().map(|_| AudioIni::default())
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 // Pure WASAPI endpoint matching.
@@ -340,6 +406,9 @@ pub(super) struct Controller {
     started: bool,
     last_scan_at: Option<Instant>,
     backoff_until: Option<Instant>,
+    /// Set when the active backoff came from a failed unmute attempt, so
+    /// focus return must not bypass it.
+    backoff_blocks_unmute: bool,
     logged_hresults: HashSet<i32>,
 }
 
@@ -359,6 +428,7 @@ impl Controller {
             started: false,
             last_scan_at: None,
             backoff_until: None,
+            backoff_blocks_unmute: false,
             logged_hresults: HashSet::new(),
         }
     }
@@ -390,6 +460,12 @@ impl Controller {
         self.sync_reverb(backend);
     }
 
+    /// True when focus is back and sessions this process muted still await
+    /// `SetMute(false)`.
+    fn unmute_pending(&self) -> bool {
+        !self.muted_by_focus && !self.muted_sessions.is_empty()
+    }
+
     fn record_error(&mut self, hr: i32, now: Instant) {
         if self.logged_hresults.insert(hr) {
             tracing::warn!(
@@ -398,6 +474,11 @@ impl Controller {
             );
         }
         self.backoff_until = Some(now + ERROR_BACKOFF);
+        // An error hit while an unmute was already due counts as a failed
+        // unmute attempt: honour the full backoff so it never tight-loops.
+        // An error hit while still unfocused must not delay the unmute that
+        // focus return triggers.
+        self.backoff_blocks_unmute = self.unmute_pending();
     }
 
     #[cfg(test)]
@@ -434,10 +515,13 @@ impl Controller {
         }
 
         if let Some(until) = self.backoff_until {
-            if now < until {
+            // Focus return bypasses a backoff started while unfocused so the
+            // unmute stays instant; a backoff from a failed unmute holds.
+            if now < until && (self.backoff_blocks_unmute || !self.unmute_pending()) {
                 return;
             }
             self.backoff_until = None;
+            self.backoff_blocks_unmute = false;
         }
 
         let needs_audio = self.pending_crash_unmute
@@ -467,14 +551,20 @@ impl Controller {
 
         if self.pending_crash_unmute && !self.muted_by_focus && !self.sessions.is_empty() {
             for id in &self.sessions {
-                if let Err(hr) = backend.set_session_mute(id, false) {
-                    self.record_error(hr, now);
-                    return;
+                match backend.set_session_mute(id, false) {
+                    Ok(()) => {
+                        self.muted_sessions.remove(id);
+                    }
+                    Err(hr) => {
+                        self.record_error(hr, now);
+                        return;
+                    }
                 }
             }
             self.pending_crash_unmute = false;
-            self.muted_sessions.clear();
-            if self.flag_written {
+            // Sessions this process muted that dropped out of the scan stay
+            // tracked; the marker goes only once none is left.
+            if self.flag_written && self.muted_sessions.is_empty() {
                 backend.remove_muted_flag();
                 self.flag_written = false;
             }
@@ -516,23 +606,33 @@ impl Controller {
                 }
             }
         } else if !self.muted_sessions.is_empty() || (self.flag_written && !self.pending_crash_unmute) {
+            // Only a confirmed `SetMute(false)` untracks a session: one muted
+            // while unfocused that is missing from this scan (endpoint
+            // inactive) stays tracked and is unmuted when it reappears.
             for id in &self.sessions {
-                if self.muted_sessions.contains(id)
-                    && let Err(hr) = backend.set_session_mute(id, false)
-                {
-                    self.record_error(hr, now);
-                    return;
+                if self.muted_sessions.contains(id) {
+                    match backend.set_session_mute(id, false) {
+                        Ok(()) => {
+                            self.muted_sessions.remove(id);
+                        }
+                        Err(hr) => {
+                            self.record_error(hr, now);
+                            return;
+                        }
+                    }
                 }
             }
-            self.muted_sessions.clear();
-            if self.flag_written && !self.pending_crash_unmute {
+            if self.muted_sessions.is_empty() && self.flag_written && !self.pending_crash_unmute {
                 backend.remove_muted_flag();
                 self.flag_written = false;
             }
         }
     }
 
-    /// Unmutes any muted sessions and removes `audio-muted.flag` on process exit.
+    /// Unmutes every session on process exit. `audio-muted.flag` is removed
+    /// only when every `SetMute(false)` succeeded and no tracked muted session
+    /// (or pending crash-marker recovery) is left over; otherwise the marker
+    /// stays so the next launch's startup recovery unmutes them.
     pub(super) fn shutdown(&mut self, backend: &mut impl CoreAudioBackend) {
         if !self.muted_by_focus && self.muted_sessions.is_empty() && !self.flag_written {
             return;
@@ -540,15 +640,32 @@ impl Controller {
         if let Ok(sessions) = backend.list_own_sessions() {
             self.sessions = sessions;
         }
+        let mut all_unmuted = true;
         for id in &self.sessions {
-            let _ = backend.set_session_mute(id, false);
+            match backend.set_session_mute(id, false) {
+                Ok(()) => {
+                    self.muted_sessions.remove(id);
+                }
+                Err(hr) => {
+                    all_unmuted = false;
+                    tracing::warn!(
+                        hresult = format_args!("0x{:08X}", hr as u32),
+                        "host audio: unmute on exit failed; keeping audio-muted.flag for next launch"
+                    );
+                }
+            }
         }
         self.muted_by_focus = false;
-        self.muted_sessions.clear();
-        if self.flag_written {
+        if all_unmuted && !self.sessions.is_empty() {
+            self.pending_crash_unmute = false;
+        }
+        if self.flag_written
+            && all_unmuted
+            && self.muted_sessions.is_empty()
+            && !self.pending_crash_unmute
+        {
             backend.remove_muted_flag();
             self.flag_written = false;
-            self.pending_crash_unmute = false;
         }
     }
 }
@@ -849,16 +966,11 @@ pub(super) fn ensure_started() {
             return;
         }
         let env = read_env_config();
-        let (initial_ini, initial_stat) = match ini_path.as_deref() {
-            Some(path) => {
-                let stat = fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
-                match read_audio_ini_bounded(path) {
-                    Some(parsed) => (parsed, stat),
-                    None => (AudioIni::default(), None),
-                }
-            }
-            None => (AudioIni::default(), None),
-        };
+        let mut ini_watcher = IniWatcher::default();
+        let initial_ini = ini_path
+            .as_deref()
+            .and_then(|path| ini_watcher.poll(path))
+            .unwrap_or_default();
         // Apply initial `audio.ini` ReverbDsp synchronously before DSP commands run.
         if let Some(reverb) = initial_ini.reverb_dsp {
             dsp::set_reverb(reverb);
@@ -874,7 +986,7 @@ pub(super) fn ensure_started() {
         let spawned = std::thread::Builder::new()
             .name("larp audio control".into())
             .spawn(move || {
-                run_control_thread(env, initial_ini, initial_stat, ini_path, flag_path, thread_signal);
+                run_control_thread(env, initial_ini, ini_watcher, ini_path, flag_path, thread_signal);
             });
         match spawned {
             Ok(_) => {
@@ -921,7 +1033,7 @@ pub(super) fn shutdown() {
 fn run_control_thread(
     env: EnvConfig,
     initial_ini: AudioIni,
-    mut last_ini_stat: Option<(u64, Option<SystemTime>)>,
+    mut ini_watcher: IniWatcher,
     ini_path: Option<PathBuf>,
     flag_path: Option<PathBuf>,
     signal: Arc<ControlSignal>,
@@ -950,23 +1062,8 @@ fn run_control_thread(
             && now.duration_since(last_ini_check) >= SCAN_INTERVAL
         {
             last_ini_check = now;
-            match fs::metadata(path) {
-                Ok(meta) => {
-                    let stat = Some((meta.len(), meta.modified().ok()));
-                    if stat != last_ini_stat
-                        && let Some(parsed) = read_audio_ini_bounded(path)
-                    {
-                        last_ini_stat = stat;
-                        controller.update_ini(parsed, &mut backend);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if last_ini_stat.is_some() {
-                        last_ini_stat = None;
-                        controller.update_ini(AudioIni::default(), &mut backend);
-                    }
-                }
-                Err(_) => {}
+            if let Some(parsed) = ini_watcher.poll(path) {
+                controller.update_ini(parsed, &mut backend);
             }
         }
 
@@ -1817,6 +1914,262 @@ mod tests {
             ]
         );
         assert!(!backend2.flag_exists);
+    }
+
+    fn mute_unfocused_controller() -> Controller {
+        Controller::new(
+            EnvConfig {
+                volume: None,
+                mute_unfocused: true,
+                reverb_dsp: None,
+            },
+            AudioIni::default(),
+        )
+    }
+
+    #[test]
+    fn controller_keeps_unreachable_muted_session_tracked_until_it_returns() {
+        let mut backend = FakeBackend::new(&["sess-a", "sess-b"]);
+        let mut ctrl = mute_unfocused_controller();
+        let t0 = Instant::now();
+
+        ctrl.tick(&mut backend, t0);
+        backend.focused = false;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(250));
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(1000));
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::ListSessions,
+                Event::ListSessions,
+                Event::WriteFlag,
+                Event::SetMute("sess-a".into(), true),
+                Event::SetMute("sess-b".into(), true),
+            ]
+        );
+        backend.events.clear();
+
+        // sess-b's endpoint goes inactive while unfocused: it drops out of one scan.
+        backend.sessions = vec!["sess-a".into()];
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(2000));
+        assert_eq!(backend.events, vec![Event::ListSessions]);
+        backend.events.clear();
+
+        // Focus returns: only the reachable session can be unmuted, so the
+        // crash marker must stay on disk and sess-b must stay tracked.
+        backend.focused = true;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(2250));
+        assert_eq!(backend.events, vec![Event::SetMute("sess-a".into(), false)]);
+        assert!(backend.flag_exists, "marker must survive while sess-b is still muted");
+        backend.events.clear();
+
+        // The endpoint comes back: sess-b is unmuted and only then is the marker removed.
+        backend.sessions = vec!["sess-a".into(), "sess-b".into()];
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(3000));
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::ListSessions,
+                Event::SetMute("sess-b".into(), false),
+                Event::RemoveFlag,
+            ]
+        );
+        assert!(!backend.flag_exists);
+        backend.events.clear();
+
+        // Nothing left to unmute: later scans make no mute calls.
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(4000));
+        assert_eq!(backend.events, vec![Event::ListSessions]);
+    }
+
+    #[test]
+    fn controller_unmutes_immediately_on_focus_return_despite_scan_backoff() {
+        let mut backend = FakeBackend::new(&["sess-1"]);
+        let mut ctrl = mute_unfocused_controller();
+        let t0 = Instant::now();
+
+        ctrl.tick(&mut backend, t0);
+        backend.focused = false;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(250));
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(1000));
+        assert!(backend.flag_exists);
+        backend.events.clear();
+
+        // One failed scan while unfocused starts the 5 s backoff.
+        backend.list_error = Some(0x8889_0010_u32 as i32);
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(2000));
+        assert_eq!(backend.events, vec![Event::ListSessions]);
+        backend.events.clear();
+        backend.list_error = None;
+
+        // Still unfocused inside the backoff window: Core Audio is not polled.
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(2250));
+        assert!(backend.events.is_empty());
+
+        // Focus returns inside the backoff window: unmute runs on this very poll.
+        backend.focused = true;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(2500));
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::ListSessions,
+                Event::SetMute("sess-1".into(), false),
+                Event::RemoveFlag,
+            ]
+        );
+        assert!(!backend.flag_exists);
+        backend.events.clear();
+
+        // Mute again, then make the unmute attempt itself fail.
+        backend.focused = false;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(3250));
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(3500));
+        assert!(backend.events.contains(&Event::SetMute("sess-1".into(), true)));
+        backend.events.clear();
+        backend.mute_error = Some(E_FAIL);
+        backend.focused = true;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(3750));
+        assert_eq!(backend.events, vec![Event::SetMute("sess-1".into(), false)]);
+        backend.events.clear();
+
+        // A failed unmute backs off for the full 5 s: no tight retry loop.
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(4000));
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(8500));
+        assert!(backend.events.is_empty());
+        assert!(backend.flag_exists);
+
+        backend.mute_error = None;
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(8750));
+        assert_eq!(
+            backend.events,
+            vec![
+                Event::ListSessions,
+                Event::SetMute("sess-1".into(), false),
+                Event::RemoveFlag,
+            ]
+        );
+    }
+
+    #[test]
+    fn controller_shutdown_keeps_marker_when_exit_unmute_fails_or_session_unreachable() {
+        let t0 = Instant::now();
+
+        // SetMute(false) fails on exit: marker stays for startup recovery.
+        let mut backend = FakeBackend::new(&["sess-live"]);
+        let mut ctrl = mute_unfocused_controller();
+        backend.focused = false;
+        ctrl.tick(&mut backend, t0);
+        ctrl.tick(&mut backend, t0 + Duration::from_millis(250));
+        assert!(backend.flag_exists);
+        backend.events.clear();
+        backend.mute_error = Some(E_FAIL);
+        ctrl.shutdown(&mut backend);
+        assert_eq!(
+            backend.events,
+            vec![Event::ListSessions, Event::SetMute("sess-live".into(), false)]
+        );
+        assert!(backend.flag_exists, "failed exit unmute must leave the marker");
+
+        // A tracked muted session is missing from the exit scan: marker stays.
+        let mut backend2 = FakeBackend::new(&["sess-a", "sess-b"]);
+        let mut ctrl2 = mute_unfocused_controller();
+        backend2.focused = false;
+        ctrl2.tick(&mut backend2, t0);
+        ctrl2.tick(&mut backend2, t0 + Duration::from_millis(250));
+        assert!(backend2.flag_exists);
+        backend2.events.clear();
+        backend2.sessions = vec!["sess-a".into()];
+        ctrl2.shutdown(&mut backend2);
+        assert_eq!(
+            backend2.events,
+            vec![Event::ListSessions, Event::SetMute("sess-a".into(), false)]
+        );
+        assert!(backend2.flag_exists, "unreachable muted session must leave the marker");
+    }
+
+    // --- audio.ini live-reload watcher tests ---
+
+    fn ini_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-audio-ini-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        dir
+    }
+
+    #[test]
+    fn ini_watcher_reads_unchanged_oversized_audio_ini_only_once() {
+        let dir = ini_test_dir("oversized");
+        let path = dir.join(AUDIO_INI_FILE);
+        let mut body = b"Volume=40\n".to_vec();
+        body.resize(20 * 1024, b'#');
+        fs::write(&path, &body).expect("write oversized ini");
+
+        let mut watcher = IniWatcher::default();
+        for _ in 0..3 {
+            assert_eq!(watcher.poll(&path), None);
+        }
+        assert_eq!(watcher.reads, 1, "unchanged oversized audio.ini must be read once");
+
+        // Fixing the file changes its stat and is picked up.
+        fs::write(&path, b"Volume=40\n").expect("rewrite ini");
+        assert_eq!(watcher.poll(&path).and_then(|ini| ini.volume), Some(40));
+        assert_eq!(watcher.reads, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_watcher_reads_unchanged_non_utf8_audio_ini_only_once() {
+        let dir = ini_test_dir("non-utf8");
+        let path = dir.join(AUDIO_INI_FILE);
+        fs::write(&path, b"Volume=\xff\xfe50\n").expect("write non-UTF-8 ini");
+
+        let mut watcher = IniWatcher::default();
+        for _ in 0..3 {
+            assert_eq!(watcher.poll(&path), None);
+        }
+        assert_eq!(watcher.reads, 1, "unchanged non-UTF-8 audio.ini must be read once");
+
+        fs::write(&path, b"Volume=55\nMuteUnfocused=1\n").expect("rewrite ini");
+        let parsed = watcher.poll(&path).expect("valid ini applies");
+        assert_eq!(parsed.volume, Some(55));
+        assert_eq!(parsed.mute_unfocused, Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_watcher_retries_transient_read_errors_without_caching_stat() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = ini_test_dir("transient");
+        let path = dir.join(AUDIO_INI_FILE);
+        fs::write(&path, b"Volume=30\n").expect("write ini");
+
+        // An exclusive handle (share mode 0) makes the read fail with a
+        // sharing violation, as a mid-write editor can.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .expect("open exclusive");
+        let mut watcher = IniWatcher::default();
+        assert_eq!(watcher.poll(&path), None);
+        assert_eq!(watcher.poll(&path), None);
+        assert_eq!(watcher.reads, 2, "a transient error must not cache the stat");
+        drop(lock);
+
+        assert_eq!(watcher.poll(&path).and_then(|ini| ini.volume), Some(30));
+        assert_eq!(watcher.poll(&path), None);
+        assert_eq!(watcher.reads, 3);
+
+        // Deleting the file resets to defaults once.
+        fs::remove_file(&path).expect("remove ini");
+        assert_eq!(watcher.poll(&path), Some(AudioIni::default()));
+        assert_eq!(watcher.poll(&path), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     // --- XAudio2 13-slot COM vtable shim tests ---

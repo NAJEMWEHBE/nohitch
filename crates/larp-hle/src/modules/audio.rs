@@ -1657,43 +1657,52 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
-const AUDIO_DLLS_DEFAULT: &[&str] = &["acphal.dll"];
-const AUDIO_DLLS_WITH_XAUDIO2: &[&str] = &["acphal.dll", "xaudio2_9.dll"];
-
-fn module_with_device(hook_xaudio2: bool) -> HleModule {
-    let mut exports = vec![
-        hle_export!(AcpHalAllocateShapeContexts),
-        hle_export!(AcpHalReleaseShapeContexts),
-        hle_export!(AcpHalCreate),
-        hle_export!(ApuAlloc),
-        hle_export!(ApuCreateHeap),
-        hle_export!(ApuFree),
-        hle_export!(ApuIsVirtualAddressValid),
-        hle_export!(ApuMapApuAddress),
-        hle_export!(ApuMapVirtualAddress),
-    ];
-    let dlls = if hook_xaudio2 {
-        exports.push(crate::HleExport {
-            name: "XAudio2Create",
-            address: host_audio::XAudio2Create as *const () as usize,
-        });
-        exports.push(crate::HleExport {
-            name: "#1",
-            address: host_audio::XAudio2Create as *const () as usize,
-        });
-        AUDIO_DLLS_WITH_XAUDIO2
-    } else {
-        AUDIO_DLLS_DEFAULT
-    };
+fn acphal_module() -> HleModule {
     HleModule {
         name: "audio",
-        dlls,
-        exports,
+        dlls: &["acphal.dll"],
+        exports: vec![
+            hle_export!(AcpHalAllocateShapeContexts),
+            hle_export!(AcpHalReleaseShapeContexts),
+            hle_export!(AcpHalCreate),
+            hle_export!(ApuAlloc),
+            hle_export!(ApuCreateHeap),
+            hle_export!(ApuFree),
+            hle_export!(ApuIsVirtualAddressValid),
+            hle_export!(ApuMapApuAddress),
+            hle_export!(ApuMapVirtualAddress),
+        ],
     }
 }
 
-pub(crate) fn module() -> HleModule {
-    module_with_device(host_audio::device_env_active())
+/// `xaudio2_9.dll` as its own module, so its exports never answer for
+/// `acphal.dll` (or the reverse), by import or by `GetProcAddress`.
+fn xaudio2_module() -> HleModule {
+    let address = host_audio::XAudio2Create as *const () as usize;
+    HleModule {
+        name: "audio-xaudio2",
+        dlls: &["xaudio2_9.dll"],
+        exports: vec![
+            crate::HleExport {
+                name: "XAudio2Create",
+                address,
+            },
+            crate::HleExport { name: "#1", address },
+        ],
+    }
+}
+
+/// `acphal.dll`, plus `xaudio2_9.dll` only when `hook_xaudio2`.
+fn modules_with_device(hook_xaudio2: bool) -> Vec<HleModule> {
+    let mut modules = vec![acphal_module()];
+    if hook_xaudio2 {
+        modules.push(xaudio2_module());
+    }
+    modules
+}
+
+pub(crate) fn modules() -> Vec<HleModule> {
+    modules_with_device(host_audio::device_env_active())
 }
 
 #[cfg(test)]
@@ -2290,11 +2299,32 @@ mod tests {
         contexts.xma.disable(0);
     }
 
-    /// When `LARP_AUDIO_DEVICE` is unset, `audio::module()` must not register
+    /// With `LARP_AUDIO_DEVICE` set, `xaudio2_9.dll` answers only
+    /// `XAudio2Create` / `#1` and `acphal.dll` only its own exports.
+    #[test]
+    fn xaudio2_and_acphal_exports_are_scoped_to_their_own_dll() {
+        use crate::registry::lookup_in;
+        let hooked = modules_with_device(true);
+        let xaudio2_create = host_audio::XAudio2Create as *const () as usize;
+        let acp_create = AcpHalCreate as *const () as usize;
+
+        assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "XAudio2Create"), Some(xaudio2_create));
+        assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "#1"), Some(xaudio2_create));
+        assert_eq!(lookup_in(&hooked, "acphal.dll", "AcpHalCreate"), Some(acp_create));
+
+        assert_eq!(lookup_in(&hooked, "acphal.dll", "#1"), None);
+        assert_eq!(lookup_in(&hooked, "acphal.dll", "XAudio2Create"), None);
+        assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "AcpHalCreate"), None);
+        assert_eq!(lookup_in(&hooked, "xaudio2_9.dll", "ApuAlloc"), None);
+    }
+
+    /// When `LARP_AUDIO_DEVICE` is unset, `audio::modules()` must not register
     /// `xaudio2_9.dll` or any `XAudio2Create` / `#1` export.
     #[test]
     fn audio_module_has_no_xaudio2_export_when_device_env_unset() {
-        let default_mod = module_with_device(false);
+        let default_mods = modules_with_device(false);
+        assert_eq!(default_mods.len(), 1);
+        let default_mod = &default_mods[0];
         assert_eq!(default_mod.dlls, &["acphal.dll"]);
         assert!(!default_mod.serves("xaudio2_9.dll"));
         assert_eq!(default_mod.exports.len(), 9);
@@ -2306,13 +2336,19 @@ mod tests {
         );
 
         if std::env::var_os(host_audio::ENV_DEVICE).is_none_or(|v| v.is_empty()) {
-            let live_mod = module();
+            let live_mods = modules();
+            assert_eq!(live_mods.len(), 1);
+            let live_mod = &live_mods[0];
             assert_eq!(live_mod.dlls, &["acphal.dll"]);
             assert!(!live_mod.serves("xaudio2_9.dll"));
             assert_eq!(live_mod.exports.len(), 9);
         }
 
-        let hooked_mod = module_with_device(true);
+        let hooked_mods = modules_with_device(true);
+        let hooked_mod = hooked_mods
+            .iter()
+            .find(|m| m.serves("xaudio2_9.dll"))
+            .expect("xaudio2_9.dll served when hooked");
         assert!(hooked_mod.serves("xaudio2_9.dll"));
         assert!(hooked_mod.exports.iter().any(|e| e.name == "XAudio2Create"));
         assert!(hooked_mod.exports.iter().any(|e| e.name == "#1"));
