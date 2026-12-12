@@ -52,7 +52,7 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
-/// Our replacement of the heap defragmentation program's scan (0xcc..0x5dc), for the two builds
+/// Our replacement of the heap defragmentation program's scan, for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
@@ -227,7 +227,7 @@ pub(super) enum Rule {
     /// EXEC empty, and a loop left by a VCC test (`s_cbranch_vccz` back while no lane's compare
     /// holds) never ends, since no lane's compare can hold. It runs to the iteration limit
     /// with every group barrier inside it, which is what stood on the card in four runs
-    /// (a particle light-atlas pass, 0x3898..0x612c, entered with the skip at 0x377c gone).
+    /// (a particle light-atlas pass's word loop, entered with the skip in front of it gone).
     WaveWideMade,
     /// A console wave64 compute program on a host of 32-lane waves whose only wave-wide values
     /// are the allocation idiom's (`lower::wave_local` proves it, or the rule does nothing):
