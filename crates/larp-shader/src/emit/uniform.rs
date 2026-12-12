@@ -1151,6 +1151,11 @@ impl Uniformity {
         c
     }
 
+    /// Lane-index uniformity class recorded for a reachable `v_readlane_b32` at `(b, i)`.
+    pub(super) fn readlane_lane_class(&self, b: usize, i: usize) -> Option<Class> {
+        self.readlane_lane_class.get(&(b, i)).copied()
+    }
+
     /// Temporal loop-exit divergence alone for value `v` read at block `at`.
     fn temporal_div(&self, v: Value, at: usize) -> Class {
         let Some(def_b) = self.def_block.get(v.0 as usize).copied().flatten() else {

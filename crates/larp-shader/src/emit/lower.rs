@@ -1045,8 +1045,11 @@ fn collect_inst_mask_data_reads(st: &Structured, i: &Inst, mut visit: impl FnMut
             if i.writes
                 .iter()
                 .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) => {}
-        Fields::Sop { src, .. } => {
+        Fields::Sop { dst, src, .. } => {
             for op in src {
+                check_op(op);
+            }
+            if let Some(op) = dst {
                 check_op(op);
             }
         }
@@ -1143,54 +1146,6 @@ fn scc_phi_reads(p: &Program, st: &Structured) -> HashSet<Value> {
         }
     }
     out
-}
-
-/// Whether `v_readlane_b32`'s lane operand (`v.src[1]`) is `<= WaveUniform` under `u` and
-/// `plan`, matching [`super::uniform::Uniformity`]'s `readlane_lane_class`.
-fn readlane_lane_uniform(
-    u: &super::uniform::Uniformity,
-    plan: &super::uniform::ExchangePlan,
-    st: &Structured,
-    inst: &Inst,
-    v: &crate::gfx10::Valu,
-    b: usize,
-    def_block: &HashMap<Value, usize>,
-) -> bool {
-    if v.dpp.is_some() || v.sdwa.is_some() {
-        return false;
-    }
-    let has_special_or_exec = v.src.iter().any(|op| match *op {
-        Operand::Const(c) => crate::resource::inline(c).is_none(),
-        Operand::Scalar { code, dwords } if code != NULL => (0..dwords).any(|k| {
-            let c = code.wrapping_add(k);
-            c == EXEC || c == EXEC + 1
-        }),
-        _ => false,
-    });
-    if has_special_or_exec {
-        return false;
-    }
-    match v.src.get(1) {
-        Some(&Operand::Scalar { code: NULL, .. } | &Operand::Literal(_)) => true,
-        Some(&Operand::Const(c)) => crate::resource::inline(c).is_some(),
-        Some(&Operand::Scalar { code, dwords }) => (0..dwords).all(|k| {
-            inst.read(Reg::S(code.wrapping_add(k))).is_some_and(|val| {
-                let lo = st.highs.get(&val).copied().unwrap_or(val);
-                if st.masks.contains_key(&lo) {
-                    plan.is_wave_wide(super::uniform::SiteKey::Ballot(lo))
-                        && (def_block.get(&lo).copied() == Some(b)
-                            || u.use_class(lo, b) <= super::uniform::Class::WaveUniform)
-                } else {
-                    u.use_class(val, b) <= super::uniform::Class::WaveUniform
-                }
-            })
-        }),
-        Some(&Operand::Vector { reg, dwords }) => (0..dwords).all(|k| {
-            inst.read(Reg::V(reg.wrapping_add(k)))
-                .is_some_and(|val| u.use_class(val, b) <= super::uniform::Class::WaveUniform)
-        }),
-        _ => false,
-    }
 }
 
 /// Extra TGSM dwords required on a 32-lane host for a wave64 compute program (`halves` counter,
@@ -1372,6 +1327,37 @@ fn resolve_exchange_plan_inner(
             }
         })
         .collect();
+    // Values written inside a whole-wave section that leave the section (mirrors `Lower::find_sections`).
+    let section_out: HashSet<Value> = {
+        let mut inside: HashMap<Value, (usize, usize, usize)> = HashMap::new();
+        for (b, found) in sections.iter().enumerate() {
+            for (&start, sec) in found {
+                for i in start + 1..sec.end {
+                    for &(_, w) in &p.blocks[b].insts[i].writes {
+                        inside.insert(w, (b, start, sec.end));
+                    }
+                }
+            }
+        }
+        let mut out = HashSet::new();
+        if !inside.is_empty() {
+            for (b, block) in p.blocks.iter().enumerate() {
+                for phi in &block.phis {
+                    out.extend(phi.args.iter().filter(|a| inside.contains_key(a)));
+                }
+                for (i, inst) in block.insts.iter().enumerate() {
+                    for &(_, r) in &inst.reads {
+                        if let Some(&(sb, start, end)) = inside.get(&r)
+                            && !(sb == b && i > start && i < end)
+                        {
+                            out.insert(r);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
 
     let lds_op = |i: &Inst| {
         matches!(i.fields, Fields::Ds { .. })
@@ -1648,11 +1634,17 @@ fn resolve_exchange_plan_inner(
 
         // P_{k+1} = P_k ∪ new_admissible(u_k)
         let mut sites = latched_sites.clone();
+        let in_section = |b: usize, i: usize| -> bool {
+            sections[b].iter().any(|(&s, sec)| i > s && i < sec.end)
+        };
         if !local {
             if !split_wave {
                 let m = SiteMode::OneHostWave;
                 for &b in &order {
                     for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                        if in_section(b, i) {
+                            continue;
+                        }
                         if raw_firstlane(inst) {
                             let Fields::Valu(v) = &inst.fields else { continue };
                             let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
@@ -1666,18 +1658,22 @@ fn resolve_exchange_plan_inner(
                                 sites.entry(SiteKey::ReadFirstLane(b, i)).or_insert(m);
                             }
                         } else if is_vector_readlane(inst)
-                            && let Fields::Valu(v) = &inst.fields
-                            && readlane_lane_uniform(u, prev_plan, st, inst, v, b, &def_block)
+                            && u.readlane_lane_class(b, i)
+                                .is_some_and(|c| c <= Class::WaveUniform)
                         {
                             sites.entry(SiteKey::ReadLane(b, i)).or_insert(m);
                         }
                     }
                     for sec in sections[b].values() {
                         for (&w, shape) in &sec.shapes {
+                            if !section_out.contains(&w) {
+                                continue;
+                            }
                             let Some(&def_b) = def_block.get(&w) else { continue };
                             match shape {
                                 super::wave::Shape::Active(super::wave::Op::AddH, ..) => {
                                     if console_wave == 64
+                                        && wave_size == Some(64)
                                         && group > 0
                                         && group.is_multiple_of(64)
                                         && u.once_wave(def_b)
@@ -1693,7 +1689,7 @@ fn resolve_exchange_plan_inner(
                             }
                         }
                     }
-                    if !one_host_wave
+                    if !(console_wave > host_wave && one_host_wave)
                         && st.wide.contains(&b)
                         && st.wave_any.get(b).copied().flatten().is_some()
                         && matches!(
@@ -1708,7 +1704,10 @@ fn resolve_exchange_plan_inner(
                     }
                 }
                 for &lo in &mask_reads {
-                    sites.entry(SiteKey::Ballot(lo)).or_insert(m);
+                    let def_b = def_block.get(&lo).copied().unwrap_or(0);
+                    if st.active.contains(&lo) || u.once_wave(def_b) {
+                        sites.entry(SiteKey::Ballot(lo)).or_insert(m);
+                    }
                 }
                 for &w in &scc_phi_vals {
                     if def_block.contains_key(&w) {
@@ -1722,6 +1721,9 @@ fn resolve_exchange_plan_inner(
                     for &b in &order {
                         if u.once_barrier(b) {
                             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                                if in_section(b, i) {
+                                    continue;
+                                }
                                 if raw_firstlane(inst) {
                                     let Fields::Valu(v) = &inst.fields else { continue };
                                     let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
@@ -1739,10 +1741,8 @@ fn resolve_exchange_plan_inner(
                                         sites.entry(key).or_insert(m);
                                     }
                                 } else if is_vector_readlane(inst)
-                                    && let Fields::Valu(v) = &inst.fields
-                                    && readlane_lane_uniform(
-                                        u, prev_plan, st, inst, v, b, &def_block,
-                                    )
+                                    && u.readlane_lane_class(b, i)
+                                        .is_some_and(|c| c <= Class::WaveUniform)
                                 {
                                     sites.entry(SiteKey::ReadLane(b, i)).or_insert(m);
                                 }
@@ -1759,6 +1759,9 @@ fn resolve_exchange_plan_inner(
                         }
                         for sec in sections[b].values() {
                             for (&w, shape) in &sec.shapes {
+                                if !section_out.contains(&w) {
+                                    continue;
+                                }
                                 let Some(&def_b) = def_block.get(&w) else { continue };
                                 if !u.once_barrier(def_b) {
                                     continue;
@@ -1803,6 +1806,7 @@ fn resolve_exchange_plan_inner(
                                 trial_sites.insert(SiteKey::WideBranch(b), m);
                             }
                             let mut trial_plan = prev_plan.clone();
+                            trial_plan.split_lds = split_lds;
                             trial_plan.sites = trial_sites;
                             let Some(u_trial) = analyze_uniformity(
                                 p,
@@ -5432,10 +5436,7 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let def_b = made.unwrap_or(0);
         let key = super::uniform::SiteKey::Ballot(lo);
-        let whole = self.exchange.is_some()
-            && !self.local
-            && self.uniformity.as_ref().is_some_and(|u| u.once_barrier(def_b))
-            && self.plan.is_wave_wide(key);
+        let whole = !self.plan.local && self.plan.is_wave_wide(key);
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(def_b);
@@ -8000,7 +8001,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let lds_sync_block = if self.local {
+        let lds_sync_block = if self.plan.local {
             self.plan.split_lds && self.uniformity.as_ref().is_some_and(|u| u.once_barrier(b))
         } else {
             self.plan.is_halves_exchange(super::uniform::SiteKey::DsReadBlock(b))
@@ -8019,7 +8020,7 @@ impl<'a> Lower<'a> {
             self.close_span();
         }
         if lds_barrier {
-            if !self.local {
+            if !self.plan.local {
                 self.record_emitted_site(super::uniform::SiteKey::DsReadBlock(b));
             }
             // the two host waves of a console wave meet before each LDS access: what the other
@@ -8188,7 +8189,7 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
-        if !self.local {
+        if !self.plan.local {
             self.record_emitted_site(super::uniform::SiteKey::DsReadBlock(self.cur_ir));
         }
         self.meets.push(self.cur_ir);
@@ -18818,6 +18819,47 @@ mod wave64_barrier_gating_tests {
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
+    fn push_s_not_b32(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x007 << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_not_b64(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x008 << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_and_saveexec_b32(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x03C << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_add_f64(code: &mut Vec<u8>, vdst: u8, src0: u32, src1: u32) {
+        // VOP3 v_add_f64 (op 0x164).
+        let w0 = (0x35_u32 << 26) | (0x164_u32 << 16) | u32::from(vdst);
+        let w1 = (src0 & 0x1FF) | ((src1 & 0x1FF) << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_s_addk_i32(code: &mut Vec<u8>, sdst: u8, imm: i16) {
+        // SOPK s_addk_i32 (op 0x00f).
+        let w0 = (0xB_u32 << 28) | (0x00F_u32 << 23) | (u32::from(sdst) << 16) | u32::from(imm as u16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_mulk_i32(code: &mut Vec<u8>, sdst: u8, imm: i16) {
+        // SOPK s_mulk_i32 (op 0x010).
+        let w0 = (0xB_u32 << 28) | (0x010_u32 << 23) | (u32::from(sdst) << 16) | u32::from(imm as u16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_bitset1_b32(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        // SOP1 s_bitset1_b32 (op 0x01d).
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x01D << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
     fn build_cs_wave(
         wave64: bool,
         threads: [u32; 3],
@@ -18954,6 +18996,7 @@ mod wave64_barrier_gating_tests {
             };
 
             let assert_plan_and_emitted = |tag: &str,
+                                           p: &Program,
                                            resolved: &Result<ResolvedPlan, Box<PlanError>>,
                                            result: &Result<Lowered, ShaderError>| {
                 if let Ok(rp) = resolved
@@ -18975,6 +19018,30 @@ mod wave64_barrier_gating_tests {
                     }
                     if let Ok(rp) = resolved {
                         assert_eq!(l.plan, rp.plan, "{tag}: Lowered plan differs from resolved plan");
+                        // Lemma 3 reverse check: every planned HalvesExchange site must be emitted
+                        // by lowering (except a latched ReadFirstLane whose src became <= WaveUniform,
+                        // which lowering validly elides via the alike fast path per Lemma 2).
+                        let u = rp.uniformity.as_ref();
+                        for (&key, &mode) in &l.plan.sites {
+                            if mode != SiteMode::HalvesExchange {
+                                continue;
+                            }
+                            if l.emitted_sites.contains(&key) {
+                                continue;
+                            }
+                            let sound_alike_rfl = matches!(key, SiteKey::ReadFirstLane(b, i)
+                                if u.is_some_and(|u| {
+                                    matches!(&p.blocks[b].insts[i].fields, Fields::Valu(v)
+                                        if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                                            if p.blocks[b].insts[i].read(Reg::V(reg))
+                                                .is_some_and(|val| u.use_class(val, b) <= Class::WaveUniform)))
+                                }));
+                            assert!(
+                                sound_alike_rfl,
+                                "{tag}: planned HalvesExchange site {key:?} was NOT emitted by lowering (emitted={:?})",
+                                l.emitted_sites
+                            );
+                        }
                     }
                 }
             };
@@ -19025,7 +19092,7 @@ mod wave64_barrier_gating_tests {
                                     let tag = format!(
                                         "{op:?} wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                     );
-                                    assert_plan_and_emitted(&tag, &resolved, &result);
+                                    assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                     let op_name = match op {
                                         LaneOp::RflVec | LaneOp::RflScalar | LaneOp::RflConst => {
                                             "v_readfirstlane_b32"
@@ -19129,7 +19196,7 @@ mod wave64_barrier_gating_tests {
                                 let tag = format!(
                                     "Ballot wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                 let bcnt_name = if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
                                 let (site_b, site_i) = site_of_inst(&p, bcnt_name);
                                 let lo = p.blocks[site_b].insts[site_i]
@@ -19211,7 +19278,7 @@ mod wave64_barrier_gating_tests {
                                 let tag = format!(
                                     "SccWaveTest wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                 let and_name = if wave64 { "s_and_b64" } else { "s_and_b32" };
                                 let (site_b, site_i) = site_of_inst(&p, and_name);
                                 let scc_w = p.blocks[site_b].insts[site_i]
@@ -19300,7 +19367,7 @@ mod wave64_barrier_gating_tests {
                                 let tag = format!(
                                     "WaveReduction wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                 let save_name = if wave64 {
                                     "s_or_saveexec_b64"
                                 } else {
@@ -19398,7 +19465,7 @@ mod wave64_barrier_gating_tests {
                                 let tag = format!(
                                     "HalfSum wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                 let save_name = if wave64 {
                                     "s_or_saveexec_b64"
                                 } else {
@@ -19485,25 +19552,18 @@ mod wave64_barrier_gating_tests {
                             let key = SiteKey::WideBranch(wide_d);
 
                             for &local in &bools {
-                                let (_p, _st, _io, _res, resolved, result) =
+                                let (p, _st, _io, _res, resolved, result) =
                                     run_cell(&native, Some(&st_wide), local, true, storage, 8190);
                                 let tag = format!(
                                     "WideBranch wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                 match &resolved {
                                     Ok(rp) => {
                                         let mode = rp.plan.mode(key);
-                                        if group <= 32 {
+                                        if wave64 && group <= 32 {
                                             assert_eq!(mode, SiteMode::None, "{tag}");
-                                            if wave64 {
-                                                assert!(result.is_err(), "{tag}");
-                                            } else {
-                                                let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                                assert!(l.emitted_sites.is_empty(), "{tag}");
-                                                assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                                validate_dxil(&l.dxil);
-                                            }
+                                            assert!(result.is_err(), "{tag}");
                                         } else if !wave64 {
                                             assert_eq!(
                                                 mode,
@@ -19558,7 +19618,7 @@ mod wave64_barrier_gating_tests {
                                 let tag = format!(
                                     "DsReadBlock wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                assert_plan_and_emitted(&tag, &p, &resolved, &result);
                                 let (site_b, _) = site_of_inst(&p, "ds_read_b32");
                                 let key = SiteKey::DsReadBlock(site_b);
                                 match &resolved {
@@ -19595,6 +19655,20 @@ mod wave64_barrier_gating_tests {
                                             validate_dxil(&l.dxil);
                                         } else if local {
                                             assert_eq!(mode, SiteMode::None, "{tag}");
+                                            if rp.plan.split_lds && want_once {
+                                                let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                                assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                assert!(
+                                                    l.lds_meetings[0] >= 2,
+                                                    "{tag}: split_lds in local mode must emit LDS meetings; got {:?}",
+                                                    l.lds_meetings
+                                                );
+                                                assert!(
+                                                    l.calls_to("dx.op.barrier").len() >= 2,
+                                                    "{tag}: split_lds in local mode must emit LDS barriers"
+                                                );
+                                                validate_dxil(&l.dxil);
+                                            }
                                         } else {
                                             assert_eq!(mode, SiteMode::None, "{tag}");
                                             assert!(result.is_err(), "{tag}");
@@ -19603,6 +19677,223 @@ mod wave64_barrier_gating_tests {
                                     Err(_) => assert!(result.is_err(), "{tag}"),
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        });
+
+        // 9. Native host_wave = 64 matrix extension:
+        //    - WideBranch(OneHostWave) on native hosts (cw <= hw)
+        //    - HalfSum(OneHostWave) requiring once_wave && group % 64 == 0
+        //    - Ballot(OneHostWave) of !st.active mask requiring once_wave
+        with_host_max_wave(64, || {
+            let native_groups = [32u32, 64, 96, 128];
+
+            // 9a. WideBranch on native host_wave = 64
+            for &wave64 in &bools {
+                for &group in &native_groups {
+                    for &want_once in &bools {
+                        let native = build_cs_wave(wave64, [group, 1, 1], 0, |code| {
+                            push_v_mov_src(code, 3, 128);
+                            let skip = begin_div_guard(code, want_once);
+                            push_v_and_b32(code, 1, 129, 0);
+                            push_v_cmp_ne_u32_vcc(code, 128, 1);
+                            let to_arm2 = code.len();
+                            code.extend_from_slice(&0u32.to_le_bytes());
+                            push_v_mov_src(code, 3, 129);
+                            let to_join = code.len();
+                            code.extend_from_slice(&0u32.to_le_bytes());
+                            let arm2 = code.len();
+                            patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                            push_v_mov_src(code, 3, 135);
+                            let join = code.len();
+                            patch_s_cbranch(code, to_join, 0x002, join);
+                            end_div_guard(code, skip);
+                            push_image_store_2d(code, 3, 0, 12);
+                        });
+                        let p = crate::spill::build(&native).expect("ir");
+                        let wide_d = p
+                            .blocks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| b.insts.iter().any(|i| i.name() == "v_cmp_ne_u32"))
+                            .map(|(idx, _)| idx)
+                            .next_back()
+                            .expect("wide_d");
+                        let st = crate::structure::structure_wide(&p, &HashSet::from([wide_d]))
+                            .expect("wide");
+                        let io = crate::io::raise(&p, &native).expect("io");
+                        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                            .expect("res");
+                        let key = SiteKey::WideBranch(wide_d);
+                        for &local in &bools {
+                            let tag = format!(
+                                "Native64 WideBranch wave64={wave64} group={group} once={want_once} local={local}"
+                            );
+                            let rp = resolve_exchange_plan_inner(
+                                &p, &st, &io, &native, &res, false, local, local,
+                            )
+                            .ok()
+                            .unwrap_or_else(|| panic!("{tag}: resolve must succeed"));
+                            let u = rp.uniformity.as_ref().expect("u");
+                            assert!(rp.plan.verify_against(u).is_ok(), "{tag}");
+                            assert_eq!(
+                                rp.plan.mode(key),
+                                if local { SiteMode::None } else { SiteMode::OneHostWave },
+                                "{tag}"
+                            );
+                            let do_lower = || {
+                                lower(&Parts {
+                                    native: &native,
+                                    p: &p,
+                                    st: &st,
+                                    io: &io,
+                                    res: &res,
+                                    inputs: Vec::new(),
+                                    outputs: Vec::new(),
+                                    prims: Vec::new(),
+                                    mesh_stride: 0,
+                                })
+                            };
+                            let l = if local {
+                                with_local_waves_any(do_lower)
+                            } else {
+                                do_lower()
+                            }
+                            .unwrap_or_else(|e| panic!("{tag}: {e}"));
+                            assert!(l.emitted_sites.is_empty(), "{tag}");
+                            assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                            validate_dxil(&l.dxil);
+                        }
+                    }
+                }
+            }
+
+            // 9b. HalfSum(OneHostWave) on native host_wave = 64 requiring once_wave && group % 64 == 0
+            for &group in &native_groups {
+                for &want_once in &bools {
+                    let native = build_cs([group, 1, 1], 0, |code| {
+                        push_v_mov_src(code, 8, 128);
+                        let skip = begin_div_guard(code, want_once);
+                        push_s_or_saveexec_b64(code, 4, 193);
+                        push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                        push_v_add_f16_dpp16(code, 2, 2, 2, 0x161);
+                        push_v_add_f16_dpp16(code, 2, 2, 2, 0x162);
+                        push_v_add_f16_dpp16(code, 2, 2, 2, 0x164);
+                        push_v_add_f16_dpp16(code, 2, 2, 2, 0x168);
+                        push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                        push_v_add_f16(code, 2, 256 + 3, 2);
+                        push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+                        push_v_readlane_b32_src(code, 7, 256 + 2, 160);
+                        push_v_mov_src(code, 3, 7);
+                        push_v_add_f16(code, 8, 6, 3);
+                        push_s_mov_b64(code, crate::ir::EXEC, 4);
+                        end_div_guard(code, skip);
+                        push_image_store_2d(code, 8, 0, 12);
+                    });
+                    let run = lower_once(&native);
+                    let (site_b, _) = site_of_inst(&run.p, "s_or_saveexec_b64");
+                    let secs = super::super::wave::sections(&run.p, site_b);
+                    let out_w = secs
+                        .values()
+                        .flat_map(|s| s.shapes.iter())
+                        .find_map(|(&w, sh)| {
+                            matches!(
+                                sh,
+                                super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..)
+                            )
+                            .then_some(w)
+                        })
+                        .expect("HalfSum output");
+                    let tag = format!("Native64 HalfSum group={group} once={want_once}");
+                    let rp = resolve_exchange_plan_inner(
+                        &run.p, &run.st, &run.io, &native, &run.res, false, false, false,
+                    )
+                    .ok()
+                    .unwrap_or_else(|| panic!("{tag}: resolve must succeed"));
+                    let u = rp.uniformity.as_ref().expect("u");
+                    assert!(rp.plan.verify_against(u).is_ok(), "{tag}");
+                    if group.is_multiple_of(64) && want_once {
+                        assert_eq!(rp.plan.mode(SiteKey::HalfSum(out_w)), SiteMode::OneHostWave, "{tag}");
+                        let l = run.result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                        assert!(l.emitted_sites.is_empty(), "{tag}");
+                        assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                        validate_dxil(&l.dxil);
+                    } else {
+                        assert_eq!(rp.plan.mode(SiteKey::HalfSum(out_w)), SiteMode::None, "{tag}");
+                        assert!(run.result.is_err(), "{tag}");
+                    }
+                }
+            }
+
+            // 9c. Ballot(OneHostWave) of inactive mask (!st.active) on native host_wave = 64
+            for &wave64 in &bools {
+                for &group in &[32u32, 64] {
+                    for &want_once in &bools {
+                        let native = build_cs_wave(wave64, [group, 1, 1], 0, |code| {
+                            push_s_mov_lit(code, 25, 0);
+                            push_v_and_b32(code, 1, 129, 0);
+                            push_v_cmp_ne_u32_vcc(code, 128, 1);
+                            if wave64 {
+                                push_s_and_saveexec_b64(code, 2, 106);
+                            } else {
+                                push_s_and_saveexec_b32(code, 2, 106);
+                            }
+                            let to_skip = if !want_once {
+                                let pos = code.len();
+                                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_execz
+                                Some(pos)
+                            } else {
+                                None
+                            };
+                            push_v_cmp_ne_u32_vcc(code, 128, 0);
+                            if wave64 {
+                                push_s_not_b64(code, 20, 106);
+                                push_s_bcnt1_i32_b64(code, 25, 20);
+                            } else {
+                                push_s_not_b32(code, 20, 106);
+                                push_s_bcnt1_i32_b32(code, 25, 20);
+                            }
+                            if let Some(pos) = to_skip {
+                                let skip = code.len();
+                                patch_s_cbranch(code, pos, 0x008, skip);
+                            }
+                            if wave64 {
+                                push_s_mov_b64(code, crate::ir::EXEC, 2);
+                            } else {
+                                push_s_mov_src(code, crate::ir::EXEC, 2);
+                            }
+                            push_v_mov_src(code, 10, 25);
+                            push_image_store_2d(code, 10, 0, 12);
+                        });
+                        let run = lower_once(&native);
+                        let bcnt_name = if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
+                        let (bcnt_b, bcnt_i) = site_of_inst(&run.p, bcnt_name);
+                        let lo = run.p.blocks[bcnt_b].insts[bcnt_i]
+                            .read(Reg::S(20))
+                            .expect("inactive_lo");
+                        assert!(!run.st.active.contains(&lo));
+                        let tag = format!(
+                            "Native64 InactiveBallot wave64={wave64} group={group} once={want_once}"
+                        );
+                        let rp = resolve_exchange_plan_inner(
+                            &run.p, &run.st, &run.io, &native, &run.res, false, false, false,
+                        )
+                        .ok()
+                        .unwrap_or_else(|| panic!("{tag}: resolve must succeed"));
+                        let u = rp.uniformity.as_ref().expect("u");
+                        assert!(rp.plan.verify_against(u).is_ok(), "{tag}");
+                        assert_eq!(u.once_wave(bcnt_b), want_once, "{tag}");
+                        if want_once {
+                            assert_eq!(rp.plan.mode(SiteKey::Ballot(lo)), SiteMode::OneHostWave, "{tag}");
+                            let l = run.result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                            assert!(l.emitted_sites.is_empty(), "{tag}");
+                            assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                            validate_dxil(&l.dxil);
+                        } else {
+                            assert_eq!(rp.plan.mode(SiteKey::Ballot(lo)), SiteMode::None, "{tag}");
+                            assert!(run.result.is_err(), "{tag}");
                         }
                     }
                 }
@@ -20349,6 +20640,905 @@ mod wave64_barrier_gating_tests {
             for &emitted in &l.emitted_sites {
                 assert_eq!(l.plan.mode(emitted), SiteMode::HalvesExchange);
             }
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_l4_ballot_one_host_wave_inactive_mask_requires_once_wave() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        // L4: inactive mask (!st.active) in a !once_wave block under !split_wave must NOT enter
+        // the plan (so resolve_exchange_plan does not fail verify_against), while an active mask
+        // in the same block enters as OneHostWave; lowering the inactive mask refuses MASK_ELSEWHERE.
+        for (wave64, hw, group) in [
+            (true, 32u32, 32u32),
+            (false, 32, 32),
+            (true, 64, 64),
+        ] {
+            with_host_max_wave(hw, || {
+                let native = build_cs_wave(wave64, [group, 1, 1], 0, |code| {
+                    push_s_mov_lit(code, 24, 0);
+                    push_s_mov_lit(code, 25, 0);
+                    push_v_and_b32(code, 1, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 1);
+                    if wave64 {
+                        push_s_and_saveexec_b64(code, 2, 106);
+                    } else {
+                        push_s_and_saveexec_b32(code, 2, 106);
+                    }
+                    let to_skip = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_execz skip
+                    push_v_cmp_ne_u32_vcc(code, 128, 0);
+                    if wave64 {
+                        push_s_and_b64(code, 20, crate::ir::EXEC, 106); // active mask (st.active)
+                        push_s_bcnt1_i32_b64(code, 24, 20);
+                        push_s_not_b64(code, 22, 106); // complement mask (!st.active)
+                        push_s_bcnt1_i32_b64(code, 25, 22);
+                    } else {
+                        push_s_and_b32(code, 20, crate::ir::EXEC, 106); // active mask (st.active)
+                        push_s_bcnt1_i32_b32(code, 24, 20);
+                        push_s_not_b32(code, 22, 106); // complement mask (!st.active)
+                        push_s_bcnt1_i32_b32(code, 25, 22);
+                    }
+                    let skip = code.len();
+                    patch_s_cbranch(code, to_skip, 0x008, skip);
+                    if wave64 {
+                        push_s_mov_b64(code, crate::ir::EXEC, 2);
+                    } else {
+                        push_s_mov_src(code, crate::ir::EXEC, 2);
+                    }
+                    push_s_add_u32(code, 24, 24, 25);
+                    push_v_mov_src(code, 10, 24);
+                    push_image_store_2d(code, 10, 0, 12);
+                });
+                let run = lower_once(&native);
+                let bcnt_name = if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
+                let bcnts: Vec<(usize, usize)> = run
+                    .p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(b, blk)| {
+                        blk.insts
+                            .iter()
+                            .enumerate()
+                            .filter(move |(_, i)| i.name() == bcnt_name)
+                            .map(move |(i, _)| (b, i))
+                    })
+                    .collect();
+                assert_eq!(bcnts.len(), 2, "wave64={wave64} hw={hw} group={group}");
+                let active_lo = run.p.blocks[bcnts[0].0].insts[bcnts[0].1]
+                    .read(Reg::S(20))
+                    .expect("active_lo");
+                let inactive_lo = run.p.blocks[bcnts[1].0].insts[bcnts[1].1]
+                    .read(Reg::S(22))
+                    .expect("inactive_lo");
+                assert!(run.st.active.contains(&active_lo));
+                assert!(!run.st.active.contains(&inactive_lo));
+
+                let resolved = resolve_exchange_plan(
+                    &run.p,
+                    &run.st,
+                    &run.io,
+                    &native,
+                    &run.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "L4 wave64={wave64} hw={hw} group={group}: resolve_exchange_plan must succeed"
+                    )
+                });
+                let u = resolved.uniformity.as_ref().expect("u");
+                assert!(!u.once_wave(bcnts[0].0));
+                assert_eq!(
+                    resolved.plan.mode(SiteKey::Ballot(active_lo)),
+                    SiteMode::OneHostWave,
+                    "active mask in !once_wave must be OneHostWave (wave64={wave64} hw={hw} group={group})"
+                );
+                assert_eq!(
+                    resolved.plan.mode(SiteKey::Ballot(inactive_lo)),
+                    SiteMode::None,
+                    "inactive mask in !once_wave must NOT enter plan (wave64={wave64} hw={hw} group={group})"
+                );
+                assert!(
+                    matches!(
+                        &run.result,
+                        Err(ShaderError::Unsupported { what, .. }) if *what == MASK_ELSEWHERE
+                    ),
+                    "inactive mask in !once_wave must refuse with MASK_ELSEWHERE (wave64={wave64} hw={hw} group={group}); got {:?}",
+                    run.result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn plan_low1_ballot_inactive_mask_once_wave_on_native_hosts() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        // LOW-1: inactive mask (!st.active) in a once_wave(def_b) block on native hosts
+        // (cw=32 hw=32, cw=64 hw=64 including group=32) and cw=64 hw=32 group=32: plan admits
+        // Ballot(OneHostWave), verify_against accepts, and lowering succeeds Ok with 0 barriers.
+        for (wave64, hw, group) in [
+            (false, 32u32, 32u32),
+            (false, 32, 64),
+            (true, 64, 32),
+            (true, 64, 64),
+            (true, 32, 32),
+        ] {
+            with_host_max_wave(hw, || {
+                let native = build_cs_wave(wave64, [group, 1, 1], 0, |code| {
+                    // Narrow EXEC in-block without branching so block 0 stays once_wave == true
+                    // while s_not_b{32,64} writes a mask outside st.active.
+                    push_v_and_b32(code, 1, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 1);
+                    if wave64 {
+                        push_s_and_saveexec_b64(code, 2, 106);
+                    } else {
+                        push_s_and_saveexec_b32(code, 2, 106);
+                    }
+                    push_v_cmp_ne_u32_vcc(code, 128, 0);
+                    if wave64 {
+                        push_s_not_b64(code, 20, 106); // !st.active in block 0 (once_wave == true)
+                        push_s_bcnt1_i32_b64(code, 25, 20);
+                        push_s_mov_b64(code, crate::ir::EXEC, 2);
+                    } else {
+                        push_s_not_b32(code, 20, 106); // !st.active in block 0 (once_wave == true)
+                        push_s_bcnt1_i32_b32(code, 25, 20);
+                        push_s_mov_src(code, crate::ir::EXEC, 2);
+                    }
+                    push_v_mov_src(code, 10, 25);
+                    push_image_store_2d(code, 10, 0, 12);
+                });
+                let run = lower_once(&native);
+                let bcnt_name = if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
+                let bcnt_b = block_of_inst(&run.p, bcnt_name);
+                let inactive_lo = run.p.blocks[bcnt_b]
+                    .insts
+                    .iter()
+                    .find(|i| i.name() == bcnt_name)
+                    .unwrap()
+                    .read(Reg::S(20))
+                    .expect("inactive_lo");
+                assert!(!run.st.active.contains(&inactive_lo));
+
+                let resolved = resolve_exchange_plan(
+                    &run.p,
+                    &run.st,
+                    &run.io,
+                    &native,
+                    &run.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .expect("resolve plan");
+                let u = resolved.uniformity.as_ref().expect("u");
+                assert!(u.once_wave(bcnt_b));
+                assert_eq!(
+                    resolved.plan.mode(SiteKey::Ballot(inactive_lo)),
+                    SiteMode::OneHostWave,
+                    "LOW-1 wave64={wave64} hw={hw} group={group}: Ballot must be OneHostWave"
+                );
+                let l = run.result.unwrap_or_else(|e| {
+                    panic!("LOW-1 wave64={wave64} hw={hw} group={group}: must lower Ok, got {e}")
+                });
+                assert!(l.emitted_sites.is_empty());
+                assert_eq!(l.calls_to("dx.op.barrier").len(), 0);
+                validate_dxil(&l.dxil);
+            });
+        }
+    }
+
+    #[test]
+    fn plan_m2_wide_branch_one_host_wave_native_vs_split_host() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        let make_wide = |wave64: bool, group: u32| {
+            let native = build_cs_wave(wave64, [group, 1, 1], 0, |code| {
+                push_v_mov_src(code, 3, 128);
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_mov_src(code, 3, 129);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_v_mov_src(code, 3, 135);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_image_store_2d(code, 3, 0, 12);
+            });
+            let p = crate::spill::build(&native).expect("ir");
+            let wide_d = block_of_inst(&p, "v_cmp_ne_u32");
+            let st = crate::structure::structure_wide(&p, &HashSet::from([wide_d])).expect("wide");
+            let io = crate::io::raise(&p, &native).expect("io");
+            let res =
+                crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+            (native, p, st, io, res, wide_d)
+        };
+
+        // Native hosts (console_wave <= host_wave): OneHostWave WideBranch admitted & lowers Ok.
+        for (wave64, hw, group) in [
+            (false, 32u32, 32u32),
+            (false, 32, 64),
+            (true, 64, 32),
+            (true, 64, 64),
+            (true, 64, 128),
+            (false, 64, 32),
+        ] {
+            with_host_max_wave(hw, || {
+                let (native, p, st, io, res, wide_d) = make_wide(wave64, group);
+                let resolved =
+                    resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                        .ok()
+                        .expect("resolve plan");
+                assert_eq!(
+                    resolved.plan.mode(SiteKey::WideBranch(wide_d)),
+                    SiteMode::OneHostWave,
+                    "M2 native wave64={wave64} hw={hw} group={group} must admit WideBranch(OneHostWave)"
+                );
+                let l = lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+                .unwrap_or_else(|e| {
+                    panic!("M2 native wave64={wave64} hw={hw} group={group} must lower Ok: {e}")
+                });
+                assert!(l.emitted_sites.is_empty());
+                assert_eq!(l.calls_to("dx.op.barrier").len(), 0);
+                validate_dxil(&l.dxil);
+            });
+        }
+
+        // Split host with one host wave (cw=64 hw=32 group<=32): omitted & refuses cleanly.
+        for group in [16u32, 32] {
+            with_host_max_wave(32, || {
+                let (native, p, st, io, res, wide_d) = make_wide(true, group);
+                let resolved =
+                    resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                        .ok()
+                        .expect("resolve plan");
+                assert_eq!(resolved.plan.mode(SiteKey::WideBranch(wide_d)), SiteMode::None);
+                take_needs();
+                let lowered = lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                });
+                assert!(lowered.is_err());
+                assert!(take_needs().is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn plan_l4_half_sum_one_host_wave_requires_once_wave() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        let emit_half_sum = |code: &mut Vec<u8>| {
+            push_s_or_saveexec_b64(code, 4, 193);
+            push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+            push_v_add_f16_dpp16(code, 2, 2, 2, 0x161);
+            push_v_add_f16_dpp16(code, 2, 2, 2, 0x162);
+            push_v_add_f16_dpp16(code, 2, 2, 2, 0x164);
+            push_v_add_f16_dpp16(code, 2, 2, 2, 0x168);
+            push_v_permlanex16_b32(code, 3, 2, 128, 128);
+            push_v_add_f16(code, 2, 256 + 3, 2);
+            push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+            push_v_readlane_b32_src(code, 7, 256 + 2, 160);
+            push_v_mov_src(code, 3, 7);
+            push_v_add_f16(code, 8, 6, 3);
+            push_s_mov_b64(code, crate::ir::EXEC, 4);
+        };
+
+        with_host_max_wave(64, || {
+            // (a) !once_wave block on native wave64: omitted from plan and refused by lowering.
+            for group in [64u32, 128] {
+                let native = build_cs([group, 1, 1], 0, |code| {
+                    push_v_mov_src(code, 8, 128);
+                    push_v_and_b32(code, 11, 130, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 11);
+                    let to_skip = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    emit_half_sum(code);
+                    let skip = code.len();
+                    patch_s_cbranch(code, to_skip, 0x006, skip);
+                    push_image_store_2d(code, 8, 0, 12);
+                });
+                let run = lower_once(&native);
+                let site_b = block_of_inst(&run.p, "s_or_saveexec_b64");
+                let secs = super::super::wave::sections(&run.p, site_b);
+                let out_w = secs
+                    .values()
+                    .flat_map(|s| s.shapes.iter())
+                    .find_map(|(&w, sh)| {
+                        matches!(sh, super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..))
+                            .then_some(w)
+                    })
+                    .expect("HalfSum output");
+                let resolved = resolve_exchange_plan(
+                    &run.p,
+                    &run.st,
+                    &run.io,
+                    &native,
+                    &run.res,
+                    false,
+                    false,
+                    false,
+                )
+                .ok()
+                .expect("resolve plan");
+                let u = resolved.uniformity.as_ref().expect("u");
+                assert!(!u.once_wave(site_b));
+                assert_eq!(resolved.plan.mode(SiteKey::HalfSum(out_w)), SiteMode::None);
+                assert!(run.result.is_err(), "native wave64 HalfSum in !once_wave must refuse");
+            }
+
+            // (b) once_wave && !once_group block (behind v_readfirstlane branch, group=128) on
+            // native wave64: admitted as OneHostWave and lowers Ok with 0 barriers.
+            let native = build_cs([128, 1, 1], 0, |code| {
+                push_v_mov_src(code, 8, 128);
+                push_v_readfirstlane_b32(code, 10, 0);
+                push_s_cmp_eq_u32(code, 10, 128);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                emit_half_sum(code);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x004, skip);
+                push_image_store_2d(code, 8, 0, 12);
+            });
+            let run = lower_once(&native);
+            let site_b = block_of_inst(&run.p, "s_or_saveexec_b64");
+            let secs = super::super::wave::sections(&run.p, site_b);
+            let out_w = secs
+                .values()
+                .flat_map(|s| s.shapes.iter())
+                .find_map(|(&w, sh)| {
+                    matches!(sh, super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..))
+                        .then_some(w)
+                })
+                .expect("HalfSum output");
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            let u = resolved.uniformity.as_ref().expect("u");
+            assert!(u.once_wave(site_b));
+            assert!(!u.once_group(site_b));
+            assert_eq!(resolved.plan.mode(SiteKey::HalfSum(out_w)), SiteMode::OneHostWave);
+            let l = run.result.expect("native wave64 HalfSum in once_wave must lower Ok");
+            assert!(l.emitted_sites.is_empty());
+            assert_eq!(l.calls_to("dx.op.barrier").len(), 0);
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_low2_active_f64_one_host_wave_in_divergent_block() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        let emit_active_f64 = |code: &mut Vec<u8>| {
+            push_v_add_nc_u32(code, 1, 129, 0); // v1 = v0 + 1
+            push_s_or_saveexec_b64(code, 4, 193);
+            push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+            push_v_cndmask_b32_vop3(code, 3, 128, 256 + 1, 4);
+            for ctrl in [0x161u16, 0x162, 0x164, 0x168] {
+                push_v_mov_b32_dpp(code, 4, 2, ctrl, 0xF, 0xF, false);
+                push_v_mov_b32_dpp(code, 5, 3, ctrl, 0xF, 0xF, false);
+                push_v_add_f64(code, 2, 256 + 2, 256 + 4);
+            }
+            push_v_permlanex16_b32(code, 4, 2, 128, 128);
+            push_v_permlanex16_b32(code, 5, 3, 128, 128);
+            push_v_add_f64(code, 2, 256 + 2, 256 + 4);
+            push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+            push_v_readlane_b32_src(code, 7, 256 + 3, 128);
+            push_v_readlane_b32_src(code, 8, 256 + 2, 160);
+            push_v_readlane_b32_src(code, 9, 256 + 3, 160);
+            push_v_mov_src(code, 4, 8);
+            push_v_mov_src(code, 5, 9);
+            push_v_add_f64(code, 6, 6, 256 + 4); // writes v6 (lo) and v7 (hi)
+            push_s_mov_b64(code, crate::ir::EXEC, 4);
+        };
+
+        with_host_max_wave(32, || {
+            // (a) LOW-2: cw=64 hw=32 group=32 (one_host_wave) in a !once_wave block must admit
+            // WaveReduction(OneHostWave) and lower Ok with 0 barriers.
+            let native32 = build_cs([32, 1, 1], 0, |code| {
+                push_v_mov_src(code, 6, 128);
+                push_v_mov_src(code, 7, 128);
+                push_v_and_b32(code, 11, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 11);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                emit_active_f64(code);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+                push_v_add_nc_u32(code, 8, 256 + 6, 7);
+                push_image_store_2d(code, 8, 0, 12);
+            });
+            let run32 = lower_once(&native32);
+            let sec_b = block_of_inst(&run32.p, "s_or_saveexec_b64");
+            let secs = super::super::wave::sections(&run32.p, sec_b);
+            let f64_outs: Vec<Value> = secs
+                .values()
+                .flat_map(|s| s.shapes.iter())
+                .filter_map(|(&w, sh)| {
+                    matches!(sh, super::super::wave::Shape::ActiveF64(..)).then_some(w)
+                })
+                .collect();
+            assert_eq!(f64_outs.len(), 2, "expected lo and hi ActiveF64 outputs");
+            let resolved32 = resolve_exchange_plan(
+                &run32.p,
+                &run32.st,
+                &run32.io,
+                &native32,
+                &run32.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            let u32 = resolved32.uniformity.as_ref().expect("u32");
+            assert!(!u32.once_wave(sec_b));
+            for &w in &f64_outs {
+                assert_eq!(
+                    resolved32.plan.mode(SiteKey::WaveReduction(w)),
+                    SiteMode::OneHostWave,
+                    "LOW-2: group=32 ActiveF64 in !once_wave must be OneHostWave"
+                );
+            }
+            let l32 = run32.result.expect("LOW-2: group=32 ActiveF64 in !once_wave must lower Ok");
+            assert!(l32.emitted_sites.is_empty());
+            assert_eq!(l32.calls_to("dx.op.barrier").len(), 0);
+            validate_dxil(&l32.dxil);
+
+            // (b) Control: same shader at group=64 (!once_wave) must refuse; once_wave lowers Ok
+            // with HalvesExchange.
+            let native64_div = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_src(code, 6, 128);
+                push_v_mov_src(code, 7, 128);
+                push_v_and_b32(code, 11, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 11);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                emit_active_f64(code);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+                push_v_add_nc_u32(code, 8, 256 + 6, 7);
+                push_image_store_2d(code, 8, 0, 12);
+            });
+            let run64_div = lower_once(&native64_div);
+            assert!(run64_div.result.is_err(), "group=64 ActiveF64 in !once_wave must refuse");
+
+            let native64_once = build_cs([64, 1, 1], 0, |code| {
+                emit_active_f64(code);
+                push_v_add_nc_u32(code, 8, 256 + 6, 7);
+                push_image_store_2d(code, 8, 0, 12);
+            });
+            let run64_once = lower_once(&native64_once);
+            let l64 = run64_once.result.expect("group=64 ActiveF64 in once_wave must lower Ok");
+            for (&key, &mode) in &l64.plan.sites {
+                if mode == SiteMode::HalvesExchange {
+                    assert!(
+                        l64.emitted_sites.contains(&key),
+                        "Lemma 3: planned {key:?} must be emitted"
+                    );
+                }
+            }
+            validate_dxil(&l64.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_lemma3_every_active_site_emitted_or_form_refuses() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) ActiveF64 where ONLY lo (v6) is read outside the section (v7 hi is dead):
+            // plan must NOT include internal ReadLane sites inside the section, nor the dead
+            // hi WaveReduction(w_hi); every planned HalvesExchange site must be emitted.
+            let native_partial_f64 = build_cs([64, 1, 1], 0, |code| {
+                push_v_add_nc_u32(code, 1, 129, 0);
+                push_s_or_saveexec_b64(code, 4, 193);
+                push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                push_v_cndmask_b32_vop3(code, 3, 128, 256 + 1, 4);
+                for ctrl in [0x161u16, 0x162, 0x164, 0x168] {
+                    push_v_mov_b32_dpp(code, 4, 2, ctrl, 0xF, 0xF, false);
+                    push_v_mov_b32_dpp(code, 5, 3, ctrl, 0xF, 0xF, false);
+                    push_v_add_f64(code, 2, 256 + 2, 256 + 4);
+                }
+                push_v_permlanex16_b32(code, 4, 2, 128, 128);
+                push_v_permlanex16_b32(code, 5, 3, 128, 128);
+                push_v_add_f64(code, 2, 256 + 2, 256 + 4);
+                push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+                push_v_readlane_b32_src(code, 7, 256 + 3, 128);
+                push_v_readlane_b32_src(code, 8, 256 + 2, 160);
+                push_v_readlane_b32_src(code, 9, 256 + 3, 160);
+                push_v_mov_src(code, 4, 8);
+                push_v_mov_src(code, 5, 9);
+                push_v_add_f64(code, 6, 6, 256 + 4); // writes v6 (lo, live) and v7 (hi, dead)
+                push_s_mov_b64(code, crate::ir::EXEC, 4);
+                push_v_mov_src(code, 10, 256 + 6); // reads ONLY v6 (lo); v7 (hi) is dead
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native_partial_f64);
+            let sec_b = block_of_inst(&run.p, "s_or_saveexec_b64");
+            let secs = super::super::wave::sections(&run.p, sec_b);
+            let mut w_lo = None;
+            let mut w_hi = None;
+            for sec in secs.values() {
+                for (&w, sh) in &sec.shapes {
+                    if let super::super::wave::Shape::ActiveF64(_, _, _, high) = *sh {
+                        if high {
+                            w_hi = Some(w);
+                        } else {
+                            w_lo = Some(w);
+                        }
+                    }
+                }
+            }
+            let w_lo = w_lo.expect("w_lo");
+            let w_hi = w_hi.expect("w_hi");
+            let l = run.result.expect("partial ActiveF64 must lower Ok");
+            assert_eq!(l.plan.mode(SiteKey::WaveReduction(w_lo)), SiteMode::HalvesExchange);
+            assert_eq!(
+                l.plan.mode(SiteKey::WaveReduction(w_hi)),
+                SiteMode::None,
+                "Lemma 3: dead section output w_hi must not be active in plan"
+            );
+            for (&key, &mode) in &l.plan.sites {
+                if mode == SiteMode::HalvesExchange {
+                    assert!(
+                        !matches!(key, SiteKey::ReadLane(..)),
+                        "Lemma 3: internal section ReadLane {key:?} must not be in plan"
+                    );
+                    assert!(
+                        l.emitted_sites.contains(&key),
+                        "Lemma 3: planned {key:?} was NOT emitted (emitted={:?})",
+                        l.emitted_sites
+                    );
+                }
+            }
+            validate_dxil(&l.dxil);
+
+            // (b) ReadFirstLane in !once_barrier block: never silently skipped (plan omits it and
+            // lowering refuses the form); in once_barrier block, plan admits HalvesExchange and
+            // lowering emits it.
+            let native_div_rfl = build_cs([64, 1, 1], 0, |code| {
+                push_s_mov_lit(code, 10, 0);
+                push_v_and_b32(code, 4, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 4);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readfirstlane_b32(code, 10, 0);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+                push_v_mov_src(code, 10, 10);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_div = lower_once(&native_div_rfl);
+            let rfl_b = block_of_inst(&run_div.p, "v_readfirstlane_b32");
+            let rfl_i = run_div.p.blocks[rfl_b]
+                .insts
+                .iter()
+                .position(|i| i.name() == "v_readfirstlane_b32")
+                .unwrap();
+            let resolved_div = resolve_exchange_plan(
+                &run_div.p,
+                &run_div.st,
+                &run_div.io,
+                &native_div_rfl,
+                &run_div.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            assert_eq!(
+                resolved_div.plan.mode(SiteKey::ReadFirstLane(rfl_b, rfl_i)),
+                SiteMode::None
+            );
+            assert!(
+                matches!(&run_div.result, Err(ShaderError::Unsupported { what, .. }) if needs_every_lane(what)),
+                "Lemma 3: !once_barrier ReadFirstLane must refuse (never silently skip); got {:?}",
+                run_div.result.as_ref().map(|l| l.wave_size)
+            );
+        });
+    }
+
+    #[test]
+    fn plan_high1_local_waves_split_lds_without_exchange_emits_barriers() {
+        with_host_max_wave(32, || {
+            // (a) Wave64, group=64, LDS > 0, NO cross-lane ops, with_local_waves:
+            // plan.split_lds == true, plan.local == true, exchange_slot == None.
+            // Lower::inst must still emit split_lds barriers around ds_write/ds_read.
+            let native_plain = build_cs([64, 1, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0);
+                push_v_mov_src(code, 2, 128);
+                push_ds_write_b32(code, 4, 0);
+                push_ds_read_b32(code, 7, 2);
+                push_image_store_2d(code, 7, 0, 12);
+            });
+            let p = crate::spill::build(&native_plain).expect("ir");
+            let st = crate::structure::structure(&p).expect("st");
+            let io = crate::io::raise(&p, &native_plain).expect("io");
+            let res = crate::resource::track(&p, &native_plain.layout, native_plain.stage, Some(&st))
+                .expect("res");
+            let resolved = resolve_exchange_plan(&p, &st, &io, &native_plain, &res, false, true, false)
+                .ok()
+                .expect("resolve plan");
+            assert!(resolved.plan.split_lds);
+            assert!(resolved.plan.local);
+            assert!(resolved.plan.exchange_slot.is_none());
+            assert!(resolved.plan.sites.is_empty());
+            let l = with_local_waves(|| {
+                lower(&Parts {
+                    native: &native_plain,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+            })
+            .expect("HIGH-1(a): local_waves split_lds without exchange must lower Ok");
+            assert_eq!(l.wave_size, Some(32));
+            assert!(l.emitted_sites.is_empty());
+            assert!(
+                l.lds_meetings[0] >= 2,
+                "HIGH-1(a): split_lds in local_waves must emit LDS meetings; got {:?}",
+                l.lds_meetings
+            );
+            assert!(
+                l.calls_to("dx.op.barrier").len() >= 2,
+                "HIGH-1(a): split_lds in local_waves must emit barriers; got {}",
+                l.calls_to("dx.op.barrier").len()
+            );
+            validate_dxil(&l.dxil);
+
+            // (b) Wave64, group=64, ds_write before branch and ds_read inside a PerLane branch
+            // (triggers lds_meet.is_some()), NO cross-lane ops, with_local_waves:
+            // Lower::lds_meeting must NOT panic in record_emitted_site and must emit barriers.
+            let native_branched = build_cs([64, 1, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0);
+                push_v_mov_src(code, 2, 128);
+                push_v_mov_src(code, 7, 128);
+                push_ds_write_b32(code, 4, 0);
+                push_v_and_b32(code, 5, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 5);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_ds_read_b32(code, 7, 2);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+                push_image_store_2d(code, 7, 0, 12);
+            });
+            let p2 = crate::spill::build(&native_branched).expect("ir");
+            let st2 = crate::structure::structure(&p2).expect("st");
+            let io2 = crate::io::raise(&p2, &native_branched).expect("io");
+            let res2 =
+                crate::resource::track(&p2, &native_branched.layout, native_branched.stage, Some(&st2))
+                    .expect("res");
+            let resolved2 =
+                resolve_exchange_plan(&p2, &st2, &io2, &native_branched, &res2, false, true, false)
+                    .ok()
+                    .expect("resolve plan");
+            assert!(resolved2.plan.split_lds);
+            assert!(resolved2.plan.local);
+            assert!(resolved2.plan.exchange_slot.is_none());
+            assert!(resolved2.lds_meet.is_some(), "expected branched LDS meetings");
+            let l2 = with_local_waves(|| {
+                lower(&Parts {
+                    native: &native_branched,
+                    p: &p2,
+                    st: &st2,
+                    io: &io2,
+                    res: &res2,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                })
+            })
+            .expect("HIGH-1(b): local_waves split_lds with lds_meet must lower Ok without panic");
+            assert_eq!(l2.wave_size, Some(32));
+            assert!(l2.emitted_sites.is_empty());
+            assert!(
+                l2.lds_meetings[0] >= 1,
+                "HIGH-1(b): lds_meeting in local_waves must emit meetings; got {:?}",
+                l2.lds_meetings
+            );
+            assert!(
+                l2.calls_to("dx.op.barrier").len() >= 2,
+                "HIGH-1(b): lds_meeting in local_waves must emit barriers; got {}",
+                l2.calls_to("dx.op.barrier").len()
+            );
+            validate_dxil(&l2.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_high2_sop_dst_read_detects_mask_data_reads() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) s_addk_i32 s20, 1 (no other cross-lane op): reads s20's old mask value via dst.
+            let native_addk = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] = tracked mask
+                push_s_addk_i32(code, 20, 1); // reads s20 via dst!
+                push_v_mov_src(code, 10, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_addk = lower_once(&native_addk);
+            let addk_b = block_of_inst(&run_addk.p, "s_addk_i32");
+            let s20_lo = run_addk.p.blocks[addk_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_addk_i32")
+                .unwrap()
+                .read(Reg::S(20))
+                .expect("s_addk_i32 reads s20");
+            let reads_addk = mask_data_reads(&run_addk.p, &run_addk.st);
+            assert!(
+                reads_addk.contains(&s20_lo),
+                "HIGH-2(a): s_addk_i32 dst mask read must be in mask_data_reads; got {reads_addk:?}"
+            );
+            let l_addk = run_addk.result.expect("HIGH-2(a): s_addk_i32 mask read must lower Ok");
+            assert_eq!(l_addk.wave_size, Some(32));
+            assert_eq!(l_addk.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert!(l_addk.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
+            validate_dxil(&l_addk.dxil);
+
+            // (b) s_bitset1_b32 s20, 0 with another cross-lane op (v_readlane_b32): must NOT
+            // spuriously refuse with "a lane mask exchanged where not every lane runs".
+            let native_bitset = build_cs([64, 1, 1], 0, |code| {
+                push_v_readlane_b32(code, 6, 0, 128);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] = tracked mask
+                push_s_bitset1_b32(code, 20, 128); // reads s20 via dst!
+                push_s_add_u32(code, 22, 20, 6);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_bs = lower_once(&native_bitset);
+            let bs_b = block_of_inst(&run_bs.p, "s_bitset1_b32");
+            let bs_lo = run_bs.p.blocks[bs_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_bitset1_b32")
+                .unwrap()
+                .read(Reg::S(20))
+                .expect("s_bitset1_b32 reads s20");
+            let reads_bs = mask_data_reads(&run_bs.p, &run_bs.st);
+            assert!(
+                reads_bs.contains(&bs_lo),
+                "HIGH-2(b): s_bitset1_b32 dst mask read must be in mask_data_reads; got {reads_bs:?}"
+            );
+            let l_bs = run_bs
+                .result
+                .unwrap_or_else(|e| panic!("HIGH-2(b): s_bitset1_b32 + v_readlane must lower Ok: {e}"));
+            assert_eq!(l_bs.plan.mode(SiteKey::Ballot(bs_lo)), SiteMode::HalvesExchange);
+            assert!(l_bs.emitted_sites.contains(&SiteKey::Ballot(bs_lo)));
+            validate_dxil(&l_bs.dxil);
+
+            // (c) s_mulk_i32 s20, 3: also detected via dst read.
+            let native_mulk = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106);
+                push_s_mulk_i32(code, 20, 3);
+                push_v_mov_src(code, 10, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_mulk = lower_once(&native_mulk);
+            let mulk_b = block_of_inst(&run_mulk.p, "s_mulk_i32");
+            let mulk_lo = run_mulk.p.blocks[mulk_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_mulk_i32")
+                .unwrap()
+                .read(Reg::S(20))
+                .expect("s_mulk_i32 reads s20");
+            assert!(mask_data_reads(&run_mulk.p, &run_mulk.st).contains(&mulk_lo));
+            let l_mulk = run_mulk.result.expect("HIGH-2(c): s_mulk_i32 mask read must lower Ok");
+            assert_eq!(l_mulk.plan.mode(SiteKey::Ballot(mulk_lo)), SiteMode::HalvesExchange);
+            assert!(l_mulk.emitted_sites.contains(&SiteKey::Ballot(mulk_lo)));
+            validate_dxil(&l_mulk.dxil);
+        });
+    }
+
+    #[test]
+    fn plan_med4_mask_indexed_readlane_across_group_uniform_branch() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Block 0 defines tracked mask s[20:21]; a GroupUniform branch (s0 == 0) guards
+            // block 1 where v_readlane_b32 uses s20 as its lane index (def_block(lo) != rl_b).
+            // Uniformity's Role-B mask_data_class makes s20 WaveUniform once Ballot(s20) is
+            // admitted, so ReadLane must be admitted on the next fixed-point step and lower Ok.
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_s_mov_lit(code, 24, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] defined in block 0
+                push_s_cmp_eq_u32(code, 0, 128); // GroupUniform scalar compare (s0 = workgroup id)
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
+                push_v_readlane_b32_src(code, 24, 256, 20); // block 1: lane = s20 (tracked mask!)
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x004, skip);
+                push_v_mov_src(code, 10, 24);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let and_b = block_of_inst(&run.p, "s_and_b64");
+            let rl_b = block_of_inst(&run.p, "v_readlane_b32");
+            assert_ne!(and_b, rl_b, "mask def and v_readlane_b32 must be in different blocks");
+            let rl_i = run.p.blocks[rl_b]
+                .insts
+                .iter()
+                .position(|i| i.name() == "v_readlane_b32")
+                .unwrap();
+            let s20_lo = run.p.blocks[rl_b].insts[rl_i]
+                .read(Reg::S(20))
+                .expect("s20 lane read");
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan");
+            assert_eq!(resolved.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            assert_eq!(
+                resolved.plan.mode(SiteKey::ReadLane(rl_b, rl_i)),
+                SiteMode::HalvesExchange,
+                "MED-4: mask-indexed v_readlane_b32 in another block must enter plan"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("MED-4: mask-indexed v_readlane_b32 must lower Ok: {e}"));
+            assert!(l.emitted_sites.contains(&SiteKey::Ballot(s20_lo)));
+            assert!(l.emitted_sites.contains(&SiteKey::ReadLane(rl_b, rl_i)));
             validate_dxil(&l.dxil);
         });
     }
