@@ -52,7 +52,7 @@ describe('Item 2: Preflight action buttons match their actual click behavior', (
   it('renders advice-only rows without actionKind (install-folder) as static text, never a clickable button', () => {
     const out = evaluatePreflightChecks(85, 0, STOCK_PROFILES[1], 'nvidia-rtx', false, {
       ...baseProbe,
-      install_dir: 'C:\\Users\\Player\\OneDrive\\NoHitch',
+      install_dir: 'C:\\Users\\%USERNAME%\\OneDrive\\NoHitch',
       install_dir_safe: false,
       install_dir_warning:
         'NoHitch is running inside a OneDrive folder. Cloud sync can lock shader cache files and interrupt writes — move the folder to a plain local path like C:\\Games\\NoHitch.',
