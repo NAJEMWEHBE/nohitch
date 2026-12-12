@@ -529,6 +529,7 @@ pub(super) fn find(p: &Program, st: &Structured, u: &super::uniform::Uniformity)
                         // in one, or failing in one)
                         let s = if any { taken } else { not_taken };
                         taken != not_taken
+                            && u.wave_wide_at(q, super::uniform::ExchangeKind::WideBranch)
                             && p.blocks[s].preds.as_slice() == [q]
                             && dominates(s, b)
                             && implies(&[(when, any), (st.reach[b], true)], b, g)
