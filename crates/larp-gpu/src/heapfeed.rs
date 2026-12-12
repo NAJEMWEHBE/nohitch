@@ -53,8 +53,9 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -386,7 +387,8 @@ fn take_uninit(src: usize, dst: *mut u8, len: usize) {
     }
     count(FAULTED, 1);
     // SAFETY: `dst` points to `len` writable bytes of reserved `Vec<u8>`
-    // capacity, written only by this thread under the feed's lock.
+    // capacity, written only by this thread under the feed's lock (or, with
+    // striped announcements, under its stripe's lock: `Stripes::announce`).
     unsafe {
         std::ptr::write_bytes(dst, 0, len);
         let into = std::slice::from_raw_parts_mut(dst, len);
@@ -523,6 +525,23 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        // Striped announcements (`LARP_FEED_STRIPES=1`): published in this
+        // same section of the feed's lock, before the range. An announcement
+        // that took the lock before it found no heap and dropped its bytes
+        // (this fill carries them); one that takes it after finds the
+        // stripes ([`feed_or_stripes`]). So the feed's own queue holds this
+        // fill alone, and [`send`] places it ahead of every stripe's pieces.
+        if let Some(shift) = stripes_wanted() {
+            match Stripes::new(start, end, shift, &feed.cards_own) {
+                Some(stripes) => {
+                    let _ = STRIPES.set(stripes);
+                }
+                None => tracing::warn!(
+                    "the fed graphics heap {start:#x}+{len:#x}: LARP_FEED_STRIPES=1 is off, \
+                     the heap is over 4 GiB"
+                ),
+            }
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -606,6 +625,397 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
     out
 }
 
+/// Striped announcements (`LARP_FEED_STRIPES=1`): `1 << STRIPE_SHIFT` bytes
+/// (64 KiB) of the heap per stripe unless `LARP_FEED_STRIPE_KB` says
+/// otherwise. A heap of 0xae00000 bytes makes 2,784 stripes, about 180 KB
+/// of bookkeeping.
+const STRIPE_SHIFT: u32 = 16;
+
+/// Piece records a drained stripe's spare keeps room for
+/// ([`StripeQ::clear_bounded`]); its bytes keep room for two stripes.
+const STRIPE_SPARE_PIECES: usize = 4096;
+
+/// Whether `LARP_FEED_STRIPES` (`val`) turns striped announcements on: only
+/// `"1"` does, and never with the heap's check on (`check`, `check_on`),
+/// whose model takes and queues every announcement under the feed's lock.
+fn parse_feed_stripes(val: Option<&std::ffi::OsStr>, check: bool) -> bool {
+    !check && val.is_some_and(|v| v == "1")
+}
+
+/// The stripe shift `LARP_FEED_STRIPE_KB` (`val`) asks for: kibibytes,
+/// clamped to 16..=1024 and rounded down to a power of two; [`STRIPE_SHIFT`]
+/// when unset or not a number.
+fn parse_stripe_shift(val: Option<&std::ffi::OsStr>) -> u32 {
+    val.and_then(|v| v.to_str())
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(STRIPE_SHIFT, |kb| kb.clamp(16, 1024).ilog2() + 10)
+}
+
+/// The stripe shift if striped announcements are on (read once): off by
+/// default, and forced off with the heap's check (`LARP_HEAP_CHECK=1`).
+fn stripes_wanted() -> Option<u32> {
+    static WANTED: OnceLock<Option<u32>> = OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let asked = std::env::var_os("LARP_FEED_STRIPES");
+        #[cfg(feature = "diagnostics")]
+        let check = check_on();
+        #[cfg(not(feature = "diagnostics"))]
+        let check = false;
+        if !parse_feed_stripes(asked.as_deref(), check) {
+            if check && parse_feed_stripes(asked.as_deref(), false) {
+                tracing::warn!(
+                    "the fed graphics heap: LARP_FEED_STRIPES=1 is off, LARP_HEAP_CHECK=1 needs \
+                     every announcement under the feed's lock"
+                );
+            }
+            return None;
+        }
+        let shift = parse_stripe_shift(std::env::var_os("LARP_FEED_STRIPE_KB").as_deref());
+        tracing::info!(
+            "the fed graphics heap: striped announcements (LARP_FEED_STRIPES=1), {} KiB stripes; \
+             title threads take a stripe's lock, not the feed's",
+            1u32 << (shift - 10)
+        );
+        Some(shift)
+    })
+}
+
+/// One announcement's piece in a stripe: `len` bytes at `offset` of the
+/// stripe's `bytes`, for offset `at` of the card buffer (from the heap's
+/// start, as [`Queued::at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StripedPiece {
+    at: u32,
+    len: u32,
+    offset: usize,
+}
+
+/// What a stripe holds between sends: its pieces in the order their bytes
+/// were taken, and those bytes, in cached memory.
+#[derive(Default)]
+struct StripeQ {
+    pieces: Vec<StripedPiece>,
+    bytes: Vec<u8>,
+}
+
+impl StripeQ {
+    /// Emptied, keeping room for at most two stripes of bytes (`2 << shift`)
+    /// and [`STRIPE_SPARE_PIECES`] pieces, so one busy send does not pin
+    /// its memory in every stripe the spare passes through.
+    fn clear_bounded(&mut self, shift: u32) {
+        self.pieces.clear();
+        self.bytes.clear();
+        let keep = 2usize << shift;
+        if self.bytes.capacity() > keep {
+            self.bytes.shrink_to(keep);
+        }
+        if self.pieces.capacity() > STRIPE_SPARE_PIECES {
+            self.pieces.shrink_to(STRIPE_SPARE_PIECES);
+        }
+    }
+}
+
+/// One stripe of the heap, on cache lines of its own.
+#[derive(Default)]
+#[repr(align(64))]
+struct Stripe {
+    q: Mutex<StripeQ>,
+}
+
+/// A thread's copy of the card's own ranges ([`cards_own`]) and the
+/// generation ([`Stripes::cards_generation`]) it is of.
+struct Own {
+    generation: u64,
+    cards: Arc<[(usize, usize)]>,
+}
+
+impl Own {
+    /// A copy no generation matches: the first announcement reads the ranges.
+    fn stale() -> Self {
+        Own { generation: u64::MAX, cards: Arc::from(Vec::new()) }
+    }
+}
+
+/// What one announcement did in the stripes ([`Stripes::announce`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Announced {
+    /// Pieces pushed: one per stripe per piece outside the card's own ranges.
+    copies: u64,
+    /// Bytes pushed.
+    kept: usize,
+    /// Bytes of the announcement inside the heap.
+    passed: usize,
+}
+
+/// Striped announcements (`LARP_FEED_STRIPES=1`). An announcement's bytes
+/// are taken into ordinary cached memory under the lock of the stripe they
+/// lie in, never the feed's: title threads touch neither the feed's lock
+/// nor upload memory. Ahead of each submission [`send`] takes the feed's own
+/// queue (only the fill is ever on it) and then every stripe a bit names,
+/// and sends them through the same coalesce and pack as CPU-staged copies.
+///
+/// Each heap byte lies in one stripe, and a piece's bytes are taken and its
+/// record pushed in one section of that stripe's lock, so a stripe's pieces
+/// are in the order their bytes were taken; [`coalesce`] keeps the last.
+/// A writer pushes and sets the stripe's bit under the stripe's lock, then
+/// sets [`Stripes::queued`]; the sender clears that flag, then swaps each
+/// word of bits and locks each stripe named (all four with `SeqCst`), so a
+/// piece pushed is in this send or the flag is up for the next.
+///
+/// Lock order: the sender takes the feed's lock, lets it go, then a stripe's
+/// lock at a time. A stripe's lock is a leaf: at most one is held, never
+/// with the feed's lock or [`Stripes::cards`]'s. Its methods take no
+/// statics, so tests build their own over memory of their own.
+struct Stripes {
+    /// Title memory `[start, end)`: the heap's range.
+    start: usize,
+    end: usize,
+    /// `1 << shift` bytes per stripe, from `start`.
+    shift: u32,
+    stripes: Box<[Stripe]>,
+    /// One bit per stripe that may hold pieces.
+    dirty: Box<[AtomicU64]>,
+    /// Whether a stripe may hold pieces (the stripes' part of [`queued`]).
+    queued: AtomicBool,
+    /// Bumped by [`cards_own`] after it replaces [`Stripes::cards`].
+    cards_generation: AtomicU64,
+    /// The card's own ranges, sorted and apart: read only by a thread whose
+    /// copy's generation is stale ([`Own`]).
+    cards: Mutex<Arc<[(usize, usize)]>>,
+    /// An empty [`StripeQ`] with its capacity kept, swapped into each stripe
+    /// the sender drains ([`Stripes::drain`]).
+    spare: Mutex<StripeQ>,
+}
+
+/// The stripes, once the fill made them ([`fill`]; with
+/// `LARP_FEED_STRIPES=1`). Set in the fill's section of the feed's lock,
+/// before [`RANGE`].
+static STRIPES: OnceLock<Stripes> = OnceLock::new();
+
+thread_local! {
+    /// This thread's copy of the card's own ranges ([`Stripes::announce`]).
+    static OWN: RefCell<Own> = RefCell::new(Own::stale());
+}
+
+/// `[from, to)` of a heap at `start` cut at its stripes' edges (`1 << shift`
+/// bytes each): `(stripe, from, to)` for each piece, in order.
+fn split_at_stripes(
+    start: usize,
+    shift: u32,
+    from: usize,
+    to: usize,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let mut at = from;
+    std::iter::from_fn(move || {
+        if at >= to {
+            return None;
+        }
+        let i = (at - start) >> shift;
+        let stop = start.saturating_add((i + 1) << shift).min(to);
+        let piece = (i, at, stop);
+        at = stop;
+        Some(piece)
+    })
+}
+
+/// A stripe's lock: up to 64 tries, then [`crate::submitphase::lock_feed`],
+/// so a wait still lands in the frame timeline's `feed_lock`.
+fn lock_stripe(q: &Mutex<StripeQ>) -> MutexGuard<'_, StripeQ> {
+    for _ in 0..64 {
+        match q.try_lock() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    crate::submitphase::lock_feed(q)
+}
+
+impl Stripes {
+    /// Stripes of `1 << shift` bytes over the heap `[start, end)`, the card
+    /// owning `cards` (sorted and apart). `None` for an empty heap or one
+    /// over 4 GiB (a piece's place is 32 bits).
+    fn new(start: usize, end: usize, shift: u32, cards: &[(usize, usize)]) -> Option<Self> {
+        let len = end.checked_sub(start).filter(|&l| l > 0 && u32::try_from(l).is_ok())?;
+        if shift >= 32 {
+            return None;
+        }
+        let count = len.div_ceil(1usize << shift);
+        Some(Stripes {
+            start,
+            end,
+            shift,
+            stripes: (0..count).map(|_| Stripe::default()).collect(),
+            dirty: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            queued: AtomicBool::new(false),
+            cards_generation: AtomicU64::new(0),
+            cards: Mutex::new(Arc::from(cards)),
+            spare: Mutex::new(StripeQ::default()),
+        })
+    }
+
+    /// Whether a stripe may hold pieces for the next send.
+    fn pending(&self) -> bool {
+        self.queued.load(Ordering::SeqCst)
+    }
+
+    /// The card's own ranges are now `cards` (sorted and apart): called
+    /// under the feed's lock ([`cards_own`]). The ranges first, then the
+    /// generation, so a thread that sees the new generation reads them.
+    fn set_cards(&self, cards: &[(usize, usize)]) {
+        *self.cards.lock().unwrap_or_else(PoisonError::into_inner) = Arc::from(cards);
+        self.cards_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// `own` brought up to date: the generation first, then the ranges (as
+    /// new as it, or newer). With no stripe's lock held.
+    fn refresh(&self, own: &mut Own) {
+        let generation = self.cards_generation.load(Ordering::SeqCst);
+        let cards = self.cards.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        *own = Own { generation, cards };
+    }
+
+    /// Title bytes `[from, to)` (inside the heap) announced: each piece
+    /// outside the card's own ranges, cut at the stripes' edges, is taken by
+    /// `read(source, into, len)` into its stripe's bytes and its record
+    /// pushed, in one section of that stripe's lock, which also sets the
+    /// stripe's bit. The card's own ranges are `own`'s, its generation
+    /// checked again under each stripe's lock: if [`cards_own`] changed
+    /// them, the lock is let go, `own` brought up to date and the
+    /// announcement goes on from that piece. Then [`Stripes::queued`] is set.
+    fn announce<R>(&self, from: usize, to: usize, own: &mut Own, read: R) -> Announced
+    where
+        R: Fn(usize, *mut u8, usize),
+    {
+        debug_assert!(self.start <= from && to <= self.end, "an announcement outside the heap");
+        let mut got = Announced { copies: 0, kept: 0, passed: to.saturating_sub(from) };
+        if from >= to {
+            return got;
+        }
+        if self.cards_generation.load(Ordering::SeqCst) != own.generation {
+            self.refresh(own);
+        }
+        let mut at = from;
+        'pieces: loop {
+            let Some((a, b)) = next_outside(at, to, &own.cards) else { break };
+            for (i, p, stop) in split_at_stripes(self.start, self.shift, a, b) {
+                let mut guard = lock_stripe(&self.stripes[i].q);
+                if self.cards_generation.load(Ordering::SeqCst) != own.generation {
+                    drop(guard);
+                    self.refresh(own);
+                    at = p;
+                    continue 'pieces;
+                }
+                let q = &mut *guard;
+                let len = stop - p;
+                let offset = q.bytes.len();
+                q.bytes.reserve(len);
+                // SAFETY: `reserve(len)` leaves at least `len` writable bytes
+                // past `offset`; `read` writes every one of them before
+                // `set_len`, all under this stripe's lock.
+                unsafe {
+                    read(p, q.bytes.as_mut_ptr().add(offset), len);
+                    q.bytes.set_len(offset + len);
+                }
+                q.pieces.push(StripedPiece {
+                    at: (p - self.start) as u32,
+                    len: len as u32,
+                    offset,
+                });
+                let (word, bit) = (&self.dirty[i / 64], 1u64 << (i % 64));
+                if word.load(Ordering::SeqCst) & bit == 0 {
+                    word.fetch_or(bit, Ordering::SeqCst);
+                }
+                drop(guard);
+                got.copies += 1;
+                got.kept += len;
+            }
+            at = b;
+        }
+        if got.copies > 0 && !self.queued.load(Ordering::SeqCst) {
+            self.queued.swap(true, Ordering::SeqCst);
+        }
+        got
+    }
+
+    /// One send's share, after the feed's own queue was taken into `queued`
+    /// and `cpu_buf`: [`Stripes::queued`] cleared, then every stripe a bit
+    /// names, in stripe order, swapped with the spare under its lock (held
+    /// for that alone), its bytes appended to `cpu_buf` and its pieces
+    /// queued after everything already in `queued` ([`Source::Cpu`]). The
+    /// sender's alone: sends are one at a time (`Host::submitted`).
+    fn drain(&self, cpu_buf: &mut Vec<u8>, queued: &mut Vec<Queued>) {
+        let mut spare =
+            std::mem::take(&mut *self.spare.lock().unwrap_or_else(PoisonError::into_inner));
+        self.queued.store(false, Ordering::SeqCst);
+        for (w, word) in self.dirty.iter().enumerate() {
+            let mut bits = word.swap(0, Ordering::SeqCst);
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let mut q = self.stripes[i].q.lock().unwrap_or_else(PoisonError::into_inner);
+                std::mem::swap(&mut *q, &mut spare);
+                drop(q);
+                let base = cpu_buf.len();
+                cpu_buf.extend_from_slice(&spare.bytes);
+                queued.extend(spare.pieces.iter().map(|p| Queued {
+                    source: Source::Cpu { offset: base + p.offset },
+                    at: u64::from(p.at),
+                    len: u64::from(p.len),
+                }));
+                spare.clear_bounded(self.shift);
+            }
+        }
+        *self.spare.lock().unwrap_or_else(PoisonError::into_inner) = spare;
+    }
+}
+
+/// What [`written`]'s legacy loop holds once it has taken the feed's lock.
+enum Locked<'a, T> {
+    /// The feed's lock: no stripes.
+    Feed(MutexGuard<'a, T>),
+    /// The stripes, published while this waited: the lock is let go.
+    Stripes(&'a Stripes),
+}
+
+/// Takes `feed`'s lock for [`written`]'s legacy loop and looks again for
+/// `stripes`: an announcement can find them unset, then wait on the lock
+/// behind the fill that publishes them. Then the lock is let go at once and
+/// the stripes given, so nothing but the fill queues on the feed's queue.
+fn feed_or_stripes<'a, T>(feed: &'a Mutex<T>, stripes: &'a OnceLock<Stripes>) -> Locked<'a, T> {
+    let guard = crate::submitphase::lock_feed(feed);
+    match stripes.get() {
+        Some(stripes) => {
+            drop(guard);
+            Locked::Stripes(stripes)
+        }
+        None => Locked::Feed(guard),
+    }
+}
+
+/// [`written`] with striped announcements: `[address, end)` cut to the heap
+/// and announced in the stripes, counted as the feed's announcements are.
+fn written_striped(stripes: &Stripes, address: usize, end: usize, event: Event) {
+    let (from, to) = (address.max(stripes.start), end.min(stripes.end));
+    if from >= to {
+        return;
+    }
+    let announce = |own: &mut Own| stripes.announce(from, to, own, take_uninit);
+    let got = OWN
+        .try_with(|own| own.try_borrow_mut().ok().map(|mut own| announce(&mut *own)))
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| announce(&mut Own::stale()));
+    if got.copies > 0 {
+        count(2 * event as usize, got.copies);
+        count(2 * event as usize + 1, got.kept as u64);
+    }
+    if got.kept < got.passed {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (got.passed - got.kept) as u64);
+    }
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -630,6 +1040,11 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Striped announcements (`LARP_FEED_STRIPES=1`): no lock of the feed's.
+    if let Some(stripes) = STRIPES.get() {
+        written_striped(stripes, address, end, event);
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -640,7 +1055,15 @@ pub fn written(address: usize, len: usize, event: Event) {
     // every announcement otherwise).
     let timed = crate::cardzones::times();
     loop {
-        let mut feed = feed();
+        let mut feed = match feed_or_stripes(&FEED, &STRIPES) {
+            Locked::Feed(feed) => feed,
+            // The fill published the stripes while this waited on its lock.
+            Locked::Stripes(stripes) => {
+                drop(made);
+                written_striped(stripes, at, end, event);
+                return;
+            }
+        };
         let held = timed.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -731,7 +1154,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    // Striped announcements: their copy too, under the same lock (the fill
+    // made the stripes with the ranges as they were then).
+    if let Some(stripes) = STRIPES.get() {
+        stripes.set_cards(&joined);
+    }
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2038,7 +2467,7 @@ fn resolve_packed_copies<'a, B: 'a>(
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    QUEUED.load(Ordering::Acquire) || STRIPES.get().is_some_and(Stripes::pending)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far is
@@ -2048,7 +2477,7 @@ pub(crate) fn queued() -> bool {
 /// `inline` (when recorded inline on the graphics queue) or go to the copy
 /// queue (`Host::copy_send`). Staging pieces are taken by `number`.
 pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Vec<CopyUp>>) {
-    let (queued, cpu_buf, buffer) = {
+    let (mut queued, mut cpu_buf, buffer, stripes) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
@@ -2064,8 +2493,18 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
             recycle_cpu_buf(cpu_buf);
             return;
         };
-        (queued, cpu_buf, heap.shadow.buffer.clone())
+        // The stripes are looked for under this lock, which the fill
+        // publishes them under: a send that took the lock before the fill
+        // drains no stripe, so no stripe's piece is ever sent ahead of the
+        // fill's copy, which is the older.
+        (queued, cpu_buf, heap.shadow.buffer.clone(), STRIPES.get())
     };
+    // Striped announcements: their pieces after the feed's own queue (the
+    // fill's, if any), with the feed's lock let go. `QUEUED` was cleared
+    // above, before this scan; `drain` clears the stripes' flag before its.
+    if let Some(stripes) = stripes {
+        stripes.drain(&mut cpu_buf, &mut queued);
+    }
     if queued.is_empty() {
         recycle_cpu_buf(cpu_buf);
         return;
