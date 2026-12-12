@@ -79,15 +79,35 @@ test('scrubText removes UNC paths, hostnames, emails and non-loopback IPs', () =
   assertNoLeaks(out);
 });
 
-test('scrubText removes secret tokens and the real hostname/username by default', () => {
+test('scrubText removes secret tokens and the machine hostname/username by default', () => {
   const out = scrubText(`t1=${SECRET_GH} t2=${SECRET_SK} t3=${SECRET_AIZA} auth: ${BEARER}`, { identities: IDS });
   assert.equal(out, 't1=<REDACTED_SECRET> t2=<REDACTED_SECRET> t3=<REDACTED_SECRET> auth: Bearer <REDACTED_SECRET>');
-  const realHost = os.hostname();
-  const realUser = os.userInfo().username;
-  const d = scrubText(`machine ${realHost} user ${realUser}`);
-  if (realHost.length >= 2) assert.equal(d.includes(realHost), false);
-  if (realUser.length >= 2) assert.equal(d.toLowerCase().includes(`user ${realUser.toLowerCase()}`), false);
+  // The defaults come from os.hostname() and os.userInfo(). Feed them synthetic
+  // names so the result never depends on the PC running the suite: a real
+  // account named "user" or "host" is a reserved word the scrubber keeps.
+  const d = withMachineIdentity(HOST, USER, () => scrubText(`machine ${HOST} user ${USER}`));
+  assert.equal(d.includes(HOST), false);
+  assert.equal(d.toLowerCase().includes(`user ${USER.toLowerCase()}`), false);
 });
+
+test('a machine account named like a reserved word keeps the word but still loses its profile path', () => {
+  const profile = ['C:', 'Users', 'host', 'AppData', 'Local', 'NoHitch', 'log.txt'].join('\\');
+  const d = withMachineIdentity(HOST, 'host', () => scrubText(`host mode log at ${profile} on ${HOST}`));
+  assert.equal(d, 'host mode log at <REDACTED_PATH>\\AppData\\Local\\NoHitch\\log.txt on <REDACTED_HOST>');
+});
+
+function withMachineIdentity(hostname, username, fn) {
+  const realHostname = os.hostname;
+  const realUserInfo = os.userInfo;
+  os.hostname = () => hostname;
+  os.userInfo = (...args) => ({ ...realUserInfo(...args), username });
+  try {
+    return fn();
+  } finally {
+    os.hostname = realHostname;
+    os.userInfo = realUserInfo;
+  }
+}
 
 test('scrubValue scrubs nested keys and values and counts redactions', () => {
   const input = {
