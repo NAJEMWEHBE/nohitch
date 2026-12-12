@@ -337,12 +337,12 @@ pub(crate) struct Texture {
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 
 /// The title layouts in which the title writes a texture (target,
-/// unordered access, depth write, copy and resolve destination, the direct
-/// queue's of these): a list whose entry takes a texture to one names it
-/// as written for the order between the host queues
+/// unordered access, depth write, copy and resolve destination, and the direct
+/// and compute queues' write layouts): a list whose entry takes a texture to
+/// one names it as written for the order between the host queues
 /// (`crate::host::HostList::stated`).
 fn written_layout(layout: u32) -> bool {
-    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+    matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23 | 26 | 29)
 }
 
 /// Normalizes a `D3D12_BARRIER_SYNC` mask so `SYNC_ALL` is never combined
@@ -364,10 +364,67 @@ const fn is_read_only_access(access: u32) -> bool {
 const fn host_layout(layout: u32, depth_unordered: bool) -> u32 {
     match layout {
         LAYOUT_DISPLAYED => LAYOUT_COMMON,
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => LAYOUT_COMMON,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS if depth_unordered => LAYOUT_COMMON,
         LAYOUT_SHADER_RESOURCE => LAYOUT_GENERIC_READ,
         _ => layout,
     }
+}
+
+/// Whether `layout` is one of the six `D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_*`
+/// layouts (24..=29), which are forbidden on `D3D12_COMMAND_LIST_TYPE_DIRECT`
+/// command lists.
+#[inline]
+pub(crate) const fn is_compute_queue_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_COMPUTE_COMMON
+            | LAYOUT_COMPUTE_GENERIC_READ
+            | LAYOUT_COMPUTE_UNORDERED_ACCESS
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+            | LAYOUT_COMPUTE_COPY_DEST
+    )
+}
+
+/// Maps any `D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_*` layout (24..=29) to its
+/// legal queue-agnostic equivalent for `D3D12_COMMAND_LIST_TYPE_DIRECT` lists;
+/// all other layouts are returned unchanged.
+#[inline]
+pub(crate) const fn direct_safe_layout(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_COMPUTE_COMMON => LAYOUT_COMMON,
+        LAYOUT_COMPUTE_GENERIC_READ => LAYOUT_GENERIC_READ,
+        LAYOUT_COMPUTE_UNORDERED_ACCESS => LAYOUT_UNORDERED_ACCESS,
+        LAYOUT_COMPUTE_SHADER_RESOURCE => LAYOUT_SHADER_RESOURCE,
+        LAYOUT_COMPUTE_COPY_SOURCE => LAYOUT_COPY_SOURCE,
+        LAYOUT_COMPUTE_COPY_DEST => LAYOUT_COPY_DEST,
+        _ => layout,
+    }
+}
+
+/// Sanitizes a `Texture` barrier for a `D3D12_COMMAND_LIST_TYPE_DIRECT` command
+/// list so no `COMPUTE_QUEUE_*` layout ever reaches `ID3D12GraphicsCommandList7::Barrier`.
+/// When `LAYOUT_COMPUTE_COMMON` maps to `LAYOUT_COMMON`, strips `ACCESS_UNORDERED_ACCESS`
+/// (which `LAYOUT_COMMON` forbids, falling back to `ACCESS_COMMON` if empty) so
+/// `Close()` stays valid on retail D3D12.
+#[inline]
+pub(crate) fn sanitize_texture_for_direct(mut t: Texture) -> Texture {
+    for i in 0..2 {
+        let was_compute_common = t.layout[i] == LAYOUT_COMPUTE_COMMON;
+        t.layout[i] = direct_safe_layout(t.layout[i]);
+        if was_compute_common
+            && t.access[i] != ACCESS_COMMON
+            && t.access[i] != ACCESS_NO_ACCESS
+            && (t.access[i] & ACCESS_UNORDERED_ACCESS) != 0
+        {
+            let stripped = t.access[i] & !ACCESS_UNORDERED_ACCESS;
+            t.access[i] = if stripped != 0 { stripped } else { ACCESS_COMMON };
+            if t.sync[i] & SYNC_CLEAR_UAV != 0 {
+                t.sync[i] = SYNC_ALL;
+            }
+        }
+    }
+    t
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -388,7 +445,7 @@ fn side_with_copy_promotion(
     let with_copy = |sync: u32| if sync == SYNC_ALL || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -456,16 +513,24 @@ pub(crate) fn map_texture_sides(
     [0, 1].map(|i| side_with_copy_promotion(layout[i], access[i], sync[i], depth_unordered, promote_copy))
 }
 
+/// Pure selection of the initial host texture layout for `made_in`, mapping
+/// `COMPUTE_QUEUE_*` layouts to queue-agnostic equivalents whenever the true
+/// `COMPUTE` queue is off (default).
+pub(crate) fn made_in_for(layout: u32, depth_unordered: bool, compute_is_compute: bool) -> u32 {
+    let layout = match host_layout(layout, depth_unordered) {
+        LAYOUT_UNDEFINED => LAYOUT_COMMON,
+        layout => layout,
+    };
+    if compute_is_compute { layout } else { direct_safe_layout(layout) }
+}
+
 /// The layout a title texture's host texture is made in for the layout the
 /// title creates it with ([`host_layout`]; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
 /// barrier that names it leaves UNDEFINED, which any layout may be left
 /// as).
 pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
-    match host_layout(layout, depth_unordered) {
-        LAYOUT_UNDEFINED => LAYOUT_COMMON,
-        layout => layout,
-    }
+    made_in_for(layout, depth_unordered, crate::queues::compute_is_compute())
 }
 
 /// A legacy resource state the title creates a texture in, as the layout
@@ -620,7 +685,8 @@ pub(crate) fn bracket_for(
         if holds_for(layout, access, compute) {
             continue;
         }
-        let [to, from] = around(&texture.texture, sub, layout, access);
+        let safe_layout = if compute { layout } else { direct_safe_layout(layout) };
+        let [to, from] = around(&texture.texture, sub, safe_layout, access);
         there.push(to);
         back.push(from);
     }
@@ -697,6 +763,9 @@ pub(crate) fn record_textures_for(list: &ID3D12GraphicsCommandList, barriers: &[
                 if !filtered.is_empty() {
                     record(&list7, &[], &filtered);
                 }
+            } else if barriers.iter().any(|t| is_compute_queue_layout(t.layout[0]) || is_compute_queue_layout(t.layout[1])) {
+                let sanitized: Vec<Texture> = barriers.iter().copied().map(sanitize_texture_for_direct).collect();
+                record(&list7, &[], &sanitized);
             } else {
                 record(&list7, &[], barriers);
             }
@@ -705,69 +774,137 @@ pub(crate) fn record_textures_for(list: &ID3D12GraphicsCommandList, barriers: &[
     }
 }
 
-/// Ensures a compute-filtered `D3D12_BARRIER_SYNC` mask is legal with
-/// `access` under the D3D12 Enhanced Barriers Sync <-> Access table:
-/// - Drops `SYNC_SPLIT` unless `sync == SYNC_SPLIT && access == ACCESS_NO_ACCESS`.
-/// - Widens `sync` with the minimal compute stage required by each surviving
-///   access bit (`COMPUTE_SHADING` for CBV/UAV/SRV, `COPY` for copy access,
-///   `EXECUTE_INDIRECT` for indirect access, `BUILD_RTAS` for RTAS access).
-/// - Falls back to `SYNC_COMPUTE_SHADING` if `sync` is `SYNC_NONE` with
-///   `ACCESS_COMMON`.
+/// Authoritative D3D12 Enhanced Barriers Sync -> compatible Access bits table
+/// for non-`ALL`, non-`NONE`, non-`SPLIT` sync bits valid on a `COMPUTE` list.
+/// Every non-`ALL` sync bit set on a barrier must share at least one bit with
+/// `access` (unless `access` is `ACCESS_COMMON` or `ACCESS_NO_ACCESS`).
+const COMPUTE_SYNC_COMPAT_ACCESS: &[(u32, u32)] = &[
+    (
+        SYNC_COMPUTE_SHADING,
+        ACCESS_CONSTANT_BUFFER | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_RTAS_READ,
+    ),
+    (
+        SYNC_RAYTRACING,
+        ACCESS_CONSTANT_BUFFER | ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_RTAS_READ,
+    ),
+    (SYNC_COPY, ACCESS_COPY_DEST | ACCESS_COPY_SOURCE),
+    (SYNC_EXECUTE_INDIRECT, ACCESS_INDIRECT_ARGUMENT),
+    (SYNC_EMIT_RTAS_POSTBUILD_INFO, ACCESS_RTAS_READ | ACCESS_UNORDERED_ACCESS),
+    (SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+    (
+        SYNC_BUILD_RTAS,
+        ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_RTAS_READ | ACCESS_RTAS_WRITE,
+    ),
+    (SYNC_COPY_RTAS, ACCESS_RTAS_READ | ACCESS_RTAS_WRITE),
+];
+
+/// Authoritative D3D12 Enhanced Barriers Access -> compatible non-`ALL` Sync
+/// bits table (plus minimal fallback sync bit) on a `COMPUTE` list.
+/// Every bit set in `access` must share at least one bit with `sync` (unless
+/// `sync == SYNC_ALL`).
+const COMPUTE_ACCESS_COMPAT_SYNC: &[(u32, u32, u32)] = &[
+    (ACCESS_CONSTANT_BUFFER, SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_COMPUTE_SHADING),
+    (
+        ACCESS_UNORDERED_ACCESS,
+        SYNC_COMPUTE_SHADING
+            | SYNC_RAYTRACING
+            | SYNC_CLEAR_UAV
+            | SYNC_BUILD_RTAS
+            | SYNC_EMIT_RTAS_POSTBUILD_INFO,
+        SYNC_COMPUTE_SHADING,
+    ),
+    (
+        ACCESS_SHADER_RESOURCE,
+        SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS,
+        SYNC_COMPUTE_SHADING,
+    ),
+    (ACCESS_INDIRECT_ARGUMENT, SYNC_EXECUTE_INDIRECT, SYNC_EXECUTE_INDIRECT),
+    (ACCESS_COPY_DEST, SYNC_COPY, SYNC_COPY),
+    (ACCESS_COPY_SOURCE, SYNC_COPY, SYNC_COPY),
+    (
+        ACCESS_RTAS_READ,
+        SYNC_COMPUTE_SHADING
+            | SYNC_RAYTRACING
+            | SYNC_BUILD_RTAS
+            | SYNC_COPY_RTAS
+            | SYNC_EMIT_RTAS_POSTBUILD_INFO,
+        SYNC_BUILD_RTAS,
+    ),
+    (ACCESS_RTAS_WRITE, SYNC_BUILD_RTAS | SYNC_COPY_RTAS, SYNC_BUILD_RTAS),
+];
+
+/// Returns the non-`COMMON`/non-`NO_ACCESS` `D3D12_BARRIER_ACCESS` bits legal
+/// for a texture in compute-valid layout `layout`. Buffer-only access bits
+/// (`CONSTANT_BUFFER`, `INDIRECT_ARGUMENT`, `RTAS_*`) are never included, and
+/// `LAYOUT_COMMON` (0) excludes `ACCESS_UNORDERED_ACCESS` (which only
+/// queue-specific `COMPUTE_QUEUE_COMMON` / `UNORDERED_ACCESS` layouts allow).
+const fn compute_layout_allowed_access(layout: u32) -> u32 {
+    match layout {
+        LAYOUT_COMMON => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST,
+        LAYOUT_COMPUTE_COMMON => {
+            ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE | ACCESS_COPY_DEST
+        }
+        LAYOUT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | LAYOUT_COMPUTE_SHADER_RESOURCE => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | LAYOUT_COMPUTE_COPY_SOURCE => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | LAYOUT_COMPUTE_COPY_DEST => ACCESS_COPY_DEST,
+        _ => 0,
+    }
+}
+
+/// Reconciles a compute-filtered `D3D12_BARRIER_SYNC` mask with `access` in
+/// **both** directions of the D3D12 Enhanced Barriers Sync <-> Access table:
+/// - `ACCESS_NO_ACCESS` pairs only with `SYNC_NONE` (safe for both layout-changing
+///   and non-layout-changing texture barriers on retail D3D12).
+/// - `ACCESS_COMMON` pairs with any non-`NONE`, non-`SPLIT` compute sync bit
+///   except `SYNC_CLEAR_UAV` (which retail D3D12 rejects with `ACCESS_COMMON`;
+///   widened to `SYNC_ALL` so clear-UAV ordering is preserved), defaulting to
+///   `SYNC_COMPUTE_SHADING` when empty.
+/// - For specific access masks, first strips every sync bit that is not
+///   compatible with at least one bit set in `access`, then adds the minimal
+///   compatible sync bit for every access bit not yet covered.
 fn widen_compute_sync_for_access(sync: u32, access: u32) -> u32 {
     let sync = normalize_sync(sync);
+    if access == ACCESS_NO_ACCESS {
+        return SYNC_NONE;
+    }
     if sync == SYNC_ALL {
         return SYNC_ALL;
     }
-    if sync == SYNC_SPLIT && access == ACCESS_NO_ACCESS {
-        return SYNC_SPLIT;
-    }
-    let mut s = sync & !SYNC_SPLIT;
-    if access == ACCESS_NO_ACCESS {
-        return normalize_sync(s);
-    }
+    let s_in = sync & !SYNC_SPLIT;
     if access == ACCESS_COMMON {
-        return if s == SYNC_NONE { SYNC_COMPUTE_SHADING } else { normalize_sync(s) };
+        if s_in & SYNC_CLEAR_UAV != 0 {
+            return SYNC_ALL;
+        }
+        return if s_in == SYNC_NONE { SYNC_COMPUTE_SHADING } else { normalize_sync(s_in) };
     }
-    if access & ACCESS_CONSTANT_BUFFER != 0 && s & SYNC_COMPUTE_SHADING == 0 {
-        s |= SYNC_COMPUTE_SHADING;
+    // Direction 1 (Sync -> Access): strip sync bits illegal with `access`.
+    let mut s = 0u32;
+    for &(sync_bit, compat_access) in COMPUTE_SYNC_COMPAT_ACCESS {
+        if (s_in & sync_bit) != 0 && (access & compat_access) != 0 {
+            s |= sync_bit;
+        }
     }
-    if access & ACCESS_UNORDERED_ACCESS != 0
-        && s & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV | SYNC_EMIT_RTAS_POSTBUILD_INFO) == 0
-    {
-        s |= SYNC_COMPUTE_SHADING;
-    }
-    if access & ACCESS_SHADER_RESOURCE != 0
-        && s & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS) == 0
-    {
-        s |= SYNC_COMPUTE_SHADING;
-    }
-    if access & ACCESS_INDIRECT_ARGUMENT != 0 && s & SYNC_EXECUTE_INDIRECT == 0 {
-        s |= SYNC_EXECUTE_INDIRECT;
-    }
-    if access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 && s & SYNC_COPY == 0 {
-        s |= SYNC_COPY;
-    }
-    if access & ACCESS_RTAS_READ != 0
-        && s & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_EMIT_RTAS_POSTBUILD_INFO)
-            == 0
-    {
-        s |= SYNC_BUILD_RTAS;
-    }
-    if access & ACCESS_RTAS_WRITE != 0
-        && s & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS) == 0
-    {
-        s |= SYNC_BUILD_RTAS;
+    // Direction 2 (Access -> Sync): widen with minimal legal sync for each uncovered access bit.
+    for &(access_bit, compat_sync, default_sync) in COMPUTE_ACCESS_COMPAT_SYNC {
+        if (access & access_bit) != 0 && (s & compat_sync) == 0 {
+            s |= default_sync;
+        }
     }
     normalize_sync(s)
 }
 
 /// Sanitizes a `D3D12_BARRIER_SYNC` mask for a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
-/// command list and widens it so every bit in `access` is legal under the D3D12
+/// command list and reconciles it with `access` in both directions of the D3D12
 /// Enhanced Barriers Sync <-> Access table.
 fn sanitize_compute_sync(sync: u32, access: u32) -> u32 {
     let sync = normalize_sync(sync);
-    if sync == SYNC_NONE || sync == SYNC_ALL {
-        return sync;
+    if sync == SYNC_NONE {
+        return SYNC_NONE;
+    }
+    if sync == SYNC_ALL {
+        return if access == ACCESS_NO_ACCESS { SYNC_NONE } else { SYNC_ALL };
     }
     let mut mapped = sync;
     if mapped & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
@@ -786,6 +923,18 @@ fn sanitize_compute_access(access: u32) -> u32 {
         return access;
     }
     let masked = access & COMPUTE_VALID_ACCESS_BITS;
+    if masked != 0 { masked } else { ACCESS_COMMON }
+}
+
+/// Sanitizes a `D3D12_BARRIER_ACCESS` mask for a texture in compute-valid
+/// layout `layout`: strips graphics-only, buffer-only, and layout-incompatible
+/// access bits, falling back to `ACCESS_COMMON` when a real access mask loses
+/// all bits.
+fn sanitize_compute_texture_access(access: u32, layout: u32) -> u32 {
+    if access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        return access;
+    }
+    let masked = access & compute_layout_allowed_access(layout);
     if masked != 0 { masked } else { ACCESS_COMMON }
 }
 
@@ -808,23 +957,25 @@ pub(crate) fn sanitize_global_for_compute(mut g: Global) -> Option<Global> {
         g.access[i] = sanitize_compute_access(g.access[i]);
         g.sync[i] = sanitize_compute_sync(g.sync[i], g.access[i]);
     }
-    if g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE {
-        return None;
-    }
     if !g.global_takes() {
         g.access = [ACCESS_COMMON, ACCESS_COMMON];
         for i in 0..2 {
             g.sync[i] = widen_compute_sync_for_access(g.sync[i], g.access[i]);
         }
     }
+    if g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE {
+        return None;
+    }
     Some(g)
 }
 
 /// Sanitizes a `Texture` barrier for a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
-/// command list. Strips graphics-only sync/access bits, widens sync to match
-/// surviving access bits, and returns `None` if either layout is graphics-only
-/// or a `DIRECT_QUEUE_*` layout (so the caller routes the transition to a
-/// `DIRECT` list instead of corrupting layouts or removing the device).
+/// command list. Strips graphics-only/buffer-only/layout-incompatible access
+/// bits, reconciles sync <-> access in both directions, enforces the
+/// `ACCESS_NO_ACCESS` <-> `SYNC_NONE`/`LAYOUT_UNDEFINED` rule, and returns
+/// `None` if either layout is graphics-only or a `DIRECT_QUEUE_*` layout (so
+/// the caller routes the transition to a `DIRECT` list instead of corrupting
+/// layouts or removing the device).
 pub(crate) fn sanitize_texture_for_compute(mut t: Texture) -> Option<Texture> {
     let before = sanitize_compute_layout(t.layout[0])?;
     let after = sanitize_compute_layout(t.layout[1])?;
@@ -834,10 +985,12 @@ pub(crate) fn sanitize_texture_for_compute(mut t: Texture) -> Option<Texture> {
             t.sync[i] = SYNC_NONE;
             t.access[i] = ACCESS_NO_ACCESS;
         } else {
-            t.access[i] = sanitize_compute_access(t.access[i]);
+            t.access[i] = sanitize_compute_texture_access(t.access[i], t.layout[i]);
             t.sync[i] = sanitize_compute_sync(t.sync[i], t.access[i]);
             if t.sync[i] == SYNC_NONE {
                 t.access[i] = ACCESS_NO_ACCESS;
+            } else if t.access[i] == ACCESS_NO_ACCESS {
+                t.sync[i] = SYNC_NONE;
             }
         }
     }
@@ -1667,6 +1820,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     } else {
         #[cfg(feature = "diagnostics")]
         crate::passes::by(wait.site());
+        list.mark_recorded();
         record(&list.list7, &[g], &[]);
     }
 }
@@ -1841,6 +1995,11 @@ pub(crate) fn title_groups_with_promote<'a>(
         {
             list = direct;
         }
+        if !list.is_compute() {
+            for t in &mut read.textures {
+                *t = sanitize_texture_for_direct(*t);
+            }
+        }
         read.dedup();
         #[cfg(feature = "diagnostics")]
         stated(list, read);
@@ -1905,6 +2064,7 @@ pub(crate) fn title_groups_with_promote<'a>(
                 } else {
                     #[cfg(feature = "diagnostics")]
                     crate::passes::by(stats::SITE_TITLE);
+                    list.mark_recorded();
                     record(&list.list7, &read.kept, &read.textures);
                 }
             } else if barrier_coalesce_enabled() {
@@ -1912,6 +2072,7 @@ pub(crate) fn title_groups_with_promote<'a>(
             } else {
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
+                list.mark_recorded();
                 record(&list.list7, &read.kept, &read.textures);
             }
             #[cfg(feature = "diagnostics")]
@@ -1984,6 +2145,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     } else {
         #[cfg(feature = "diagnostics")]
         crate::passes::by(stats::SITE_SYNC);
+        list.mark_recorded();
         record(&list.list7, &[g], &[]);
     }
     #[cfg(feature = "diagnostics")]
@@ -2124,6 +2286,14 @@ fn layout_holds(layout: u32) -> u32 {
         21 => SHADER,
         22 => 0x800,
         23 => 0x400,
+        // The compute queue's COMMON, GENERIC_READ, UNORDERED_ACCESS,
+        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
+        24 => SHADER | 0x400 | 0x800 | 0x8,
+        25 => SHADER | 0x800,
+        26 => 0x8,
+        27 => SHADER,
+        28 => 0x800,
+        29 => 0x400,
         _ => 0,
     }
 }
@@ -2192,7 +2362,7 @@ pub(crate) fn submitted(list: &HostList) {
 fn count_move(said: Option<u32>, wanted: u32, site: (&'static str, u32), classes: [stats::Moved; 3]) {
     // (The common state, no bit: held by the common layouts alone.)
     let holds = |layout: u32| {
-        if wanted == 0 { matches!(layout, 0 | 18) } else { layout_holds(layout) & wanted == wanted }
+        if wanted == 0 { matches!(layout, 0 | 18 | 24) } else { layout_holds(layout) & wanted == wanted }
     };
     let class = match said {
         Some(layout) if holds(layout) => classes[0],
@@ -3084,9 +3254,9 @@ mod tests {
             })
         );
 
-        // Mixed graphics + compute bits strip graphics bits and widen surviving
-        // sync so every surviving access bit is legal (SYNC_COPY alone cannot
-        // pair with ACCESS_SHADER_RESOURCE, so COMPUTE_SHADING is added).
+        // Mixed graphics + compute bits strip graphics bits and reconcile
+        // sync <-> access in both directions (SYNC_COPY is illegal with
+        // ACCESS_SHADER_RESOURCE, so SYNC_COPY is stripped -> SYNC_COMPUTE_SHADING).
         let mixed = Global {
             sync: [
                 SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_VERTEX_SHADING,
@@ -3100,7 +3270,7 @@ mod tests {
         assert_eq!(
             sanitize_global_for_compute(mixed),
             Some(Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY | SYNC_COMPUTE_SHADING],
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
             })
         );
@@ -3146,6 +3316,26 @@ mod tests {
     #[test]
     fn sanitize_texture_for_compute_remaps_and_drops_graphics_layouts() {
         // Compute-valid layouts are preserved while graphics sync/access bits are stripped.
+        // LAYOUT_GENERIC_READ legally holds both SHADER_RESOURCE and COPY_SOURCE (what
+        // map_texture_sides produces for shader-read textures), while LAYOUT_SHADER_RESOURCE
+        // strips COPY_SOURCE (and therefore SYNC_COPY) because D3D12 forbids COPY_SOURCE there.
+        let uav_to_generic_read = sample_texture(
+            0x1000,
+            [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_COPY],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            0,
+        );
+        assert_eq!(
+            sanitize_texture_for_compute(uav_to_generic_read),
+            Some(sample_texture(
+                0x1000,
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_COPY],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+                0,
+            ))
+        );
         let uav_to_srv = sample_texture(
             0x1000,
             [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_COPY],
@@ -3157,8 +3347,8 @@ mod tests {
             sanitize_texture_for_compute(uav_to_srv),
             Some(sample_texture(
                 0x1000,
-                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_COPY],
-                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
                 [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
                 0,
             ))
@@ -3508,7 +3698,9 @@ mod tests {
     }
 
     /// Authoritative D3D12 Enhanced Barriers Sync <-> Access legality check for
-    /// a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+    /// a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list, checking **both**
+    /// directions (every access bit has a compatible sync bit AND every
+    /// non-`ALL` sync bit has a compatible access bit).
     fn assert_compute_sync_access_legal(sync: u32, access: u32, context: &str) {
         const VALID_ACCESS_FLAGS: u32 = ACCESS_CONSTANT_BUFFER
             | ACCESS_UNORDERED_ACCESS
@@ -3531,52 +3723,46 @@ mod tests {
             assert_eq!(access, ACCESS_NO_ACCESS, "{context}: SYNC_NONE must pair with ACCESS_NO_ACCESS, got {access:#x}");
         }
         if access == ACCESS_NO_ACCESS {
+            assert_eq!(
+                sync, SYNC_NONE,
+                "{context}: ACCESS_NO_ACCESS must pair with SYNC_NONE, got sync {sync:#x}"
+            );
             return;
         }
         assert_eq!(access & !VALID_ACCESS_FLAGS, 0, "{context}: non-compute or invalid access bits in {access:#x}");
         if access == ACCESS_COMMON {
             assert_ne!(sync, SYNC_NONE, "{context}: ACCESS_COMMON cannot pair with SYNC_NONE");
             assert_ne!(sync, SYNC_SPLIT, "{context}: ACCESS_COMMON cannot pair with SYNC_SPLIT");
+            assert_eq!(
+                sync & SYNC_CLEAR_UAV,
+                0,
+                "{context}: ACCESS_COMMON cannot pair with SYNC_CLEAR_UAV ({sync:#x})"
+            );
             return;
         }
-        let checks: &[(u32, u32, &str)] = &[
-            (ACCESS_CONSTANT_BUFFER, SYNC_ALL | SYNC_COMPUTE_SHADING, "CONSTANT_BUFFER"),
-            (
-                ACCESS_UNORDERED_ACCESS,
-                SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV | SYNC_EMIT_RTAS_POSTBUILD_INFO,
-                "UNORDERED_ACCESS",
-            ),
-            (
-                ACCESS_SHADER_RESOURCE,
-                SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS,
-                "SHADER_RESOURCE",
-            ),
-            (ACCESS_INDIRECT_ARGUMENT, SYNC_ALL | SYNC_EXECUTE_INDIRECT, "INDIRECT_ARGUMENT"),
-            (ACCESS_COPY_DEST, SYNC_ALL | SYNC_COPY, "COPY_DEST"),
-            (ACCESS_COPY_SOURCE, SYNC_ALL | SYNC_COPY, "COPY_SOURCE"),
-            (
-                ACCESS_RTAS_READ,
-                SYNC_ALL
-                    | SYNC_COMPUTE_SHADING
-                    | SYNC_RAYTRACING
-                    | SYNC_BUILD_RTAS
-                    | SYNC_COPY_RTAS
-                    | SYNC_EMIT_RTAS_POSTBUILD_INFO,
-                "RTAS_READ",
-            ),
-            (
-                ACCESS_RTAS_WRITE,
-                SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS,
-                "RTAS_WRITE",
-            ),
-        ];
-        for &(bit, allowed_sync, name) in checks {
+        // Direction 1 (Access -> Sync): every bit in `access` must be compatible
+        // with at least one bit in `sync` (unless `sync == SYNC_ALL`).
+        for &(bit, allowed_non_all_sync, _) in COMPUTE_ACCESS_COMPAT_SYNC {
             if access & bit != 0 {
+                let allowed = SYNC_ALL | allowed_non_all_sync;
                 assert_ne!(
-                    sync & allowed_sync,
+                    sync & allowed,
                     0,
-                    "{context}: access {name} ({access:#x}) is illegal with sync {sync:#x} (allowed {allowed_sync:#x})"
+                    "{context}: access bit {bit:#x} (in {access:#x}) is illegal with sync {sync:#x} (allowed {allowed:#x})"
                 );
+            }
+        }
+        // Direction 2 (Sync -> Access): every non-ALL sync bit in `sync` must be
+        // compatible with at least one bit in `access`.
+        if sync != SYNC_ALL {
+            for &(sync_bit, compat_access) in COMPUTE_SYNC_COMPAT_ACCESS {
+                if sync & sync_bit != 0 {
+                    assert_ne!(
+                        access & compat_access,
+                        0,
+                        "{context}: sync bit {sync_bit:#x} (in {sync:#x}) has no compatible access bit in {access:#x} (needs one of {compat_access:#x})"
+                    );
+                }
             }
         }
     }
@@ -3668,24 +3854,35 @@ mod tests {
         }
 
         // Explicit probe cases:
-        // 1. SYNC_COPY with ACCESS_SHADER_RESOURCE widens sync with COMPUTE_SHADING.
+        // 1. SYNC_COPY is illegal with ACCESS_SHADER_RESOURCE, so it is stripped -> SYNC_COMPUTE_SHADING.
         let copy_srv = sanitize_global_for_compute(Global {
             sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
         })
         .unwrap();
-        assert_eq!(copy_srv.sync[1], SYNC_COPY | SYNC_COMPUTE_SHADING);
+        assert_eq!(copy_srv.sync[1], SYNC_COMPUTE_SHADING);
         assert_eq!(copy_srv.access[1], ACCESS_SHADER_RESOURCE);
 
-        // 2. SYNC_EXECUTE_INDIRECT with ACCESS_SHADER_RESOURCE widens sync with COMPUTE_SHADING.
+        // 2. SYNC_EXECUTE_INDIRECT is illegal with ACCESS_SHADER_RESOURCE -> stripped to SYNC_COMPUTE_SHADING.
         let ind_srv = sanitize_global_for_compute(Global {
             sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
             access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
         })
         .unwrap();
-        assert_eq!(ind_srv.sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        assert_eq!(ind_srv.sync[1], SYNC_COMPUTE_SHADING);
 
-        // 3. SYNC_SPLIT with real access drops SYNC_SPLIT; SYNC_SPLIT with NO_ACCESS on texture survives.
+        // 3. SYNC_COMPUTE_SHADING / SYNC_RAYTRACING are illegal with ACCESS_RTAS_WRITE -> stripped to SYNC_BUILD_RTAS.
+        let rtas_w = sanitize_global_for_compute(Global {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE],
+        })
+        .unwrap();
+        assert_eq!(rtas_w.sync[0], SYNC_BUILD_RTAS);
+        assert_eq!(rtas_w.access[0], ACCESS_RTAS_WRITE);
+
+        // 4. SYNC_SPLIT on a layout-changing texture barrier is illegal in D3D12
+        //    (split barriers cannot change layouts): real access strips SYNC_SPLIT,
+        //    and ACCESS_NO_ACCESS normalizes SYNC_SPLIT -> SYNC_NONE.
         let split_srv = sanitize_texture_for_compute(sample_texture(
             0x1000,
             [SYNC_SPLIT, SYNC_COMPUTE_SHADING],
@@ -3705,8 +3902,20 @@ mod tests {
             0,
         ))
         .unwrap();
-        assert_eq!(split_none.sync[0], SYNC_SPLIT);
+        assert_eq!(split_none.sync[0], SYNC_NONE);
         assert_eq!(split_none.access[0], ACCESS_NO_ACCESS);
+
+        // 5. ACCESS_NO_ACCESS on non-UNDEFINED texture with non-SPLIT sync normalizes to SYNC_NONE.
+        let no_access_tex = sanitize_texture_for_compute(sample_texture(
+            0x1000,
+            [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+            0,
+        ))
+        .unwrap();
+        assert_eq!(no_access_tex.sync[0], SYNC_NONE);
+        assert_eq!(no_access_tex.access[0], ACCESS_NO_ACCESS);
     }
 
     #[test]
@@ -3724,5 +3933,470 @@ mod tests {
         assert!(INLINE_COPY_AFTER.global_takes());
         assert!(INLINE_COPY_AFTER.orders_indirect());
         assert_eq!(INLINE_COPY_AFTER, Wait::CopyAfter.global());
+    }
+
+    #[test]
+    fn written_layout_includes_compute_queue_write_layouts() {
+        assert!(written_layout(LAYOUT_COMPUTE_UNORDERED_ACCESS));
+        assert!(written_layout(LAYOUT_COMPUTE_COPY_DEST));
+        assert!(!written_layout(LAYOUT_COMPUTE_COMMON));
+        assert!(!written_layout(LAYOUT_COMPUTE_GENERIC_READ));
+        assert!(!written_layout(LAYOUT_COMPUTE_SHADER_RESOURCE));
+        assert!(!written_layout(LAYOUT_COMPUTE_COPY_SOURCE));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn layout_holds_covers_compute_queue_layouts() {
+        const SHADER: u32 = 0x40 | 0x80;
+        assert_eq!(layout_holds(LAYOUT_COMPUTE_COMMON), SHADER | 0x400 | 0x800 | 0x8);
+        assert_eq!(layout_holds(LAYOUT_COMPUTE_GENERIC_READ), SHADER | 0x800);
+        assert_eq!(layout_holds(LAYOUT_COMPUTE_UNORDERED_ACCESS), 0x8);
+        assert_eq!(layout_holds(LAYOUT_COMPUTE_SHADER_RESOURCE), SHADER);
+        assert_eq!(layout_holds(LAYOUT_COMPUTE_COPY_SOURCE), 0x800);
+        assert_eq!(layout_holds(LAYOUT_COMPUTE_COPY_DEST), 0x400);
+    }
+
+    /// Creates a real D3D12 device supporting Enhanced Barriers for validation
+    /// tests, preferring the deterministic WARP software adapter and falling
+    /// back to the default hardware adapter.
+    fn test_enhanced_barrier_device() -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Device, &'static str)> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12CreateDevice, D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12, ID3D12Device,
+        };
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let supports_eb = |dev: &ID3D12Device| -> bool {
+            let mut o12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            // SAFETY: plain CheckFeatureSupport query on a live device.
+            unsafe {
+                dev.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o12).cast(),
+                    size_of_val(&o12) as u32,
+                )
+            }
+            .is_ok()
+                && o12.EnhancedBarriersSupported.as_bool()
+        };
+
+        // 1. Prefer WARP adapter for deterministic CI validation.
+        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }
+            && let Ok(warp) = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }
+        {
+            let mut dev: Option<ID3D12Device> = None;
+            // SAFETY: creating a D3D12 device on the WARP software adapter.
+            if unsafe { D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_ok()
+                && let Some(dev) = dev
+                && supports_eb(&dev)
+            {
+                return Some((dev, "WARP"));
+            }
+        }
+
+        // 2. Fall back to the default hardware adapter.
+        let mut dev: Option<ID3D12Device> = None;
+        // SAFETY: creating a D3D12 device on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_ok()
+            && let Some(dev) = dev
+            && supports_eb(&dev)
+        {
+            return Some((dev, "hardware"));
+        }
+
+        None
+    }
+
+    #[test]
+    fn real_d3d12_device_validates_compute_and_direct_sanitized_barriers() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some((device, adapter_kind)) = test_enhanced_barrier_device() else {
+            eprintln!("skipping real_d3d12_device_validates_compute_and_direct_sanitized_barriers: no D3D12 device with Enhanced Barriers available");
+            return;
+        };
+        eprintln!("validating enhanced barriers on a D3D12 device ({adapter_kind})");
+
+        let make_list = |kind: D3D12_COMMAND_LIST_TYPE| -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7) {
+            // SAFETY: plain allocator and command list creation.
+            unsafe {
+                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &alloc, None).unwrap();
+                let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+                (alloc, list, list7)
+            }
+        };
+        let (mut c_alloc, mut c_list, mut c_list7) = make_list(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        let (mut d_alloc, mut d_list, _d_list7) = make_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // Committed 2D texture supporting UAV + RT for texture barrier validation.
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed texture creation on the test device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+
+        let all_syncs: &[u32] = &[
+            SYNC_NONE,
+            SYNC_ALL,
+            0x2, // SYNC_DRAW
+            SYNC_INDEX_INPUT,
+            SYNC_VERTEX_SHADING,
+            SYNC_PIXEL_SHADING,
+            SYNC_DEPTH_STENCIL,
+            SYNC_RENDER_TARGET,
+            SYNC_COMPUTE_SHADING,
+            SYNC_RAYTRACING,
+            SYNC_COPY,
+            SYNC_RESOLVE,
+            SYNC_EXECUTE_INDIRECT,
+            SYNC_ALL_SHADING,
+            SYNC_NON_PIXEL_SHADING,
+            SYNC_EMIT_RTAS_POSTBUILD_INFO,
+            SYNC_CLEAR_UAV,
+            SYNC_BUILD_RTAS,
+            SYNC_COPY_RTAS,
+            SYNC_SPLIT,
+            SYNC_PIXEL_SHADING | SYNC_COPY,
+            SYNC_RENDER_TARGET | SYNC_COPY | SYNC_DEPTH_STENCIL,
+            SYNC_EXECUTE_INDIRECT | SYNC_PIXEL_SHADING,
+            SYNC_COPY | SYNC_COMPUTE_SHADING,
+            SYNC_SPLIT | SYNC_COPY,
+            SYNC_ALL | SYNC_COPY,
+        ];
+        let all_accesses: &[u32] = &[
+            ACCESS_COMMON,
+            ACCESS_VERTEX_BUFFER,
+            ACCESS_CONSTANT_BUFFER,
+            ACCESS_INDEX_BUFFER,
+            ACCESS_RENDER_TARGET,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_DEPTH_STENCIL_READ,
+            ACCESS_SHADER_RESOURCE,
+            0x100, // STREAM_OUTPUT
+            ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_COPY_DEST,
+            ACCESS_COPY_SOURCE,
+            ACCESS_RESOLVE_DEST,
+            ACCESS_RESOLVE_SOURCE,
+            ACCESS_RTAS_READ,
+            ACCESS_RTAS_WRITE,
+            ACCESS_SHADING_RATE_SOURCE,
+            ACCESS_NO_ACCESS,
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+            ACCESS_UNORDERED_ACCESS | ACCESS_INDIRECT_ARGUMENT,
+            ACCESS_CONSTANT_BUFFER | ACCESS_RTAS_WRITE,
+            ACCESS_SHADER_RESOURCE | ACCESS_NO_ACCESS,
+        ];
+
+        let mut failures: Vec<String> = Vec::new();
+        let mut c_open = true;
+        let mut c_failed = false;
+        let mut check_compute = |label: String, globals: &[Global], textures: &[Texture]| {
+            if !c_open {
+                if c_failed {
+                    let (a, l, l7) = make_list(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+                    c_alloc = a;
+                    c_list = l;
+                    c_list7 = l7;
+                    c_failed = false;
+                } else {
+                    // SAFETY: list was closed cleanly before resetting.
+                    unsafe {
+                        c_alloc.Reset().unwrap();
+                        c_list.Reset(&c_alloc, None).unwrap();
+                    }
+                }
+            }
+            record(&c_list7, globals, textures);
+            // SAFETY: open command list created for this test.
+            let res = unsafe { c_list.Close() };
+            c_open = false;
+            if let Err(e) = res {
+                c_failed = true;
+                failures.push(format!("{label}: Close() failed with {e:?}"));
+            }
+        };
+
+        // 1. Exhaustive sync x access matrix for sanitize_global_for_compute on a real COMPUTE list.
+        for &sync in all_syncs {
+            for &access in all_accesses {
+                let g0 = Global { sync: [sync, SYNC_COMPUTE_SHADING], access: [access, ACCESS_SHADER_RESOURCE] };
+                if let Some(clean) = sanitize_global_for_compute(g0) {
+                    check_compute(
+                        format!("global[before] ({sync:#x}, {access:#x}) -> {clean:?}"),
+                        &[clean],
+                        &[],
+                    );
+                }
+                let g1 = Global { sync: [SYNC_COMPUTE_SHADING, sync], access: [ACCESS_UNORDERED_ACCESS, access] };
+                if let Some(clean) = sanitize_global_for_compute(g1) {
+                    check_compute(
+                        format!("global[after] ({sync:#x}, {access:#x}) -> {clean:?}"),
+                        &[clean],
+                        &[],
+                    );
+                }
+            }
+        }
+
+        // 2. Exhaustive sync x access x compute layout matrix for sanitize_texture_for_compute on a real COMPUTE list.
+        let layout_pairs: &[[u32; 2]] = &[
+            [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE],
+            [LAYOUT_UNDEFINED, LAYOUT_COPY_DEST],
+            [LAYOUT_COMPUTE_COMMON, LAYOUT_COMPUTE_UNORDERED_ACCESS],
+        ];
+        for &layouts in layout_pairs {
+            for &sync in all_syncs {
+                for &access in all_accesses {
+                    let raw = Texture {
+                        sync: [sync, SYNC_COMPUTE_SHADING],
+                        access: [access, ACCESS_COMMON],
+                        layout: layouts,
+                        resource: tex.as_raw(),
+                        sub: WHOLE,
+                        flags: 0,
+                    };
+                    if let Some(clean) = sanitize_texture_for_compute(raw) {
+                        check_compute(
+                            format!("texture[before] layouts={layouts:?} ({sync:#x}, {access:#x}) -> sync={:?} access={:?} layout={:?}", clean.sync, clean.access, clean.layout),
+                            &[],
+                            &[clean],
+                        );
+                    }
+                    let raw_after = Texture {
+                        sync: [SYNC_COMPUTE_SHADING, sync],
+                        access: [ACCESS_COMMON, access],
+                        layout: layouts,
+                        resource: tex.as_raw(),
+                        sub: WHOLE,
+                        flags: 0,
+                    };
+                    if let Some(clean) = sanitize_texture_for_compute(raw_after) {
+                        check_compute(
+                            format!("texture[after] layouts={layouts:?} ({sync:#x}, {access:#x}) -> sync={:?} access={:?} layout={:?}", clean.sync, clean.access, clean.layout),
+                            &[],
+                            &[clean],
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Real DIRECT list must never fail Close() when bracketing or recording textures
+        //    whose tracked layout is any COMPUTE_QUEUE_* layout (24..=29) (object_send,
+        //    copyback record_direct_behind, or promoted DIRECT lists).
+        let mut d_open = true;
+        let mut d_failed = false;
+        for compute_layout in [
+            LAYOUT_COMPUTE_COMMON,
+            LAYOUT_COMPUTE_GENERIC_READ,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_SHADER_RESOURCE,
+            LAYOUT_COMPUTE_COPY_SOURCE,
+            LAYOUT_COMPUTE_COPY_DEST,
+        ] {
+            let host_tex = crate::resource::HostTexture::test_with_layout(tex.clone(), compute_layout);
+            for access in [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE] {
+                let (there, back) = bracket_for(&host_tex, access, false);
+                if !d_open {
+                    if d_failed {
+                        let (a, l, _) = make_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
+                        d_alloc = a;
+                        d_list = l;
+                        d_failed = false;
+                    } else {
+                        // SAFETY: list was closed cleanly before resetting.
+                        unsafe {
+                            d_alloc.Reset().unwrap();
+                            d_list.Reset(&d_alloc, None).unwrap();
+                        }
+                    }
+                }
+                record_textures(&d_list, &there);
+                record_textures(&d_list, &back);
+                // SAFETY: open direct command list.
+                let res = unsafe { d_list.Close() };
+                d_open = false;
+                if let Err(e) = res {
+                    d_failed = true;
+                    failures.push(format!(
+                        "direct bracket compute_layout={compute_layout} access={access:#x}: Close() failed with {e:?} (there={there:?}, back={back:?})"
+                    ));
+                }
+            }
+            // Also validate promoted/default DIRECT sanitization of direct barriers
+            // naming COMPUTE_QUEUE_* layouts (including COMPUTE_QUEUE_COMMON + UAV + CLEAR_UAV).
+            for (sync, access) in [
+                (SYNC_ALL, ACCESS_COMMON),
+                (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS),
+                (SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
+                (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
+                (SYNC_COPY, ACCESS_COPY_SOURCE),
+                (SYNC_COPY, ACCESS_COPY_DEST),
+            ] {
+                let raw = Texture {
+                    sync: [sync, SYNC_ALL],
+                    access: [access, ACCESS_COMMON],
+                    layout: [compute_layout, LAYOUT_COMMON],
+                    resource: tex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let sanitized = sanitize_texture_for_direct(raw);
+                assert!(
+                    !is_compute_queue_layout(sanitized.layout[0]) && !is_compute_queue_layout(sanitized.layout[1]),
+                    "sanitize_texture_for_direct left COMPUTE_QUEUE_* layout in {:?}",
+                    sanitized.layout
+                );
+                // Only record combinations whose access was legal with the original compute layout.
+                if access == ACCESS_COMMON || (compute_layout_allowed_access(compute_layout) & access) == access {
+                    if !d_open {
+                        if d_failed {
+                            let (a, l, _) = make_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
+                            d_alloc = a;
+                            d_list = l;
+                            d_failed = false;
+                        } else {
+                            // SAFETY: list was closed cleanly before resetting.
+                            unsafe {
+                                d_alloc.Reset().unwrap();
+                                d_list.Reset(&d_alloc, None).unwrap();
+                            }
+                        }
+                    }
+                    record_textures(&d_list, &[sanitized]);
+                    let res = unsafe { d_list.Close() };
+                    d_open = false;
+                    if let Err(e) = res {
+                        d_failed = true;
+                        failures.push(format!(
+                            "direct sanitized compute_layout={compute_layout} sync={sync:#x} access={access:#x} -> {sanitized:?}: Close() failed with {e:?}"
+                        ));
+                    }
+                }
+            }
+            // Default path (`compute_is_compute = false`) must never emit COMPUTE_QUEUE_* initial layouts either.
+            assert!(
+                !is_compute_queue_layout(made_in_for(compute_layout, false, false)),
+                "made_in_for with compute_is_compute=false emitted COMPUTE_QUEUE_* layout for {compute_layout}"
+            );
+        }
+
+        let mut unique: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for f in &failures {
+            if let Some((_, rest)) = f.split_once(" -> ") {
+                unique.insert(rest.to_owned());
+            } else {
+                unique.insert(f.clone());
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} real-device Close() validation failure(s) ({} unique outputs) on {adapter_kind}:\n{}",
+            failures.len(),
+            unique.len(),
+            unique.iter().take(60).cloned().collect::<Vec<_>>().join("\n")
+        );
+    }
+
+    #[test]
+    fn direct_list_brackets_never_emit_compute_queue_layouts() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some((device, adapter_kind)) = test_enhanced_barrier_device() else {
+            eprintln!("skipping direct_list_brackets_never_emit_compute_queue_layouts: no D3D12 device with Enhanced Barriers");
+            return;
+        };
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on the test device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+        for layout in [
+            LAYOUT_COMPUTE_COMMON,
+            LAYOUT_COMPUTE_GENERIC_READ,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_SHADER_RESOURCE,
+            LAYOUT_COMPUTE_COPY_SOURCE,
+            LAYOUT_COMPUTE_COPY_DEST,
+        ] {
+            let host_tex = crate::resource::HostTexture::test_with_layout(tex.clone(), layout);
+            for access in [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE] {
+                let (there, back) = bracket_for(&host_tex, access, false);
+                for b in there.iter().chain(back.iter()) {
+                    assert!(
+                        !(24..=29).contains(&b.layout[0]) && !(24..=29).contains(&b.layout[1]),
+                        "DIRECT bracket emitted COMPUTE_QUEUE_* layout {:?} for tracked layout {layout} / access {access:#x}",
+                        b.layout
+                    );
+                }
+                // SAFETY: plain DIRECT allocator & command list.
+                let (alloc, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList) = unsafe {
+                    let a = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let l = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+                    (a, l)
+                };
+                record_textures(&list, &there);
+                record_textures(&list, &back);
+                let res = unsafe { list.Close() };
+                drop(alloc);
+                assert!(
+                    res.is_ok(),
+                    "DIRECT Close() failed on {adapter_kind} for tracked layout {layout} access {access:#x}: {res:?}"
+                );
+            }
+        }
     }
 }

@@ -646,7 +646,8 @@ export const ja: TranslationDictionary = {
   'backend.warnUpscalerQualityInvalid': 'アップスケーラー品質 {quality} に対応するランタイムのスケールがないため、LARP_UPSCALER_SCALE は送りません。',
   'backend.warnFrameGenNeedsUpscaler': 'DLSS Frame Generation には DLSS か FSR のアップスケーリングが必要です。LARP_FRAME_GENERATION と LARP_FRAME_GENERATOR は送りません。',
   'backend.warnUnknownPresentMode': '表示モード {mode} は Deck が認識できないため、何も送りません。',
-  'backend.warnSubrenderWorkersInvalid': 'サブレンダーワーカー {value}: ランタイムが受け付けるのは {built}(タイトル既定)か {next}〜{max} です。LARP_SUBRENDER_WORKERS は送らないため、ランタイムはタイトルのビルドが許す最大数を使います。',
+  'backend.warnSubrenderWorkersInvalid':
+    'サブレンダーワーカー {value}: ランタイムが受け付けるのは {built}（タイトル既定、非同期コンピュート有効）か {next}〜{max}（非同期コンピュート無効）です。LARP_SUBRENDER_WORKERS は送らないため、ランタイムは既定で非同期コンピュート無効のまま記録スレッド数を最大にします（非同期コンピュートを有効にするには LARP_ASYNC_COMPUTE=1 を設定してください）。',
   'backend.cacheClearPreview': 'プレビューモード — ローカルファイルは変更していません(デスクトップアプリが消去するのはランタイムのシェーダーキャッシュだけです)。',
   'backend.cacheClearUnreadable': 'シェーダーキャッシュの消去は終わりましたが、Deck は結果を読み取れませんでした。',
   'backend.cacheClearEmpty': 'シェーダーキャッシュに消去する対象はありませんでした({cacheDir})。セーブデータには触れていません。',

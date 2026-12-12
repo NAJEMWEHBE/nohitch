@@ -441,6 +441,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     list.flush_barriers();
+    list.mark_recorded();
     let l = &list.list;
     let compute = list.is_compute();
     // SAFETY: an open list; slots of our heap; the output, live, and our

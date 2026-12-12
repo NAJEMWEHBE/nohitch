@@ -370,23 +370,56 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     }) {
         crate::list::promote_to_direct(title_list);
     }
-    crate::list::with_state(title_list, |list, state| {
-        ran = true;
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        let mut result = None;
-        if missing.is_empty() {
-            let mut d = title;
-            d.header.next = std::ptr::null_mut();
-            list.flush_barriers();
+    // Also promote BEFORE recording transitions or invoking FSR/dlssfg whenever
+    // any named texture (or its alias) requires a DIRECT list (`OwnUsePlan::NeedsDirect`).
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    const COPY_SOURCE: u32 = 0x800;
+    let uses_to_check = [
+        (named[0], NON_PIXEL_SHADER_RESOURCE),
+        (named[1], NON_PIXEL_SHADER_RESOURCE),
+        (named[1], COPY_SOURCE),
+        (named[2], NON_PIXEL_SHADER_RESOURCE),
+        (named[2], COPY_SOURCE),
+        (named[3], NON_PIXEL_SHADER_RESOURCE),
+        (named[4], NON_PIXEL_SHADER_RESOURCE),
+        (named[5], NON_PIXEL_SHADER_RESOURCE),
+        (named[OUTPUT], UNORDERED_ACCESS),
+    ];
+    crate::list::promote_if_uses_need_direct(title_list, &uses_to_check);
+    for _attempt in 0..2 {
+        let mut retry_direct = false;
+        crate::list::with_state(title_list, |list, state| {
+            ran = true;
+            if list.is_compute()
+                && uses_to_check
+                    .iter()
+                    .any(|&(r, s)| crate::list::resource_use_needs_direct(list, r, s))
+            {
+                list.request_direct_retry();
+                retry_direct = true;
+                return;
+            }
+            for &(i, from, to) in &moved {
+                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+            }
+            let host: Vec<_> = (0..7)
+                .map(|i| match i {
+                    OUTPUT => crate::dlss::output_resource(list, named[i]),
+                    _ => crate::dlss::input_resource(list, named[i]),
+                })
+                .collect();
+            if list.has_needs_direct_retry() {
+                retry_direct = true;
+                return;
+            }
+            let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+            let mut result = None;
+            if missing.is_empty() {
+                let mut d = title;
+                d.header.next = std::ptr::null_mut();
+                list.flush_barriers();
+                list.mark_recorded();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
@@ -447,7 +480,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },
         );
-    });
+        });
+        if retry_direct
+            && crate::list::host_list(title_list).is_some_and(|l| l.take_needs_direct_retry())
+            && crate::list::promote_to_direct(title_list)
+        {
+            continue;
+        }
+        break;
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
     }

@@ -222,6 +222,17 @@ describe('backend message translation', () => {
       const ar = translateBackendMessage('ar', newWarning);
       expect(ar).toMatch(/[\u0600-\u06FF]/);
     }
+
+    const subrenderWarning =
+      "Sub-render workers 2: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off (set LARP_ASYNC_COMPUTE=1 to opt into async compute).";
+    for (const meta of SUPPORTED_LOCALES) {
+      const localized = translateBackendMessage(meta.code, subrenderWarning);
+      expect(localized, `${meta.code} must mention LARP_ASYNC_COMPUTE=1`).toContain('LARP_ASYNC_COMPUTE=1');
+      expect(localized, `${meta.code} must mention LARP_SUBRENDER_WORKERS`).toContain('LARP_SUBRENDER_WORKERS');
+      if (meta.code !== 'en') {
+        expect(localized, `${meta.code} must be translated`).not.toBe(subrenderWarning);
+      }
+    }
   });
 
   it('actually translates matched backend templates when a non-English dictionary provides them', () => {

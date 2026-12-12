@@ -646,7 +646,8 @@ export const ko: TranslationDictionary = {
   'backend.warnUpscalerQualityInvalid': '업스케일러 품질 {quality}: 해당하는 런타임 배율이 없어 LARP_UPSCALER_SCALE을 전달하지 않습니다.',
   'backend.warnFrameGenNeedsUpscaler': 'DLSS Frame Generation은 DLSS 또는 FSR 업스케일링이 켜져 있어야 합니다. LARP_FRAME_GENERATION과 LARP_FRAME_GENERATOR를 전달하지 않습니다.',
   'backend.warnUnknownPresentMode': '표시 모드 {mode}: Deck이 모르는 값이라 아무것도 전달하지 않습니다.',
-  'backend.warnSubrenderWorkersInvalid': '서브 렌더 워커 {value}: 런타임은 {built}(게임 자체값) 또는 {next}~{max}만 받습니다. LARP_SUBRENDER_WORKERS를 전달하지 않으므로, 런타임은 게임 빌드가 허용하는 최대 개수를 씁니다.',
+  'backend.warnSubrenderWorkersInvalid':
+    '서브 렌더 워커 {value}: 런타임은 {built}(게임 자체값, 비동기 컴퓨트 켜짐) 또는 {next}~{max}(비동기 컴퓨트 꺼짐)만 받습니다. LARP_SUBRENDER_WORKERS를 전달하지 않으므로, 런타임은 기본적으로 비동기 컴퓨트를 끈 상태에서 최대 기록 스레드 수를 사용합니다(비동기 컴퓨트를 켜려면 LARP_ASYNC_COMPUTE=1을 설정하세요).',
   'backend.cacheClearPreview': '미리보기 모드 — 로컬 파일은 바뀌지 않았습니다 (데스크톱 앱은 런타임 셰이더 캐시만 지웁니다).',
   'backend.cacheClearUnreadable': '셰이더 캐시 삭제는 끝났지만 Deck이 결과를 읽지 못했습니다.',
   'backend.cacheClearEmpty': '셰이더 캐시에 지울 것이 없었습니다 ({cacheDir}). 세이브 데이터는 건드리지 않았습니다.',
