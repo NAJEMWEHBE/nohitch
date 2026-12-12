@@ -2453,7 +2453,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
-        if super::host_list(this).is_some_and(|l| l.take_needs_direct_retry()) && super::promote_to_direct(this) {
+        if super::host_list(this).is_some_and(super::should_retry_on_direct) && super::promote_to_direct(this) {
             with_state(this, |list, s| s.dispatch(list, x, y, z, false));
         }
     }
@@ -2462,7 +2462,7 @@ mod state {
         let _ft = crate::frametime::enter_draw();
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
-        if super::host_list(this).is_some_and(|l| l.take_needs_direct_retry()) && super::promote_to_direct(this) {
+        if super::host_list(this).is_some_and(super::should_retry_on_direct) && super::promote_to_direct(this) {
             with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
         }
     }
@@ -2571,7 +2571,7 @@ extern "system" fn execute_indirect(
                 s.queried(list, ran);
             }
         });
-        if host_list(this).is_some_and(|l| l.take_needs_direct_retry()) && promote_to_direct(this) {
+        if host_list(this).is_some_and(should_retry_on_direct) && promote_to_direct(this) {
             with_state(this, |list, s| {
                 ran = s.execute_indirect(list, (kind, stride, max), address, counter);
                 if kind != DISPATCH {
@@ -3003,6 +3003,11 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
+#[inline]
+fn should_retry_on_direct(list: &crate::host::HostList) -> bool {
+    list.is_compute() && list.take_needs_direct_retry()
+}
+
 fn graphics_command_needs_direct(is_compute: bool) -> bool {
     is_compute
 }
@@ -3028,7 +3033,31 @@ fn ensure_direct(this: This) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{graphics_command_needs_direct, reset_needs_kind_swap, results_fit};
+    use super::{graphics_command_needs_direct, reset_needs_kind_swap, results_fit, should_retry_on_direct};
+
+    #[test]
+    fn direct_retry_check_short_circuits_on_direct_list() {
+        let Some((_dd, _da, direct)) = crate::host::HostList::test_direct_list() else {
+            return;
+        };
+        let Some((_cd, _ca, compute)) = crate::host::HostList::test_compute_list() else {
+            return;
+        };
+        // On a DIRECT list, the guard must short-circuit on `!list.is_compute()`
+        // without touching the atomic `needs_direct_retry` flag.
+        direct.request_direct_retry();
+        assert!(!should_retry_on_direct(&direct), "DIRECT list must never request direct retry");
+        assert!(
+            direct.has_needs_direct_retry(),
+            "DIRECT list guard must short-circuit before atomic take_needs_direct_retry()"
+        );
+
+        // On a COMPUTE list, it consumes and returns the retry flag.
+        assert!(!should_retry_on_direct(&compute));
+        compute.request_direct_retry();
+        assert!(should_retry_on_direct(&compute));
+        assert!(!compute.has_needs_direct_retry());
+    }
 
     #[test]
     fn graphics_commands_require_direct_promotion_on_compute_list() {

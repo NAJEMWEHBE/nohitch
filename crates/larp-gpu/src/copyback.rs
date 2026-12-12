@@ -245,16 +245,9 @@ pub(crate) fn behind(
     }
     let frame = crate::frame::current();
     let compute = last.is_compute();
-    let mut inline_kept = Vec::new();
-    let mut direct_kept = Vec::new();
-    for item in kept {
-        let layouts: Vec<u32> = item.1.layouts().into_iter().map(|(_, layout)| layout).collect();
-        if copyback_needs_direct(compute, &layouts) {
-            direct_kept.push(item);
-        } else {
-            inline_kept.push(item);
-        }
-    }
+    let (inline_kept, direct_kept) = split_copyback_by_queue(compute, kept, |item| {
+        item.1.layouts().into_iter().map(|(_, layout)| layout).collect()
+    });
 
     let collect_brackets = |items: &[(_, Arc<HostTexture>)], for_compute: bool, moved: &mut Vec<usize>| {
         let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
@@ -442,9 +435,29 @@ fn copyback_needs_direct(compute: bool, layouts: &[u32]) -> bool {
     compute && crate::barriers::layouts_need_direct_for_access(layouts, crate::barriers::ACCESS_COPY_SOURCE)
 }
 
+fn split_copyback_by_queue<T, F>(compute: bool, kept: Vec<T>, mut layouts_of: F) -> (Vec<T>, Vec<T>)
+where
+    F: FnMut(&T) -> Vec<u32>,
+{
+    if !compute {
+        return (kept, Vec::new());
+    }
+    let mut inline_kept = Vec::with_capacity(kept.len());
+    let mut direct_kept = Vec::new();
+    for item in kept {
+        let layouts = layouts_of(&item);
+        if copyback_needs_direct(true, &layouts) {
+            direct_kept.push(item);
+        } else {
+            inline_kept.push(item);
+        }
+    }
+    (inline_kept, direct_kept)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::copyback_needs_direct;
+    use super::{copyback_needs_direct, split_copyback_by_queue};
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
         D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
@@ -477,5 +490,29 @@ mod tests {
         assert!(!copyback_needs_direct(true, &[common]));
         assert!(!copyback_needs_direct(false, &[rt]));
         assert!(!copyback_needs_direct(false, &[dsw]));
+    }
+
+    #[test]
+    fn copyback_skips_layout_queries_on_direct_submissions() {
+        let rt = D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32;
+        let uav = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32;
+
+        let mut layout_queries = 0usize;
+        let (inline, direct) = split_copyback_by_queue(false, vec![1u32, 2u32], |_| {
+            layout_queries += 1;
+            vec![rt]
+        });
+        assert_eq!(layout_queries, 0, "DIRECT copyback must not query texture layouts()");
+        assert_eq!(inline, vec![1, 2]);
+        assert!(direct.is_empty());
+
+        let mut compute_queries = 0usize;
+        let (inline_c, direct_c) = split_copyback_by_queue(true, vec![(1u32, uav), (2u32, rt)], |&(_, layout)| {
+            compute_queries += 1;
+            vec![layout]
+        });
+        assert_eq!(compute_queries, 2);
+        assert_eq!(inline_c, vec![(1, uav)]);
+        assert_eq!(direct_c, vec![(2, rt)]);
     }
 }

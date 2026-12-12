@@ -362,6 +362,30 @@ const fn is_read_only_access(access: u32) -> bool {
     access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && (access & !READ_ONLY_ACCESS_MASK) == 0
 }
 
+/// Whether `layout` is an unordered-access layout mirrored by a depth texture's
+/// colour twin (`LAYOUT_UNORDERED_ACCESS` or `LAYOUT_COMPUTE_UNORDERED_ACCESS`,
+/// matching [`host_layout`] and [`side_with_copy_promotion`]).
+#[inline]
+const fn is_unordered_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS)
+}
+
+/// Direction of the depth-texture colour-twin copy for a title texture barrier
+/// transitioning `[from, to]`:
+/// - `Some(true)`: entering unordered access (copy depth -> colour twin after barrier);
+/// - `Some(false)`: leaving unordered access (copy colour twin -> depth before barrier);
+/// - `None`: staying within unordered access, crossing `UNDEFINED`, or unrelated layouts.
+#[inline]
+const fn twin_copy_direction(from: u32, to: u32) -> Option<bool> {
+    if is_unordered_layout(to) && !is_unordered_layout(from) && from != LAYOUT_UNDEFINED {
+        Some(true)
+    } else if is_unordered_layout(from) && !is_unordered_layout(to) && to != LAYOUT_UNDEFINED {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The host layout corresponding to a title texture layout.
 #[inline]
 const fn host_layout(layout: u32, depth_unordered: bool) -> u32 {
@@ -390,12 +414,20 @@ pub(crate) const fn is_compute_queue_layout(layout: u32) -> bool {
 }
 
 /// Maps any `D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_*` layout (24..=29) to its
-/// legal queue-agnostic equivalent for `D3D12_COMMAND_LIST_TYPE_DIRECT` lists;
-/// all other layouts are returned unchanged.
+/// legal equivalent for `D3D12_COMMAND_LIST_TYPE_DIRECT` lists; all other
+/// layouts are returned unchanged.
+///
+/// `LAYOUT_COMPUTE_COMMON` (24) maps to `LAYOUT_DIRECT_COMMON` (18) rather than
+/// queue-agnostic `LAYOUT_COMMON` (0), because `LAYOUT_COMPUTE_COMMON` and
+/// `LAYOUT_DIRECT_COMMON` share the exact same allowed access mask
+/// (`SHADER_RESOURCE | UNORDERED_ACCESS | COPY_SOURCE | COPY_DEST`), whereas
+/// `LAYOUT_COMMON` forbids `ACCESS_UNORDERED_ACCESS` and would require
+/// stripping UAV access (leaving UAV-only sync bits invalid or dropping UAV
+/// cache flushes).
 #[inline]
 pub(crate) const fn direct_safe_layout(layout: u32) -> u32 {
     match layout {
-        LAYOUT_COMPUTE_COMMON => LAYOUT_COMMON,
+        LAYOUT_COMPUTE_COMMON => LAYOUT_DIRECT_COMMON,
         LAYOUT_COMPUTE_GENERIC_READ => LAYOUT_GENERIC_READ,
         LAYOUT_COMPUTE_UNORDERED_ACCESS => LAYOUT_UNORDERED_ACCESS,
         LAYOUT_COMPUTE_SHADER_RESOURCE => LAYOUT_SHADER_RESOURCE,
@@ -407,26 +439,13 @@ pub(crate) const fn direct_safe_layout(layout: u32) -> u32 {
 
 /// Sanitizes a `Texture` barrier for a `D3D12_COMMAND_LIST_TYPE_DIRECT` command
 /// list so no `COMPUTE_QUEUE_*` layout ever reaches `ID3D12GraphicsCommandList7::Barrier`.
-/// When `LAYOUT_COMPUTE_COMMON` maps to `LAYOUT_COMMON`, strips `ACCESS_UNORDERED_ACCESS`
-/// (which `LAYOUT_COMMON` forbids, falling back to `ACCESS_COMMON` if empty) so
-/// `Close()` stays valid on retail D3D12.
+/// Mapping `LAYOUT_COMPUTE_COMMON` -> `LAYOUT_DIRECT_COMMON` preserves every
+/// legal `SRV | UAV | COPY_SOURCE | COPY_DEST` access mask and paired sync bit
+/// without stripping.
 #[inline]
 pub(crate) fn sanitize_texture_for_direct(mut t: Texture) -> Texture {
-    for i in 0..2 {
-        let was_compute_common = t.layout[i] == LAYOUT_COMPUTE_COMMON;
-        t.layout[i] = direct_safe_layout(t.layout[i]);
-        if was_compute_common
-            && t.access[i] != ACCESS_COMMON
-            && t.access[i] != ACCESS_NO_ACCESS
-            && (t.access[i] & ACCESS_UNORDERED_ACCESS) != 0
-        {
-            let stripped = t.access[i] & !ACCESS_UNORDERED_ACCESS;
-            t.access[i] = if stripped != 0 { stripped } else { ACCESS_COMMON };
-            if t.sync[i] & SYNC_CLEAR_UAV != 0 {
-                t.sync[i] = SYNC_ALL;
-            }
-        }
-    }
+    t.layout[0] = direct_safe_layout(t.layout[0]);
+    t.layout[1] = direct_safe_layout(t.layout[1]);
     t
 }
 
@@ -1406,10 +1425,8 @@ impl Read {
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            if let Some(into_twin) = twin_copy_direction(from, to) {
+                self.twins.push((into_twin, at, twin, r.sub));
             }
         }
         self.textures.push(Texture {
@@ -4253,62 +4270,217 @@ mod tests {
                     ));
                 }
             }
-            // Also validate promoted/default DIRECT sanitization of direct barriers
-            // naming COMPUTE_QUEUE_* layouts (including COMPUTE_QUEUE_COMMON + UAV + CLEAR_UAV).
-            for (sync, access) in [
-                (SYNC_ALL, ACCESS_COMMON),
-                (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS),
-                (SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS),
-                (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE),
-                (SYNC_COPY, ACCESS_COPY_SOURCE),
-                (SYNC_COPY, ACCESS_COPY_DEST),
-            ] {
-                let raw = Texture {
-                    sync: [sync, SYNC_ALL],
-                    access: [access, ACCESS_COMMON],
-                    layout: [compute_layout, LAYOUT_COMMON],
-                    resource: tex.as_raw(),
-                    sub: WHOLE,
-                    flags: 0,
-                };
-                let sanitized = sanitize_texture_for_direct(raw);
-                assert!(
-                    !is_compute_queue_layout(sanitized.layout[0]) && !is_compute_queue_layout(sanitized.layout[1]),
-                    "sanitize_texture_for_direct left COMPUTE_QUEUE_* layout in {:?}",
-                    sanitized.layout
-                );
-                // Only record combinations whose access was legal with the original compute layout.
-                if access == ACCESS_COMMON || (compute_layout_allowed_access(compute_layout) & access) == access {
-                    if !d_open {
-                        if d_failed {
-                            let (a, l, _) = make_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
-                            d_alloc = a;
-                            d_list = l;
-                            d_failed = false;
-                        } else {
-                            // SAFETY: list was closed cleanly before resetting.
-                            unsafe {
-                                d_alloc.Reset().unwrap();
-                                d_list.Reset(&d_alloc, None).unwrap();
-                            }
+            // Also validate promoted/default DIRECT sanitization of EVERY sync bit subset
+            // x access bit subset that is raw-valid on a COMPUTE list for layouts 24..=29
+            // (both before and after sides, plus same-layout).
+            let allowed_access_mask = compute_layout_allowed_access(compute_layout);
+            let allowed_bits: Vec<u32> = [
+                ACCESS_SHADER_RESOURCE,
+                ACCESS_UNORDERED_ACCESS,
+                ACCESS_COPY_SOURCE,
+                ACCESS_COPY_DEST,
+            ]
+            .into_iter()
+            .filter(|&b| allowed_access_mask & b != 0)
+            .collect();
+            let mut valid_accesses = vec![ACCESS_COMMON, ACCESS_NO_ACCESS];
+            for mask in 1usize..(1usize << allowed_bits.len()) {
+                let mut acc = 0u32;
+                for (bit_i, &bit) in allowed_bits.iter().enumerate() {
+                    if (mask & (1usize << bit_i)) != 0 {
+                        acc |= bit;
+                    }
+                }
+                valid_accesses.push(acc);
+            }
+            const COMPUTE_TEX_SYNC_BITS: [u32; 6] = [
+                SYNC_COMPUTE_SHADING,
+                SYNC_RAYTRACING,
+                SYNC_COPY,
+                SYNC_EMIT_RTAS_POSTBUILD_INFO,
+                SYNC_CLEAR_UAV,
+                SYNC_BUILD_RTAS,
+            ];
+            let sync_access_pair_valid_on_compute = |sync: u32, access: u32| -> bool {
+                if access == ACCESS_NO_ACCESS {
+                    return sync == SYNC_NONE;
+                }
+                if sync == SYNC_NONE {
+                    return false;
+                }
+                if sync == SYNC_ALL {
+                    return true;
+                }
+                if access == ACCESS_COMMON {
+                    return (sync & SYNC_CLEAR_UAV) == 0;
+                }
+                for &(sync_bit, compat_access) in COMPUTE_SYNC_COMPAT_ACCESS {
+                    if (sync & sync_bit) != 0 && (access & compat_access) == 0 {
+                        return false;
+                    }
+                }
+                for &(access_bit, compat_sync, _) in COMPUTE_ACCESS_COMPAT_SYNC {
+                    if (access & access_bit) != 0 && (sync & compat_sync) == 0 {
+                        return false;
+                    }
+                }
+                true
+            };
+            let mut raw_checked = 0usize;
+            for &access in &valid_accesses {
+                let mut sync_candidates = vec![SYNC_NONE, SYNC_ALL];
+                for mask in 1usize..(1usize << COMPUTE_TEX_SYNC_BITS.len()) {
+                    let mut sync = 0u32;
+                    for (bit_i, &bit) in COMPUTE_TEX_SYNC_BITS.iter().enumerate() {
+                        if (mask & (1usize << bit_i)) != 0 {
+                            sync |= bit;
                         }
                     }
-                    record_textures(&d_list, &[sanitized]);
-                    let res = unsafe { d_list.Close() };
-                    d_open = false;
-                    if let Err(e) = res {
-                        d_failed = true;
-                        failures.push(format!(
-                            "direct sanitized compute_layout={compute_layout} sync={sync:#x} access={access:#x} -> {sanitized:?}: Close() failed with {e:?}"
+                    sync_candidates.push(sync);
+                }
+                for sync in sync_candidates {
+                    if !sync_access_pair_valid_on_compute(sync, access) {
+                        continue;
+                    }
+                    let mut variants = vec![
+                        (
+                            "before",
+                            Texture {
+                                sync: [sync, SYNC_ALL],
+                                access: [access, ACCESS_COMMON],
+                                layout: [compute_layout, LAYOUT_COMMON],
+                                resource: tex.as_raw(),
+                                sub: WHOLE,
+                                flags: 0,
+                            },
+                        ),
+                        (
+                            "after",
+                            Texture {
+                                sync: [SYNC_ALL, sync],
+                                access: [ACCESS_COMMON, access],
+                                layout: [LAYOUT_COMMON, compute_layout],
+                                resource: tex.as_raw(),
+                                sub: WHOLE,
+                                flags: 0,
+                            },
+                        ),
+                    ];
+                    if sync != SYNC_NONE {
+                        variants.push((
+                            "same",
+                            Texture {
+                                sync: [sync, SYNC_ALL],
+                                access: [access, ACCESS_COMMON],
+                                layout: [compute_layout, compute_layout],
+                                resource: tex.as_raw(),
+                                sub: WHOLE,
+                                flags: 0,
+                            },
                         ));
+                    }
+                    for (side, raw) in variants {
+                        // First confirm the raw barrier is valid on a real COMPUTE list.
+                        if !c_open {
+                            if c_failed {
+                                let (a, l, l7) = make_list(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+                                c_alloc = a;
+                                c_list = l;
+                                c_list7 = l7;
+                                c_failed = false;
+                            } else {
+                                // SAFETY: list was closed cleanly before resetting.
+                                unsafe {
+                                    c_alloc.Reset().unwrap();
+                                    c_list.Reset(&c_alloc, None).unwrap();
+                                }
+                            }
+                        }
+                        record(&c_list7, &[], &[raw]);
+                        let raw_res = unsafe { c_list.Close() };
+                        c_open = false;
+                        if raw_res.is_err() {
+                            c_failed = true;
+                            continue;
+                        }
+                        raw_checked += 1;
+                        let sanitized = sanitize_texture_for_direct(raw);
+                        assert!(
+                            !is_compute_queue_layout(sanitized.layout[0]) && !is_compute_queue_layout(sanitized.layout[1]),
+                            "sanitize_texture_for_direct left COMPUTE_QUEUE_* layout in {:?}",
+                            sanitized.layout
+                        );
+                        if !d_open {
+                            if d_failed {
+                                let (a, l, _) = make_list(D3D12_COMMAND_LIST_TYPE_DIRECT);
+                                d_alloc = a;
+                                d_list = l;
+                                d_failed = false;
+                            } else {
+                                // SAFETY: list was closed cleanly before resetting.
+                                unsafe {
+                                    d_alloc.Reset().unwrap();
+                                    d_list.Reset(&d_alloc, None).unwrap();
+                                }
+                            }
+                        }
+                        record_textures(&d_list, &[sanitized]);
+                        let res = unsafe { d_list.Close() };
+                        d_open = false;
+                        if let Err(e) = res {
+                            d_failed = true;
+                            failures.push(format!(
+                                "direct sanitized[{side}] compute_layout={compute_layout} sync={sync:#x} access={access:#x} -> {sanitized:?}: Close() failed with {e:?}"
+                            ));
+                        }
                     }
                 }
             }
-            // Default path (`compute_is_compute = false`) must never emit COMPUTE_QUEUE_* initial layouts either.
             assert!(
-                !is_compute_queue_layout(made_in_for(compute_layout, false, false)),
+                raw_checked > 0,
+                "expected at least one raw-valid COMPUTE barrier for compute_layout={compute_layout}"
+            );
+            // Default path (`compute_is_compute = false`) must never emit COMPUTE_QUEUE_* initial layouts,
+            // and CreateCommittedResource3 must accept the mapped initial layout on the real device.
+            let initial_layout = made_in_for(compute_layout, false, false);
+            assert!(
+                !is_compute_queue_layout(initial_layout),
                 "made_in_for with compute_is_compute=false emitted COMPUTE_QUEUE_* layout for {compute_layout}"
             );
+            if let Ok(dev10) = device.cast::<ID3D12Device10>() {
+                let desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: tex_desc.Dimension,
+                    Alignment: tex_desc.Alignment,
+                    Width: tex_desc.Width,
+                    Height: tex_desc.Height,
+                    DepthOrArraySize: tex_desc.DepthOrArraySize,
+                    MipLevels: tex_desc.MipLevels,
+                    Format: tex_desc.Format,
+                    SampleDesc: tex_desc.SampleDesc,
+                    Layout: tex_desc.Layout,
+                    Flags: tex_desc.Flags,
+                    SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+                };
+                let mut created: Option<ID3D12Resource> = None;
+                // SAFETY: plain committed resource creation on the test device.
+                let mk = unsafe {
+                    dev10.CreateCommittedResource3(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc1,
+                        D3D12_BARRIER_LAYOUT(initial_layout as i32),
+                        None,
+                        None::<&ID3D12ProtectedResourceSession>,
+                        None,
+                        &mut created,
+                    )
+                };
+                if let Err(e) = mk {
+                    failures.push(format!(
+                        "CreateCommittedResource3 rejected made_in_for({compute_layout}, false, false) = {initial_layout}: {e:?}"
+                    ));
+                }
+            }
         }
 
         let mut unique: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -4399,5 +4571,377 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn twin_copy_direction_handles_compute_unordered_access() {
+        // Entering unordered access (generic or compute-queue-specific) copies depth -> twin.
+        assert_eq!(twin_copy_direction(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS), Some(true));
+        assert_eq!(twin_copy_direction(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COMPUTE_UNORDERED_ACCESS), Some(true));
+        assert_eq!(twin_copy_direction(LAYOUT_SHADER_RESOURCE, LAYOUT_COMPUTE_UNORDERED_ACCESS), Some(true));
+
+        // Leaving unordered access (generic or compute-queue-specific) copies twin -> depth.
+        assert_eq!(twin_copy_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE), Some(false));
+        assert_eq!(twin_copy_direction(LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE), Some(false));
+        assert_eq!(twin_copy_direction(LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE), Some(false));
+
+        // Staying within unordered access (including generic <-> compute UAV) emits no twin copy.
+        assert_eq!(twin_copy_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS), None);
+        assert_eq!(twin_copy_direction(LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_COMPUTE_UNORDERED_ACCESS), None);
+        assert_eq!(twin_copy_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_COMPUTE_UNORDERED_ACCESS), None);
+        assert_eq!(twin_copy_direction(LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS), None);
+
+        // Crossing UNDEFINED or non-UAV layouts emits no twin copy.
+        assert_eq!(twin_copy_direction(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS), None);
+        assert_eq!(twin_copy_direction(LAYOUT_UNDEFINED, LAYOUT_COMPUTE_UNORDERED_ACCESS), None);
+        assert_eq!(twin_copy_direction(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED), None);
+        assert_eq!(twin_copy_direction(LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_UNDEFINED), None);
+        assert_eq!(twin_copy_direction(LAYOUT_DEPTH_STENCIL_READ, LAYOUT_SHADER_RESOURCE), None);
+    }
+
+    #[test]
+    fn real_d3d12_device_validates_coalesced_direct_barriers() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some((device, adapter_kind)) = test_enhanced_barrier_device() else {
+            eprintln!(
+                "skipping real_d3d12_device_validates_coalesced_direct_barriers: no D3D12 device with Enhanced Barriers"
+            );
+            return;
+        };
+        let Some((alloc, list)) = HostList::test_direct_list_on(&device) else {
+            eprintln!(
+                "skipping real_d3d12_device_validates_coalesced_direct_barriers: could not create DIRECT HostList"
+            );
+            return;
+        };
+
+        let make_tex = |mips: u16| -> ID3D12Resource {
+            let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: mips,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed 2D texture creation on the test device.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut tex,
+                    )
+                    .unwrap();
+            }
+            tex.unwrap()
+        };
+        let tex_a = make_tex(2);
+        let tex_b = make_tex(1);
+
+        let tex_bar = |res: &ID3D12Resource, sync: [u32; 2], access: [u32; 2], layout: [u32; 2], sub: [u32; 6]| Texture {
+            sync,
+            access,
+            layout,
+            resource: res.as_raw(),
+            sub,
+            flags: 0,
+        };
+        let sub0: [u32; 6] = [0, 0, 0, 0, 0, 0];
+        let sub1: [u32; 6] = [1, 0, 0, 0, 0, 0];
+
+        let g_uav_to_srv = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let g_copy_to_cs = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+
+        let mut list_open = true;
+        let mut run_case = |name: &str, f: &dyn Fn(&HostList)| {
+            if !list_open {
+                list.test_clear();
+                // SAFETY: list was closed cleanly on the prior case.
+                unsafe {
+                    alloc.Reset().unwrap();
+                    list.list.Reset(&alloc, None).unwrap();
+                }
+            }
+            f(&list);
+            list.flush_barriers();
+            assert!(!list.has_pending_barriers(), "{name}: pending barriers must be empty after flush");
+            assert!(!list.untouched(), "{name}: flushed barriers must mark the HostList recorded");
+            // SAFETY: open DIRECT command list created for this test.
+            let closed = unsafe { list.list.Close() };
+            list_open = false;
+            assert!(closed.is_ok(), "{name}: DIRECT Close() failed on {adapter_kind}: {closed:?}");
+        };
+
+        // 1. Merged multi-global + disjoint textures coalesced into one Barrier() call.
+        run_case("merged_multi_global_and_disjoint_textures", &|l| {
+            let t_a = tex_bar(
+                &tex_a,
+                [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            let t_b = tex_bar(
+                &tex_b,
+                [SYNC_ALL, SYNC_COPY],
+                [ACCESS_COMMON, ACCESS_COPY_DEST],
+                [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                WHOLE,
+            );
+            let mut probe = PendingBarriers::default();
+            let (_, _, f1) = probe.push(&[g_uav_to_srv], &[t_a], 0);
+            let (mg, _, f2) = probe.push(&[g_uav_to_srv, g_copy_to_cs], &[t_b], 0);
+            assert!(f1.is_empty() && f2.is_empty());
+            assert_eq!(mg, 1);
+            assert_eq!(probe.globals().len(), 2);
+            assert_eq!(probe.textures().len(), 2);
+
+            l.queue_barriers(&[g_uav_to_srv], &[t_a], 0);
+            l.queue_barriers(&[g_uav_to_srv, g_copy_to_cs], &[t_b], 0);
+            assert!(l.has_pending_barriers());
+        });
+
+        // 2. FULL collapse merges prior narrower globals into a single FULL alongside disjoint textures.
+        run_case("full_global_collapse", &|l| {
+            let t_a = tex_bar(
+                &tex_a,
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_b = tex_bar(
+                &tex_b,
+                [SYNC_ALL, SYNC_COPY],
+                [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+                [LAYOUT_COMMON, LAYOUT_COPY_SOURCE],
+                WHOLE,
+            );
+            let mut probe = PendingBarriers::default();
+            let _ = probe.push(&[g_uav_to_srv, g_copy_to_cs], &[t_a], 0);
+            let (mg, _, f2) = probe.push(&[FULL, g_copy_to_cs], &[t_b], 0);
+            assert!(f2.is_empty());
+            assert_eq!(mg, 3);
+            assert_eq!(probe.globals(), &[FULL]);
+            assert_eq!(probe.textures().len(), 2);
+
+            l.queue_barriers(&[g_uav_to_srv, g_copy_to_cs], &[t_a], 0);
+            l.queue_barriers(&[FULL, g_copy_to_cs], &[t_b], 0);
+            assert!(l.has_pending_barriers());
+        });
+
+        // 3. Overlap-triggered flush split: disjoint subresources coalesce, then WHOLE overlap splits,
+        //    plus intra-batch overlap on the same resource splits cleanly into separate Barrier() calls.
+        run_case("overlap_triggered_flush_split", &|l| {
+            let t_a_sub0 = tex_bar(
+                &tex_a,
+                [SYNC_ALL, SYNC_COPY],
+                [ACCESS_COMMON, ACCESS_COPY_DEST],
+                [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                sub0,
+            );
+            let t_a_sub1 = tex_bar(
+                &tex_a,
+                [SYNC_ALL, SYNC_COPY],
+                [ACCESS_COMMON, ACCESS_COPY_DEST],
+                [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                sub1,
+            );
+            let t_a_whole = tex_bar(
+                &tex_a,
+                [SYNC_COPY, SYNC_PIXEL_SHADING],
+                [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_b_1 = tex_bar(
+                &tex_b,
+                [SYNC_ALL, SYNC_COPY],
+                [ACCESS_COMMON, ACCESS_COPY_DEST],
+                [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                WHOLE,
+            );
+            let t_b_2 = tex_bar(
+                &tex_b,
+                [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            let mut probe = PendingBarriers::default();
+            assert!(probe.push(&[], &[t_a_sub0], 0).2.is_empty());
+            assert!(probe.push(&[], &[t_a_sub1], 0).2.is_empty());
+            assert_eq!(probe.push(&[], &[t_a_whole], 0).2.len(), 1);
+            assert_eq!(probe.push(&[], &[t_b_1, t_b_2], 0).2.len(), 1);
+
+            l.queue_barriers(&[], &[t_a_sub0], 0);
+            l.queue_barriers(&[], &[t_a_sub1], 0);
+            l.queue_barriers(&[], &[t_a_whole], 0);
+            l.queue_barriers(&[], &[t_b_1, t_b_2], 0);
+        });
+
+        // 4. Split-barrier begin/end pairs (layout-changing RT -> SRV interleaved across two textures,
+        //    plus same-layout UAV -> UAV split pair).
+        run_case("split_barrier_begin_end_pairs", &|l| {
+            let t_a_to_rt = tex_bar(
+                &tex_a,
+                [SYNC_ALL, SYNC_RENDER_TARGET],
+                [ACCESS_COMMON, ACCESS_RENDER_TARGET],
+                [LAYOUT_COMMON, LAYOUT_RENDER_TARGET],
+                WHOLE,
+            );
+            let t_b_to_copy = tex_bar(
+                &tex_b,
+                [SYNC_ALL, SYNC_COPY],
+                [ACCESS_COMMON, ACCESS_COPY_DEST],
+                [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                WHOLE,
+            );
+            let t_a_begin = tex_bar(
+                &tex_a,
+                [SYNC_RENDER_TARGET, SYNC_SPLIT],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_b_begin = tex_bar(
+                &tex_b,
+                [SYNC_COPY, SYNC_SPLIT],
+                [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_a_end = tex_bar(
+                &tex_a,
+                [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_b_end = tex_bar(
+                &tex_b,
+                [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+                [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_a_to_uav = tex_bar(
+                &tex_a,
+                [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            let t_a_uav_begin = tex_bar(
+                &tex_a,
+                [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            let t_a_uav_end = tex_bar(
+                &tex_a,
+                [SYNC_SPLIT, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            // Verify begin/end pairs on the same resource force a flush split between begin and end,
+            // while disjoint begins coalesce together and disjoint ends coalesce together.
+            let mut probe = PendingBarriers::default();
+            assert!(probe.push(&[], &[t_a_begin], 0).2.is_empty());
+            assert!(probe.push(&[], &[t_b_begin], 0).2.is_empty());
+            let (_, _, f_end) = probe.push(&[], &[t_a_end], 0);
+            assert_eq!(f_end.len(), 1);
+            assert_eq!(f_end[0].1, vec![t_a_begin, t_b_begin]);
+            assert!(probe.push(&[], &[t_b_end], 0).2.is_empty());
+            assert_eq!(probe.textures(), &[t_a_end, t_b_end]);
+
+            l.queue_barriers(&[], &[t_a_to_rt, t_b_to_copy], 0);
+            l.queue_barriers(&[], &[t_a_begin], 0);
+            l.queue_barriers(&[], &[t_b_begin], 0);
+            l.queue_barriers(&[], &[t_a_end], 0);
+            l.queue_barriers(&[], &[t_b_end], 0);
+            l.queue_barriers(&[], &[t_a_to_uav], 0);
+            l.queue_barriers(&[], &[t_a_uav_begin], 0);
+            l.queue_barriers(&[], &[t_a_uav_end], 0);
+        });
+
+        // 5. UAV write followed by read on the same resource (both dedicated UAV -> SRV layout
+        //    transition with identical UAV-sync dedup and same-layout DIRECT_QUEUE_COMMON UAV -> SRV).
+        run_case("uav_write_followed_by_read_same_resource", &|l| {
+            let t_a_to_uav = tex_bar(
+                &tex_a,
+                [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            let t_a_uav_sync = tex_bar(
+                &tex_a,
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                WHOLE,
+            );
+            let t_a_uav_to_srv = tex_bar(
+                &tex_a,
+                [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                WHOLE,
+            );
+            let t_b_to_direct_common = tex_bar(
+                &tex_b,
+                [SYNC_ALL, SYNC_COMPUTE_SHADING],
+                [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_COMMON, LAYOUT_DIRECT_COMMON],
+                WHOLE,
+            );
+            let t_b_uav_sync = tex_bar(
+                &tex_b,
+                [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_DIRECT_COMMON, LAYOUT_DIRECT_COMMON],
+                WHOLE,
+            );
+            let t_b_uav_to_read = tex_bar(
+                &tex_b,
+                [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_DIRECT_COMMON, LAYOUT_DIRECT_COMMON],
+                WHOLE,
+            );
+            let mut probe = PendingBarriers::default();
+            let _ = probe.push(&[], &[t_a_uav_sync], 0);
+            let (_, mt, f_dedup) = probe.push(&[], &[t_a_uav_sync], 0);
+            assert_eq!(mt, 1, "identical back-to-back UAV sync should dedup in place");
+            assert!(f_dedup.is_empty());
+            let (_, _, f_read) = probe.push(&[], &[t_a_uav_to_srv], 0);
+            assert_eq!(f_read.len(), 1, "UAV -> SRV on same resource must flush prior UAV barrier first");
+
+            l.queue_barriers(&[], &[t_a_to_uav, t_b_to_direct_common], 0);
+            l.queue_barriers(&[], &[t_a_uav_sync, t_b_uav_sync], 0);
+            l.queue_barriers(&[], &[t_a_uav_sync], 0);
+            l.queue_barriers(&[], &[t_a_uav_to_srv, t_b_uav_to_read], 0);
+        });
     }
 }
