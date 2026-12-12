@@ -105,7 +105,7 @@ mod container;
 mod counted;
 #[cfg(feature = "host")]
 pub mod host;
-mod lower;
+pub(crate) mod lower;
 mod made;
 mod own_bits;
 mod rect;

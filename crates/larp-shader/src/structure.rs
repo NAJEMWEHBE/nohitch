@@ -1165,14 +1165,10 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let highs = self.build_highs();
         Ok(Structured {
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
-            highs: self
-                .masks
-                .keys()
-                .filter(|(lo, hi)| lo != hi)
-                .map(|&(lo, hi)| (hi, lo))
-                .collect(),
+            highs,
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
@@ -1209,6 +1205,65 @@ impl<'a> Lanes<'a> {
             (Some(&(b, _)), _) | (_, Some(&(b, _))) => self.index[b],
             _ => 0,
         }
+    }
+
+    /// Fine-grained birth position of `v` in reverse postorder:
+    /// program inputs first, then block phis (all simultaneous), then instructions in order.
+    fn def_pos(&self, v: Value) -> (usize, u8, usize) {
+        if let Some(&(b, i)) = self.defs.get(&v) {
+            (self.index[b], 2, i)
+        } else if let Some(&(b, _)) = self.phis.get(&v) {
+            (self.index[b], 1, 0)
+        } else {
+            (0, 0, 0)
+        }
+    }
+
+    /// Whether `lo` and `hi` were defined together as one wave64 pair
+    /// (same instruction, same block's phis, or both program inputs).
+    fn same_def(&self, lo: Value, hi: Value) -> bool {
+        match (self.defs.get(&lo), self.defs.get(&hi)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => match (self.phis.get(&lo), self.phis.get(&hi)) {
+                (Some(&(a, _)), Some(&(b, _))) => a == b,
+                (None, None) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Builds `Structured::highs` deterministically from `self.masks`.
+    ///
+    /// A high dword `hi` can appear in multiple pairs `(lo0, hi)` and `(phi_lo, hi)` when one
+    /// arm of a branch overwrites only the low dword. Mapping `hi -> lo` only when `lo` is born
+    /// no later than `hi` prevents pointing `hi` at a later join phi (which would ballot after a
+    /// use or emit a forward reference), and ranking by `(not same_def, def_pos(lo), lo)` selects
+    /// the defining pair independently of `FxHashMap` iteration order.
+    fn build_highs(&self) -> HashMap<Value, Value> {
+        let mut best: HashMap<Value, ((bool, (usize, u8, usize), Value), Value)> = HashMap::new();
+        for &(lo, hi) in self.masks.keys() {
+            if lo == hi {
+                continue;
+            }
+            let lo_pos = self.def_pos(lo);
+            let hi_pos = self.def_pos(hi);
+            if lo_pos > hi_pos {
+                continue;
+            }
+            let rank = (!self.same_def(lo, hi), lo_pos, lo);
+            match best.entry(hi) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((rank, lo));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if rank < e.get().0 {
+                        e.insert((rank, lo));
+                    }
+                }
+            }
+        }
+        best.into_iter().map(|(hi, (_, lo))| (hi, lo)).collect()
     }
 
     fn exec(&mut self, inst: &Inst) -> Bool {
@@ -1750,5 +1805,391 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod deterministic_mask_highs_tests {
+    use super::*;
+    use crate::emit::lower::{Lowered, Parts, lower};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+    fn push_s_mov_imm(code: &mut Vec<u8>, sdst: u8, imm: u8) {
+        // SOP1 s_mov_b32 (op 0x003), inline constant 128 + imm
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x003 << 8) | u32::from(128 + imm);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_load_dwordx8(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
+        let w0 = (0x3D_u32 << 26)
+            | (0x003 << 18)
+            | (u32::from(sdst) << 6)
+            | u32::from(sbase >> 1);
+        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_s_cmp_eq_u32_imm(code: &mut Vec<u8>, ssrc0: u8, imm: u8) {
+        // SOPC s_cmp_eq_u32 (op 0x006), ssrc1 = 128 + imm
+        let w0 = (0x17E_u32 << 23) | (0x006 << 16) | (u32::from(128 + imm) << 8) | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_cbranch_scc1(code: &mut Vec<u8>, simm16: i16) {
+        // SOPP s_cbranch_scc1 (op 0x005)
+        let w0 = (0x17F_u32 << 23) | (0x005 << 16) | u32::from(simm16 as u16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_branch(code: &mut Vec<u8>, simm16: i16) {
+        // SOPP s_branch (op 0x002)
+        let w0 = (0x17F_u32 << 23) | (0x002 << 16) | u32::from(simm16 as u16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_endpgm(code: &mut Vec<u8>) {
+        let w0 = (0x17F_u32 << 23) | (1 << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_mov_lit(code: &mut Vec<u8>, vdst: u8, lit: u32) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFF;
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&lit.to_le_bytes());
+    }
+
+    fn push_v_mov_sgpr(code: &mut Vec<u8>, vdst: u8, ssrc: u8) {
+        // VOP1 v_mov_b32 (op 0x001), src0 = sgpr
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | u32::from(ssrc);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_cmp_lt_u32_e64(code: &mut Vec<u8>, sdst: u8, vsrc0: u8, vsrc1: u8) {
+        // VOP3 v_cmp_lt_u32 (op 0x0c1)
+        let w0 = (0x35_u32 << 26) | (0x0c1 << 16) | u32::from(sdst);
+        let w1 = (256 + u32::from(vsrc0)) | ((256 + u32::from(vsrc1)) << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_v_cndmask_b32_e64(code: &mut Vec<u8>, vdst: u8, vsrc0: u8, vsrc1: u8, smask: u8) {
+        // VOP3 v_cndmask_b32 (op 0x101)
+        let w0 = (0x35_u32 << 26) | (0x101 << 16) | u32::from(vdst);
+        let w1 = (256 + u32::from(vsrc0))
+            | ((256 + u32::from(vsrc1)) << 9)
+            | (u32::from(smask) << 18);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_v_mbcnt_lo_u32_b32(code: &mut Vec<u8>, vdst: u8) {
+        // VOP3 v_mbcnt_lo_u32_b32 (op 0x365), src0 = -1 (193), src1 = 0 (128)
+        let w0 = (0x35_u32 << 26) | (0x365 << 16) | u32::from(vdst);
+        let w1 = 193_u32 | (128_u32 << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_image_store_2d(code: &mut Vec<u8>, vdata: u8, vaddr: u8, srsrc: u8) {
+        // MIMG image_store (op 0x008), dmask=0xF, dim=1 (2D)
+        let w0 = (0x3C_u32 << 26) | (0x008 << 18) | (0xF << 8) | (1 << 3);
+        let w1 = u32::from(vaddr) | (u32::from(vdata) << 8) | (u32::from(srsrc >> 2) << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn validate_dxil_container(dxil: &[u8]) {
+        let loaded = match crate::emit::validator::Validator::default_path() {
+            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
+            None => crate::emit::validator::Validator::load(None),
+        };
+        match loaded {
+            Ok(mut v) => {
+                let mut container = dxil.to_vec();
+                v.validate(&mut container)
+                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+            }
+            Err(why) => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("DXIL validation cannot be skipped in CI: dxil.dll unavailable ({why})");
+                }
+                eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {why})");
+            }
+        }
+    }
+
+    /// Wave64 compute shader with a uniform diamond where B0 writes tracked mask
+    /// s[20:21] -> (lo0, hi0), arm 1 overwrites only s20 -> lo1 (leaving s21 = hi0),
+    /// and join B3 reads s[20:21] via v_cndmask_b32.
+    fn build_shared_hi_diamond(
+        pad: usize,
+        read_lo_at_join: bool,
+        read_hi_before_branch: bool,
+    ) -> NativeProgram {
+        let mut code = Vec::new();
+        // B0: load UAV descriptor into s[8:15] from user SGPR s2.
+        push_s_mov_imm(&mut code, 3, 0);
+        push_s_load_dwordx8(&mut code, 8, 2, 0);
+        for _ in 0..pad {
+            push_s_mov_imm(&mut code, 30, 0);
+        }
+        push_v_mov_lit(&mut code, 1, 32);
+        push_v_mov_lit(&mut code, 3, 1);
+        push_v_mov_lit(&mut code, 4, 2);
+        push_v_mov_lit(&mut code, 9, 0);
+        push_v_mov_lit(&mut code, 10, 0);
+        push_v_mov_lit(&mut code, 11, 0);
+        // Enable console_lanes without reading s[20:21] as data.
+        push_v_mbcnt_lo_u32_b32(&mut code, 11);
+        // Tracked wave64 lane mask s[20:21] -> (lo0, hi0).
+        push_v_cmp_lt_u32_e64(&mut code, 20, 0, 1);
+        if read_hi_before_branch {
+            // Reads s21 (hi0) as data in B0 before the branch.
+            push_v_mov_sgpr(&mut code, 9, 21);
+        }
+        push_s_cmp_eq_u32_imm(&mut code, 0, 0);
+        // Branch over B1 (2 dwords: s_mov_b32 + s_branch) to B2.
+        push_s_cbranch_scc1(&mut code, 2);
+
+        // B1 (not taken): overwrite only s20 -> lo1; s21 stays hi0.
+        push_s_mov_imm(&mut code, 20, 0);
+        // Jump over B2 (1 dword) to B3.
+        push_s_branch(&mut code, 1);
+
+        // B2 (taken): leave s[20:21] untouched as (lo0, hi0).
+        push_s_mov_imm(&mut code, 28, 1);
+
+        // B3 (join): phi_lo = phi(lo1, lo0), s21 = hi0.
+        push_v_cndmask_b32_e64(&mut code, 8, 3, 4, 20);
+        if read_lo_at_join {
+            // Reads s20 (phi_lo) as data at the join.
+            push_v_mov_sgpr(&mut code, 10, 20);
+        }
+        // Keep v[8:11] live via UAV image_store at (v0, 0).
+        push_v_mov_lit(&mut code, 12, 0);
+        push_v_mov_lit(&mut code, 13, 0);
+        push_image_store_2d(&mut code, 8, 12, 8);
+        push_s_endpgm(&mut code);
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 2,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (3 << 1),
+                threads: [64, 1, 1],
+            }),
+            code,
+        }
+    }
+
+    fn lower_native(native: &NativeProgram) -> Result<Lowered, ShaderError> {
+        let p = crate::spill::build(native)?;
+        let st = structure(&p)?;
+        let io = crate::io::raise(&p, native)?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        lower(&parts)
+    }
+
+    #[test]
+    fn structure_highs_deterministically_picks_defining_lo_for_shared_hi() {
+        for pad in 0..32 {
+            let native = build_shared_hi_diamond(pad, false, false);
+            let p = crate::spill::build(&native).expect("IR build");
+            let st = structure(&p).expect("structure");
+            let cmp = p.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_cmp_lt_u32")
+                .expect("v_cmp_lt_u32 in B0");
+            let lo0 = cmp.write(Reg::S(20)).expect("s20 write");
+            let hi0 = cmp.write(Reg::S(21)).expect("s21 write");
+            assert_eq!(
+                st.highs.get(&hi0).copied(),
+                Some(lo0),
+                "pad={pad}: st.highs[hi0] must map to defining lo0 ({lo0:?}), not join phi"
+            );
+        }
+    }
+
+    #[test]
+    fn wave64_diamond_shared_hi_cndmask_only_lowers_and_validates() {
+        for pad in 0..16 {
+            let native = build_shared_hi_diamond(pad, false, false);
+            let first = lower_native(&native)
+                .unwrap_or_else(|e| panic!("pad={pad}: shared hi0 (cndmask only) must lower Ok, got {e}"));
+            validate_dxil_container(&first.dxil);
+            for run in 1..10 {
+                let again = lower_native(&native)
+                    .unwrap_or_else(|e| panic!("pad={pad} run={run}: must lower Ok, got {e}"));
+                assert_eq!(first.dxil, again.dxil, "pad={pad} run={run}: DXIL bytes must match");
+            }
+        }
+    }
+
+    #[test]
+    fn wave64_diamond_shared_hi_with_lo_data_read_at_join_lowers_and_validates() {
+        for pad in 0..16 {
+            let native = build_shared_hi_diamond(pad, true, false);
+            let first = lower_native(&native)
+                .unwrap_or_else(|e| panic!("pad={pad}: shared hi0 (+ lo read at join) must lower Ok, got {e}"));
+            validate_dxil_container(&first.dxil);
+            for run in 1..10 {
+                let again = lower_native(&native)
+                    .unwrap_or_else(|e| panic!("pad={pad} run={run}: must lower Ok, got {e}"));
+                assert_eq!(first.dxil, again.dxil, "pad={pad} run={run}: DXIL bytes must match");
+            }
+        }
+    }
+
+    #[test]
+    fn wave64_diamond_shared_hi_with_hi_data_read_in_entry_lowers_and_validates() {
+        for pad in 0..16 {
+            let native = build_shared_hi_diamond(pad, false, true);
+            let first = lower_native(&native)
+                .unwrap_or_else(|e| panic!("pad={pad}: shared hi0 (+ hi read in B0) must lower Ok, got {e}"));
+            validate_dxil_container(&first.dxil);
+            for run in 1..10 {
+                let again = lower_native(&native)
+                    .unwrap_or_else(|e| panic!("pad={pad} run={run}: must lower Ok, got {e}"));
+                assert_eq!(first.dxil, again.dxil, "pad={pad} run={run}: DXIL bytes must match");
+            }
+        }
+    }
+
+    #[test]
+    fn wave64_diamond_shared_hi_lowering_is_byte_deterministic() {
+        for pad in [0, 1, 2, 3] {
+            for (label, read_lo, read_hi) in [
+                ("cndmask_only", false, false),
+                ("lo_read_at_join", true, false),
+                ("hi_read_in_entry", false, true),
+                ("both_reads", true, true),
+            ] {
+                let native = build_shared_hi_diamond(pad, read_lo, read_hi);
+                let first = lower_native(&native)
+                    .unwrap_or_else(|e| panic!("pad={pad} {label}: must lower Ok, got {e}"));
+                validate_dxil_container(&first.dxil);
+                for run in 1..50 {
+                    let again = lower_native(&native)
+                        .unwrap_or_else(|e| panic!("pad={pad} {label} run={run}: must lower Ok, got {e}"));
+                    assert_eq!(
+                        first.dxil, again.dxil,
+                        "pad={pad} {label} run={run}: repeated lowering must produce identical DXIL bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structure_highs_never_maps_hi_to_later_born_lo_when_defining_lo_is_split() {
+        let mut code = Vec::new();
+        push_v_mov_lit(&mut code, 1, 32);
+        push_v_mov_lit(&mut code, 3, 1);
+        push_v_mov_lit(&mut code, 4, 2);
+        push_v_cmp_lt_u32_e64(&mut code, 20, 0, 1); // (lo0, hi0) in B0
+        push_s_cmp_eq_u32_imm(&mut code, 0, 0);
+        // Jump over B0b (2 dwords) + B1 (2) + B2 (1) + B3 (3) = 8 dwords to B4.
+        push_s_cbranch_scc1(&mut code, 8);
+
+        // B0b: branch to B2 if s0 == 1
+        push_s_cmp_eq_u32_imm(&mut code, 0, 1);
+        push_s_cbranch_scc1(&mut code, 2);
+
+        // B1 (2 dwords): overwrite only s20 -> lo1
+        push_s_mov_imm(&mut code, 20, 0);
+        push_s_branch(&mut code, 1);
+
+        // B2 (1 dword): keep (lo0, hi0)
+        push_s_mov_imm(&mut code, 28, 1);
+
+        // B3 (3 dwords): join (phi_lo, hi0)
+        push_v_cndmask_b32_e64(&mut code, 8, 3, 4, 20);
+        push_s_endpgm(&mut code);
+
+        // B4: overwrite only s21 -> hi1, pairing lo0 with hi1 so lo0 is split.
+        push_s_mov_imm(&mut code, 21, 0);
+        push_v_cndmask_b32_e64(&mut code, 8, 3, 4, 20);
+        push_s_endpgm(&mut code);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 1),
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure(&p).expect("structure");
+        let cmp = p.blocks[0]
+            .insts
+            .iter()
+            .find(|i| i.name() == "v_cmp_lt_u32")
+            .expect("v_cmp_lt_u32 in B0");
+        let lo0 = cmp.write(Reg::S(20)).expect("s20 write");
+        let hi0 = cmp.write(Reg::S(21)).expect("s21 write");
+        assert!(
+            !st.masks.contains_key(&lo0),
+            "lo0 must be split because it is paired with both hi0 and hi1"
+        );
+        assert_eq!(
+            st.highs.get(&hi0).copied(),
+            None,
+            "hi0 must not map to later-born join phi_lo when defining lo0 was split"
+        );
     }
 }
