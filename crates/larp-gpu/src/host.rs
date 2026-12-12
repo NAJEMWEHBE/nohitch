@@ -136,6 +136,13 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+/// Live count of entries in [`RETIRED`], paired with [`SUBMISSION_STATE`] via
+/// `SeqCst` ordering so [`start_submission`] and [`cancel_pending`] can skip
+/// locking `RETIRED` on the fast path without missing a concurrent [`retire`].
+static RETIRED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Number of [`PendingSubmit`] tokens currently owned by `Held::Run` entries
+/// waiting in `queue.held` (which another queue's submission may overtake).
+static HELD_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Packed submission counter:
 /// - high 48 bits: host submissions started in [`Host::submit`] (`STARTED`).
 /// - low 16 bits: async `SubmitOp::Execute` submissions reserved at enqueue time
@@ -184,11 +191,13 @@ thread_local! {
     static ACTIVE_PENDING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Reservation for queued async submission(s) enqueued onto `larp-submit`.
+/// Reservation for queued or held submission(s) that have not yet entered
+/// [`Host::submit`] (either in `larp-submit` or waiting in `queue.held`).
 /// Dropping without consuming releases any unused tokens so `PENDING` never
-/// leaks on panic, empty submission, or held-only submission.
+/// leaks on panic, empty submission, or queue release.
 pub(crate) struct PendingSubmit {
     count: u64,
+    held: bool,
 }
 
 impl PendingSubmit {
@@ -196,14 +205,14 @@ impl PendingSubmit {
     pub(crate) fn reserve(count: usize) -> Self {
         let count = (count as u64).min(PENDING_MASK / 2);
         if count == 0 {
-            return Self { count: 0 };
+            return Self { count: 0, held: false };
         }
         let mut cur = SUBMISSION_STATE.load(Ordering::Acquire);
         loop {
             let pending = unpack_pending(cur);
             let add = count.min(PENDING_MASK.saturating_sub(pending));
             if add == 0 {
-                return Self { count: 0 };
+                return Self { count: 0, held: false };
             }
             match SUBMISSION_STATE.compare_exchange_weak(
                 cur,
@@ -211,53 +220,84 @@ impl PendingSubmit {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Self { count: add },
+                Ok(_) => return Self { count: add, held: false },
                 Err(actual) => cur = actual,
             }
         }
     }
 
+    /// Reserves a single pending submission token owned by a `Held::Run`
+    /// waiting in `queue.held`.
+    pub(crate) fn reserve_held() -> Self {
+        let mut s = Self::reserve(1);
+        if s.count > 0 {
+            HELD_PENDING.fetch_add(s.count, Ordering::AcqRel);
+            s.held = true;
+        }
+        s
+    }
+
+    /// Splits off one non-held pending token without dipping `PENDING`.
+    pub(crate) fn take_one(&mut self) -> Self {
+        if self.count > 0 {
+            self.count -= 1;
+            if self.held {
+                HELD_PENDING.fetch_sub(1, Ordering::AcqRel);
+            }
+            Self { count: 1, held: false }
+        } else {
+            Self::reserve(1)
+        }
+    }
+
+    /// Transfers one pending token into a `Held::Run` without dipping `PENDING`.
+    pub(crate) fn take_one_held(&mut self) -> Self {
+        if self.count > 0 {
+            self.count -= 1;
+            if !self.held {
+                HELD_PENDING.fetch_add(1, Ordering::AcqRel);
+            }
+            Self { count: 1, held: true }
+        } else {
+            Self::reserve_held()
+        }
+    }
+
     /// Activates this reservation on the current thread while executing a
-    /// queued `SubmitOp::Execute`. Each [`start_submission`] call on this
+    /// queued or held submission. Each [`start_submission`] call on this
     /// thread atomically converts one pending token into a started submission.
     pub(crate) fn activate(mut self) -> ActivePendingSubmit {
         let count = std::mem::replace(&mut self.count, 0);
+        if self.held && count > 0 {
+            self.held = false;
+            HELD_PENDING.fetch_sub(count, Ordering::AcqRel);
+        }
         let prev = ACTIVE_PENDING.with(|cell| {
             let prev = cell.get();
             cell.set(prev.saturating_add(count));
             prev
         });
-        ActivePendingSubmit {
-            prev,
-            added: count,
-            keep_retired_stamps: false,
-        }
+        ActivePendingSubmit { prev, added: count }
     }
 }
 
 impl Drop for PendingSubmit {
     fn drop(&mut self) {
         if self.count > 0 {
-            cancel_pending(self.count, false);
+            if self.held {
+                HELD_PENDING.fetch_sub(self.count, Ordering::AcqRel);
+                self.held = false;
+            }
+            cancel_pending(self.count);
             self.count = 0;
         }
     }
 }
 
-/// Active thread-local scope for a `SubmitOp::Execute`'s pending tokens.
+/// Active thread-local scope for an executing submission's pending tokens.
 pub(crate) struct ActivePendingSubmit {
     prev: u64,
     added: u64,
-    keep_retired_stamps: bool,
-}
-
-impl ActivePendingSubmit {
-    /// Marks that remaining parts of this op were placed into `queue.held`
-    /// rather than discarded, so retired stamps above `started` should stay
-    /// intact until those held parts run.
-    pub(crate) fn keep_stamps(&mut self) {
-        self.keep_retired_stamps = true;
-    }
 }
 
 impl Drop for ActivePendingSubmit {
@@ -269,37 +309,37 @@ impl Drop for ActivePendingSubmit {
             leftover
         });
         if leftover > 0 {
-            cancel_pending(leftover, self.keep_retired_stamps);
+            cancel_pending(leftover);
         }
     }
 }
 
-fn cancel_pending(count: u64, keep_retired_stamps: bool) {
+fn cancel_pending(count: u64) {
     let mut cur = SUBMISSION_STATE.load(Ordering::Acquire);
-    let after = loop {
+    let cancelled = loop {
         let pending = unpack_pending(cur);
         let sub = count.min(pending);
         if sub == 0 {
-            break cur;
+            break 0;
         }
         match SUBMISSION_STATE.compare_exchange_weak(
             cur,
             cur - sub,
-            Ordering::AcqRel,
+            Ordering::SeqCst,
             Ordering::Acquire,
         ) {
-            Ok(_) => break cur - sub,
+            Ok(_) => break sub,
             Err(actual) => cur = actual,
         }
     };
-    if !keep_retired_stamps && unpack_pending(after) == 0 {
+    if cancelled > 0 && RETIRED_COUNT.load(Ordering::SeqCst) > 0 {
         let done: Vec<(u64, Retired)> = {
             let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
             if retired.is_empty() {
                 Vec::new()
             } else {
-                // Re-read the live ceiling under `RETIRED` so a concurrent
-                // enqueue that arrived after `after` never loses its protection.
+                // Re-read the live ceiling under `RETIRED` so any still-live
+                // queued or `Held::Run` tokens keep their retired objects alive.
                 let ceiling = queued_or_started();
                 let finished = FINISHED.load(Ordering::Acquire);
                 for (at, _) in retired.iter_mut() {
@@ -311,6 +351,7 @@ fn cancel_pending(count: u64, keep_retired_stamps: bool) {
                     .into_iter()
                     .partition(|(at, _)| *at <= finished);
                 *retired = keep;
+                RETIRED_COUNT.store(retired.len(), Ordering::Release);
                 done
             }
         };
@@ -320,7 +361,7 @@ fn cancel_pending(count: u64, keep_retired_stamps: bool) {
 
 /// Advances `STARTED` by 1 and returns the new submission number, atomically
 /// consuming one reserved pending token from the calling thread's active
-/// `SubmitOp::Execute` if present.
+/// submission if present.
 pub(crate) fn start_submission() -> u64 {
     let has_token = ACTIVE_PENDING.with(|cell| {
         let cur = cell.get();
@@ -331,7 +372,7 @@ pub(crate) fn start_submission() -> u64 {
             false
         }
     });
-    if has_token {
+    let (this_submission, pending_after) = if has_token {
         let mut cur = SUBMISSION_STATE.load(Ordering::Acquire);
         loop {
             let next = if unpack_pending(cur) > 0 {
@@ -342,17 +383,40 @@ pub(crate) fn start_submission() -> u64 {
             match SUBMISSION_STATE.compare_exchange_weak(
                 cur,
                 next,
-                Ordering::AcqRel,
+                Ordering::SeqCst,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return unpack_started(next),
+                Ok(_) => break (unpack_started(next), unpack_pending(next)),
                 Err(actual) => cur = actual,
             }
         }
     } else {
-        let prev = SUBMISSION_STATE.fetch_add(ONE_STARTED, Ordering::AcqRel);
-        unpack_started(prev) + 1
+        let prev = SUBMISSION_STATE.fetch_add(ONE_STARTED, Ordering::SeqCst);
+        (unpack_started(prev) + 1, unpack_pending(prev))
+    };
+    // If another submission (e.g. a `Held::Run` on another queue, or any pending
+    // op when this caller ran synchronously without a token) may have been
+    // overtaken by `this_submission`, raise retired stamps at `this_submission`
+    // to at least `STARTED + 1` so finishing `this_submission` cannot bury
+    // objects still needed by the unstarted submission.
+    if pending_after > 0
+        && (!has_token || HELD_PENDING.load(Ordering::SeqCst) > 0)
+        && RETIRED_COUNT.load(Ordering::SeqCst) > 0
+    {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if !retired.is_empty() {
+            let state = SUBMISSION_STATE.load(Ordering::Acquire);
+            if unpack_pending(state) > 0 {
+                let floor = unpack_started(state) + 1;
+                for (at, _) in retired.iter_mut() {
+                    if *at >= this_submission && *at < floor {
+                        *at = floor;
+                    }
+                }
+            }
+        }
     }
+    this_submission
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -1231,7 +1295,20 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let mut drop_now = None;
     {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        // Speculatively publish non-zero count before loading SUBMISSION_STATE
+        // (SeqCst Dekker pair with `start_submission` and `cancel_pending`).
+        RETIRED_COUNT.store(retired.len() + 1, Ordering::SeqCst);
+        let state = SUBMISSION_STATE.load(Ordering::SeqCst);
+        let started_now = unpack_started(state);
+        let pending_now = unpack_pending(state);
+        let ceiling = started_now.saturating_add(pending_now);
+        let stamp = if pending_now > 0 {
+            stamp.min(ceiling).max(started_now + 1)
+        } else {
+            stamp.min(started_now)
+        };
         if stamp <= FINISHED.load(Ordering::Acquire) {
+            RETIRED_COUNT.store(retired.len(), Ordering::Release);
             drop_now = Some(object);
         } else {
             retired.push((stamp, Retired(Box::new(object))));
@@ -1251,6 +1328,7 @@ fn bury(finished: u64) {
             .into_iter()
             .partition(|(at, _)| *at <= finished);
         *retired = keep;
+        RETIRED_COUNT.store(retired.len(), Ordering::Release);
         done
     };
     drop(done);
@@ -5824,12 +5902,13 @@ pub(crate) fn settle_now(why: usize) {
     settle_in_air(why);
 }
 
-/// Runs before a synchronous [`Host::execute`] takes `host.submitted`,
-/// draining any queued async submissions so synchronous callers (`rt.rs`,
-/// `passrec.rs`, `capture.rs`) stay ordered behind `larp-submit`. Calls from
-/// `larp-submit` (`IN_SUBMIT_WORKER`) or inside `release_held` return at once.
-pub(crate) fn before_sync_execute() {
+/// Shared synchronous execute seam called by [`Host::execute`]: drains
+/// `larp-submit` (unless already on `IN_SUBMIT_WORKER` or inside
+/// `release_held`) before invoking the synchronous submit body so callers
+/// (`rt.rs`, `passrec.rs`, `capture.rs`) stay ordered behind `larp-submit`.
+pub(crate) fn execute_sync_with<R>(runs: &[&HostList], submit: impl FnOnce(&[&HostList]) -> R) -> R {
     crate::queue::drain_submit_worker();
+    submit(runs)
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -8891,8 +8970,9 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        before_sync_execute();
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        execute_sync_with(runs, |runs| {
+            let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        });
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
