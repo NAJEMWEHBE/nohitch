@@ -635,6 +635,41 @@ pub(crate) fn thread_edges(
     Ok(rename(blocks, p.wave64, p.vgprs))
 }
 
+/// Whether `block` only terminates the program (no work, barriers, messages or mode changes).
+fn end_only(block: &Block) -> bool {
+    block.exit == Exit::End
+        && block.insts.iter().all(|i| {
+            matches!(
+                i.name(),
+                "s_endpgm"
+                    | "s_endpgm_saved"
+                    | "s_endpgm_ordered_ps_done"
+                    | "s_code_end"
+                    | "s_nop"
+            )
+        })
+}
+
+/// Whether `inst` has a wave- or group-wide effect that [`without_skips`] must not pull
+/// across a removed skip edge (barriers, GWS sync, mode/hwreg writes, messages, SMEM stores/atomics).
+/// Cache-invalidation and wakeup hints (`s_dcache_*`, `s_gl1_inv`, `s_icache_inv`, `s_wakeup`) emit
+/// no host DXIL side effects and remain allowed.
+fn unskippable(inst: &Inst) -> bool {
+    let name = inst.name();
+    matches!(
+        name,
+        "s_barrier"
+            | "s_setreg_imm32_b32"
+            | "s_setreg_b32"
+            | "s_round_mode"
+            | "s_denorm_mode"
+            | "s_sendmsg"
+            | "s_sendmsghalt"
+    ) || name.starts_with("ds_gws_")
+        || (matches!(inst.fields, crate::gfx10::Fields::Smem { .. })
+            && (name.contains("_store_") || name.contains("_atomic_")))
+}
+
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
 /// only ends the program (`if (!inBounds) return;`, the outermost branch of
 /// most compute programs) is left out, so the lanes that would have left
@@ -652,13 +687,9 @@ pub(crate) fn thread_edges(
 /// whose region that cannot be done for is not left out ([`unfit`]).
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     let which = (0..p.blocks.len())
         .filter(|&b| {
-            matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if ends(taken))
+            matches!(p.blocks[b].exit, Exit::Branch { taken, .. } if end_only(&p.blocks[taken]))
                 && p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
         })
         .collect();
@@ -948,10 +979,6 @@ fn unfit(p: &Program) -> Vec<usize> {
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
-    let ends = |b: usize| {
-        p.blocks[b].exit == Exit::End
-            && p.blocks[b].insts.iter().all(|i| matches!(i.fields, crate::gfx10::Fields::Sopp { .. }))
-    };
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
     let mut copy: std::collections::HashMap<Value, Value> = Default::default();
@@ -1023,9 +1050,11 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 exit => stack.extend(exit.successors()),
             }
         }
-        // entered only through the branch
+        // entered only through the branch, and holds no wave/group-wide side effects
         for x in (0..n).filter(|&x| inside[x]) {
-            if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q]) {
+            if p.blocks[x].preds.iter().any(|&q| q != b && !inside[q])
+                || p.blocks[x].insts.iter().any(unskippable)
+            {
                 return None;
             }
         }
@@ -1062,7 +1091,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 return false;
             };
             p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
-                && (ends(taken) || skipped(b, taken, not_taken).is_some())
+                && (end_only(&p.blocks[taken]) || skipped(b, taken, not_taken).is_some())
         })
         .collect();
     strip(p, which)
@@ -1109,8 +1138,9 @@ pub(crate) fn left(p: &Program) -> Vec<Left> {
             region[x] = true;
             stack.extend(p.blocks[x].exit.successors());
         }
-        let ends = (0..n).any(|x| at_target(x) && p.blocks[x].exit == Exit::End);
         let to = (0..n).find(|&x| at_target(x));
+        let ends = to.is_some()
+            && (0..n).filter(|&x| at_target(x)).all(|x| end_only(&p.blocks[x]));
         out.push(Left { block: b, region, ends, to });
     }
     out

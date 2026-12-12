@@ -111,6 +111,8 @@ mod own_bits;
 mod rect;
 mod sampler;
 mod shader;
+#[cfg(test)]
+mod stripped_skip_tests;
 mod threading;
 pub mod validator;
 mod wave;
@@ -1580,16 +1582,19 @@ mod signature_tests {
             "shallow without_skips must keep the skip while s0 is saved and restored"
         );
 
-        // Under STRIPPED_GONE, WithoutSkipsDeep treats the inner wave-divergent s_cbranch_scc0
-        // block as all-lane and emits group barriers inside the shader body (more than the
-        // single entry-block prologue barrier).
-        let (deep_barriers, inner_all_lane) = ir::with_gone(true, || {
+        // Under STRIPPED_GONE, `all_lane_blocks` still sees the inner wave-divergent
+        // s_cbranch_scc0 block as per-lane-uniform, while `all_group_blocks` catches the
+        // wave divergence and refuses WithoutSkipsDeep instead of emitting deadlocking body
+        // group barriers inside the divergent branch.
+        let (deep_err, inner_all_lane, inner_all_group) = ir::with_gone(true, || {
             let stripped = ir::without_skips(&p, true).expect("deep without_skips strips the skip");
             let st_s = structure::structure(&stripped).expect("structure stripped");
             let io_s = io::raise(&stripped, &native).expect("io stripped");
             let res_s = resource::track(&stripped, &native.layout, native.stage, Some(&st_s))
                 .expect("res stripped");
             let all = lower::all_lane_blocks(&st_s).expect("all_lane_blocks");
+            let group_all = lower::all_group_blocks(&stripped, &st_s, &io_s, &res_s, &native.io)
+                .expect("all_group_blocks");
             let inner_block = stripped
                 .blocks
                 .iter()
@@ -1606,17 +1611,22 @@ mod signature_tests {
                 prims: Vec::new(),
                 mesh_stride: 0,
             };
-            let lowered = lower::lower(&parts).expect("WithoutSkipsDeep lowers");
-            assert_eq!(lowered.wave_size, Some(32));
-            (lowered.calls_to("dx.op.barrier").len(), all[inner_block])
+            let err = lower::lower(&parts)
+                .err()
+                .expect("WithoutSkipsDeep must refuse wave-divergent half-wave exchange in multi-wave group");
+            (err, all[inner_block], group_all[inner_block])
         });
         assert!(
             inner_all_lane,
             "WithoutSkipsDeep all_lane_blocks treats inner wave-divergent block as all-lane"
         );
         assert!(
-            deep_barriers > 1,
-            "WithoutSkipsDeep should emit body group barriers for half-wave exchanges, got {deep_barriers}"
+            !inner_all_group,
+            "all_group_blocks must mark inner wave-divergent block false in a multi-wave group"
+        );
+        assert!(
+            matches!(deep_err, ShaderError::Unsupported { .. }),
+            "WithoutSkipsDeep must fail with Unsupported, got {deep_err:?}"
         );
 
         // LanePairs (even with gone_on = true, matching the 12 staying in STRIPPED_GONE) is
