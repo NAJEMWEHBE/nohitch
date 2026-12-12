@@ -560,7 +560,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
+        if rsp < low || !rsp.is_multiple_of(8) || rsp.checked_add(8).is_none_or(|end| end > high) {
             break;
         }
         let mut image = 0;
@@ -821,6 +821,22 @@ fn gpr_mut(context: &mut CONTEXT, reg: u8) -> Option<&mut u64> {
     }
 }
 
+/// Number of 16-bit `UNWIND_CODE` slots consumed by `(op, op_info)` in Windows x64
+/// unwind info (matching `RtlVirtualUnwind`'s slot table for both v1 and v2).
+fn unwind_op_slots(op: u8, op_info: u8) -> Option<usize> {
+    match op {
+        0 | 2 | 3 | 10 => Some(1),
+        1 => match op_info {
+            0 => Some(2),
+            1 => Some(3),
+            _ => None,
+        },
+        4 | 6 | 8 => Some(2),
+        5 | 7 | 9 => Some(3),
+        _ => None,
+    }
+}
+
 /// Reports whether `codes` contains any `UWOP_SET_FPREG` opcode, and whether
 /// one is active at `prolog_offset`.
 fn set_fpreg_state(codes: &[u16], prolog_offset: Option<u8>) -> (bool, bool) {
@@ -832,16 +848,8 @@ fn set_fpreg_state(codes: &[u16], prolog_offset: Option<u8>) -> (bool, bool) {
         let code_off = (code & 0xFF) as u8;
         let op = ((code >> 8) & 0xF) as u8;
         let op_info = ((code >> 12) & 0xF) as u8;
-        let slots = match op {
-            0 | 2 | 3 | 6 | 10 => 1,
-            1 => match op_info {
-                0 => 2,
-                1 => 3,
-                _ => return (false, false),
-            },
-            4 | 7 | 8 => 2,
-            5 | 9 => 3,
-            _ => return (false, false),
+        let Some(slots) = unwind_op_slots(op, op_info) else {
+            return (false, false);
         };
         if idx + slots > codes.len() {
             return (false, false);
@@ -857,7 +865,130 @@ fn set_fpreg_state(codes: &[u16], prolog_offset: Option<u8>) -> (bool, bool) {
     (has_any, active)
 }
 
-/// If `ctx.Rip` lies inside a standard Windows x64 epilog (`[add/lea/mov rsp]; pop*; ret|tail-jmp`),
+/// Resolves `rf` through indirect (`UnwindInfoAddress & 1`) and `UNW_FLAG_CHAININFO`
+/// links to its primary `RUNTIME_FUNCTION` identity `(BeginAddress, EndAddress, UnwindInfoAddress)`.
+fn primary_runtime_function(
+    image: ImageView,
+    mut rf: IMAGE_RUNTIME_FUNCTION_ENTRY,
+) -> Option<(u32, u32, u32)> {
+    const UNW_FLAG_CHAININFO: u8 = 4;
+    let mut seen_rvas = [0u32; 8];
+    for hop in 0..8usize {
+        // SAFETY: `UnwindInfoAddress` is the standard PE x64 union field.
+        let mut unwind_rva = unsafe { rf.Anonymous.UnwindInfoAddress };
+        let mut indirect_hops = 0u32;
+        while unwind_rva & 1 != 0 {
+            if indirect_hops >= 8 {
+                return None;
+            }
+            indirect_hops += 1;
+            rf = image.read_runtime_function(unwind_rva & !1)?;
+            // SAFETY: as above.
+            unwind_rva = unsafe { rf.Anonymous.UnwindInfoAddress };
+        }
+        if seen_rvas[..hop].contains(&unwind_rva) {
+            return None;
+        }
+        seen_rvas[hop] = unwind_rva;
+
+        let mut hdr = [0u8; 4];
+        if !image.read_rva(unwind_rva, &mut hdr) {
+            return None;
+        }
+        let version = hdr[0] & 7;
+        let flags = hdr[0] >> 3;
+        let count = hdr[2] as usize;
+        if version != 1 && version != 2 {
+            return None;
+        }
+        if flags & UNW_FLAG_CHAININFO == 0 {
+            return Some((rf.BeginAddress, rf.EndAddress, unwind_rva));
+        }
+        if hop == 7 {
+            return None;
+        }
+        let aligned_codes = (count + 1) & !1;
+        let chained_rva = unwind_rva
+            .checked_add(4)?
+            .checked_add((aligned_codes * 2) as u32)?;
+        rf = image.read_runtime_function(chained_rva)?;
+    }
+    None
+}
+
+/// Reports whether a relative branch `target` (RVA) stays inside the same function
+/// as `rf` — either within `[rf.BeginAddress, rf.EndAddress)` or inside a sibling
+/// chunk in the same image chained to the same primary `RUNTIME_FUNCTION`.
+fn is_same_function_target(
+    image: ImageView,
+    rf: IMAGE_RUNTIME_FUNCTION_ENTRY,
+    target: i64,
+) -> bool {
+    if target >= i64::from(rf.BeginAddress) && target < i64::from(rf.EndAddress) {
+        return true;
+    }
+    let Ok(target_off) = usize::try_from(target) else {
+        return false;
+    };
+    if target_off >= image.size {
+        return false;
+    }
+    let Some(target_addr) = image.base.checked_add(target_off) else {
+        return false;
+    };
+    let mut target_image = 0u64;
+    // SAFETY: `target_addr` lies inside `[image.base, image.base + image.size)`.
+    let entry = unsafe { RtlLookupFunctionEntry(target_addr as u64, &mut target_image, null_mut()) };
+    let Some(target_rf) = validated_runtime_function(image, target_image, entry) else {
+        return false;
+    };
+    let Some(cur_primary) = primary_runtime_function(image, rf) else {
+        return false;
+    };
+    let Some(target_primary) = primary_runtime_function(image, target_rf) else {
+        return false;
+    };
+    cur_primary == target_primary
+}
+
+/// Reports whether `code[i..]` starts with a REX.W indirect `jmp` (`48..=4f ff /4`)
+/// whose complete encoding fits inside `code`.
+fn is_rexw_indirect_jmp(code: &[u8], i: usize) -> bool {
+    let Some(&rex) = code.get(i) else {
+        return false;
+    };
+    if !(0x48..=0x4f).contains(&rex) || code.get(i + 1) != Some(&0xff) {
+        return false;
+    }
+    let Some(&modrm) = code.get(i + 2) else {
+        return false;
+    };
+    if (modrm >> 3) & 7 != 4 {
+        return false;
+    }
+    let md = modrm >> 6;
+    let rm = modrm & 7;
+    let mut len = 3usize;
+    if md != 3 {
+        let mut base = rm;
+        if rm == 4 {
+            let Some(&sib) = code.get(i + len) else {
+                return false;
+            };
+            base = sib & 7;
+            len += 1;
+        }
+        len += match md {
+            0 if rm == 5 || (rm == 4 && base == 5) => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+    }
+    i + len <= code.len()
+}
+
+/// If `ctx.Rip` lies inside a standard Windows x64 v1 epilog (`[add/lea rsp]; pop*; ret|tail-jmp`),
 /// simulates it against `stack` and returns `Ok(true)`. Returns `Ok(false)` when `Rip` is not
 /// in an epilog, and `Err(())` when `Rip` is in a confirmed epilog whose stack reads fall outside `stack`.
 fn try_unwind_epilog(
@@ -895,6 +1026,8 @@ fn try_unwind_epilog(
 
     // Phase 1: parse the entire epilog sequence before touching `stack`, so a
     // non-epilog instruction sequence never fails early on stack bounds.
+    // Matches `RtlVirtualUnwind`: `add rsp, imm8/imm32` or `lea rsp, [frame_reg + disp]`
+    // (`mov rsp, frame_reg` is intentionally not recognised).
     let mut rsp_restore = RspRestore::None;
     if i + 4 <= code.len() && code[i] == 0x48 && code[i + 1] == 0x83 && code[i + 2] == 0xc4 {
         let imm = code[i + 3] as i8 as i64;
@@ -909,13 +1042,8 @@ fn try_unwind_epilog(
             i += 7;
         }
     } else if frame_reg != 0 && i + 3 <= code.len() {
-        let mov_rex = if frame_reg < 8 { 0x48 } else { 0x4c };
         let lea_rex = if frame_reg < 8 { 0x48 } else { 0x49 };
-        let mov_modrm = 0xc0 | ((frame_reg & 7) << 3) | 4;
-        if code[i] == mov_rex && code[i + 1] == 0x89 && code[i + 2] == mov_modrm {
-            rsp_restore = RspRestore::FromFrame(0);
-            i += 3;
-        } else if code[i] == lea_rex && code[i + 1] == 0x8d {
+        if code[i] == lea_rex && code[i + 1] == 0x8d {
             let modrm = code[i + 2];
             let md = modrm >> 6;
             let reg_field = (modrm >> 3) & 7;
@@ -956,14 +1084,17 @@ fn try_unwind_epilog(
         }
     }
 
-    // Zero or more `pop r64`.
+    // Zero or more `pop r64` (bare `58..=5f` or REX-prefixed `40..=4f 58..=5f`).
     let mut pops = [0u8; 16];
     let mut pop_count = 0usize;
     while i < code.len() && pop_count < pops.len() {
         let (reg, step_len) = if (0x58..=0x5f).contains(&code[i]) {
             (code[i] - 0x58, 1)
-        } else if i + 2 <= code.len() && code[i] == 0x41 && (0x58..=0x5f).contains(&code[i + 1]) {
-            (8 + (code[i + 1] - 0x58), 2)
+        } else if i + 2 <= code.len()
+            && (0x40..=0x4f).contains(&code[i])
+            && (0x58..=0x5f).contains(&code[i + 1])
+        {
+            (((code[i] & 1) << 3) | (code[i + 1] - 0x58), 2)
         } else {
             break;
         };
@@ -973,24 +1104,21 @@ fn try_unwind_epilog(
     }
 
     // Confirmed epilog terminator (`ret`, `rep ret`, `ret imm16`, or tail-call `jmp`).
+    // Only REX.W indirect jumps (`48..=4f ff /4`) and RIP-relative `ff 25` mark a
+    // tail call; bare `ff e0..e7` / `41 ff e0..e7` are switch-table jumps.
     let extra_pop = if i + 3 <= code.len() && code[i] == 0xc2 {
         Some(u64::from(u16::from_le_bytes([code[i + 1], code[i + 2]])))
     } else if i + 2 <= code.len() && code[i] == 0xeb {
         let target = i64::from(rip_rva) + (i as i64) + 2 + i64::from(code[i + 1] as i8);
-        (target < i64::from(rf.BeginAddress) || target >= i64::from(rf.EndAddress)).then_some(0u64)
+        (!is_same_function_target(image, rf, target)).then_some(0u64)
     } else if i + 5 <= code.len() && code[i] == 0xe9 {
         let disp = i32::from_le_bytes([code[i + 1], code[i + 2], code[i + 3], code[i + 4]]);
         let target = i64::from(rip_rva) + (i as i64) + 5 + i64::from(disp);
-        (target < i64::from(rf.BeginAddress) || target >= i64::from(rf.EndAddress)).then_some(0u64)
+        (!is_same_function_target(image, rf, target)).then_some(0u64)
     } else if (i < code.len() && code[i] == 0xc3)
         || (i + 2 <= code.len() && code[i] == 0xf3 && code[i + 1] == 0xc3)
         || (i + 6 <= code.len() && code[i] == 0xff && code[i + 1] == 0x25)
-        || (i + 7 <= code.len() && code[i] == 0x48 && code[i + 1] == 0xff && code[i + 2] == 0x25)
-        || (i + 2 <= code.len() && code[i] == 0xff && (0xe0..=0xe7).contains(&code[i + 1]))
-        || (i + 3 <= code.len()
-            && code[i] == 0x41
-            && code[i + 1] == 0xff
-            && (0xe0..=0xe7).contains(&code[i + 2]))
+        || is_rexw_indirect_jmp(code, i)
     {
         Some(0u64)
     } else {
@@ -1026,6 +1154,212 @@ fn try_unwind_epilog(
     Ok(true)
 }
 
+/// For version 2 unwind info starting with `UWOP_EPILOG` (op 6), returns the byte
+/// offset of `rip` inside the matching declared epilog range, or `None` when `rip`
+/// lies outside every declared epilog range (or when no `UWOP_EPILOG` header is present).
+fn v2_epilog_offset(
+    image: ImageView,
+    rf: IMAGE_RUNTIME_FUNCTION_ENTRY,
+    rip: u64,
+    codes: &[u16],
+) -> Option<u32> {
+    if codes.len() < 2 || ((codes[0] >> 8) & 0xF) != 6 {
+        return None;
+    }
+    let rip_usize = usize::try_from(rip).ok()?;
+    let rip_rva = u32::try_from(rip_usize.checked_sub(image.base)?).ok()?;
+    if rip_rva < rf.BeginAddress || rip_rva >= rf.EndAddress {
+        return None;
+    }
+    let epilog_size = u32::from(codes[0] & 0xFF);
+    if epilog_size == 0 {
+        return None;
+    }
+    let at_end = ((codes[0] >> 12) & 1) != 0;
+    if at_end
+        && let Some(start) = rf.EndAddress.checked_sub(epilog_size)
+        && rip_rva >= start
+        && rip_rva < rf.EndAddress
+    {
+        return Some(rip_rva - start);
+    }
+    for &code in &codes[1..] {
+        if ((code >> 8) & 0xF) != 6 {
+            break;
+        }
+        let off = u32::from(code & 0xFF) | (u32::from((code >> 12) & 0xF) << 8);
+        if off == 0 {
+            continue;
+        }
+        if let Some(start) = rf.EndAddress.checked_sub(off)
+            && let Some(end) = start.checked_add(epilog_size)
+            && rip_rva >= start
+            && rip_rva < end
+        {
+            return Some(rip_rva - start);
+        }
+    }
+    None
+}
+
+struct UnwindHop {
+    unwind_rva: u32,
+    version: u8,
+    flags: u8,
+    prolog_size: u8,
+    count: usize,
+    frame_reg: u8,
+    frame_off: u64,
+    codes: [u16; 255],
+    indirect_hops: u32,
+}
+
+impl UnwindHop {
+    fn read(image: ImageView, rf: IMAGE_RUNTIME_FUNCTION_ENTRY) -> Option<Self> {
+        // SAFETY: `UnwindInfoAddress` is the standard PE x64 union field.
+        let mut unwind_rva = unsafe { rf.Anonymous.UnwindInfoAddress };
+        let mut indirect_hops = 0u32;
+        while unwind_rva & 1 != 0 {
+            if indirect_hops >= 8 {
+                return None;
+            }
+            indirect_hops += 1;
+            let target = image.read_runtime_function(unwind_rva & !1)?;
+            // SAFETY: as above.
+            unwind_rva = unsafe { target.Anonymous.UnwindInfoAddress };
+        }
+        let mut hdr = [0u8; 4];
+        if !image.read_rva(unwind_rva, &mut hdr) {
+            return None;
+        }
+        let version = hdr[0] & 7;
+        let flags = hdr[0] >> 3;
+        let prolog_size = hdr[1];
+        let count = hdr[2] as usize;
+        let frame_reg = hdr[3] & 0xF;
+        let frame_off = u64::from(hdr[3] >> 4) * 16;
+        if version != 1 && version != 2 {
+            return None;
+        }
+        let codes_rva = unwind_rva.checked_add(4)?;
+        let mut code_bytes = [0u8; 510];
+        if !image.read_rva(codes_rva, &mut code_bytes[..count * 2]) {
+            return None;
+        }
+        let mut codes = [0u16; 255];
+        for i in 0..count {
+            codes[i] = u16::from_le_bytes([code_bytes[i * 2], code_bytes[i * 2 + 1]]);
+        }
+        Some(UnwindHop {
+            unwind_rva,
+            version,
+            flags,
+            prolog_size,
+            count,
+            frame_reg,
+            frame_off,
+            codes,
+            indirect_hops,
+        })
+    }
+
+    fn codes(&self) -> &[u16] {
+        &self.codes[..self.count]
+    }
+
+    fn chained_rf(&self, image: ImageView) -> Option<IMAGE_RUNTIME_FUNCTION_ENTRY> {
+        let aligned_codes = (self.count + 1) & !1;
+        let chained_rva = self
+            .unwind_rva
+            .checked_add(4)?
+            .checked_add((aligned_codes * 2) as u32)?;
+        image.read_runtime_function(chained_rva)
+    }
+}
+
+/// Unwinds a version 2 `UWOP_EPILOG` frame starting `epilog_off` bytes into the
+/// declared epilog, popping remaining `UWOP_PUSH_NONVOL` registers and the return
+/// address from `stack` to match Windows `RtlVirtualUnwind`.
+fn unwind_v2_epilog(
+    image: ImageView,
+    mut rf: IMAGE_RUNTIME_FUNCTION_ENTRY,
+    epilog_off: u32,
+    ctx: &mut CONTEXT,
+    stack: &CopyStack<'_>,
+) -> bool {
+    const UNW_FLAG_CHAININFO: u8 = 4;
+    let mut next = *ctx;
+    let mut seen_rvas = [0u32; 8];
+    let mut cursor = 0u32;
+    let mut seen_push = false;
+
+    for chain_hop in 0..8usize {
+        let Some(hop) = UnwindHop::read(image, rf) else {
+            return false;
+        };
+        if seen_rvas[..chain_hop].contains(&hop.unwind_rva) {
+            return false;
+        }
+        seen_rvas[chain_hop] = hop.unwind_rva;
+
+        let codes = hop.codes();
+        let mut idx = 0usize;
+        while idx < codes.len() {
+            let code = codes[idx];
+            let op = ((code >> 8) & 0xF) as u8;
+            let op_info = ((code >> 12) & 0xF) as u8;
+            let Some(slots) = unwind_op_slots(op, op_info) else {
+                return false;
+            };
+            if idx + slots > codes.len() {
+                return false;
+            }
+            if op == 0 {
+                seen_push = true;
+                if epilog_off <= cursor {
+                    let Some(val) = stack.read_u64(next.Rsp) else {
+                        return false;
+                    };
+                    let Some(next_rsp) = next.Rsp.checked_add(8) else {
+                        return false;
+                    };
+                    next.Rsp = next_rsp;
+                    let Some(dst) = gpr_mut(&mut next, op_info) else {
+                        return false;
+                    };
+                    *dst = val;
+                }
+                cursor += if op_info >= 8 { 2 } else { 1 };
+            } else if seen_push {
+                break;
+            }
+            idx += slots;
+        }
+
+        if seen_push || hop.flags & UNW_FLAG_CHAININFO == 0 {
+            break;
+        }
+        if chain_hop == 7 {
+            return false;
+        }
+        let Some(next_rf) = hop.chained_rf(image) else {
+            return false;
+        };
+        rf = next_rf;
+    }
+
+    let Some(ret_rip) = stack.read_u64(next.Rsp) else {
+        return false;
+    };
+    let Some(next_rsp) = next.Rsp.checked_add(8) else {
+        return false;
+    };
+    next.Rip = ret_rip;
+    next.Rsp = next_rsp;
+    *ctx = next;
+    true
+}
+
 /// Unwinds one x64 frame described by `rf` inside `[image_base, image_base + image_size)`
 /// purely in Rust against `copied` (representing `[copy_start, copy_start + copied.len())`).
 ///
@@ -1053,94 +1387,75 @@ fn unwind_entry_from_copy(
     let mut first = true;
     let mut used_machframe = false;
     let mut seen_rvas = [0u32; 8];
+    let mut save_base: Option<u64> = None;
 
     for chain_hop in 0..8usize {
-        // SAFETY: `UnwindInfoAddress` is the standard PE x64 union field.
-        let mut unwind_rva = unsafe { rf.Anonymous.UnwindInfoAddress };
-        let mut indirect_hops = 0u32;
-        while unwind_rva & 1 != 0 {
-            if indirect_hops >= 8 {
-                return false;
-            }
-            indirect_hops += 1;
-            let Some(target) = image.read_runtime_function(unwind_rva & !1) else {
-                return false;
-            };
-            // SAFETY: as above.
-            unwind_rva = unsafe { target.Anonymous.UnwindInfoAddress };
-        }
-        if seen_rvas[..chain_hop].contains(&unwind_rva) {
-            return false;
-        }
-        seen_rvas[chain_hop] = unwind_rva;
-
-        let mut hdr = [0u8; 4];
-        if !image.read_rva(unwind_rva, &mut hdr) {
-            return false;
-        }
-        let version = hdr[0] & 7;
-        let flags = hdr[0] >> 3;
-        let prolog_size = hdr[1];
-        let count = hdr[2] as usize;
-        let frame_reg = hdr[3] & 0xF;
-        let frame_off = u64::from(hdr[3] >> 4) * 16;
-        if version != 1 && version != 2 {
-            return false;
-        }
-
-        let Some(codes_rva) = unwind_rva.checked_add(4) else {
+        let Some(hop) = UnwindHop::read(image, rf) else {
             return false;
         };
-        let mut code_bytes = [0u8; 510];
-        if !image.read_rva(codes_rva, &mut code_bytes[..count * 2]) {
+        if seen_rvas[..chain_hop].contains(&hop.unwind_rva) {
             return false;
         }
-        let mut codes = [0u16; 255];
-        for i in 0..count {
-            codes[i] = u16::from_le_bytes([code_bytes[i * 2], code_bytes[i * 2 + 1]]);
-        }
-        let codes = &codes[..count];
+        seen_rvas[chain_hop] = hop.unwind_rva;
+        let codes = hop.codes();
+        let count = codes.len();
 
-        let prolog_offset = if first && indirect_hops == 0 {
+        let prolog_offset = if first && hop.indirect_hops == 0 {
             let Some(func_begin) = (image_base as u64).checked_add(u64::from(rf.BeginAddress)) else {
                 return false;
             };
             let Some(rel) = ctx.Rip.checked_sub(func_begin) else {
                 return false;
             };
-            (rel < u64::from(prolog_size)).then_some(rel as u8)
+            (rel < u64::from(hop.prolog_size)).then_some(rel as u8)
         } else {
             None
         };
 
-        if first && prolog_offset.is_none() {
-            match try_unwind_epilog(image, rf, frame_reg, &mut ctx, &stack) {
-                Ok(true) => {
-                    *context = ctx;
-                    return true;
+        if first {
+            if hop.version == 2 {
+                if let Some(epilog_off) = v2_epilog_offset(image, rf, ctx.Rip, codes) {
+                    if unwind_v2_epilog(image, rf, epilog_off, &mut ctx, &stack) {
+                        *context = ctx;
+                        return true;
+                    }
+                    return false;
                 }
-                Err(()) => return false,
-                Ok(false) => {}
+            } else if prolog_offset.is_none() {
+                match try_unwind_epilog(image, rf, hop.frame_reg, &mut ctx, &stack) {
+                    Ok(true) => {
+                        *context = ctx;
+                        return true;
+                    }
+                    Err(()) => return false,
+                    Ok(false) => {}
+                }
             }
         }
 
-        // Establisher frame base for `UWOP_SAVE_NONVOL` / `_FAR` / `SAVE_XMM128` / `_FAR`
-        // (and `UWOP_SET_FPREG`), matching Windows x64 `RtlVirtualUnwind`: when
-        // `FrameRegister != 0` with an active `SET_FPREG`, all save offsets resolve
-        // against `FrameReg - FrameOffset` even if the save opcode precedes `SET_FPREG`
-        // in the unwind-code array.
-        let (has_set_fpreg, active_set_fpreg) = set_fpreg_state(codes, prolog_offset);
-        let fpreg_active = frame_reg != 0
-            && (prolog_offset.is_none()
-                || active_set_fpreg
-                || (!has_set_fpreg && (flags & UNW_FLAG_CHAININFO) != 0));
-        let save_base = if fpreg_active {
-            let Some(base) = gpr_at(&ctx, frame_reg).checked_sub(frame_off) else {
-                return false;
-            };
+        // Establisher frame base for `UWOP_SAVE_NONVOL` / `_FAR` / `SAVE_XMM128` / `_FAR`,
+        // computed once at hop 0 to match Windows x64 `RtlVirtualUnwind`: chained parents
+        // resolve save offsets against the entry frame's establisher frame rather than the
+        // mutated `ctx.Rsp`, while `UWOP_SET_FPREG` in any hop still sets `ctx.Rsp` from
+        // that hop's frame register minus offset.
+        let hop_save_base = if let Some(base) = save_base {
             base
         } else {
-            ctx.Rsp
+            let (has_set_fpreg, active_set_fpreg) = set_fpreg_state(codes, prolog_offset);
+            let fpreg_active = hop.frame_reg != 0
+                && (prolog_offset.is_none()
+                    || active_set_fpreg
+                    || (!has_set_fpreg && (hop.flags & UNW_FLAG_CHAININFO) != 0));
+            let base = if fpreg_active {
+                let Some(b) = gpr_at(&ctx, hop.frame_reg).checked_sub(hop.frame_off) else {
+                    return false;
+                };
+                b
+            } else {
+                ctx.Rsp
+            };
+            save_base = Some(base);
+            base
         };
 
         let mut idx = 0usize;
@@ -1149,6 +1464,12 @@ fn unwind_entry_from_copy(
             let code_off = (code & 0xFF) as u8;
             let op = ((code >> 8) & 0xF) as u8;
             let op_info = ((code >> 12) & 0xF) as u8;
+            let Some(slots) = unwind_op_slots(op, op_info) else {
+                return false;
+            };
+            if idx + slots > count {
+                return false;
+            }
             let active = prolog_offset.is_none_or(|p| code_off <= p);
             match op {
                 // UWOP_PUSH_NONVOL
@@ -1166,22 +1487,13 @@ fn unwind_entry_from_copy(
                         };
                         *dst = val;
                     }
-                    idx += 1;
                 }
                 // UWOP_ALLOC_LARGE
                 1 => {
-                    let (slots, size) = if op_info == 0 {
-                        if idx + 1 >= count {
-                            return false;
-                        }
-                        (2, u64::from(codes[idx + 1]) * 8)
-                    } else if op_info == 1 {
-                        if idx + 2 >= count {
-                            return false;
-                        }
-                        (3, u64::from(codes[idx + 1]) | (u64::from(codes[idx + 2]) << 16))
+                    let size = if op_info == 0 {
+                        u64::from(codes[idx + 1]) * 8
                     } else {
-                        return false;
+                        u64::from(codes[idx + 1]) | (u64::from(codes[idx + 2]) << 16)
                     };
                     if active {
                         let Some(next_rsp) = ctx.Rsp.checked_add(size) else {
@@ -1189,7 +1501,6 @@ fn unwind_entry_from_copy(
                         };
                         ctx.Rsp = next_rsp;
                     }
-                    idx += slots;
                 }
                 // UWOP_ALLOC_SMALL
                 2 => {
@@ -1200,23 +1511,22 @@ fn unwind_entry_from_copy(
                         };
                         ctx.Rsp = next_rsp;
                     }
-                    idx += 1;
                 }
                 // UWOP_SET_FPREG
                 3 => {
-                    if active && frame_reg != 0 {
-                        ctx.Rsp = save_base;
+                    if active && hop.frame_reg != 0 {
+                        let Some(fp_rsp) = gpr_at(&ctx, hop.frame_reg).checked_sub(hop.frame_off)
+                        else {
+                            return false;
+                        };
+                        ctx.Rsp = fp_rsp;
                     }
-                    idx += 1;
                 }
                 // UWOP_SAVE_NONVOL
                 4 => {
-                    if idx + 1 >= count {
-                        return false;
-                    }
                     if active {
                         let off = u64::from(codes[idx + 1]) * 8;
-                        let Some(addr) = save_base.checked_add(off) else {
+                        let Some(addr) = hop_save_base.checked_add(off) else {
                             return false;
                         };
                         let Some(val) = stack.read_u64(addr) else {
@@ -1227,16 +1537,12 @@ fn unwind_entry_from_copy(
                         };
                         *dst = val;
                     }
-                    idx += 2;
                 }
                 // UWOP_SAVE_NONVOL_FAR
                 5 => {
-                    if idx + 2 >= count {
-                        return false;
-                    }
                     if active {
                         let off = u64::from(codes[idx + 1]) | (u64::from(codes[idx + 2]) << 16);
-                        let Some(addr) = save_base.checked_add(off) else {
+                        let Some(addr) = hop_save_base.checked_add(off) else {
                             return false;
                         };
                         let Some(val) = stack.read_u64(addr) else {
@@ -1247,48 +1553,32 @@ fn unwind_entry_from_copy(
                         };
                         *dst = val;
                     }
-                    idx += 3;
                 }
-                // UWOP_EPILOG (v2)
-                6 => idx += 1,
-                // UWOP_SPARE_CODE (v2)
-                7 => {
-                    if idx + 1 >= count {
-                        return false;
-                    }
-                    idx += 2;
-                }
+                // UWOP_EPILOG (v2) / legacy SAVE_XMM (v1): 2 slots; UWOP_SPARE_CODE (v2) / legacy SAVE_XMM_FAR (v1): 3 slots.
+                6 | 7 => {}
                 // UWOP_SAVE_XMM128
                 8 => {
-                    if idx + 1 >= count {
-                        return false;
-                    }
                     if active {
                         let off = u64::from(codes[idx + 1]) * 16;
-                        let Some(addr) = save_base.checked_add(off) else {
+                        let Some(addr) = hop_save_base.checked_add(off) else {
                             return false;
                         };
                         if !stack.in_range(addr, 16) {
                             return false;
                         }
                     }
-                    idx += 2;
                 }
                 // UWOP_SAVE_XMM128_FAR
                 9 => {
-                    if idx + 2 >= count {
-                        return false;
-                    }
                     if active {
                         let off = u64::from(codes[idx + 1]) | (u64::from(codes[idx + 2]) << 16);
-                        let Some(addr) = save_base.checked_add(off) else {
+                        let Some(addr) = hop_save_base.checked_add(off) else {
                             return false;
                         };
                         if !stack.in_range(addr, 16) {
                             return false;
                         }
                     }
-                    idx += 3;
                 }
                 // UWOP_PUSH_MACHFRAME
                 10 => {
@@ -1310,24 +1600,20 @@ fn unwind_entry_from_copy(
                         ctx.Rsp = new_rsp;
                         used_machframe = true;
                     }
-                    idx += 1;
                 }
                 _ => return false,
             }
+            idx += slots;
         }
 
         first = false;
-        if flags & UNW_FLAG_CHAININFO == 0 {
+        if hop.flags & UNW_FLAG_CHAININFO == 0 {
             break;
         }
         if chain_hop == 7 {
             return false;
         }
-        let aligned_codes = (count + 1) & !1;
-        let Some(chained_rva) = codes_rva.checked_add((aligned_codes * 2) as u32) else {
-            return false;
-        };
-        let Some(next_rf) = image.read_runtime_function(chained_rva) else {
+        let Some(next_rf) = hop.chained_rf(image) else {
             return false;
         };
         rf = next_rf;
@@ -1619,14 +1905,15 @@ mod tests {
         frame_off_scaled: u8,
     }
 
-    fn write_unwind_info(
+    fn write_unwind_info_version(
         image: &mut [u8],
         rva: usize,
+        version: u8,
         spec: UnwindSpec,
         codes: &[u16],
         chained: Option<IMAGE_RUNTIME_FUNCTION_ENTRY>,
     ) {
-        image[rva] = 1 | ((spec.flags & 0x1F) << 3);
+        image[rva] = (version & 7) | ((spec.flags & 0x1F) << 3);
         image[rva + 1] = spec.prolog_size;
         image[rva + 2] = codes.len() as u8;
         image[rva + 3] = (spec.frame_reg & 0xF) | ((spec.frame_off_scaled & 0xF) << 4);
@@ -1642,6 +1929,166 @@ mod tests {
             // SAFETY: reading `UnwindInfoAddress` from the struct we just constructed.
             let u = unsafe { ch.Anonymous.UnwindInfoAddress };
             image[off + 8..off + 12].copy_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    fn write_unwind_info(
+        image: &mut [u8],
+        rva: usize,
+        spec: UnwindSpec,
+        codes: &[u16],
+        chained: Option<IMAGE_RUNTIME_FUNCTION_ENTRY>,
+    ) {
+        write_unwind_info_version(image, rva, 1, spec, codes, chained);
+    }
+
+    /// Calls Windows `RtlVirtualUnwind` directly on a synthetic image and live stack
+    /// buffer as the differential oracle for `unwind_entry_from_copy`.
+    fn oracle_virtual_unwind(
+        image: &[u8],
+        rf: &IMAGE_RUNTIME_FUNCTION_ENTRY,
+        initial: CONTEXT,
+    ) -> CONTEXT {
+        let mut aligned = Aligned16(initial);
+        let mut handler_data = null_mut();
+        let mut establisher = 0u64;
+        // SAFETY: `image` holds valid synthetic code and unwind data, `rf` describes
+        // a function within `image`, and `aligned.0.Rsp` points into a live test stack buffer.
+        unsafe {
+            RtlVirtualUnwind(
+                UNW_FLAG_NHANDLER,
+                image.as_ptr() as u64,
+                aligned.0.Rip,
+                rf,
+                &mut aligned.0,
+                &mut handler_data,
+                &mut establisher,
+                null_mut(),
+            );
+        }
+        aligned.0
+    }
+
+    fn assert_matches_oracle(
+        label: &str,
+        image: &[u8],
+        rf: IMAGE_RUNTIME_FUNCTION_ENTRY,
+        initial: CONTEXT,
+        stack: &[u8],
+    ) -> CONTEXT {
+        let expected = oracle_virtual_unwind(image, &rf, initial);
+        let mut actual = Aligned16(initial);
+        let ok = unwind_entry_from_copy(
+            image.as_ptr() as usize,
+            image.len(),
+            rf,
+            &mut actual.0,
+            stack.as_ptr() as usize,
+            stack,
+        );
+        assert!(ok, "{label}: unwind_entry_from_copy unexpectedly returned false");
+        assert_eq!(
+            actual.0.Rip, expected.Rip,
+            "{label}: Rip mismatch (actual={:#x}, oracle={:#x})",
+            actual.0.Rip, expected.Rip
+        );
+        assert_eq!(
+            actual.0.Rsp, expected.Rsp,
+            "{label}: Rsp mismatch (actual={:#x}, oracle={:#x})",
+            actual.0.Rsp, expected.Rsp
+        );
+        for (name, got, want) in [
+            ("Rbx", actual.0.Rbx, expected.Rbx),
+            ("Rbp", actual.0.Rbp, expected.Rbp),
+            ("Rsi", actual.0.Rsi, expected.Rsi),
+            ("Rdi", actual.0.Rdi, expected.Rdi),
+            ("R12", actual.0.R12, expected.R12),
+            ("R13", actual.0.R13, expected.R13),
+            ("R14", actual.0.R14, expected.R14),
+            ("R15", actual.0.R15, expected.R15),
+        ] {
+            assert_eq!(
+                got, want,
+                "{label}: {name} mismatch (actual={got:#x}, oracle={want:#x})"
+            );
+        }
+        actual.0
+    }
+
+    /// 16-byte aligned synthetic stack buffer filled with distinct recognizable qwords.
+    struct TestStack {
+        storage: Vec<u128>,
+    }
+
+    impl TestStack {
+        fn new(qwords: usize) -> Self {
+            let mut storage = vec![0u128; qwords.div_ceil(2)];
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(
+                    storage.as_mut_ptr().cast::<u8>(),
+                    storage.len() * 16,
+                )
+            };
+            for i in 0..(bytes.len() / 8) {
+                let val = 0xAA00_0000_0000_0100u64 + (i as u64) * 8;
+                bytes[i * 8..i * 8 + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            TestStack { storage }
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            // SAFETY: `storage` is initialized and contiguous.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.storage.as_ptr().cast::<u8>(),
+                    self.storage.len() * 16,
+                )
+            }
+        }
+
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: `storage` is initialized and contiguous.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.storage.as_mut_ptr().cast::<u8>(),
+                    self.storage.len() * 16,
+                )
+            }
+        }
+
+        fn base(&self) -> u64 {
+            self.storage.as_ptr() as u64
+        }
+    }
+
+    /// RAII guard for a dynamic function table stored inside a synthetic image buffer.
+    struct RegisteredTable {
+        ptr: *mut IMAGE_RUNTIME_FUNCTION_ENTRY,
+    }
+
+    impl RegisteredTable {
+        fn install(image: &mut [u8], table_rva: usize, entries: &[IMAGE_RUNTIME_FUNCTION_ENTRY]) -> Self {
+            assert!(table_rva.is_multiple_of(4));
+            let byte_len = std::mem::size_of_val(entries);
+            assert!(table_rva + byte_len <= image.len());
+            let base = image.as_ptr() as u64;
+            // SAFETY: aligned enough for `write_unaligned` and within `image`; kept alive
+            // for the lifetime of `RegisteredTable` (caller must drop guard before `image`).
+            let ptr = unsafe { image.as_mut_ptr().add(table_rva).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>() };
+            for (idx, &entry) in entries.iter().enumerate() {
+                unsafe { ptr.add(idx).write_unaligned(entry) };
+            }
+            // SAFETY: `entries` live in `image` for the guard's lifetime.
+            let ok = unsafe { RtlAddFunctionTable(ptr, entries.len() as u32, base) };
+            assert!(ok, "RtlAddFunctionTable failed");
+            RegisteredTable { ptr }
+        }
+    }
+
+    impl Drop for RegisteredTable {
+        fn drop(&mut self) {
+            // SAFETY: balances `RtlAddFunctionTable` in `RegisteredTable::install`.
+            unsafe { RtlDeleteFunctionTable(self.ptr) };
         }
     }
 
@@ -1955,20 +2402,27 @@ mod tests {
     /// N4: `Rsp` near `u64::MAX` must not panic or wrap in `unwind_from_copy`.
     #[test]
     fn n4_rsp_near_u64_max_does_not_panic_or_wrap() {
-        let copied = [0u8; 16];
-        for (copy_start, rsp) in [
-            (usize::MAX - 15, u64::MAX - 3),
-            (usize::MAX - 15, u64::MAX),
-            (0usize, u64::MAX - 3),
-            (0usize, u64::MAX),
-        ] {
-            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
-            ctx.0.Rip = n4_rsp_near_u64_max_does_not_panic_or_wrap as *const () as usize as u64;
-            ctx.0.Rsp = rsp;
-            let mut frames = Vec::new();
-            unwind_from_copy(ctx.0, copy_start, &copied, &mut frames);
-            assert_eq!(frames, vec![ctx.0.Rip], "copy_start={copy_start:#x} rsp={rsp:#x}");
-        }
+        run_in_child(
+            "crash::tests::n4_rsp_near_u64_max_does_not_panic_or_wrap",
+            "LARP_TEST_N4_CHILD",
+            || {
+                let copied = [0u8; 16];
+                for (copy_start, rsp) in [
+                    (usize::MAX - 15, u64::MAX - 3),
+                    (usize::MAX - 15, u64::MAX),
+                    (0usize, u64::MAX - 3),
+                    (0usize, u64::MAX),
+                ] {
+                    let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+                    ctx.0.Rip =
+                        n4_rsp_near_u64_max_does_not_panic_or_wrap as *const () as usize as u64;
+                    ctx.0.Rsp = rsp;
+                    let mut frames = Vec::new();
+                    unwind_from_copy(ctx.0, copy_start, &copied, &mut frames);
+                    assert_eq!(frames, vec![ctx.0.Rip], "copy_start={copy_start:#x} rsp={rsp:#x}");
+                }
+            },
+        );
     }
 
     struct CapturedStack {
@@ -2097,24 +2551,35 @@ mod tests {
     /// outside `[base, base + size)`.
     #[test]
     fn n2_mismatched_pinned_base_and_oob_entry_are_rejected() {
-        let mut fake_image = vec![0u8; 0x200];
-        let rf = rf_entry(0x10, 0x80, 0x100);
-        let entry_ptr = unsafe { fake_image.as_mut_ptr().add(0x40).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>() };
-        unsafe { entry_ptr.write(rf) };
+        run_in_child(
+            "crash::tests::n2_mismatched_pinned_base_and_oob_entry_are_rejected",
+            "LARP_TEST_N2_BASE_CHILD",
+            || {
+                let mut fake_image = vec![0u8; 0x200];
+                let rf = rf_entry(0x10, 0x80, 0x100);
+                let entry_ptr = unsafe {
+                    fake_image.as_mut_ptr().add(0x40).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>()
+                };
+                unsafe { entry_ptr.write(rf) };
 
-        let view = ImageView {
-            base: fake_image.as_ptr() as usize,
-            size: fake_image.len(),
-        };
-        // Matching base + in-bounds entry succeeds.
-        assert!(validated_runtime_function(view, view.base as u64, entry_ptr).is_some());
-        // Mismatched `image` base (e.g. DLL unload/reload race) is rejected.
-        assert!(validated_runtime_function(view, (view.base + 0x1000) as u64, entry_ptr).is_none());
-        // Entry pointer outside `[base, base + size)` is rejected.
-        let oob_ptr = (view.base + view.size) as *const IMAGE_RUNTIME_FUNCTION_ENTRY;
-        assert!(validated_runtime_function(view, view.base as u64, oob_ptr).is_none());
-        // Null entry is rejected.
-        assert!(validated_runtime_function(view, view.base as u64, null_mut()).is_none());
+                let view = ImageView {
+                    base: fake_image.as_ptr() as usize,
+                    size: fake_image.len(),
+                };
+                // Matching base + in-bounds entry succeeds.
+                assert!(validated_runtime_function(view, view.base as u64, entry_ptr).is_some());
+                // Mismatched `image` base (e.g. DLL unload/reload race) is rejected.
+                assert!(
+                    validated_runtime_function(view, (view.base + 0x1000) as u64, entry_ptr)
+                        .is_none()
+                );
+                // Entry pointer outside `[base, base + size)` is rejected.
+                let oob_ptr = (view.base + view.size) as *const IMAGE_RUNTIME_FUNCTION_ENTRY;
+                assert!(validated_runtime_function(view, view.base as u64, oob_ptr).is_none());
+                // Null entry is rejected.
+                assert!(validated_runtime_function(view, view.base as u64, null_mut()).is_none());
+            },
+        );
     }
 
     /// Epilog simulation (`add rsp, imm; pop reg; ret`) reads exclusively from
@@ -2206,5 +2671,600 @@ mod tests {
             copied.as_ptr() as usize,
             &copied
         ));
+    }
+
+    /// R1: Bare indirect register jumps (`ff e0..e7`, `41 ff e0..e7`) are switch-table
+    /// branches, not epilog tail calls; only REX.W indirect jumps (`48/49 ff e0..e7`,
+    /// `48/49 ff /4` memory forms, and `ff 25` RIP-relative) terminate an epilog.
+    #[test]
+    fn r1_epilog_indirect_reg_jump_requires_rex_w_matches_rtl_virtual_unwind() {
+        let stack = TestStack::new(64);
+        let sp0 = stack.base();
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("bare jmp rax (switch jump)", &[0xff, 0xe0], false),
+            ("bare jmp rdi (switch jump)", &[0xff, 0xe7], false),
+            ("rex.b jmp r8 (switch jump)", &[0x41, 0xff, 0xe0], false),
+            ("rex.b jmp r15 (switch jump)", &[0x41, 0xff, 0xe7], false),
+            ("bare jmp [rax] (not tail call)", &[0xff, 0x20], false),
+            ("rex.b jmp [rip+0] (not tail call)", &[0x41, 0xff, 0x25, 0, 0, 0, 0], false),
+            ("rex.w call rax (not jmp)", &[0x48, 0xff, 0xd0], false),
+            ("rex.w jmp rax (tail call)", &[0x48, 0xff, 0xe0], true),
+            ("rex.w jmp rdi (tail call)", &[0x48, 0xff, 0xe7], true),
+            ("rex.wb jmp r8 (tail call)", &[0x49, 0xff, 0xe0], true),
+            ("rex.wb jmp r15 (tail call)", &[0x49, 0xff, 0xe7], true),
+            ("rip-relative jmp [rip+0] (tail call)", &[0xff, 0x25, 0, 0, 0, 0], true),
+            ("rex.w jmp [rip+0] (tail call)", &[0x48, 0xff, 0x25, 0, 0, 0, 0], true),
+            ("rex.w jmp [rax] (tail call)", &[0x48, 0xff, 0x20], true),
+            ("rex.w jmp [rax+8] (tail call)", &[0x48, 0xff, 0x60, 0x08], true),
+            ("rex.wb jmp [r8] (tail call)", &[0x49, 0xff, 0x20], true),
+        ];
+
+        for &(label, bytes, expect_epilog) in cases {
+            let mut image = vec![0x90u8; 0x300];
+            image[0x40..0x40 + bytes.len()].copy_from_slice(bytes);
+            // Prolog allocates 0x40 so epilog unwind yields Rsp = sp0 + 8 while prolog unwind
+            // yields Rsp = sp0 + 0x48.
+            write_unwind_info(
+                &mut image,
+                0x100,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 0x08,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                &[unwind_code(4, 2, 7)],
+                None,
+            );
+            let rf = rf_entry(0x10, 0x60, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x40;
+            ctx.0.Rsp = sp0;
+
+            let out = assert_matches_oracle(label, &image, rf, ctx.0, stack.as_slice());
+            let expected_rsp = if expect_epilog { sp0 + 8 } else { sp0 + 0x48 };
+            assert_eq!(out.Rsp, expected_rsp, "{label}: unexpected epilog/prolog classification");
+        }
+    }
+
+    /// R2: Slot widths for op 6 (2 slots) and op 7 (3 slots) with bounds checks, and
+    /// version 2 `UWOP_EPILOG` range-gated epilog unwinding matching `RtlVirtualUnwind`.
+    #[test]
+    fn r2_slot_widths_and_v2_uwop_epilog_match_rtl_virtual_unwind() {
+        let stack = TestStack::new(64);
+        let sp0 = stack.base();
+
+        // Part A: op 6 takes 2 slots and op 7 takes 3 slots in both `set_fpreg_state` and
+        // `unwind_entry_from_copy`. Place a fake `UWOP_SET_FPREG` (`0x0304`) inside slot 1
+        // of op 6 and slot 2 of op 7: a 1-slot / 2-slot bug misreads it as an active SET_FPREG.
+        {
+            let mut image = vec![0x90u8; 0x300];
+            let fake_set_fpreg = unwind_code(4, 3, 0);
+            let codes_op6 = [
+                unwind_code(8, 6, 0),
+                fake_set_fpreg,
+                unwind_code(6, 4, 3), // SAVE_NONVOL rbx, 0x20
+                4,
+                unwind_code(4, 2, 1), // ALLOC_SMALL 0x10
+            ];
+            write_unwind_info(
+                &mut image,
+                0x100,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 0x10,
+                    frame_reg: 5,
+                    frame_off_scaled: 1,
+                },
+                &codes_op6,
+                None,
+            );
+            let rf6 = rf_entry(0x10, 0x80, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x16; // inside prolog (+6)
+            ctx.0.Rsp = sp0;
+            ctx.0.Rbp = sp0 + 0x50;
+            assert_matches_oracle("v1 op6 (2 slots) fake SET_FPREG in slot 1", &image, rf6, ctx.0, stack.as_slice());
+
+            let codes_op7 = [
+                unwind_code(8, 7, 0),
+                0,
+                fake_set_fpreg,
+                unwind_code(6, 4, 3), // SAVE_NONVOL rbx, 0x20
+                4,
+                unwind_code(4, 2, 1), // ALLOC_SMALL 0x10
+            ];
+            write_unwind_info(
+                &mut image,
+                0x140,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 0x10,
+                    frame_reg: 5,
+                    frame_off_scaled: 1,
+                },
+                &codes_op7,
+                None,
+            );
+            let rf7 = rf_entry(0x10, 0x80, 0x140);
+            assert_matches_oracle("v1 op7 (3 slots) fake SET_FPREG in slot 2", &image, rf7, ctx.0, stack.as_slice());
+        }
+
+        // Part B: Version 2 `UWOP_EPILOG` with end-of-function epilog + mid-function epilog
+        // (including offset > 0xFF using op_info high nibble), plus undeclared epilog-looking bytes.
+        {
+            let mut image = vec![0x90u8; 0x500];
+            // Function [0x10, 0x280). Prolog: push rbx, push r12, sub rsp, 0x40.
+            // Real epilog bytes (`add rsp, 0x40; pop r12; pop rbx; ret`) at three places:
+            //   1) 0x060..0x068: UNDECLARED (must unwind prolog!)
+            //   2) 0x14c..0x154: mid-function epilog declared at 0x150..0x154 (End - 0x130, size 4)
+            //   3) 0x278..0x280: end-of-function epilog declared at 0x27c..0x280 (End - 4, size 4)
+            let ep = [0x48u8, 0x83, 0xc4, 0x40, 0x41, 0x5c, 0x5b, 0xc3];
+            image[0x060..0x068].copy_from_slice(&ep);
+            image[0x14c..0x154].copy_from_slice(&ep);
+            image[0x278..0x280].copy_from_slice(&ep);
+            let codes_v2 = [
+                unwind_code(4, 6, 1),    // UWOP_EPILOG: size 4, epilog at end (0x27c..0x280)
+                unwind_code(0x30, 6, 1), // UWOP_EPILOG: offset 0x130 from EndAddress (0x150..0x154)
+                unwind_code(7, 2, 7),    // ALLOC_SMALL 0x40
+                unwind_code(3, 0, 12),   // PUSH_NONVOL r12
+                unwind_code(1, 0, 3),    // PUSH_NONVOL rbx
+            ];
+            write_unwind_info_version(
+                &mut image,
+                0x300,
+                2,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 7,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                &codes_v2,
+                None,
+            );
+            let rf = rf_entry(0x10, 0x280, 0x300);
+            for (label, rip_rva) in [
+                ("v2 body", 0x030u32),
+                ("v2 undeclared add+pop+ret", 0x060),
+                ("v2 undeclared pop+ret", 0x064),
+                ("v2 undeclared ret", 0x067),
+                ("v2 before mid epilog (add rsp)", 0x14c),
+                ("v2 mid epilog start (pop r12)", 0x150),
+                ("v2 mid epilog pop rbx", 0x152),
+                ("v2 mid epilog ret", 0x153),
+                ("v2 after mid epilog", 0x154),
+                ("v2 before end epilog (add rsp)", 0x278),
+                ("v2 end epilog start (pop r12)", 0x27c),
+                ("v2 end epilog pop rbx", 0x27e),
+                ("v2 end epilog ret", 0x27f),
+            ] {
+                let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+                ctx.0.Rip = image.as_ptr() as u64 + u64::from(rip_rva);
+                ctx.0.Rsp = sp0;
+                assert_matches_oracle(label, &image, rf, ctx.0, stack.as_slice());
+            }
+
+            // Version 2 WITHOUT leading UWOP_EPILOG: must unwind prolog even on epilog-looking bytes.
+            write_unwind_info_version(
+                &mut image,
+                0x340,
+                2,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 7,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                &[unwind_code(7, 2, 7)],
+                None,
+            );
+            let rf_no_ep = rf_entry(0x10, 0x280, 0x340);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x278;
+            ctx.0.Rsp = sp0;
+            assert_matches_oracle("v2 without UWOP_EPILOG unwinds prolog", &image, rf_no_ep, ctx.0, stack.as_slice());
+
+            // Version 2 UWOP_EPILOG chained to a parent containing the pushes.
+            const UNW_FLAG_CHAININFO: u8 = 4;
+            write_unwind_info(
+                &mut image,
+                0x380,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 8,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                &[unwind_code(7, 2, 7), unwind_code(3, 0, 12), unwind_code(1, 0, 3)],
+                None,
+            );
+            let parent_rf = rf_entry(0x10, 0x100, 0x380);
+            write_unwind_info_version(
+                &mut image,
+                0x3c0,
+                2,
+                UnwindSpec {
+                    flags: UNW_FLAG_CHAININFO,
+                    prolog_size: 0,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                &[unwind_code(4, 6, 1), unwind_code(0, 6, 0)],
+                Some(parent_rf),
+            );
+            let child_rf = rf_entry(0x100, 0x280, 0x3c0);
+            for rip_rva in [0x27b, 0x27c, 0x27e, 0x27f] {
+                let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+                ctx.0.Rip = image.as_ptr() as u64 + rip_rva;
+                ctx.0.Rsp = sp0;
+                assert_matches_oracle("v2 chained UWOP_EPILOG", &image, child_rf, ctx.0, stack.as_slice());
+            }
+        }
+
+        // Part C: Bounds checks on truncated op 6 (< 2 slots), truncated op 7 (< 3 slots),
+        // and cyclic `UNW_FLAG_CHAININFO` in v2 `UWOP_EPILOG`.
+        for (label, version, codes) in [
+            ("truncated v1 op 6 (1 slot)", 1u8, &[unwind_code(4, 6, 0)][..]),
+            ("truncated v2 UWOP_EPILOG (1 slot)", 2, &[unwind_code(4, 6, 1)][..]),
+            ("truncated op 7 (1 slot)", 1, &[unwind_code(4, 7, 0)][..]),
+            ("truncated op 7 (2 slots)", 1, &[unwind_code(4, 7, 0), 0][..]),
+        ] {
+            let mut image = vec![0x90u8; 0x200];
+            write_unwind_info_version(
+                &mut image,
+                0x100,
+                version,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 4,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                codes,
+                None,
+            );
+            let rf = rf_entry(0x10, 0x80, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x7c;
+            ctx.0.Rsp = sp0;
+            assert!(
+                !unwind_entry_from_copy(
+                    image.as_ptr() as usize,
+                    image.len(),
+                    rf,
+                    &mut ctx.0,
+                    sp0 as usize,
+                    stack.as_slice(),
+                ),
+                "{label}: truncated unwind code must be rejected cleanly"
+            );
+        }
+        {
+            const UNW_FLAG_CHAININFO: u8 = 4;
+            let mut image = vec![0x90u8; 0x200];
+            let self_rf = rf_entry(0x10, 0x80, 0x100);
+            write_unwind_info_version(
+                &mut image,
+                0x100,
+                2,
+                UnwindSpec {
+                    flags: UNW_FLAG_CHAININFO,
+                    prolog_size: 0,
+                    frame_reg: 0,
+                    frame_off_scaled: 0,
+                },
+                &[unwind_code(4, 6, 1), unwind_code(0, 6, 0)],
+                Some(self_rf),
+            );
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x7c;
+            ctx.0.Rsp = sp0;
+            assert!(
+                !unwind_entry_from_copy(
+                    image.as_ptr() as usize,
+                    image.len(),
+                    self_rf,
+                    &mut ctx.0,
+                    sp0 as usize,
+                    stack.as_slice(),
+                ),
+                "cyclic v2 UWOP_EPILOG chain must terminate cleanly"
+            );
+        }
+    }
+
+    /// R3: A `jmp rel8` or `jmp rel32` targeting a sibling chunk chained via
+    /// `UNW_FLAG_CHAININFO` to the same primary `RUNTIME_FUNCTION` is an
+    /// intra-function branch, not a tail call.
+    #[test]
+    fn r3_epilog_rel_jmp_to_chained_sibling_chunk_is_not_tail_call() {
+        const UNW_FLAG_CHAININFO: u8 = 4;
+        let stack = TestStack::new(64);
+        let sp0 = stack.base();
+        let mut image = vec![0x90u8; 0x500];
+
+        // Primary P: [0x10, 0x40), ALLOC_SMALL 0x40
+        // Sibling C1: [0x40, 0x70), ALLOC_SMALL 0x10, CHAININFO -> P
+        // Sibling C2: [0x70, 0xa0), ALLOC_SMALL 0x08, CHAININFO -> C1 (2-hop chain to P)
+        // Unrelated G: [0xa0, 0xd0), ALLOC_SMALL 0x20
+        let rf_p = rf_entry(0x10, 0x40, 0x100);
+        let rf_c1 = rf_entry(0x40, 0x70, 0x120);
+        let rf_c2 = rf_entry(0x70, 0xa0, 0x150);
+        let rf_g = rf_entry(0xa0, 0xd0, 0x180);
+
+        write_unwind_info(
+            &mut image,
+            0x100,
+            UnwindSpec { flags: 0, prolog_size: 8, frame_reg: 0, frame_off_scaled: 0 },
+            &[unwind_code(4, 2, 7)],
+            None,
+        );
+        write_unwind_info(
+            &mut image,
+            0x120,
+            UnwindSpec { flags: UNW_FLAG_CHAININFO, prolog_size: 4, frame_reg: 0, frame_off_scaled: 0 },
+            &[unwind_code(4, 2, 1)],
+            Some(rf_p),
+        );
+        write_unwind_info(
+            &mut image,
+            0x150,
+            UnwindSpec { flags: UNW_FLAG_CHAININFO, prolog_size: 4, frame_reg: 0, frame_off_scaled: 0 },
+            &[unwind_code(4, 2, 0)],
+            Some(rf_c1),
+        );
+        write_unwind_info(
+            &mut image,
+            0x180,
+            UnwindSpec { flags: 0, prolog_size: 8, frame_reg: 0, frame_off_scaled: 0 },
+            &[unwind_code(4, 2, 3)],
+            None,
+        );
+
+        // P+0x18 (0x28): jmp rel8 -> 0x40 (C1), disp = +0x16
+        image[0x28..0x2a].copy_from_slice(&[0xeb, 0x16]);
+        // P+0x20 (0x30): jmp rel32 -> 0x70 (C2), disp = +0x3b
+        image[0x30..0x35].copy_from_slice(&[0xe9, 0x3b, 0, 0, 0]);
+        // C1+0x10 (0x50): jmp rel8 -> 0x70 (C2), disp = +0x1e
+        image[0x50..0x52].copy_from_slice(&[0xeb, 0x1e]);
+        // C1+0x18 (0x58): jmp rel32 -> 0x20 (P), disp = -0x3d
+        let disp_to_p = (-0x3di32).to_le_bytes();
+        image[0x58] = 0xe9;
+        image[0x59..0x5d].copy_from_slice(&disp_to_p);
+        // C2+0x10 (0x80): jmp rel8 -> 0xa0 (G, unrelated function), disp = +0x1e
+        image[0x80..0x82].copy_from_slice(&[0xeb, 0x1e]);
+        // C2+0x18 (0x88): jmp rel32 -> 0xa0 (G, unrelated function), disp = +0x13
+        image[0x88..0x8d].copy_from_slice(&[0xe9, 0x13, 0, 0, 0]);
+
+        let _table = RegisteredTable::install(&mut image, 0x300, &[rf_p, rf_c1, rf_c2, rf_g]);
+
+        for (label, rf, rip_rva, expect_tail_call) in [
+            ("P -> C1 (jmp rel8 sibling)", rf_p, 0x28u32, false),
+            ("P -> C2 (jmp rel32 2-hop sibling)", rf_p, 0x30, false),
+            ("C1 -> C2 (jmp rel8 sibling)", rf_c1, 0x50, false),
+            ("C1 -> P (jmp rel32 primary)", rf_c1, 0x58, false),
+            ("C2 -> G (jmp rel8 other fn)", rf_c2, 0x80, true),
+            ("C2 -> G (jmp rel32 other fn)", rf_c2, 0x88, true),
+        ] {
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + u64::from(rip_rva);
+            ctx.0.Rsp = sp0;
+            let out = assert_matches_oracle(label, &image, rf, ctx.0, stack.as_slice());
+            if expect_tail_call {
+                assert_eq!(out.Rsp, sp0 + 8, "{label}: should be recognized as tail call");
+            } else {
+                assert_ne!(out.Rsp, sp0 + 8, "{label}: sibling jump must not match epilog");
+            }
+        }
+    }
+
+    /// R4: Across `UNW_FLAG_CHAININFO` hops, `SAVE_NONVOL(_FAR)` and `SAVE_XMM128(_FAR)`
+    /// in chained parents resolve against the entry frame's establisher frame computed
+    /// once at hop 0, while `UWOP_SET_FPREG` in any hop still sets `Rsp` from that hop's
+    /// frame register minus offset (preserving N3).
+    #[test]
+    fn r4_chained_save_nonvol_and_xmm_use_entry_establisher_frame() {
+        const UNW_FLAG_CHAININFO: u8 = 4;
+        let mut stack = TestStack::new(64);
+        let sp0 = stack.base();
+
+        // Case A: hop 0 allocates 0x10 (mutating ctx.Rsp), then chains to hop 1 containing
+        // SAVE_NONVOL, SAVE_NONVOL_FAR, SAVE_XMM128, SAVE_XMM128_FAR, and ALLOC_SMALL 0x20.
+        {
+            let mut image = vec![0x90u8; 0x300];
+            let parent_codes = [
+                unwind_code(0x0c, 4, 3), // SAVE_NONVOL rbx, 0x20 (scaled 4)
+                4,
+                unwind_code(0x0a, 5, 6), // SAVE_NONVOL_FAR rsi, 0x28
+                0x28,
+                0,
+                unwind_code(0x08, 8, 6), // SAVE_XMM128 xmm6, 0x30 (scaled 3)
+                3,
+                unwind_code(0x06, 9, 7), // SAVE_XMM128_FAR xmm7, 0x40
+                0x40,
+                0,
+                unwind_code(0x04, 2, 3), // ALLOC_SMALL 0x20
+            ];
+            write_unwind_info(
+                &mut image,
+                0x140,
+                UnwindSpec { flags: 0, prolog_size: 0x0e, frame_reg: 0, frame_off_scaled: 0 },
+                &parent_codes,
+                None,
+            );
+            let parent_rf = rf_entry(0x10, 0x40, 0x140);
+            write_unwind_info(
+                &mut image,
+                0x100,
+                UnwindSpec { flags: UNW_FLAG_CHAININFO, prolog_size: 4, frame_reg: 0, frame_off_scaled: 0 },
+                &[unwind_code(4, 2, 1)], // ALLOC_SMALL 0x10
+                Some(parent_rf),
+            );
+            let child_rf = rf_entry(0x40, 0x80, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x50;
+            ctx.0.Rsp = sp0;
+            assert_matches_oracle(
+                "chained SAVE_NONVOL(_FAR) + SAVE_XMM128(_FAR) after hop0 ALLOC",
+                &image,
+                child_rf,
+                ctx.0,
+                stack.as_slice(),
+            );
+
+            // Bounds-check XMM save offset specifically against entry establisher (sp0 + 0x40..0x50)
+            // rather than mutated Rsp (sp0 + 0x10 + 0x40..0x60): truncate copy to 0x50 bytes.
+            // Return address is at sp0 + 0x30..0x38, XMM7 is at sp0 + 0x40..0x50 (in bounds),
+            // whereas mutated Rsp + 0x40 = sp0 + 0x50..0x60 would fail bounds check!
+            let mut bounded_ctx = Aligned16(ctx.0);
+            assert!(
+                unwind_entry_from_copy(
+                    image.as_ptr() as usize,
+                    image.len(),
+                    child_rf,
+                    &mut bounded_ctx.0,
+                    sp0 as usize,
+                    &stack.as_slice()[..0x50],
+                ),
+                "SAVE_XMM128_FAR at entry_rsp + 0x40 must succeed inside 0x50-byte copy"
+            );
+        }
+
+        // Case B: hop 0 (`frame_reg = 0`) pops `rbp`, chaining to hop 1 (`frame_reg = 5`,
+        // `frame_off = 0x10`) with `SAVE_NONVOL rbx, 0x20` and `UWOP_SET_FPREG` + `ALLOC 0x10`.
+        // `SAVE_NONVOL` must use hop 0's establisher (`sp0`), while `SET_FPREG` still sets
+        // `Rsp = restored_rbp - 0x10` (preserving N3).
+        {
+            let mut image = vec![0x90u8; 0x300];
+            let saved_rbp = sp0 + 0x60;
+            stack.as_mut_slice()[0..8].copy_from_slice(&saved_rbp.to_le_bytes());
+
+            let parent_codes = [
+                unwind_code(0x0a, 4, 3), // SAVE_NONVOL rbx, 0x20
+                4,
+                unwind_code(0x08, 3, 0), // SET_FPREG (rbp - 0x10)
+                unwind_code(0x04, 2, 1), // ALLOC_SMALL 0x10
+            ];
+            write_unwind_info(
+                &mut image,
+                0x140,
+                UnwindSpec { flags: 0, prolog_size: 0x0c, frame_reg: 5, frame_off_scaled: 1 },
+                &parent_codes,
+                None,
+            );
+            let parent_rf = rf_entry(0x10, 0x40, 0x140);
+            write_unwind_info(
+                &mut image,
+                0x100,
+                UnwindSpec { flags: UNW_FLAG_CHAININFO, prolog_size: 4, frame_reg: 0, frame_off_scaled: 0 },
+                &[unwind_code(2, 0, 5)], // PUSH_NONVOL rbp
+                Some(parent_rf),
+            );
+            let child_rf = rf_entry(0x40, 0x80, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x50;
+            ctx.0.Rsp = sp0;
+            ctx.0.Rbp = sp0 + 0x40;
+            assert_matches_oracle(
+                "chained hop0 PUSH rbp -> hop1 SAVE_NONVOL + SET_FPREG",
+                &image,
+                child_rf,
+                ctx.0,
+                stack.as_slice(),
+            );
+        }
+
+        // Case C: hop 0 (`frame_reg = 5`, `frame_off = 0x10`) allocates 0x10 and chains to
+        // hop 1 (`frame_reg = 5`, `frame_off = 0x10`) with `SAVE_NONVOL` + `SET_FPREG`.
+        {
+            let mut image = vec![0x90u8; 0x300];
+            let parent_codes = [
+                unwind_code(0x0a, 4, 3), // SAVE_NONVOL rbx, 0x20
+                4,
+                unwind_code(0x08, 3, 0), // SET_FPREG
+                unwind_code(0x04, 2, 3), // ALLOC_SMALL 0x20
+            ];
+            write_unwind_info(
+                &mut image,
+                0x140,
+                UnwindSpec { flags: 0, prolog_size: 0x0c, frame_reg: 5, frame_off_scaled: 1 },
+                &parent_codes,
+                None,
+            );
+            let parent_rf = rf_entry(0x10, 0x40, 0x140);
+            write_unwind_info(
+                &mut image,
+                0x100,
+                UnwindSpec { flags: UNW_FLAG_CHAININFO, prolog_size: 4, frame_reg: 5, frame_off_scaled: 1 },
+                &[unwind_code(4, 2, 1)], // ALLOC_SMALL 0x10
+                Some(parent_rf),
+            );
+            let child_rf = rf_entry(0x40, 0x80, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x50;
+            ctx.0.Rsp = sp0;
+            ctx.0.Rbp = sp0 + 0x50;
+            assert_matches_oracle(
+                "chained hop0 fpreg=rbp-0x10 -> hop1 SAVE_NONVOL + SET_FPREG",
+                &image,
+                child_rf,
+                ctx.0,
+                stack.as_slice(),
+            );
+        }
+    }
+
+    /// R5: Epilog pop loop accepts REX.W pops (`48 58..5f`, `49 58..5f`) and rejects
+    /// `mov rsp, frame_reg` to match `RtlVirtualUnwind`.
+    #[test]
+    fn r5_epilog_rex_w_pops_and_mov_rsp_match_rtl_virtual_unwind() {
+        let stack = TestStack::new(64);
+        let sp0 = stack.base();
+        let cases: &[(&str, u8, &[u8], bool)] = &[
+            ("rex.w pop rbx; ret", 0, &[0x48, 0x5b, 0xc3], true),
+            ("rex.wb pop r12; ret", 0, &[0x49, 0x5c, 0xc3], true),
+            ("rex.w pop rsi; rex.wb pop r13; ret", 0, &[0x48, 0x5e, 0x49, 0x5d, 0xc3], true),
+            ("rex pop rbx; ret", 0, &[0x40, 0x5b, 0xc3], true),
+            ("rex.b pop r12; ret", 0, &[0x41, 0x5c, 0xc3], true),
+            ("mov rsp, rbp; pop rbp; ret (not epilog)", 5, &[0x48, 0x89, 0xec, 0x5d, 0xc3], false),
+            ("mov rsp, r12; pop r12; ret (not epilog)", 12, &[0x4c, 0x89, 0xe4, 0x41, 0x5c, 0xc3], false),
+            ("lea rsp, [rbp+0]; pop rbp; ret (epilog)", 5, &[0x48, 0x8d, 0x65, 0x00, 0x5d, 0xc3], true),
+        ];
+
+        for &(label, frame_reg, bytes, expect_epilog) in cases {
+            let mut image = vec![0x90u8; 0x300];
+            image[0x40..0x40 + bytes.len()].copy_from_slice(bytes);
+            let codes: Vec<u16> = if frame_reg != 0 {
+                vec![unwind_code(8, 3, 0), unwind_code(4, 2, 7)] // SET_FPREG + ALLOC 0x40
+            } else {
+                vec![unwind_code(4, 2, 7)] // ALLOC 0x40
+            };
+            write_unwind_info(
+                &mut image,
+                0x100,
+                UnwindSpec {
+                    flags: 0,
+                    prolog_size: 8,
+                    frame_reg,
+                    frame_off_scaled: u8::from(frame_reg != 0),
+                },
+                &codes,
+                None,
+            );
+            let rf = rf_entry(0x10, 0x60, 0x100);
+            let mut ctx = Aligned16(unsafe { std::mem::zeroed() });
+            ctx.0.Rip = image.as_ptr() as u64 + 0x40;
+            ctx.0.Rsp = sp0;
+            ctx.0.Rbp = sp0 + 0x20;
+            ctx.0.R12 = sp0 + 0x20;
+            let out = assert_matches_oracle(label, &image, rf, ctx.0, stack.as_slice());
+            let prolog_rsp = if frame_reg != 0 { sp0 + 0x58 } else { sp0 + 0x48 };
+            if expect_epilog {
+                assert_ne!(out.Rsp, prolog_rsp, "{label}: expected epilog unwind");
+            } else {
+                assert_eq!(out.Rsp, prolog_rsp, "{label}: expected prolog unwind");
+            }
+        }
     }
 }
