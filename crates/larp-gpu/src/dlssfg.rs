@@ -620,10 +620,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (vectors_desc, vectors_key) = describe(vectors);
     let shape = [depth_key, vectors_key];
     let mut slot = held(&COPIES);
-    if let Some(ring) = slot.as_mut().filter(|r| r.made_for == shape) {
-        let idx = ring.next;
-        ring.next = (idx + 1) % INPUT_COPIES_RING;
-        return Some(ring.slots[idx].clone());
+    if let Some(ring) = slot.as_ref().filter(|r| r.made_for == shape) {
+        // The slot moves on only when the copy is recorded
+        // ([`advance_input_copies`]): a dispatch skipped for a retry keeps it.
+        return Some(ring.slots[ring.next].clone());
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -647,8 +647,21 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         ring = INPUT_COPIES_RING,
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(InputCopiesRing { slots, next: 1 % INPUT_COPIES_RING, made_for: shape });
+    *slot = Some(InputCopiesRing { slots, next: 0, made_for: shape });
     Some(first)
+}
+
+/// The next ring slot index after `next`.
+const fn next_copies_slot(next: usize) -> usize {
+    (next + 1) % INPUT_COPIES_RING
+}
+
+/// The copy into the slot [`input_copies`] gave is recorded: the next frame
+/// takes the next slot.
+fn advance_input_copies() {
+    if let Some(ring) = held(&COPIES).as_mut() {
+        ring.next = next_copies_slot(ring.next);
+    }
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -689,6 +702,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         }
         return;
     }
+    advance_input_copies();
     list.flush_barriers();
     list.mark_recorded();
     // SAFETY: an open host list; the title's two textures in the layouts
@@ -1943,7 +1957,7 @@ pub(crate) fn after_present() {
         let dropped = prev >= 2 && state.presented <= 1;
         let resumed = prev <= 1 && state.presented >= 2;
         if dropped || resumed {
-            let (ticked_total, fallback_total) = crate::reflex::diag_counts();
+            let (ticked_since_line, fallback_since_line) = crate::reflex::diag_counts();
             tracing::info!(
                 event = if dropped { "dropped_to_1" } else { "resumed_generating" },
                 prev_presented = prev,
@@ -1953,8 +1967,8 @@ pub(crate) fn after_present() {
                 interval_ms = format_args!("{frame_interval_ms:.1}"),
                 status = format_args!("{:#x}", state.status),
                 vram_warn = state.vram_warn,
-                reflex_ticked_total = ticked_total,
-                reflex_fallback_total = fallback_total,
+                reflex_ticked_since_reflex_line = ticked_since_line,
+                reflex_fallback_since_reflex_line = fallback_since_line,
                 "DLSS-FG diag: interpolation state transition"
             );
         }
@@ -2111,16 +2125,24 @@ impl PresentClock {
 
 static SL_PRESENT_CLOCK: Mutex<PresentClock> = Mutex::new(PresentClock::new());
 
+/// The soft re-arm (resources kept) is the one a play-test saw recover on its
+/// second try, so a hard release (resources dropped and made again, never yet
+/// measured on hardware) waits for the third try in a stuck stretch...
+const SL_HARD_RELEASE_FROM_TRY: u32 = 3;
+/// ...and happens at most this many times in a session.
+const SL_HARD_RELEASE_MAX: u32 = 3;
+
 struct DlssgWatchdog {
     stuck_presents: u32,
     stuck_since: Option<Instant>,
     rearms: u32,
     rearm_pending: Option<u32>,
+    hard_releases: u32,
 }
 
 impl DlssgWatchdog {
     const fn new() -> Self {
-        Self { stuck_presents: 0, stuck_since: None, rearms: 0, rearm_pending: None }
+        Self { stuck_presents: 0, stuck_since: None, rearms: 0, rearm_pending: None, hard_releases: 0 }
     }
 
     fn note_off(&mut self) {
@@ -2129,7 +2151,14 @@ impl DlssgWatchdog {
     }
 
     fn take_rearm_plan(&mut self) -> Option<RearmPlan> {
-        self.rearm_pending.take().map(|tries| RearmPlan { tries, hard_reset: tries >= 2 })
+        let plan = self.rearm_pending.take().map(|tries| RearmPlan {
+            tries,
+            hard_reset: tries >= SL_HARD_RELEASE_FROM_TRY && self.hard_releases < SL_HARD_RELEASE_MAX,
+        });
+        if plan.is_some_and(|p| p.hard_reset) {
+            self.hard_releases = self.hard_releases.saturating_add(1);
+        }
+        plan
     }
 
     fn cooldown_for(rearms: u32) -> Duration {
@@ -2585,23 +2614,28 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_escalates_to_hard_release_on_second_and_later_rearms() {
+    fn watchdog_escalates_to_hard_release_from_third_rearm_and_caps_it() {
         let mut w = DlssgWatchdog::new();
-        let t0 = Instant::now();
-        for i in 0..120 {
-            let _ = w.observe(t0 + Duration::from_millis(i * 55), 0, 1, 55.0, true);
+        let mut t = Instant::now();
+        let mut plans = Vec::new();
+        // Stay stuck (1 frame shown per present) through many cooldowns.
+        for _ in 0..4000 {
+            t += Duration::from_millis(55);
+            let _ = w.observe(t, 0, 1, 55.0, true);
+            if let Some(plan) = w.take_rearm_plan() {
+                plans.push(plan);
+            }
         }
-        // 1st re-arm: soft (retains resources to avoid stutter).
-        assert_eq!(w.take_rearm_plan(), Some(RearmPlan { tries: 1, hard_reset: false }));
-
-        // Still stuck after 1st re-arm: 2nd re-arm escalates to hard resource release.
-        let t1 = t0 + Duration::from_secs(8);
-        for i in 0..120 {
-            let _ = w.observe(t1 + Duration::from_millis(i * 55), 0, 1, 55.0, true);
-        }
-        let action = w.observe(t1 + Duration::from_secs(12), 0, 1, 55.0, true);
-        assert!(matches!(action, WatchdogAction::Rearm { tries: 2, .. }));
-        assert_eq!(w.take_rearm_plan(), Some(RearmPlan { tries: 2, hard_reset: true }));
+        assert!(plans.len() >= 6, "expected at least 6 re-arms, got {plans:?}");
+        // 1st and 2nd re-arms are soft (resources kept), as the play-test log
+        // saw recover on the 2nd.
+        assert_eq!(plans[0], RearmPlan { tries: 1, hard_reset: false });
+        assert_eq!(plans[1], RearmPlan { tries: 2, hard_reset: false });
+        // From the 3rd, a hard release, at most SL_HARD_RELEASE_MAX times.
+        assert_eq!(plans[2], RearmPlan { tries: 3, hard_reset: true });
+        let hard = plans.iter().filter(|p| p.hard_reset).count() as u32;
+        assert_eq!(hard, SL_HARD_RELEASE_MAX, "hard releases must be capped: {plans:?}");
+        assert!(!plans.last().unwrap().hard_reset);
     }
 
     #[test]

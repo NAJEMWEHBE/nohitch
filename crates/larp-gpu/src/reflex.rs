@@ -446,6 +446,19 @@ impl FrameSequencer {
         start
     }
 
+    /// An ID for a frame the render or submit thread starts with no tick
+    /// (`frame_posted`, `submit_begin`): its SubmitStart marker must not go
+    /// backwards past a tick already issued.
+    fn alloc_unticked(&mut self) -> u64 {
+        // A tick issued after the leftover block was carved sits above it:
+        // start a fresh block above that tick (the leftover stays for
+        // present-side fallbacks only while no tick has come since).
+        if self.next_tick != self.fallback_end.saturating_add(1) {
+            self.fallback_end = 0;
+        }
+        self.alloc_fallback()
+    }
+
     fn present(&mut self, candidate: Option<u64>) -> (u64, bool) {
         let (frame, matched) = match candidate {
             Some(c) if c > self.last_presented => (c, true),
@@ -588,7 +601,7 @@ pub fn frame_posted(token: u64) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (sequencer().alloc_fallback(), false) };
+    let frame = if built != 0 { (built, true) } else { (sequencer().alloc_unticked(), false) };
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -603,7 +616,7 @@ pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (sequencer().alloc_fallback(), false));
+        let frame = submitting.posted.pop_front().unwrap_or_else(|| (sequencer().alloc_unticked(), false));
         submitting.current = Some(frame);
         frame.0
     };
@@ -799,6 +812,25 @@ mod tests {
                 recovered_at.is_some_and(|s| s <= depth),
                 "depth={depth}: expected recovery within {depth} frames, got {recovered_at:?}"
             );
+        }
+    }
+
+    #[test]
+    fn unticked_submit_ids_never_go_below_a_tick_already_issued() {
+        let mut seq = FrameSequencer::new();
+        // An unticked present carves a fallback block and leaves part of it.
+        let _ = seq.alloc_tick();
+        let (_, matched) = seq.present(None);
+        assert!(!matched);
+        let mut last_submit = 0u64;
+        for _ in 0..40 {
+            // A tick is issued, then the render or submit thread starts a frame of its own.
+            let tick = seq.alloc_tick();
+            let unticked = seq.alloc_unticked();
+            assert!(unticked > tick, "unticked submit ID {unticked} went below tick {tick}");
+            assert!(unticked > last_submit, "unticked submit IDs went backwards: {last_submit} then {unticked}");
+            last_submit = unticked;
+            let _ = seq.present(Some(unticked));
         }
     }
 
