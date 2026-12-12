@@ -29,6 +29,12 @@ pub const SENSITIVITY_MAX: f32 = 1.0;
 /// Valid finite range for native mouse look `AimSensitivity` (radians per count).
 pub const AIM_SENSITIVITY_MIN: f32 = 0.00005;
 pub const AIM_SENSITIVITY_MAX: f32 = 0.05;
+/// Maximum valid percentage for `RumbleIntensity` (`0..=100`).
+pub const RUMBLE_INTENSITY_MAX: u8 = 100;
+/// Maximum valid percentage for `LeftDeadzone` and `RightDeadzone` (`0..=30`).
+pub const STICK_DEADZONE_MAX: u8 = 30;
+/// Maximum valid percentage for `TriggerDeadzone` (`0..=25`).
+pub const TRIGGER_DEADZONE_MAX: u8 = 25;
 
 /// Reads a `bindings.ini` file with a strict [`MAX_KEYMAP_BYTES`] size cap.
 pub fn read_keymap_bytes_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -604,6 +610,32 @@ impl Default for AimSettings {
     }
 }
 
+/// Controller tuning settings parsed from `bindings.ini`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadTuning {
+    pub rumble_intensity: u8,
+    pub left_deadzone: u8,
+    pub right_deadzone: u8,
+    pub trigger_deadzone: u8,
+    pub pad_invert_y: bool,
+    pub swap_sticks: bool,
+    pub swap_bumpers_triggers: bool,
+}
+
+impl Default for PadTuning {
+    fn default() -> Self {
+        Self {
+            rumble_intensity: 100,
+            left_deadzone: 0,
+            right_deadzone: 0,
+            trigger_deadzone: 0,
+            pad_invert_y: false,
+            swap_sticks: false,
+            swap_bumpers_triggers: false,
+        }
+    }
+}
+
 /// Parsed representation of `bindings.ini`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParsedKeymap {
@@ -616,6 +648,7 @@ pub struct ParsedKeymap {
     pub input_mode: InputMode,
     pub prompt_profile: PromptProfile,
     pub profile_indicator: bool,
+    pub pad: PadTuning,
 }
 
 impl Default for ParsedKeymap {
@@ -630,6 +663,7 @@ impl Default for ParsedKeymap {
             input_mode: InputMode::Auto,
             prompt_profile: PromptProfile::Auto,
             profile_indicator: true,
+            pad: PadTuning::default(),
         }
     }
 }
@@ -706,6 +740,14 @@ fn parse_flag(input: &str) -> Option<bool> {
         "0" | "off" | "false" | "no" => Some(false),
         _ => None,
     }
+}
+
+fn parse_u8_max(input: &str, max: u8) -> Option<u8> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u8>().ok().filter(|&v| v <= max)
 }
 
 /// Parses a single key token from `bindings.ini` into its virtual-key code.
@@ -813,6 +855,34 @@ pub fn parse_keymap(file: &str) -> Result<ParsedKeymap, ParseError> {
         }
         if out.eq_ignore_ascii_case("ProfileIndicator") {
             km.profile_indicator = parse_flag(val).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("RumbleIntensity") {
+            km.pad.rumble_intensity = parse_u8_max(val, RUMBLE_INTENSITY_MAX).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("LeftDeadzone") {
+            km.pad.left_deadzone = parse_u8_max(val, STICK_DEADZONE_MAX).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("RightDeadzone") {
+            km.pad.right_deadzone = parse_u8_max(val, STICK_DEADZONE_MAX).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("TriggerDeadzone") {
+            km.pad.trigger_deadzone = parse_u8_max(val, TRIGGER_DEADZONE_MAX).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("PadInvertY") {
+            km.pad.pad_invert_y = parse_flag(val).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("SwapSticks") {
+            km.pad.swap_sticks = parse_flag(val).ok_or_else(err)?;
+            continue;
+        }
+        if out.eq_ignore_ascii_case("SwapBumpersTriggers") {
+            km.pad.swap_bumpers_triggers = parse_flag(val).ok_or_else(err)?;
             continue;
         }
 
@@ -1887,5 +1957,93 @@ mod tests {
         )
         .expect_err("oversized bindings.ini (>64 KiB) must be refused");
         assert!(err.to_ascii_lowercase().contains("limit") || err.to_ascii_lowercase().contains("too large") || err.contains("65536"), "{err}");
+    }
+
+    #[test]
+    fn pad_tuning_defaults_when_absent_and_in_shipped_keymap() {
+        let absent = parse_keymap("A = Enter\n").unwrap();
+        assert_eq!(absent.pad, PadTuning::default());
+        assert_eq!(absent.pad.rumble_intensity, 100);
+        assert_eq!(absent.pad.left_deadzone, 0);
+        assert_eq!(absent.pad.right_deadzone, 0);
+        assert_eq!(absent.pad.trigger_deadzone, 0);
+        assert!(!absent.pad.pad_invert_y);
+        assert!(!absent.pad.swap_sticks);
+        assert!(!absent.pad.swap_bumpers_triggers);
+
+        let shipped = parse_keymap(SHIPPED).expect("shipped bindings.ini must parse");
+        assert_eq!(shipped.pad, PadTuning::default());
+    }
+
+    #[test]
+    fn pad_tuning_parses_case_insensitively_and_at_valid_bounds() {
+        let km = parse_keymap(
+            "rumbleintensity = 100 # max\n\
+             LEFTDEADZONE = 30\n\
+             RightDeadzone = 30\n\
+             triggerdeadzone = 25\n\
+             padinverty = ON\n\
+             SWAPSTICKS = true\n\
+             SwapBumpersTriggers = yes\n",
+        )
+        .unwrap();
+        assert_eq!(
+            km.pad,
+            PadTuning {
+                rumble_intensity: 100,
+                left_deadzone: 30,
+                right_deadzone: 30,
+                trigger_deadzone: 25,
+                pad_invert_y: true,
+                swap_sticks: true,
+                swap_bumpers_triggers: true,
+            }
+        );
+
+        let zeros = parse_keymap(
+            "RumbleIntensity = 0\n\
+             LeftDeadzone = 0\n\
+             RightDeadzone = 0\n\
+             TriggerDeadzone = 0\n\
+             PadInvertY = off\n\
+             SwapSticks = 0\n\
+             SwapBumpersTriggers = no\n",
+        )
+        .unwrap();
+        assert_eq!(
+            zeros.pad,
+            PadTuning {
+                rumble_intensity: 0,
+                left_deadzone: 0,
+                right_deadzone: 0,
+                trigger_deadzone: 0,
+                pad_invert_y: false,
+                swap_sticks: false,
+                swap_bumpers_triggers: false,
+            }
+        );
+    }
+
+    #[test]
+    fn pad_tuning_rejects_out_of_range_values_and_invalid_flags_with_line_number() {
+        let cases = [
+            ("A = Enter\nRumbleIntensity = 101\n", 2),
+            ("A = Enter\n# comment\nLeftDeadzone = 31\n", 3),
+            ("RightDeadzone = 31\n", 1),
+            ("A = Enter\nTriggerDeadzone = 26\n", 2),
+            ("A = Enter\nLeftDeadzone = -1\n", 2),
+            ("A = Enter\nRumbleIntensity = loud\n", 2),
+            ("A = Enter\nPadInvertY = maybe\n", 2),
+            ("A = Enter\nSwapSticks = 2\n", 2),
+            ("A = Enter\nSwapBumpersTriggers = \n", 2),
+        ];
+        for (input, expected_line) in cases {
+            let err = parse_keymap(input).unwrap_err();
+            assert_eq!(err.line, expected_line, "input: {input:?}");
+            assert!(
+                err.to_string().starts_with(&format!("line {expected_line}:")),
+                "unexpected error display: {err}"
+            );
+        }
     }
 }

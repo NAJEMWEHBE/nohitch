@@ -40,6 +40,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod padtune;
 mod script;
 mod sdl;
 mod stats;
@@ -636,6 +637,10 @@ pub struct Hub {
     /// HUD chord modifier VKs suppressed while a HUD chord was stripped and held
     /// until released so releasing F12/F11 before RShift never creates a spurious PC edge.
     suppressed_hud_mods: Mutex<[u8; 2]>,
+    /// Revision-keyed lock-free cache of controller tuning settings from `bindings.ini`.
+    pad_tuning: padtune::Cache,
+    #[cfg(test)]
+    test_store: Option<std::sync::Arc<mnk::KeymapStore>>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -657,6 +662,25 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
+        Self::new_inner(
+            source,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_test_store(
+        source: Box<dyn Source>,
+        store: std::sync::Arc<mnk::KeymapStore>,
+    ) -> &'static Hub {
+        Self::new_inner(source, Some(store))
+    }
+
+    fn new_inner(
+        source: Box<dyn Source>,
+        #[cfg(test)] test_store: Option<std::sync::Arc<mnk::KeymapStore>>,
+    ) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -676,6 +700,9 @@ impl Hub {
             report: Mutex::new(tracker::Report::new()),
             notice: Mutex::new(controls_overlay::ProfileNotice::new()),
             suppressed_hud_mods: Mutex::new([0, 0]),
+            pad_tuning: padtune::Cache::new(),
+            #[cfg(test)]
+            test_store,
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -685,6 +712,17 @@ impl Hub {
             }
             &*hub
         }
+    }
+
+    fn pad_tuning(&self) -> larp_keymap::PadTuning {
+        #[cfg(test)]
+        if let Some(store) = &self.test_store {
+            return self
+                .pad_tuning
+                .get(store.revision(), || store.parsed_snapshot().map(|km| km.pad));
+        }
+        self.pad_tuning
+            .get(mnk::keymap_revision(), || mnk::parsed_keymap().map(|km| km.pad))
     }
 
     /// A hub over the host's input, polled from now on.
@@ -820,6 +858,7 @@ impl Hub {
         }
         let pads = gate_pads(mode, pads);
         let (pad, keys) = held_at_menu(menu_input(merged(&pads), keys, f1_held));
+        let pad = padtune::apply(pad, &self.pad_tuning());
         let events = self.state().poll(&self.devices, mode, pad, keys);
         stats::polled();
         self.deliver(events);
@@ -1371,7 +1410,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    let rumble_pct = device.hub().pad_tuning().rumble_intensity;
+    let speed = |level: f32| {
+        padtune::scale_rumble((level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16, rumble_pct)
+    };
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
@@ -2084,5 +2126,308 @@ mod tests {
 
         larp_gpu::overlay::hide();
         controls_overlay::reset_quick_card_for_test();
+    }
+
+    #[test]
+    fn hub_poll_keeps_f10_navigation_raw_while_delivering_tuned_pad_and_scaled_rumble_to_title() {
+        use std::sync::{Arc, Mutex};
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::install_empty_menu_for_test();
+        controls_overlay::reset_quick_card_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!("nohitch-padtune-f10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("bindings.ini");
+        std::fs::write(
+            &ini_path,
+            "PadInvertY = on\n\
+             SwapSticks = on\n\
+             LeftDeadzone = 20\n\
+             RightDeadzone = 10\n\
+             RumbleIntensity = 50\n",
+        )
+        .unwrap();
+        let store = Arc::new(mnk::KeymapStore::new(ini_path));
+        assert_eq!(store.reload_now(), mnk::ReloadStatus::Loaded);
+
+        struct FakeSource {
+            pads: Arc<Mutex<[Option<(tracker::PadFamily, PadState)>; PADS]>>,
+            keys: Arc<Mutex<Vec<KeyState>>>,
+            rumbles: Arc<Mutex<Vec<(usize, u16, u16)>>>,
+        }
+        impl Source for FakeSource {
+            fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
+                self.pads.lock().unwrap()[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.keys.lock().unwrap().clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                let rumbles = Arc::clone(&self.rumbles);
+                Box::new(move |slot, low, high| {
+                    rumbles.lock().unwrap().push((slot, low, high));
+                })
+            }
+        }
+
+        let pads = Arc::new(Mutex::new([
+            Some((tracker::PadFamily::Xbox, PadState::default())),
+            None,
+            None,
+            None,
+        ]));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let rumbles = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new_with_test_store(
+            Box::new(FakeSource {
+                pads: Arc::clone(&pads),
+                keys: Arc::clone(&keys),
+                rumbles: Arc::clone(&rumbles),
+            }),
+            Arc::clone(&store),
+        );
+
+        let panel_str = || {
+            larp_gpu::overlay::middle_panel().map(|p| {
+                p.rows
+                    .iter()
+                    .flat_map(|r| r.spans.iter().map(|s| s.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+        let title_pad = || match hub.state().slots[PAD].history.back().map(|r| &r.value) {
+            Some(Value::Pad(p)) => *p,
+            _ => panic!("expected pad reading"),
+        };
+
+        // Open F10 menu and jump to Controls page (starts at item 1/N).
+        *keys.lock().unwrap() = vec![key(0x79)];
+        hub.poll();
+        *keys.lock().unwrap() = Vec::new();
+        hub.poll();
+        *keys.lock().unwrap() = vec![key(controls_overlay::VK_F1)];
+        hub.poll();
+        *keys.lock().unwrap() = Vec::new();
+        hub.poll();
+        let initial = panel_str().expect("F10 Controls panel open");
+        assert!(initial.contains("[Controls]") && initial.contains("1/"), "{initial}");
+
+        // Move DOWN with raw left stick down (-0.9) -> item 2/N.
+        pads.lock().unwrap()[0] = Some((
+            tracker::PadFamily::Xbox,
+            PadState { left_y: -0.9, ..Default::default() },
+        ));
+        hub.poll();
+        pads.lock().unwrap()[0] = Some((tracker::PadFamily::Xbox, PadState::default()));
+        hub.poll();
+        let after_down = panel_str().expect("F10 still open");
+        assert!(after_down.contains("2/"), "expected cursor at 2/, got: {after_down}");
+        assert_eq!(title_pad(), PadState::default(), "F10 must swallow pad input");
+
+        // Move UP with raw left stick UP (+0.9) even with PadInvertY=on and SwapSticks=on -> back to 1/N.
+        pads.lock().unwrap()[0] = Some((
+            tracker::PadFamily::Xbox,
+            PadState { left_y: 0.9, ..Default::default() },
+        ));
+        hub.poll();
+        pads.lock().unwrap()[0] = Some((tracker::PadFamily::Xbox, PadState::default()));
+        hub.poll();
+        let after_up = panel_str().expect("F10 still open");
+        assert!(
+            after_up.contains("1/"),
+            "raw stick-up must move F10 UP even when PadInvertY and SwapSticks are ON: {after_up}"
+        );
+
+        // Close F10 menu.
+        *keys.lock().unwrap() = vec![key(0x79)];
+        hub.poll();
+        *keys.lock().unwrap() = Vec::new();
+        hub.poll();
+        assert!(!mnk::MENU_OPEN.load(Ordering::Relaxed));
+
+        // Gameplay poll: tuned output MUST reach the title state.
+        // Raw left_y=0.8 (dz 20% -> 0.75) swaps to right_y, then PadInvertY negates -> -0.75.
+        // Raw right_y=0.6 (dz 10% -> 0.5/0.9) swaps to left_y -> +0.5555556.
+        pads.lock().unwrap()[0] = Some((
+            tracker::PadFamily::Xbox,
+            PadState {
+                left_y: 0.8,
+                right_y: 0.6,
+                ..Default::default()
+            },
+        ));
+        hub.poll();
+        let delivered = title_pad();
+        assert!(
+            (delivered.left_y - (0.5_f32 / 0.9_f32)).abs() < 1e-5,
+            "expected swapped+deadzoned left_y ~0.5556, got {}",
+            delivered.left_y
+        );
+        assert!(
+            (delivered.right_y - (-0.75_f32)).abs() < 1e-5,
+            "expected swapped+deadzoned+inverted right_y -0.75, got {}",
+            delivered.right_y
+        );
+
+        // Upstream set_rumble applies RumbleIntensity (50%) for all host slots.
+        let params = [1.0_f32, 0.5, 0.0, 0.0];
+        set_rumble(&hub.devices[PAD], &params);
+        hub.rumble();
+        let calls = rumbles.lock().unwrap().clone();
+        assert_eq!(calls.len(), PADS);
+        for &(slot, low, high) in &calls {
+            assert!(slot < PADS);
+            assert_eq!(low, 32768, "low motor must scale 65535 * 50% -> 32768");
+            assert_eq!(high, 16384, "high motor must scale 32767 * 50% -> 16384");
+        }
+
+        larp_gpu::overlay::hide();
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keymap_store_live_reload_updates_cached_pad_tuning_in_poll_and_rumble() {
+        use std::sync::{Arc, Mutex};
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::clear_menu_for_test();
+        controls_overlay::reset_quick_card_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        let dir = std::env::temp_dir().join(format!("nohitch-padtune-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("bindings.ini");
+        std::fs::write(
+            &ini_path,
+            "RumbleIntensity = 80\n\
+             PadInvertY = off\n\
+             SwapBumpersTriggers = off\n",
+        )
+        .unwrap();
+        let store = Arc::new(mnk::KeymapStore::new(ini_path.clone()));
+        assert_eq!(store.reload_now(), mnk::ReloadStatus::Loaded);
+        let rev1 = store.revision();
+        assert!(rev1 >= 1);
+
+        // Verify revision-keyed Cache skips fetch on steady-state revision hits.
+        let cache = padtune::Cache::new();
+        let mut fetches = 0usize;
+        let t1 = cache.get(rev1, || {
+            fetches += 1;
+            store.parsed_snapshot().map(|km| km.pad)
+        });
+        assert_eq!(t1.rumble_intensity, 80);
+        assert_eq!(fetches, 1);
+        let t1_cached = cache.get(rev1, || {
+            fetches += 1;
+            store.parsed_snapshot().map(|km| km.pad)
+        });
+        assert_eq!(t1_cached, t1);
+        assert_eq!(fetches, 1, "cache must not re-fetch when revision is unchanged");
+
+        struct FakeSource {
+            pads: Arc<Mutex<[Option<(tracker::PadFamily, PadState)>; PADS]>>,
+            rumbles: Arc<Mutex<Vec<(usize, u16, u16)>>>,
+        }
+        impl Source for FakeSource {
+            fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
+                self.pads.lock().unwrap()[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                Vec::new()
+            }
+            fn rumbler(&self) -> Rumbler {
+                let rumbles = Arc::clone(&self.rumbles);
+                Box::new(move |slot, low, high| {
+                    rumbles.lock().unwrap().push((slot, low, high));
+                })
+            }
+        }
+
+        let pads = Arc::new(Mutex::new([
+            Some((
+                tracker::PadFamily::Xbox,
+                PadState {
+                    buttons: LEFT_SHOULDER,
+                    right_y: 0.5,
+                    ..Default::default()
+                },
+            )),
+            None,
+            None,
+            None,
+        ]));
+        let rumbles = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new_with_test_store(
+            Box::new(FakeSource {
+                pads: Arc::clone(&pads),
+                rumbles: Arc::clone(&rumbles),
+            }),
+            Arc::clone(&store),
+        );
+
+        let title_pad = || match hub.state().slots[PAD].history.back().map(|r| &r.value) {
+            Some(Value::Pad(p)) => *p,
+            _ => panic!("expected pad reading"),
+        };
+
+        // Initial reload: not inverted, bumpers not swapped, rumble at 80%.
+        hub.poll();
+        let before = title_pad();
+        assert_eq!(before.right_y, 0.5);
+        assert_eq!(before.buttons, LEFT_SHOULDER);
+        assert_eq!(before.left_trigger, 0.0);
+
+        let params = [1.0_f32, 0.0, 0.0, 0.0];
+        set_rumble(&hub.devices[PAD], &params);
+        hub.rumble();
+        assert_eq!(rumbles.lock().unwrap()[0].1, padtune::scale_rumble(u16::MAX, 80));
+        rumbles.lock().unwrap().clear();
+
+        // Live-edit bindings.ini and reload KeymapStore.
+        std::fs::write(
+            &ini_path,
+            "RumbleIntensity = 25\n\
+             PadInvertY = on\n\
+             SwapBumpersTriggers = on\n",
+        )
+        .unwrap();
+        assert_eq!(store.reload_now(), mnk::ReloadStatus::Loaded);
+        let rev2 = store.revision();
+        assert!(rev2 > rev1);
+
+        // Cache immediately refreshes on new revision.
+        let t2 = cache.get(rev2, || {
+            fetches += 1;
+            store.parsed_snapshot().map(|km| km.pad)
+        });
+        assert_eq!(fetches, 2);
+        assert_eq!(t2.rumble_intensity, 25);
+        assert!(t2.pad_invert_y);
+        assert!(t2.swap_bumpers_triggers);
+
+        // Next poll & set_rumble on Hub immediately observe the reloaded PadTuning.
+        hub.poll();
+        let after = title_pad();
+        assert_eq!(after.right_y, -0.5);
+        assert_eq!(after.buttons, 0);
+        assert_eq!(after.left_trigger, 1.0);
+
+        set_rumble(&hub.devices[PAD], &params);
+        hub.rumble();
+        assert_eq!(rumbles.lock().unwrap()[0].1, padtune::scale_rumble(u16::MAX, 25));
+
+        larp_gpu::overlay::hide();
+        controls_overlay::reset_quick_card_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
