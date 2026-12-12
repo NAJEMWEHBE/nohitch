@@ -3,17 +3,16 @@
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
     // - The four mip-scan passes: the lanes with an odd x or y at the reads of the 2 x 2 reduction
-    //   (0x3d4-0x43c in the first, 0x338-0x398 in the other three; the addresses are made under the
-    //   same mask: v19 at 0x424 of the first still holds a gathered texel in the other lanes),
-    //   three of four lanes at the second reduction (0x510-0x550 / 0x464-0x4ac), and every
-    //   lane but thread 0 at 0x5dc / 0x534.
-    // - a temporal-resolve pass with frame statistics: the lanes without work (s6 at 0x520) at the
-    //   reads of the 8 x 8 cache (0x67c-0xb5c), and every lane but thread 0 at 0x1fc0.
-    // - a hair shadow-mask pass: the read at 0x7ad8, which the wave-wide branches keep
-    //   under EXEC as a guard.
-    // - an opaque tiling pass: in the class loop the read of LDS[0] at 0x49c by the lanes
-    //   that are not in it (their address register holds a gathered value's bits), and every
-    //   lane but thread 0 at the read at 0x758 behind it.
+    //   (the addresses are made under the same mask: in the other lanes the address register
+    //   still holds a gathered texel), three of four lanes at the second reduction, and every
+    //   lane but thread 0 at the final read.
+    // - a temporal-resolve pass with frame statistics: the lanes without work at the reads of
+    //   the 8 x 8 cache, and every lane but thread 0 at the final read.
+    // - a hair shadow-mask pass: the read of the tile's results, which the wave-wide branches
+    //   keep under EXEC as a guard.
+    // - an opaque tiling pass: in the class loop the read of LDS[0] by the lanes that are not
+    //   in it (their address register holds a gathered value's bits), and every lane but
+    //   thread 0 at the read behind it.
     0x3c196d81eca7ff15, // mip-scan pass 0
     0xacf14a70f37fb012, // mip-scan pass 1
     0xf79824724d8e2daf, // mip-scan pass 2
@@ -23,8 +22,7 @@
     0x2cc4c197ee29e291, // an opaque tiling pass
     // - a density shadow-map mip pass: three reductions through LDS, each under an EXEC that a
     //   `v_cmpx_eq_u32` on the lane's coordinate bits narrows in front of an `s_cbranch_execz`
-    //   the translation leaves out (0xf4 / 0xf8 with the reads 0x11c-0x188, 0x1e4 / 0x1e8 with
-    //   0x22c-0x254, 0x2cc / 0x2d0 with 0x318-0x348); the address registers are made under the
+    //   the translation leaves out, each followed by its reads; the address registers are made under the
     //   same mask, and a lane outside it holds a float's bits there: an NVIDIA card with its
     //   shader error reporting on stops the program at such a read ("Out-Of-Range Address").
     0x5b2ce592c3a5dd09, // a density shadow-map mip pass

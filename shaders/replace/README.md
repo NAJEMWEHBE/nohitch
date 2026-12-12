@@ -12,8 +12,12 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder: no translation or decompile of a title program,
-  no constant table copied out of its code, no listing of its instructions (CONTRIBUTING.md, "Clean-Room & Legal
-  Boundary").
+  no constant table copied out of its code, no listing of its instructions, no console instruction addresses
+  (CONTRIBUTING.md, "Clean-Room & Legal Boundary").
+- The clean-room rule: a replacement learns its binding interface **only** from the lines the host prints
+  (`shader replaced`, `shader replacement refused`, `shader does not translate`), and what it must do **only**
+  from a clean-room behaviour spec written by a separate team. Nobody writing a replacement opens, reads or
+  disassembles a translated or decompiled title shader (below, "Not from a translation").
 
 ## The one rule: you replace the code, not the interface
 
@@ -27,7 +31,7 @@ interface and nothing else. So:
 - A replacement cannot bind something the translation does not, with one addition: the host structures a ray
   query traces, which a declaration beside the replacement adds (below, "Ray tracing").
 - What the layer knows of the program's memory writes comes from the console code: write only where the
-  console program writes.
+  clean-room behaviour spec says the program writes.
 - No root signature in the HLSL (`[RootSignature(...)]`): a container with an `RTS0` part is refused.
 
 The interface is printed: the `shader replaced` line (and a `shader replacement refused` line) lists it, for
@@ -39,12 +43,10 @@ root CBVs b space1 []; raw SRVs t space1 [1]; structures t space1 []; raw UAVs u
 s0..s-1 space0
 ```
 
-To see it before writing anything, put the translator's own output for the program in a folder of its own under the
-replacement's name (it is saved by `LARP_SHADER_SAVE=<dir>` as `<hash>.<stage>.dxil`) and translate the
-program's console container offline
-with that folder named: `LARP_SHADER_REPLACE=<folder> larp translate <hash>.<stage>.cdxil
---pipelines --list`. The translated program's DXIL, disassembled, shows how it
-reads each binding.
+These printed lines are the only source for the interface. Copy the bindings from them, never from the
+program: do not open, read or disassemble the translator's output (`LARP_SHADER_SAVE` files included) or any
+decompile of the title's program to see how it reads a binding. What the program does with its bindings
+comes from the clean-room behaviour spec, not from the program.
 
 ## Bindings
 
@@ -156,13 +158,15 @@ samplers from the console's sampler words. One the translation uses for comparis
 ## Per stage
 
 - **Compute.** The host dispatches one group per console group, as many as the console asks (`SV_GroupID`
-  is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
-  (`[numthreads]` of the translated program) unless the program is written to do one console group's work
-  with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
-- **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
+  is the console's group, plus `Other(260)` in x where listed). Keep the console's group size (as the
+  clean-room behaviour spec gives it, never read from the translated program) unless the program is written
+  to do one console group's work with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs
+  a host that supports it.
+- **Vertex, pixel, mesh.** The signatures must match the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
-  translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,
-  its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
+  translator's). Take them from the clean-room behaviour spec and the printed lines, not from the program.
+  Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group, its vertex and
+  primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
 
 ## Ray tracing
@@ -180,9 +184,9 @@ the build): one line per structure view,
 ```
 
 `k` the register `t<248+k>`; the title's root parameter, a descriptor table, and the dword within it at which
-the view's descriptor begins (a multiple of 8); `positions`, optional, below ("The hit triangle's positions"). `#` begins a comment. The place is the translation's own: the
-console's `s_load_dwordx4` of the view, whose address words the translation reads as user-data dwords of kind
-`Other(257)` and `Other(258)` with that root parameter and dword. The layer then adds `t<248+k>` and a user-data
+the view's descriptor begins (a multiple of 8); `positions`, optional, below ("The hit triangle's positions"). `#` begins a comment. The place is the translation's own, read
+from the printed interface: the user-data dwords of kind `Other(257)` and `Other(258)` with that root
+parameter and dword (the view's address words). The layer then adds `t<248+k>` and a user-data
 dword of kind `Other(261)` + k (after the translation's last) to the interface, as a substituted walk's
 translation has them; the replacement uses
 
@@ -205,9 +209,10 @@ RayQuery<RAY_FLAG_NONE> q; q.TraceRayInline(scene, flags, mask, ray); ...
   Index only slots the title wrote with a structure view: any other slot holds another kind of view.
 - A candidate loop (the loop over a query's `Proceed()` that runs the title's code for a non-opaque candidate)
   stops where the console's walk at that site stops: it counts its passes and tests the count against the cap
-  the walk tests, with the walk's comparison (a dword the program loads from its constants, or a literal in
-  its code), ends the query with `Abort()` there, and gives the code after it the count and the cap flag the
-  walk leaves. Each file's header has its sites' caps and the console addresses of their compares.
+  the walk tests, with the comparison the clean-room behaviour spec describes (a cap from the program's
+  constants, or a fixed number), ends the query with `Abort()` there, and gives the code after it the count
+  and the cap flag the walk leaves. Each file's header names its sites' caps as that spec gives them, in
+  words; no console instruction addresses.
 
 ### The hit triangle's positions
 
@@ -255,8 +260,8 @@ strides                                        # t255, with the heap's buffer vi
 sampler 0 00000000 00c00000 18500000 00000000  # s0 from the console's four words (hex); `compare` after them
 ```
 
-The `.views` structure views follow, as for any replacement. Take the indices and samplers from the translation
-of the program changed so that it translates; the
+The `.views` structure views follow, as for any replacement. Take the indices and samplers only from the
+printed lines and the clean-room behaviour spec, never from a translation or decompile of the program; the
 `shader does not translate: its replacement's interface is made ...` line prints the interface made.
 A program with a spilled user-data table is refused.
 
@@ -264,11 +269,19 @@ A program with a spilled user-data table is refused.
 
 A translation is the title's program in another form, so no file here is one: not the translation turned into
 HLSL (dxil-spirv, SPIRV-Cross), not a decompile with some sites changed, not the console instructions one
-statement each, and no constant table the title's compiler appended to the code. A translation may be read on
-your own machine to learn the interface (above) and what the program does; the file here is then written by
-hand from that understanding, says so in its header, and holds none of the translation's text. Earlier
-replacements made from translations were taken out of the repository; their programs run as the translator
-gives them.
+statement each, and no constant table the title's compiler appended to the code.
+
+Nobody writing a replacement opens, reads or disassembles a translated or decompiled title shader, not even
+on their own machine. Two sources are allowed, and nothing else:
+
+- **The binding interface:** only the lines the host prints (`shader replaced`, `shader replacement refused`,
+  `shader does not translate`).
+- **What the program does:** only a clean-room behaviour spec written by a separate team, in words, with no
+  instruction listing, no console addresses and no constants copied from the title's code.
+
+The file here is written by hand from those two sources, says so in its header, and names no console
+instruction address. Earlier replacements made from translations were taken out of the repository; their
+programs run as the translator gives them.
 
 ## Compiling
 
