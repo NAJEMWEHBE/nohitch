@@ -646,7 +646,8 @@ export const es: TranslationDictionary = {
   'backend.warnUpscalerQualityInvalid': "La calidad del reescalador {quality} no tiene escala en el Runtime; no se envió LARP_UPSCALER_SCALE.",
   'backend.warnFrameGenNeedsUpscaler': "DLSS Frame Generation requiere DLSS o FSR activo; no se enviaron LARP_FRAME_GENERATION ni LARP_FRAME_GENERATOR.",
   'backend.warnUnknownPresentMode': "El Deck no reconoce el modo de presentación {mode}; no se envió nada para él.",
-  'backend.warnSubrenderWorkersInvalid': "Procesos de subrenderizado {value}: el Runtime acepta {built} (propio del título) o de {next} a {max}; no se envió LARP_SUBRENDER_WORKERS, así que el Runtime usará lo que permita el título.",
+  'backend.warnSubrenderWorkersInvalid':
+    "Procesos de subrenderizado {value}: el Runtime acepta {built} (propio del título, cómputo asíncrono activado) o de {next} a {max} (cómputo asíncrono desactivado); no se envió LARP_SUBRENDER_WORKERS, así que el Runtime usa por defecto el máximo de hilos de grabación con el cómputo asíncrono desactivado (define LARP_ASYNC_COMPUTE=1 para activar el cómputo asíncrono).",
   'backend.cacheClearPreview': "Modo vista previa: no se modificó ningún archivo local (la app de escritorio solo limpia la caché de shaders del Runtime).",
   'backend.cacheClearUnreadable': "La limpieza de la caché de shaders terminó, pero el Deck no pudo leer el resultado.",
   'backend.cacheClearEmpty': "La caché de shaders no tenía nada que limpiar ({cacheDir}). No se tocaron las partidas guardadas.",

@@ -2506,6 +2506,9 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
+        if list.is_compute() {
+            return;
+        }
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -2764,6 +2767,9 @@ impl State {
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
     fn targets_viewed(&mut self, list: &HostList) {
+        if list.is_compute() {
+            return;
+        }
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -2907,6 +2913,9 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        if list.is_compute() {
+            return;
+        }
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3085,6 +3094,9 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        if list.is_compute() {
+            return false;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -3262,6 +3274,83 @@ impl State {
         }
     }
 
+    /// Pure read-only pre-check for `COMPUTE` lists: returns `true` if any
+    /// texture view read by `p`'s compute stages requires a `DIRECT` command
+    /// list (`OwnUsePlan::NeedsDirect`), so `bind` and `execute_indirect` can
+    /// request promotion BEFORE mutating `HostList` (`deferred`, `named`,
+    /// `away`, scratch, clamp dispatches, or D3D12 command list state).
+    fn compute_bind_needs_direct(&self, list: &HostList, p: &HostPipeline) -> bool {
+        if !list.is_compute() {
+            return false;
+        }
+        let heap = match self.heaps[0] {
+            0 => return false,
+            h => crate::descriptor::heap(h as This),
+        };
+        let mut selected = Vec::new();
+        let mut entries = Vec::new();
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            if !plan.lists {
+                continue;
+            }
+            for table_plan in &plan.tables {
+                let slot = table_plan.slot;
+                let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    continue;
+                };
+                if heap.index(table).is_none() {
+                    continue;
+                }
+                let described = self.table_slots[1]
+                    .get(usize::from(slot))
+                    .filter(|s| s.table == table)
+                    .map_or(Described::None, |s| s.described);
+                if matches!(described, Described::None) {
+                    continue;
+                }
+                let picks: &[u32] =
+                    if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
+                        &table_plan.halves
+                    } else {
+                        selected.clear();
+                        selected.extend(table_plan.indexed.iter().map(|index| {
+                            let constant =
+                                self.user_value(true, index.constant_slot, RootType::Constants, index.constant_dword);
+                            index.byte_offset.wrapping_add(constant << index.shift) / 32
+                        }));
+                        selected.extend_from_slice(&table_plan.halves);
+                        selected.sort_unstable();
+                        selected.dedup();
+                        selected.retain(|&k| k < LIST_MOST);
+                        &selected[..]
+                    };
+                let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+                entries.clear();
+                let Some(_) = crate::tablefill::entries(described, &mut entries) else {
+                    continue;
+                };
+                let in_heap = entries_in(heap, table);
+                for &e in &entries {
+                    let k = e & crate::tablefill::INDEX;
+                    if k >= in_heap || !reads.has(k) {
+                        continue;
+                    }
+                    let kind = entry_kind(e);
+                    if !matches!(kind, ResourceType::Srv | ResourceType::Uav) {
+                        continue;
+                    }
+                    if let Some(view) = crate::descriptor::view(table + u64::from(k) * 32)
+                        && view_needs_direct(list, kind, &view)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn bind_key(&self, list: &HostList, pso: usize, root: usize, list_id: u64) -> BindKey {
         make_bind_key(&self.seen, self.heaps, list, pso, root, list_id)
     }
@@ -3276,6 +3365,13 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _ft = crate::frametime::enter_descriptors();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // On a COMPUTE list, decide NeedsDirect BEFORE mutating any deferred,
+        // named, or D3D12 command list state so an aborted COMPUTE list stays
+        // completely clean.
+        if compute && self.compute_bind_needs_direct(list, p) {
+            list.request_direct_retry();
+            return false;
+        }
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3418,6 +3514,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
+            if list.has_needs_direct_retry() {
+                return false;
+            }
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
@@ -4270,7 +4369,12 @@ impl State {
             return;
         }
         if !self.bind(list, p, true) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            if !list.has_needs_direct_retry() {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        if list.has_needs_direct_retry() {
             return;
         }
         let asked = [x, y, z];
@@ -4286,6 +4390,8 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        list.flush_barriers();
+        list.mark_recorded();
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -4377,6 +4483,7 @@ impl State {
         let before = if on == std::ptr::from_ref(list) as usize && of == target {
             slot
         } else {
+            list.flush_barriers();
             crate::capture::probe_cells(&list.list, texture)?
         };
         Some((crate::capture::last_op(), target, before))
@@ -4389,6 +4496,7 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
+        list.flush_barriers();
         let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
         crate::capture::cells_of_draw(op, target, before, after);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
@@ -5112,6 +5220,8 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
+                    list.flush_barriers();
+                    list.mark_recorded();
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
                     #[cfg(feature = "diagnostics")]
@@ -5377,6 +5487,9 @@ impl State {
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
+            if list.has_needs_direct_retry() {
+                return None;
+            }
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
@@ -6533,6 +6646,8 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
+            list.flush_barriers();
+            list.mark_recorded();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6704,6 +6819,8 @@ impl State {
             let recorded = self.record_before(list, false, || {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
+            list.flush_barriers();
+            list.mark_recorded();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -6794,6 +6911,12 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
+            return false;
+        }
+        // Decide NeedsDirect BEFORE args.refresh / bound_split mutate the
+        // COMPUTE list or record clamp dispatches.
+        if kind == DISPATCH && self.compute_bind_needs_direct(list, p) {
+            list.request_direct_retry();
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
@@ -6888,6 +7011,9 @@ impl State {
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
+        if list.has_needs_direct_retry() {
+            return false;
+        }
         if !ran {
             why("prepare failed");
             return false;
@@ -6919,6 +7045,8 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        list.flush_barriers();
+        list.mark_recorded();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7405,6 +7533,9 @@ fn readable(
             // the host (title memory does not have them).
             let alias = side.alias.map(|source| source as This);
             let aliased = alias.is_some_and(|source| crate::texture::alias(list, this, source));
+            if list.has_needs_direct_retry() {
+                return None;
+            }
             // Diagnostics: a use of a texture the title fills.
             #[cfg(feature = "diagnostics")]
             if !aliased
@@ -7422,8 +7553,9 @@ fn readable(
                 // reads the memory as it is.
                 let written_here = side.cast && CAST_USE.with_borrow_mut(|c| c.read(*resource));
                 if !written_here {
+                    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    list.uses(this, copy, SHADER_READ);
+                    list.uses(this, copy, if list.is_compute() { NON_PIXEL_SHADER_RESOURCE } else { SHADER_READ });
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -7484,6 +7616,27 @@ fn readable(
     #[cfg(feature = "diagnostics")]
     drawstat::add(found, 1);
     steady
+}
+
+/// Pure read-only check: whether reading or writing `view` as `kind` on a
+/// `COMPUTE` list requires promoting to `DIRECT` (`OwnUsePlan::NeedsDirect`).
+fn view_needs_direct(list: &HostList, kind: ResourceType, view: &View) -> bool {
+    if !list.is_compute() || crate::descriptor::stage::of_nothing(view) {
+        return false;
+    }
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_ref().unwrap_or(view);
+    match (view, kind) {
+        (View::Shader(resource, _), ResourceType::Srv) => {
+            const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+            crate::list::resource_use_needs_direct(list, *resource as This, NON_PIXEL_SHADER_RESOURCE)
+        }
+        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            const UNORDERED_ACCESS: u32 = 0x8;
+            crate::list::resource_use_needs_direct(list, *resource as This, UNORDERED_ACCESS)
+        }
+        _ => false,
+    }
 }
 
 /// A view in a few words (diagnostics builds).
@@ -7596,30 +7749,47 @@ impl CastUse {
     }
 }
 
-/// Fixed-function state, straight onto the host list.
+/// Fixed-function state, straight onto the host list (no-ops on `COMPUTE`
+/// lists, where graphics state commands make `Close()` fail with `E_INVALIDARG`;
+/// `State` retains the values for `State::replay` if promoted to `DIRECT`).
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
+    if list.is_compute() {
+        return;
+    }
+    // SAFETY: an open direct list.
     unsafe { list.list.OMSetBlendFactor(factor) };
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
+    // SAFETY: an open direct list.
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if list.is_compute() {
+        return;
+    }
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
@@ -7628,7 +7798,7 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // The list's `ID3D12GraphicsCommandList7` interface, kept with it, is also its
         // `ID3D12GraphicsCommandList1`: no `QueryInterface` (and its AddRef and Release)
         // at every call, which came at every draw that set the bounds.
-        // SAFETY: an open list on a device that supports depth bounds.
+        // SAFETY: an open direct list on a device that supports depth bounds.
         unsafe { list.list7.OMSetDepthBounds(min, max) };
     }
 }
@@ -7636,6 +7806,50 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphics_state_setters_are_safe_on_compute_list() {
+        let Some((_device, _alloc, list)) = HostList::test_compute_list() else {
+            return;
+        };
+        let mut state = State::default();
+        let vp = [D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 64.0,
+            Height: 64.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }];
+        let sc = [RECT { left: 0, top: 0, right: 64, bottom: 64 }];
+        let factor = [1.0f32, 0.5, 0.25, 1.0];
+
+        state.set_topology(&list, 4);
+        state.set_targets(&list, &[], 0);
+        state.targets_viewed(&list);
+        state.set_viewports(&list, &vp);
+        state.set_scissors(&list, &sc);
+        state.set_blend_factor(&list, Some(&factor));
+        state.set_stencil_ref(&list, 7);
+        state.set_depth_bounds(&list, 0.0, 1.0);
+        state.set_again(&list);
+        assert!(!state.prepare_for(&list, false, false));
+
+        // State must still be recorded for replay if promoted to DIRECT later.
+        assert!(state.topology_set);
+        assert_eq!(state.topology, 4);
+        assert_eq!(state.viewports.len(), 1);
+        assert_eq!(state.scissors.len(), 1);
+        assert_eq!(state.blend, Some(factor));
+        assert_eq!(state.stencil, Some(7));
+        assert_eq!(state.depth_bounds, Some([0.0, 1.0]));
+
+        // Closing the real D3D12 COMPUTE command list must succeed (no E_INVALIDARG
+        // from recording graphics-only commands onto a compute list).
+        // SAFETY: an open command list created for this test.
+        let closed = unsafe { list.list.Close() };
+        assert!(closed.is_ok(), "COMPUTE command list Close() failed after graphics state setters: {closed:?}");
+    }
 
     fn sample_key() -> BindKey {
         BindKey {

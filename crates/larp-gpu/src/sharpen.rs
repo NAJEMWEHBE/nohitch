@@ -440,7 +440,10 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.flush_barriers();
+    list.mark_recorded();
     let l = &list.list;
+    let compute = list.is_compute();
     // SAFETY: an open list; slots of our heap; the output, live, and our
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
@@ -449,9 +452,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
         host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
+        crate::barriers::record_textures_for(l, &[output_there, copy_there], compute);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        crate::barriers::record_textures_for(l, &[output_back, copy_back], compute);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);

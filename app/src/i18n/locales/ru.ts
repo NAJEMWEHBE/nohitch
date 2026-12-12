@@ -646,7 +646,8 @@ export const ru: TranslationDictionary = {
   'backend.warnUpscalerQualityInvalid': 'Для качества апскейлера {quality} в Runtime нет масштаба; LARP_UPSCALER_SCALE не передаётся.',
   'backend.warnFrameGenNeedsUpscaler': 'DLSS Frame Generation требует включённого апскейлинга DLSS или FSR; LARP_FRAME_GENERATION и LARP_FRAME_GENERATOR не передаются.',
   'backend.warnUnknownPresentMode': 'Режим вывода {mode} панели Deck неизвестен; для него ничего не передаётся.',
-  'backend.warnSubrenderWorkersInvalid': 'Потоки суб-рендера {value}: Runtime принимает {built} (как в самой игре) или от {next} до {max}; LARP_SUBRENDER_WORKERS не передаётся, поэтому Runtime использует столько, сколько позволяет сборка игры.',
+  'backend.warnSubrenderWorkersInvalid':
+    'Потоки суб-рендера {value}: Runtime принимает {built} (как в самой игре, асинхронные вычисления включены) или от {next} до {max} (асинхронные вычисления выключены); LARP_SUBRENDER_WORKERS не передаётся, поэтому по умолчанию Runtime использует максимум потоков записи без асинхронных вычислений (задайте LARP_ASYNC_COMPUTE=1, чтобы включить их).',
   'backend.cacheClearPreview': 'Режим предпросмотра — локальные файлы не менялись (настольное приложение очищает только кэш шейдеров Runtime).',
   'backend.cacheClearUnreadable': 'Очистка кэша шейдеров завершилась, но Deck не смог прочитать её результат.',
   'backend.cacheClearEmpty': 'В кэше шейдеров нечего очищать ({cacheDir}). Сохранения не тронуты.',

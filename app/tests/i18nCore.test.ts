@@ -187,7 +187,7 @@ describe('backend message translation', () => {
       'Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent.',
       'Commit reserve 99 GiB: the Runtime takes 1 to 16 GiB, held to 16.',
       'Commit reserve 2.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent.',
-      "Sub-render workers 2: the Runtime takes 5 (the title's own) or 6 to 8; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the title's build allows.",
+      "Sub-render workers 2: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off (set LARP_ASYNC_COMPUTE=1 to opt into async compute).",
       'Launching works only in the NoHitch Control Deck desktop app.',
       'Launching works only in the NoHitch Control Deck desktop app (this is the web preview).',
       'The shader cache had nothing to clear (X:\\cache\\shaders). Save data was not touched.',
@@ -221,6 +221,17 @@ describe('backend message translation', () => {
       }
       const ar = translateBackendMessage('ar', newWarning);
       expect(ar).toMatch(/[\u0600-\u06FF]/);
+    }
+
+    const subrenderWarning =
+      "Sub-render workers 2: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off (set LARP_ASYNC_COMPUTE=1 to opt into async compute).";
+    for (const meta of SUPPORTED_LOCALES) {
+      const localized = translateBackendMessage(meta.code, subrenderWarning);
+      expect(localized, `${meta.code} must mention LARP_ASYNC_COMPUTE=1`).toContain('LARP_ASYNC_COMPUTE=1');
+      expect(localized, `${meta.code} must mention LARP_SUBRENDER_WORKERS`).toContain('LARP_SUBRENDER_WORKERS');
+      if (meta.code !== 'en') {
+        expect(localized, `${meta.code} must be translated`).not.toBe(subrenderWarning);
+      }
     }
   });
 

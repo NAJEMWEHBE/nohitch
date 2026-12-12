@@ -912,6 +912,9 @@ fn texture(
     if depth_stencil && !c.depth {
         return refuse(copy, "depth textures are left out", at::KIND);
     }
+    if !compute_allows_copy(list.is_compute(), state, depth_stencil) {
+        return refuse(copy, "compute list cannot transition graphics layout", at::STATE);
+    }
     copy.boxed = crop_box(c, d.Width as u32, d.Height, compressed(copy.format), depth_stencil);
     let whole = copy.boxed == [0, 0, d.Width as u32, d.Height];
     let Some(host_device) = crate::host::host() else {
@@ -980,15 +983,17 @@ fn texture(
         bottom: copy.boxed[1] + copy.boxed[3],
         back: depth,
     };
+    list.flush_barriers();
     let l = &list.list;
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
     let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+    let compute = list.is_compute();
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {
         if let Some([read, _]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(read));
+            crate::barriers::record_textures_for(l, std::slice::from_ref(read), compute);
         }
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&into),
@@ -1003,7 +1008,7 @@ fn texture(
         let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
         l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
         if let Some([_, back]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(back));
+            crate::barriers::record_textures_for(l, std::slice::from_ref(back), compute);
         }
     }
     add(at::COPIES, 1);
@@ -1060,6 +1065,7 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
         crate::barriers::wait(list, crate::barriers::Wait::Dump);
         *waited = true;
     }
+    list.flush_barriers();
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
     unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
@@ -2122,9 +2128,36 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
+/// Whether a diagnostic pass-recorder texture copy using legacy state `state`
+/// can safely bracket its copy on a `COMPUTE` (`compute == true`) command list
+/// without dropping graphics-only layout transitions (`RENDER_TARGET` 0x4,
+/// `DEPTH_STENCIL_WRITE` 0x10).
+fn compute_allows_copy(compute: bool, state: u32, depth_stencil: bool) -> bool {
+    if !compute {
+        return true;
+    }
+    let _ = depth_stencil;
+    !matches!(state, 0x4 | 0x10)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Alloc, drop_frame, forget_cleared, forget_input, mib};
+    use super::{Alloc, compute_allows_copy, drop_frame, forget_cleared, forget_input, mib};
+
+    #[test]
+    fn passrec_refuses_graphics_layout_brackets_on_compute_list() {
+        const RENDER_TARGET: u32 = 0x4;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const SHADER_RESOURCE: u32 = 0x40;
+
+        assert!(!compute_allows_copy(true, RENDER_TARGET, false));
+        assert!(!compute_allows_copy(true, DEPTH_WRITE, true));
+        assert!(compute_allows_copy(true, UNORDERED_ACCESS, false));
+        assert!(compute_allows_copy(true, SHADER_RESOURCE, false));
+        assert!(compute_allows_copy(false, RENDER_TARGET, false));
+        assert!(compute_allows_copy(false, DEPTH_WRITE, true));
+    }
 
     #[test]
     fn an_asset_copied_in_a_dropped_frame_is_copied_again() {

@@ -64,7 +64,9 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+};
 
 /// The host queue of the title's graphics queue, of the layer's own sends,
 /// presents and synchronous submissions.
@@ -72,14 +74,60 @@ pub(crate) const GRAPHICS: usize = 0;
 /// The host queue of the title's compute queues.
 pub(crate) const COMPUTE: usize = 1;
 
-/// The type of host queue [`COMPUTE`]. A second direct queue takes the
-/// host lists as they are made (all direct) and every resource state the
-/// layer moves textures to. A compute queue (`D3D12_COMMAND_LIST_TYPE_COMPUTE`)
-/// would need the compute queues' host lists and their preludes made of
-/// that type, and no move to or from a state of the graphics stages
-/// (targets, depth, pixel-shader reads) on them. The waits between the
-/// queues are fence waits, which a compute queue takes as they are.
-pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+/// Parses `LARP_COMPUTE_QUEUE` (opt-in for a true `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// host queue): off by default, enabled only when set to `"1"`.
+pub(crate) fn parse_compute_queue_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Pure selection of the D3D12 command list type for host queue [`COMPUTE`]:
+/// `D3D12_COMMAND_LIST_TYPE_DIRECT` by default (matching `dev/fps` until
+/// explicitly opted in), or `D3D12_COMMAND_LIST_TYPE_COMPUTE` when
+/// `LARP_COMPUTE_QUEUE=1` is set and neither `LARP_ONE_QUEUE=1` nor
+/// `LARP_COMPUTE_DIRECT=1` forces direct.
+pub(crate) fn compute_list_type_for(
+    opt_in: bool,
+    one_queue: bool,
+    force_direct: bool,
+) -> D3D12_COMMAND_LIST_TYPE {
+    if opt_in && !one_queue && !force_direct {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    }
+}
+
+/// The type of host queue [`COMPUTE`] for this run.
+pub(crate) fn compute_list_type() -> D3D12_COMMAND_LIST_TYPE {
+    compute_list_type_for(compute_queue_opt_in(), one(), compute_direct())
+}
+
+/// Whether host queue [`COMPUTE`] is a real `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// queue (so compute lists, preludes, sync lists and compares use compute
+/// command lists and compute-safe barriers).
+pub(crate) fn compute_is_compute() -> bool {
+    compute_list_type() == D3D12_COMMAND_LIST_TYPE_COMPUTE
+}
+
+/// The allocator/list kind (`crate::allocators::DIRECT` or `COMPUTE`) for a
+/// title command list of D3D12 type `title_kind` (2 = compute).
+pub(crate) fn allocator_kind_for_title_list(title_kind: u32, compute_is_compute: bool) -> usize {
+    if title_kind == 2 && compute_is_compute {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
+
+/// The allocator/list kind (`crate::allocators::DIRECT` or `COMPUTE`) for
+/// auxiliary lists submitted on host queue `host_queue`.
+pub(crate) fn allocator_kind_for_host_queue(host_queue: usize, compute_is_compute: bool) -> usize {
+    if host_queue == COMPUTE && compute_is_compute {
+        crate::allocators::COMPUTE
+    } else {
+        crate::allocators::DIRECT
+    }
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -96,6 +144,34 @@ fn one() -> bool {
         let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
         if on {
             tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+        }
+        on
+    })
+}
+
+/// `LARP_COMPUTE_QUEUE=1`: opts into a real `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// host queue (off by default; title compute lists run on a `DIRECT` queue as
+/// on `dev/fps` unless opted in).
+fn compute_queue_opt_in() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_compute_queue_env(std::env::var("LARP_COMPUTE_QUEUE").ok().as_deref());
+        if on {
+            tracing::info!("host queues: true compute queue enabled (LARP_COMPUTE_QUEUE=1)");
+        }
+        on
+    })
+}
+
+/// `LARP_COMPUTE_DIRECT=1`: legacy rollback override that keeps host queue
+/// [`COMPUTE`] as `D3D12_COMMAND_LIST_TYPE_DIRECT` even if
+/// `LARP_COMPUTE_QUEUE=1` is also set (no-op when off by default).
+fn compute_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_COMPUTE_DIRECT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("host queues: compute host queue forced direct (LARP_COMPUTE_DIRECT=1)");
         }
         on
     })
@@ -449,4 +525,67 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    };
+
+    #[test]
+    fn compute_list_type_defaults_to_direct_and_honors_opt_in_and_overrides() {
+        // Default (no opt-in): DIRECT regardless of legacy rollback flags.
+        assert_eq!(compute_list_type_for(false, false, false), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(compute_list_type_for(false, true, false), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(compute_list_type_for(false, false, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(compute_list_type_for(false, true, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // Opt-in (`LARP_COMPUTE_QUEUE=1`): COMPUTE unless overridden by rollback flags.
+        assert_eq!(compute_list_type_for(true, false, false), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        assert_eq!(compute_list_type_for(true, true, false), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(compute_list_type_for(true, false, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+        assert_eq!(compute_list_type_for(true, true, true), D3D12_COMMAND_LIST_TYPE_DIRECT);
+
+        // Env parser: off by default, enabled only on "1".
+        assert!(!parse_compute_queue_env(None));
+        assert!(!parse_compute_queue_env(Some("")));
+        assert!(!parse_compute_queue_env(Some("0")));
+        assert!(parse_compute_queue_env(Some("1")));
+        assert!(parse_compute_queue_env(Some(" 1 ")));
+    }
+
+    #[test]
+    fn allocator_kind_routes_title_lists_and_host_queues() {
+        assert_eq!(allocator_kind_for_title_list(2, true), crate::allocators::COMPUTE);
+        assert_eq!(allocator_kind_for_title_list(2, false), crate::allocators::DIRECT);
+        assert_eq!(allocator_kind_for_title_list(0, true), crate::allocators::DIRECT);
+        assert_eq!(allocator_kind_for_title_list(0, false), crate::allocators::DIRECT);
+
+        assert_eq!(allocator_kind_for_host_queue(COMPUTE, true), crate::allocators::COMPUTE);
+        assert_eq!(allocator_kind_for_host_queue(COMPUTE, false), crate::allocators::DIRECT);
+        assert_eq!(allocator_kind_for_host_queue(GRAPHICS, true), crate::allocators::DIRECT);
+        assert_eq!(allocator_kind_for_host_queue(GRAPHICS, false), crate::allocators::DIRECT);
+    }
+
+    #[test]
+    fn default_path_never_creates_compute_type_title_lists() {
+        assert_eq!(
+            compute_list_type(),
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            "with no env var set, host queue COMPUTE must default to DIRECT (matching dev/fps)"
+        );
+        assert!(!compute_is_compute(), "true COMPUTE queue must be OFF by default");
+        assert_eq!(
+            allocator_kind_for_title_list(2, compute_is_compute()),
+            crate::allocators::DIRECT,
+            "default path must never create COMPUTE-type title lists"
+        );
+        assert_eq!(
+            allocator_kind_for_host_queue(COMPUTE, compute_is_compute()),
+            crate::allocators::DIRECT,
+            "default path must never create COMPUTE-type auxiliary lists"
+        );
+    }
 }

@@ -84,7 +84,7 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
   },
   {
     regex:
-      /^Sub-render workers (.+): the Runtime takes (\d+) \(the title's own\) or (\d+) to (\d+); LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the title's build allows\.$/,
+      /^Sub-render workers (.+): the Runtime takes (\d+) \(the title's own, async compute on\) or (\d+) to (\d+) \(async compute off\); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off \(set LARP_ASYNC_COMPUTE=1 to opt into async compute\)\.$/,
     format: (locale, m) =>
       translate(locale, 'backend.warnSubrenderWorkersInvalid', {
         value: m[1],

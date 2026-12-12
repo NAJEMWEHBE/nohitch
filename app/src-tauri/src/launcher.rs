@@ -111,7 +111,8 @@ pub struct LaunchSettings {
     /// (`LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR` dlss or fsr).
     #[serde(default)]
     pub present_mode: Option<String>,
-    /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 or 6 to 8.
+    /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 (async compute on)
+    /// or 6 to 8 (async compute off; default 8 when unset unless `LARP_ASYNC_COMPUTE=1`).
     #[serde(default)]
     pub subrender_workers: Option<f64>,
     /// Catalog DRED "Always On": `LARP_D3D12_DRED=1`; otherwise the variable is removed.
@@ -381,9 +382,10 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
         match whole(n).filter(|n| (BUILT_SUBRENDER_WORKERS..=MAX_SUBRENDER_WORKERS).contains(n)) {
             Some(n) => put(&mut set, "LARP_SUBRENDER_WORKERS", format!("{n}")),
             None => warnings.push(format!(
-                "Sub-render workers {n}: the Runtime takes {BUILT_SUBRENDER_WORKERS} (the title's own) or {} to \
-                 {MAX_SUBRENDER_WORKERS}; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the \
-                 title's build allows.",
+                "Sub-render workers {n}: the Runtime takes {BUILT_SUBRENDER_WORKERS} (the title's own, async compute \
+                 on) or {} to {MAX_SUBRENDER_WORKERS} (async compute off); LARP_SUBRENDER_WORKERS not sent, so the \
+                 Runtime defaults to maximum recording threads with async compute off (set LARP_ASYNC_COMPUTE=1 to \
+                 opt into async compute).",
                 BUILT_SUBRENDER_WORKERS + 1.0
             )),
         }
@@ -2029,6 +2031,23 @@ mod tests {
             let set = env(LaunchSettings { commit_reserve_gb: Some(gb), ..base() });
             assert!(has(&set, "LARP_COMMIT_RESERVE_GB", &format!("{gb}")), "{gb}");
         }
+    }
+
+    #[test]
+    fn subrender_workers_warning_documents_async_compute_trade_and_opt_in() {
+        let out = settings_env(&LaunchSettings {
+            telemetry: true,
+            subrender_workers: Some(4.0),
+            ..Default::default()
+        });
+        assert_eq!(
+            out.warnings,
+            vec![
+                "Sub-render workers 4: the Runtime takes 5 (the title's own, async compute on) or 6 to 8 (async compute off); \
+                 LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off \
+                 (set LARP_ASYNC_COMPUTE=1 to opt into async compute)."
+            ]
+        );
     }
 
     #[test]

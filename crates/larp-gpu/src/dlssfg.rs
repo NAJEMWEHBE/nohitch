@@ -637,8 +637,19 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
+    if crate::list::resource_use_needs_direct(list, d.depth, COPY_SOURCE)
+        || crate::list::resource_use_needs_direct(list, d.vectors, COPY_SOURCE)
+    {
+        list.request_direct_retry();
+        return;
+    }
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
+    if list.has_needs_direct_retry() {
+        return;
+    }
+    list.flush_barriers();
+    list.mark_recorded();
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their

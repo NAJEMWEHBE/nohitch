@@ -821,7 +821,7 @@ export const en = {
     'Commit reserve {value} is not a whole number; LARP_COMMIT_RESERVE_GB not sent.',
   'backend.warnUnknownPresentMode': 'Present mode {mode} is not one the Deck knows; nothing sent for it.',
   'backend.warnSubrenderWorkersInvalid':
-    "Sub-render workers {value}: the Runtime takes {built} (the title's own) or {next} to {max}; LARP_SUBRENDER_WORKERS not sent, so the Runtime uses as many as the title's build allows.",
+    "Sub-render workers {value}: the Runtime takes {built} (the title's own, async compute on) or {next} to {max} (async compute off); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off (set LARP_ASYNC_COMPUTE=1 to opt into async compute).",
   'backend.cacheClearPreview':
     'Preview mode — no local files were modified (the desktop app clears only the Runtime shader cache).',
   'backend.cacheClearUnreadable': 'The shader cache clear finished, but the Deck could not read its result.',

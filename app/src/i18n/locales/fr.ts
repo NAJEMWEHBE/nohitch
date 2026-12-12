@@ -646,7 +646,8 @@ export const fr: TranslationDictionary = {
   'backend.warnUpscalerQualityInvalid': "La qualité d'upscaler {quality} n'a pas d'échelle Runtime ; LARP_UPSCALER_SCALE non envoyé.",
   'backend.warnFrameGenNeedsUpscaler': "DLSS Frame Generation exige DLSS ou FSR actif ; LARP_FRAME_GENERATION et LARP_FRAME_GENERATOR non envoyés.",
   'backend.warnUnknownPresentMode': "Le mode de présentation {mode} est inconnu du Deck ; rien n'a été envoyé.",
-  'backend.warnSubrenderWorkersInvalid': "Workers de sous-rendu {value} : le Runtime accepte {built} (celui du titre) ou {next} à {max} ; LARP_SUBRENDER_WORKERS non envoyé, le Runtime utilise la limite du titre.",
+  'backend.warnSubrenderWorkersInvalid':
+    "Workers de sous-rendu {value} : le Runtime accepte {built} (celui du titre, calcul asynchrone activé) ou {next} à {max} (calcul asynchrone désactivé) ; LARP_SUBRENDER_WORKERS non envoyé, le Runtime utilise donc par défaut le nombre maximal de threads d'enregistrement avec le calcul asynchrone désactivé (définissez LARP_ASYNC_COMPUTE=1 pour l'activer).",
   'backend.cacheClearPreview': "Mode aperçu — aucun fichier local modifié (l'app bureau vide uniquement le cache shaders du Runtime).",
   'backend.cacheClearUnreadable': "Le vidage du cache shaders est terminé, mais le Deck n'a pas pu lire le résultat.",
   'backend.cacheClearEmpty': "Le cache shaders était déjà vide ({cacheDir}). Les sauvegardes n'ont pas été touchées.",

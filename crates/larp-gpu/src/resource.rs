@@ -1917,6 +1917,22 @@ impl HostTexture {
         self.rest
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_with_layout(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        layout: u32,
+    ) -> std::sync::Arc<HostTexture> {
+        std::sync::Arc::new(HostTexture::new(texture, layout))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_own(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        rest: u32,
+    ) -> std::sync::Arc<HostTexture> {
+        std::sync::Arc::new(HostTexture::own(texture, rest))
+    }
+
     /// The layout each of its subresources has after the lists submitted
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
