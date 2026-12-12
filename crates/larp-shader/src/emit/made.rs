@@ -136,6 +136,18 @@ pub(super) fn partial(name: &str) -> bool {
         .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
 }
 
+/// Whether `inst` preserves untouched bits of its destination VGPR(s) (16-bit/8-bit
+/// partial VALU writes or `d16` memory loads).
+pub(super) fn keeps_dst(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(_) => partial(name),
+        Fields::Image { d16, .. } => *d16 || name.contains("_d16"),
+        Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Ds { .. } => name.contains("_d16"),
+        _ => false,
+    }
+}
+
 /// The registers an instruction reads as operands ([`crate::ir::operand_reads`]) and, for
 /// one that adds into its destination (`v_fmac_f32` and the like), the destination: its old
 /// value is an operand there, which the lowering reads as one.
@@ -143,8 +155,10 @@ pub(super) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
     let mut regs = crate::ir::operand_reads(p, inst);
     let name = inst.name();
     let accumulates = name.contains("mac_") || name.starts_with("v_dot") && name.contains("c_");
-    if accumulates && let Fields::Valu(v) = &inst.fields && let Some(Operand::Vector { reg, .. }) = v.dst {
-        regs.push(Reg::V(reg));
+    if accumulates && let Fields::Valu(v) = &inst.fields && let Some(Operand::Vector { reg, dwords }) = v.dst {
+        for k in 0..dwords {
+            regs.push(Reg::V(reg + k));
+        }
     }
     regs
 }
