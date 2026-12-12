@@ -138,6 +138,9 @@ jobs:
       - name: Runtime workspace tests
         run: cargo test --workspace --locked
 
+      - name: Runtime diagnostics feature tests (larp-gpu)
+        run: cargo test -p larp-gpu --features diagnostics --locked
+
       - name: Control Deck clippy (deny warnings)
         run: cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
 

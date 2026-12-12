@@ -2,7 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
-    // CS_IrradianceCache_IntegrateIrradianceSH: the 64 lanes' SH terms are summed through LDS
+    // the irradiance-probe SH integration: the 64 lanes' SH terms are summed through LDS
     // without a barrier. Every lane writes its terms at 0x1114-0x1144 to four arrays indexed by the
     // lane (byte offsets 8n, 0x200 + 16n, 0x600 + 16n, 0xa00 + 16n: v47, v55, v9, v11). Then five
     // rounds, each one block entered by the lanes below K (`v_cmpx_gt_u32 vcc, K, v0` and

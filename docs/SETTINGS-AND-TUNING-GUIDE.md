@@ -29,7 +29,7 @@ The Runtime's upscaler setting offers `off`, `dlss` and `fsr`. FSR frame generat
 **RTX 20 and 30:** DLSS upscaling and Reflex are available; DLSS Frame Gen requires RTX 40 or newer. FSR frame generation works.
 
 **One host window for everyone.** Every vendor keeps host-visible descriptors in the
-same range, `[606783, 1000000)` (with `606782` as the title null slot), so the 85
+same range, `[606783, 1000000)` (with `606782` as the title null slot), so the 7
 replacement shaders use the same slot numbers on every vendor. On AMD and Intel this
 passes static checks; it is untested on that hardware.
 

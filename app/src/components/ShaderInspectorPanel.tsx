@@ -36,6 +36,19 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
     });
   }, [inventory.items, filter, query]);
 
+  const verifiedCount = useMemo(
+    () => inventory.items.filter((i) => i.precisionGuardStatus === 'verified').length,
+    [inventory.items]
+  );
+  const guardedCount = useMemo(
+    () => inventory.items.filter((i) => i.precisionGuardStatus === 'guarded').length,
+    [inventory.items]
+  );
+  const standardCount = useMemo(
+    () => inventory.items.filter((i) => i.precisionGuardStatus === 'standard').length,
+    [inventory.items]
+  );
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
       <div className="kd-hero-strip">
@@ -46,7 +59,12 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
             <span className="kd-hero-unit">HLSL</span>
           </div>
           <span className="kd-metric-foot">
-            {t('shaders.heroSourceBase', { sourceBase: inventory.sourceBase })}
+            {t('shaders.heroBreakdown', {
+              verified: verifiedCount,
+              guarded: guardedCount,
+              standard: standardCount,
+            })}{' '}
+            · {t('shaders.heroSourceBase', { sourceBase: inventory.sourceBase })}
           </span>
         </div>
         <div className="kd-hero-cell">

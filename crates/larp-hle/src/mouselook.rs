@@ -708,7 +708,7 @@ unsafe fn widget_visible(w: u64) -> bool {
     if !ptr_ok(w) {
         return false;
     }
-    // SAFETY: an `fwuiWidget`; as `0x14530e200` reads its visibility.
+    // SAFETY: a UI widget; as `0x14530e200` reads its visibility.
     unsafe {
         ptr_ok((w as *const u64).read_unaligned())
             && ((w + 0x148) as *const u32).read_unaligned() & 0x400 == 0

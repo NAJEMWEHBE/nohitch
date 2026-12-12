@@ -492,8 +492,8 @@ extern "system" fn tiling(
         _ => 0,
     };
     let block = l.desc.block;
-    // SAFETY: each output is null or room for its value; `out` has room
-    // for `*count` entries.
+    // SAFETY: each output is null or room for its value; `out` is null or
+    // has room for `*count` entries.
     unsafe {
         if let Some(t) = tiles.as_mut() {
             *t = (l.size / TILE) as u32;
@@ -530,7 +530,10 @@ extern "system" fn tiling(
                         start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
                     }
                 };
-                out.add(i as usize).write(entry);
+                // A count-only query passes no array.
+                if !out.is_null() {
+                    out.add(i as usize).write(entry);
+                }
             }
             *n = wanted;
         }
@@ -605,5 +608,38 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_only_tiling_query_writes_no_entries() {
+        // A 64 KiB render-target layout, R8G8B8A8, with its mips.
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 1024,
+            height: 1024,
+            depth_or_array: 1,
+            mips: 4,
+            format: 28,
+            samples: 1,
+            quality: 0,
+            layout: 0,
+            flags: ALLOW_RENDER_TARGET,
+        };
+        let mut computer: This = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut computer), S_OK);
+        use std::ptr::null_mut;
+        // How many tilings there are, without room for any.
+        let mut count = 16u32;
+        let hr = tiling(computer, null_mut(), null_mut(), null_mut(), &mut count, 0, null_mut());
+        assert_eq!(hr, S_OK);
+        assert!(count > 0, "the layout has standard mips");
+        // SAFETY: made by `XGCreateTextureComputer` above.
+        drop(unsafe { Box::from_raw(computer) });
     }
 }
