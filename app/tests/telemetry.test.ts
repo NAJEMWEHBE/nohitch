@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import shaderInventory from '../src/data/shaderInventory.json';
+// Made by tools/shader-audit.mjs from tests/fixtures/synthetic-shader-replace (a shader written
+// for the tests, no title code); tools/shader-audit.test.mjs keeps it equal to a fresh audit.
+import syntheticInventory from './fixtures/syntheticShaderInventory.json';
 import hostProbeFixture from './fixtures/ipc/HostProbeReport.json';
 import type { HostProbeReport } from '../src/services/tauriBridge';
 import {
@@ -10,6 +13,7 @@ import {
   computePercentileLowFps,
   describeDxgiCode,
   getHardwareGroupLabel,
+  type ShaderInventory,
 } from '../src/contracts/telemetry';
 import {
   createInitialTelemetryState,
@@ -238,13 +242,47 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(check.verdict).toBe('READY');
   });
 
-  it('verifies real pure-base shader inventory has 7 shaders, 0 Precision Guard faults, and intact precise qualifiers', () => {
-    expect(shaderInventory.totalShaders).toBe(7);
+  it('the bundled shader inventory is empty: no replacement shaders ship', () => {
+    expect(shaderInventory.totalShaders).toBe(0);
+    expect(shaderInventory.items).toEqual([]);
+    expect(shaderInventory.byStage).toEqual({});
     expect(shaderInventory.precisionFaults).toBe(0);
-    expect(shaderInventory.totalPreciseQualifiers).toBeGreaterThan(640);
-    const smoke = shaderInventory.items.find((i) => i.hash === 'e4a9f58e3acfcf7b');
+    expect(shaderInventory.totalPreciseQualifiers).toBe(0);
+    expect(shaderInventory.ok).toBe(true);
+    const check = evaluatePreflightChecks(
+      shaderInventory.totalShaders,
+      shaderInventory.precisionFaults,
+      STOCK_PROFILES[1],
+      'nvidia-rtx',
+      false,
+      HEALTHY_HOST
+    ).checks.find((c) => c.id === 'shader-precision')!;
+    expect(check.status).toBe('pass');
+  });
+
+  it('smoke: an inventory the audit tool makes of a synthetic replacement reads by hash, with its precise qualifiers', () => {
+    // Stands in for the old check on a shipped replacement: the same tool, the same fields,
+    // on a shader written for the tests (no title code).
+    const synthetic: ShaderInventory = syntheticInventory as ShaderInventory;
+    expect(synthetic.totalShaders).toBe(1);
+    expect(synthetic.byStage).toEqual({ compute: 1 });
+    expect(synthetic.precisionFaults).toBe(0);
+    expect(synthetic.totalPreciseQualifiers).toBe(3);
+    const smoke = synthetic.items.find((i) => i.hash === 'f00000000000c0de');
     expect(smoke).toBeDefined();
-    expect(smoke?.preciseCount).toBeGreaterThan(300);
+    expect(smoke?.preciseCount).toBe(3);
+    expect(smoke?.precisionGuardStatus).toBe('guarded');
+    const check = evaluatePreflightChecks(
+      synthetic.totalShaders,
+      synthetic.precisionFaults,
+      STOCK_PROFILES[1],
+      'nvidia-rtx',
+      false,
+      HEALTHY_HOST,
+      { shaderBreakdown: { verified: 0, guarded: 1, standard: 0 } }
+    ).checks.find((c) => c.id === 'shader-precision')!;
+    expect(check.status).toBe('pass');
+    expect(check.detail).toContain('Bundled shader manifest (1 shaders: 0 RGB9E5-verified, 1 guarded, 0 standard)');
   });
 });
 

@@ -9,6 +9,8 @@ import { auditShadersDir } from './shader-audit.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_SHADERS = path.resolve(__dirname, '..', 'shaders', 'replace');
 const INVENTORY_JSON = path.resolve(__dirname, '..', 'app', 'src', 'data', 'shaderInventory.json');
+const SYNTHETIC_SHADERS = path.resolve(__dirname, '..', 'app', 'tests', 'fixtures', 'synthetic-shader-replace');
+const SYNTHETIC_INVENTORY_JSON = path.resolve(__dirname, '..', 'app', 'tests', 'fixtures', 'syntheticShaderInventory.json');
 
 function withoutGeneratedAt(report) {
   const { generatedAt: _ignored, ...rest } = report;
@@ -42,18 +44,50 @@ function auditOne(name, text) {
   }
 }
 
-test('passes on the real shaders/replace inventory', () => {
+test('passes on the real shaders/replace inventory, which ships no replacement shaders', () => {
+  // The 7 hand-written replacements were removed (written from the console program's
+  // disassembly); the folder stays, with its README, for future clean hand-written ones.
+  assert.ok(fs.statSync(path.join(REAL_SHADERS, 'README.md')).isFile(), 'shaders/replace/README.md stays');
   const report = auditShadersDir(REAL_SHADERS);
   assert.equal(report.ok, true);
-  assert.equal(report.totalShaders, 7);
+  assert.equal(report.totalShaders, 0);
+  assert.deepEqual(report.items, []);
+  assert.deepEqual(report.byStage, {});
   assert.equal(report.precisionFaults, 0);
   assert.equal(report.rootSigViolations, 0);
   assert.equal(report.orphanCompanions.length, 0);
-  assert.ok(report.totalPreciseQualifiers > 640);
+  assert.equal(report.totalPreciseQualifiers, 0);
+  assert.equal(report.hardcodedNvHeapCount, 0);
   assert.equal(
     report.hardcodedNvNullCount,
     0,
-    'all 7 shaders use unified NOHITCH_NULL_SLOT macro (zero hardcoded 999999u)'
+    'no shipped shader writes the null slot in (zero hardcoded 999999u)'
+  );
+});
+
+test('an empty replacement folder audits as ok with zero shaders', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-shader-audit-empty-'));
+  try {
+    const report = auditShadersDir(tmp);
+    assert.equal(report.ok, true);
+    assert.equal(report.totalShaders, 0);
+    assert.equal(report.precisionFaults, 0);
+    assert.deepEqual(report.items, []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('committed app/tests/fixtures/syntheticShaderInventory.json matches a fresh audit of the synthetic shader folder', () => {
+  // The Control Deck's tests read this fixture in place of a shipped inventory.
+  const committed = JSON.parse(fs.readFileSync(SYNTHETIC_INVENTORY_JSON, 'utf8'));
+  const live = auditShadersDir(SYNTHETIC_SHADERS);
+  assert.equal(live.totalShaders, 1);
+  assert.equal(live.ok, true);
+  assert.deepEqual(
+    withoutGeneratedAt(committed),
+    withoutGeneratedAt(live),
+    'app/tests/fixtures/syntheticShaderInventory.json is stale — regenerate with: node tools/shader-audit.mjs --dir app/tests/fixtures/synthetic-shader-replace --out app/tests/fixtures/syntheticShaderInventory.json'
   );
 });
 
@@ -276,10 +310,10 @@ test('RGB9E5: declaration lookup respects block scope boundaries', () => {
   assert.equal(expiredInner.items[0].precisionGuardStatus, 'fault');
 });
 
-test('the real 7-shader inventory has zero precision faults under the statement-based check', () => {
+test('the real (empty) inventory has zero precision faults under the statement-based check', () => {
   const report = auditShadersDir(REAL_SHADERS);
-  assert.equal(report.totalShaders, 7);
+  assert.equal(report.totalShaders, 0);
   assert.equal(report.items.filter((i) => i.hasRgb9e5).length, 0);
-  assert.equal(report.items.filter((i) => i.precisionGuardStatus === 'guarded').length, 6);
+  assert.equal(report.items.filter((i) => i.precisionGuardStatus === 'guarded').length, 0);
   assert.equal(report.precisionFaults, 0);
 });

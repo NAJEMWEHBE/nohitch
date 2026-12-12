@@ -233,9 +233,16 @@ test('8. Shader replacement folder verification: missing, empty, zero-byte, and 
 
     const emptyDir = path.join(tmpBase, 'empty-dir');
     fs.mkdirSync(emptyDir);
+    // An empty folder is how NoHitch ships today (no replacement shaders): it passes and says so.
     const emptyReport = evaluatePreflight(makeHealthyFixture({ shadersDir: emptyDir }));
-    assert.equal(emptyReport.verdict, 'BLOCKED');
-    assert.equal(getCheck(emptyReport, 'shader_replacements').status, 'BLOCKED');
+    assert.equal(emptyReport.verdict, 'READY');
+    assert.equal(emptyReport.exitCode, 0);
+    const emptyCheck = getCheck(emptyReport, 'shader_replacements');
+    assert.equal(emptyCheck.status, 'PASS');
+    assert.match(emptyCheck.detail, /no replacement shaders/i);
+    assert.match(emptyCheck.detail, /every program runs as translated/i);
+    assert.equal(emptyCheck.metrics.validDxilCount, 0);
+    assert.equal(emptyCheck.metrics.validHlslCount, 0);
 
     const zeroByteDir = path.join(tmpBase, 'zero-byte-dir');
     fs.mkdirSync(zeroByteDir);

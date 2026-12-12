@@ -286,3 +286,89 @@ test('the ZIP and its SHA256SUMS.txt are right when the folders are given by sho
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('with zero replacement shaders the ZIP still ships an empty shader-replace folder', { skip: !IS_WINDOWS }, () => {
+  // No replacement shaders ship today, and the Runtime refuses to start without its
+  // shader-replace folder: the package must carry that folder, empty, and stay reproducible.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-pkg-zero-shaders-'));
+  try {
+    const repo = path.join(dir, 'repo');
+    const shaders = path.join(repo, 'target', 'shader-replace');
+    const d3d12ma = path.join(repo, 'crates', 'larp-gpu', 'd3d12ma');
+    fs.mkdirSync(shaders, { recursive: true });
+    fs.mkdirSync(d3d12ma, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'deck.exe'), 'MZ_CLEAN_DECK', 'ascii');
+    fs.writeFileSync(path.join(repo, 'runtime.exe'), 'MZ_CLEAN_RUNTIME', 'ascii');
+    fs.copyFileSync(path.resolve(__dirname, '..', 'LICENSE'), path.join(repo, 'LICENSE'));
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Clean Test README\n', 'utf8');
+    for (const name of ['LICENSE.txt', 'NOTICES.txt']) {
+      fs.copyFileSync(path.resolve(__dirname, '..', 'crates', 'larp-gpu', 'd3d12ma', name), path.join(d3d12ma, name));
+    }
+
+    const runPkg = (out) =>
+      spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_PATH,
+          '-Version', '0.2.0',
+          '-RepoRoot', repo,
+          '-OutputDir', out,
+          '-ControlDeckExe', path.join(repo, 'deck.exe'),
+          '-RuntimeExe', path.join(repo, 'runtime.exe'),
+          '-ShaderReplaceDir', shaders,
+        ],
+        { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
+      );
+
+    const first = runPkg(path.join(dir, 'out-1'));
+    assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`);
+    assert.match(first.stdout, /0 shader file\(s\)/);
+    const second = runPkg(path.join(dir, 'out-2'));
+    assert.equal(second.status, 0, `${second.stdout}\n${second.stderr}`);
+
+    const zip = path.join(dir, 'out-1', 'NoHitch-0.2.0-win64.zip');
+    const zip2 = path.join(dir, 'out-2', 'NoHitch-0.2.0-win64.zip');
+    assert.ok(fs.readFileSync(zip).equals(fs.readFileSync(zip2)), 'two packagings with zero shaders differ');
+
+    const root = 'NoHitch-0.2.0-win64/';
+    const report = JSON.parse(
+      ps51(dir, 'inspect.ps1', [
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        `$z = [System.IO.Compression.ZipFile]::OpenRead(${psQuote(zip)})`,
+        'try {',
+        '  $entries = @($z.Entries | ForEach-Object { $_.FullName })',
+        '  $sums = $null',
+        '  $e = $z.GetEntry("NoHitch-0.2.0-win64/SHA256SUMS.txt")',
+        '  if ($e) { $sr = New-Object System.IO.StreamReader($e.Open()); try { $sums = $sr.ReadToEnd() } finally { $sr.Dispose() } }',
+        '  [pscustomobject]@{ entries = $entries; sums = $sums } | ConvertTo-Json -Compress',
+        '} finally { $z.Dispose() }',
+      ])
+    );
+    const files = [
+      'LICENSE',
+      'NoHitch-Control-Deck.exe',
+      'README.md',
+      'SHA256SUMS.txt',
+      'nohitch-runtime.exe',
+      'shader-replace/',
+      'third-party/D3D12MemoryAllocator/LICENSE.txt',
+      'third-party/D3D12MemoryAllocator/NOTICES.txt',
+    ];
+    assert.deepEqual([...report.entries].sort(), files.map((f) => root + f).sort());
+    // SHA256SUMS.txt lists files only: the empty folder has no line.
+    const listed = report.sums
+      .trim()
+      .split('\n')
+      .map((l) => l.replace(/^[0-9a-f]{64} {2}/, ''));
+    assert.deepEqual(listed.sort(), files.filter((f) => f !== 'SHA256SUMS.txt' && !f.endsWith('/')).sort());
+
+    // Unzipped the way a user would, the folder is there and empty.
+    const unzipped = path.join(dir, 'unzipped');
+    ps51(dir, 'expand.ps1', [`Expand-Archive -LiteralPath ${psQuote(zip)} -DestinationPath ${psQuote(unzipped)}`]);
+    const shaderDir = path.join(unzipped, 'NoHitch-0.2.0-win64', 'shader-replace');
+    assert.ok(fs.statSync(shaderDir).isDirectory(), 'shader-replace folder missing after unzip');
+    assert.deepEqual(fs.readdirSync(shaderDir), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

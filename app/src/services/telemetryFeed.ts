@@ -2,6 +2,7 @@ import {
   classifyStall,
   computeP95JitterMs,
   computePercentileLowFps,
+  NO_REPLACEMENT_SHADERS_LABEL,
   type HardwareVendor,
   type PreflightCheck,
   type StallDiagnostic,
@@ -604,17 +605,30 @@ export function evaluatePreflightChecks(
 
   // Shader Precision Guards row
   const breakdown = options.shaderBreakdown;
-  const manifestSummary = breakdown
-    ? `Bundled shader manifest (${shaderCount} shaders: ${breakdown.verified} RGB9E5-verified, ${breakdown.guarded} guarded, ${breakdown.standard} standard)`
-    : `Bundled shader manifest (${shaderCount} shaders, 0 RGB9E5 faults)`;
-  const installShaderNote =
+  const installFolderNote =
     hostProbe && typeof hostProbe.shader_replace_dir_count === 'number'
       ? hostProbe.shader_replace_dir_count > 0
-        ? ` · Install shader-replace folder: ${hostProbe.shader_replace_dir_count} compiled DXIL files found beside Runtime.`
+        ? `Install shader-replace folder: ${hostProbe.shader_replace_dir_count} compiled DXIL files found beside Runtime.`
         : hostProbe.runtime_exe_found
-          ? ' · Install shader-replace folder: 0 compiled DXIL files found beside Runtime.'
-          : '.'
-      : '.';
+          ? 'Install shader-replace folder: 0 compiled DXIL files found beside Runtime.'
+          : null
+      : null;
+  // With an empty bundled manifest (none ship today) the row says so in plain words; the
+  // install-folder note then follows as its own sentence.
+  const manifestSummary =
+    shaderCount === 0
+      ? `Bundled shader manifest: ${NO_REPLACEMENT_SHADERS_LABEL}`
+      : breakdown
+        ? `Bundled shader manifest (${shaderCount} shaders: ${breakdown.verified} RGB9E5-verified, ${breakdown.guarded} guarded, ${breakdown.standard} standard)`
+        : `Bundled shader manifest (${shaderCount} shaders, 0 RGB9E5 faults)`;
+  const installShaderNote =
+    shaderCount === 0
+      ? installFolderNote
+        ? ` ${installFolderNote}`
+        : ''
+      : installFolderNote
+        ? ` · ${installFolderNote}`
+        : '.';
 
   // GPU Vendor & Upscaler/FG Match row
   let vendorStatus: PreflightCheck['status'] = 'pass';

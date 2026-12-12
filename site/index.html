@@ -226,7 +226,7 @@
         </div>
 
         <div class="metric-strip" aria-label="Core telemetry metrics">
-          <div class="metric-card accent"><div class="metric-value amber tabular">7</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">.hlsl files in shaders/replace, counted by tools/cross-vendor-audit.mjs</div></div>
+          <div class="metric-card accent"><div class="metric-value amber tabular">0</div><div class="metric-label">Replacement Shaders</div><div class="metric-note">None ship: every program runs as translated (tools/cross-vendor-audit.mjs counts .hlsl files in shaders/replace)</div></div>
           <div class="metric-card"><div class="metric-value tabular">3 Vendors</div><div class="metric-label">Descriptor Heap Layouts</div><div class="metric-note">AMD &amp; Intel untested on hardware</div></div>
           <div class="metric-card"><div class="metric-value tabular">0 Games</div><div class="metric-label">Tested So Far</div><div class="metric-note">Hardware reports welcome</div></div>
           <div class="metric-card"><div class="metric-value tabular">0 DRM</div><div class="metric-label">Clean-Room GPL-3.0</div><div class="metric-note">No telemetry upload</div></div>
@@ -373,8 +373,8 @@
         <div class="arch-layout">
           <div class="arch-tabs" role="tablist" aria-label="NoHitch architecture subsystems">
             <button type="button" class="arch-tab" role="tab" id="tab-heap" aria-selected="true" aria-controls="arch-panel" data-arch="heap">
-              <span class="arch-tab-title">Unified Heap &amp; Precision Shaders</span>
-              <span class="arch-tab-sub">1M/2M cross-vendor · 7 shaders</span>
+              <span class="arch-tab-title">Unified Heap &amp; Translated Shaders</span>
+              <span class="arch-tab-sub">1M/2M cross-vendor · all programs translated</span>
             </button>
             <button type="button" class="arch-tab" role="tab" id="tab-pacer" aria-selected="false" aria-controls="arch-panel" data-arch="pacer">
               <span class="arch-tab-title">Frame Pacer &amp; Display Modes</span>
@@ -395,8 +395,8 @@
           </div>
 
           <div class="arch-detail" role="tabpanel" id="arch-panel" aria-labelledby="tab-heap">
-            <h3 id="arch-title">Unified 1M/2M Cross-Vendor Heap &amp; 7 Replacement Shaders</h3>
-            <p class="arch-lead" id="arch-lead">Every GPU vendor shares one host descriptor window, and the replacement shaders take their slot numbers from named macros.</p>
+            <h3 id="arch-title">Unified 1M/2M Cross-Vendor Heap &amp; Translated Shaders</h3>
+            <p class="arch-lead" id="arch-lead">Every GPU vendor shares one host descriptor window. No replacement shaders ship: every title program runs as the translator gives it.</p>
             <div class="arch-stats" id="arch-stats"></div>
             <ul class="arch-points" id="arch-points"></ul>
           </div>
@@ -488,17 +488,18 @@
 
       const ARCH_DATA = {
         heap: {
-          title: 'Unified 1M/2M Cross-Vendor Heap & 7 Replacement Shaders',
-          lead: 'Every GPU vendor shares one host descriptor window, and the replacement shaders take their slot numbers from named macros.',
+          title: 'Unified 1M/2M Cross-Vendor Heap & Translated Shaders',
+          lead: 'Every GPU vendor shares one host descriptor window. No replacement shaders ship: every title program runs as the translator gives it.',
           stats: [
             { v: '1M / 2M', k: 'NVIDIA 1M · AMD & Intel 2M heap' },
-            { v: '7', k: 'Replacement shaders (counted by tools/cross-vendor-audit.mjs)' },
+            { v: '0', k: 'Replacement shaders (none ship; counted by tools/cross-vendor-audit.mjs)' },
             { v: 'Static', k: 'AMD & Intel checks only; untested on hardware' }
           ],
           points: [
             '<strong>Unified host window [606783, 1000000):</strong> Keeps descriptor indices the same on NVIDIA, AMD and Intel.',
-            '<strong>Named slot macros:</strong> Hardcoded descriptor slot numbers in the 7 replacement shaders were replaced by macros from nohitch_slots.hlsli, generated at build time. The 7 is the count of .hlsl files in shaders/replace from tools/cross-vendor-audit.mjs, which also finds 0 hardcoded slot literals in them.',
-            '<strong>Parallel DXC (developer build step):</strong> Shaders compile in parallel when you build from source. The release ZIP ships compiled .dxil files.'
+            '<strong>No replacement shaders:</strong> The last 7 hand-written replacement shaders were removed because they were written from the console program&apos;s disassembly, against the clean-room rule. All 7 programs translate, so they run as the translator gives them. Whether they look and run the same is not checked yet.',
+            '<strong>Named slot macros:</strong> A future hand-written replacement takes its descriptor slot numbers from macros in nohitch_slots.hlsli, generated at build time; tools/cross-vendor-audit.mjs fails on hardcoded slot literals.',
+            '<strong>Empty shader-replace folder:</strong> The release ZIP ships the shader-replace folder empty; the Runtime reads it at launch and finds nothing to replace.'
           ]
         },
         pacer: {

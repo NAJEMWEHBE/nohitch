@@ -47,7 +47,7 @@ Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.c
 
 | Area | What NoHitch Does | Status |
 | :--- | :--- | :--- |
-| **Cross-Vendor Descriptor Heap** | `1M` (NVIDIA) and `2M` (AMD / Intel) heap layouts sharing one host window. The 7 replacement shaders take their descriptor slot numbers from named macros in `nohitch_slots.hlsli` (generated at build time) instead of hardcoded numbers. | AMD and Intel layouts pass static checks; untested on that hardware. |
+| **Cross-Vendor Descriptor Heap** | `1M` (NVIDIA) and `2M` (AMD / Intel) heap layouts sharing one host window. No replacement shaders ship today: every title program runs as the translator gives it. A future hand-written replacement takes its descriptor slot numbers from named macros in `nohitch_slots.hlsli` (generated at build time), never hardcoded numbers. | AMD and Intel layouts pass static checks; untested on that hardware. |
 | **Frame Pacing** | Frame interval on a fixed microsecond grid; display modes read from DXGI with their rational refresh (`60000/1001` stays 59.94 Hz); dead-window check and occluded-window backoff. | Aims to avoid repeated frames and to stop a minimized window from spinning the GPU. Not tested on a TV. |
 | **PSO Compile Gate** | Concurrent pipeline compiles are limited to one per GiB of free Windows commit above a 2 GiB reserve. `LARP_PIPELINE_WORKERS` caps the worker count. | Aims to keep low-RAM PCs from running out of commit during shader compiles. The Runtime does not detect installed RAM. |
 | **VRAM Placement Cap** | Title copies are placed only while card memory in use stays under four fifths of the budget. With frame generation on and a budget under 10 GiB, a further 512 MiB is kept free. | No reserve on larger cards or with frame generation off. The four fifths and the 512 MiB are set in code (`crates/larp-gpu/src/cardmem.rs`, `placement_cap`); neither limit is measured. |
@@ -132,7 +132,7 @@ For full walkthroughs, see the **[Easy Install & Play Guide](docs/EASY-INSTALL-A
 | Path | Purpose |
 | :--- | :--- |
 | `crates/*` & `apps/larp` | Core Rust D3D12 / DXIL / DXR / HLE compatibility runtime (`larp.exe`) |
-| `shaders/replace/` | HLSL SM 6.6 replacement shaders; `nohitch_slots.hlsli` is generated at build time by `apps/larp/build.rs` |
+| `shaders/replace/` | Folder and rules for hand-written HLSL SM 6.6 replacement shaders (none ship today; see its `README.md`); `nohitch_slots.hlsli` is generated at build time by `apps/larp/build.rs` |
 | `app/` | Pit-Wall desktop Control Deck (React 19 + TypeScript + Tauri v2 backend) |
 | `site/index.html` | Project page with the hardware picker |
 | `tools/` & `scripts/` | `setup-doctor`, `profile-cli`, `diag-bundle`, `shader-audit`, `cross-vendor-audit`, `compat-tracker`, `privacy-check`, `package-nohitch.ps1`, `Verify-NoHitchRelease.ps1` |

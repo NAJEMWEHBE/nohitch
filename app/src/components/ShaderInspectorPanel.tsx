@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import type { ShaderInventory } from '../contracts/telemetry';
+import { NO_REPLACEMENT_SHADERS_LABEL, type ShaderInventory } from '../contracts/telemetry';
 
 interface ShaderInspectorPanelProps {
   inventory: ShaderInventory;
@@ -33,6 +33,26 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
     () => inventory.items.filter((i) => i.precisionGuardStatus === 'standard').length,
     [inventory.items]
   );
+
+  if (inventory.totalShaders === 0) {
+    // None ship today: a plain statement, not an empty table of zero counts.
+    return (
+      <div className="kd-panel">
+        <div className="kd-panel-head">
+          <div>
+            <h2 className="kd-panel-title">Bundled shader manifest (static snapshot)</h2>
+            <div className="kd-subtitle">{NO_REPLACEMENT_SHADERS_LABEL}</div>
+          </div>
+        </div>
+        <div className="kd-panel-body">
+          <p className="kd-metric-foot">
+            The Runtime still reads its shader-replace folder at launch; it ships empty, so the Runtime uses the
+            translator&apos;s own code for every title program.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>

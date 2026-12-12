@@ -454,6 +454,7 @@ export function auditShaderPortability(rootDir = DEFAULT_REPO_ROOT, options = {}
       ok: false,
       shadersDir: toRepoRel(resolvedRoot, shadersDir),
       totalShaders: 0,
+      noReplacementShaders: false,
       totalIncludes: 0,
       withSlotsInclude: 0,
       missingSlotsInclude: [],
@@ -524,10 +525,9 @@ export function auditShaderPortability(rootDir = DEFAULT_REPO_ROOT, options = {}
     hardcodedSlotViolations.push(...findHardcodedSlotLiterals(incFile, codeOnly));
   }
 
+  // No .hlsl file is a supported state (none ships today): every program then runs as the
+  // translator gives it, and there is nothing in the folder to be unportable.
   const errors = [];
-  if (hlslFiles.length === 0) {
-    errors.push(`No replacement .hlsl files found in ${toRepoRel(resolvedRoot, shadersDir)}`);
-  }
   if (missingSlotsInclude.length > 0) {
     errors.push(`${missingSlotsInclude.length} shader(s) missing #include "nohitch_slots.hlsli"`);
   }
@@ -546,6 +546,7 @@ export function auditShaderPortability(rootDir = DEFAULT_REPO_ROOT, options = {}
     ok: errors.length === 0,
     shadersDir: toRepoRel(resolvedRoot, shadersDir),
     totalShaders: hlslFiles.length,
+    noReplacementShaders: hlslFiles.length === 0,
     totalIncludes: hlsliFiles.length,
     withSlotsInclude,
     missingSlotsInclude,
@@ -1033,8 +1034,14 @@ export function formatHumanReport(report) {
     `       Unified window: title_null=${slotParity.rustSlots.TITLE_NULL_SLOT}, heap_view=${slotParity.rustSlots.HEAP_VIEW_SLOT}, null=${slotParity.rustSlots.NULL_SLOT}, reserved=${slotParity.rustSlots.RESERVED_VIEW_SLOTS}`,
     `       Heap bounds   : NVIDIA 1M=${slotParity.layoutBounds.PORTABLE_VIEWS}, AMD/Intel 2M=${slotParity.layoutBounds.UNCAPPED_VIEWS}, headers checked=${slotParity.headersChecked}, replace_out=${slotParity.replaceOutVerified ? 'verified' : 'not-verified'}, header values ${slotParity.numericParity}`,
     `${badge(shaderPortability.ok)} Shader Portability Audit (shaders/replace/*.hlsl)`,
-    `       Shaders: ${shaderPortability.totalShaders} | includes nohitch_slots.hlsli: ${shaderPortability.withSlotsInclude}/${shaderPortability.totalShaders} | hardcoded slot literals: ${shaderPortability.hardcodedSlotViolations.length}`,
-    `       Wave safety: ${shaderPortability.waveSummary.shadersUsingWaveIntrinsics} wave shaders (pinned [WaveSize(32)]: ${shaderPortability.waveSummary.pinnedWaveSize32}, WaveGetLaneCount(): ${shaderPortability.waveSummary.dynamicWaveGetLaneCount}, agnostic: ${shaderPortability.waveSummary.waveAgnosticWithoutPin}, unsafe wave32: ${shaderPortability.waveSummary.unsafeWave32Violations.length})`,
+    ...(shaderPortability.noReplacementShaders
+      ? [
+          `       Shaders: 0 | no replacement shaders ship; every program runs as translated | hardcoded slot literals: ${shaderPortability.hardcodedSlotViolations.length}`,
+        ]
+      : [
+          `       Shaders: ${shaderPortability.totalShaders} | includes nohitch_slots.hlsli: ${shaderPortability.withSlotsInclude}/${shaderPortability.totalShaders} | hardcoded slot literals: ${shaderPortability.hardcodedSlotViolations.length}`,
+          `       Wave safety: ${shaderPortability.waveSummary.shadersUsingWaveIntrinsics} wave shaders (pinned [WaveSize(32)]: ${shaderPortability.waveSummary.pinnedWaveSize32}, WaveGetLaneCount(): ${shaderPortability.waveSummary.dynamicWaveGetLaneCount}, agnostic: ${shaderPortability.waveSummary.waveAgnosticWithoutPin}, unsafe wave32: ${shaderPortability.waveSummary.unsafeWave32Violations.length})`,
+        ]),
     ...(clampingMatrix.checked === false
       ? [
           '[NOT CHECKED] Vendor Upscaler Clamping Matrix (profile-cli + autoTune)',
