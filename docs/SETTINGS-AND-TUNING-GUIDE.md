@@ -29,9 +29,10 @@ The Runtime's upscaler setting offers `off`, `dlss` and `fsr` (`crates/larp-game
 **RTX 20 and 30:** DLSS upscaling and Reflex are available; DLSS Frame Gen requires RTX 40 or newer. FSR frame generation: **Not wired yet** in the Deck.
 
 **One host window for everyone.** Every vendor keeps host-visible descriptors in the
-same range, `[606783, 1000000)` (with `606782` as the title null slot), so the 7
-replacement shaders use the same slot numbers on every vendor. On AMD and Intel this
-passes static checks; it is untested on that hardware.
+same range, `[606783, 1000000)` (with `606782` as the title null slot), so a
+replacement shader would use the same slot numbers on every vendor. No replacement shaders
+ship today: every title program runs as the translator gives it. On AMD and Intel the
+shared window passes static checks; it is untested on that hardware.
 
 **DLSS on AMD and Intel.** DLSS and DLSS Frame Gen run only on NVIDIA RTX hardware. On
 AMD and Intel use FSR upscaling (on Intel, or the title's own upscaler); FSR frame

@@ -23,7 +23,7 @@ import {
   interpretStallEnvelope,
   interpretTelemetryEnvelope,
 } from '../src/contracts/runtimeFeed';
-import { STOCK_PROFILES, type PreflightCheck } from '../src/contracts/telemetry';
+import { NO_REPLACEMENT_SHADERS_LABEL, STOCK_PROFILES, type PreflightCheck } from '../src/contracts/telemetry';
 import rawShaderInventory from '../src/data/shaderInventory.json';
 import {
   pickTitleExeResult,
@@ -1219,6 +1219,50 @@ describe('Bug 4: Honest Preflight Health from startup, real GPU/vendor/DLLs, sha
     );
     expect(html).toMatch(/Bundled shader manifest/i);
     expect(html).not.toMatch(/Live audit/i);
+  });
+
+  it('Shader Inspector says plainly that no replacement shaders ship and every program runs as translated', () => {
+    const empty = {
+      ...rawShaderInventory,
+      totalShaders: 0,
+      byStage: {},
+      withViews: 0,
+      withInterface: 0,
+      withRayQuery: 0,
+      withPrecisionGuard: 0,
+      totalPreciseQualifiers: 0,
+      precisionFaults: 0,
+      items: [],
+    };
+    const html = renderToStaticMarkup(createElement(ShaderInspectorPanel, { inventory: empty as never }));
+    const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    expect(text).toContain(NO_REPLACEMENT_SHADERS_LABEL);
+    expect(text).toMatch(/Bundled shader manifest/i);
+    // No empty table, filters or zero-count metric cards standing in for a statement.
+    expect(html).not.toContain('<table');
+    expect(text).not.toMatch(/All \(0\)/);
+    expect(text).not.toMatch(/RGB9E5 faults detected/);
+    // The shipped inventory is that empty one.
+    expect(rawShaderInventory.totalShaders).toBe(0);
+    const shipped = renderToStaticMarkup(createElement(ShaderInspectorPanel, { inventory: rawShaderInventory as never }));
+    expect(shipped.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')).toContain(NO_REPLACEMENT_SHADERS_LABEL);
+  });
+
+  it('Preflight says no replacement shaders ship when the bundled manifest is empty', () => {
+    const zeroDxilProbe: HostProbeReport = { ...fullProbe, runtime_exe_found: true, shader_replace_dir_count: 0 };
+    const check = evaluatePreflightChecks(0, 0, STOCK_PROFILES[0], 'nvidia-rtx', false, zeroDxilProbe, {
+      isDesktop: true,
+      shaderBreakdown: { verified: 0, guarded: 0, standard: 0 },
+    }).checks.find((c) => c.id === 'shader-precision')!;
+    expect(check.status).toBe('pass');
+    expect(check.detail).toContain(NO_REPLACEMENT_SHADERS_LABEL);
+    expect(check.detail).not.toMatch(/\(0 shaders/);
+    expect(check.detail).toContain('0 compiled DXIL files found beside Runtime');
+  });
+
+  it('the Shader Inspector tab heading names the empty manifest too', () => {
+    const tab = appSource.slice(appSource.indexOf("activeTab === 'shaders'"));
+    expect(tab.slice(0, tab.indexOf('<ShaderInspectorPanel'))).toContain('NO_REPLACEMENT_SHADERS_LABEL');
   });
 
   it('PreflightPanel renders non-pass actions as real clickable buttons, not plain spans', () => {

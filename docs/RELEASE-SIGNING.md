@@ -6,7 +6,7 @@ How NoHitch releases are built, how they can be code-signed, and how anyone can 
 
 `.github/workflows/release.yml` runs on a `v*` tag (published release) or by hand from the Actions tab (draft release by default). On a clean `windows-latest` runner it:
 
-1. Builds `app/dist`, then `larp.exe` (the Runtime, plus the compiled shader replacements in `target/shader-replace/`) and `nohitch-control-deck.exe` (the Control Deck, with `--features tauri/custom-protocol` so it loads the bundled UI, not the dev server).
+1. Builds `app/dist`, then `larp.exe` (the Runtime, plus its `target/shader-replace/` folder of compiled replacement shaders, empty while none ship) and `nohitch-control-deck.exe` (the Control Deck, with `--features tauri/custom-protocol` so it loads the bundled UI, not the dev server).
 2. Uses path-free `RUSTFLAGS`: `--remap-path-prefix` for the runner's profile, Cargo home and checkout, `-C strip=symbols`, and `-C link-arg=/PDBALTPATH:%_PDB%`.
 3. Signs both executables with Authenticode **only if** a certificate is configured (section 4).
 4. Runs `tools/package-nohitch.ps1`, which refuses to package if a scanned file contains a user-profile path or a secret pattern. It scans `README.md`, `LICENSE`, `third-party/D3D12MemoryAllocator/LICENSE.txt`, `third-party/D3D12MemoryAllocator/NOTICES.txt` and the internal `SHA256SUMS.txt`; staged shader files ending in `.txt`, `.md`, `.json`, `.toml`, `.yaml`, `.yml`, `.ini`, `.cfg`, `.hlsl`, `.glsl` or `.xml`; and every staged `.exe` and `.dll` plus the NSIS installer. Files with other extensions (for example a `.csv` among the shader replacements) are copied into the ZIP **not scanned**.
@@ -14,7 +14,7 @@ How NoHitch releases are built, how they can be code-signed, and how anyone can 
 
 | Uploaded file | What it is |
 | --- | --- |
-| `NoHitch-<ver>-win64.zip` | Portable package: Control Deck, Runtime, `shader-replace/`, `LICENSE`, `third-party/D3D12MemoryAllocator/` (`LICENSE.txt`, `NOTICES.txt`), `README.md`, and `SHA256SUMS.txt` for the files inside |
+| `NoHitch-<ver>-win64.zip` | Portable package: Control Deck, Runtime, `shader-replace/` (empty: no replacement shaders ship), `LICENSE`, `third-party/D3D12MemoryAllocator/` (`LICENSE.txt`, `NOTICES.txt`), `README.md`, and `SHA256SUMS.txt` for the files inside |
 | `NoHitch-Control-Deck.exe` | The Control Deck on its own (same bytes as inside the zip) |
 | `nohitch-runtime.exe` | The Runtime on its own (same bytes as inside the zip) |
 | `NoHitch-<ver>-win64.sha256.txt` | SHA-256 of the four other files |

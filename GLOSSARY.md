@@ -29,7 +29,7 @@ The automated conversion of a console shader program into validated Windows DXIL
 _Avoid_: Decompilation, shader hack, transpiler
 
 **Shader Replacement**:
-A hand-authored or repaired HLSL program compiled to DXIL that substitutes for a specific **Shader Translation** by hash without altering its **Binding Interface** (except declared **Ray Structure Views**).
+A hand-authored or repaired HLSL program compiled to DXIL that substitutes for a specific **Shader Translation** by hash without altering its **Binding Interface** (except declared **Ray Structure Views**). None ships today: every program runs as its **Shader Translation**.
 _Avoid_: Shader mod, override, patch shader
 
 **Binding Interface**:

@@ -1,5 +1,11 @@
 # Replacement shaders
 
+**No replacement shaders ship now.** The last 7 were removed because they were written from the console
+program's disassembly, against the rule below; all 7 programs translate, and every program runs as the
+translator gives it. This folder, the build step that compiles it and the layer's mechanism stay, for future
+replacements written by hand without reading the title's code. The build still makes
+`target/shader-replace/`, empty, and the Runtime starts with it empty.
+
 HLSL of our own, written by hand, for title programs whose translation is the wrong shape (below, "Not
 from a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
@@ -266,9 +272,10 @@ A translation is the title's program in another form, so no file here is one: no
 HLSL (dxil-spirv, SPIRV-Cross), not a decompile with some sites changed, not the console instructions one
 statement each, and no constant table the title's compiler appended to the code. A translation may be read on
 your own machine to learn the interface (above) and what the program does; the file here is then written by
-hand from that understanding, says so in its header, and holds none of the translation's text. Earlier
-replacements made from translations were taken out of the repository; their programs run as the translator
-gives them.
+hand from that understanding, says so in its header, and holds none of the translation's text. Nor is a file
+here written from the console program's disassembly. Earlier replacements made from translations, and the last
+7 hand-written ones, which were written from the console program's disassembly, were taken out of the
+repository; their programs run as the translator gives them. None ships now.
 
 ## Compiling
 

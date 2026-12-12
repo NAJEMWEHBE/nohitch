@@ -9,7 +9,7 @@
  *   3. CPU Logical Cores (>=6 PASS, 4..5 CHECK, <4 BLOCKED)
  *   4. Cache & Save Folder Isolation (non-nested, non-identical, both writable)
  *   5. Free Disk Space (>=5 GiB PASS, 2..5 GiB CHECK, <2 GiB BLOCKED)
- *   6. Shader Replacement Folder (optional --shaders <dir>, non-empty .dxil/.hlsl)
+ *   6. Shader Replacement Folder (optional --shaders <dir>: present; an empty folder passes, as none ship; no 0-byte .dxil/.hlsl)
  */
 
 import fs from 'node:fs';
@@ -612,17 +612,24 @@ export function checkShaderReplacements({ shadersDir, probes }) {
   }
 
   const validTotal = counts.validDxilCount + counts.validHlslCount;
+  if (validTotal === 0 && counts.emptyShaderCount === 0) {
+    // How NoHitch ships today: the folder is there and empty.
+    return {
+      id: 'shader_replacements',
+      name: 'Shader Replacements',
+      status: 'PASS',
+      detail: 'Folder present with no replacement shaders: none ship with this build, so every program runs as translated.',
+      recommendation: null,
+      metrics: { configured: true, exists: true, ...counts },
+    };
+  }
   if (validTotal === 0) {
-    const emptyNote =
-      counts.emptyShaderCount > 0
-        ? `Found ${counts.emptyShaderCount} empty (0-byte) .dxil/.hlsl file(s) and no valid shaders.`
-        : 'No non-empty .dxil or .hlsl files found in shader replacement directory.';
     return {
       id: 'shader_replacements',
       name: 'Shader Replacements',
       status: 'BLOCKED',
-      detail: emptyNote,
-      recommendation: 'Populate the shader directory with valid non-empty .dxil or .hlsl replacement files.',
+      detail: `Found ${counts.emptyShaderCount} empty (0-byte) .dxil/.hlsl file(s) and no valid shaders.`,
+      recommendation: 'Remove or rebuild the empty 0-byte shader files; a folder with no shader files is fine.',
       metrics: { configured: true, exists: true, ...counts },
     };
   }

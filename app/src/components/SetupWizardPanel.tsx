@@ -7,6 +7,7 @@ import {
   type HostProbeRunState,
   type SetupStep,
 } from '../contracts/setupWizard';
+import { NO_REPLACEMENT_SHADERS_LABEL } from '../contracts/telemetry';
 
 interface SetupWizardPanelProps {
   shaderCount: number;
@@ -78,7 +79,7 @@ export function SetupWizardPanel({
         <div className="kd-panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <span className="kd-label">
             {hostProbeSummary ? `Measured host: ${hostProbeSummary}` : `Selected profile preview: ${hardwareLabel}`} ·{' '}
-            {shaderCount} shaders in the bundled inventory
+            {shaderCount === 0 ? NO_REPLACEMENT_SHADERS_LABEL : `${shaderCount} shaders in the bundled inventory`}
           </span>
 
           <div style={{ border: 'var(--kd-rule)' }}>{performedSteps.map(stepRow)}</div>

@@ -12,6 +12,7 @@ import {
   auditDescriptorSlotParity,
   auditShaderPortability,
   auditVendorClampingMatrix,
+  formatHumanReport,
   runCrossVendorAudit,
 } from './cross-vendor-audit.mjs';
 import { clampProfileForVendor } from './profile-cli.mjs';
@@ -108,9 +109,11 @@ test('positive real-repo audit passes all 4 cross-vendor parity checks', () => {
   assert.equal(slotParity.replaceOutVerified, true);
 
   // Check (b): Shader Portability Audit
+  // No replacement shaders ship: the check passes on the empty folder and says so.
   assert.equal(shaderPortability.ok, true);
-  assert.equal(shaderPortability.totalShaders, 7);
-  assert.equal(shaderPortability.withSlotsInclude, 7);
+  assert.equal(shaderPortability.totalShaders, 0);
+  assert.equal(shaderPortability.noReplacementShaders, true);
+  assert.equal(shaderPortability.withSlotsInclude, 0);
   assert.equal(shaderPortability.missingSlotsInclude.length, 0);
   assert.equal(shaderPortability.hardcodedSlotViolations.length, 0);
   assert.equal(shaderPortability.waveSummary.nonPortableWaveSizeAttrs.length, 0);
@@ -156,6 +159,43 @@ test('known-bad control: catches planted 606783u and 999999u hardcoded descripto
     );
     assert.equal(result.hardcodedSlotViolations[0].line, 4);
     assert.equal(result.hardcodedSlotViolations[1].line, 5);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('zero replacement shaders: the portability check passes and says none ship', () => {
+  // No replacement shaders is a supported state: every program runs as the translator gives it.
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp, { shaders: {} });
+
+    const result = auditShaderPortability(tmp);
+    assert.equal(result.ok, true, JSON.stringify(result.errors));
+    assert.equal(result.totalShaders, 0);
+    assert.equal(result.noReplacementShaders, true);
+    assert.deepEqual(result.errors, []);
+
+    const report = runCrossVendorAudit({ root: tmp });
+    assert.equal(report.checks.shaderPortability.ok, true);
+    assert.equal(report.summary.shadersAudited, 0);
+    const human = formatHumanReport(report);
+    assert.match(human, /\[PASS\] Shader Portability Audit/);
+    assert.match(human, /no replacement shaders ship; every program runs as translated/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a missing replacement folder still fails the portability check', () => {
+  // The folder (and its README) stays for future hand-written replacements; its absence is a fault.
+  const tmp = makeTempDir();
+  try {
+    writeSyntheticRepo(tmp, { shaders: {} });
+    fs.rmSync(path.join(tmp, 'shaders', 'replace'), { recursive: true, force: true });
+    const result = auditShaderPortability(tmp);
+    assert.equal(result.ok, false);
+    assert.match(result.errors.join('\n'), /Missing shaders directory/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

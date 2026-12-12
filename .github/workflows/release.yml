@@ -145,7 +145,7 @@ jobs:
 
       # Release builds skip the CI cache on purpose: every shipped binary
       # comes from a clean compile with the flags above.
-      - name: Build Runtime (larp.exe and compiled shader replacements)
+      - name: Build Runtime (larp.exe and its shader-replace folder)
         run: cargo build --release --locked -p larp
 
       # Without tauri/custom-protocol, Tauri 2 builds in dev mode and the
@@ -160,9 +160,12 @@ jobs:
             if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Missing build output: $f" }
             Write-Host ("{0}  {1:N0} bytes" -f $f, (Get-Item -LiteralPath $f).Length)
           }
-          $dxil = @(Get-ChildItem -LiteralPath target/shader-replace -Filter *.dxil -File -ErrorAction SilentlyContinue)
-          if ($dxil.Count -eq 0) { throw 'target/shader-replace has no compiled .dxil shaders.' }
+          # The Runtime refuses to start without its shader-replace folder, so the build
+          # must leave one; it may be empty (no replacement shaders ship today).
+          if (-not (Test-Path -LiteralPath target/shader-replace -PathType Container)) { throw 'Missing build output: target/shader-replace (the folder the Runtime needs, even empty).' }
+          $dxil = @(Get-ChildItem -LiteralPath target/shader-replace -Filter *.dxil -File)
           Write-Host "Compiled shader replacements: $($dxil.Count)"
+          if ($dxil.Count -eq 0) { Write-Host 'No replacement shaders ship; every program runs as translated. The package carries the empty folder.' }
 
       # Optional Authenticode signing. Runs only when the repository secret
       # WINDOWS_SIGN_PFX_BASE64 exists; otherwise it prints one line and the
@@ -287,7 +290,7 @@ jobs:
             '',
             '| File | What it is |',
             '| --- | --- |',
-            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, DirectX 12 Agility SDK 1.620.2 (`D3D12\\`), compiled `.dxil` shader replacements, LICENSE, README, SHA256SUMS.txt |",
+            "| ``NoHitch-$v-win64.zip`` | Portable package: Control Deck (bundled UI), Runtime, DirectX 12 Agility SDK 1.620.2 (`D3D12\\`), an empty ``shader-replace\`` folder (no replacement shaders ship; every program runs as translated), LICENSE, README, SHA256SUMS.txt |",
             '| `NoHitch-Control-Deck.exe` | Control Deck on its own |',
             '| `nohitch-runtime.exe` | Runtime on its own |',
             "| ``NoHitch-$v-win64.sha256.txt`` | SHA-256 of every file above |",

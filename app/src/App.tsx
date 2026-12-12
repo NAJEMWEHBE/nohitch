@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import rawShaderInventory from './data/shaderInventory.json';
 import {
+  NO_REPLACEMENT_SHADERS_LABEL,
   STOCK_PROFILES,
   clampProfileForHardware,
   type HardwareVendor,
@@ -1031,7 +1032,11 @@ export function App() {
                 <span className="kd-metric-foot">
                   {probePending
                     ? 'Checking host environment…'
-                    : `${shaderInventory.totalShaders} bundled shaders (${shaderBreakdown.verified} RGB9E5-verified) · ${
+                    : `${
+                        shaderInventory.totalShaders === 0
+                          ? 'No replacement shaders ship · every program runs as translated'
+                          : `${shaderInventory.totalShaders} bundled shaders (${shaderBreakdown.verified} RGB9E5-verified)`
+                      } · ${
                         shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0)
                       } ${
                         shaderInventory.precisionFaults + (showSimControls && simulatePreflightFault ? 1 : 0) === 1
@@ -1513,8 +1518,9 @@ export function App() {
               <div>
                 <h1 className="kd-title">Shader &amp; Graphics Precision Inspector</h1>
                 <p className="kd-subtitle">
-                  Bundled shader manifest (static build-time snapshot of replacement shaders, Precision Guards, and Ray Structure
-                  Views, shipped with this build — not a scan of this PC).
+                  {shaderInventory.totalShaders === 0
+                    ? `Bundled shader manifest (static build-time snapshot shipped with this build — not a scan of this PC). ${NO_REPLACEMENT_SHADERS_LABEL}`
+                    : 'Bundled shader manifest (static build-time snapshot of replacement shaders, Precision Guards, and Ray Structure Views, shipped with this build — not a scan of this PC).'}
                 </p>
               </div>
             </div>
