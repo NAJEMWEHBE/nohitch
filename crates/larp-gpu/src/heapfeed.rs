@@ -732,7 +732,10 @@ struct Own {
 impl Own {
     /// A copy no generation matches: the first announcement reads the ranges.
     fn stale() -> Self {
-        Own { generation: u64::MAX, cards: Arc::from(Vec::new()) }
+        Own {
+            generation: u64::MAX,
+            cards: Arc::from(Vec::new()),
+        }
     }
 }
 
@@ -836,7 +839,9 @@ impl Stripes {
     /// owning `cards` (sorted and apart). `None` for an empty heap or one
     /// over 4 GiB (a piece's place is 32 bits).
     fn new(start: usize, end: usize, shift: u32, cards: &[(usize, usize)]) -> Option<Self> {
-        let len = end.checked_sub(start).filter(|&l| l > 0 && u32::try_from(l).is_ok())?;
+        let len = end
+            .checked_sub(start)
+            .filter(|&l| l > 0 && u32::try_from(l).is_ok())?;
         if shift >= 32 {
             return None;
         }
@@ -871,7 +876,11 @@ impl Stripes {
     /// new as it, or newer). With no stripe's lock held.
     fn refresh(&self, own: &mut Own) {
         let generation = self.cards_generation.load(Ordering::SeqCst);
-        let cards = self.cards.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let cards = self
+            .cards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         *own = Own { generation, cards };
     }
 
@@ -887,8 +896,15 @@ impl Stripes {
     where
         R: Fn(usize, *mut u8, usize),
     {
-        debug_assert!(self.start <= from && to <= self.end, "an announcement outside the heap");
-        let mut got = Announced { copies: 0, kept: 0, passed: to.saturating_sub(from) };
+        debug_assert!(
+            self.start <= from && to <= self.end,
+            "an announcement outside the heap"
+        );
+        let mut got = Announced {
+            copies: 0,
+            kept: 0,
+            passed: to.saturating_sub(from),
+        };
         if from >= to {
             return got;
         }
@@ -952,13 +968,18 @@ impl Stripes {
             while bits != 0 {
                 let i = w * 64 + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                let mut q = self.stripes[i].q.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut q = self.stripes[i]
+                    .q
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 std::mem::swap(&mut *q, &mut spare);
                 drop(q);
                 let base = cpu_buf.len();
                 cpu_buf.extend_from_slice(&spare.bytes);
                 queued.extend(spare.pieces.iter().map(|p| Queued {
-                    source: Source::Cpu { offset: base + p.offset },
+                    source: Source::Cpu {
+                        offset: base + p.offset,
+                    },
                     at: u64::from(p.at),
                     len: u64::from(p.len),
                 }));
@@ -3344,7 +3365,11 @@ mod tests {
     /// Memory standing in for the title's: leaked, and atomics, since
     /// threads write it while others take it.
     fn title_memory(len: usize) -> &'static [AtomicU8] {
-        Box::leak((0..len).map(|_| AtomicU8::new(0)).collect::<Box<[AtomicU8]>>())
+        Box::leak(
+            (0..len)
+                .map(|_| AtomicU8::new(0))
+                .collect::<Box<[AtomicU8]>>(),
+        )
     }
 
     fn address(memory: &[AtomicU8]) -> usize {
@@ -3362,7 +3387,10 @@ mod tests {
         for k in 0..len {
             // SAFETY: `src + k` lies in a leaked `[AtomicU8]`; `dst` holds
             // `len` writable bytes.
-            unsafe { dst.add(k).write((*((src + k) as *const AtomicU8)).load(Ordering::Relaxed)) };
+            unsafe {
+                dst.add(k)
+                    .write((*((src + k) as *const AtomicU8)).load(Ordering::Relaxed))
+            };
         }
     }
 
@@ -3388,7 +3416,13 @@ mod tests {
         let mut upload = vec![0u8; cpu_staged_bytes(&coalesced) as usize];
         let packed = pack_coalesced(&coalesced, cpu_buf, &mut upload);
         for p in packed {
-            let PackedCopy::Cpu { chunk: 0, packed_offset, at, len } = p else {
+            let PackedCopy::Cpu {
+                chunk: 0,
+                packed_offset,
+                at,
+                len,
+            } = p
+            else {
                 panic!("one packed chunk expected: {p:?}");
             };
             let (from, at, len) = (packed_offset as usize, at as usize, len as usize);
@@ -3411,9 +3445,15 @@ mod tests {
         assert!(!parse_feed_stripes(Some(OsStr::new("0")), false), "0: off");
         assert!(parse_feed_stripes(Some(OsStr::new("1")), false), "1: on");
         for junk in ["", "yes", "true", "on", "01", " 1", "1 ", "2", "-1"] {
-            assert!(!parse_feed_stripes(Some(OsStr::new(junk)), false), "{junk:?}: off");
+            assert!(
+                !parse_feed_stripes(Some(OsStr::new(junk)), false),
+                "{junk:?}: off"
+            );
         }
-        assert!(!parse_feed_stripes(Some(OsStr::new("1")), true), "forced off with the check on");
+        assert!(
+            !parse_feed_stripes(Some(OsStr::new("1")), true),
+            "forced off with the check on"
+        );
         #[cfg(feature = "diagnostics")]
         if check_on() {
             assert_eq!(stripes_wanted(), None, "forced off with LARP_HEAP_CHECK=1");
@@ -3426,9 +3466,21 @@ mod tests {
         assert_eq!(parse_stripe_shift(Some(OsStr::new("16"))), 14);
         assert_eq!(parse_stripe_shift(Some(OsStr::new("64"))), 16);
         assert_eq!(parse_stripe_shift(Some(OsStr::new("1024"))), 20);
-        assert_eq!(parse_stripe_shift(Some(OsStr::new("1"))), 14, "clamped up to 16 KiB");
-        assert_eq!(parse_stripe_shift(Some(OsStr::new("4096"))), 20, "clamped down to 1 MiB");
-        assert_eq!(parse_stripe_shift(Some(OsStr::new("100"))), 16, "rounded down to 64 KiB");
+        assert_eq!(
+            parse_stripe_shift(Some(OsStr::new("1"))),
+            14,
+            "clamped up to 16 KiB"
+        );
+        assert_eq!(
+            parse_stripe_shift(Some(OsStr::new("4096"))),
+            20,
+            "clamped down to 1 MiB"
+        );
+        assert_eq!(
+            parse_stripe_shift(Some(OsStr::new("100"))),
+            16,
+            "rounded down to 64 KiB"
+        );
     }
 
     #[test]
@@ -3450,11 +3502,18 @@ mod tests {
         assert_eq!(got.len(), 70);
         let mut at = from;
         for (k, &(i, a, b)) in got.iter().enumerate() {
-            assert_eq!((i, a), (k, at), "pieces in order, each from where the last ended");
+            assert_eq!(
+                (i, a),
+                (k, at),
+                "pieces in order, each from where the last ended"
+            );
             assert!(a < b && b <= to);
             assert_eq!((a - 1000) >> 4, i, "the piece begins in its stripe");
             assert_eq!((b - 1 - 1000) >> 4, i, "the piece ends in its stripe");
-            assert!(b == to || b == 1000 + (i + 1) * 16, "cut at the stripe's edge");
+            assert!(
+                b == to || b == 1000 + (i + 1) * 16,
+                "cut at the stripe's edge"
+            );
             at = b;
         }
         assert_eq!(at, to);
@@ -3486,7 +3545,11 @@ mod tests {
                 }
             }
             drain_into(&stripes, &mut card);
-            assert_eq!(card, settled(memory), "round {round}: the card buffer differs from memory");
+            assert_eq!(
+                card,
+                settled(memory),
+                "round {round}: the card buffer differs from memory"
+            );
             assert!(!stripes.pending(), "round {round}: nothing left");
         }
     }
@@ -3518,7 +3581,12 @@ mod tests {
                                 for i in at..at + len {
                                     memory[i].store(value ^ i as u8, Ordering::Relaxed);
                                 }
-                                stripes.announce(base + at, base + at + len, &mut own, read_title_memory);
+                                stripes.announce(
+                                    base + at,
+                                    base + at + len,
+                                    &mut own,
+                                    read_title_memory,
+                                );
                             }
                         })
                     })
@@ -3536,8 +3604,13 @@ mod tests {
             drain_into(stripes, card);
             let memory = settled(memory);
             if card[..] != memory[..] {
-                let i = (0..SIZE).find(|&i| card[i] != memory[i]).unwrap_or_default();
-                panic!("round {round}: byte {i:#x} is {:#04x} on the card, {:#04x} in memory", card[i], memory[i]);
+                let i = (0..SIZE)
+                    .find(|&i| card[i] != memory[i])
+                    .unwrap_or_default();
+                panic!(
+                    "round {round}: byte {i:#x} is {:#04x} on the card, {:#04x} in memory",
+                    card[i], memory[i]
+                );
             }
             assert!(!stripes.pending());
         }
@@ -3589,7 +3662,10 @@ mod tests {
             let n = stripe.q.lock().unwrap().pieces.len();
             if n > 0 {
                 left += n;
-                assert!(stripes.pending(), "stripe {i} holds {n} pieces with the flag down");
+                assert!(
+                    stripes.pending(),
+                    "stripe {i} holds {n} pieces with the flag down"
+                );
                 let bit = stripes.dirty[i / 64].load(Ordering::SeqCst) & (1 << (i % 64));
                 assert_ne!(bit, 0, "stripe {i} holds {n} pieces with its bit clear");
             }
@@ -3598,9 +3674,18 @@ mod tests {
         let (mut cpu_buf, mut queued) = (Vec::new(), Vec::new());
         stripes.drain(&mut cpu_buf, &mut queued);
         assert_eq!(queued.len(), left);
-        assert_eq!(drained + queued.len(), PIECES, "every piece pushed is drained once");
+        assert_eq!(
+            drained + queued.len(),
+            PIECES,
+            "every piece pushed is drained once"
+        );
         assert!(!stripes.pending());
-        assert!(stripes.stripes.iter().all(|s| s.q.lock().unwrap().pieces.is_empty()));
+        assert!(
+            stripes
+                .stripes
+                .iter()
+                .all(|s| s.q.lock().unwrap().pieces.is_empty())
+        );
         assert!(stripes.dirty.iter().all(|w| w.load(Ordering::SeqCst) == 0));
     }
 
@@ -3609,21 +3694,43 @@ mod tests {
         let memory = title_memory(1024);
         let base = address(memory);
         // 64-byte stripes; the card owns [256, 512).
-        let stripes = Stripes::new(base, base + 1024, 6, &[(base + 256, base + 512)]).expect("a small heap");
+        let stripes =
+            Stripes::new(base, base + 1024, 6, &[(base + 256, base + 512)]).expect("a small heap");
         let mut own = Own::stale();
         // Inside the card's own range: refused, nothing queued.
         let got = stripes.announce(base + 300, base + 400, &mut own, read_title_memory);
-        assert_eq!(got, Announced { copies: 0, kept: 0, passed: 100 });
+        assert_eq!(
+            got,
+            Announced {
+                copies: 0,
+                kept: 0,
+                passed: 100
+            }
+        );
         assert!(!stripes.pending(), "nothing pushed, no flag");
         assert_eq!(own.generation, 0);
         // Across its start: the part before it only.
         let got = stripes.announce(base + 200, base + 300, &mut own, read_title_memory);
-        assert_eq!(got, Announced { copies: 1, kept: 56, passed: 100 });
+        assert_eq!(
+            got,
+            Announced {
+                copies: 1,
+                kept: 56,
+                passed: 100
+            }
+        );
         // The card's own ranges change (`cards_own`): this thread's copy is
         // stale and is read again before its next piece.
         stripes.set_cards(&[(base, base + 128)]);
         let got = stripes.announce(base + 64, base + 320, &mut own, read_title_memory);
-        assert_eq!(got, Announced { copies: 3, kept: 192, passed: 256 });
+        assert_eq!(
+            got,
+            Announced {
+                copies: 3,
+                kept: 192,
+                passed: 256
+            }
+        );
         assert_eq!(own.generation, 1);
         // They change while a piece is taken, under its stripe's lock: the
         // next piece's stripe sees the new generation and its bytes are the
@@ -3635,12 +3742,22 @@ mod tests {
             }
             read_title_memory(src, dst, len)
         });
-        assert_eq!(got, Announced { copies: 1, kept: 64, passed: 512 });
+        assert_eq!(
+            got,
+            Announced {
+                copies: 1,
+                kept: 64,
+                passed: 512
+            }
+        );
         assert_eq!(own.generation, 2);
         let (mut cpu_buf, mut queued) = (Vec::new(), Vec::new());
         stripes.drain(&mut cpu_buf, &mut queued);
         let placed: Vec<(u64, u64)> = queued.iter().map(|q| (q.at, q.len)).collect();
-        assert_eq!(placed, vec![(128, 64), (200, 56), (192, 64), (256, 64), (512, 64)]);
+        assert_eq!(
+            placed,
+            vec![(128, 64), (200, 56), (192, 64), (256, 64), (512, 64)]
+        );
     }
 
     #[test]
@@ -3651,7 +3768,11 @@ mod tests {
         // The fill: the whole heap as it was, on the feed's own queue.
         write_title(memory, 0, &[0xaa; SIZE]);
         let mut cpu_buf = settled(memory).to_vec();
-        let mut queued = vec![Queued { source: Source::Cpu { offset: 0 }, at: 0, len: SIZE as u64 }];
+        let mut queued = vec![Queued {
+            source: Source::Cpu { offset: 0 },
+            at: 0,
+            len: SIZE as u64,
+        }];
         // Later announcements, in the stripes.
         let stripes = Stripes::new(base, base + SIZE, 8, &[]).expect("a small heap");
         let mut own = Own::stale();
@@ -3664,9 +3785,15 @@ mod tests {
         }
         stripes.drain(&mut cpu_buf, &mut queued);
         assert!(queued.len() > 1);
-        assert_eq!((queued[0].at, queued[0].len), (0, SIZE as u64), "the feed's queue first");
+        assert_eq!(
+            (queued[0].at, queued[0].len),
+            (0, SIZE as u64),
+            "the feed's queue first"
+        );
         assert!(
-            queued[1..].iter().all(|q| matches!(q.source, Source::Cpu { offset } if offset >= SIZE)),
+            queued[1..]
+                .iter()
+                .all(|q| matches!(q.source, Source::Cpu { offset } if offset >= SIZE)),
             "then the stripes' pieces, their bytes after the fill's"
         );
         let mut card = vec![0u8; SIZE];
@@ -3677,7 +3804,11 @@ mod tests {
         queued.push(fill);
         let mut card = vec![0u8; SIZE];
         send_into(&queued, &cpu_buf, &mut card);
-        assert_ne!(card, settled(memory), "the order matters, and the test sees it");
+        assert_ne!(
+            card,
+            settled(memory),
+            "the order matters, and the test sees it"
+        );
     }
 
     #[test]
@@ -3690,7 +3821,10 @@ mod tests {
         let feed: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
         let published: OnceLock<Stripes> = OnceLock::new();
         // No stripes yet: the lock is the feed's.
-        assert!(matches!(feed_or_stripes(&feed, &published), Locked::Feed(_)));
+        assert!(matches!(
+            feed_or_stripes(&feed, &published),
+            Locked::Feed(_)
+        ));
         let left = std::thread::scope(|s| {
             // The fill holds the feed's lock.
             let mut fill = feed.lock().unwrap();
@@ -3713,8 +3847,20 @@ mod tests {
             announcer.join().expect("the announcer panicked")
         });
         // [100, 200) over the 64-byte stripes 1, 2 and 3.
-        assert_eq!(left, Some(Announced { copies: 3, kept: 100, passed: 100 }), "it left for the stripes");
-        assert_eq!(*feed.lock().unwrap(), vec!["fill"], "nothing but the fill on the feed's queue");
+        assert_eq!(
+            left,
+            Some(Announced {
+                copies: 3,
+                kept: 100,
+                passed: 100
+            }),
+            "it left for the stripes"
+        );
+        assert_eq!(
+            *feed.lock().unwrap(),
+            vec!["fill"],
+            "nothing but the fill on the feed's queue"
+        );
         let stripes = published.get().expect("published");
         let mut card = vec![0u8; SIZE];
         assert_eq!(drain_into(stripes, &mut card), 3);
@@ -3739,9 +3885,20 @@ mod tests {
             assert!(q.bytes.capacity() > 2 << shift && q.pieces.capacity() > STRIPE_SPARE_PIECES);
         }
         let bounded = |what: &str, q: &StripeQ| {
-            assert!(q.bytes.is_empty() && q.pieces.is_empty(), "{what} is not empty");
-            assert!(q.bytes.capacity() <= 2 << shift, "{what} keeps {} bytes", q.bytes.capacity());
-            assert!(q.pieces.capacity() <= STRIPE_SPARE_PIECES, "{what} keeps {} pieces", q.pieces.capacity());
+            assert!(
+                q.bytes.is_empty() && q.pieces.is_empty(),
+                "{what} is not empty"
+            );
+            assert!(
+                q.bytes.capacity() <= 2 << shift,
+                "{what} keeps {} bytes",
+                q.bytes.capacity()
+            );
+            assert!(
+                q.pieces.capacity() <= STRIPE_SPARE_PIECES,
+                "{what} keeps {} pieces",
+                q.pieces.capacity()
+            );
         };
         let mut card = vec![0u8; SIZE];
         assert_eq!(drain_into(&stripes, &mut card), 100_000);
