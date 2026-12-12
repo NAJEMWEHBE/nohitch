@@ -453,6 +453,10 @@ impl FrameSequencer {
         // The next number in the tick sequence: above every tick issued, and
         // it leaves the present-side fallback block alone (a fresh block here
         // made later present-side fallbacks jump over in-flight ticks).
+        // If this unticked post overtakes a tick that was already numbered
+        // but not yet posted, the fallback block is carved only when that
+        // stale tick presents, which can cost one extra missed tick (bounded
+        // by the single fallback block; never latches).
         self.alloc_tick()
     }
 
@@ -881,26 +885,39 @@ mod tests {
         // Update thread starts tick T1, render thread posts an unticked frame before T1 flips,
         // then T1 flips and posts behind the unticked frame.
         let t1 = seq.alloc_tick();
-        let unticked = seq.alloc_fallback();
+        let unticked = seq.alloc_unticked();
+        assert!(unticked > t1, "unticked submit ID {unticked} went below in-flight tick {t1}");
         posted.push_back((unticked, false));
         posted.push_back((t1, true));
 
-        let (p0, _) = seq.present(Some(posted.pop_front().unwrap().0));
+        let (p0, matched0) = seq.present(Some(posted.pop_front().unwrap().0));
+        assert!(matched0);
+        assert_eq!(p0, unticked);
         let mut prev = p0;
 
-        // Resume steady gameplay with 2-frame pipeline.
+        // Resume steady gameplay with 2-frame pipeline: T1 is stale behind `unticked`
+        // and the next tick numbered before T1's fallback also drains through that
+        // same fallback block, then every later ticked frame matches and stays matched.
         let mut matched_after_drain = 0usize;
-        for _ in 0..10 {
+        let mut recovered_at = None;
+        for step in 0..10 {
             let t = seq.alloc_tick();
             posted.push_back((t, true));
             let (cand, ticked) = posted.pop_front().unwrap();
             let (frame, matched) = seq.present(Some(cand));
-            assert!(frame > prev);
+            assert!(frame > prev, "step={step}: presented IDs must stay strictly monotonic");
             prev = frame;
             if ticked && matched {
+                assert_eq!(frame, cand, "step={step}: matched present must keep its ticked ID");
                 matched_after_drain += 1;
+                if recovered_at.is_none() {
+                    recovered_at = Some(step);
+                }
+            } else if recovered_at.is_some() {
+                panic!("step={step}: lost tick match after resync (cand={cand}, frame={frame})");
             }
         }
+        assert!(recovered_at.is_some_and(|s| s <= 2), "expected resync within 2 steps, got {recovered_at:?}");
         assert!(matched_after_drain >= 8, "expected rapid resync, only {matched_after_drain}/10 matched");
     }
 
