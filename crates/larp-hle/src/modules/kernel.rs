@@ -53,10 +53,17 @@ pub extern "system" fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, si
         return host::get_module_file_name_w(module, out, size);
     };
     let wide: Vec<u16> = path.encode_utf16().collect();
-    // SAFETY: the title passes a buffer of `size` characters.
-    copy_truncated(&wide, unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(&wide, out_buffer(out, size))
+}
+
+/// The title's buffer of `size` elements; empty (and not touched) for a
+/// size of 0, where the pointer may be null.
+fn out_buffer<'a, T>(out: *mut T, size: u32) -> &'a mut [T] {
+    if out.is_null() || size == 0 {
+        return &mut [];
+    }
+    // SAFETY: the title passes a buffer of `size` elements.
+    unsafe { std::slice::from_raw_parts_mut(out, size as usize) }
 }
 
 /// See [`GetModuleFileNameW`].
@@ -64,10 +71,7 @@ pub extern "system" fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, siz
     let Some(path) = title_path(module) else {
         return host::get_module_file_name_a(module, out, size);
     };
-    // SAFETY: the title passes a buffer of `size` bytes.
-    copy_truncated(path.as_bytes(), unsafe {
-        std::slice::from_raw_parts_mut(out, size as usize)
-    })
+    copy_truncated(path.as_bytes(), out_buffer(out, size))
 }
 
 fn title_path(module: *mut c_void) -> Option<String> {
@@ -107,10 +111,15 @@ pub extern "system" fn LoadLibraryExA(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
-    {
-        return handle;
+    if !name.is_null() {
+        if let Some(handle) = load_module(&narrow(name), flags) {
+            return handle;
+        }
+        if as_data(flags)
+            && let Some(path) = crate::modules::files::narrow(name.cast())
+        {
+            return host::load_library_ex_w(path.as_ptr(), file, flags);
+        }
     }
     host::load_library_ex_a(name, file, flags)
 }
@@ -121,19 +130,42 @@ pub extern "system" fn LoadLibraryExW(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
-    {
-        return handle;
+    if !name.is_null() {
+        if let Some(handle) = load_module(&wide(name), flags) {
+            return handle;
+        }
+        // A data load from a virtual drive: the host reads its host path.
+        if as_data(flags)
+            && let Some(path) = crate::modules::files::host_wide(name)
+        {
+            return host::load_library_ex_w(path.as_ptr(), file, flags);
+        }
     }
     host::load_library_ex_w(name, file, flags)
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
 /// `LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE)`, `AS_IMAGE_RESOURCE`): those run
-/// no code, so a title DLL we have not mapped can go to the host.
+/// no code, so they map no title DLL of ours (see [`as_data`]).
 fn runs_code(flags: u32) -> bool {
     flags & (0x1 | 0x2 | 0x20 | 0x40) == 0
+}
+
+/// True for loads as data or resources (`LOAD_LIBRARY_AS_DATAFILE`
+/// (`_EXCLUSIVE`), `AS_IMAGE_RESOURCE`). Not `DONT_RESOLVE_DLL_REFERENCES`
+/// alone: that maps the image as code, and `GetProcAddress` finds its
+/// exports.
+fn as_data(flags: u32) -> bool {
+    flags & (0x2 | 0x20 | 0x40) != 0
+}
+
+/// [`find_module`] for a `LoadLibraryEx` with `flags`: a load as data is
+/// left to the host where [`find_module`] would refuse it.
+fn load_module(path: &str, flags: u32) -> Option<*mut c_void> {
+    match find_module(path, runs_code(flags)) {
+        Some(handle) if handle.is_null() && as_data(flags) => None,
+        found => found,
+    }
 }
 
 pub extern "system" fn LoadLibraryA(name: *const u8) -> *mut c_void {
@@ -448,6 +480,13 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
 /// where the process ends.
 pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {}
 
+/// `VirtualFree`: runs the host `VirtualFree` under a per-range in-flight lock
+/// and updates tracked `XMemVirtualAlloc` ranges so overlapping allocations or
+/// frees serialize cleanly without holding `VIRTUAL_STATE` across syscalls.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    crate::modules::xmem::virtual_free_tracked(address, size, free_type, host::virtual_free)
+}
+
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
@@ -458,6 +497,7 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
@@ -475,6 +515,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetProcAddress),
             hle_export!(FreeLibrary),
             hle_export!(DisableThreadLibraryCalls),
+            hle_export!(VirtualFree),
             hle_export!(OutputDebugStringA),
             hle_export!(OutputDebugStringW),
             hle_export!(exit),
@@ -505,6 +546,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
+    use windows_sys::Win32::System::Memory::VirtualFree;
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
     unsafe extern "C" {
@@ -564,6 +606,11 @@ mod host {
     pub(super) fn free_library(module: *mut c_void) -> i32 {
         // SAFETY: see above.
         unsafe { FreeLibrary(module) }
+    }
+
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        // SAFETY: see above.
+        unsafe { VirtualFree(address, size, free_type) }
     }
 
     pub(super) fn disable_thread_library_calls(module: *mut c_void) -> i32 {
@@ -627,5 +674,65 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_file_load_of_unknown_dll_goes_to_the_host() {
+        // A title reading resources from a DLL of its own it never mapped:
+        // a load that runs no code goes to the host (`runs_code`).
+        let as_data = 0x2; // LOAD_LIBRARY_AS_DATAFILE
+        assert_eq!(load_module("title_res.dll", as_data), None);
+        // Loads that run code, and handle lookups, are still refused.
+        assert_eq!(load_module("title_res.dll", 0), Some(std::ptr::null_mut()));
+        assert_eq!(find_module("title_res.dll", false), Some(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn unresolved_load_of_unknown_dll_stays_refused() {
+        // `DONT_RESOLVE_DLL_REFERENCES` alone maps the image as code: its
+        // exports would reach the title through `GetProcAddress`.
+        let unresolved = 0x1;
+        assert_eq!(load_module("title_res.dll", unresolved), Some(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn data_file_load_reads_through_a_mounted_drive() {
+        // `N:` is the title's folder; its resource DLL is only there.
+        let root = std::env::temp_dir().join(format!("larp-kernel-mount-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dll = std::path::Path::new(&system).join(r"System32\version.dll");
+        std::fs::copy(dll, root.join("title_res.dll")).unwrap();
+        crate::modules::files::mount_at('N', &root);
+        let as_data = 0x2; // LOAD_LIBRARY_AS_DATAFILE
+        let free = |h: *mut c_void| {
+            // SAFETY: a module handle the host loader returned.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(h) };
+        };
+        let name: Vec<u16> = "N:\\title_res.dll\0".encode_utf16().collect();
+        let wide = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), as_data);
+        let narrow = LoadLibraryExA(c"N:\\title_res.dll".as_ptr().cast(), std::ptr::null_mut(), as_data);
+        for h in [wide, narrow] {
+            if !h.is_null() {
+                free(h);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!wide.is_null(), "LoadLibraryExW: the mounted file");
+        assert!(!narrow.is_null(), "LoadLibraryExA: the mounted file");
+    }
+
+    #[test]
+    fn empty_buffer_with_null_pointer_is_insufficient() {
+        let text: Vec<u16> = "C:\\x.exe".encode_utf16().collect();
+        assert_eq!(copy_truncated(&text, out_buffer(std::ptr::null_mut::<u16>(), 0)), 0);
+        let mut room = [0u16; 4];
+        assert_eq!(copy_truncated(&text, out_buffer(room.as_mut_ptr(), 4)), 4);
+        assert_eq!(room, [u16::from(b'C'), u16::from(b':'), u16::from(b'\\'), 0]);
     }
 }

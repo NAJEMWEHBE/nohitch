@@ -1582,23 +1582,50 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
-/// What each of the layer's threads that does a frame's work beside the
-/// title's threads calls first (`larp-hle`'s placement: binds it where
-/// the title's threads run).
+/// What each of the layer's latency-critical frame threads calls first
+/// (`larp-hle`'s placement: keeps them off secondary-only masks in split mode,
+/// or binds them alongside title threads in `fast-shared`).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
-/// Sets what each of the layer's frame threads calls first.
+/// What each of the layer's background service threads (`larp-relay`,
+/// `larp-land`, `larp-late-wait`, `larp-value-wait`) calls first
+/// (`larp-hle`'s placement: binds them to secondary cores when enough
+/// secondary cores exist).
+static ON_BACKGROUND_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the layer's latency-critical frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
-/// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
+/// Sets what each of the layer's background service threads calls first.
+pub fn on_background_frame_thread(start: fn()) {
+    let _ = ON_BACKGROUND_FRAME_THREAD.set(start);
+}
+
+fn select_background_hook(background: Option<fn()>, frame: Option<fn()>) -> Option<fn()> {
+    background.or(frame)
+}
+
+/// Called first by each of the layer's latency-critical frame threads: the
+/// shadow refresh workers (`larp-wide-*`), the texture thread (`larp-textures`),
+/// the frame pacer (`larp-frame-pacer`), and async submit workers. The layer's
+/// other threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by each of the layer's genuinely background service threads:
+/// the relay (`larp-relay`), its helper (`larp-late-wait`), the lander
+/// (`larp-land`), and the memory value watcher (`larp-value-wait`).
+pub(crate) fn background_frame_thread() {
+    if let Some(start) = select_background_hook(
+        ON_BACKGROUND_FRAME_THREAD.get().copied(),
+        ON_FRAME_THREAD.get().copied(),
+    ) {
         start();
     }
 }
@@ -1659,10 +1686,11 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -1671,6 +1699,16 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
     })
     .as_ref()
+}
+
+/// The host GPU if already initialized; never creates a D3D12 device.
+pub(crate) fn host_if_ready() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
+/// Whether [`host`] has already run device initialization (whether it succeeded or failed).
+pub(crate) fn host_initialized() -> bool {
+    HOST.get().is_some()
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -1861,6 +1899,25 @@ fn held_place(copy: usize, fed: bool) -> usize {
     if fed { HELD_LATELY } else { (copy >> 6) % HELD_LATELY }
 }
 
+/// Per-list GPU-write epoch counter, incremented whenever `Shadow::gpu_writes`
+/// records a shader or on-card write into a shadow copy on the list.
+#[derive(Default)]
+pub(crate) struct GpuWriteEpoch(std::sync::atomic::AtomicU64);
+
+impl GpuWriteEpoch {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    pub(crate) fn note(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -1984,6 +2041,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Moved wherever a GPU write into a shadow copy (`Shadow::gpu_writes`,
+    /// including on-card copies such as `copy_owned`) is recorded on this list.
+    gpu_write_epoch: GpuWriteEpoch,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -4500,8 +4560,36 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(FenceRef, u64),
+}
+
+/// A fence a signal in the line names, with a reference of its own while
+/// the signal waits: the title may let go of the fence before the flights
+/// land.
+struct FenceRef(usize);
+
+impl FenceRef {
+    fn new(fence: usize) -> FenceRef {
+        crate::object::add_ref(fence as crate::object::This);
+        FenceRef(fence)
+    }
+
+    fn this(&self) -> crate::object::This {
+        self.0 as crate::object::This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        // SAFETY: a fence of ours, alive through the reference taken in
+        // `new`; its release is slot 2 of its table.
+        unsafe {
+            let table = *(self.0 as *const *const *const ());
+            let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*table.add(2));
+            release(self.this());
+        }
+    }
 }
 
 struct Line {
@@ -5535,16 +5623,25 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !signal_behind(&mut line, fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
-    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
+    true
+}
+
+/// [`late_signal`] on `line`: puts the signal behind what the line holds,
+/// if it holds anything or a settle is under way. Whether it did.
+fn signal_behind(line: &mut Line, fence: usize, value: u64) -> bool {
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(FenceRef::new(fence), value));
+    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -5646,7 +5743,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    background_frame_thread();
     loop {
         let landed = {
             let mut line = line();
@@ -5668,7 +5765,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
+    background_frame_thread();
     loop {
         {
             let mut line = line();
@@ -5762,7 +5859,7 @@ struct RelayFetch {
 /// texture's one-time creation, [`Host::upload_buffer`] and the read of
 /// title memory itself.
 fn relay_worker() {
-    frame_thread();
+    background_frame_thread();
     let Some(host) = host() else {
         return;
     };
@@ -6557,6 +6654,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                gpu_write_epoch: GpuWriteEpoch::new(),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -8581,7 +8679,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
             }
         }
         if last > 0 {
@@ -10613,6 +10711,7 @@ impl HostList {
             card_closed: Mutex::default(),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+            gpu_write_epoch: GpuWriteEpoch::new(),
             _alive: Counted::new(),
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
@@ -12064,6 +12163,17 @@ impl HostList {
     /// the list asked for is in `refreshed`.
     pub(crate) fn refresh_key(&self) -> (u64, u64) {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
+    }
+
+    /// Notes that a GPU write (shader UAV write or on-card copy such as
+    /// `list::copy_owned`) modified a shadow copy on this list.
+    pub(crate) fn note_gpu_write(&self) {
+        self.gpu_write_epoch.note();
+    }
+
+    /// How many GPU writes into shadow copies this list has recorded so far.
+    pub(crate) fn gpu_write_epoch(&self) -> u64 {
+        self.gpu_write_epoch.get()
     }
 
     /// Diagnostics (the repeat check): whether the list asked a refresh of
@@ -15771,6 +15881,49 @@ mod touch_tests {
 }
 
 #[cfg(test)]
+mod late_signal_tests {
+    use super::*;
+    use crate::object::{S_OK, This};
+
+    /// A fence's release through its table (slot 2): its references left.
+    fn release_fence(f: This) -> u32 {
+        // SAFETY: a live fence of ours.
+        unsafe {
+            let vtbl = *(f as *const *const *const ());
+            let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+            rel(f)
+        }
+    }
+
+    #[test]
+    fn a_signal_behind_the_flights_keeps_its_fence_alive() {
+        let mut f: This = std::ptr::null_mut();
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+        // A line of its own (not the shared one), with a settle under way:
+        // the signal goes behind it.
+        let mut line = Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: true,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        };
+        assert!(signal_behind(&mut line, f as usize, 5));
+        // The title's reference, the line's, and one the test keeps so the
+        // fence is never read freed.
+        assert_eq!(crate::object::add_ref(f), 3, "a signal behind the flights does not keep its fence");
+        // The title lets go first: the fence stays for the signal.
+        assert_eq!(release_fence(f), 2);
+        // Landed (or dropped): the line lets go of its reference.
+        line.line.clear();
+        assert_eq!(release_fence(f), 0);
+    }
+}
+
+#[cfg(test)]
 mod present_tests {
     use super::*;
     use larp_core::telemetry::{
@@ -16159,6 +16312,21 @@ mod per_draw_tests {
             partition_runs_by_queue(GRAPHICS, true, &[true, false]),
             vec![(COMPUTE, 0..1), (GRAPHICS, 1..2)]
         );
+    }
+
+    #[test]
+    fn background_thread_hook_prefers_background_and_falls_back_to_frame() {
+        fn frame_fn() {}
+        fn bg_fn() {}
+        assert_eq!(
+            select_background_hook(Some(bg_fn), Some(frame_fn)).map(|f| f as *const () as usize),
+            Some(bg_fn as *const () as usize)
+        );
+        assert_eq!(
+            select_background_hook(None, Some(frame_fn)).map(|f| f as *const () as usize),
+            Some(frame_fn as *const () as usize)
+        );
+        assert!(select_background_hook(None, None).is_none());
     }
 
     #[test]

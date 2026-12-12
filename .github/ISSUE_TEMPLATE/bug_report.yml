@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! Please run `node tools/diag-bundle.mjs` first — it creates a privacy-scrubbed diagnostic summary with zero personal paths or secrets.
+        Thanks for reporting a bug! Please run `node tools/diag-bundle.mjs` first — it creates a diagnostic summary with user-profile paths, IPv4 addresses, e-mail addresses, your host and user names and common token formats scrubbed. It does not catch every secret (IPv6 addresses and unusual token formats pass through), so read the bundle before you share it.
         **Never attach copyrighted game files, keys, or unredacted personal logs.**
 
   - type: dropdown

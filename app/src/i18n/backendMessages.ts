@@ -135,6 +135,21 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
     format: (locale, m) => translate(locale, 'backend.cannotTrackRuntime', { error: m[1] }),
   },
   {
+    regex: /^Could not open file picker: (.+)$/,
+    format: (locale, m) =>
+      translate(locale, 'backend.cannotOpenFilePicker', { error: translateBackendMessage(locale, m[1]) }),
+  },
+  {
+    regex: /^Could not read Runtime status: (.+)$/,
+    format: (locale, m) =>
+      translate(locale, 'backend.cannotReadRuntimeStatus', { error: translateBackendMessage(locale, m[1]) }),
+  },
+  {
+    regex: /^Could not stop Runtime: (.+)$/,
+    format: (locale, m) =>
+      translate(locale, 'backend.cannotStopRuntime', { error: translateBackendMessage(locale, m[1]) }),
+  },
+  {
     regex: /^Cache clear refused: (.+)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cacheClearRefused', {

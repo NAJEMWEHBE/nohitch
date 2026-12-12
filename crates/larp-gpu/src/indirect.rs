@@ -439,105 +439,105 @@ pub(crate) enum Bound {
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
 const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    "0ea6fac38d096770", // shadow-mask denoise: by content
+    "1f1fbd86759b3da2", // scalar-form decal tile reduction: 129,600 at 2160p
+    "2dc364df5d3278b8", // final gather 1: 115,200 at 1440p
+    "34992f2b65a789a5", // temporal resolve 1: 129,600 at 2160p
+    "559d9f0184e15fe3", // shadow rays: by content
+    "71883e40620a567a", // temporal resolve 2: 129,600 at 2160p
+    "940c2635dc1312f4", // final gather 2: 115,200 at 1440p
+    "b96880482a17f632", // vector-form decal tile reduction
+    "c4183d3cbee28e8e", // vector-form decal resolve
+    "cad2edef5ecea3ba", // transmission pass: 129,600 at 2160p
+    "e4a9f58e3acfcf7b", // scalar-form decal resolve
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
 /// order.
 const BOUNDED: &[(&str, Bound)] = &[
-    ("0184869d6e47e5fa", Bound::Writer), // Gather_Classified_8
-    ("037ba4fa5aecbf89", Bound::Writer), // Gather_Classified_15
-    ("06796b9a23b4a7b1", Bound::Writer), // GatherRaymarchedLocalLightsClassified13
-    ("0a4eca09cad151c0", Bound::Writer), // Gather_Classified_31
-    ("0d6e8ac93ccea91b", Bound::Writer), // GatherRaymarchedLocalLightsClassified6
-    ("13f18b271bfdaca6", Bound::Writer), // GatherRaymarchedLocalLightsClassified28
-    ("1ac5f63486c4698b", Bound::Writer), // GatherRaymarchedLocalLightsClassified30
-    ("20ab5ea44cad8dca", Bound::Writer), // GatherRaymarchedLocalLightsClassified3
-    ("26cf79a814c4a7c8", Bound::Writer), // Gather_Classified_25
-    ("2854b7f2e22168ed", Bound::Screen), // NearPlaneTileClassificationSingleRender_UseEarlyOut
-    ("2862e80ae0bfbd1f", Bound::Writer), // Gather_Classified_5
-    ("2d1a812e23c2b70f", Bound::Writer), // GatherRaymarchedLocalLightsClassified11
-    ("2dc1a06791036e46", Bound::Writer), // GatherRaymarchedLocalLightsClassified8
-    ("374e035a642e7955", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck_UseEarlyOut
-    ("38c735dff962d023", Bound::Writer), // Sweep
-    ("3b471c122be79b3e", Bound::Cpu), // BatchCullMeshlets
-    ("481d8caa494c661c", Bound::Writer), // Gather_Classified_22
-    ("4a88a9732b2f30c4", Bound::Writer), // GatherRaymarchedLocalLightsClassified10
-    ("4c97c2ac777ebc3c", Bound::Writer), // GatherRaymarchedLocalLightsClassified5
-    ("4c9cd93d98b9347f", Bound::Writer), // GatherRaymarchedLocalLightsClassified15
-    ("4fed4bf6248dbea2", Bound::Writer), // GatherRaymarchedLocalLightsClassified29
-    ("542917a7b1af4dcd", Bound::Writer), // GatherRaymarchedLocalLightsClassified21
-    ("5b919f378a79b1a1", Bound::Writer), // GatherRaymarchedLocalLightsClassified19
-    ("5d31643ffcd84085", Bound::Writer), // Gather_Classified_27
-    ("5d6ccbb896943e8f", Bound::Screen), // NearPlaneTileClassificationSingleRender
-    ("5e197ce95da2d6ad", Bound::Writer), // GatherRaymarchedLocalLightsClassified22
-    ("63381c3250b287fa", Bound::Screen), // SpatialFilter_Std
-    ("6697dff15287e544", Bound::Writer), // GatherRaymarchedLocalLightsClassified16
-    ("6f47c21364591991", Bound::Screen), // NearPlaneTileClassificationSingleRender_BoundsCheck
-    ("7398df71d31fc190", Bound::Writer), // GatherRaymarchedLocalLightsClassified4
-    ("756fa3f4e4b4e935", Bound::Writer), // Gather_Classified_29
-    ("764ca63daec9c616", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows
-    ("776d835da5ffa646", Bound::Writer), // Gather_Classified_18
-    ("782e8e19cfa21ce1", Bound::Writer), // GatherRaymarchedLocalLightsClassified12
-    ("7a071f906f98311b", Bound::Writer), // GatherRaymarchedLocalLightsClassified20
-    ("7c1419b5888b6d38", Bound::Writer), // Gather_Classified_4
-    ("7cd148448c6f5f5e", Bound::Screen), // ClearTileSingleRender
-    ("84eafa50504bc9ef", Bound::Writer), // Gather_Classified_16
-    ("85f8e9aba7fde2a6", Bound::Writer), // Gather_Classified_20
-    ("87df99711607dd60", Bound::Writer), // Gather_Classified_19
-    ("8a7b68076089f7a8", Bound::Writer), // Gather_Classified_17
-    ("8bbcbda6008eaa37", Bound::Writer), // Gather_Classified_2
-    ("8d0899ce5fcf72a7", Bound::Writer), // GatherRaymarchedLocalLightsClassified9
-    ("90f66a7ce8cd6085", Bound::Writer), // Gather_Classified_7
-    ("9146291b38ea9ce1", Bound::Cpu), // BatchCullInitArgs
-    ("915ed81ea580a276", Bound::Writer), // Gather_Classified_3
-    ("919bafe017d59512", Bound::Writer), // Gather_Classified_11
-    ("95233550c259a69e", Bound::Writer), // GatherRaymarchedLocalLightsClassified31
-    ("962a7cfc5520cf4f", Bound::Writer), // GatherRaymarchedLocalLightsClassified7
-    ("982f3cccd5c04294", Bound::Writer), // ReconstructRaymarchClassifiedNoAlpha
-    ("9c15f00bc28065f6", Bound::Writer), // GatherRaymarchedLocalLightsClassified0
-    ("9c6637ef8c1f1d96", Bound::Writer), // Gather_Classified_13
-    ("a76402b7158613cf", Bound::Writer), // Gather_Classified_23
-    ("a9983f75e1e974a1", Bound::Writer), // GatherRaymarchedLocalLightsClassified14
-    ("aa1b3f9d32f16240", Bound::Screen), // FillTileSingleRender
-    ("ab8bd5a9904baf76", Bound::Writer), // GatherRaymarchedLocalLightsClassified2
-    ("b3077d23eaff71b8", Bound::Writer), // Gather_Classified_14
-    ("b461734931c923ed", Bound::Writer), // GatherRaymarchedLocalLightsClassified18
-    ("b4939788e50c1ed7", Bound::Writer), // Gather_Classified_12
-    ("b90ad53ea8b086b0", Bound::Writer), // GatherRaymarchedLocalLightsClassified26
-    ("bba90b2f0ff2eada", Bound::Writer), // Gather_Classified_9
-    ("bc6ca78d5425c179", Bound::Writer), // Gather_Classified_1
-    ("c33149466b5352ed", Bound::Writer), // Gather_Classified_28
-    ("c5c4a7e31b5aa399", Bound::Writer), // GatherRaymarchedLocalLightsClassified27
-    ("c7feccae4e01e454", Bound::Writer), // Gather_Classified_0
-    ("ce30cb330ef34306", Bound::Writer), // Gather_Classified_10
-    ("d1934235b4c1a802", Bound::Writer), // GatherRaymarchedLocalLightsClassified17
-    ("d6328cc01ebc6026", Bound::Screen), // FillTileSingleRender_BoundsCheck
-    ("d650520811a54b13", Bound::Screen), // ClearTileSingleRender_BoundsCheck
-    ("d9978c76c746d809", Bound::Writer), // ReconstructRaymarchClassifiedFull
-    ("dafaedf3b3cf3c09", Bound::Writer), // GatherRaymarchedLocalLightsClassified1
-    ("db18772fff8e2c62", Bound::Writer), // Gather_Classified_21
-    ("dd1a1a8167ae636e", Bound::Writer), // Gather_Classified_24
-    ("df3aef23e6df0b24", Bound::Writer), // Gather_Classified_6
-    ("e1efefa86dc88889", Bound::Writer), // ComputeTimestep
-    ("e5008781a83e9e6d", Bound::Writer), // Gather_Classified_26
-    ("e510f34f4e2abadb", Bound::Writer), // GatherRaymarchedLocalLightsClassified23
-    ("e71c92f2a86c8760", Bound::Writer), // GatherRaymarchedLocalLightsClassified24
-    ("e8dae012dd07a9ba", Bound::Cpu), // BatchCullMeshlets_ParaboloidShadows_Prev
-    ("ede59e0c382bd4d9", Bound::Writer), // Gather_Classified_30
-    ("fb251bdc3c450bd3", Bound::Writer), // GatherRaymarchedLocalLightsClassified25
-    ("fc5e66f8f873d3bb", Bound::Cpu), // BatchCullMeshlets_Prev
-    ("ff6fdf23ce0b9048", Bound::Screen), // SpatialFilter
+    ("0184869d6e47e5fa", Bound::Writer), // gather 8
+    ("037ba4fa5aecbf89", Bound::Writer), // gather 15
+    ("06796b9a23b4a7b1", Bound::Writer), // light gather 13
+    ("0a4eca09cad151c0", Bound::Writer), // gather 31
+    ("0d6e8ac93ccea91b", Bound::Writer), // light gather 6
+    ("13f18b271bfdaca6", Bound::Writer), // light gather 28
+    ("1ac5f63486c4698b", Bound::Writer), // light gather 30
+    ("20ab5ea44cad8dca", Bound::Writer), // light gather 3
+    ("26cf79a814c4a7c8", Bound::Writer), // gather 25
+    ("2854b7f2e22168ed", Bound::Screen), // tile classifier 2
+    ("2862e80ae0bfbd1f", Bound::Writer), // gather 5
+    ("2d1a812e23c2b70f", Bound::Writer), // light gather 11
+    ("2dc1a06791036e46", Bound::Writer), // light gather 8
+    ("374e035a642e7955", Bound::Screen), // tile classifier 4
+    ("38c735dff962d023", Bound::Writer), // sweep pass
+    ("3b471c122be79b3e", Bound::Cpu), // meshlet cull 1
+    ("481d8caa494c661c", Bound::Writer), // gather 22
+    ("4a88a9732b2f30c4", Bound::Writer), // light gather 10
+    ("4c97c2ac777ebc3c", Bound::Writer), // light gather 5
+    ("4c9cd93d98b9347f", Bound::Writer), // light gather 15
+    ("4fed4bf6248dbea2", Bound::Writer), // light gather 29
+    ("542917a7b1af4dcd", Bound::Writer), // light gather 21
+    ("5b919f378a79b1a1", Bound::Writer), // light gather 19
+    ("5d31643ffcd84085", Bound::Writer), // gather 27
+    ("5d6ccbb896943e8f", Bound::Screen), // tile classifier 1
+    ("5e197ce95da2d6ad", Bound::Writer), // light gather 22
+    ("63381c3250b287fa", Bound::Screen), // spatial filter 2
+    ("6697dff15287e544", Bound::Writer), // light gather 16
+    ("6f47c21364591991", Bound::Screen), // tile classifier 3
+    ("7398df71d31fc190", Bound::Writer), // light gather 4
+    ("756fa3f4e4b4e935", Bound::Writer), // gather 29
+    ("764ca63daec9c616", Bound::Cpu), // meshlet cull 3
+    ("776d835da5ffa646", Bound::Writer), // gather 18
+    ("782e8e19cfa21ce1", Bound::Writer), // light gather 12
+    ("7a071f906f98311b", Bound::Writer), // light gather 20
+    ("7c1419b5888b6d38", Bound::Writer), // gather 4
+    ("7cd148448c6f5f5e", Bound::Screen), // tile clear 1
+    ("84eafa50504bc9ef", Bound::Writer), // gather 16
+    ("85f8e9aba7fde2a6", Bound::Writer), // gather 20
+    ("87df99711607dd60", Bound::Writer), // gather 19
+    ("8a7b68076089f7a8", Bound::Writer), // gather 17
+    ("8bbcbda6008eaa37", Bound::Writer), // gather 2
+    ("8d0899ce5fcf72a7", Bound::Writer), // light gather 9
+    ("90f66a7ce8cd6085", Bound::Writer), // gather 7
+    ("9146291b38ea9ce1", Bound::Cpu), // meshlet-cull setup
+    ("915ed81ea580a276", Bound::Writer), // gather 3
+    ("919bafe017d59512", Bound::Writer), // gather 11
+    ("95233550c259a69e", Bound::Writer), // light gather 31
+    ("962a7cfc5520cf4f", Bound::Writer), // light gather 7
+    ("982f3cccd5c04294", Bound::Writer), // reconstruction 1
+    ("9c15f00bc28065f6", Bound::Writer), // light gather 0
+    ("9c6637ef8c1f1d96", Bound::Writer), // gather 13
+    ("a76402b7158613cf", Bound::Writer), // gather 23
+    ("a9983f75e1e974a1", Bound::Writer), // light gather 14
+    ("aa1b3f9d32f16240", Bound::Screen), // tile fill 1
+    ("ab8bd5a9904baf76", Bound::Writer), // light gather 2
+    ("b3077d23eaff71b8", Bound::Writer), // gather 14
+    ("b461734931c923ed", Bound::Writer), // light gather 18
+    ("b4939788e50c1ed7", Bound::Writer), // gather 12
+    ("b90ad53ea8b086b0", Bound::Writer), // light gather 26
+    ("bba90b2f0ff2eada", Bound::Writer), // gather 9
+    ("bc6ca78d5425c179", Bound::Writer), // gather 1
+    ("c33149466b5352ed", Bound::Writer), // gather 28
+    ("c5c4a7e31b5aa399", Bound::Writer), // light gather 27
+    ("c7feccae4e01e454", Bound::Writer), // gather 0
+    ("ce30cb330ef34306", Bound::Writer), // gather 10
+    ("d1934235b4c1a802", Bound::Writer), // light gather 17
+    ("d6328cc01ebc6026", Bound::Screen), // tile fill 2
+    ("d650520811a54b13", Bound::Screen), // tile clear 2
+    ("d9978c76c746d809", Bound::Writer), // reconstruction 2
+    ("dafaedf3b3cf3c09", Bound::Writer), // light gather 1
+    ("db18772fff8e2c62", Bound::Writer), // gather 21
+    ("dd1a1a8167ae636e", Bound::Writer), // gather 24
+    ("df3aef23e6df0b24", Bound::Writer), // gather 6
+    ("e1efefa86dc88889", Bound::Writer), // timestep computation
+    ("e5008781a83e9e6d", Bound::Writer), // gather 26
+    ("e510f34f4e2abadb", Bound::Writer), // light gather 23
+    ("e71c92f2a86c8760", Bound::Writer), // light gather 24
+    ("e8dae012dd07a9ba", Bound::Cpu), // meshlet cull 4
+    ("ede59e0c382bd4d9", Bound::Writer), // gather 30
+    ("fb251bdc3c450bd3", Bound::Writer), // light gather 25
+    ("fc5e66f8f873d3bb", Bound::Cpu), // meshlet cull 2
+    ("ff6fdf23ce0b9048", Bound::Screen), // spatial filter 1
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title

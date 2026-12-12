@@ -2,7 +2,7 @@
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
 &[
-    // CS_CollectTriangles_Meshlets (1024 x 1 x 1: sixteen console waves; 32 KiB of LDS
+    // a triangle-collection pass over meshlets (1024 x 1 x 1: sixteen console waves; 32 KiB of LDS
     // allocated). Per group: dword 0 the highest visible triangle index, 1 the compaction
     // counter, 2 the visible count, 3 the base of the group's indices, 4.. one bit per triangle.
     // - 0x50-0x64: thread 0 sets dwords 0-3; 0x7c-0xcc: every thread zeroes the bit words, 0x1ff7
@@ -30,7 +30,7 @@
     // group's range, in another order among the group's waves (which race for dword 1 on the
     // console as well).
     (0x6b82_bc7d_2201_6cb5, 8187),
-    // CS_CollectTriangles (1024 x 1 x 1; 32 KiB of LDS allocated): the program above in another
+    // a triangle-collection pass (1024 x 1 x 1; 32 KiB of LDS allocated): the program above in another
     // build, with the same LDS layout, the same phases and the same count of every LDS, barrier
     // and lane instruction; only the culling and the tail differ.
     // - 0x50-0x64: thread 0 sets dwords 0-3; 0x7c-0xcc: every thread zeroes the bit words 4..8186
@@ -50,7 +50,7 @@
     //   count, 0x34c0). Reads, and atomics on dword 1 alone.
     // - 0x357c-0x35ac: thread 0 reads dwords 2 and 3 for the draw's arguments.
     (0x6832_a9da_15c2_e584, 8187),
-    // CS_BuildProjDecalTrailVertexBufferFromNodes (512 x 1 x 1: eight console waves; 5248 dwords
+    // a decal-trail vertex build (512 x 1 x 1: eight console waves; 5248 dwords
     // of LDS allocated). Dwords 0..1023 sort keys, 1024 the base of the group's output, 1025 the
     // output count, 1026 the record count, 1027.., 2051.., 3075.., 4099.. four payload arrays of
     // 1024 (byte offsets 0x100c and 0x300c, each with its pair 16 x 64 x 4 bytes on).
@@ -77,7 +77,7 @@
     // A host wave reserves its own count on 1026 and adds its own sum to 1025: each kept record
     // still gets a slot of its own, and the group's total is the same.
     (0x1d43_4307_d981_352a, 5123),
-    // CS_BuildProjDecalTrailProjectionBoxInstances (512 x 1 x 1; 5248 dwords of LDS allocated):
+    // a decal-trail box-instance build (512 x 1 x 1; 5248 dwords of LDS allocated):
     // the program above, its code through 0x700 the same up to registers and LDS offsets. Dword
     // 1024 the output count, 1025 the record count, payloads at 1026.., 2050.., 3074.., 4098..
     // (byte offsets 0x1008 and 0x3008), 5122 the output's base.

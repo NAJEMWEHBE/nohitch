@@ -1175,18 +1175,15 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// requests start at the title's Submit and not before.
 ///
 /// The title fills a batch of up to 4,095 requests into a queue of 4,159
-/// (`g_xmem_stream_batch_request_limit` 4095, set by sub_1428CB7D0; the
-/// queue line in the log says its capacity) and only at its own Submit
-/// (`xmem_pager_submit_vfn` 0x1400E88F0) makes their destinations: first
-/// `xmem_pager_flush` 0x140F2C470 maps the batch's pages in its CPU window
-/// (`XMemMapPhysicalPagesScatter`) and its GPU window (the page-mapping
-/// copies) and writes each mapped page's physical frame into
-/// `g_xmem_pager_page_frames` (`xmem_pager_set_page_frame` 0x1455AA6A0,
-/// called only there), the array a page-destination request names; then
-/// it enqueues the status entry and submits. A request started before
-/// that reads the page array of the last mapping of those pages (no code
-/// clears an entry when a page is unmapped: `xmem_pager_take_page_frame`
-/// 0x14221BA60 leaves it) or zeros (`filled`), and an address destination
+/// (the queue line in the log says its capacity) and only at its own
+/// Submit makes their destinations: first its pager maps the batch's
+/// pages in its CPU window (`XMemMapPhysicalPagesScatter`) and its GPU
+/// window (the page-mapping copies) and writes each mapped page's
+/// physical frame into the page-frame array a page-destination request
+/// names; then it enqueues the status entry and submits. A request
+/// started before that reads the page array of the last mapping of those
+/// pages (nothing clears an entry when a page is unmapped) or zeros
+/// (`filled`), and an address destination
 /// in the CPU window is written before its pages are mapped there: the
 /// bytes go to the pages of the range's previous owner, and the pages the
 /// title's resource gets keep what they held. The title sees the request

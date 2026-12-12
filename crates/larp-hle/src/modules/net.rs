@@ -23,7 +23,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::SetLastError;
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 
 use crate::modules::files::host;
 use crate::{HleExport, HleModule, hle_export};
@@ -37,6 +37,7 @@ const WSASERVICE_NOT_FOUND: i32 = 10108;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
 const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180;
+const AF_UNSPEC: u16 = 0;
 const AF_INET: u16 = 2;
 const AF_INET6: u16 = 23;
 const NI_NUMERICHOST: i32 = 0x02;
@@ -45,6 +46,8 @@ const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0006;
 const SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER: u32 = 0xC800_0024;
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
 const WINHTTP_OPTION_PROXY: u32 = 38;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,8 +223,31 @@ fn name_info_flags(sa: *const u8, len: i32, host_wanted: bool, flags: i32) -> Op
 
 // Connects.
 
+/// `AF_UNSPEC` (family 0) in a `sockaddr` of at least 2 bytes: disconnects
+/// a datagram socket without reaching the network.
+fn is_af_unspec(addr: *const u8, len: i32) -> bool {
+    let Ok(len) = usize::try_from(len) else {
+        return false;
+    };
+    if addr.is_null() || len < 2 {
+        return false;
+    }
+    // SAFETY: the title passes `len` readable bytes (at least 2).
+    let b = unsafe { std::slice::from_raw_parts(addr, 2) };
+    u16::from_le_bytes([b[0], b[1]]) == AF_UNSPEC
+}
+
+/// A connect's address: loopback, `AF_UNSPEC` (family 0), or the zero
+/// address, with which a datagram socket drops its default peer (nothing
+/// leaves the machine).
+fn connect_allowed(name: *const u8, len: i32) -> bool {
+    is_af_unspec(name, len)
+        || socket_addr(name, len).is_some_and(|a| a.ip().is_unspecified())
+        || reachable("connect blocked", name, len)
+}
+
 pub extern "system" fn connect(s: Socket, name: *const u8, len: i32) -> i32 {
-    if !reachable("connect blocked", name, len) {
+    if !connect_allowed(name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "connect": extern "system" fn(Socket, *const u8, i32) -> i32)(s, name, len)
@@ -236,7 +262,7 @@ pub extern "system" fn WSAConnect(
     sqos: *const c_void,
     gqos: *const c_void,
 ) -> i32 {
-    if !reachable("connect blocked", name, len) {
+    if !connect_allowed(name, len) {
         return SOCKET_ERROR;
     }
     host!("ws2_32.dll", "WSAConnect": extern "system" fn(Socket, *const u8, i32, *const c_void, *mut c_void, *const c_void, *const c_void) -> i32)(
@@ -398,9 +424,10 @@ extern "system" fn connect_ex(
     real(s, name, len, send, send_len, sent, overlapped)
 }
 
-/// The `ConnectEx` and `WSASendMsg` pointers it hands out are ours; the
-/// multi-pointer query (Registered I/O, whose `RIOSendEx` takes any
-/// address) is refused as by an old system. Other controls pass through.
+/// The `ConnectEx` and `WSASendMsg` pointers it hands out are ours (asked
+/// for overlapped, the query is refused); the multi-pointer query
+/// (Registered I/O, whose `RIOSendEx` takes any address) is refused as by
+/// an old system. Other controls pass through.
 pub extern "system" fn WSAIoctl(
     s: Socket,
     code: u32,
@@ -412,7 +439,10 @@ pub extern "system" fn WSAIoctl(
     overlapped: *mut c_void,
     completion: *const c_void,
 ) -> i32 {
-    if code == SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER {
+    // Overlapped, the pointer could arrive after this returns, where it is
+    // not replaced: the query must complete here.
+    let deferred = !overlapped.is_null() || !completion.is_null();
+    if code == SIO_GET_MULTIPLE_EXTENSION_FUNCTION_POINTER || code == SIO_GET_EXTENSION_FUNCTION_POINTER && deferred {
         wsa_error(WSAEINVAL);
         return SOCKET_ERROR;
     }
@@ -749,16 +779,44 @@ pub extern "system" fn WinHttpOpen(
     if access != WINHTTP_ACCESS_TYPE_NO_PROXY {
         once("HTTP proxy ignored", format!("access type {access}"));
     }
-    host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
+    let session = host!("winhttp.dll", "WinHttpOpen": extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle)(
         agent,
         WINHTTP_ACCESS_TYPE_NO_PROXY,
         std::ptr::null(),
         std::ptr::null(),
         flags,
+    );
+    let never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    never_redirect(
+        session,
+        |s| set_option()(s, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), 4),
+        |s| {
+            host!("winhttp.dll", "WinHttpCloseHandle": extern "system" fn(Handle) -> i32)(s);
+        },
     )
 }
 
-/// See [`WinHttpOpen`]: a proxy set later is accepted and not used.
+/// A redirect is followed inside WinHTTP, past `WinHttpConnect`'s check:
+/// `session` follows none (the title sees the 3xx answer itself), by
+/// `set`. If that fails the session is closed: null, with `set`'s error.
+fn never_redirect(session: Handle, set: impl FnOnce(Handle) -> i32, close: impl FnOnce(Handle)) -> Handle {
+    if session.is_null() || set(session) != 0 {
+        return session;
+    }
+    // SAFETY: no pointers.
+    let error = unsafe { GetLastError() };
+    close(session);
+    // SAFETY: no pointers.
+    unsafe { SetLastError(error) };
+    std::ptr::null_mut()
+}
+
+fn set_option() -> extern "system" fn(Handle, u32, *const c_void, u32) -> i32 {
+    host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)
+}
+
+/// See [`WinHttpOpen`]: a proxy set later is accepted and not used, and
+/// so is a redirect policy.
 pub extern "system" fn WinHttpSetOption(
     handle: Handle,
     option: u32,
@@ -769,9 +827,11 @@ pub extern "system" fn WinHttpSetOption(
         once("HTTP proxy ignored", "WINHTTP_OPTION_PROXY".into());
         return 1;
     }
-    host!("winhttp.dll", "WinHttpSetOption": extern "system" fn(Handle, u32, *const c_void, u32) -> i32)(
-        handle, option, buffer, len,
-    )
+    if option == WINHTTP_OPTION_REDIRECT_POLICY {
+        once("HTTP redirects stay off", "WINHTTP_OPTION_REDIRECT_POLICY".into());
+        return 1;
+    }
+    set_option()(handle, option, buffer, len)
 }
 
 /// Proxy auto-detection asks the network (DHCP, DNS, a PAC download).
@@ -875,5 +935,113 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v4(ip: [u8; 4], port: u16) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[..2].copy_from_slice(&AF_INET.to_le_bytes());
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[4..8].copy_from_slice(&ip);
+        a
+    }
+
+    #[test]
+    fn udp_disconnect_form_is_not_a_destination() {
+        // A datagram socket drops its default peer by connecting to the zero
+        // address: nothing leaves the machine.
+        for zero in [v4([0; 4], 0), v4([0; 4], 9)] {
+            assert!(connect_allowed(zero.as_ptr(), 16));
+        }
+        let mut zero6 = [0u8; 28];
+        zero6[..2].copy_from_slice(&AF_INET6.to_le_bytes());
+        assert!(connect_allowed(zero6.as_ptr(), 28));
+        assert!(connect_allowed(v4([127, 0, 0, 1], 80).as_ptr(), 16));
+        assert!(!connect_allowed(v4([192, 0, 2, 1], 80).as_ptr(), 16));
+    }
+
+    #[test]
+    fn af_unspec_udp_disconnect_is_allowed() {
+        // AF_UNSPEC (family 0) disconnects a datagram socket without reaching the network.
+        let unspec16 = [0u8; 16];
+        assert!(connect_allowed(unspec16.as_ptr(), 16));
+        let unspec2 = [0u8; 2];
+        assert!(connect_allowed(unspec2.as_ptr(), 2));
+        // Too short or null is still rejected.
+        assert!(!connect_allowed(unspec2.as_ptr(), 1));
+        assert!(!connect_allowed(std::ptr::null(), 16));
+    }
+
+    fn last_error() -> i32 {
+        host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32)()
+    }
+
+    #[test]
+    fn extension_pointer_query_refuses_overlapped() {
+        // Overlapped, the host may hand the pointer out later, past the
+        // substitution: such a query is refused before the host sees it.
+        let guid = WSAID_CONNECTEX;
+        let mut out = 0usize;
+        let mut returned = 0u32;
+        let mut overlapped = [0u8; 32];
+        let result = WSAIoctl(
+            INVALID_SOCKET,
+            SIO_GET_EXTENSION_FUNCTION_POINTER,
+            (&raw const guid).cast(),
+            16,
+            (&raw mut out).cast(),
+            8,
+            &mut returned,
+            overlapped.as_mut_ptr().cast(),
+            std::ptr::null(),
+        );
+        assert_eq!((result, last_error(), out), (SOCKET_ERROR, WSAEINVAL, 0));
+    }
+
+    #[test]
+    fn sessions_never_follow_redirects() {
+        let query = host!("winhttp.dll", "WinHttpQueryOption": extern "system" fn(Handle, u32, *mut c_void, *mut u32) -> i32);
+        let close = host!("winhttp.dll", "WinHttpCloseHandle": extern "system" fn(Handle) -> i32);
+        let policy = |h: Handle| {
+            let (mut v, mut len) = (u32::MAX, 4u32);
+            assert_ne!(query(h, WINHTTP_OPTION_REDIRECT_POLICY, (&raw mut v).cast(), &mut len), 0);
+            v
+        };
+        let session = WinHttpOpen(std::ptr::null(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0);
+        assert!(!session.is_null());
+        assert_eq!(policy(session), 0, "redirects off");
+        let always = 2u32;
+        WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const always).cast(), 4);
+        assert_eq!(policy(session), 0, "a title cannot turn them back on");
+        close(session);
+    }
+
+    #[test]
+    fn session_closes_when_redirects_cannot_be_turned_off() {
+        const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+        let session = std::ptr::without_provenance_mut::<c_void>(0x1234);
+        let mut closed = None;
+        let fail = |_| {
+            // SAFETY: no pointers.
+            unsafe { SetLastError(ERROR_NOT_ENOUGH_MEMORY) };
+            0
+        };
+        let close = |h| {
+            // SAFETY: no pointers. (Closing may set its own error.)
+            unsafe { SetLastError(0) };
+            closed = Some(h);
+        };
+        assert!(never_redirect(session, fail, close).is_null());
+        assert_eq!(closed, Some(session));
+        // SAFETY: no pointers.
+        assert_eq!(unsafe { GetLastError() }, ERROR_NOT_ENOUGH_MEMORY, "the setter's error");
+        // Set: the session is the caller's.
+        let mut closed = false;
+        assert_eq!(never_redirect(session, |_| 1, |_| closed = true), session);
+        assert!(!closed);
     }
 }

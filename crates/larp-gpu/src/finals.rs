@@ -129,10 +129,9 @@ pub(crate) enum Ended {
     /// An event of the title's over them (counted only).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     Replaced,
-    /// `xmem_stream_free_single_chunk_q`.
+    /// A single physical chunk released back to the pager.
     Released,
-    /// `xmem_resource_map_release_q`: a tiny chunk, or a map going back
-    /// whole.
+    /// A tiny chunk, or a map going back whole.
     ReleasedInMap,
     /// A write of ours that puts what shaders wrote back into title memory.
     CopiedBack,
