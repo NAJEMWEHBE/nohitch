@@ -586,7 +586,7 @@ pub(crate) fn inworld_tail_pause() -> bool {
         let on = parse_inworld_tail_pause(std::env::var("LARP_INWORLD_TAIL_PAUSE").ok().as_deref());
         if on {
             tracing::info!(
-                "host pipeline workers: LARP_INWORLD_TAIL_PAUSE=1 enabled (unplayed Background Tail paused during in-world gameplay)"
+                "host pipeline workers: in-world unplayed tail shader pause enabled via LARP_INWORLD_TAIL_PAUSE"
             );
         }
         on
@@ -609,9 +609,11 @@ pub(crate) fn inworld_tail_pause() -> bool {
 ///   `inworld_tail_floor(free_cores, max_workers)` (`2..=4`) worker floor at
 ///   `TailPriority::BelowNormal` even when steady gameplay frame time exceeds 115% of
 ///   the frame-rate target (e.g. 20–25 fps / 40–50 ms frames) so the tail never stalls
-///   indefinitely while free cores sit idle. When `inworld_pause` (`LARP_INWORLD_TAIL_PAUSE=1`)
-///   is enabled, sets `allow_unplayed = false` so only warm Played hydration (`TAIL_WARM`,
-///   `TAIL_WARM_GFX`) runs alongside live `REQUESTED` and `QUEUED` work during gameplay.
+///   indefinitely while free cores sit idle. When `inworld_pause` (`LARP_INWORLD_TAIL_PAUSE`)
+///   is enabled and `active_gameplay` is true, sets `allow_unplayed = false` so only warm
+///   Played hydration (`TAIL_WARM`, `TAIL_WARM_GFX`) runs alongside live `REQUESTED` and
+///   `QUEUED` work during active gameplay, resuming unplayed tail when draws drop on a
+///   pause menu, low-draw loading screen, or return to the title menu.
 /// - During smooth animated menus (`!in_world`): caps general tail at `TAIL_MAX_WORKERS`
 ///   (2) and `TAIL_WARM_GFX` at `TAIL_WARM_GFX_MENU_MAX_WORKERS` (6) at
 ///   `TailPriority::Lowest`, pausing on frame spikes (`> 115%` of target).
@@ -628,6 +630,7 @@ pub(crate) fn tail_policy(
     target_frame_us: u32,
     avail_commit_bytes: u64,
     reserve_bytes: u64,
+    active_gameplay: bool,
     inworld_pause: bool,
 ) -> TailPolicy {
     let paused = TailPolicy {
@@ -667,7 +670,7 @@ pub(crate) fn tail_policy(
         let floor = inworld_tail_floor(free_cores, max_workers);
         return TailPolicy {
             allow: floor > 0,
-            allow_unplayed: !inworld_pause,
+            allow_unplayed: !(inworld_pause && active_gameplay),
             max_workers: floor,
             max_warm_gfx_workers: floor,
             priority: TailPriority::BelowNormal,
@@ -714,6 +717,7 @@ fn current_tail_policy() -> TailPolicy {
         TARGET_FRAME_TIME_US.load(Ordering::Relaxed),
         avail,
         commit_reserve_bytes(),
+        ACTIVE_GAMEPLAY.load(Ordering::Acquire),
         inworld_tail_pause(),
     )
 }
@@ -1336,6 +1340,10 @@ const IN_WORLD_DRAW_THRESHOLD: u64 = 250;
 
 /// Whether the title has entered active world rendering (`draws/frame >= IN_WORLD_DRAW_THRESHOLD`).
 static IN_WORLD: AtomicBool = AtomicBool::new(false);
+/// Live indicator of whether the latest 1-second draw average is active gameplay
+/// (`draws/frame >= IN_WORLD_DRAW_THRESHOLD`); drops back to `false` on pause menus,
+/// low-draw loading screens, or returning to the title menu while [`IN_WORLD`] stays latched.
+static ACTIVE_GAMEPLAY: AtomicBool = AtomicBool::new(false);
 
 /// Live Played Set graphics pipelines kept pre-hydrated (in `Pending::prehydrated` or `Pending::made`).
 static KEPT_PLAYED_GFX: AtomicU64 = AtomicU64::new(0);
@@ -1347,12 +1355,25 @@ static PREHYDRATED: Mutex<Vec<Weak<Pending>>> = Mutex::new(Vec::new());
 /// Whether the in-world commit safety valve has logged its one-time release summary.
 static SAFETY_VALVE_SAID: AtomicBool = AtomicBool::new(false);
 
-/// Records the host's 1-second average draws/frame so commit guards distinguish menu/loading
-/// from in-world gameplay and run the in-world commit safety valve.
-pub(crate) fn note_world_draws(draws_per_frame: u64) {
+/// Updates the one-way [`IN_WORLD`] latch and live [`ACTIVE_GAMEPLAY`] flag from the latest
+/// 1-second average draws/frame, waking paused workers immediately when leaving active gameplay
+/// while `LARP_INWORLD_TAIL_PAUSE` is enabled.
+fn update_world_draws_state(draws_per_frame: u64, inworld_pause: impl FnOnce() -> bool, available: &Condvar) {
     if draws_per_frame >= IN_WORLD_DRAW_THRESHOLD {
         IN_WORLD.store(true, Ordering::Relaxed);
     }
+    let active = draws_per_frame >= IN_WORLD_DRAW_THRESHOLD;
+    let prev = ACTIVE_GAMEPLAY.swap(active, Ordering::Release);
+    if prev && !active && inworld_pause() {
+        available.notify_all();
+    }
+}
+
+/// Records the host's 1-second average draws/frame so commit guards distinguish menu/loading
+/// from in-world gameplay, track live gameplay vs. pause/loading/menu transitions for
+/// `LARP_INWORLD_TAIL_PAUSE`, and run the in-world commit safety valve.
+pub(crate) fn note_world_draws(draws_per_frame: u64) {
+    update_world_draws_state(draws_per_frame, inworld_tail_pause, &AVAILABLE);
     if IN_WORLD.load(Ordering::Relaxed) {
         check_commit_safety_valve();
     }
@@ -3549,7 +3570,7 @@ mod tests {
         let reserve = 4 * GIB;
         // Startup menu hold / pre-first-frame (pre-world): general tail ramps to 16, while
         // TAIL_WARM_GFX is capped at TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
-        let hold_p = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
+        let hold_p = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false, false);
         assert_eq!(
             hold_p,
             TailPolicy {
@@ -3561,7 +3582,7 @@ mod tests {
             }
         );
         // Occluded window while already in-world: full speed for both.
-        let occ_p = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false);
+        let occ_p = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true, false);
         assert_eq!(
             occ_p,
             TailPolicy {
@@ -3573,16 +3594,16 @@ mod tests {
             }
         );
         // Still respects reserve + 1 slot floor.
-        let oom_menu = tail_policy(true, false, false, 0, 16, 8, 0, 0, 16_667, reserve, reserve, false);
+        let oom_menu = tail_policy(true, false, false, 0, 16, 8, 0, 0, 16_667, reserve, reserve, false, false);
         assert!(!oom_menu.allow);
 
         // Any active title thread waiting on a missed pipeline (in_wait > 0) -> paused immediately,
         // even if bulk_building/occluded were set, so live REQUESTED work gets 100% of resources.
-        let wait_p = tail_policy(false, false, true, 1, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
+        let wait_p = tail_policy(false, false, true, 1, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true, false);
         assert!(!wait_p.allow);
 
         // Smooth animated menu (pre-world): general tail capped at 2, TAIL_WARM_GFX capped at 6.
-        let menu_p = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false);
+        let menu_p = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false, false);
         assert_eq!(
             menu_p,
             TailPolicy {
@@ -3594,11 +3615,12 @@ mod tests {
             }
         );
         // Pre-world menu frame-time spike (> 115% of 16,667 us) -> auto-paused.
-        let menu_spike = tail_policy(false, false, false, 0, 16, 8, 22_000, 5_000, 16_667, 10 * GIB, reserve, false);
+        let menu_spike =
+            tail_policy(false, false, false, 0, 16, 8, 22_000, 5_000, 16_667, 10 * GIB, reserve, false, false);
         assert!(!menu_spike.allow);
 
         // Active in-world gameplay with 0 reported free cores -> 2-worker guaranteed floor at BelowNormal.
-        let play_p = tail_policy(false, false, true, 0, 16, 0, 16_000, 8_000, 16_667, 10 * GIB, reserve, false);
+        let play_p = tail_policy(false, false, true, 0, 16, 0, 16_000, 8_000, 16_667, 10 * GIB, reserve, true, false);
         assert_eq!(
             play_p,
             TailPolicy {
@@ -3610,10 +3632,10 @@ mod tests {
             }
         );
         // In-progress 300 ms gameplay hitch (no present for 300 ms after frames started) -> auto-paused, NEVER ramped!
-        let hitch_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 300_000, 16_667, 10 * GIB, reserve, false);
+        let hitch_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 300_000, 16_667, 10 * GIB, reserve, true, false);
         assert!(!hitch_p.allow && hitch_p.priority != TailPriority::Normal);
         // Tight commit (< reserve + 2 GiB) -> auto-paused.
-        let tight_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 8_000, 16_667, 5 * GIB, reserve, false);
+        let tight_p = tail_policy(false, false, true, 0, 16, 8, 16_000, 8_000, 16_667, 5 * GIB, reserve, true, false);
         assert!(!tight_p.allow);
     }
 
@@ -3642,7 +3664,8 @@ mod tests {
 
         // Steady 20 fps (50 ms frames) in-world with 8 free cores -> guaranteed 4-worker
         // BelowNormal floor keeps running instead of pausing forever at >115% of 16.7 ms.
-        let floor_50ms = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
+        let floor_50ms =
+            tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, true, false);
         assert_eq!(
             floor_50ms,
             TailPolicy {
@@ -3655,22 +3678,40 @@ mod tests {
         );
 
         // Steady 20 fps (50 ms frames) with 6 free cores -> 3 workers; with 0 free cores -> 2 workers.
-        let floor_6 = tail_policy(false, false, true, 0, 18, 6, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
+        let floor_6 = tail_policy(false, false, true, 0, 18, 6, 50_000, 20_000, 16_667, 10 * GIB, reserve, true, false);
         assert_eq!(floor_6.max_workers, 3);
         assert_eq!(floor_6.priority, TailPriority::BelowNormal);
-        let floor_0 = tail_policy(false, false, true, 0, 18, 0, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
+        let floor_0 = tail_policy(false, false, true, 0, 18, 0, 50_000, 20_000, 16_667, 10 * GIB, reserve, true, false);
         assert_eq!(floor_0.max_workers, 2);
         assert_eq!(floor_0.priority, TailPriority::BelowNormal);
 
         // Safety guards still pause the floor immediately:
         // 1. Active in-progress freeze (>= 250 ms without a present).
-        assert!(!tail_policy(false, false, true, 0, 18, 8, 50_000, 250_000, 16_667, 10 * GIB, reserve, false).allow);
+        assert!(
+            !tail_policy(false, false, true, 0, 18, 8, 50_000, 250_000, 16_667, 10 * GIB, reserve, true, false).allow
+        );
         // 2. Active PipelineWait on any title thread.
-        assert!(!tail_policy(false, false, true, 1, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false).allow);
+        assert!(
+            !tail_policy(false, false, true, 1, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, true, false).allow
+        );
         // 3. Tight commit headroom (< reserve + 2 GiB).
         assert!(
-            !tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, reserve + 2 * GIB - 1, reserve, false)
-                .allow
+            !tail_policy(
+                false,
+                false,
+                true,
+                0,
+                18,
+                8,
+                50_000,
+                20_000,
+                16_667,
+                reserve + 2 * GIB - 1,
+                reserve,
+                true,
+                false
+            )
+            .allow
         );
 
         // Warm menu unlock invariant is untouched: warm Played pipelines never count as essential,
@@ -3764,7 +3805,7 @@ mod tests {
                     s.spawn(|| {
                         barrier.wait();
                         let policy =
-                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0, false);
+                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0, true, false);
                         let (_p, guard, prio) = pop_work_with_tail(&q, &cv, &busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::BelowNormal);
                         assert!(guard.is_some());
@@ -3807,7 +3848,7 @@ mod tests {
                         // Menu hold (bulk_building = true, in_world = false, 12 workers):
                         // TAIL_WARM_GFX must never exceed TAIL_WARM_GFX_MENU_MAX_WORKERS (6).
                         let policy =
-                            || tail_policy(true, false, false, 0, THREADS, 8, 16_000, 0, 16_667, u64::MAX, 0, false);
+                            || tail_policy(true, false, false, 0, THREADS, 8, 16_000, 0, 16_667, u64::MAX, 0, false, false);
                         let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::Normal);
@@ -3855,7 +3896,7 @@ mod tests {
                     s.spawn(|| {
                         barrier.wait();
                         let policy =
-                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0, false);
+                            || tail_policy(false, false, true, 0, THREADS, 0, 16_000, 5_000, 16_667, u64::MAX, 0, true, false);
                         let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::BelowNormal);
@@ -3901,7 +3942,7 @@ mod tests {
                     s.spawn(|| {
                         barrier.wait();
                         let policy =
-                            || tail_policy(false, false, true, 0, THREADS, 8, 50_000, 20_000, 16_667, u64::MAX, 0, false);
+                            || tail_policy(false, false, true, 0, THREADS, 8, 50_000, 20_000, 16_667, u64::MAX, 0, true, false);
                         let (_p, guard, prio) =
                             pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, policy);
                         assert_eq!(prio, TailPriority::BelowNormal);
@@ -3939,6 +3980,7 @@ mod tests {
         let prev_hold = HOLD.swap(false, Ordering::Relaxed);
         let prev_phases = AT_PHASES.swap(false, Ordering::Relaxed);
         let prev_in_world = IN_WORLD.swap(true, Ordering::Relaxed);
+        let prev_active_gameplay = ACTIVE_GAMEPLAY.swap(true, Ordering::Release);
         note_frame_pacing(50_000, 16_667);
         let steady = current_tail_policy();
         assert!(
@@ -3967,6 +4009,7 @@ mod tests {
         HOLD.store(prev_hold, Ordering::Relaxed);
         AT_PHASES.store(prev_phases, Ordering::Relaxed);
         IN_WORLD.store(prev_in_world, Ordering::Relaxed);
+        ACTIVE_GAMEPLAY.store(prev_active_gameplay, Ordering::Release);
         FREE_TAIL_CORES.store(prev_free, Ordering::Relaxed);
         WORKERS.store(prev_workers, Ordering::Relaxed);
     }
@@ -4243,8 +4286,10 @@ mod tests {
     #[test]
     fn tail_policy_inworld_pause_blocks_unplayed_only() {
         let reserve = 2 * GIB;
-        let off = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false);
-        let on = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, true);
+        let off = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, true, false);
+        let on_active = tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, true, true);
+        let on_paused_menu =
+            tail_policy(false, false, true, 0, 18, 8, 50_000, 20_000, 16_667, 10 * GIB, reserve, false, true);
         assert_eq!(
             off,
             TailPolicy {
@@ -4256,7 +4301,7 @@ mod tests {
             }
         );
         assert_eq!(
-            on,
+            on_active,
             TailPolicy {
                 allow: true,
                 allow_unplayed: false,
@@ -4265,37 +4310,40 @@ mod tests {
                 priority: TailPriority::BelowNormal,
             }
         );
+        assert_eq!(on_paused_menu, off);
     }
 
     #[test]
     fn tail_policy_inworld_pause_never_touches_menu_loading_or_occluded() {
         let reserve = 2 * GIB;
         // Startup menu hold (pre-world bulk build).
-        let menu_hold_off = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
-        let menu_hold_on = tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true);
+        let menu_hold_off =
+            tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false, false);
+        let menu_hold_on =
+            tail_policy(true, false, false, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false, true);
         assert_eq!(menu_hold_on, menu_hold_off);
         assert!(menu_hold_on.allow && menu_hold_on.allow_unplayed);
 
         // World-load phase build while in-world.
-        let loading_off = tail_policy(true, false, true, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, false);
-        let loading_on = tail_policy(true, false, true, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true);
+        let loading_off = tail_policy(true, false, true, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true, false);
+        let loading_on = tail_policy(true, false, true, 0, 16, 8, 16_000, 0, 16_667, 10 * GIB, reserve, true, true);
         assert_eq!(loading_on, loading_off);
         assert!(loading_on.allow && loading_on.allow_unplayed);
 
         // Occluded or pre-first-frame window (in-world and pre-world).
-        let occ_in_off = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false);
-        let occ_in_on = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true);
+        let occ_in_off = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true, false);
+        let occ_in_on = tail_policy(false, true, true, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true, true);
         assert_eq!(occ_in_on, occ_in_off);
         assert!(occ_in_on.allow && occ_in_on.allow_unplayed);
 
-        let pre_frame_off = tail_policy(false, true, false, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false);
-        let pre_frame_on = tail_policy(false, true, false, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, true);
+        let pre_frame_off = tail_policy(false, true, false, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false, false);
+        let pre_frame_on = tail_policy(false, true, false, 0, 16, 8, 0, 0, 16_667, 10 * GIB, reserve, false, true);
         assert_eq!(pre_frame_on, pre_frame_off);
         assert!(pre_frame_on.allow && pre_frame_on.allow_unplayed);
 
         // Smooth animated menu (!in_world).
-        let menu_off = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false);
-        let menu_on = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, true);
+        let menu_off = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false, false);
+        let menu_on = tail_policy(false, false, false, 0, 16, 8, 16_000, 8_000, 16_667, 10 * GIB, reserve, false, true);
         assert_eq!(menu_on, menu_off);
         assert!(menu_on.allow && menu_on.allow_unplayed);
     }
@@ -4303,16 +4351,30 @@ mod tests {
     #[test]
     fn tail_policy_inworld_pause_still_yields_to_live_waits() {
         let reserve = 2 * GIB;
-        let during_wait = tail_policy(false, false, true, 1, 18, 8, 16_000, 5_000, 16_667, 10 * GIB, reserve, true);
+        let during_wait = tail_policy(false, false, true, 1, 18, 8, 16_000, 5_000, 16_667, 10 * GIB, reserve, true, true);
         assert!(!during_wait.allow && !during_wait.allow_unplayed);
         assert_eq!(during_wait.max_workers, 0);
         assert_eq!(during_wait.max_warm_gfx_workers, 0);
 
-        let during_hitch = tail_policy(false, false, true, 0, 18, 8, 16_000, 250_000, 16_667, 10 * GIB, reserve, true);
+        let during_hitch =
+            tail_policy(false, false, true, 0, 18, 8, 16_000, 250_000, 16_667, 10 * GIB, reserve, true, true);
         assert!(!during_hitch.allow && !during_hitch.allow_unplayed);
 
-        let tight_commit =
-            tail_policy(false, false, true, 0, 18, 8, 16_000, 5_000, 16_667, reserve + 2 * GIB - 1, reserve, true);
+        let tight_commit = tail_policy(
+            false,
+            false,
+            true,
+            0,
+            18,
+            8,
+            16_000,
+            5_000,
+            16_667,
+            reserve + 2 * GIB - 1,
+            reserve,
+            true,
+            true,
+        );
         assert!(!tight_commit.allow && !tight_commit.allow_unplayed);
     }
 
@@ -4366,7 +4428,7 @@ mod tests {
         let unplayed = Arc::new(Pending::new(Vec::new(), None));
         q.lock().unwrap().push(&unplayed, TAIL);
 
-        let in_world = AtomicBool::new(true);
+        let active_gameplay = AtomicBool::new(true);
         let saw_paused = AtomicBool::new(false);
         let (tx, rx) = std::sync::mpsc::channel();
 
@@ -4378,14 +4440,15 @@ mod tests {
                     self.1.notify_all();
                 }
             }
-            let _unblock = Unblock(&in_world, &cv);
+            let _unblock = Unblock(&active_gameplay, &cv);
 
             s.spawn(|| {
                 let (p, guard, _prio) = pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, || {
+                    // IN_WORLD stays latched true; only active_gameplay drops when leaving gameplay.
                     let policy = tail_policy(
                         false,
                         false,
-                        in_world.load(Ordering::SeqCst),
+                        true,
                         0,
                         8,
                         8,
@@ -4394,6 +4457,7 @@ mod tests {
                         16_667,
                         u64::MAX,
                         0,
+                        active_gameplay.load(Ordering::SeqCst),
                         true,
                     );
                     if !policy.allow_unplayed {
@@ -4410,16 +4474,206 @@ mod tests {
                 assert!(Instant::now() < deadline, "worker never observed paused unplayed policy");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            // Still paused while in-world: unplayed item must not pop yet.
+            // Still paused while in active gameplay: unplayed item must not pop yet.
             std::thread::sleep(Duration::from_millis(30));
             assert!(rx.try_recv().is_err(), "unplayed tail popped while in-world pause was active");
 
-            // Lift pause (e.g. gameplay returns to menu) WITHOUT notifying the condvar:
-            // worker must wake via TAIL_RECHECK timeout rather than parking forever.
-            in_world.store(false, Ordering::SeqCst);
+            // Lift pause (e.g. pause menu / loading / title menu) WITHOUT notifying the condvar:
+            // worker must wake via TAIL_RECHECK timeout even while IN_WORLD remains true.
+            active_gameplay.store(false, Ordering::SeqCst);
             let got = rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("worker stayed parked indefinitely after unplayed pause lifted");
+            assert!(Arc::ptr_eq(&got, &unplayed));
+        });
+        assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
+        assert_eq!(warm_gfx_busy.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn note_world_draws_lifts_unplayed_pause_on_menu_or_loading_while_keeping_in_world_latched() {
+        let _lock = PROCESS_FLAGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore {
+            in_world: bool,
+            active_gameplay: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                IN_WORLD.store(self.in_world, Ordering::Relaxed);
+                ACTIVE_GAMEPLAY.store(self.active_gameplay, Ordering::Release);
+            }
+        }
+        let _restore = Restore {
+            in_world: IN_WORLD.swap(false, Ordering::Relaxed),
+            active_gameplay: ACTIVE_GAMEPLAY.swap(false, Ordering::Release),
+        };
+
+        let reserve = 2 * GIB;
+        // 1. Enter active gameplay: draws/frame >= IN_WORLD_DRAW_THRESHOLD.
+        note_world_draws(IN_WORLD_DRAW_THRESHOLD + 500);
+        assert!(IN_WORLD.load(Ordering::Relaxed));
+        assert!(ACTIVE_GAMEPLAY.load(Ordering::Acquire));
+        let during_gameplay_on = tail_policy(
+            false,
+            false,
+            IN_WORLD.load(Ordering::Relaxed),
+            0,
+            18,
+            8,
+            50_000,
+            20_000,
+            16_667,
+            10 * GIB,
+            reserve,
+            ACTIVE_GAMEPLAY.load(Ordering::Acquire),
+            true,
+        );
+        assert!(during_gameplay_on.allow);
+        assert!(!during_gameplay_on.allow_unplayed);
+        // Default-OFF safety: with inworld_pause == false, allow_unplayed stays true.
+        let during_gameplay_off = tail_policy(
+            false,
+            false,
+            IN_WORLD.load(Ordering::Relaxed),
+            0,
+            18,
+            8,
+            50_000,
+            20_000,
+            16_667,
+            10 * GIB,
+            reserve,
+            ACTIVE_GAMEPLAY.load(Ordering::Acquire),
+            false,
+        );
+        assert!(during_gameplay_off.allow && during_gameplay_off.allow_unplayed);
+
+        // 2. Player opens pause menu / enters low-draw loading screen / returns to title menu.
+        note_world_draws(12);
+        assert!(IN_WORLD.load(Ordering::Relaxed), "IN_WORLD must stay latched for commit guards");
+        assert!(!ACTIVE_GAMEPLAY.load(Ordering::Acquire), "ACTIVE_GAMEPLAY must drop on low-draw frames");
+        let during_pause_menu = tail_policy(
+            false,
+            false,
+            IN_WORLD.load(Ordering::Relaxed),
+            0,
+            18,
+            8,
+            16_000,
+            5_000,
+            16_667,
+            10 * GIB,
+            reserve,
+            ACTIVE_GAMEPLAY.load(Ordering::Acquire),
+            true,
+        );
+        assert!(during_pause_menu.allow);
+        assert!(
+            during_pause_menu.allow_unplayed,
+            "unplayed tail pause must lift when draws drop below IN_WORLD_DRAW_THRESHOLD"
+        );
+
+        // 3. Returning to active gameplay at exact threshold re-engages the unplayed pause.
+        note_world_draws(IN_WORLD_DRAW_THRESHOLD);
+        assert!(IN_WORLD.load(Ordering::Relaxed));
+        assert!(ACTIVE_GAMEPLAY.load(Ordering::Acquire));
+        let back_in_gameplay = tail_policy(
+            false,
+            false,
+            IN_WORLD.load(Ordering::Relaxed),
+            0,
+            18,
+            8,
+            16_000,
+            5_000,
+            16_667,
+            10 * GIB,
+            reserve,
+            ACTIVE_GAMEPLAY.load(Ordering::Acquire),
+            true,
+        );
+        assert!(back_in_gameplay.allow && !back_in_gameplay.allow_unplayed);
+    }
+
+    #[test]
+    fn note_world_draws_notifies_paused_workers_on_leaving_gameplay() {
+        let _lock = PROCESS_FLAGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Restore {
+            in_world: bool,
+            active_gameplay: bool,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                IN_WORLD.store(self.in_world, Ordering::Relaxed);
+                ACTIVE_GAMEPLAY.store(self.active_gameplay, Ordering::Release);
+            }
+        }
+        let _restore = Restore {
+            in_world: IN_WORLD.swap(false, Ordering::Relaxed),
+            active_gameplay: ACTIVE_GAMEPLAY.swap(false, Ordering::Release),
+        };
+
+        let q = Mutex::new(Queue::new());
+        let cv = Condvar::new();
+        let tail_busy = AtomicUsize::new(0);
+        let warm_gfx_busy = AtomicUsize::new(0);
+        let unplayed = Arc::new(Pending::new(Vec::new(), None));
+        q.lock().unwrap().push(&unplayed, TAIL);
+
+        update_world_draws_state(IN_WORLD_DRAW_THRESHOLD + 100, || true, &cv);
+        assert!(IN_WORLD.load(Ordering::Relaxed) && ACTIVE_GAMEPLAY.load(Ordering::Acquire));
+
+        let saw_paused = AtomicBool::new(false);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            struct Unblock<'a>(&'a Condvar);
+            impl Drop for Unblock<'_> {
+                fn drop(&mut self) {
+                    ACTIVE_GAMEPLAY.store(false, Ordering::Release);
+                    self.0.notify_all();
+                }
+            }
+            let _unblock = Unblock(&cv);
+
+            s.spawn(|| {
+                let (p, guard, _prio) = pop_work_with_tail(&q, &cv, &tail_busy, &warm_gfx_busy, || {
+                    let policy = tail_policy(
+                        false,
+                        false,
+                        IN_WORLD.load(Ordering::Relaxed),
+                        0,
+                        8,
+                        8,
+                        16_000,
+                        5_000,
+                        16_667,
+                        u64::MAX,
+                        0,
+                        ACTIVE_GAMEPLAY.load(Ordering::Acquire),
+                        true,
+                    );
+                    if !policy.allow_unplayed {
+                        saw_paused.store(true, Ordering::SeqCst);
+                    }
+                    policy
+                });
+                drop(guard);
+                tx.send(p).unwrap();
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !saw_paused.load(Ordering::SeqCst) {
+                assert!(Instant::now() < deadline, "worker never observed paused unplayed policy");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Transition out of gameplay: update_world_draws_state drops ACTIVE_GAMEPLAY
+            // while keeping IN_WORLD latched and notifies cv immediately.
+            update_world_draws_state(10, || true, &cv);
+            assert!(IN_WORLD.load(Ordering::Relaxed));
+            assert!(!ACTIVE_GAMEPLAY.load(Ordering::Acquire));
+            let got = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("worker did not wake after leaving active gameplay");
             assert!(Arc::ptr_eq(&got, &unplayed));
         });
         assert_eq!(tail_busy.load(Ordering::Relaxed), 0);
