@@ -760,12 +760,16 @@ impl Pairing<'_> {
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
+                let (zero, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
                 let mut read = |p: &mut Self, lane: V| {
+                    // GFX10 `v_readlane_b32` masks the lane index to 6 bits (`lane & 63`):
+                    // `(lane & 63) & 31 == lane & 31`, and bit 5 selects the console half
+                    // (`(lane & 32) == 0` -> lanes 0..31).
                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
+                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
+                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, zero));
                     p.m.make(out, ty, Op::Select(low, a, b))
                 };
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
@@ -825,5 +829,212 @@ impl Pairing<'_> {
             _ => return Err(NOT_KNOWN),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Const;
+    use super::*;
+    use crate::emit::shader::Shader;
+    use crate::emit::validator::Validator;
+
+    fn validate_dxil(dxil: &[u8]) {
+        let loaded = match Validator::default_path() {
+            Some(path) => Validator::load(Some(&path)),
+            None => Validator::load(None),
+        };
+        match loaded {
+            Ok(mut validator) => {
+                let mut container = dxil.to_vec();
+                validator
+                    .validate(&mut container)
+                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+            }
+            Err(why) => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("DXIL validation cannot be skipped in CI: dxil.dll unavailable ({why})");
+                }
+                eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {why})");
+            }
+        }
+    }
+
+    fn eval_u32(m: &Module, v: V, cbuf0: u32, host_lane: u32) -> Option<u32> {
+        match v {
+            V::Const(i) => match m.consts[i as usize] {
+                (ty, Const::Int(x)) => {
+                    if m.types[ty.0 as usize] == TypeDef::Int(1) {
+                        Some((x as u32) & 1)
+                    } else {
+                        Some(x as u32)
+                    }
+                }
+                (_, Const::Float(bits)) => Some(bits),
+                _ => None,
+            },
+            V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Bin(op, a, b) => {
+                    let x = eval_u32(m, *a, cbuf0, host_lane)?;
+                    let y = eval_u32(m, *b, cbuf0, host_lane)?;
+                    Some(match op {
+                        Bin::Add => x.wrapping_add(y),
+                        Bin::Sub => x.wrapping_sub(y),
+                        Bin::And => x & y,
+                        Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                        Bin::Shl => x.wrapping_shl(y),
+                        Bin::LShr => x.wrapping_shr(y),
+                        _ => return None,
+                    })
+                }
+                Op::Cmp(p, a, b) => {
+                    let x = eval_u32(m, *a, cbuf0, host_lane)?;
+                    let y = eval_u32(m, *b, cbuf0, host_lane)?;
+                    let holds = match *p {
+                        pred::EQ => x == y,
+                        pred::NE => x != y,
+                        pred::IULT => x < y,
+                        pred::IUGE => x >= y,
+                        _ => return None,
+                    };
+                    Some(u32::from(holds))
+                }
+                Op::Select(c, t, f) => {
+                    if eval_u32(m, *c, cbuf0, host_lane)? != 0 {
+                        eval_u32(m, *t, cbuf0, host_lane)
+                    } else {
+                        eval_u32(m, *f, cbuf0, host_lane)
+                    }
+                }
+                Op::Extract(V::Inst(src), 0) => {
+                    if let Op::Call(f, _) = &m.insts[*src as usize].op
+                        && m.funcs[*f as usize].name == "dx.op.cbufferLoadLegacy.i32"
+                    {
+                        Some(cbuf0)
+                    } else {
+                        None
+                    }
+                }
+                Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                    "dx.op.waveGetLaneIndex" => Some(host_lane),
+                    "dx.op.waveReadLaneAt.i32" => {
+                        let target_host_lane = eval_u32(m, *args.get(2)?, cbuf0, host_lane)?;
+                        assert!(
+                            target_host_lane < 32,
+                            "host wave32 waveReadLaneAt index out of range: {target_host_lane}"
+                        );
+                        eval_u32(m, *args.get(1)?, cbuf0, target_host_lane)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn wave_read_at_masks_lane_index_to_six_bits() {
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.wave_size = Some(64);
+        s.user_data = 1;
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let void = s.t.void;
+
+        let cbv = s.user_data_handle();
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let row = s.op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            s.t.cbuf_ret,
+            59,
+            &[cbv, zero],
+        );
+        let lane_in = s.m.extract(entry, row, 0);
+        let me = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let k100 = s.m.i32(100);
+        let val = s.m.bin(entry, Bin::Add, me, k100);
+
+        // Uniform dynamic lane index (la == lb).
+        let uniform_read = s.op(
+            entry,
+            "waveReadLaneAt.i32",
+            Attr::NoUnwind,
+            i32t,
+            117,
+            &[val, lane_in],
+        );
+        // Varying lane index (la != lb): console lane + lane_in.
+        let varying_lane = s.m.bin(entry, Bin::Add, me, lane_in);
+        let varying_read = s.op(
+            entry,
+            "waveReadLaneAt.i32",
+            Attr::NoUnwind,
+            i32t,
+            117,
+            &[val, varying_lane],
+        );
+
+        let k8 = s.m.i32(8);
+        let addr = s.m.bin(entry, Bin::Mul, me, k8);
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(3);
+        let align = s.m.i32(4);
+        s.op(
+            entry,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, iu, uniform_read, varying_read, iu, iu, mask, align],
+        );
+        s.m.terminate(entry, Term::Ret);
+
+        s.pair_lanes(9).expect("pair_lanes must succeed");
+
+        let stores: Vec<(V, V)> = s
+            .m
+            .insts
+            .iter()
+            .filter_map(|inst| {
+                let Op::Call(f, args) = &inst.op else {
+                    return None;
+                };
+                if s.m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" {
+                    Some((args[4], args[5]))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stores.len(), 2, "expected paired stores for lanes A and B");
+
+        for lane in [0u32, 5, 31, 32, 37, 63, 64, 69, 95, 96, 101, 127, 0xFFFF_FFC0, u32::MAX] {
+            let expected_uniform = 100 + (lane & 63);
+            for (half, &(u_val, v_val)) in stores.iter().enumerate() {
+                let got_u = eval_u32(&s.m, u_val, lane, 3)
+                    .expect("uniform waveReadLaneAt result must evaluate");
+                assert_eq!(
+                    got_u, expected_uniform,
+                    "uniform waveReadLaneAt(lane={lane:#x}, half={half}) must mask to 6 bits"
+                );
+                let console_lane = (half as u32) * 32 + 3;
+                let expected_varying = 100 + (console_lane.wrapping_add(lane) & 63);
+                let got_v = eval_u32(&s.m, v_val, lane, 3)
+                    .expect("varying waveReadLaneAt result must evaluate");
+                assert_eq!(
+                    got_v, expected_varying,
+                    "varying waveReadLaneAt(lane={lane:#x}, console_lane={console_lane}) must mask to 6 bits"
+                );
+            }
+        }
+
+        let dxil = s.finish();
+        validate_dxil(&dxil);
     }
 }
