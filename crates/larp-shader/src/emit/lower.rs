@@ -30,6 +30,9 @@ mod rayquery;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
+#[cfg(test)]
+#[path = "lane_pairs_exec_tests.rs"]
+mod lane_pairs_exec_tests;
 
 type Why = &'static str;
 
@@ -9987,7 +9990,7 @@ impl<'a> Lower<'a> {
         }
         let mut guard = self.guard(b, i)?;
         if let Some(d) = v.dpp {
-            let (x, enable) = self.dpp(inst, d)?;
+            let (x, enable) = self.dpp(inst, d, guard)?;
             guard = match (guard, enable) {
                 (Some(g), Some(e)) => Some(self.s.m.bin(self.cur, Bin::And, g, e)),
                 (g, e) => g.or(e),
@@ -10011,20 +10014,41 @@ impl<'a> Lower<'a> {
 
     /// DPP: src0 as read from another lane, and which lanes write their
     /// result (none: all).
-    fn dpp(&mut self, inst: &Inst, dpp: Dpp) -> Result<(V, Option<V>), Why> {
+    fn dpp(&mut self, inst: &Inst, dpp: Dpp, guard: Option<V>) -> Result<(V, Option<V>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
         let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
             return Err("a DPP operand");
         };
-        let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
+        let mut x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
         let mesh_quad = self.s.mesh.is_some() && quad;
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
+        let c = self.cur;
+        // On GFX10, an inactive source lane (`guard == false`) is fetched as-is only when `fi`
+        // (fetch inactive) is set. Otherwise:
+        // - DPP8 (`fi:0`) and DPP16 (`bound_ctrl:1, fi:0`) supply 0 for an inactive source lane;
+        // - DPP16 (`bound_ctrl:0, fi:0`) suppresses the write so `vdst` keeps its old value.
+        let (fi, zero_inactive) = match dpp {
+            Dpp::Lanes { fi, .. } => (fi, true),
+            Dpp::Row { bound_ctrl, fi, .. } => (fi, bound_ctrl),
+        };
+        let check_src_exec = match guard {
+            Some(g) if !fi => {
+                if zero_inactive {
+                    let z = self.s.m.i32(0);
+                    x = self.s.m.select(c, g, x, z);
+                    None
+                } else {
+                    Some(g)
+                }
+            }
+            _ => None,
+        };
         // A pixel program's quad permutation goes through quad operations ([`Self::quad_read`]).
         let pixel_quad: Option<[u32; 4]> = match dpp {
             Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } if self.s.pixel => {
@@ -10033,9 +10057,15 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         if let (Some(pick), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) = (pixel_quad, dpp) {
-            return Ok((self.quad_read(x, pick), None));
+            let r = self.quad_read(x, pick);
+            let enable = check_src_exec.map(|g| {
+                let g32 = self.s.m.cast(c, Cast::ZExt, g, self.s.t.i32);
+                let src_g = self.quad_read(g32, pick);
+                let z = self.s.m.i32(0);
+                self.s.m.cmp(c, pred::NE, src_g, z)
+            });
+            return Ok((r, enable));
         }
-        let c = self.cur;
         let lane = self.lane_index();
         let k = |l: &mut Self, n: u32| l.s.m.i32(n);
         let (sixteen_mask, low) = (k(self, !15), k(self, 15));
@@ -10117,13 +10147,27 @@ impl<'a> Lower<'a> {
         } else {
             self.read_lane(x, src)
         };
-        let mut enable = None;
+        let mut enable = check_src_exec.map(|g| {
+            let g32 = self.s.m.cast(c, Cast::ZExt, g, self.s.t.i32);
+            let src_g = if let Some(pick) = pixel_quad {
+                self.quad_read(g32, pick)
+            } else if mesh_quad {
+                self.quad_pick(g32, src)
+            } else {
+                self.read_lane(g32, src)
+            };
+            let z = k(self, 0);
+            self.s.m.cmp(c, pred::NE, src_g, z)
+        });
         if let Some(inside) = inside {
             if zero {
                 let z = k(self, 0);
                 r = self.s.m.select(c, inside, r, z);
             } else {
-                enable = Some(inside);
+                enable = Some(match enable {
+                    Some(e) => self.s.m.bin(c, Bin::And, inside, e),
+                    None => inside,
+                });
             }
         }
         if let Some((rows, banks)) = masks {
@@ -10638,9 +10682,9 @@ impl<'a> Lower<'a> {
                 // half (`v_permlanex16`). The pick stays inside a half, so a
                 // console wave of 64 run as two host waves of 32 needs no
                 // exchange.
-                // shortcut: a source lane with EXEC clear is read as the host
-                // gives it (the console keeps vdst unless op_sel's fetch
-                // inactive bit is set).
+                // `op_sel[0]` is `fi` (fetch inactive) and `op_sel[1]` is
+                // `bound_ctrl`: with `fi == 0` and a source lane outside EXEC,
+                // `bound_ctrl == 1` supplies 0 and `bound_ctrl == 0` keeps vdst.
                 self.cross_lane(false)?;
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
@@ -10666,8 +10710,29 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::And, lane, not15)
                 };
                 let from = self.s.m.bin(c, Bin::Or, row, pick);
-                let r = self.read_lane(x, from);
-                int(self, r)
+                let fi = v.opsel & 1 != 0;
+                let bound_ctrl = v.opsel & 2 != 0;
+                match guard {
+                    Some(g) if !fi && bound_ctrl => {
+                        let z = self.s.m.i32(0);
+                        let x = self.s.m.select(c, g, x, z);
+                        let r = self.read_lane(x, from);
+                        int(self, r)
+                    }
+                    Some(g) if !fi => {
+                        let r = self.read_lane(x, from);
+                        let g32 = self.s.m.cast(c, Cast::ZExt, g, i32t);
+                        let src_g = self.read_lane(g32, from);
+                        let z = self.s.m.i32(0);
+                        let src_on = self.s.m.cmp(c, pred::NE, src_g, z);
+                        let write_guard = self.s.m.bin(c, Bin::And, g, src_on);
+                        self.write_i(inst, r, Some(write_guard))
+                    }
+                    _ => {
+                        let r = self.read_lane(x, from);
+                        int(self, r)
+                    }
+                }
             }
             "v_cvt_f32_f64" => {
                 let (lo, hi) = self.f64_pair(inst, 0)?;
@@ -10878,11 +10943,16 @@ impl<'a> Lower<'a> {
                 } else {
                     None
                 };
-                let (r, carry) = self.add_sub_carry(c, name.starts_with("v_add"), a, bb, cin);
+                let (r, mut carry) = self.add_sub_carry(c, name.starts_with("v_add"), a, bb, cin);
                 int(self, r)?;
                 if let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))
                 {
+                    if v.dpp.is_some()
+                        && let Some(g) = guard
+                    {
+                        carry = self.s.m.bin(c, Bin::And, carry, g);
+                    }
                     self.lane_bits.insert(w, carry);
                 }
                 for &(_, w) in &inst.writes {
@@ -10945,7 +11015,21 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_writelane_b32" => {
-                // The lane given takes the scalar; the others keep their value.
+                // The lane given (S1[5:0] in wave64, S1[4:0] in wave32) takes the
+                // scalar; the others keep their value.
+                // `v_writelane_b32` ignores per-lane EXEC on GFX10, but still only
+                // executes if the console wave reaches it (some lane of the console
+                // wave is active at this point):
+                // - When one host wave holds the whole console wave (LanePairs, a
+                //   64-lane host, or a wave32 program), `waveAnyTrue(guard)` computes
+                //   "some console lane is active" exactly (under LanePairs, `pair_lanes`
+                //   combines both pair halves before `waveAnyTrue`).
+                // - When a wave64 console wave is split across 32-lane host halves
+                //   without LanePairs, keep the per-lane `guard` (no regression on
+                //   dead waves behind stripped skips/early-outs when `gone_on` is off
+                //   or on 128-thread non-wavewise groups).
+                // - Where `gone` info exists (`Gone { live, ended: false, .. }`), AND
+                //   `live` in as well.
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
@@ -10958,10 +11042,34 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let lane_mask = if self.x.native.wave64 { 63 } else { 31 };
+                let lane = match self.s.m.int_value(lane) {
+                    Some(k) if (k as u32) & lane_mask == k as u32 => lane,
+                    Some(k) => self.s.m.i32((k as u32) & lane_mask),
+                    None => {
+                        let m = self.s.m.i32(lane_mask);
+                        self.s.m.bin(c, Bin::And, lane, m)
+                    }
+                };
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                int(self, r)
+                let whole_wave = self.exchange.is_none() && self.halves.is_none();
+                let base = match guard {
+                    Some(g) if whole_wave => {
+                        let i1t = self.s.t.i1;
+                        Some(self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[g]))
+                    }
+                    other => other,
+                };
+                let write_guard = match (base, self.gone(self.cur_ir)?) {
+                    (Some(b), Some(Gone { live, ended: false, .. })) => {
+                        Some(self.s.m.bin(c, Bin::And, b, live))
+                    }
+                    (None, Some(Gone { live, ended: false, .. })) => Some(live),
+                    (b, _) => b,
+                };
+                self.write_i(inst, r, write_guard)
             }
             "v_readfirstlane_b32"
                 if inst
