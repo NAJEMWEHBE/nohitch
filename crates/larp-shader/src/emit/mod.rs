@@ -885,7 +885,13 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    let retry_form = if wave64_on_32 {
+        Wave64Form::Original
+    } else {
+        Wave64Form::NotApplicable
+    };
+    emit_program(c, native, &p, &st, &io, &res)
+        .map(|(shader, _)| with_form(shader, retry_form, rule_fell_through))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1318,5 +1324,111 @@ mod signature_tests {
         }
         assert_eq!(Wave64Form::from_u8(Wave64Form::COUNT as u8), None);
         assert_eq!(Wave64Form::from_u8(255), None);
+    }
+
+    #[test]
+    fn threaded_retry_preserves_wave64_form() {
+        use crate::native::{ComputeIo, RootParam};
+
+        struct HostWaveGuard;
+        impl Drop for HostWaveGuard {
+            fn drop(&mut self) {
+                set_host_max_wave(0);
+            }
+        }
+        let _guard = HostWaveGuard;
+
+        // Minimal 32-byte empty DXBC container (no parts).
+        let mut raw_dxbc = Vec::with_capacity(0x20);
+        raw_dxbc.extend_from_slice(b"DXBC");
+        raw_dxbc.extend_from_slice(&[0u8; 16]);
+        raw_dxbc.extend_from_slice(&1u16.to_le_bytes());
+        raw_dxbc.extend_from_slice(&0u16.to_le_bytes());
+        raw_dxbc.extend_from_slice(&0x20u32.to_le_bytes());
+        raw_dxbc.extend_from_slice(&0u32.to_le_bytes());
+        let c = Container::parse(&raw_dxbc).expect("empty DXBC container");
+
+        // Uniform diamond where arm_b leaves v2 reading an unmapped hardware SGPR (s1),
+        // while v1 tracks which arm ran (1 on arm_a, 0 on arm_b). At the join, v_cmp_eq_u32
+        // branches to `taken` only when v1 == 1, where v2 is read by a branch. Before jump
+        // threading, the phi joins arm_b's missing value into `taken` and emit_program fails
+        // with Unsupported; threading separates the arms so emit_program succeeds on retry.
+        let mut code = Vec::new();
+        let push = |code: &mut Vec<u8>, w: u32| code.extend_from_slice(&w.to_le_bytes());
+        // 0: s_cmp_eq_u32 s0, 0
+        push(&mut code, (0x17E_u32 << 23) | (0x006 << 16) | (128 << 8) | 0);
+        // 4: s_cbranch_scc1 +3 -> offset 20 (arm_a)
+        push(&mut code, (0x17F_u32 << 23) | (0x005 << 16) | 3);
+        // 8 (arm_b): v_mov_b32 v1, 0
+        push(&mut code, (0x3F_u32 << 25) | (1 << 17) | (0x001 << 9) | 128);
+        // 12: v_mov_b32 v2, s1 (unmapped hardware SGPR input -> Val::Missing)
+        push(&mut code, (0x3F_u32 << 25) | (2 << 17) | (0x001 << 9) | 1);
+        // 16: s_branch +2 -> offset 28 (join)
+        push(&mut code, (0x17F_u32 << 23) | (0x002 << 16) | 2);
+        // 20 (arm_a): v_mov_b32 v1, 1
+        push(&mut code, (0x3F_u32 << 25) | (1 << 17) | (0x001 << 9) | 129);
+        // 24: v_mov_b32 v2, 0
+        push(&mut code, (0x3F_u32 << 25) | (2 << 17) | (0x001 << 9) | 128);
+        // 28 (join): v_cmp_eq_u32 vcc, 1, v1
+        push(&mut code, (0x3E_u32 << 25) | (0x0c2 << 17) | (1 << 9) | 129);
+        // 32: s_and_saveexec_b64 s[4:5], vcc (vcc_lo = 106)
+        push(&mut code, (0x17D_u32 << 23) | (4 << 16) | (0x024 << 8) | 106);
+        // 36: s_cbranch_execz +3 -> offset 52 (done_a)
+        push(&mut code, (0x17F_u32 << 23) | (0x008 << 16) | 3);
+        // 40 (taken): v_cmp_eq_u32 vcc, 0, v2
+        push(&mut code, (0x3E_u32 << 25) | (0x0c2 << 17) | (2 << 9) | 128);
+        // 44: s_and_saveexec_b64 s[6:7], vcc
+        push(&mut code, (0x17D_u32 << 23) | (6 << 16) | (0x024 << 8) | 106);
+        // 48: s_cbranch_execz +1 -> offset 56 (done_b)
+        push(&mut code, (0x17F_u32 << 23) | (0x008 << 16) | 1);
+        // 52 (done_a): s_endpgm
+        push(&mut code, (0x17F_u32 << 23) | (0x001 << 16));
+        // 56 (done_b): s_endpgm
+        push(&mut code, (0x17F_u32 << 23) | (0x001 << 16));
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(ComputeIo {
+                rsrc2: (2 << 1), // 2 user SGPRs (s0 mapped in layout, s1 unmapped)
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+
+        // Confirm the test actually exercises the threaded retry path.
+        set_host_max_wave(32);
+        assert!(
+            matches!(emit_program(&c, &native, &p, &st, &io, &res), Err(ShaderError::Unsupported { .. })),
+            "unthreaded emit_program must fail with Unsupported"
+        );
+        assert!(
+            !threading::constant_edges(&p, &st).is_empty(),
+            "threading must find constant edges to retry"
+        );
+
+        let shader_w32 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave32 host");
+        assert_eq!(shader_w32.wave64_form, Wave64Form::Original);
+        assert!(!shader_w32.wave64_rule_fell_through);
+
+        set_host_max_wave(64);
+        let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
+        assert_eq!(shader_w64.wave64_form, Wave64Form::NotApplicable);
+        assert!(!shader_w64.wave64_rule_fell_through);
     }
 }

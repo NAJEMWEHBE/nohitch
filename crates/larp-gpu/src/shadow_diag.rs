@@ -114,6 +114,7 @@ pub(crate) fn audit_static_samplers(
 
 pub(crate) struct Wave64Summary {
     counts: [AtomicU64; Wave64Form::COUNT],
+    replaced: AtomicU64,
     total: AtomicU64,
     last_logged_total: AtomicU64,
 }
@@ -122,6 +123,7 @@ impl Wave64Summary {
     pub(crate) const fn new() -> Self {
         Self {
             counts: [const { AtomicU64::new(0) }; Wave64Form::COUNT],
+            replaced: AtomicU64::new(0),
             total: AtomicU64::new(0),
             last_logged_total: AtomicU64::new(0),
         }
@@ -129,6 +131,11 @@ impl Wave64Summary {
 
     pub(crate) fn record(&self, form: Wave64Form) {
         self.counts[form.as_u8() as usize].fetch_add(1, Relaxed);
+        self.total.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn record_replaced(&self) {
+        self.replaced.fetch_add(1, Relaxed);
         self.total.fetch_add(1, Relaxed);
     }
 
@@ -162,6 +169,10 @@ impl Wave64Summary {
                 parts.push(format!("{}={n}", form.label()));
             }
         }
+        let replaced = self.replaced.load(Relaxed);
+        if replaced > 0 {
+            parts.push(format!("replaced={replaced}"));
+        }
         Some(format!("total={total} approx={approx} ({})", parts.join(", ")))
     }
 }
@@ -172,6 +183,14 @@ static HEAP_SAMPLERS_LOGGED: AtomicU64 = AtomicU64::new(0);
 static DEPTH_TWIN_SKIP_LOGGED: AtomicBool = AtomicBool::new(false);
 
 const MAX_HEAP_SAMPLER_LOGS: u64 = 128;
+
+fn record_compute_summary(summary: &Wave64Summary, host: &HostShader, replaced: bool) {
+    if replaced {
+        summary.record_replaced();
+    } else {
+        summary.record(host.wave64_form);
+    }
+}
 
 pub(crate) fn on_shader_translated(
     hash: &str,
@@ -186,7 +205,7 @@ pub(crate) fn on_shader_translated(
     let audit = audit_static_samplers(&host.samplers, &host.static_samplers);
     let is_compute = stage == "compute";
     if is_compute {
-        SUMMARY.record(host.wave64_form);
+        record_compute_summary(&SUMMARY, host, replaced);
         if should_log_compute(hash, host.wave64_form, host.wave64_rule_fell_through) {
             let [tx, ty, tz] = threads.unwrap_or([0, 0, 0]);
             tracing::info!(
@@ -374,5 +393,43 @@ mod tests {
         assert!(first.contains("lane-pairs=1"), "{first}");
         assert!(first.contains("local-waves-any-approx=2"), "{first}");
         assert_eq!(s.take_if_changed(), None, "unchanged tick must not re-log");
+    }
+
+    #[test]
+    fn wave64_summary_excludes_replaced_shaders_from_translated_forms() {
+        let s = Wave64Summary::new();
+        let replaced_approx = HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            static_samplers: Vec::new(),
+            samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            wave64_form: Wave64Form::LocalWavesAnyApprox,
+            wave64_rule_fell_through: true,
+        };
+        let live_lane_pairs = HostShader {
+            wave64_form: Wave64Form::LanePairs,
+            wave64_rule_fell_through: false,
+            ..replaced_approx.clone()
+        };
+
+        record_compute_summary(&s, &replaced_approx, true);
+        record_compute_summary(&s, &live_lane_pairs, false);
+
+        let line = s.take_if_changed().expect("summary after records");
+        assert!(line.contains("total=2"), "{line}");
+        assert!(line.contains("approx=0"), "{line}");
+        assert!(line.contains("lane-pairs=1"), "{line}");
+        assert!(line.contains("replaced=1"), "{line}");
+        assert!(!line.contains("local-waves-any-approx"), "{line}");
     }
 }
