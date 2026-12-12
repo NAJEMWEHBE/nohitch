@@ -573,6 +573,11 @@ static GENS: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>; GEN_PAGE
 
 #[inline]
 fn gen_store(i: u32, generation: u32) {
+    // Skip page allocation and atomic mirror writes when the feature flag is off
+    // (tests still populate GENS so mode-forced unit tests exercise the fast path).
+    if !cfg!(test) && !lockfree_views() {
+        return;
+    }
     let idx = i as usize;
     let page_idx = idx >> GEN_PAGE_SHIFT;
     if let Some(slot) = GENS.get(page_idx) {
