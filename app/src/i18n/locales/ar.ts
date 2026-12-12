@@ -266,7 +266,7 @@ export const ar: TranslationDictionary = {
   'preflight.check.cleanPaths.detailOverlapWithReason':
     'مجلدا ذاكرة المظلّلات المؤقتة والحفظ غير منفصلين بأمان، لذا لن تُمسح الذاكرة المؤقتة ({reason}).',
   'preflight.check.cleanPaths.detailPreview':
-    'الذاكرة المؤقتة المولَّدة منفصلة عن ملفات الحفظ الدائمة وخارج مجلد المصدر.',
+    'لم يُفحص بعد: شغّل الفحص المبدئي في تطبيق سطح المكتب للتأكد من انفصال مجلدَي ذاكرة المظلّلات والحفظ.',
   'preflight.check.cleanPaths.action': 'أبقِ مجلدَي ذاكرة المظلّلات المؤقتة والحفظ منفصلين',
 
   // ── Tuning Profiles & All Settings ──────────────────────────────────────
@@ -308,9 +308,9 @@ export const ar: TranslationDictionary = {
   'profiles.coreDialsTitle': 'إعدادات بيئة التشغيل وانتظام الإطارات الأساسية',
   'profiles.reversibleLabel': 'كل تغيير قابل للتراجع',
   'profiles.wiredSummaryBanner':
-    'يُرسَل إلى بيئة التشغيل عند الإطلاق: رافع الدقة (\u2066Native\u2069 أو \u2066DLSS SR\u2069 أو \u2066FSR\u2069)، وتوليد الإطارات \u2066DLSS\u2069 أو \u2066FSR\u2069، و\u2066FPS\u2069 المستهدف، ومسارات العرض الفرعي، واحتياطي \u2066Commit\u2069، وحد مسارات التجميع. لا تدعمه بيئة التشغيل بعد: \u2066DLSS RR\u2069، و\u2066XeSS\u2069، وأوضاع العرض الأخرى، وحارس الدقة، ودرع \u2066VRAM\u2069 (تُحفظ ولا تُرسَل).',
+    'يُرسَل إلى بيئة التشغيل عند الإطلاق: رافع الدقة (متوقف لاستخدام رافع الدقة الخاص باللعبة، أو \u2066DLSS SR\u2069 أو \u2066FSR\u2069)، وتوليد الإطارات \u2066DLSS\u2069 أو \u2066FSR\u2069، و\u2066FPS\u2069 المستهدف، ومسارات العرض الفرعي، واحتياطي \u2066Commit\u2069، وحد مسارات التجميع. لا تدعمه بيئة التشغيل بعد: \u2066DLSS RR\u2069، و\u2066XeSS\u2069، وأوضاع العرض الأخرى، وحارس الدقة، ودرع \u2066VRAM\u2069 (تُحفظ ولا تُرسَل).',
   'profiles.upscalerModeLabel': 'وضع رفع الدقة',
-  'profiles.upscaler.native': 'أصلي (\u2066Native\u2069)',
+  'profiles.upscaler.native': 'متوقف (رافع الدقة الخاص باللعبة)',
   'profiles.upscaler.dlss_sr': 'DLSS SR',
   'profiles.upscaler.dlss_rr': '\u2066DLSS RR\u2069 (لا تدعمه بيئة التشغيل بعد)',
   'profiles.upscaler.fsr': 'FSR',
@@ -542,7 +542,7 @@ export const ar: TranslationDictionary = {
   'autoDetect.descriptorHeap.standard1M': 'قياسي \u20661M\u2069',
   'autoDetect.descriptorHeap.unified2M': 'موحّد \u20662M\u2069',
   'autoDetect.reason.upscalerFallback':
-    'رافع الدقة: \u2066Native\u2069 (متوقف)، لأن كشف \u2066GPU\u2069 فشل ({failure})، فلا يُستخدم رافع دقة خاص بشركة على عتاد غير مؤكَّد.',
+    'رافع الدقة: متوقف (رافع الدقة الخاص باللعبة)، لأن كشف \u2066GPU\u2069 فشل ({failure})، فلا يُستخدم رافع دقة خاص بشركة على عتاد غير مؤكَّد.',
   'autoDetect.reason.upscalerDlssWithoutFiles':
     'رافع الدقة: \u2066FSR\u2069، لأن {gpu} ({arch}) تدعم الدقة الفائقة \u2066DLSS\u2069 لكن ملفات \u2066NVIDIA DLSS\u2069 غير موجودة على هذا الجهاز بعد (تنزيل ملفات \u2066NVIDIA\u2069 يحوّله إلى \u2066DLSS\u2069)، ويعمل \u2066FSR\u2069 على أي \u2066GPU\u2069 حديث.',
   'autoDetect.reason.upscalerRtxUnknown':
@@ -571,8 +571,8 @@ export const ar: TranslationDictionary = {
   'autoDetect.reason.fgOnFsr':
     'توليد الإطارات: توليد الإطارات \u2066FSR {multiplier}x\u2069 مفعّل، لأن {notDlssWhy}، والشاشة تتيح \u2066{targetFps} FPS\u2069 قبل التوليد (يلزم \u2066{minBase}\u2069 على الأقل).',
   'autoDetect.reason.fgOff': 'توليد الإطارات: متوقف. السبب: {why}؛ {presentText}.',
-  'autoDetect.reason.fgPresentVrr': 'تُعرض الإطارات مع \u2066VRR\u2069 والسماح بالتمزّق',
-  'autoDetect.reason.fgPresentVsync': 'تُقفل الإطارات على \u2066VSync\u2069',
+  'autoDetect.reason.fgPresentVrr': 'خيار \u2066VRR\u2069 مع السماح بالتمزّق لا يُرسَل إلى بيئة التشغيل لأنها لا تدعم إعدادًا له بعد',
+  'autoDetect.reason.fgPresentVsync': 'خيار \u2066VSync\u2069 لا يُرسَل إلى بيئة التشغيل لأنها لا تدعم إعدادًا له بعد',
   'autoDetect.reason.fgWhyFallback': '\u2066GPU\u2069 غير مؤكد',
   'autoDetect.reason.fgWhyNative': 'لا يُستخدم رافع دقة، وبيئة التشغيل لا تولّد الإطارات إلا معه',
   'autoDetect.reason.fgNotDlssFiles':
@@ -782,6 +782,7 @@ export const ar: TranslationDictionary = {
   'oscilloscope.axisCpuGpu': 'توزيع \u2066CPU / GPU\u2069',
   'oscilloscope.axisShaderQueue': 'طابور تجميع المظلّلات',
   'oscilloscope.axisCommitBudget': 'ميزانية \u2066Commit %\u2069',
+  'oscilloscope.axisCommitBudgetNoCap': 'ميزانية \u2066Commit %\u2069 (الحد غير مُبلَّغ)',
   'oscilloscope.legendHint':
     'انقر أي كتلة تقطّع حمراء في شريط العلامات العلوي لتثبيت المؤشر المشترك وفحص تشخيص التقطّع الخاص بها.',
   'oscilloscope.cursorFrame': 'الإطار \u2066#{frame}\u2069',

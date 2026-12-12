@@ -290,6 +290,23 @@ function Get-RelativeFiles {
     }
 }
 
+function Get-EmptyRelativeDirs {
+    param([string]$Root, [string]$Prefix = '')
+    foreach ($dir in [System.IO.Directory]::GetDirectories($Root)) {
+        $rel = "$Prefix$([System.IO.Path]::GetFileName($dir))/"
+        $hasFiles = ([System.IO.Directory]::GetFiles($dir).Length -gt 0)
+        $subDirs = [System.IO.Directory]::GetDirectories($dir)
+        if (-not $hasFiles -and $subDirs.Length -eq 0) {
+            [pscustomobject]@{
+                FullName = $null
+                RelPath  = $rel
+            }
+        } else {
+            Get-EmptyRelativeDirs -Root $dir -Prefix $rel
+        }
+    }
+}
+
 function New-DeterministicZip {
     param(
         [string]$SourceDir,
@@ -308,22 +325,13 @@ function New-DeterministicZip {
     })
     # An empty folder has no file to carry it, so it gets a folder entry of its own ("<path>/",
     # no data): shader-replace\ is empty while no replacement shaders ship, and the Runtime
-    # refuses to start without it.
-    # The same two spellings of the root Get-FilesUnder accepts (a short 8.3 name or its long form).
-    $sourcePrefixes = @([System.IO.Path]::GetFullPath($sourceFull), $sourceFull) | ForEach-Object { $_.TrimEnd('\', '/') + '\' }
-    $entries += @(Get-ChildItem -LiteralPath $sourceFull -Recurse -Directory |
-        Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force | Select-Object -First 1) } |
-        ForEach-Object {
-            $full = $_.FullName
-            $prefix = $sourcePrefixes | Where-Object { $full.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
-            if (-not $prefix) {
-                throw "Cannot place $full under $SourceDir"
-            }
-            [pscustomobject]@{
-                FullName  = $null
-                EntryName = "$RootFolderName/$($full.Substring($prefix.Length).Replace('\', '/'))/"
-            }
-        })
+    # refuses to start without it. Built by name walk so 8.3 short paths never cut names.
+    $entries += @(Get-EmptyRelativeDirs -Root $sourceFull | ForEach-Object {
+        [pscustomobject]@{
+            FullName  = $null
+            EntryName = "$RootFolderName/$($_.RelPath)"
+        }
+    })
     [System.Array]::Sort($entries, [System.Comparison[object]]{
         param($a, $b)
         [System.StringComparer]::Ordinal.Compare($a.EntryName, $b.EntryName)

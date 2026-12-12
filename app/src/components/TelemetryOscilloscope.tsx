@@ -271,7 +271,7 @@ export function TelemetryOscilloscope({
       axisLabel(
         slice.some((s) => commitTraceRatio(s.frame) !== null)
           ? t('oscilloscope.axisCommitBudget')
-          : `${t('oscilloscope.axisCommitBudget')} (cap not reported)`
+          : t('oscilloscope.axisCommitBudgetNoCap')
       ),
       8,
       commitTop + 13

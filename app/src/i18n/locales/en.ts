@@ -773,6 +773,7 @@ export const en = {
   'oscilloscope.axisCpuGpu': 'CPU / GPU split',
   'oscilloscope.axisShaderQueue': 'Shader compile queue',
   'oscilloscope.axisCommitBudget': 'Commit Budget %',
+  'oscilloscope.axisCommitBudgetNoCap': 'Commit Budget % (cap not reported)',
   'oscilloscope.legendHint':
     'Click any red stall block in the top flag rail to lock the shared cursor and inspect its Stall Diagnostic.',
   'oscilloscope.cursorFrame': 'Frame #{frame}',

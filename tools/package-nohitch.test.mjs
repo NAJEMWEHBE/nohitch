@@ -116,21 +116,19 @@ function makeInputs(
   if (shaders) {
     fs.writeFileSync(path.join(shadersDir, 'a.dxil'), Buffer.from('DXBC fake shader', 'latin1'));
   }
+  const d3d12maDir = path.join(root, 'crates', 'larp-gpu', 'd3d12ma');
+  fs.mkdirSync(d3d12maDir, { recursive: true });
   if (d3d12ma) {
-    const d3d12maDir = path.join(root, 'crates', 'larp-gpu', 'd3d12ma');
-    fs.mkdirSync(d3d12maDir, { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, 'crates', 'larp-gpu', 'd3d12ma', 'LICENSE.txt'), path.join(d3d12maDir, 'LICENSE.txt'));
     fs.copyFileSync(path.join(REPO_ROOT, 'crates', 'larp-gpu', 'd3d12ma', 'NOTICES.txt'), path.join(d3d12maDir, 'NOTICES.txt'));
+  } else {
+    fs.writeFileSync(path.join(d3d12maDir, 'LICENSE.txt'), 'MIT License (test stand-in)\n');
+    fs.writeFileSync(path.join(d3d12maDir, 'NOTICES.txt'), 'D3D12 Memory Allocator notices (test stand-in)\n');
   }
-  const shaders = shadersDir;
   if (bindings) {
     fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
     fs.writeFileSync(path.join(root, 'assets', 'bindings.ini'), bindingsText);
   }
-  const d3d12maDir = path.join(root, 'crates', 'larp-gpu', 'd3d12ma');
-  fs.mkdirSync(d3d12maDir, { recursive: true });
-  fs.writeFileSync(path.join(d3d12maDir, 'LICENSE.txt'), 'MIT License (test stand-in)\n');
-  fs.writeFileSync(path.join(d3d12maDir, 'NOTICES.txt'), 'D3D12 Memory Allocator notices (test stand-in)\n');
 
   const args = [
     '-Version', VERSION,
@@ -138,7 +136,7 @@ function makeInputs(
     '-OutputDir', path.join(root, 'out'),
     '-ControlDeckExe', files.deck,
     '-RuntimeExe', files.runtime,
-    '-ShaderReplaceDir', shaders,
+    '-ShaderReplaceDir', shadersDir,
     '-LicensePath', files.license,
     '-ReadmePath', files.readme,
   ];
