@@ -1490,6 +1490,11 @@ pub(crate) fn own_thread() {
     OWN_THREAD.with(|o| o.set(true));
 }
 
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn is_own_thread() -> bool {
+    OWN_THREAD.with(|o| o.get())
+}
+
 /// The title's fence events (`crate::fence`): who asked for each that was
 /// not set at once, and when ([`now_us`]).
 static FENCE_ASKS: Mutex<Vec<(usize, u64, u32)>> = Mutex::new(Vec::new());

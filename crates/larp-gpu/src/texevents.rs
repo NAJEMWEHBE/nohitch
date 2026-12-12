@@ -1940,7 +1940,10 @@ struct MakingSeen {
 /// whether nothing runs on the card (the copy not sent yet, every
 /// submission started has finished).
 fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+    (!new.copied_before_any_reader()).then(|| {
+        let (stamp, finished) = crate::host::submissions();
+        finished >= stamp
+    })
 }
 
 /// Counts a write that came while a list could run before the copy (a
