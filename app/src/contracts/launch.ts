@@ -963,12 +963,34 @@ function canonicalOverlayKey(name: string): string | null {
  * Rust's `str::trim`: strips exactly the Unicode `White_Space` characters. Unlike JS
  * `String.prototype.trim` it keeps U+FEFF (byte-order mark) and strips U+0085 (next line).
  */
-const RUST_WHITE_SPACE = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
-const RUST_TRIM_RE = new RegExp(`^[${RUST_WHITE_SPACE}]+|[${RUST_WHITE_SPACE}]+$`, 'g');
+function isRustWhiteSpace(c: number): boolean {
+  return (
+    (c >= 0x09 && c <= 0x0d) ||
+    c === 0x20 ||
+    c === 0x85 ||
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000
+  );
+}
 
-/** Trims overlay hotkey text the way the Rust launcher does (`str::trim`). */
+/**
+ * Trims overlay hotkey text the way the Rust launcher does (`str::trim`).
+ * An index scan from both ends: linear even on long inner whitespace runs, where an
+ * end-anchored regex retries from every position. Every `White_Space` character is a
+ * single UTF-16 code unit, so scanning code units is exact.
+ */
 export function trimOverlayKeys(value: string): string {
-  return value.replace(RUST_TRIM_RE, '');
+  let start = 0;
+  let end = value.length;
+  while (start < end && isRustWhiteSpace(value.charCodeAt(start))) start++;
+  while (end > start && isRustWhiteSpace(value.charCodeAt(end - 1))) end--;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
 }
 
 /** Rust's `str::to_ascii_lowercase`: only A-Z change (the Kelvin sign stays as it is). */
