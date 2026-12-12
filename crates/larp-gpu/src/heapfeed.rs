@@ -896,8 +896,7 @@ impl Stripes {
             self.refresh(own);
         }
         let mut at = from;
-        'pieces: loop {
-            let Some((a, b)) = next_outside(at, to, &own.cards) else { break };
+        'pieces: while let Some((a, b)) = next_outside(at, to, &own.cards) {
             for (i, p, stop) in split_at_stripes(self.start, self.shift, a, b) {
                 let mut guard = lock_stripe(&self.stripes[i].q);
                 if self.cards_generation.load(Ordering::SeqCst) != own.generation {
@@ -1002,7 +1001,7 @@ fn written_striped(stripes: &Stripes, address: usize, end: usize, event: Event) 
     }
     let announce = |own: &mut Own| stripes.announce(from, to, own, take_uninit);
     let got = OWN
-        .try_with(|own| own.try_borrow_mut().ok().map(|mut own| announce(&mut *own)))
+        .try_with(|own| own.try_borrow_mut().ok().map(|mut own| announce(&mut own)))
         .ok()
         .flatten()
         .unwrap_or_else(|| announce(&mut Own::stale()));
