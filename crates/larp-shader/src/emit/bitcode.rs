@@ -37,6 +37,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -196,6 +197,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -207,6 +209,7 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -214,6 +217,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
