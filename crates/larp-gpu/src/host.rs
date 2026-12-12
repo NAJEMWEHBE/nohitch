@@ -494,7 +494,7 @@ const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
 /// What a copy on the copy queue carries (for the counts only).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum CopyClass {
     /// The fed graphics heap (`crate::heapfeed`).
@@ -520,6 +520,33 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+}
+
+/// A borrowed view of a [`CopyUp`] for [`Host::copy_send_refs`]: avoids
+/// COM `AddRef`/`Release` cloning on the copy-queue route when the caller
+/// already holds both resources alive across the call.
+#[derive(Clone, Copy)]
+pub(crate) struct CopyRef<'a> {
+    pub(crate) class: CopyClass,
+    pub(crate) to: &'a ID3D12Resource,
+    pub(crate) from: &'a ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+impl CopyUp {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> CopyRef<'_> {
+        CopyRef {
+            class: self.class,
+            to: &self.to,
+            from: &self.from,
+            offset: self.offset,
+            at: self.at,
+            len: self.len,
+        }
+    }
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -5352,8 +5379,8 @@ thread_local! {
     /// and ahead of the submission's lists ([`Host::card_before`]).
     static CARD_COPIES: std::cell::RefCell<Vec<CardCopy>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The submitting thread's plan for the submission it prepares.
-    static PLANNED: std::cell::RefCell<std::collections::HashMap<usize, Planned>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
+        std::cell::RefCell::new(FastMap::default());
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -5448,7 +5475,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // steps), by copy, as (list, from, to): asked for each fill and each
     // refresh below, where a search of all the steps cost 1.9% of the
     // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: std::collections::HashMap<usize, Vec<(usize, usize, usize)>> = std::collections::HashMap::new();
+    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
     for t in items.iter().filter(|t| t.kind == 4) {
         if let Some(c) = &t.shadow {
             gpu_writes.entry(Arc::as_ptr(c) as usize).or_default().push((t.list, t.from, t.to));
@@ -5476,7 +5503,7 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    let mut plan: std::collections::HashMap<usize, Planned> = std::collections::HashMap::new();
+    let mut plan: FastMap<usize, Planned> = FastMap::default();
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
     let mut reads: Vec<usize> = Vec::new();
@@ -7375,7 +7402,7 @@ impl Host {
     /// graphics-inline buffer copies before writing the fed heap, buffer
     /// objects, or taken buffers on `copy_queue` (transition when async compute
     /// first activates).
-    fn copies_behind_inline(&self, copies: &[CopyUp]) {
+    fn copies_behind_inline(&self, copies: &[CopyRef<'_>]) {
         let inline_at = self.inline_copy_at.load(Ordering::Acquire);
         let waited = self.copy_waited_inline.load(Ordering::Relaxed);
         let Some(value) = copy_send_needs_inline_wait(copies.iter().map(|c| c.class), inline_at, waited) else {
@@ -7406,7 +7433,7 @@ impl Host {
     /// are used again once submission `number` has finished; what they read
     /// and write (the upload buffers and the destinations) is the caller's
     /// to keep until then. The lists sent come back (for the counts).
-    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) -> usize {
+    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) -> usize {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
             return 0;
@@ -7424,7 +7451,7 @@ impl Host {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                        list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
                     }
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -7448,6 +7475,15 @@ impl Host {
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
         lists
+    }
+
+    /// Thin owned-slice wrapper over [`Host::copy_send_refs`].
+    pub(crate) fn copy_send(&self, number: u64, copies: &[CopyUp]) -> usize {
+        if copies.is_empty() {
+            return 0;
+        }
+        let refs: Vec<CopyRef<'_>> = copies.iter().map(CopyUp::as_ref).collect();
+        self.copy_send_refs(number, &refs)
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10069,7 +10105,7 @@ impl Host {
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
         {
-            let mut spans: std::collections::HashMap<usize, (usize, usize)> = std::collections::HashMap::new();
+            let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len, _) = step
@@ -16106,7 +16142,7 @@ fn format_submit_phase_line(
     let d = snap.drain_wait_ns.map(ns_ms);
     format!(
         "submit phases (ms/frame): title[{}] worker[{}] | \
-         waits: releasing=[q={:.2} p={:.2} f={:.2} h={:.2} w={:.2}] held={:.2} backpressure={:.2} | \
+         waits: releasing=[q={:.2} p={:.2} f={:.2} h={:.2} w={:.2}] held={:.2} feed_lock={:.2} backpressure={:.2} | \
          drain=[present={:.2} res={:.2} heap={:.2} descheap={:.2} fence={:.2} queue={:.2} settle={:.2} sync={:.2} other={:.2}]",
         fmt_class(0),
         fmt_class(1),
@@ -16116,6 +16152,7 @@ fn format_submit_phase_line(
         r[3],
         r[4],
         ns_ms(snap.held_wait_ns),
+        ns_ms(snap.feed_lock_wait_ns),
         ns_ms(snap.backpressure_ns),
         d[Drainer::Present as usize],
         d[Drainer::ResourceRelease as usize],
@@ -17683,6 +17720,7 @@ mod per_draw_tests {
         snap.phases_ns[1][SubPhase::MostWait as usize] = hundredths_per_frame(6);
 
         snap.held_wait_ns = hundredths_per_frame(31);
+        snap.feed_lock_wait_ns = hundredths_per_frame(37);
         snap.backpressure_ns = hundredths_per_frame(42);
         snap.drain_wait_ns[Drainer::Present as usize] = hundredths_per_frame(12);
         snap.drain_wait_ns[Drainer::ResourceRelease as usize] = hundredths_per_frame(23);
@@ -17705,7 +17743,7 @@ mod per_draw_tests {
              pieces=0.66 textures=0.77 small=0.88 send_plan=0.99 cmd_execute=1.10 other=0.20] \
              worker[lock_wait=0.01 write_watch=0.02 shadow_refresh=0.03 snapshots=0.04 heapfeed=0.05 \
              pieces=0.06 textures=0.07 small=0.08 send_plan=0.09 cmd_execute=0.10 other=0.18] | \
-             waits: releasing=[q=0.15 p=0.25 f=0.35 h=0.45 w=0.55] held=0.31 backpressure=0.42 | \
+             waits: releasing=[q=0.15 p=0.25 f=0.35 h=0.45 w=0.55] held=0.31 feed_lock=0.37 backpressure=0.42 | \
              drain=[present=0.12 res=0.23 heap=0.34 descheap=0.45 fence=0.56 queue=0.67 settle=0.78 sync=0.89 other=0.90]"
         );
 
@@ -17720,8 +17758,37 @@ mod per_draw_tests {
                  pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00] \
                  worker[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=0.00 \
                  pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00] | \
-                 waits: releasing=[q=0.00 p=0.00 f=0.00 h=0.00 w=0.00] held=0.00 backpressure=0.00 | \
+                 waits: releasing=[q=0.00 p=0.00 f=0.00 h=0.00 w=0.00] held=0.00 feed_lock=0.00 backpressure=0.00 | \
                  drain=[present=0.00 res=0.00 heap=0.00 descheap=0.00 fence=0.00 queue=0.00 settle=0.00 sync=0.00 other=0.00]"
+            );
+        }
+    }
+
+    #[test]
+    fn key_hasher_spreads_aligned_pointer_keys() {
+        use std::hash::{BuildHasher, Hasher};
+
+        const N: usize = 65_536;
+        let build = FastHash::default();
+        for stride in [16usize, 64usize] {
+            let mut full_hashes = std::collections::HashSet::with_capacity(N);
+            let mut low12 = [false; 4096];
+            for k in 0..N {
+                let key = k * stride;
+                let mut h = build.build_hasher();
+                h.write_usize(key);
+                let out = h.finish();
+                assert!(
+                    full_hashes.insert(out),
+                    "KeyHasher collision on stride={stride} at k={k} (key={key:#x}, hash={out:#x})"
+                );
+                low12[(out & 0xfff) as usize] = true;
+            }
+            assert_eq!(full_hashes.len(), N);
+            let covered = low12.iter().filter(|&&b| b).count();
+            assert!(
+                covered >= 3_500,
+                "KeyHasher low-12-bit coverage for stride={stride} too low: {covered}/4096"
             );
         }
     }

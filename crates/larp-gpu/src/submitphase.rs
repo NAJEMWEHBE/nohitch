@@ -132,6 +132,7 @@ impl Drainer {
 pub(crate) struct Snapshot {
     pub(crate) phases_ns: [[u64; SubPhase::COUNT]; 2],
     pub(crate) held_wait_ns: u64,
+    pub(crate) feed_lock_wait_ns: u64,
     pub(crate) backpressure_ns: u64,
     pub(crate) drain_wait_ns: [u64; Drainer::COUNT],
 }
@@ -139,6 +140,7 @@ pub(crate) struct Snapshot {
 static PHASE_NS: [[AtomicU64; SubPhase::COUNT]; 2] =
     [const { [const { AtomicU64::new(0) }; SubPhase::COUNT] }; 2];
 static HELD_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static FEED_LOCK_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static BACKPRESSURE_NS: AtomicU64 = AtomicU64::new(0);
 static DRAIN_WAIT_NS: [AtomicU64; Drainer::COUNT] =
     [const { AtomicU64::new(0) }; Drainer::COUNT];
@@ -339,10 +341,35 @@ fn lock_held_contended<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
     guard
 }
 
+/// Acquires the fed graphics heap's `FEED` mutex using try-lock first; only
+/// when contended AND `frametime::enabled()` does it time the blocking wait
+/// into `FEED_LOCK_WAIT_NS`.
+#[inline]
+pub(crate) fn lock_feed<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => lock_feed_contended(mutex),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn lock_feed_contended<'a, T>(mutex: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    if !crate::frametime::enabled() {
+        return mutex.lock().unwrap_or_else(|e| e.into_inner());
+    }
+    let t0 = now_ns();
+    let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    FEED_LOCK_WAIT_NS.fetch_add(now_ns().saturating_sub(t0), Ordering::Relaxed);
+    guard
+}
+
 pub(crate) fn swap_snapshot() -> Snapshot {
     Snapshot {
         phases_ns: PHASE_NS.each_ref().map(|row| row.each_ref().map(|c| c.swap(0, Ordering::Relaxed))),
         held_wait_ns: HELD_WAIT_NS.swap(0, Ordering::Relaxed),
+        feed_lock_wait_ns: FEED_LOCK_WAIT_NS.swap(0, Ordering::Relaxed),
         backpressure_ns: BACKPRESSURE_NS.swap(0, Ordering::Relaxed),
         drain_wait_ns: DRAIN_WAIT_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed)),
     }
@@ -412,23 +439,27 @@ mod tests {
         record_drain_wait(Drainer::ResourceRelease, 123_456);
         record_backpressure(789_012);
 
-        // Contended lock_phase & lock_held while disabled must stay 0.
+        // Contended lock_phase, lock_held & lock_feed while disabled must stay 0.
         let m1 = Arc::new(Mutex::new(()));
         let m2 = Arc::new(Mutex::new(()));
+        let m3 = Arc::new(Mutex::new(()));
         let ready = Arc::new(Barrier::new(2));
         let m1_bg = m1.clone();
         let m2_bg = m2.clone();
+        let m3_bg = m3.clone();
         let ready_bg = ready.clone();
         let holder = std::thread::spawn(move || {
             let _g1 = m1_bg.lock().unwrap();
             let _g2 = m2_bg.lock().unwrap();
+            let _g3 = m3_bg.lock().unwrap();
             ready_bg.wait();
             std::thread::sleep(Duration::from_millis(8));
         });
         ready.wait();
         let _g1 = lock_phase(&m1, SubPhase::LockWait);
         let _g2 = lock_held(&m2);
-        drop((_g1, _g2));
+        let _g3 = lock_feed(&m3);
+        drop((_g1, _g2, _g3));
         holder.join().unwrap();
 
         let snap = swap_snapshot();
@@ -531,6 +562,47 @@ mod tests {
         assert!(
             waited > 0,
             "contended lock_held must record > 0 ns, got {waited}"
+        );
+    }
+
+    #[test]
+    fn feed_lock_wait_counted_only_on_contention() {
+        let _sub_lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _on = crate::frametime::force_enabled_for_test(true);
+        let _ = swap_snapshot();
+
+        // Uncontended try-lock must add 0 ns.
+        let m = Arc::new(Mutex::new(0u32));
+        {
+            let mut g = lock_feed(&m);
+            *g += 1;
+        }
+        assert_eq!(
+            swap_snapshot().feed_lock_wait_ns,
+            0,
+            "uncontended lock_feed must record 0 ns"
+        );
+
+        // Contended lock held by another thread must record > 0 ns.
+        let ready = Arc::new(Barrier::new(2));
+        let m_bg = m.clone();
+        let ready_bg = ready.clone();
+        let holder = std::thread::spawn(move || {
+            let _g = m_bg.lock().unwrap();
+            ready_bg.wait();
+            std::thread::sleep(Duration::from_millis(12));
+        });
+        ready.wait();
+        let _g = lock_feed(&m);
+        drop(_g);
+        holder.join().unwrap();
+
+        let waited = swap_snapshot().feed_lock_wait_ns;
+        assert!(
+            waited > 0,
+            "contended lock_feed must record > 0 ns, got {waited}"
         );
     }
 

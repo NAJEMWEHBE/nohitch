@@ -466,6 +466,16 @@ fn make_bind_key(seen: &Seen, heaps: [usize; 2], list: &HostList, pso: usize, ro
     }
 }
 
+/// Outcome of checking a [`BindCache`] before binding a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindCacheOutcome {
+    /// The cached bind still stands; the draw may skip rebinding.
+    Hit,
+    /// Cache missed; carries the already-computed [`BindKey`] when the cache
+    /// was valid so the caller can reuse it as `pre_key` without rebuilding.
+    Miss(Option<BindKey>),
+}
+
 /// Checks `cache` for a bind-cache hit on `State::bind`, accounting hits/misses
 /// only when the cache is enabled and reporting is active, and invalidating on
 /// miss. Disabled mode performs zero atomic or counter work.
@@ -475,12 +485,12 @@ fn check_bind_cache(
     host_matches: bool,
     list_id: u64,
     build_key: impl FnOnce() -> BindKey,
-) -> bool {
+) -> BindCacheOutcome {
     if !cache_enabled {
         if cache.valid {
             cache.invalidate();
         }
-        return false;
+        return BindCacheOutcome::Miss(None);
     }
     check_bind_cache_enabled(cache, bind_cache_counting_enabled(), host_matches, list_id, build_key)
 }
@@ -491,17 +501,29 @@ fn check_bind_cache_enabled(
     host_matches: bool,
     list_id: u64,
     build_key: impl FnOnce() -> BindKey,
-) -> bool {
+) -> BindCacheOutcome {
+    let mut built = None;
     if cache.valid && host_matches && cache.list_id == list_id {
         let key = build_key();
         if cache.matches(key) {
             record_bind_cache_outcome(true, counting);
-            return true;
+            return BindCacheOutcome::Hit;
         }
+        built = Some(key);
     }
     record_bind_cache_outcome(false, counting);
     cache.invalidate();
-    false
+    BindCacheOutcome::Miss(built)
+}
+
+/// Resolves `pre_key` after a bind-cache miss, reusing `checked_key` when the
+/// cache check already built it so `build_key` runs at most once per bind.
+fn resolve_pre_bind_key(
+    eligible_roots: Option<u64>,
+    checked_key: Option<BindKey>,
+    build_key: impl FnOnce() -> BindKey,
+) -> Option<BindKey> {
+    eligible_roots.map(|_| checked_key.unwrap_or_else(build_key))
 }
 
 /// Strategy used by [`root_view`] for a non-null root CBV.
@@ -1044,17 +1066,18 @@ struct Scratch {
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     /// [`State::table_lists`]: the words of the stage's own lists, where
-    /// the stage reads each table's list, and the entries one table
-    /// selects.
+    /// the stage reads each table's list, the entries one table selects,
+    /// and the fed-heap byte entries taken as slot views.
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -1063,6 +1086,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -3419,14 +3443,21 @@ impl State {
             self.host_pipeline == pso && self.host_roots[idx] == root && self.host_heaps == self.heaps;
         let heaps = self.heaps;
         let seen = &mut self.seen;
-        if check_bind_cache(&mut self.bind_cache[idx], cache_enabled, host_matches, list_id, || {
-            seen.refreshes_now(list);
-            seen.textures_now(list);
-            seen.objects_now();
-            make_bind_key(seen, heaps, list, pso, root, list_id)
-        }) {
-            return true;
-        }
+        let mut checked_key = match check_bind_cache(
+            &mut self.bind_cache[idx],
+            cache_enabled,
+            host_matches,
+            list_id,
+            || {
+                seen.refreshes_now(list);
+                seen.textures_now(list);
+                seen.objects_now();
+                make_bind_key(seen, heaps, list, pso, root, list_id)
+            },
+        ) {
+            BindCacheOutcome::Hit => return true,
+            BindCacheOutcome::Miss(key) => key,
+        };
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -3473,9 +3504,13 @@ impl State {
         let eligible_roots = if cache_enabled { p.consumed_roots } else { None };
         if eligible_roots.is_some() && p.stages.iter().any(|s| s.plan.lists) {
             let live = self.live.begin();
+            let before = self.seen.buffers_emptied;
             self.seen.begin(list, live);
+            if self.seen.buffers_emptied != before {
+                checked_key = None;
+            }
         }
-        let pre_key = eligible_roots.map(|_| {
+        let pre_key = resolve_pre_bind_key(eligible_roots, checked_key, || {
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
@@ -5372,13 +5407,15 @@ impl State {
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
+        let mut viewed = std::mem::take(&mut self.scratch.viewed);
         words.clear();
         starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
+        let lists = (&mut words, &mut starts, &mut selected, &mut viewed);
         let handle = self.stage_lists(list, t, plan, compute, made, lists, steady);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
+        self.scratch.viewed = viewed;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5410,7 +5447,12 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        (words, starts, selected, viewed): (
+            &mut Vec<u32>,
+            &mut Vec<Placed>,
+            &mut Vec<u32>,
+            &mut Vec<(u32, ResourceType)>,
+        ),
         steady: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -5540,15 +5582,15 @@ impl State {
             // The entries named by their bytes' place that the stage reads
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(k)
-                })
-                .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            select_byte_views(
+                &built.bytes,
+                &built.entries,
+                &built.at,
+                &table_plan.slot_bits,
+                table_plan.every_slot,
+                reads,
+                viewed,
+            );
             if !twins.is_empty() || !viewed.is_empty() {
                 *steady = false;
             }
@@ -5590,7 +5632,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -7288,6 +7330,35 @@ fn half_twins(
     twins
 }
 
+/// Collects the fed-heap byte entries (`bytes`) that the stage reads and takes
+/// as slot views into reusable scratch buffer `out`, clearing `out` first and
+/// returning early when `bytes` is empty.
+fn select_byte_views(
+    bytes: &[u32],
+    entries: &[u32],
+    at: &[u16],
+    slot_bits: &[u64],
+    every_slot: bool,
+    reads: Reads<'_>,
+    out: &mut Vec<(u32, ResourceType)>,
+) {
+    out.clear();
+    if bytes.is_empty() {
+        return;
+    }
+    out.extend(
+        bytes
+            .iter()
+            .filter(|&&k| {
+                let slot = slot_bits.get(k as usize / 64).is_some_and(|w| w & (1 << (k % 64)) != 0);
+                (every_slot || slot) && reads.has(k)
+            })
+            .filter_map(|&k| {
+                Some((k, entry_kind(*entries.get(usize::from(*at.get(k as usize)?).checked_sub(1)?)?)))
+            }),
+    );
+}
+
 /// The kind a list's entry is made readable as: its class in the table's
 /// layout ([`Built::entries`]).
 fn entry_kind(entry: u32) -> ResourceType {
@@ -8012,11 +8083,11 @@ mod tests {
         let before_misses = BIND_CACHE_MISSES.load(Ordering::Relaxed);
         let mut key_built = false;
         for _ in 0..(BIND_CACHE_BATCH + 44) {
-            let hit = check_bind_cache(&mut cache, false, true, key.list_id, || {
+            let outcome = check_bind_cache(&mut cache, false, true, key.list_id, || {
                 key_built = true;
                 key
             });
-            assert!(!hit, "disabled bind cache must never hit");
+            assert_eq!(outcome, BindCacheOutcome::Miss(None), "disabled bind cache must never hit");
         }
         flush_bind_cache_local();
         let after_hits = BIND_CACHE_HITS.load(Ordering::Relaxed);
@@ -8040,9 +8111,12 @@ mod tests {
         let before_hits = BIND_CACHE_HITS.load(Ordering::Relaxed);
         let before_misses = BIND_CACHE_MISSES.load(Ordering::Relaxed);
         for _ in 0..BIND_CACHE_BATCH {
-            assert!(check_bind_cache_enabled(&mut cache, false, true, key.list_id, || key));
+            assert_eq!(check_bind_cache_enabled(&mut cache, false, true, key.list_id, || key), BindCacheOutcome::Hit);
         }
-        assert!(!check_bind_cache_enabled(&mut cache, false, false, key.list_id, || key));
+        assert_eq!(
+            check_bind_cache_enabled(&mut cache, false, false, key.list_id, || key),
+            BindCacheOutcome::Miss(None)
+        );
         flush_bind_cache_local();
         assert_eq!(BIND_CACHE_HITS.load(Ordering::Relaxed), before_hits);
         assert_eq!(BIND_CACHE_MISSES.load(Ordering::Relaxed), before_misses);
@@ -8057,7 +8131,7 @@ mod tests {
         let hits_in_batch = BIND_CACHE_BATCH - 64;
         let misses_in_batch = 64u32;
         for _ in 0..hits_in_batch {
-            assert!(check_bind_cache_enabled(&mut cache, true, true, key.list_id, || key));
+            assert_eq!(check_bind_cache_enabled(&mut cache, true, true, key.list_id, || key), BindCacheOutcome::Hit);
         }
         assert_eq!(
             BIND_CACHE_HITS.load(Ordering::Relaxed),
@@ -8065,7 +8139,10 @@ mod tests {
             "outcomes below BIND_CACHE_BATCH must stay thread-local without atomic flush"
         );
         for _ in 0..misses_in_batch {
-            assert!(!check_bind_cache_enabled(&mut cache, true, false, key.list_id, || key));
+            assert_eq!(
+                check_bind_cache_enabled(&mut cache, true, false, key.list_id, || key),
+                BindCacheOutcome::Miss(None)
+            );
         }
         assert_eq!(BIND_CACHE_HITS.load(Ordering::Relaxed) - before_hits, u64::from(hits_in_batch));
         assert_eq!(BIND_CACHE_MISSES.load(Ordering::Relaxed) - before_misses, u64::from(misses_in_batch));
@@ -8324,5 +8401,143 @@ mod tests {
             assert_eq!(snap, [5 << 20, 2, 2]);
             assert_eq!(marked, 2);
         }
+    }
+
+    #[test]
+    fn select_byte_views_matches_collect_and_reuses_capacity() {
+        let entry = |k: u32, class: u32| k | (class << crate::tablefill::CLASS_SHIFT);
+        let entries = vec![
+            entry(1, crate::tablefill::SRV),
+            entry(3, crate::tablefill::UAV),
+            entry(65, crate::tablefill::CBV),
+            entry(70, crate::tablefill::SRV),
+        ];
+        let mut at = vec![0u16; 72];
+        at[1] = 1;
+        at[3] = 2;
+        at[65] = 3;
+        at[70] = 4;
+        let bytes = vec![1, 2, 3, 65, 70, 99];
+        let named = vec![
+            None,
+            Some(ResourceType::Srv),
+            Some(ResourceType::Srv),
+            Some(ResourceType::Uav),
+        ];
+        let picks = vec![65, 70];
+        let reads = Reads { named: &named, bits: &[], picks: &picks };
+        let slot_bits = vec![(1u64 << 1) | (1u64 << 3), 1u64 << (70 - 64)];
+
+        let reference = |bytes: &[u32], every_slot: bool| -> Vec<(u32, ResourceType)> {
+            bytes
+                .iter()
+                .filter(|&&k| {
+                    let slot = slot_bits.get(k as usize / 64).is_some_and(|w| w & (1 << (k % 64)) != 0);
+                    (every_slot || slot) && reads.has(k)
+                })
+                .filter_map(|&k| {
+                    Some((k, entry_kind(*entries.get(usize::from(*at.get(k as usize)?).checked_sub(1)?)?)))
+                })
+                .collect()
+        };
+
+        let mut out: Vec<(u32, ResourceType)> = Vec::new();
+        // First call with every_slot = true allocates capacity for 4 items.
+        select_byte_views(&bytes, &entries, &at, &slot_bits, true, reads, &mut out);
+        assert_eq!(out, reference(&bytes, true));
+        assert_eq!(
+            out,
+            vec![
+                (1, ResourceType::Srv),
+                (3, ResourceType::Uav),
+                (65, ResourceType::Cbv),
+                (70, ResourceType::Srv),
+            ]
+        );
+        let ptr_after_first = out.as_ptr();
+        let cap_after_first = out.capacity();
+        assert!(cap_after_first >= 4);
+
+        // Second call with every_slot = false reuses the exact same backing buffer and capacity.
+        select_byte_views(&bytes, &entries, &at, &slot_bits, false, reads, &mut out);
+        assert_eq!(out, reference(&bytes, false));
+        assert_eq!(out, vec![(1, ResourceType::Srv), (3, ResourceType::Uav), (70, ResourceType::Srv)]);
+        assert_eq!(out.as_ptr(), ptr_after_first, "must reuse backing allocation");
+        assert_eq!(out.capacity(), cap_after_first, "must preserve capacity");
+
+        // Empty bytes early-returns cleanly after clearing previous contents without reallocating.
+        select_byte_views(&[], &entries, &at, &slot_bits, true, reads, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.as_ptr(), ptr_after_first);
+        assert_eq!(out.capacity(), cap_after_first);
+    }
+
+    #[test]
+    fn bind_key_built_once_per_bind_on_miss() {
+        let _guard = BIND_CACHE_COUNTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        flush_bind_cache_local();
+
+        let key = sample_key();
+        let consumed = 1u64 << 2;
+
+        // Case 1: valid cache miss (dirty root) — check builds key once and pre_key reuses it.
+        let mut cache = BindCache::default();
+        cache.store(key, consumed);
+        cache.mark_root_dirty(2);
+        let mut builds = 0usize;
+        let outcome = check_bind_cache_enabled(&mut cache, false, true, key.list_id, || {
+            builds += 1;
+            key
+        });
+        assert_eq!(outcome, BindCacheOutcome::Miss(Some(key)));
+        assert_eq!(builds, 1);
+        let BindCacheOutcome::Miss(checked_key) = outcome else {
+            unreachable!();
+        };
+        let pre_key = resolve_pre_bind_key(Some(consumed), checked_key, || {
+            builds += 1;
+            key
+        });
+        assert_eq!(pre_key, Some(key));
+        assert_eq!(builds, 1, "valid-cache miss must build BindKey once, not twice");
+
+        // Case 2: valid cache miss (counter moved) — check builds new key once and pre_key reuses it.
+        let mut cache = BindCache::default();
+        cache.store(key, consumed);
+        let moved_key = BindKey { seq: key.seq + 1, ..key };
+        let mut builds = 0usize;
+        let outcome = check_bind_cache_enabled(&mut cache, false, true, moved_key.list_id, || {
+            builds += 1;
+            moved_key
+        });
+        assert_eq!(outcome, BindCacheOutcome::Miss(Some(moved_key)));
+        let BindCacheOutcome::Miss(checked_key) = outcome else {
+            unreachable!();
+        };
+        let pre_key = resolve_pre_bind_key(Some(consumed), checked_key, || {
+            builds += 1;
+            moved_key
+        });
+        assert_eq!(pre_key, Some(moved_key));
+        assert_eq!(builds, 1, "counter-change miss must reuse checked BindKey");
+
+        // Case 3: cold/invalid cache miss — check does not build key, pre_key builds it once.
+        let mut cache = BindCache::default();
+        let mut builds = 0usize;
+        let outcome = check_bind_cache_enabled(&mut cache, false, true, key.list_id, || {
+            builds += 1;
+            key
+        });
+        assert_eq!(outcome, BindCacheOutcome::Miss(None));
+        assert_eq!(builds, 0);
+        let BindCacheOutcome::Miss(checked_key) = outcome else {
+            unreachable!();
+        };
+        let pre_key = resolve_pre_bind_key(Some(consumed), checked_key, || {
+            builds += 1;
+            key
+        });
+        assert_eq!(pre_key, Some(key));
+        assert_eq!(builds, 1, "cold miss must build BindKey exactly once for pre_key");
     }
 }
