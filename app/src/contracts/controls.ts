@@ -745,6 +745,13 @@ const SETTINGS = new Set([
   'inputmode',
   'promptprofile',
   'profileindicator',
+  'rumbleintensity',
+  'leftdeadzone',
+  'rightdeadzone',
+  'triggerdeadzone',
+  'padinverty',
+  'swapsticks',
+  'swapbumperstriggers',
 ]);
 
 /** Each input by its name in lower case: the Runtime matches names in any case. */
