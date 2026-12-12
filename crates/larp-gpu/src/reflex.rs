@@ -450,13 +450,10 @@ impl FrameSequencer {
     /// (`frame_posted`, `submit_begin`): its SubmitStart marker must not go
     /// backwards past a tick already issued.
     fn alloc_unticked(&mut self) -> u64 {
-        // A tick issued after the leftover block was carved sits above it:
-        // start a fresh block above that tick (the leftover stays for
-        // present-side fallbacks only while no tick has come since).
-        if self.next_tick != self.fallback_end.saturating_add(1) {
-            self.fallback_end = 0;
-        }
-        self.alloc_fallback()
+        // The next number in the tick sequence: above every tick issued, and
+        // it leaves the present-side fallback block alone (a fresh block here
+        // made later present-side fallbacks jump over in-flight ticks).
+        self.alloc_tick()
     }
 
     fn present(&mut self, candidate: Option<u64>) -> (u64, bool) {
@@ -831,6 +828,48 @@ mod tests {
             assert!(unticked > last_submit, "unticked submit IDs went backwards: {last_submit} then {unticked}");
             last_submit = unticked;
             let _ = seq.present(Some(unticked));
+        }
+    }
+
+    /// Pipeline depth `depth`, one present with no frame at frame 10, every
+    /// `k`-th posted frame unticked: the longest run of ticked presents that
+    /// miss their tick.
+    fn longest_ticked_miss_run(depth: usize, k: usize) -> usize {
+        let mut seq = FrameSequencer::new();
+        let mut q: VecDeque<(u64, bool)> = VecDeque::new();
+        let (mut run, mut longest) = (0usize, 0usize);
+        for frame in 0..400usize {
+            if frame > 10 && frame % k == 0 {
+                q.push_back((seq.alloc_unticked(), false));
+            } else {
+                q.push_back((seq.alloc_tick(), true));
+            }
+            while q.len() > depth {
+                let (c, ticked) = q.pop_front().unwrap();
+                let (_, matched) = seq.present(Some(c));
+                if ticked {
+                    if matched {
+                        run = 0;
+                    } else {
+                        run += 1;
+                        longest = longest.max(run);
+                    }
+                }
+            }
+            if frame == 10 {
+                let _ = seq.present(None);
+            }
+        }
+        longest
+    }
+
+    #[test]
+    fn unticked_posts_never_latch_ticked_presents_into_misses() {
+        for depth in [1usize, 2, 3] {
+            for k in [2usize, 3, 4, 5, 8, 16, 50] {
+                let longest = longest_ticked_miss_run(depth, k);
+                assert!(longest <= depth, "depth {depth}, every {k}th post unticked: {longest} ticked presents in a row missed");
+            }
         }
     }
 

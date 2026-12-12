@@ -2129,7 +2129,8 @@ static SL_PRESENT_CLOCK: Mutex<PresentClock> = Mutex::new(PresentClock::new());
 /// second try, so a hard release (resources dropped and made again, never yet
 /// measured on hardware) waits for the third try in a stuck stretch...
 const SL_HARD_RELEASE_FROM_TRY: u32 = 3;
-/// ...and happens at most this many times in a session.
+/// ...and happens at most this many times while frame generation stays on
+/// (switching it off makes a new watchdog).
 const SL_HARD_RELEASE_MAX: u32 = 3;
 
 struct DlssgWatchdog {
