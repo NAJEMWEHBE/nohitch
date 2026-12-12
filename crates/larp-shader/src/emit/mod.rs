@@ -124,6 +124,8 @@ pub use lower::{
     CmpMip0Shortcuts, cmp_mip0_shortcut_counts, host_uses_wave32, set_host_max_wave,
     take_cmp_mip0_shortcut_summary_once,
 };
+#[cfg(test)]
+pub(crate) use lower::{HostWaveGuard, validate_dxil_container};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -1312,6 +1314,130 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 mod signature_tests {
     use super::*;
 
+    fn empty_dxbc() -> Vec<u8> {
+        let mut raw = Vec::with_capacity(0x20);
+        raw.extend_from_slice(b"DXBC");
+        raw.extend_from_slice(&[0u8; 16]);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&0x20u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw
+    }
+
+    /// Clean-room synthetic Wave64 multi-wave compute program (8x16 = 128 threads, two console
+    /// waves) with an outer `s_cbranch_execz` skip that saves/clobbers/restores a live scalar
+    /// (`s0`) — so shallow `without_skips(p, false)` keeps it while deep `without_skips(p, true)`
+    /// removes it — and an inner wave-divergent `s_cbranch_scc0` branch around a wave-wide
+    /// `s_bcnt1_i32_b64`.
+    fn synth_multiwave_divergent_skip_program(lds_blocks: u32) -> NativeProgram {
+        use crate::native::{ComputeIo, ResourceType, RootParam, UsedResource};
+
+        let mut code = Vec::new();
+        let push = |code: &mut Vec<u8>, w: u32| code.extend_from_slice(&w.to_le_bytes());
+        let sop1 = |op: u32, dst: u32, src: u32| (0x17D_u32 << 23) | (dst << 16) | (op << 8) | src;
+        let sopp = |op: u32, imm: u32| (0x17F_u32 << 23) | (op << 16) | imm;
+        let vop1 = |op: u32, dst: u32, src: u32| (0x3F_u32 << 25) | (dst << 17) | (op << 9) | src;
+        let vop2 = |op: u32, dst: u32, vsrc1: u32, src0: u32| {
+            (op << 25) | (dst << 17) | (vsrc1 << 9) | src0
+        };
+        let vopc = |op: u32, vsrc1: u32, src0: u32| (0x3E_u32 << 25) | (op << 17) | (vsrc1 << 9) | src0;
+        let push_mimg = |code: &mut Vec<u8>, opcode: u16, vdata: u8, vaddr: u8, srsrc: u8| {
+            let w0 = (0x3C_u32 << 26)
+                | (u32::from(opcode & 0x7F) << 18)
+                | (0xF_u32 << 8)
+                | (1_u32 << 3)
+                | u32::from((opcode >> 7) & 1);
+            let w1 = u32::from(vaddr) | (u32::from(vdata) << 8) | (u32::from(srsrc >> 2) << 16);
+            push(code, w0);
+            push(code, w1);
+        };
+
+        // 0x00: s_mov_b32 s3, 0
+        push(&mut code, sop1(0x003, 3, 128));
+        // 0x04: s_load_dwordx8 s[16:23], s[2:3], 0 (2D UAV descriptor)
+        push(&mut code, (0x3D_u32 << 26) | (0x003 << 18) | (16 << 6) | (2 >> 1));
+        push(&mut code, 0x7D_u32 << 25);
+        // 0x0c: v_mov_b32 v2, 0
+        push(&mut code, vop1(0x001, 2, 128));
+        // 0x10: v_cmp_lt_u32 vcc, 4, v0 (partial EXEC: tx > 4)
+        push(&mut code, vopc(0x0c1, 0, 128 + 4));
+        // 0x14: s_and_saveexec_b64 s[4:5], vcc
+        push(&mut code, sop1(0x024, 4, 106));
+        // 0x18: s_cbranch_execz +9 -> 0x40 (.after)
+        push(&mut code, sopp(0x008, 9));
+        // 0x1c: s_mov_b32 s8, s0 (save live root constant)
+        push(&mut code, sop1(0x003, 8, 0));
+        // 0x20: s_mov_b32 s0, 1 (clobber s0 so only deep without_skips follows the copy)
+        push(&mut code, sop1(0x003, 0, 129));
+        // 0x24: v_cmp_lt_u32 vcc, 7, v1 (ty >= 8: false in wave 0, true in wave 1 of 8x16)
+        push(&mut code, vopc(0x0c1, 1, 128 + 7));
+        // 0x28: s_bcnt1_i32_b64 s6, vcc (sets SCC = wave-dependent nonzero count)
+        push(&mut code, sop1(0x010, 6, 106));
+        // 0x2c: s_cbranch_scc0 +3 -> 0x3c (.inner_join)
+        push(&mut code, sopp(0x004, 3));
+        // 0x30 (.inner_body): v_cmp_eq_u32 vcc, 5, v0
+        push(&mut code, vopc(0x0c2, 0, 128 + 5));
+        // 0x34: s_bcnt1_i32_b64 s7, vcc (cross-lane count needing exchange under wave32 halves)
+        push(&mut code, sop1(0x010, 7, 106));
+        // 0x38: v_mov_b32 v2, s7
+        push(&mut code, vop1(0x001, 2, 7));
+        // 0x3c (.inner_join): s_mov_b32 s0, s8 (restore s0)
+        push(&mut code, sop1(0x003, 0, 8));
+        // 0x40 (.after): s_or_b64 exec, exec, s[4:5]
+        push(&mut code, (2_u32 << 30) | (0x011 << 23) | (126 << 16) | (4 << 8) | 126);
+        // 0x44: v_add_nc_u32 v2, s0, v2 (keeps restored s0 live across .after)
+        push(&mut code, vop2(0x25, 2, 2, 0));
+        // 0x48..0x50: replicate v2 into v3..v5 for 4-channel image_store
+        push(&mut code, vop1(0x001, 3, 256 + 2));
+        push(&mut code, vop1(0x001, 4, 256 + 2));
+        push(&mut code, vop1(0x001, 5, 256 + 2));
+        // 0x54: image_store v[2:5], v[0:1], s[16:23], dmask:0xf, dim:1
+        push_mimg(&mut code, 0x008, 2, 0, 16);
+        // 0x5c: s_endpgm
+        push(&mut code, sopp(0x001, 0));
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 2,
+                slot: 1,
+            }],
+            io: crate::native::StageIo::Cs(ComputeIo {
+                // 3 user SGPRs (s0, s2), 2 thread-id VGPRs (v0 = tx, v1 = ty), optional LDS blocks
+                rsrc2: (3 << 1) | (1 << 11) | ((lds_blocks & 0x1FF) << 15),
+                threads: [8, 16, 1],
+            }),
+            code,
+        }
+    }
+
     #[test]
     fn huge_signature_count_is_malformed() {
         // A row count of u32::MAX in an eight-byte part: no rows fit.
@@ -1340,13 +1466,7 @@ mod signature_tests {
     fn threaded_retry_preserves_wave64_form() {
         use crate::native::{ComputeIo, RootParam};
 
-        struct HostWaveGuard;
-        impl Drop for HostWaveGuard {
-            fn drop(&mut self) {
-                set_host_max_wave(0);
-            }
-        }
-        let _guard = HostWaveGuard;
+        let _guard = HostWaveGuard::set(32);
 
         // Minimal 32-byte empty DXBC container (no parts).
         let mut raw_dxbc = Vec::with_capacity(0x20);
@@ -1441,33 +1561,140 @@ mod signature_tests {
         assert_eq!(shader_w64.wave64_form, Wave64Form::NotApplicable);
         assert!(!shader_w64.wave64_rule_fell_through);
     }
+
+    #[test]
+    fn lane_pairs_accepts_multiwave_divergent_skip_without_body_barriers() {
+        let _wave = HostWaveGuard::set(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC container");
+        let native = synth_multiwave_divergent_skip_program(0);
+        let p = crate::spill::build(&native).expect("IR build");
+
+        // Confirm only deep without_skips strips the outer skip while s0 is saved/restored.
+        assert!(
+            ir::without_skips(&p, false).is_none(),
+            "shallow without_skips must keep the skip while s0 is saved and restored"
+        );
+
+        // Under STRIPPED_GONE, WithoutSkipsDeep treats the inner wave-divergent s_cbranch_scc0
+        // block as all-lane and emits group barriers inside the shader body (more than the
+        // single entry-block prologue barrier).
+        let (deep_barriers, inner_all_lane) = ir::with_gone(true, || {
+            let stripped = ir::without_skips(&p, true).expect("deep without_skips strips the skip");
+            let st_s = structure::structure(&stripped).expect("structure stripped");
+            let io_s = io::raise(&stripped, &native).expect("io stripped");
+            let res_s = resource::track(&stripped, &native.layout, native.stage, Some(&st_s))
+                .expect("res stripped");
+            let all = lower::all_lane_blocks(&st_s).expect("all_lane_blocks");
+            let inner_block = stripped
+                .blocks
+                .iter()
+                .position(|b| b.offset == 0x30)
+                .expect("inner wave-divergent block at 0x30");
+            let parts = lower::Parts {
+                native: &native,
+                p: &stripped,
+                st: &st_s,
+                io: &io_s,
+                res: &res_s,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let lowered = lower::lower(&parts).expect("WithoutSkipsDeep lowers");
+            assert_eq!(lowered.wave_size, Some(32));
+            (lowered.calls_to("dx.op.barrier").len(), all[inner_block])
+        });
+        assert!(
+            inner_all_lane,
+            "WithoutSkipsDeep all_lane_blocks treats inner wave-divergent block as all-lane"
+        );
+        assert!(
+            deep_barriers > 1,
+            "WithoutSkipsDeep should emit body group barriers for half-wave exchanges, got {deep_barriers}"
+        );
+
+        // LanePairs (even with gone_on = true, matching the 12 staying in STRIPPED_GONE) is
+        // accepted as wave32 with only the 1 entry-block wave-counter barrier and zero body
+        // barriers.
+        let (paired_shader, paired_wave) = ir::with_gone(true, || lane_pairs(&c, &native, &p))
+            .expect("LanePairs must accept the multi-wave LDS-free shader even with STRIPPED_GONE");
+        assert_eq!(paired_wave, Some(32));
+        assert!(!paired_shader.dxil.is_empty());
+
+        let paired_barriers = ir::with_gone(true, || {
+            let per_lane = structure::structure(&p).expect("structure");
+            let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+                .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+                .collect();
+            let st_w = structure::structure_wide(&p, &wide).expect("structure_wide");
+            let io_w = io::raise(&p, &native).expect("io");
+            let res_w =
+                resource::track(&p, &native.layout, native.stage, Some(&st_w)).expect("resource");
+            let parts = lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st_w,
+                io: &io_w,
+                res: &res_w,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let lowered = lower::with_lane_pairs(|| lower::lower(&parts))
+                .expect("LanePairs lowering succeeds");
+            assert_eq!(lowered.wave_size, Some(32));
+            lowered.calls_to("dx.op.barrier").len()
+        });
+        assert_eq!(
+            paired_barriers, 1,
+            "LanePairs on a multi-wave group should only have the 1 entry wave-counter barrier"
+        );
+
+        // If LanePairs refuses (e.g. a shader with group memory), it returns Err cleanly and
+        // leaves thread-local wave32 mode intact so emit_forms continues down the ladder.
+        let native_lds = synth_multiwave_divergent_skip_program(1);
+        let p_lds = crate::spill::build(&native_lds).expect("IR build lds");
+        assert!(
+            ir::with_gone(true, || lane_pairs(&c, &native_lds, &p_lds)).is_err(),
+            "LanePairs must refuse a shader with thread-group memory"
+        );
+        assert!(
+            host_uses_wave32(),
+            "refused LanePairs attempt must restore host_uses_wave32"
+        );
+    }
+
+    #[test]
+    fn non_tiled_shadow_shader_emits_identical_bytes_regardless_of_switch() {
+        let _wave = HostWaveGuard::set(32);
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC container");
+        let native = synth_multiwave_divergent_skip_program(0);
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+
+        let on = by_hash::with_tiled_shadow_lane_pairs(true, || {
+            emit(&c, &native, &p, &st, &io, &res).expect("emit with switch on")
+        });
+        let off = by_hash::with_tiled_shadow_lane_pairs(false, || {
+            emit(&c, &native, &p, &st, &io, &res).expect("emit with switch off")
+        });
+        assert_eq!(
+            on.dxil, off.dxil,
+            "shaders outside the twelve tiled shadow variants must emit identical DXIL bytes"
+        );
+    }
 }
 
 #[cfg(test)]
 mod threaded_retry_tests {
     use super::*;
     use crate::native::{ComputeIo, RootParam};
-    use std::sync::{Mutex, MutexGuard};
-
-    static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
-
-    struct HostWaveGuard {
-        _lock: MutexGuard<'static, ()>,
-    }
-
-    impl HostWaveGuard {
-        fn new(lanes: u32) -> Self {
-            let lock = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            set_host_max_wave(lanes);
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for HostWaveGuard {
-        fn drop(&mut self) {
-            set_host_max_wave(0);
-        }
-    }
 
     fn empty_dxbc() -> Vec<u8> {
         let mut raw = Vec::with_capacity(0x20);
@@ -1491,26 +1718,6 @@ mod threaded_retry_tests {
         } else {
             assert_eq!(min, max, "expected matching min/max WaveSize in PSV0");
             Some(min)
-        }
-    }
-
-    fn validate_dxil_container(dxil: &[u8]) {
-        let loaded = match validator::Validator::default_path() {
-            Some(path) => validator::Validator::load(Some(&path)),
-            None => validator::Validator::load(None),
-        };
-        match loaded {
-            Ok(mut v) => {
-                let mut container = dxil.to_vec();
-                v.validate(&mut container)
-                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
-            }
-            Err(why) => {
-                if std::env::var_os("CI").is_some() {
-                    panic!("DXIL validation cannot be skipped in CI: dxil.dll unavailable ({why})");
-                }
-                eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {why})");
-            }
         }
     }
 
@@ -1704,7 +1911,7 @@ mod threaded_retry_tests {
     /// `WaveSize(64)` shader.
     #[test]
     fn threaded_retry_on_wave32_host_does_not_return_wave64_lds_shader() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
@@ -1764,7 +1971,7 @@ mod threaded_retry_tests {
     /// `emit` must apply the wave64->wave32 ladder instead of failing outright.
     #[test]
     fn threaded_retry_on_wave32_host_applies_ladder_for_cross_lane_behind_early_out() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
@@ -1818,7 +2025,7 @@ mod threaded_retry_tests {
     /// to `without_skips` / later wave64 forms.
     #[test]
     fn threaded_retry_on_wave32_host_reaches_deeper_ladder_forms() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
@@ -1887,7 +2094,7 @@ mod threaded_retry_tests {
     /// then jump threading resolves the phi and the threaded ladder succeeds at WaveSize(32).
     #[test]
     fn threaded_retry_succeeds_after_unthreaded_ladder_exhausts_on_missing_reg() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
@@ -1937,7 +2144,7 @@ mod threaded_retry_tests {
     /// jump threading terminates cleanly with `Err(ShaderError::Unsupported)` instead of looping.
     #[test]
     fn threaded_retry_terminates_when_still_unsupported() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
@@ -1973,7 +2180,7 @@ mod threaded_retry_tests {
     /// `s_cbranch_execz` produced a phantom 0-block `ir::left` entry.
     #[test]
     fn threaded_not_taken_execz_copy_is_not_misread_as_stripped_branch() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
@@ -2118,7 +2325,7 @@ mod threaded_retry_tests {
     /// `widen` (both LDS and `MASK_ELSEWHERE`), and wave64 native host.
     #[test]
     fn non_retry_shaders_emit_identical_bytes() {
-        let _guard = HostWaveGuard::new(32);
+        let _guard = HostWaveGuard::set(32);
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC");
 
