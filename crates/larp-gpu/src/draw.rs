@@ -332,6 +332,35 @@ fn parse_bind_cache_env(value: Option<&str>) -> bool {
     })
 }
 
+/// Parses `LARP_HEAP_PASS_EVERY_LIST` as [`parse_bind_cache_env`] does:
+/// off by default.
+fn parse_heap_pass_every_list(value: Option<&str>) -> bool {
+    parse_bind_cache_env(value)
+}
+
+/// Diagnostic switch `LARP_HEAP_PASS_EVERY_LIST=1` (default off): the pass
+/// over the heap's buffer views picked by index ([`State::heap_buffers`])
+/// runs for every list that needs it, not once a frame, to test the
+/// shortcut that sees title writes between lists of one frame a frame late.
+fn heap_pass_every_list() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_HEAP_PASS_EVERY_LIST").ok();
+        let on = parse_heap_pass_every_list(value.as_deref());
+        if on {
+            tracing::info!("heap buffer-view pass: at every list (LARP_HEAP_PASS_EVERY_LIST)");
+        }
+        on
+    })
+}
+
+/// The heap pass's frame gate: whether this list skips the pass because
+/// it ran in `frame` already (`last` holds the frame it last ran in).
+/// `every_list`: [`heap_pass_every_list`].
+fn heap_pass_frame_gate_skips(last: &AtomicU64, frame: u64, every_list: bool) -> bool {
+    last.swap(frame, Ordering::Relaxed) == frame && !every_list
+}
+
 /// Whether the per-pipeline bind cache fast path is enabled (default off;
 /// `LARP_BIND_CACHE=1` opts in for A/B comparison).
 fn bind_cache_enabled() -> bool {
@@ -4520,10 +4549,11 @@ impl State {
         // frame over 81,000 views and 4,100 host copies, 18 s of every
         // frame.
         // shortcut: what the title writes into such buffers between lists
-        // of one frame is seen a frame late.
+        // of one frame is seen a frame late (LARP_HEAP_PASS_EVERY_LIST=1
+        // runs it at every list instead, to test that).
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        if heap_pass_frame_gate_skips(&FRAME, frame, heap_pass_every_list()) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -9769,6 +9799,30 @@ mod tests {
         let back = AskPlan::for_snapshot(&mut kept, &snapshot);
         assert!(!Arc::ptr_eq(&back, &first) && !Arc::ptr_eq(&back, &other));
         assert!(Arc::ptr_eq(&back.snapshot, &snapshot));
+    }
+
+    #[test]
+    fn parse_heap_pass_every_list_defaults_off() {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("off"),
+            Some("false"),
+            Some("yes please"),
+        ] {
+            assert!(!parse_heap_pass_every_list(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" TRUE "), Some("on"), Some("On")] {
+            assert!(parse_heap_pass_every_list(on), "{on:?}");
+        }
+        // The frame gate: once a frame, or at every list with the flag.
+        let last = AtomicU64::new(u64::MAX);
+        assert!(!heap_pass_frame_gate_skips(&last, 7, false));
+        assert!(heap_pass_frame_gate_skips(&last, 7, false));
+        assert!(!heap_pass_frame_gate_skips(&last, 7, true));
+        assert!(!heap_pass_frame_gate_skips(&last, 8, false));
+        assert!(heap_pass_frame_gate_skips(&last, 8, false));
     }
 
     #[test]
