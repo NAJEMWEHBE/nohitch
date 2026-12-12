@@ -519,6 +519,10 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Bitmask of root parameter slots consumed across `stages`, or `None` if
+    /// the pipeline is ineligible for the per-pipeline bind cache fast path.
+    /// Precomputed once at pipeline creation.
+    pub(crate) consumed_roots: Option<u64>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -543,6 +547,80 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// Computes the bitmask of root parameter slots consumed across every stage of
+/// `stages`, or `None` if the pipeline must not use the bind cache fast path
+/// (stages that store to buffers or images, walk title memory or ray-tracing
+/// structures, read mutable non-root host words, or consume any root slot
+/// `>= 64`).
+fn consumed_root_mask(stages: &[Stage]) -> Option<u64> {
+    use larp_shader::RootType;
+    use larp_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_VIEW_BIAS, sites,
+    };
+    let add_slot = |mask: &mut u64, slot: u8| -> Option<()> {
+        if slot >= 64 {
+            return None;
+        }
+        *mask |= 1u64 << slot;
+        Some(())
+    };
+    let mut mask = 0u64;
+    for stage in stages {
+        let t = stage.translated();
+        let plan = &stage.plan;
+        if plan.memory
+            || plan.structures
+            || stage.heap_structures
+            || stage.walks_listed
+            || t.stores
+            || t.stores_images
+        {
+            return None;
+        }
+        if plan.lists {
+            for table_plan in &plan.tables {
+                add_slot(&mut mask, table_plan.slot)?;
+                for index in &table_plan.indexed {
+                    add_slot(&mut mask, index.constant_slot)?;
+                }
+            }
+        } else {
+            for u in &plan.table_used {
+                add_slot(&mut mask, u.slot)?;
+            }
+        }
+        if stage.user_data.is_some() {
+            for u in &t.host.user_data {
+                match u.root {
+                    RootType::Other(USER_VIEW_BIAS) => add_slot(&mut mask, u.slot)?,
+                    RootType::Other(USER_GROUP_BASE) => {}
+                    RootType::Other(_) => return None,
+                    _ => add_slot(&mut mask, u.slot)?,
+                }
+            }
+        }
+        for &(slot, _) in &stage.root_cbvs {
+            add_slot(&mut mask, slot)?;
+        }
+        for &(slot, _) in &stage.root_srvs {
+            if slot == SLOT_TABLES || slot == SLOT_STRIDES || slot == SLOT_SHIFTS {
+                continue;
+            }
+            if slot == SLOT_MEMORY || sites::is_rtas_slot(slot) {
+                return None;
+            }
+            add_slot(&mut mask, slot)?;
+        }
+        for &(slot, _) in &stage.root_uavs {
+            if crate::rt::is_positions_slot(slot) || slot == sites::SLOT_RT_COUNTS || slot == SLOT_FAULTS {
+                return None;
+            }
+            add_slot(&mut mask, slot)?;
+        }
+    }
+    Some(mask)
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -748,6 +826,7 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let consumed_roots = consumed_root_mask(&bound);
         let (root, root_blob) = match super::rootsig_cache::get_or_create(
             &host.device,
             &params,
@@ -805,6 +884,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                consumed_roots,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -867,6 +947,7 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                consumed_roots,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -996,6 +1077,7 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
+            consumed_roots,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
