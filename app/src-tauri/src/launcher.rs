@@ -1543,7 +1543,8 @@ mod tests {
         let (drive, rest) = text.split_at(1);
         let exe = PathBuf::from(format!(r"\\localhost\{drive}${}", &rest[1..]));
         if !exe.is_file() {
-            eprintln!("skipped: {} is not reachable (no default drive share)", exe.display());
+            // No path in the message: it is built from the temp folder, which names the user.
+            eprintln!("skipped: the default drive share is not reachable");
             return;
         }
         let plan = ping_plan(&exe, &state);

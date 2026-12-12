@@ -11,6 +11,7 @@ import {
 } from '../contracts/telemetry';
 import { NOT_WIRED_LABEL } from '../contracts/launch';
 import type { StallFeedRead, TelemetryFeedRead } from '../contracts/runtimeFeed';
+import { attachStallToSamples, liveSampleFor } from './liveCapture';
 import type { HostProbeReport } from './tauriBridge';
 
 export interface TelemetryStreamSample {
@@ -192,6 +193,9 @@ export function applyLiveTelemetryPoll(
     wasLive = true;
     hadLiveFrame = true;
     awaitingFreshLaunch = false;
+    const stallPidMatches =
+      stall.runtimePid == null || liveFrame.pid === 0 || stall.runtimePid === liveFrame.pid;
+    const incomingStall = stall.status === 'live' && stall.stall && stallPidMatches ? stall.stall : null;
     if (liveFrame.frame_index > lastFrameIndex) {
       lastFrameIndex = liveFrame.frame_index;
       lastTimestampUs = liveFrame.timestamp_qpc_us;
@@ -199,19 +203,17 @@ export function applyLiveTelemetryPoll(
       if (state.historyMs.length > 1000) state.historyMs.shift();
       state.samples = [
         ...state.samples,
-        { frame: liveFrame, stallFlag: null, shaderEvent: liveFrame.shader_queue_depth > 0 },
+        liveSampleFor(liveFrame, incomingStall ? [incomingStall, ...state.stalls] : state.stalls),
       ].slice(-600);
       changed = true;
     }
-    const stallPidMatches =
-      stall.runtimePid == null || liveFrame.pid === 0 || stall.runtimePid === liveFrame.pid;
     if (
-      stall.status === 'live' &&
-      stall.stall &&
-      stallPidMatches &&
-      !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)
+      incomingStall &&
+      !state.stalls.some((s) => s.incident_id === incomingStall.incident_id)
     ) {
-      state.stalls = [stall.stall, ...state.stalls].slice(0, 24);
+      state.stalls = [incomingStall, ...state.stalls].slice(0, 24);
+      // The diagnostic can arrive after its frame: mark that frame if it is still shown.
+      state.samples = attachStallToSamples(state.samples, incomingStall);
       changed = true;
     }
     return {
@@ -236,6 +238,7 @@ export function applyLiveTelemetryPoll(
       !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)
     ) {
       state.stalls = [stall.stall, ...state.stalls].slice(0, 24);
+      state.samples = attachStallToSamples(state.samples, stall.stall);
     }
     changed = true;
     return {
@@ -262,7 +265,7 @@ export function applyLiveTelemetryPoll(
     lastTimestampUs = lastFrame.timestamp_qpc_us;
     if (lastFrame.pid > 0) lastPid = lastFrame.pid;
     state.historyMs = [lastFrame.frame_time_ms];
-    state.samples = [{ frame: lastFrame, stallFlag: null, shaderEvent: lastFrame.shader_queue_depth > 0 }];
+    state.samples = [liveSampleFor(lastFrame, stall.stall ? [stall.stall] : [])];
     if (stall.stall && !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)) {
       state.stalls = [stall.stall];
     }
@@ -713,14 +716,15 @@ export function evaluatePreflightChecks(
     {
       id: 'clean-paths',
       label: 'Cache & Save Isolation',
-      status: hostProbe && !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
+      // Without a host probe nothing was checked, so this cannot pass.
+      status: !hostProbe ? 'check' : !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
       detail: hostProbe
         ? hostProbe.cache_save_isolated
           ? 'Shader cache and save folders are separate, so clearing the cache cannot touch saves.'
           : `Shader cache and save folders are not safely apart, so the cache will not be cleared${
               hostProbe.cache_save_isolation_reason ? ` (${hostProbe.cache_save_isolation_reason})` : ''
             }.`
-        : 'Derived cache separated from persistent saves and outside source tree.',
+        : 'Not checked: run Preflight in the desktop app to check that the shader cache and save folders are apart.',
       action:
         hostProbe && !hostProbe.cache_save_isolated
           ? 'Re-check folders'

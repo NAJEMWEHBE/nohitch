@@ -404,14 +404,6 @@ fn probe_host_environment(
     cache_dir: Option<String>,
     save_dir: Option<String>,
 ) -> HostProbeReport {
-    let state_root = resolve_state_dir();
-    // Report on the folders the Runtime really uses when the UI names none.
-    let runtime = resolve_runtime_dirs().ok();
-    let cache_override = non_empty_path(cache_dir)
-        .or_else(|| runtime.as_ref().map(|r| r.shader_cache_dir.clone()));
-    let save_override =
-        non_empty_path(save_dir).or_else(|| runtime.as_ref().map(|r| r.data_dir.clone()));
-
     let env_dir = |var: &str| {
         std::env::var(var)
             .ok()
@@ -444,12 +436,63 @@ fn probe_host_environment(
         Err(_) => RuntimeBundleProbe::default(),
     };
 
-    probe_host_environment_with_bundle(
-        &state_root,
+    probe_host_environment_for_with_bundle(
+        &resolve_state_dir(),
+        resolve_runtime_dirs().ok().as_ref(),
+        non_empty_path(cache_dir),
+        non_empty_path(save_dir),
+        bundle,
+    )
+}
+
+/// The host probe as the `probe_host_environment` command runs it: on the Runtime's own
+/// folders (`runtime`) when the UI names none.
+pub fn probe_host_environment_for(
+    state_root: &Path,
+    runtime: Option<&RuntimeDirs>,
+    cache_dir: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
+) -> HostProbeReport {
+    probe_host_environment_for_with_bundle(
+        state_root,
+        runtime,
+        cache_dir,
+        save_dir,
+        RuntimeBundleProbe::default(),
+    )
+}
+
+/// Runs the host probe with the caller-provided runtime bundle snapshot and applies the cache
+/// clear's isolation checks so Preflight predicts whether a clear will be accepted.
+pub fn probe_host_environment_for_with_bundle(
+    state_root: &Path,
+    runtime: Option<&RuntimeDirs>,
+    cache_dir: Option<PathBuf>,
+    save_dir: Option<PathBuf>,
+    bundle: RuntimeBundleProbe,
+) -> HostProbeReport {
+    let cache_override = cache_dir.or_else(|| runtime.map(|r| r.shader_cache_dir.clone()));
+    let save_override = save_dir.or_else(|| runtime.map(|r| r.data_dir.clone()));
+
+    let mut report = probe_host_environment_with_bundle(
+        state_root,
         cache_override.as_deref(),
         save_override.as_deref(),
         bundle,
-    )
+    );
+    // Preflight runs the cache clear's own checks, so it predicts whether a clear is accepted.
+    if let Some(runtime) = runtime {
+        if let Err(reason) = runtime_cache_clear_target(
+            runtime,
+            state_root,
+            cache_override.as_deref(),
+            save_override.as_deref(),
+        ) {
+            report.cache_save_isolated = false;
+            report.cache_save_isolation_reason = Some(reason);
+        }
+    }
+    report
 }
 
 /// Tauri command: returns the raw `dxgi_probe::HardwareProbe` snapshot.
@@ -735,24 +778,40 @@ pub fn clear_derived_shader_cache_in(
     cache_dir: &Path,
     save_dir: &Path,
 ) -> Result<ClearCacheResult, String> {
+    clear_derived_shader_cache_with(cache_dir, save_dir, |path| fs::remove_file(path))
+}
+
+fn clear_derived_shader_cache_with<F>(
+    cache_dir: &Path,
+    save_dir: &Path,
+    mut remove_file: F,
+) -> Result<ClearCacheResult, String>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     validate_cache_save_isolation(cache_dir, save_dir)?;
     ensure_not_dangerous_root(cache_dir)?;
 
-    if let Ok(meta) = fs::symlink_metadata(cache_dir) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to clear shader cache: cache_dir is a symlink/junction".into());
+    match fs::symlink_metadata(cache_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("refusing to clear shader cache: cache_dir is a symlink/junction".into());
+            }
+            if !meta.is_dir() {
+                return Err("refusing to clear shader cache: cache_dir is not a directory".into());
+            }
         }
-        if !meta.is_dir() {
-            return Err("refusing to clear shader cache: cache_dir is not a directory".into());
+        // No cache folder yet: nothing to clear.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ClearCacheResult {
+                cache_dir: cache_dir.to_string_lossy().into_owned(),
+                save_dir: save_dir.to_string_lossy().into_owned(),
+                removed_files: 0,
+                skipped_files: 0,
+                reclaimed_bytes: 0,
+            });
         }
-    } else {
-        return Ok(ClearCacheResult {
-            cache_dir: cache_dir.to_string_lossy().into_owned(),
-            save_dir: save_dir.to_string_lossy().into_owned(),
-            removed_files: 0,
-            skipped_files: 0,
-            reclaimed_bytes: 0,
-        });
+        Err(e) => return Err(format!("cannot inspect the shader cache folder: {e}")),
     }
 
     let mut removed_files = 0u64;
@@ -765,7 +824,18 @@ pub fn clear_derived_shader_cache_in(
         &mut removed_files,
         &mut skipped_files,
         &mut reclaimed_bytes,
-    )?;
+        &mut remove_file,
+    )
+    .map_err(|e| {
+        if removed_files == 0 {
+            e
+        } else {
+            let files = if removed_files == 1 { "file" } else { "files" };
+            format!(
+                "{e} (stopped after it removed {removed_files} {files} ({reclaimed_bytes} bytes))"
+            )
+        }
+    })?;
 
     Ok(ClearCacheResult {
         cache_dir: cache_dir.to_string_lossy().into_owned(),
@@ -786,13 +856,28 @@ pub fn clear_runtime_shader_cache_in(
     cache_override: Option<&Path>,
     save_override: Option<&Path>,
 ) -> Result<ClearCacheResult, String> {
+    let (cache_dir, save_dir) =
+        runtime_cache_clear_target(runtime, state_root, cache_override, save_override)?;
+    clear_derived_shader_cache_in(cache_dir, save_dir)
+}
+
+/// The cache and save folders a clear would use, after every check the clear makes
+/// (Preflight runs the same checks): the cache must not overlap the Runtime's data folder,
+/// the Deck's state folder or the save folder.
+pub fn runtime_cache_clear_target<'a>(
+    runtime: &'a RuntimeDirs,
+    state_root: &Path,
+    cache_override: Option<&'a Path>,
+    save_override: Option<&'a Path>,
+) -> Result<(&'a Path, &'a Path), String> {
     let cache_dir = cache_override.unwrap_or(runtime.shader_cache_dir.as_path());
     let save_dir = save_override.unwrap_or(runtime.data_dir.as_path());
     validate_cache_save_isolation(cache_dir, &runtime.data_dir)
         .map_err(|e| format!("{e} (the Runtime's data folder, {RUNTIME_DATA_DIR_VAR})"))?;
     validate_cache_save_isolation(cache_dir, state_root)
         .map_err(|e| format!("{e} (the Control Deck's state folder)"))?;
-    clear_derived_shader_cache_in(cache_dir, save_dir)
+    validate_cache_save_isolation(cache_dir, save_dir)?;
+    Ok((cache_dir, save_dir))
 }
 
 /// Tauri command: clears ONLY the Runtime's derived shader cache, refusing overlapping/nested
@@ -1045,13 +1130,17 @@ fn is_runtime_shader_cache_entry(path: &Path) -> bool {
     matches!((parent, name), (Some(p), Some(n)) if is_lower_hex(p, 2) && is_lower_hex(n, 62))
 }
 
-fn clear_cache_dir_recursive(
+fn clear_cache_dir_recursive<F>(
     dir: &Path,
     depth: usize,
     removed_files: &mut u64,
     skipped_files: &mut u64,
     reclaimed_bytes: &mut u64,
-) -> Result<(), String> {
+    remove_file: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path) -> std::io::Result<()>,
+{
     if depth > MAX_CACHE_WALK_DEPTH {
         return Ok(());
     }
@@ -1081,6 +1170,7 @@ fn clear_cache_dir_recursive(
                 removed_files,
                 skipped_files,
                 reclaimed_bytes,
+                remove_file,
             )?;
             continue;
         }
@@ -1089,8 +1179,9 @@ fn clear_cache_dir_recursive(
             || (depth == 1 && is_runtime_shader_cache_entry(&path));
         if meta.is_file() && derived {
             let file_len = meta.len();
-            fs::remove_file(&path)
-                .map_err(|e| format!("failed to remove derived cache file {}: {e}", path.display()))?;
+            remove_file(&path).map_err(|e| {
+                format!("failed to remove derived cache file {}: {e}", path.display())
+            })?;
             *removed_files = removed_files.saturating_add(1);
             *reclaimed_bytes = reclaimed_bytes.saturating_add(file_len);
         } else {
@@ -1574,6 +1665,124 @@ mod tests {
         .is_err());
 
         assert!(entry.exists(), "a refused clear must not delete anything");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preflight_isolation_predicts_whether_the_cache_clear_is_accepted() {
+        let root = unique_test_dir("preflight-matches-clear");
+        let runtime =
+            resolve_runtime_dirs_with(env_of(vec![("LOCALAPPDATA", root.clone().into_os_string())]))
+                .unwrap();
+
+        // Deck state folder set to the user folder itself: the shader cache sits inside it.
+        let report = probe_host_environment_for(&root, Some(&runtime), None, None);
+        let clear = clear_runtime_shader_cache_in(&runtime, &root, None, None);
+        assert!(clear.is_err(), "the clear refuses a cache inside the Deck's state folder");
+        assert!(!report.cache_save_isolated, "Preflight must not call that cache isolated");
+        assert!(report.cache_save_isolation_reason.is_some());
+
+        // The default layout: both say yes.
+        let state = root.join("NoHitch");
+        let report = probe_host_environment_for(&state, Some(&runtime), None, None);
+        assert!(report.cache_save_isolated, "{:?}", report.cache_save_isolation_reason);
+        assert!(clear_runtime_shader_cache_in(&runtime, &state, None, None).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cache_folder_that_cannot_be_inspected_is_an_error_not_an_empty_clear() {
+        let root = unique_test_dir("uninspectable");
+        let save = root.join("saves");
+        // A name the file system rejects: its metadata read fails with an error other than NotFound.
+        let cache = root.join("shader\0cache");
+        let res = clear_derived_shader_cache_in(&cache, &save);
+        assert!(res.is_err(), "reported {res:?} as a successful clear");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A removal that fails after another file was removed reports what was removed,
+    /// regardless of `read_dir` iteration order.
+    #[test]
+    fn a_clear_that_stops_part_way_reports_what_it_removed() {
+        let root = unique_test_dir("partial-clear");
+        let cache = root.join("shader-cache");
+        let save = root.join("saves");
+        fs::create_dir_all(&cache).unwrap();
+        let a = cache.join("a.pso");
+        let b = cache.join("b.pso");
+        fs::write(&a, b"12345").unwrap();
+        fs::write(&b, b"67").unwrap();
+
+        // Remove whichever file `read_dir` yields first, then inject a failure on the second,
+        // so the test does not depend on filesystem directory iteration order.
+        let mut attempts = 0usize;
+        let mut removed: Option<(PathBuf, u64)> = None;
+        let mut failed: Option<PathBuf> = None;
+        let err = clear_derived_shader_cache_with(&cache, &save, |path| {
+            attempts += 1;
+            if attempts == 1 {
+                let len = fs::metadata(path)?.len();
+                fs::remove_file(path)?;
+                removed = Some((path.to_path_buf(), len));
+                Ok(())
+            } else {
+                failed = Some(path.to_path_buf());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated locked cache file",
+                ))
+            }
+        })
+        .expect_err("second removal must fail");
+
+        let (removed_path, removed_len) =
+            removed.expect("one file must be removed before the failure");
+        let failed_path = failed.expect("second file must trigger the failure");
+        assert_ne!(removed_path, failed_path);
+        assert!(!removed_path.exists());
+        assert!(failed_path.exists());
+        assert!(
+            err.contains(&format!(
+                "stopped after it removed 1 file ({removed_len} bytes)"
+            )),
+            "{err}"
+        );
+        assert!(err.contains(&failed_path.display().to_string()), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A removal that fails on the first file leaves the rest untouched and reports no
+    /// partial removal count, regardless of `read_dir` iteration order.
+    #[test]
+    fn a_clear_that_fails_on_the_first_file_reports_no_partial_removals() {
+        let root = unique_test_dir("first-fail-clear");
+        let cache = root.join("shader-cache");
+        let save = root.join("saves");
+        fs::create_dir_all(&cache).unwrap();
+        let a = cache.join("a.pso");
+        let b = cache.join("b.pso");
+        fs::write(&a, b"12345").unwrap();
+        fs::write(&b, b"67").unwrap();
+
+        let mut failed: Option<PathBuf> = None;
+        let err = clear_derived_shader_cache_with(&cache, &save, |path| {
+            failed = Some(path.to_path_buf());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated locked cache file",
+            ))
+        })
+        .expect_err("first removal must fail");
+
+        let failed_path = failed.expect("first file must trigger the failure");
+        assert!(a.exists());
+        assert!(b.exists());
+        assert!(err.contains(&failed_path.display().to_string()), "{err}");
+        assert!(!err.contains("stopped after it removed"), "{err}");
+
         let _ = fs::remove_dir_all(&root);
     }
 

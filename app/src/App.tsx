@@ -60,8 +60,8 @@ import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
 import { ProfilesPanel } from './components/ProfilesPanel';
 import { loadDeckChoices, saveDeckChoices, type DeckChoices } from './contracts/deckChoices';
-import { hardwareFingerprint as fingerprintOf, markTouched, type LaunchSettingId } from './contracts/settingOrigins';
-import { hardwareChanged } from './contracts/setupSheet';
+import { markTouched, type LaunchSettingId } from './contracts/settingOrigins';
+import { fingerprintToSave, hardwareChanged } from './contracts/setupSheet';
 import { AutoDetectPanel } from './components/AutoDetectPanel';
 import { ShaderInspectorPanel } from './components/ShaderInspectorPanel';
 import { StallDiagnosticsPanel } from './components/StallDiagnosticsPanel';
@@ -316,7 +316,10 @@ export function App() {
           liveCursorRef.current = res.cursor;
           setLiveRuntimeConnected(res.connected);
           setTelemetrySessionMode(res.sessionMode);
-          if (res.resetSelectedStall) setSelectedStall(null);
+          if (res.resetSelectedStall) {
+            setSelectedStall(null);
+            setSelectedFrameIndex(null);
+          }
           if (res.sessionMode === 'last-run') {
             const ts =
               res.lastRunAgeMs !== null ? new Date(Date.now() - res.lastRunAgeMs) : new Date();
@@ -493,8 +496,11 @@ export function App() {
     void persistTuningProfile(safe);
   };
 
+  // Simulated incidents never enter a live Runtime capture.
+  const injectDisabledReason = liveRuntimeConnected ? 'Not available while a live Runtime is attached' : null;
+
   const handleInject = (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => {
-    if (isLiveDesktop || !showSimControls || !simRef.current) return;
+    if (isLiveDesktop || !showSimControls || !simRef.current || liveRuntimeConnected) return;
     if (kind === 'gpu') simRef.current.pendingStallMs = 56.4;
     if (kind === 'shader') simRef.current.pendingBurstFrames = 14;
     if (kind === 'commit') simRef.current.pendingCommitSpikeFrames = 6;
@@ -1206,7 +1212,13 @@ export function App() {
                   {manualPaused ? 'Resume stream' : 'Pause stream'}
                 </button>
                 {showSimControls ? (
-                  <button type="button" className="kd-key" onClick={() => handleInject('gpu')}>
+                  <button
+                    type="button"
+                    className="kd-key"
+                    onClick={() => handleInject('gpu')}
+                    disabled={injectDisabledReason !== null}
+                    title={injectDisabledReason ?? undefined}
+                  >
                     Test stall flag
                   </button>
                 ) : null}
@@ -1448,7 +1460,9 @@ export function App() {
               onDetected={(probe) => {
                 setAutoDetectStart(false);
                 if (probe) {
-                  setHardwareFingerprint(fingerprintOf(probe));
+                  // A fallback probe (DXGI not read) is not this PC's hardware: keep the last real one.
+                  const fingerprint = fingerprintToSave(probe);
+                  if (fingerprint) setHardwareFingerprint(fingerprint);
                   setHardwareChangedNotice(false);
                 }
               }}
@@ -1499,7 +1513,8 @@ export function App() {
               <div>
                 <h1 className="kd-title">Shader &amp; Graphics Precision Inspector</h1>
                 <p className="kd-subtitle">
-                  Bundled shader manifest (static build-time snapshot of replacement shaders, Precision Guards, and Ray Structure Views).
+                  Bundled shader manifest (static build-time snapshot of replacement shaders, Precision Guards, and Ray Structure
+                  Views, shipped with this build — not a scan of this PC).
                 </p>
               </div>
             </div>
@@ -1525,6 +1540,7 @@ export function App() {
                 setSelectedFrameIndex(s.frame_index);
               }}
               onInjectStall={showSimControls ? handleInject : undefined}
+              injectDisabledReason={injectDisabledReason}
             />
           </section>
         )}

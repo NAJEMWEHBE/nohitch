@@ -7,7 +7,20 @@ interface StallDiagnosticsPanelProps {
   selectedStall: StallDiagnostic | null;
   onSelectStall: (stall: StallDiagnostic) => void;
   onInjectStall?: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
+  /** Set while a live Runtime is attached: simulated incidents must not enter its capture. */
+  injectDisabledReason?: string | null;
 }
+
+/** A plain-looking native button, so a keyboard can reach and pick each incident row. */
+const ROW_BUTTON_STYLE = {
+  background: 'transparent',
+  border: 0,
+  padding: 0,
+  color: 'inherit',
+  font: 'inherit',
+  fontWeight: 600,
+  cursor: 'pointer',
+} as const;
 
 const CATEGORY_LABELS: Record<StallDiagnostic['category'], string> = {
   gpu_hang: 'GPU command stall',
@@ -23,7 +36,9 @@ export function StallDiagnosticsPanel({
   selectedStall,
   onSelectStall,
   onInjectStall,
+  injectDisabledReason = null,
 }: StallDiagnosticsPanelProps) {
+  const injectDisabled = injectDisabledReason !== null;
   const active =
     (selectedStall
       ? (stalls.find((s) => s.incident_id === selectedStall.incident_id) ?? selectedStall)
@@ -36,20 +51,27 @@ export function StallDiagnosticsPanel({
           <div className="kd-panel-head">
             <h2 className="kd-panel-title">Inject diagnostic scenario (browser dev preview)</h2>
             <div className="kd-row-actions">
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('gpu')}>
-                GPU spike (56 ms)
-              </button>
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('shader')}>
-                Shader burst (14f)
-              </button>
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('commit')}>
-                Commit pressure (6f)
-              </button>
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('sleep')}>
-                Display sleep (4f)
-              </button>
+              {(
+                [
+                  ['gpu', 'GPU spike (56 ms)'],
+                  ['shader', 'Shader burst (14f)'],
+                  ['commit', 'Commit pressure (6f)'],
+                  ['sleep', 'Display sleep (4f)'],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={() => onInjectStall(kind)}
+                  disabled={injectDisabled}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
+          {injectDisabled && <div className="kd-panel-body">{injectDisabledReason}</div>}
         </div>
       ) : null}
 
@@ -136,7 +158,19 @@ export function StallDiagnosticsPanel({
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectStall(stall)}
                   >
-                    <td style={{ fontWeight: 600 }}>#{stall.frame_index}</td>
+                    <td>
+                      <button
+                        type="button"
+                        style={ROW_BUTTON_STYLE}
+                        aria-pressed={active?.incident_id === stall.incident_id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectStall(stall);
+                        }}
+                      >
+                        #{stall.frame_index}
+                      </button>
+                    </td>
                     <td style={{ color: 'var(--kd-flag-red)', fontWeight: 600 }}>
                       {stall.duration_ms.toFixed(1)} ms
                       {(stall.burst_frames ?? 1) > 1 ? ` (${stall.burst_frames}f)` : ''}

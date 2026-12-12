@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StallDiagnostic } from '../contracts/telemetry';
-import { describeCommit } from '../contracts/launch';
+import { describeCommit, type CommitFields } from '../contracts/launch';
 import { formatMetricMs } from '../contracts/runtimeFeed';
 import type { TelemetryStreamSample } from '../services/telemetryFeed';
 
@@ -11,6 +11,31 @@ interface TelemetryOscilloscopeProps {
   onSelectStall: (stall: StallDiagnostic) => void;
   onSelectFrameIndex: (frameIndex: number | null) => void;
   persistenceMode: boolean;
+}
+
+/** Commit use against its cap (0..1), or null when the cap is not reported (live frames give only free commit). */
+export function commitTraceRatio(f: CommitFields): number | null {
+  if (!(f.commit_budget_mb > 0) || !Number.isFinite(f.commit_used_mb)) return null;
+  return Math.max(0, Math.min(1, f.commit_used_mb / f.commit_budget_mb));
+}
+
+/**
+ * The one sample index both the cursor and the readout show: the hovered sample, else the
+ * selected frame, else (no selection, or the selected frame left the window) the newest; -1 when empty.
+ */
+export function resolveActiveIndex(
+  frameIndexes: readonly number[],
+  hoverIndex: number | null,
+  selectedFrameIndex: number | null
+): number {
+  const newest = frameIndexes.length - 1;
+  if (newest < 0) return -1;
+  if (hoverIndex !== null) return Math.max(0, Math.min(newest, hoverIndex));
+  if (selectedFrameIndex !== null) {
+    const i = frameIndexes.indexOf(selectedFrameIndex);
+    if (i >= 0) return i;
+  }
+  return newest;
 }
 
 export function TelemetryOscilloscope({
@@ -28,14 +53,13 @@ export function TelemetryOscilloscope({
   const visibleCount = Math.min(samples.length, 360);
   const slice = samples.slice(samples.length - visibleCount);
 
-  const activeIdx =
-    hoverIndex !== null
-      ? Math.max(0, Math.min(slice.length - 1, hoverIndex))
-      : selectedFrameIndex !== null
-        ? slice.findIndex((s) => s.frame.frame_index === selectedFrameIndex)
-        : slice.length - 1;
+  const activeIdx = resolveActiveIndex(
+    slice.map((s) => s.frame.frame_index),
+    hoverIndex,
+    selectedFrameIndex
+  );
 
-  const activeSample = activeIdx >= 0 && activeIdx < slice.length ? slice[activeIdx] : slice[slice.length - 1];
+  const activeSample = activeIdx >= 0 ? slice[activeIdx] : undefined;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -197,8 +221,10 @@ export function TelemetryOscilloscope({
     for (let i = 1; i < slice.length; i += 1) {
       const f0 = slice[i - 1].frame;
       const f1 = slice[i].frame;
-      const r0 = f0.commit_budget_mb > 0 ? Math.min(1, f0.commit_used_mb / f0.commit_budget_mb) : 0;
-      const r1 = f1.commit_budget_mb > 0 ? Math.min(1, f1.commit_used_mb / f1.commit_budget_mb) : 0;
+      const r0 = commitTraceRatio(f0);
+      const r1 = commitTraceRatio(f1);
+      // No cap reported: draw nothing rather than a flat 0% line.
+      if (r0 === null || r1 === null) continue;
       const x0 = (i - 1) * stepX;
       const x1 = i * stepX;
       const y0 = commitTop + commitH - r0 * (commitH - 4) - 2;
@@ -229,7 +255,11 @@ export function TelemetryOscilloscope({
     ctx.fillText(`Y-scale 0–${maxMs.toFixed(1)} ms`, width - 96, mainTop + 14);
     ctx.fillText('CPU / GPU split', 8, splitTop + 13);
     ctx.fillText('Shader compile queue', 8, queueTop + 13);
-    ctx.fillText('Commit Budget %', 8, commitTop + 13);
+    ctx.fillText(
+      slice.some((s) => commitTraceRatio(s.frame) !== null) ? 'Commit Budget %' : 'Commit Budget % (cap not reported)',
+      8,
+      commitTop + 13
+    );
   }, [slice, targetFrameMs, activeIdx, persistenceMode]);
 
   const handlePointerMove = (e: React.MouseEvent<HTMLCanvasElement>) => {

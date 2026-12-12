@@ -338,20 +338,63 @@ export function compareInterfaceWithSample(
         continue;
       }
       if (!field.type) continue;
-      const accepted = acceptedKinds(field.type, index);
-      const actual = jsonKind(obj[field.name]);
-      if (!accepted.has('any') && !accepted.has(actual)) {
-        problems.push(
-          `${fieldPath} (declared in ${where}) is ${[...accepted].join(' | ')} in the UI but the backend sends ${actual}`
-        );
-        continue;
-      }
-      if (actual === 'object') {
-        for (const nested of referencedInterfaces(field.type, index)) {
-          problems.push(...compareInterfaceWithSample(nested, obj[field.name], index, fieldPath));
-        }
-      }
+      problems.push(...checkValue(field.type, obj[field.name], index, fieldPath, where));
     }
   }
   return problems;
+}
+
+type ArrayShape = { element: ts.TypeNode } | { tuple: ts.TypeNode[] };
+
+/** What an array type declares for its items (`T[]`, `Array<T>`, a tuple), or null when it is not one. */
+function arrayShape(node: ts.TypeNode, index: TypeIndex, seen = new Set<string>()): ArrayShape | null {
+  if (ts.isParenthesizedTypeNode(node) || ts.isTypeOperatorNode(node)) return arrayShape(node.type, index, seen);
+  if (ts.isArrayTypeNode(node)) return { element: node.elementType };
+  if (ts.isTupleTypeNode(node)) {
+    return { tuple: node.elements.map((e) => (ts.isNamedTupleMember(e) ? e.type : e)) };
+  }
+  if (ts.isUnionTypeNode(node)) {
+    const shapes = node.types.map((t) => arrayShape(t, index, seen)).filter((s): s is ArrayShape => s !== null);
+    return shapes.length === 1 ? shapes[0] : null;
+  }
+  if (ts.isTypeReferenceNode(node)) {
+    const name = node.typeName.getText();
+    if ((name === 'Array' || name === 'ReadonlyArray') && node.typeArguments?.length === 1) {
+      return { element: node.typeArguments[0] };
+    }
+    const alias = index.aliases.get(name);
+    if (alias && alias.length === 1 && !seen.has(name)) {
+      seen.add(name);
+      return arrayShape(alias[0].type, index, seen);
+    }
+  }
+  return null;
+}
+
+/** Problems with one backend JSON value against its UI type: its kind, each array item and tuple position, nested interfaces. */
+function checkValue(type: ts.TypeNode, value: unknown, index: TypeIndex, path: string, where: string): string[] {
+  const accepted = acceptedKinds(type, index);
+  const actual = jsonKind(value);
+  if (!accepted.has('any') && !accepted.has(actual)) {
+    return [`${path} (declared in ${where}) is ${[...accepted].join(' | ')} in the UI but the backend sends ${actual}`];
+  }
+  if (actual === 'object') {
+    return referencedInterfaces(type, index).flatMap((nested) => compareInterfaceWithSample(nested, value, index, path));
+  }
+  if (actual === 'array') {
+    const shape = arrayShape(type, index);
+    const items = value as unknown[];
+    if (shape && 'element' in shape) {
+      return items.flatMap((v, i) => checkValue(shape.element, v, index, `${path}[${i}]`, where));
+    }
+    if (shape && 'tuple' in shape) {
+      if (items.length !== shape.tuple.length) {
+        return [
+          `${path} (declared in ${where}) is a ${shape.tuple.length}-item tuple in the UI but the backend sends ${items.length} items`,
+        ];
+      }
+      return shape.tuple.flatMap((t, i) => checkValue(t, items[i], index, `${path}[${i}]`, where));
+    }
+  }
+  return [];
 }
