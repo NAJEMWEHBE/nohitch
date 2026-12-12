@@ -1207,18 +1207,6 @@ impl<'a> Lanes<'a> {
         }
     }
 
-    /// Fine-grained birth position of `v` in reverse postorder:
-    /// program inputs first, then block phis (all simultaneous), then instructions in order.
-    fn def_pos(&self, v: Value) -> (usize, u8, usize) {
-        if let Some(&(b, i)) = self.defs.get(&v) {
-            (self.index[b], 2, i)
-        } else if let Some(&(b, _)) = self.phis.get(&v) {
-            (self.index[b], 1, 0)
-        } else {
-            (0, 0, 0)
-        }
-    }
-
     /// Whether `lo` and `hi` were defined together as one wave64 pair
     /// (same instruction, same block's phis, or both program inputs).
     fn same_def(&self, lo: Value, hi: Value) -> bool {
@@ -1236,34 +1224,27 @@ impl<'a> Lanes<'a> {
     /// Builds `Structured::highs` deterministically from `self.masks`.
     ///
     /// A high dword `hi` can appear in multiple pairs `(lo0, hi)` and `(phi_lo, hi)` when one
-    /// arm of a branch overwrites only the low dword. Mapping `hi -> lo` only when `lo` is born
-    /// no later than `hi` prevents pointing `hi` at a later join phi (which would ballot after a
-    /// use or emit a forward reference), and ranking by `(not same_def, def_pos(lo), lo)` selects
-    /// the defining pair independently of `FxHashMap` iteration order.
+    /// arm of a branch overwrites only the low dword, or when an opaque `exec_hi` is written
+    /// separately from an earlier `exec_lo`. Only pairs defined together (`same_def`) may map
+    /// `hi -> lo` so lowering never ballots `lo` across a non-dominating or earlier block and
+    /// never turns an unrelated `exec_hi` write into a ballot cycle; tie-breaking by `lo < *cur`
+    /// keeps the result independent of `FxHashMap` iteration order.
     fn build_highs(&self) -> HashMap<Value, Value> {
-        let mut best: HashMap<Value, ((bool, (usize, u8, usize), Value), Value)> = HashMap::new();
+        let mut highs: HashMap<Value, Value> = HashMap::new();
         for &(lo, hi) in self.masks.keys() {
-            if lo == hi {
+            if lo == hi || !self.same_def(lo, hi) {
                 continue;
             }
-            let lo_pos = self.def_pos(lo);
-            let hi_pos = self.def_pos(hi);
-            if lo_pos > hi_pos {
-                continue;
-            }
-            let rank = (!self.same_def(lo, hi), lo_pos, lo);
-            match best.entry(hi) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert((rank, lo));
-                }
-                std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if rank < e.get().0 {
-                        e.insert((rank, lo));
+            highs
+                .entry(hi)
+                .and_modify(|cur| {
+                    if lo < *cur {
+                        *cur = lo;
                     }
-                }
-            }
+                })
+                .or_insert(lo);
         }
-        best.into_iter().map(|(hi, (_, lo))| (hi, lo)).collect()
+        highs
     }
 
     fn exec(&mut self, inst: &Inst) -> Bool {
@@ -1820,6 +1801,22 @@ mod deterministic_mask_highs_tests {
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
+    fn push_s_mov_sgpr(code: &mut Vec<u8>, sdst: u8, ssrc: u8) {
+        // SOP1 s_mov_b32 (op 0x003), src0 = sgpr
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x003 << 8) | u32::from(ssrc);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_load_dwordx4(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
+        let w0 = (0x3D_u32 << 26)
+            | (0x002 << 18)
+            | (u32::from(sdst) << 6)
+            | u32::from(sbase >> 1);
+        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
     fn push_s_load_dwordx8(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
         let w0 = (0x3D_u32 << 26)
             | (0x003 << 18)
@@ -1828,6 +1825,24 @@ mod deterministic_mask_highs_tests {
         let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
         code.extend_from_slice(&w0.to_le_bytes());
         code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_s_buffer_load_dword(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
+        let w0 = (0x3D_u32 << 26)
+            | (0x008 << 18)
+            | (u32::from(sdst) << 6)
+            | u32::from(sbase >> 1);
+        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn patch_branch(code: &mut [u8], at: usize, target: usize) {
+        let rel = (target as isize - (at as isize + 4)) / 4;
+        let simm16 = i16::try_from(rel).expect("branch offset fits i16");
+        let w0 = u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        let patched = (w0 & 0xFFFF_0000) | u32::from(simm16 as u16);
+        code[at..at + 4].copy_from_slice(&patched.to_le_bytes());
     }
 
     fn push_s_cmp_eq_u32_imm(code: &mut Vec<u8>, ssrc0: u8, imm: u8) {
@@ -2005,7 +2020,7 @@ mod deterministic_mask_highs_tests {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: (3 << 1),
+                rsrc2: (6 << 1),
                 threads: [64, 1, 1],
             }),
             code,
@@ -2190,6 +2205,242 @@ mod deterministic_mask_highs_tests {
             st.highs.get(&hi0).copied(),
             None,
             "hi0 must not map to later-born join phi_lo when defining lo0 was split"
+        );
+    }
+
+    fn cs_with_uav_and_cbv(code: Vec<u8>) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 2,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Cbv,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (6 << 1),
+                threads: [64, 1, 1],
+            }),
+            code,
+        }
+    }
+
+    fn push_exec_hi_test_prologue(code: &mut Vec<u8>) {
+        // Load UAV descriptor into s[8:15] and CBV descriptor into s[16:19] from s[2:3].
+        push_s_mov_imm(code, 3, 0);
+        push_s_load_dwordx8(code, 8, 2, 0);
+        push_s_load_dwordx4(code, 16, 2, 32);
+        push_v_mov_lit(code, 9, 0);
+        push_v_mov_lit(code, 10, 0);
+        push_v_mov_lit(code, 11, 0);
+        push_v_mbcnt_lo_u32_b32(code, 11);
+    }
+
+    /// Loads runtime `exec_lo` from CBV and pairs it with entry `exec_hi` via a dummy VALU
+    /// so this `exec_lo` has a lowered I32 value and is split when later paired with a new `exec_hi`.
+    fn push_split_runtime_exec_lo(code: &mut Vec<u8>, cbv_offset: u32) {
+        push_s_buffer_load_dword(code, EXEC, 16, cbv_offset);
+        push_v_mov_lit(code, 14, 0);
+    }
+
+    fn push_exec_hi_write_read_epilogue(code: &mut Vec<u8>) {
+        // Write exec_hi (s127) from untracked s5, then read exec_hi into v8 and store via UAV.
+        push_s_mov_sgpr(code, EXEC + 1, 5);
+        push_v_mov_sgpr(code, 8, EXEC + 1);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        push_image_store_2d(code, 8, 12, 8);
+        push_s_endpgm(code);
+    }
+
+    fn find_exec_hi_mov_write(p: &Program) -> Value {
+        p.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|i| {
+                if i.name() == "s_mov_b32" {
+                    i.write(Reg::S(EXEC + 1))
+                } else {
+                    None
+                }
+            })
+            .expect("s_mov_b32 writing exec_hi")
+    }
+
+    /// Case (a): Non-dominating sibling `lo` in B1 (`rpo=1`), `!same_def` with `exec_hi` in B4.
+    /// CFG: B0 -> {B1, B3}, B1 <-> B2 (loop updating exec_lo via s_buffer_load_dword),
+    /// B1 -> B4, B3 -> B4; B4 writes and reads exec_hi.
+    #[test]
+    fn structure_highs_ignores_non_dominating_sibling_lo_for_exec_hi() {
+        let mut code = Vec::new();
+        // B0: prologue, branch to B3 if s0 == 0 else fall through to B1.
+        push_exec_hi_test_prologue(&mut code);
+        push_split_runtime_exec_lo(&mut code, 0);
+        push_s_cmp_eq_u32_imm(&mut code, 0, 0);
+        let br_b0_to_b3 = code.len();
+        push_s_cbranch_scc1(&mut code, 0);
+
+        // B1: loop header (does not dominate B4), branch to B4 if s0 == 1 else B2.
+        let b1 = code.len();
+        push_s_cmp_eq_u32_imm(&mut code, 0, 1);
+        let br_b1_to_b4 = code.len();
+        push_s_cbranch_scc1(&mut code, 0);
+
+        // B2: loop latch updating exec_lo via s_buffer_load_dword, back to B1.
+        push_split_runtime_exec_lo(&mut code, 4);
+        let br_b2_to_b1 = code.len();
+        push_s_branch(&mut code, 0);
+
+        // B3: sibling arm that does not modify exec_lo, falls through to B4.
+        let b3 = code.len();
+        push_s_mov_imm(&mut code, 28, 1);
+
+        // B4: join of B1 and B3; writes exec_hi and reads exec_hi.
+        let b4 = code.len();
+        push_exec_hi_write_read_epilogue(&mut code);
+
+        patch_branch(&mut code, br_b0_to_b3, b3);
+        patch_branch(&mut code, br_b1_to_b4, b4);
+        patch_branch(&mut code, br_b2_to_b1, b1);
+
+        let native = cs_with_uav_and_cbv(code);
+        let lowered = lower_native(&native).err();
+        assert!(
+            matches!(lowered, Some(ShaderError::Unsupported { .. })),
+            "non-dominating sibling lo must not panic; expected Err(Unsupported), got {lowered:?}"
+        );
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure(&p).expect("structure");
+        let exec_hi = find_exec_hi_mov_write(&p);
+        assert_eq!(
+            st.highs.get(&exec_hi).copied(),
+            None,
+            "exec_hi written separately from exec_lo must not map to non-dominating sibling lo"
+        );
+    }
+
+    /// Case (b): Dominating earlier-block `lo` in B1, `!same_def` with `exec_hi` in B3.
+    /// CFG: B0 -> B1 <-> B2 (loop updating exec_lo via s_buffer_load_dword),
+    /// B1 -> B3 (B1 dominates B3); B3 writes and reads exec_hi.
+    #[test]
+    fn structure_highs_ignores_dominating_earlier_block_lo_when_not_same_def() {
+        let mut code = Vec::new();
+        // B0: prologue, falls through into B1.
+        push_exec_hi_test_prologue(&mut code);
+        push_split_runtime_exec_lo(&mut code, 0);
+
+        // B1: loop header dominating B3, branch to B3 if s0 == 1 else B2.
+        let b1 = code.len();
+        push_s_cmp_eq_u32_imm(&mut code, 0, 1);
+        let br_b1_to_b3 = code.len();
+        push_s_cbranch_scc1(&mut code, 0);
+
+        // B2: loop latch updating exec_lo via s_buffer_load_dword, back to B1.
+        push_split_runtime_exec_lo(&mut code, 4);
+        let br_b2_to_b1 = code.len();
+        push_s_branch(&mut code, 0);
+
+        // B3: dominated by B1; writes exec_hi and reads exec_hi.
+        let b3 = code.len();
+        push_exec_hi_write_read_epilogue(&mut code);
+
+        patch_branch(&mut code, br_b1_to_b3, b3);
+        patch_branch(&mut code, br_b2_to_b1, b1);
+
+        let native = cs_with_uav_and_cbv(code);
+        let lowered = lower_native(&native).err();
+        assert!(
+            matches!(lowered, Some(ShaderError::Unsupported { .. })),
+            "dominating earlier-block !same_def lo must not panic; expected Err(Unsupported), got {lowered:?}"
+        );
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure(&p).expect("structure");
+        let exec_hi = find_exec_hi_mov_write(&p);
+        assert_eq!(
+            st.highs.get(&exec_hi).copied(),
+            None,
+            "exec_hi written in B3 must not map to !same_def dominating lo in B1"
+        );
+    }
+
+    /// Case (c): Same-block `phi_exec_lo` + later `exec_hi` in B3, `!same_def`.
+    /// CFG: B0 -> {B1, B2} -> B3; B1/B2 split exec_lo, B3 has phi_exec_lo and writes & reads exec_hi.
+    #[test]
+    fn structure_highs_ignores_same_block_phi_exec_lo_for_later_exec_hi() {
+        let mut code = Vec::new();
+        // B0: prologue, branch to B2 if s0 == 0 else fall through to B1.
+        push_exec_hi_test_prologue(&mut code);
+        push_s_cmp_eq_u32_imm(&mut code, 0, 0);
+        let br_b0_to_b2 = code.len();
+        push_s_cbranch_scc1(&mut code, 0);
+
+        // B1: update exec_lo and use EXEC with entry exec_hi so B1's lo is split.
+        push_s_buffer_load_dword(&mut code, EXEC, 16, 0);
+        push_v_mov_lit(&mut code, 14, 1);
+        let br_b1_to_b3 = code.len();
+        push_s_branch(&mut code, 0);
+
+        // B2: update exec_lo and use EXEC with entry exec_hi so B2's lo is split.
+        let b2 = code.len();
+        push_s_buffer_load_dword(&mut code, EXEC, 16, 4);
+        push_v_mov_lit(&mut code, 14, 2);
+
+        // B3: join has phi_exec_lo; later instruction writes exec_hi and reads exec_hi.
+        let b3 = code.len();
+        push_exec_hi_write_read_epilogue(&mut code);
+
+        patch_branch(&mut code, br_b0_to_b2, b2);
+        patch_branch(&mut code, br_b1_to_b3, b3);
+
+        let native = cs_with_uav_and_cbv(code);
+        let lowered = lower_native(&native).err();
+        assert!(
+            matches!(lowered, Some(ShaderError::Unsupported { .. })),
+            "same-block !same_def phi_exec_lo + exec_hi must not panic; expected Err(Unsupported), got {lowered:?}"
+        );
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure(&p).expect("structure");
+        let exec_hi = find_exec_hi_mov_write(&p);
+        assert_eq!(
+            st.highs.get(&exec_hi).copied(),
+            None,
+            "exec_hi written in B3 must not map to same-block !same_def phi_exec_lo"
         );
     }
 }
