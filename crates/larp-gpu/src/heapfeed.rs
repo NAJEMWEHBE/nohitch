@@ -3556,6 +3556,9 @@ mod tests {
 
     #[test]
     fn concurrent_announcers_converge() {
+        let _sub_lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         const SIZE: usize = 8 << 20;
         const HOT: usize = 256 << 10;
         let memory = title_memory(SIZE);
@@ -3618,6 +3621,9 @@ mod tests {
 
     #[test]
     fn dirty_bit_never_lost() {
+        let _sub_lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         const SIZE: usize = 64 << 10;
         const PIECES: usize = 1_000_000;
         const AT_REST: usize = 1000;
@@ -3813,6 +3819,9 @@ mod tests {
 
     #[test]
     fn legacy_loop_leaves_for_stripes() {
+        let _sub_lock = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         const SIZE: usize = 1024;
         let memory = title_memory(SIZE);
         let base = address(memory);
