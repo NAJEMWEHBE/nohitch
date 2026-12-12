@@ -42,6 +42,55 @@ pub(crate) enum SubPhase {
 impl SubPhase {
     pub(crate) const COUNT: usize = 24;
 
+    /// The phases the submit-phases line rolls into `other=` (no bucket of
+    /// their own there), in phase order.
+    pub(crate) const OTHER: [SubPhase; 14] = [
+        Self::Plan,
+        Self::Blocked,
+        Self::Sweep,
+        Self::Begin,
+        Self::ObjectSend,
+        Self::Preludes,
+        Self::Flush,
+        Self::CardSettle,
+        Self::BufObjScan,
+        Self::Sparse,
+        Self::Touches,
+        Self::After,
+        Self::Join,
+        Self::MostWait,
+    ];
+
+    /// The phase's name on the submit-phases line.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::LockWait => "lock_wait",
+            Self::Plan => "plan",
+            Self::Blocked => "blocked",
+            Self::Sweep => "sweep",
+            Self::Begin => "begin",
+            Self::ObjectSend => "object_send",
+            Self::WriteWatch => "write_watch",
+            Self::ShadowRefresh => "shadow_refresh",
+            Self::Preludes => "preludes",
+            Self::Flush => "flush",
+            Self::Snapshots => "snapshots",
+            Self::CardSettle => "card_settle",
+            Self::PiecesSend => "pieces",
+            Self::TextureSend => "textures",
+            Self::BufObjScan => "bufobj_scan",
+            Self::SmallSend => "small",
+            Self::HeapFeed => "heapfeed",
+            Self::Sparse => "sparse",
+            Self::SendPlan => "send_plan",
+            Self::Touches => "touches",
+            Self::CmdExecute => "cmd_execute",
+            Self::After => "after",
+            Self::Join => "join",
+            Self::MostWait => "most_wait",
+        }
+    }
+
     #[inline]
     pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -186,20 +235,32 @@ impl Snapshot {
     /// Sum of all `SubPhase` buckets rolled into `other=` for `class` (`0` = title, `1` = worker).
     pub(crate) fn other_ns(&self, class: usize) -> u64 {
         let p = &self.phases_ns[class];
-        p[SubPhase::Plan as usize]
-            .saturating_add(p[SubPhase::Blocked as usize])
-            .saturating_add(p[SubPhase::Sweep as usize])
-            .saturating_add(p[SubPhase::Begin as usize])
-            .saturating_add(p[SubPhase::ObjectSend as usize])
-            .saturating_add(p[SubPhase::Preludes as usize])
-            .saturating_add(p[SubPhase::Flush as usize])
-            .saturating_add(p[SubPhase::CardSettle as usize])
-            .saturating_add(p[SubPhase::BufObjScan as usize])
-            .saturating_add(p[SubPhase::Sparse as usize])
-            .saturating_add(p[SubPhase::Touches as usize])
-            .saturating_add(p[SubPhase::After as usize])
-            .saturating_add(p[SubPhase::Join as usize])
-            .saturating_add(p[SubPhase::MostWait as usize])
+        SubPhase::OTHER
+            .iter()
+            .fold(0u64, |sum, &phase| sum.saturating_add(p[phase as usize]))
+    }
+
+    /// The three [`SubPhase::OTHER`] phases with the most time for `class`,
+    /// largest first (a tie keeps phase order); a phase with no time is
+    /// left out, so fewer than three may be `Some`.
+    pub(crate) fn top_other(&self, class: usize) -> [Option<(SubPhase, u64)>; 3] {
+        let p = &self.phases_ns[class];
+        let mut top: [Option<(SubPhase, u64)>; 3] = [None; 3];
+        for &phase in &SubPhase::OTHER {
+            let ns = p[phase as usize];
+            if ns == 0 {
+                continue;
+            }
+            // First slot it beats (strictly: an earlier phase wins a tie).
+            if let Some(at) = top
+                .iter()
+                .position(|slot| slot.is_none_or(|(_, held)| ns > held))
+            {
+                top[at..].rotate_right(1);
+                top[at] = Some((phase, ns));
+            }
+        }
+        top
     }
 }
 
@@ -603,6 +664,69 @@ mod tests {
         assert!(
             waited > 0,
             "contended lock_feed must record > 0 ns, got {waited}"
+        );
+    }
+
+    #[test]
+    fn other_phases_are_exactly_the_fourteen_summed_into_other() {
+        use SubPhase::*;
+        let mut snap = Snapshot::default();
+        for (i, slot) in snap.phases_ns[1].iter_mut().enumerate() {
+            *slot = 1u64 << i;
+        }
+        let listed = [
+            Plan, Blocked, Sweep, Begin, ObjectSend, Preludes, Flush, CardSettle, BufObjScan,
+            Sparse, Touches, After, Join, MostWait,
+        ];
+        let bits = |phases: &[SubPhase]| phases.iter().map(|&p| 1u64 << p as usize).sum::<u64>();
+        assert_eq!(SubPhase::OTHER.len(), 14);
+        assert_eq!(bits(&SubPhase::OTHER), bits(&listed));
+        assert_eq!(snap.other_ns(1), bits(&listed));
+        assert_eq!(snap.other_ns(0), 0);
+    }
+
+    #[test]
+    fn top_other_ranks_three_largest_ties_in_phase_order_skips_zero() {
+        use SubPhase::*;
+        let mut snap = Snapshot::default();
+        // Worker: a phase outside `other` (HeapFeed) is never ranked, however large.
+        snap.phases_ns[1][HeapFeed as usize] = 10_000;
+        snap.phases_ns[1][Sweep as usize] = 100;
+        snap.phases_ns[1][Flush as usize] = 500;
+        snap.phases_ns[1][Begin as usize] = 500;
+        snap.phases_ns[1][Touches as usize] = 900;
+        assert_eq!(
+            snap.top_other(1),
+            [Some((Touches, 900)), Some((Begin, 500)), Some((Flush, 500))],
+            "largest first; a tie keeps phase order (Begin before Flush)"
+        );
+        // Title: one phase with time, the rest of the three empty.
+        snap.phases_ns[0][After as usize] = 7;
+        assert_eq!(snap.top_other(0), [Some((After, 7)), None, None]);
+        assert_eq!(Snapshot::default().top_other(1), [None, None, None]);
+    }
+
+    #[test]
+    fn other_phase_names_are_distinct_snake_case() {
+        let names: Vec<&str> = SubPhase::OTHER.iter().map(|p| p.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "plan",
+                "blocked",
+                "sweep",
+                "begin",
+                "object_send",
+                "preludes",
+                "flush",
+                "card_settle",
+                "bufobj_scan",
+                "sparse",
+                "touches",
+                "after",
+                "join",
+                "most_wait",
+            ]
         );
     }
 

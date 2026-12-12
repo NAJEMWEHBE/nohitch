@@ -42,6 +42,14 @@ const SINGLE_VAR_VARIANTS = {
   'subrender-5': { key: 'LARP_SUBRENDER_WORKERS', baseline: null, value: '5' },
   'cores-shared': { key: 'LARP_CORES', baseline: null, value: 'fast-shared' },
   'lockfree-views': { key: 'LARP_LOCKFREE_VIEWS', baseline: null, value: '1' },
+  'feed-stripes': { key: 'LARP_FEED_STRIPES', baseline: null, value: '1' },
+};
+
+// Wave 2 pair: frame generation against async submit, each side setting both
+// keys so the two runs differ only in which one is on.
+const PAIRED_VARIANTS = {
+  'fg-off-async-on': { LARP_FRAME_GENERATION: 'off', LARP_ASYNC_SUBMIT: '1' },
+  'fg-on-async-off': { LARP_FRAME_GENERATION: '2x', LARP_ASYNC_SUBMIT: '0' },
 };
 
 const UNIMPLEMENTED_VARS = [
@@ -155,7 +163,7 @@ test('fps-ab-launch.ps1 follows Windows PowerShell 5.1 discipline, avoids SetEnv
   }
 
   // All expected variants are defined in the script
-  for (const v of ['baseline', ...Object.keys(SINGLE_VAR_VARIANTS), 'custom']) {
+  for (const v of ['baseline', ...Object.keys(SINGLE_VAR_VARIANTS), ...Object.keys(PAIRED_VARIANTS), 'custom']) {
     assert.match(text, new RegExp(`'${v}'`), `variant '${v}' missing from fps-ab-launch.ps1`);
   }
 
@@ -216,6 +224,31 @@ test('every named A/B variant sets ONLY LARP_FRAME_TIMELINE=1 plus its single to
     const actualDiffs = Object.keys(plan.env).filter((k) => plan.env[k] !== basePlan.env[k]);
     assert.deepEqual(actualDiffs, [expected.key], `${variant} full env diff mismatch`);
   }
+});
+
+test('DryRun prints each paired FG/async variant env exactly, without launching', { skip: !IS_WINDOWS }, () => {
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+  );
+  for (const [variant, expected] of Object.entries(PAIRED_VARIANTS)) {
+    // The stub paths do not exist: a launch would fail, so exit 0 shows none was tried.
+    const res = runDryRun(['-Variant', variant], { env: cleanEnv });
+    assert.equal(res.status, 0, `variant ${variant} failed: ${res.stderr || res.stdout}`);
+    const plan = JSON.parse(res.stdout);
+
+    assert.equal(plan.dryRun, true);
+    assert.equal(plan.variant, variant);
+    assert.deepEqual(plan.env, { LARP_FRAME_TIMELINE: '1', ...expected });
+    assert.deepEqual(Object.keys(plan.envDiff).sort(), Object.keys(expected).sort());
+    for (const [key, value] of Object.entries(expected)) {
+      assert.equal(plan.envDiff[key].baseline, null, `${variant}: ${key} baseline`);
+      assert.equal(plan.envDiff[key].value, value, `${variant}: ${key} value`);
+    }
+  }
+  // The pair differs in both keys and nothing else.
+  const [a, b] = Object.values(PAIRED_VARIANTS);
+  assert.deepEqual(Object.keys(a).sort(), Object.keys(b).sort());
+  for (const key of Object.keys(a)) assert.notEqual(a[key], b[key], key);
 });
 
 test('DryRun supports optional -Resolution, -FrameRate, -EtwSeconds, and -Variant custom', { skip: !IS_WINDOWS }, () => {

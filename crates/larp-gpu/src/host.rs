@@ -3829,6 +3829,173 @@ enum Step {
     /// title memory, as they take a `Refresh`; it is never done on the card
     /// behind the flights ([`plan_card_order`]).
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
+    /// A batch of refreshes recorded as one step, the batch shared with
+    /// whoever else holds it ([`HostList::defer_refresh_shared`]): no ask's
+    /// key goes into `Deferred::refreshed` and no host copy's count moves
+    /// while the title records. At the submission's start it becomes the
+    /// `Refresh` steps [`HostList::defer_refresh_many`] would have recorded
+    /// for the same batch at its place ([`Deferred::expand_shared`]), so
+    /// every reader after that sees only those.
+    #[allow(
+        dead_code,
+        reason = "recorded once draw.rs's heap pass switches over (a later change)"
+    )]
+    RefreshShared(SharedRefreshes),
+}
+
+/// A batch of refresh asks (host copy, address, bytes, who asked) recorded
+/// as one [`Step::RefreshShared`].
+pub(crate) type SharedRefreshes =
+    std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)]>;
+
+/// What a step is to the refreshes' bookkeeping: [`expand_shared_steps`]
+/// and [`ask_once_spans`] read steps through it (`Step`, and the tests'
+/// steps with no host copy behind them).
+trait RefreshStep: Sized {
+    /// What a refresh brings up to date (a host copy).
+    type HostCopy: Clone;
+    /// Its key in `Deferred::refreshed` (a host copy's pointer).
+    fn copy_key(copy: &Self::HostCopy) -> usize;
+    /// Whether the write watch does not see its memory.
+    fn copy_unwatched(copy: &Self::HostCopy) -> bool;
+    /// The plain refresh step of `len` bytes at `address`.
+    fn refresh(copy: Self::HostCopy, address: usize, len: usize, ask: Ask) -> Self;
+    fn view(&self) -> StepView<'_, Self::HostCopy>;
+}
+
+/// A step as [`RefreshStep::view`] shows it.
+enum StepView<'a, C> {
+    /// Empties `Deferred::refreshed` where it is recorded (a title copy,
+    /// work that may write title memory).
+    Boundary,
+    Refresh(&'a C, usize, usize),
+    Exact(&'a C, usize, usize),
+    Shared(&'a [(C, usize, usize, Ask)]),
+    /// Leaves `refreshed` as it is.
+    Other,
+}
+
+impl RefreshStep for Step {
+    type HostCopy = std::sync::Arc<crate::shadow::Shadow>;
+
+    fn copy_key(copy: &Self::HostCopy) -> usize {
+        std::sync::Arc::as_ptr(copy) as usize
+    }
+
+    fn copy_unwatched(copy: &Self::HostCopy) -> bool {
+        copy.unwatched()
+    }
+
+    fn refresh(copy: Self::HostCopy, address: usize, len: usize, ask: Ask) -> Self {
+        Step::Refresh(copy, address, len, ask)
+    }
+
+    fn view(&self) -> StepView<'_, Self::HostCopy> {
+        match self {
+            // Exactly the steps whose recording empties `refreshed`
+            // ([`HostList::defer_copy`], [`HostList::defer`]).
+            Step::Copy(..) | Step::Run(_) => StepView::Boundary,
+            Step::Refresh(copy, address, len, _) => StepView::Refresh(copy, *address, *len),
+            Step::Exact(copy, address, len, _) => StepView::Exact(copy, *address, *len),
+            Step::RefreshShared(asks) => StepView::Shared(asks),
+            Step::Fill(..) | Step::Host(_) | Step::HostRead(..) | Step::GpuWrite(..) => {
+                StepView::Other
+            }
+        }
+    }
+}
+
+/// `Deferred::refreshed`'s key of an exact refresh: apart from a plain
+/// refresh of the same range ([`HostList::defer_exact`]).
+const fn exact_key(copy: usize, address: usize, len: usize) -> (usize, usize, usize) {
+    (copy, address, len | 1 << 63)
+}
+
+/// Makes every shared batch in `steps` ([`Step::RefreshShared`]) the
+/// `Refresh` steps [`HostList::defer_refresh_many`] would have recorded for
+/// it at its place, and `refreshed` the set it would have left: the steps
+/// from the last boundary before the first batch on are played again
+/// against a set emptied there, as the recording would have kept it. A
+/// plain refresh recorded after a batch of the same range was not
+/// deduplicated against it then, and is dropped here; with no batch,
+/// nothing changes.
+fn expand_shared_steps<S: RefreshStep>(
+    steps: &mut Vec<S>,
+    refreshed: &mut FastSet<(usize, usize, usize)>,
+) {
+    let Some(first) = steps
+        .iter()
+        .position(|s| matches!(s.view(), StepView::Shared(_)))
+    else {
+        return;
+    };
+    let from = steps[..first]
+        .iter()
+        .rposition(|s| matches!(s.view(), StepView::Boundary))
+        .map_or(0, |at| at + 1);
+    let tail = steps.split_off(from);
+    refreshed.clear();
+    steps.reserve(tail.len());
+    for step in tail {
+        let keep = match step.view() {
+            StepView::Boundary => {
+                refreshed.clear();
+                true
+            }
+            StepView::Refresh(copy, address, len) => {
+                refreshed.insert((S::copy_key(copy), address, len))
+            }
+            StepView::Exact(copy, address, len) => {
+                refreshed.insert(exact_key(S::copy_key(copy), address, len))
+            }
+            StepView::Shared(asks) => {
+                refreshed.reserve(asks.len());
+                for (copy, address, len, ask) in asks {
+                    record_refresh_step(
+                        refreshed,
+                        steps,
+                        S::copy_key(copy),
+                        copy,
+                        *address,
+                        *len,
+                        *ask,
+                        S::refresh,
+                    );
+                }
+                false
+            }
+            StepView::Other => true,
+        };
+        if keep {
+            steps.push(step);
+        }
+    }
+}
+
+/// AskOnce: into `spans`, per watched host copy, the span of the ranges
+/// `steps` refresh (`Refresh` steps, and the asks of shared batches read
+/// in place: a duplicate widens no span).
+fn ask_once_spans<S: RefreshStep>(steps: &[S], spans: &mut FastMap<usize, (usize, usize)>) {
+    let mut add = |copy: &S::HostCopy, address: usize, len: usize| {
+        if S::copy_unwatched(copy) {
+            return;
+        }
+        let span = spans
+            .entry(S::copy_key(copy))
+            .or_insert((address, address + len));
+        *span = (span.0.min(address), span.1.max(address + len));
+    };
+    for step in steps {
+        match step.view() {
+            StepView::Refresh(copy, address, len) => add(copy, address, len),
+            StepView::Shared(asks) => {
+                for (copy, address, len, _) in asks {
+                    add(copy, *address, *len);
+                }
+            }
+            StepView::Boundary | StepView::Exact(..) | StepView::Other => {}
+        }
+    }
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -3905,9 +4072,21 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// `copies` holds a [`Step::RefreshShared`] not yet expanded
+    /// ([`Deferred::expand_shared`]).
+    shared_refreshes: bool,
 }
 
 impl Deferred {
+    /// Makes the list's shared refresh batches the `Refresh` steps
+    /// [`HostList::defer_refresh_many`] would have recorded
+    /// ([`expand_shared_steps`]); nothing to do without one.
+    fn expand_shared(&mut self) {
+        if std::mem::take(&mut self.shared_refreshes) {
+            expand_shared_steps(&mut self.copies, &mut self.refreshed);
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3948,6 +4127,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            shared_refreshes,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -3975,6 +4155,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *shared_refreshes = false;
     }
 }
 
@@ -5467,6 +5648,10 @@ fn plan_card_order(runs: &[&HostList]) {
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, None),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Some(shadow.clone())),
                 Step::Run(_) => item(5, 0, 0, 0, None),
+                // Expanded at the submission's start ([`Deferred::expand_shared`]);
+                // one that got here unexpanded plans nothing: it settles, as
+                // work that may write title memory does.
+                Step::RefreshShared(_) => item(5, 0, 0, 0, None),
                 Step::Host(_) => continue,
             });
         }
@@ -5933,6 +6118,9 @@ fn blocked_by_steps<'a>(
                 }
             }
             Step::Run(_) => return Some((WHY_RUN, None)),
+            // Expanded at the submission's start ([`Deferred::expand_shared`]);
+            // one that got here unexpanded is waited for as a whole.
+            Step::RefreshShared(_) => return Some((WHY_RUN, None)),
             Step::GpuWrite(..) | Step::Host(_) => {}
         }
     }
@@ -9976,6 +10164,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
+        // Shared refresh batches become their `Refresh` steps before
+        // anything reads the steps: the plan for the card and the steps'
+        // run key what they do by the step's address.
+        for list in runs {
+            list.deferred().expand_shared();
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -10107,16 +10301,7 @@ impl Host {
         {
             let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
             for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len, _) = step
-                        && !shadow.unwatched()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
-                }
+                ask_once_spans(&list.deferred().copies, &mut spans);
             }
             // The sources of steps done on the card ([`copy_late`],
             // [`refresh_late`]): whether the title wrote them under the
@@ -12279,6 +12464,27 @@ impl HostList {
         }
     }
 
+    /// [`HostList::defer_refresh_many`] for a batch shared with whoever
+    /// else holds it (other lists, other frames): one step
+    /// ([`Step::RefreshShared`]), with no key put into `refreshed` and no
+    /// host copy's count moved while the title records. At the
+    /// submission's start it becomes exactly the steps `defer_refresh_many`
+    /// would have recorded here, duplicates and order included
+    /// ([`Deferred::expand_shared`]): that work moves from the recording
+    /// thread to the submitting one.
+    #[allow(
+        dead_code,
+        reason = "draw.rs's heap pass switches over in a later change"
+    )]
+    pub(crate) fn defer_refresh_shared(&self, asks: SharedRefreshes) {
+        if asks.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::RefreshShared(asks));
+        deferred.shared_refreshes = true;
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
@@ -12292,7 +12498,7 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
+        let key = exact_key(std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred.copies.push(Step::Exact(shadow.clone(), address, len, ask));
         }
@@ -12735,7 +12941,12 @@ impl HostList {
     /// emptied.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn refresh_asked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
-        self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
+        let mut deferred = self.deferred();
+        // A shared batch's asks are in `refreshed` once it is expanded.
+        deferred.expand_shared();
+        deferred
+            .refreshed
+            .contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
     }
 
     /// Holds host copy `shadow` (one whose card buffer is the layer's,
@@ -12900,6 +13111,7 @@ impl HostList {
                     Step::Fill(..) => at!("step: fill of upload memory"),
                     Step::Refresh(..) => at!("step: refresh"),
                     Step::Exact(..) => at!("step: exact refresh"),
+                    Step::RefreshShared(_) => at!("step: shared refreshes"),
                     Step::Run(_) => at!("step: work that may write title memory"),
                     Step::Host(_) | Step::HostRead(..) => at!("step: host work"),
                     Step::GpuWrite(..) => at!("step: shader writes declared"),
@@ -13039,6 +13251,20 @@ impl HostList {
                         add(C::RefreshBytes, *len as u64);
                     }
                     batch.add_exact(shadow, *address, *len, *ask);
+                    continue;
+                }
+                // Expanded at the submission's start ([`Deferred::expand_shared`]);
+                // one that got here unexpanded is read in place, as refreshes
+                // not planned for the card (a duplicate widens no span).
+                Step::RefreshShared(asks) => {
+                    for (shadow, address, len, ask) in asks.iter() {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            add(C::Refreshes, 1);
+                            add(C::RefreshBytes, *len as u64);
+                        }
+                        batch.add(shadow, *address, *len, *ask);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
@@ -16324,9 +16550,19 @@ fn format_submit_phase_line(
     let us_ms = |us: u64| if denom > 0.0 { us as f64 / 1e3 / denom } else { 0.0 };
     let fmt_class = |cls: usize| {
         let p = &snap.phases_ns[cls];
+        // `other` is fourteen phases summed: its three largest by name, so a
+        // run's log says where that time went.
+        let other_top = snap
+            .top_other(cls)
+            .iter()
+            .flatten()
+            .map(|&(phase, ns)| format!("{}={:.2}", phase.name(), ns_ms(ns)))
+            .collect::<Vec<_>>()
+            .join(" ");
         format!(
             "lock_wait={:.2} write_watch={:.2} shadow_refresh={:.2} snapshots={:.2} heapfeed={:.2} \
-             pieces={:.2} textures={:.2} small={:.2} send_plan={:.2} cmd_execute={:.2} other={:.2}",
+             pieces={:.2} textures={:.2} small={:.2} send_plan={:.2} cmd_execute={:.2} other={:.2} \
+             other_top=[{other_top}]",
             ns_ms(p[SubPhase::LockWait as usize]),
             ns_ms(p[SubPhase::WriteWatch as usize]),
             ns_ms(p[SubPhase::ShadowRefresh as usize]),
@@ -17962,6 +18198,336 @@ mod per_draw_tests {
         assert_eq!(batch_copies, seq_copies);
     }
 
+    /// A host copy for the shared-refresh tests: `id` is its key (the
+    /// pointer of a real copy), `tag` which ask it came from, so that the
+    /// step kept for a key is seen to be the first ask's.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct FakeCopy {
+        id: usize,
+        unwatched: bool,
+        tag: u32,
+    }
+
+    /// The steps that matter to the refreshes' bookkeeping, as `Step` has them.
+    #[derive(Clone)]
+    enum FakeStep {
+        /// A title copy (`Step::Copy`): empties `refreshed`.
+        Copy,
+        /// Work that may write title memory (`Step::Run`): empties `refreshed`.
+        Run,
+        /// Host work (`Step::Host`): leaves it.
+        Host,
+        Refresh(FakeCopy, usize, usize),
+        Exact(FakeCopy, usize, usize),
+        Shared(std::sync::Arc<[(FakeCopy, usize, usize, Ask)]>),
+    }
+
+    impl std::fmt::Debug for FakeStep {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                Self::Copy => f.write_str("Copy"),
+                Self::Run => f.write_str("Run"),
+                Self::Host => f.write_str("Host"),
+                Self::Refresh(c, a, l) => write!(f, "Refresh({c:?}, {a:#x}, {l})"),
+                Self::Exact(c, a, l) => write!(f, "Exact({c:?}, {a:#x}, {l})"),
+                Self::Shared(asks) => {
+                    let asks: Vec<_> = asks.iter().map(|(c, a, l, _)| (c, a, l)).collect();
+                    write!(f, "Shared({asks:?})")
+                }
+            }
+        }
+    }
+
+    impl PartialEq for FakeStep {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Self::Copy, Self::Copy) | (Self::Run, Self::Run) | (Self::Host, Self::Host) => {
+                    true
+                }
+                (Self::Refresh(a, b, c), Self::Refresh(x, y, z))
+                | (Self::Exact(a, b, c), Self::Exact(x, y, z)) => (a, b, c) == (x, y, z),
+                (Self::Shared(a), Self::Shared(b)) => std::sync::Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+    }
+
+    impl RefreshStep for FakeStep {
+        type HostCopy = FakeCopy;
+
+        fn copy_key(copy: &FakeCopy) -> usize {
+            copy.id
+        }
+
+        fn copy_unwatched(copy: &FakeCopy) -> bool {
+            copy.unwatched
+        }
+
+        fn refresh(copy: FakeCopy, address: usize, len: usize, _ask: Ask) -> Self {
+            Self::Refresh(copy, address, len)
+        }
+
+        fn view(&self) -> StepView<'_, FakeCopy> {
+            match self {
+                Self::Copy | Self::Run => StepView::Boundary,
+                Self::Refresh(c, a, l) => StepView::Refresh(c, *a, *l),
+                Self::Exact(c, a, l) => StepView::Exact(c, *a, *l),
+                Self::Shared(asks) => StepView::Shared(asks),
+                Self::Host => StepView::Other,
+            }
+        }
+    }
+
+    /// One recorder call, played both ways by [`record_both_ways`].
+    enum FakeCall {
+        Copy,
+        Run,
+        Host,
+        Refresh(FakeCopy, usize, usize),
+        Exact(FakeCopy, usize, usize),
+        Many(std::sync::Arc<[(FakeCopy, usize, usize, Ask)]>),
+    }
+
+    /// Records `calls` as `HostList` does: once with `defer_refresh_many`'s
+    /// bookkeeping (`record_refresh_step` per ask), once with
+    /// `defer_refresh_shared`'s (one `Shared` step, `refreshed` untouched).
+    #[allow(clippy::type_complexity)]
+    fn record_both_ways(
+        calls: &[FakeCall],
+    ) -> (
+        (Vec<FakeStep>, FastSet<(usize, usize, usize)>),
+        (Vec<FakeStep>, FastSet<(usize, usize, usize)>),
+    ) {
+        let mut many = (Vec::new(), FastSet::default());
+        let mut shared = (Vec::new(), FastSet::default());
+        for call in calls {
+            for (way, is_shared) in [(&mut many, false), (&mut shared, true)] {
+                let (steps, refreshed): &mut (Vec<FakeStep>, FastSet<(usize, usize, usize)>) = way;
+                match call {
+                    FakeCall::Copy | FakeCall::Run => {
+                        steps.push(if matches!(call, FakeCall::Copy) {
+                            FakeStep::Copy
+                        } else {
+                            FakeStep::Run
+                        });
+                        refreshed.clear();
+                    }
+                    FakeCall::Host => steps.push(FakeStep::Host),
+                    &FakeCall::Refresh(c, a, l) => {
+                        let ask = Ask::sized(crate::askwhy::Who::HeapViews, l as u64);
+                        record_refresh_step(
+                            refreshed,
+                            steps,
+                            c.id,
+                            &c,
+                            a,
+                            l,
+                            ask,
+                            FakeStep::refresh,
+                        );
+                    }
+                    &FakeCall::Exact(c, a, l) => {
+                        if refreshed.insert((c.id, a, l | 1 << 63)) {
+                            steps.push(FakeStep::Exact(c, a, l));
+                        }
+                    }
+                    FakeCall::Many(asks) if is_shared => {
+                        if !asks.is_empty() {
+                            steps.push(FakeStep::Shared(asks.clone()));
+                        }
+                    }
+                    FakeCall::Many(asks) => {
+                        for &(c, a, l, ask) in asks.iter() {
+                            record_refresh_step(
+                                refreshed,
+                                steps,
+                                c.id,
+                                &c,
+                                a,
+                                l,
+                                ask,
+                                FakeStep::refresh,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (many, shared)
+    }
+
+    fn spans_of(lists: &[&[FakeStep]]) -> Vec<(usize, (usize, usize))> {
+        let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+        for steps in lists {
+            ask_once_spans(steps, &mut spans);
+        }
+        let mut spans: Vec<_> = spans.into_iter().collect();
+        spans.sort_unstable();
+        spans
+    }
+
+    #[test]
+    fn refresh_shared_equals_refresh_many() {
+        // xorshift64*: seeded, no outside crate.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            }
+            fn below(&mut self, n: u64) -> usize {
+                (self.next() % n) as usize
+            }
+        }
+        let mut tag = 0u32;
+        let mut copy = |rng: &mut Rng| {
+            tag += 1;
+            // Few copies, ranges and lengths: duplicates in and across batches.
+            let id = 0x1000 * (1 + rng.below(4));
+            FakeCopy {
+                id,
+                unwatched: id == 0x4000,
+                tag,
+            }
+        };
+        let (mut kept, mut dropped, mut shared_steps) = (0usize, 0usize, 0usize);
+        for seed in 1..=400u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // A batch shared by every list of the submission, as the heap pass would.
+            let common: std::sync::Arc<[(FakeCopy, usize, usize, Ask)]> = (0..rng.below(10))
+                .map(|_| {
+                    let (c, a, l) = (copy(&mut rng), 64 * rng.below(4), 64 * (1 + rng.below(2)));
+                    (c, a, l, Ask::sized(crate::askwhy::Who::HeapViews, l as u64))
+                })
+                .collect();
+            let lists = 1 + rng.below(3);
+            let mut many_lists = Vec::new();
+            let mut shared_lists = Vec::new();
+            for _ in 0..lists {
+                let mut calls = Vec::new();
+                for _ in 0..rng.below(24) {
+                    let (c, a, l) = (copy(&mut rng), 64 * rng.below(4), 64 * (1 + rng.below(2)));
+                    calls.push(match rng.below(20) {
+                        0 => FakeCall::Copy,
+                        1 => FakeCall::Run,
+                        2 | 3 => FakeCall::Host,
+                        4..=8 => FakeCall::Refresh(c, a, l),
+                        9 | 10 => FakeCall::Exact(c, a, l),
+                        11..=14 => FakeCall::Many(common.clone()),
+                        _ => FakeCall::Many(
+                            (0..rng.below(8))
+                                .map(|_| {
+                                    let (c, a, l) = (
+                                        copy(&mut rng),
+                                        64 * rng.below(4),
+                                        64 * (1 + rng.below(2)),
+                                    );
+                                    (c, a, l, Ask::sized(crate::askwhy::Who::HeapViews, l as u64))
+                                })
+                                .collect(),
+                        ),
+                    });
+                }
+                let ((many_steps, many_set), (mut steps, mut set)) = record_both_ways(&calls);
+                shared_steps += steps
+                    .iter()
+                    .filter(|s| matches!(s, FakeStep::Shared(_)))
+                    .count();
+                // Refreshes before the expansion: single steps plus every ask of a batch.
+                let asked: usize = steps
+                    .iter()
+                    .map(|s| match s {
+                        FakeStep::Refresh(..) => 1,
+                        FakeStep::Shared(asks) => asks.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                many_lists.push(many_steps);
+                shared_lists.push(steps.clone());
+                // Expanded: the very steps and `refreshed` of `defer_refresh_many`.
+                expand_shared_steps(&mut steps, &mut set);
+                assert_eq!(
+                    steps,
+                    *many_lists.last().unwrap(),
+                    "seed {seed}: expanded steps"
+                );
+                assert_eq!(set, many_set, "seed {seed}: expanded refreshed set");
+                // Expanding again changes nothing.
+                let before = steps.clone();
+                expand_shared_steps(&mut steps, &mut set);
+                assert_eq!(steps, before, "seed {seed}: expansion is idempotent");
+                let refreshes = steps
+                    .iter()
+                    .filter(|s| matches!(s, FakeStep::Refresh(..)))
+                    .count();
+                kept += refreshes;
+                dropped += asked.saturating_sub(refreshes);
+            }
+            // AskOnce, reading the shared batches in place (unexpanded),
+            // asks for exactly the spans of the `Refresh` steps.
+            let many: Vec<&[FakeStep]> = many_lists.iter().map(Vec::as_slice).collect();
+            let shared: Vec<&[FakeStep]> = shared_lists.iter().map(Vec::as_slice).collect();
+            assert_eq!(
+                spans_of(&shared),
+                spans_of(&many),
+                "seed {seed}: AskOnce spans"
+            );
+        }
+        // The batches did hold duplicates and shared steps were recorded.
+        assert!(shared_steps > 400, "shared steps recorded: {shared_steps}");
+        assert!(kept > 0 && dropped > 0, "kept {kept}, dropped {dropped}");
+    }
+
+    #[test]
+    fn refresh_shared_later_single_refresh_of_a_shared_key_is_dropped() {
+        let c = |id, tag| FakeCopy {
+            id,
+            unwatched: false,
+            tag,
+        };
+        let ask = Ask::sized(crate::askwhy::Who::HeapViews, 64);
+        let batch: std::sync::Arc<[(FakeCopy, usize, usize, Ask)]> = vec![
+            (c(0x1000, 1), 0, 64, ask),
+            (c(0x2000, 2), 64, 64, ask),
+            (c(0x1000, 3), 0, 64, ask),
+        ]
+        .into();
+        let calls = [
+            FakeCall::Refresh(c(0x2000, 0), 64, 64),
+            FakeCall::Many(batch.clone()),
+            FakeCall::Refresh(c(0x1000, 4), 0, 64),
+            FakeCall::Host,
+            FakeCall::Copy,
+            FakeCall::Many(batch),
+            FakeCall::Refresh(c(0x1000, 5), 0, 64),
+        ];
+        let ((many, many_set), (mut shared, mut shared_set)) = record_both_ways(&calls);
+        // Recorded shared, the later single refreshes were not deduplicated yet.
+        assert_eq!(
+            shared
+                .iter()
+                .filter(|s| matches!(s, FakeStep::Refresh(..)))
+                .count(),
+            3
+        );
+        expand_shared_steps(&mut shared, &mut shared_set);
+        assert_eq!(shared, many);
+        assert_eq!(shared_set, many_set);
+        assert_eq!(
+            many,
+            vec![
+                FakeStep::Refresh(c(0x2000, 0), 64, 64),
+                FakeStep::Refresh(c(0x1000, 1), 0, 64),
+                FakeStep::Host,
+                FakeStep::Copy,
+                FakeStep::Refresh(c(0x1000, 1), 0, 64),
+                FakeStep::Refresh(c(0x2000, 2), 64, 64),
+            ]
+        );
+    }
+
     #[test]
     fn format_submit_phase_line_exact_fields_and_zero_frames_safe() {
         use crate::submitphase::{Drainer, Snapshot, SubPhase};
@@ -18025,9 +18591,11 @@ mod per_draw_tests {
             line,
             "submit phases (ms/frame): \
              title[lock_wait=0.11 write_watch=0.22 shadow_refresh=0.33 snapshots=0.44 heapfeed=0.55 \
-             pieces=0.66 textures=0.77 small=0.88 send_plan=0.99 cmd_execute=1.10 other=0.20] \
+             pieces=0.66 textures=0.77 small=0.88 send_plan=0.99 cmd_execute=1.10 other=0.20 \
+             other_top=[preludes=0.08 blocked=0.07 plan=0.05]] \
              worker[lock_wait=0.01 write_watch=0.02 shadow_refresh=0.03 snapshots=0.04 heapfeed=0.05 \
-             pieces=0.06 textures=0.07 small=0.08 send_plan=0.09 cmd_execute=0.10 other=0.18] | \
+             pieces=0.06 textures=0.07 small=0.08 send_plan=0.09 cmd_execute=0.10 other=0.18 \
+             other_top=[most_wait=0.06 join=0.05 sparse=0.04]] | \
              waits: releasing=[q=0.15 p=0.25 f=0.35 h=0.45 w=0.55] held=0.31 feed_lock=0.37 backpressure=0.42 | \
              drain=[present=0.12 res=0.23 heap=0.34 descheap=0.45 fence=0.56 queue=0.67 settle=0.78 sync=0.89 other=0.90]"
         );
@@ -18040,11 +18608,77 @@ mod per_draw_tests {
                 zero_line,
                 "submit phases (ms/frame): \
                  title[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=0.00 \
-                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00] \
+                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00 \
+                 other_top=[preludes=0.00 blocked=0.00 plan=0.00]] \
                  worker[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=0.00 \
-                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00] | \
+                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00 \
+                 other_top=[most_wait=0.00 join=0.00 sparse=0.00]] | \
                  waits: releasing=[q=0.00 p=0.00 f=0.00 h=0.00 w=0.00] held=0.00 feed_lock=0.00 backpressure=0.00 | \
                  drain=[present=0.00 res=0.00 heap=0.00 descheap=0.00 fence=0.00 queue=0.00 settle=0.00 sync=0.00 other=0.00]"
+            );
+        }
+    }
+
+    #[test]
+    fn format_submit_phase_line_names_top_three_other_phases_and_zero_frames_safe() {
+        use crate::submitphase::{Snapshot, SubPhase};
+
+        let mut snap = Snapshot::default();
+        // 10 frames: 10_000 ns a frame = 0.01 ms/frame.
+        let hundredths_per_frame = |hundredths: u64| hundredths * 10 * 10_000;
+        // Worker `other` = 2.34 ms/frame over six phases; the three largest
+        // are Flush 0.90, Preludes 0.60 and Touches 0.40 (Begin, 0.39, just
+        // misses).
+        snap.phases_ns[1][SubPhase::Flush as usize] = hundredths_per_frame(90);
+        snap.phases_ns[1][SubPhase::Preludes as usize] = hundredths_per_frame(60);
+        snap.phases_ns[1][SubPhase::Touches as usize] = hundredths_per_frame(40);
+        snap.phases_ns[1][SubPhase::Begin as usize] = hundredths_per_frame(39);
+        snap.phases_ns[1][SubPhase::After as usize] = hundredths_per_frame(3);
+        snap.phases_ns[1][SubPhase::Sweep as usize] = hundredths_per_frame(2);
+        // A large phase outside `other` is never among its three.
+        snap.phases_ns[1][SubPhase::HeapFeed as usize] = hundredths_per_frame(500);
+        // Title: one phase in `other`.
+        snap.phases_ns[0][SubPhase::Plan as usize] = hundredths_per_frame(5);
+
+        let line = format_submit_phase_line(10.0, &snap, [0; 5]);
+        assert!(
+            line.contains(
+                "title[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=0.00 \
+                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.05 \
+                 other_top=[plan=0.05]]"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "worker[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=5.00 \
+                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=2.34 \
+                 other_top=[flush=0.90 preludes=0.60 touches=0.40]]"
+            ),
+            "{line}"
+        );
+
+        // No time in `other`: an empty list, never a made-up name.
+        let empty = format_submit_phase_line(10.0, &Snapshot::default(), [0; 5]);
+        assert!(
+            empty.contains("other=0.00 other_top=[]] worker["),
+            "{empty}"
+        );
+        assert!(empty.contains("other=0.00 other_top=[]] |"), "{empty}");
+
+        // Zero, negative and NaN frames: the names still rank by time, every
+        // figure is 0.00, never NaN or inf.
+        for bad_frames in [0.0, -1.0, f64::NAN] {
+            let zero_line = format_submit_phase_line(bad_frames, &snap, [0; 5]);
+            assert!(!zero_line.contains("NaN"), "unexpected NaN in {zero_line}");
+            assert!(!zero_line.contains("inf"), "unexpected inf in {zero_line}");
+            assert!(
+                zero_line.contains("other=0.00 other_top=[flush=0.00 preludes=0.00 touches=0.00]]"),
+                "{zero_line}"
+            );
+            assert!(
+                zero_line.contains("other=0.00 other_top=[plan=0.00]]"),
+                "{zero_line}"
             );
         }
     }
