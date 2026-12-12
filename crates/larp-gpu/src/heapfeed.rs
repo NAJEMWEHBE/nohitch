@@ -59,7 +59,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
 
-use crate::host::{CopyClass, CopyUp};
+use crate::host::{CopyClass, CopyRef, CopyUp};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -324,7 +324,7 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    crate::submitphase::lock_feed(&FEED)
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
@@ -1759,7 +1759,32 @@ struct Span {
 /// cut to the bytes no later copy writes. Nothing between the copies reads
 /// the card buffer: the send's submission goes behind all of them
 /// (`Host::behind_copies`).
-fn coalesce(copies: &[Span]) -> Vec<(usize, Span)> {
+/// Returns true when every copy in `copies` is non-empty and already in
+/// strictly non-overlapping ascending `at` order, so `coalesce` can skip the
+/// `Spans` BTreeMap and sort pass.
+fn is_sorted_disjoint(copies: &[Span]) -> bool {
+    copies.last().is_some_and(|c| c.len > 0)
+        && copies.windows(2).all(|w| w[0].len > 0 && w[0].at.checked_add(w[0].len).is_some_and(|end| end <= w[1].at))
+}
+
+/// Joins adjacent spans already sorted by `at` and pairwise disjoint whenever
+/// two touch in both destination (`at`) and upload source (`from`, `offset`).
+fn join_sorted(spans: impl Iterator<Item = (usize, Span)>, cap: usize) -> Vec<(usize, Span)> {
+    let mut joined: Vec<(usize, Span)> = Vec::with_capacity(cap);
+    for (i, s) in spans {
+        match joined.last_mut() {
+            Some((_, last)) if last.from == s.from && last.at + last.len == s.at && last.offset + last.len == s.offset => {
+                last.len += s.len;
+            }
+            _ => joined.push((i, s)),
+        }
+    }
+    joined
+}
+
+/// Full last-write-wins coalescing pass handling arbitrary overlaps, unsorted
+/// inputs, and zero-length copies.
+fn coalesce_full(copies: &[Span]) -> Vec<(usize, Span)> {
     let mut cut: Vec<(usize, Span)> = Vec::with_capacity(copies.len());
     // The bytes of the card buffer later copies write.
     let mut later = crate::host::Spans::default();
@@ -1774,16 +1799,18 @@ fn coalesce(copies: &[Span]) -> Vec<(usize, Span)> {
         later.add(from, to);
     }
     cut.sort_unstable_by_key(|(_, s)| s.at);
-    let mut joined: Vec<(usize, Span)> = Vec::with_capacity(cut.len());
-    for (i, s) in cut {
-        match joined.last_mut() {
-            Some((_, last)) if last.from == s.from && last.at + last.len == s.at && last.offset + last.len == s.offset => {
-                last.len += s.len;
-            }
-            _ => joined.push((i, s)),
-        }
+    let len = cut.len();
+    join_sorted(cut.into_iter(), len)
+}
+
+fn coalesce(copies: &[Span]) -> Vec<(usize, Span)> {
+    if copies.is_empty() {
+        return Vec::new();
     }
-    joined
+    if is_sorted_disjoint(copies) {
+        return join_sorted(copies.iter().copied().enumerate(), copies.len());
+    }
+    coalesce_full(copies)
 }
 
 /// One copy emitted after packing coalesced CPU-staged spans into one or more
@@ -1980,6 +2007,35 @@ fn lie_line(frames: f64) {
     );
 }
 
+/// Resolved copy region with a borrowed source reference `B` (an
+/// `&ID3D12Resource` in production, or a lightweight token in unit tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedCopy<'a, B> {
+    from: &'a B,
+    offset: u64,
+    at: u64,
+    len: u64,
+}
+
+/// Resolves `packed` into borrowed copy regions shared identically by both the
+/// owned inline `CopyUp` route and the zero-AddRef copy-queue `CopyRef` route.
+fn resolve_packed_copies<'a, B: 'a>(
+    packed: &'a [PackedCopy],
+    piece_buf: impl Fn(usize) -> Option<(&'a B, u64)> + 'a,
+    direct_buf: impl Fn(usize) -> Option<&'a B> + 'a,
+) -> impl Iterator<Item = ResolvedCopy<'a, B>> + 'a {
+    packed.iter().filter_map(move |p| match *p {
+        PackedCopy::Cpu { chunk, packed_offset, at, len } => {
+            let (from, base_offset) = piece_buf(chunk)?;
+            Some(ResolvedCopy { from, offset: base_offset + packed_offset, at, len })
+        }
+        PackedCopy::Direct { queued_index, offset, at, len } => {
+            let from = direct_buf(queued_index)?;
+            Some(ResolvedCopy { from, offset, at, len })
+        }
+    })
+}
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -2048,40 +2104,42 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, inline: Option<&mut Ve
     };
     recycle_cpu_buf(cpu_buf);
 
-    let copies: Vec<CopyUp> = packed
-        .iter()
-        .filter_map(|p| match *p {
-            PackedCopy::Cpu { chunk, packed_offset, at, len } => {
-                let (p_buf, _) = pieces.as_ref()?.get(chunk)?;
-                Some(CopyUp {
-                    class: CopyClass::Heap,
-                    to: buffer.clone(),
-                    from: p_buf.buffer.clone(),
-                    offset: p_buf.offset + packed_offset,
-                    at,
-                    len,
-                })
-            }
-            PackedCopy::Direct { queued_index, offset, at, len } => match &queued[queued_index].source {
-                Source::Direct { buffer: src, .. } => Some(CopyUp {
-                    class: CopyClass::Heap,
-                    to: buffer.clone(),
-                    from: src.clone(),
-                    offset,
-                    at,
-                    len,
-                }),
-                Source::Cpu { .. } => None,
-            },
-        })
-        .collect();
-    let copies_len = copies.len();
-    let lists = match inline {
+    let resolved = resolve_packed_copies(
+        &packed,
+        |chunk| pieces.as_ref()?.get(chunk).map(|(p_buf, _)| (&p_buf.buffer, p_buf.offset)),
+        |queued_index| match &queued[queued_index].source {
+            Source::Direct { buffer: src, .. } => Some(src),
+            Source::Cpu { .. } => None,
+        },
+    );
+    let (copies_len, lists) = match inline {
         Some(out) => {
-            out.extend(copies);
-            0
+            let before = out.len();
+            out.extend(resolved.map(|r| CopyUp {
+                class: CopyClass::Heap,
+                to: buffer.clone(),
+                from: r.from.clone(),
+                offset: r.offset,
+                at: r.at,
+                len: r.len,
+            }));
+            (out.len() - before, 0)
         }
-        None => host.copy_send(number, &copies),
+        None => {
+            let refs: Vec<CopyRef<'_>> = resolved
+                .map(|r| CopyRef {
+                    class: CopyClass::Heap,
+                    to: &buffer,
+                    from: r.from,
+                    offset: r.offset,
+                    at: r.at,
+                    len: r.len,
+                })
+                .collect();
+            let n = refs.len();
+            let lists = host.copy_send_refs(number, &refs);
+            (n, lists)
+        }
     };
     if timed {
         let queued_bytes: u64 = spans.iter().map(|s| s.len).sum();
@@ -2701,5 +2759,143 @@ mod tests {
             let got = apply_packed_chunks(&packed, &bufs, &directs, size);
             assert_eq!(got, expected, "round {round} multi-chunk byte mismatch");
         }
+    }
+
+    #[test]
+    fn coalesce_sorted_fast_path_equals_full_pass() {
+        for seed in 1u64..=1_000 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95);
+            let n = 1 + rng.below(40) as usize;
+            let buffers = 1 + rng.below(3);
+            let mut cursor = vec![0u64; buffers as usize + 1];
+            let mut at = rng.below(32);
+            let mut copies = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = 1 + rng.below(48);
+                let from = 1 + rng.below(buffers) as usize;
+                let offset = cursor[from];
+                cursor[from] += if rng.below(2) == 0 { len } else { len.next_multiple_of(16) };
+                copies.push(span(from, offset, at, len));
+                // Mix touching (gap == 0) and gapped (gap > 0) sorted disjoint spans.
+                at += len + if rng.below(2) == 0 { 0 } else { 1 + rng.below(24) };
+            }
+            assert!(is_sorted_disjoint(&copies), "seed {seed}: generated copies must take sorted fast path");
+            let fast = coalesce(&copies);
+            let full = coalesce_full(&copies);
+            assert_eq!(fast, full, "seed {seed}: sorted fast path diverged from coalesce_full");
+            well_formed(&copies, &fast);
+            assert_eq!(
+                once_each(&fast, at),
+                in_order(&copies, at),
+                "seed {seed}: byte semantics mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn coalesce_unsorted_input_still_takes_full_pass() {
+        // Out-of-order touching copies.
+        let unsorted = [span(7, 304, 48, 16), span(7, 256, 0, 16), span(7, 272, 16, 32)];
+        assert!(!is_sorted_disjoint(&unsorted));
+        assert_eq!(coalesce(&unsorted), coalesce_full(&unsorted));
+        assert_eq!(coalesce(&unsorted), vec![(1, span(7, 256, 0, 64))]);
+
+        // Overlapping copies (later write wins).
+        let overlapping = [span(1, 0, 0, 64), span(2, 128, 16, 32)];
+        assert!(!is_sorted_disjoint(&overlapping));
+        let out = coalesce(&overlapping);
+        assert_eq!(out, coalesce_full(&overlapping));
+        assert_eq!(once_each(&out, 64), in_order(&overlapping, 64));
+
+        // Sorted but contains a zero-length span (must fall back and strip empty span).
+        let with_zero = [span(1, 0, 0, 16), span(1, 16, 16, 0), span(1, 16, 16, 16)];
+        assert!(!is_sorted_disjoint(&with_zero));
+        let out = coalesce(&with_zero);
+        assert_eq!(out, coalesce_full(&with_zero));
+        assert_eq!(out, vec![(0, span(1, 0, 0, 32))]);
+        assert_eq!(once_each(&out, 32), in_order(&with_zero, 32));
+    }
+
+    #[test]
+    fn copy_refs_and_copy_up_record_same_regions() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct OwnedRegion {
+            class: CopyClass,
+            to: u64,
+            from: u64,
+            offset: u64,
+            at: u64,
+            len: u64,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct BorrowedRegion<'a> {
+            class: CopyClass,
+            to: &'a u64,
+            from: &'a u64,
+            offset: u64,
+            at: u64,
+            len: u64,
+        }
+
+        let dst_buf: u64 = 0xDEAD_BEEF_0000;
+        let pieces: Vec<(u64, u64)> = vec![(0xAAAA_0000, 256), (0xBBBB_0000, 1024)];
+        let queued_sources: Vec<Option<u64>> = vec![
+            None, // Cpu source
+            Some(0xCCCC_0000),
+            None, // Cpu source (skipped if referenced as Direct)
+            Some(0xDDDD_0000),
+        ];
+        let packed = vec![
+            PackedCopy::Cpu { chunk: 0, packed_offset: 64, at: 0x100, len: 128 },
+            PackedCopy::Direct { queued_index: 1, offset: 32, at: 0x200, len: 64 },
+            PackedCopy::Direct { queued_index: 2, offset: 0, at: 0x300, len: 16 },
+            PackedCopy::Cpu { chunk: 1, packed_offset: 0, at: 0x400, len: 512 },
+            PackedCopy::Direct { queued_index: 3, offset: 4096, at: 0x800, len: 256 },
+            PackedCopy::Cpu { chunk: 99, packed_offset: 0, at: 0x900, len: 32 }, // missing chunk
+        ];
+
+        let piece_lookup = |chunk: usize| pieces.get(chunk).map(|(buf, off)| (buf, *off));
+        let direct_lookup = |idx: usize| queued_sources.get(idx).and_then(|s| s.as_ref());
+
+        let owned: Vec<OwnedRegion> = resolve_packed_copies(&packed, piece_lookup, direct_lookup)
+            .map(|r| OwnedRegion {
+                class: CopyClass::Heap,
+                to: dst_buf,
+                from: *r.from,
+                offset: r.offset,
+                at: r.at,
+                len: r.len,
+            })
+            .collect();
+        let borrowed: Vec<BorrowedRegion<'_>> = resolve_packed_copies(&packed, piece_lookup, direct_lookup)
+            .map(|r| BorrowedRegion {
+                class: CopyClass::Heap,
+                to: &dst_buf,
+                from: r.from,
+                offset: r.offset,
+                at: r.at,
+                len: r.len,
+            })
+            .collect();
+
+        assert_eq!(owned.len(), 4);
+        assert_eq!(borrowed.len(), owned.len());
+        for (o, b) in owned.iter().zip(&borrowed) {
+            assert_eq!(o.class, b.class);
+            assert_eq!(o.to, *b.to);
+            assert_eq!(o.from, *b.from);
+            assert_eq!(o.offset, b.offset);
+            assert_eq!(o.at, b.at);
+            assert_eq!(o.len, b.len);
+        }
+        assert_eq!(
+            owned,
+            vec![
+                OwnedRegion { class: CopyClass::Heap, to: dst_buf, from: 0xAAAA_0000, offset: 320, at: 0x100, len: 128 },
+                OwnedRegion { class: CopyClass::Heap, to: dst_buf, from: 0xCCCC_0000, offset: 32, at: 0x200, len: 64 },
+                OwnedRegion { class: CopyClass::Heap, to: dst_buf, from: 0xBBBB_0000, offset: 1024, at: 0x400, len: 512 },
+                OwnedRegion { class: CopyClass::Heap, to: dst_buf, from: 0xDDDD_0000, offset: 4096, at: 0x800, len: 256 },
+            ]
+        );
     }
 }
