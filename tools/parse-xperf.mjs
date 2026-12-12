@@ -4,8 +4,8 @@
  * CSV exports into Top-N CPU hotspot rankings and A/B profile diffs.
  *
  * Usage:
- *   node tools/parse-xperf.mjs <profile.txt|csv> [--process nohitch-runtime,larp | --all] [--top 20] [--json]
- *   node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--top 20] [--json] [--md-out <path>]
+ *   node tools/parse-xperf.mjs <profile.txt|csv> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json]
+ *   node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json] [--md-out <path>]
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,7 +19,25 @@ function round(value, digits = 3) {
   return Math.round(value * factor) / factor;
 }
 
-export function parseCsvLine(line) {
+export function readTextAutoEncoding(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const body = Buffer.from(buf.subarray(2));
+    const evenLen = body.length - (body.length % 2);
+    body.subarray(0, evenLen).swap16();
+    return body.subarray(0, evenLen).toString('utf16le');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.subarray(3).toString('utf8');
+  }
+  return buf.toString('utf8');
+}
+
+export function parseCsvLine(line, maxColumns = Number.POSITIVE_INFINITY) {
+  if (maxColumns <= 1) return [String(line || '').trim()];
   const cells = [];
   let current = '';
   let inQuotes = false;
@@ -46,6 +64,10 @@ export function parseCsvLine(line) {
         current = '';
         wasQuoted = false;
         afterCloseQuote = false;
+        if (cells.length === maxColumns - 1) {
+          cells.push(line.slice(i + 1).trim());
+          return cells;
+        }
       } else if (ch !== ' ' && ch !== '\t') {
         current += ch;
         afterCloseQuote = false;
@@ -58,6 +80,10 @@ export function parseCsvLine(line) {
       cells.push(wasQuoted ? current : current.trim());
       current = '';
       wasQuoted = false;
+      if (cells.length === maxColumns - 1) {
+        cells.push(line.slice(i + 1).trim());
+        return cells;
+      }
     } else {
       current += ch;
     }
@@ -70,6 +96,52 @@ export function normalizeProcessName(raw) {
   return String(raw || '')
     .replace(/\s*\(\s*\d+\s*\)\s*$/, '')
     .trim();
+}
+
+export function extractProcessPid(raw) {
+  const match = String(raw || '').match(/\(\s*(\d+)\s*\)\s*$/);
+  if (!match) return null;
+  const pid = Number(match[1]);
+  return Number.isSafeInteger(pid) ? pid : null;
+}
+
+function isSingleQuotedCsvCell(raw) {
+  if (raw.length < 2 || raw[0] !== '"' || raw[raw.length - 1] !== '"') {
+    return false;
+  }
+  for (let i = 1; i < raw.length - 1; i += 1) {
+    if (raw[i] === '"') {
+      if (raw[i + 1] === '"') {
+        i += 1;
+      } else {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function stripOuterQuotes(raw) {
+  const trimmed = String(raw || '').trim();
+  if (isSingleQuotedCsvCell(trimmed)) {
+    return trimmed.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  return trimmed;
+}
+
+export function splitModuleSymbol(raw) {
+  let value = String(raw || '').trim();
+  if (!value) return { module: '', symbol: '' };
+  if (isSingleQuotedCsvCell(value)) {
+    value = value.slice(1, -1).replace(/""/g, '"').trim();
+  }
+  const bangIdx = value.indexOf('!');
+  if (bangIdx === -1) {
+    return { module: stripOuterQuotes(value), symbol: '' };
+  }
+  const moduleName = stripOuterQuotes(value.slice(0, bangIdx));
+  const symbol = stripOuterQuotes(value.slice(bangIdx + 1));
+  return { module: moduleName, symbol };
 }
 
 function parseNumber(raw) {
@@ -88,6 +160,8 @@ function detectColumns(cells) {
     usagePct: -1,
     module: -1,
     symbol: -1,
+    moduleSymbol: -1,
+    columnCount: cells.length,
   };
 
   cells.forEach((raw, idx) => {
@@ -98,6 +172,13 @@ function detectColumns(cells) {
       cols.usagePct = idx;
     } else if (cols.weight === -1 && (h === 'weight' || h.startsWith('weight ') || h === 'samples' || h === 'count')) {
       cols.weight = idx;
+    } else if (
+      cols.moduleSymbol === -1 &&
+      h.includes('!') &&
+      h.includes('module') &&
+      (h.includes('function') || h.includes('symbol'))
+    ) {
+      cols.moduleSymbol = idx;
     } else if (cols.module === -1 && (h === 'module' || h === 'module name')) {
       cols.module = idx;
     } else if (
@@ -108,7 +189,7 @@ function detectColumns(cells) {
     }
   });
 
-  if (cols.weight !== -1 && (cols.process !== -1 || cols.module !== -1)) {
+  if (cols.weight !== -1 && (cols.process !== -1 || cols.module !== -1 || cols.moduleSymbol !== -1)) {
     return cols;
   }
   return null;
@@ -125,17 +206,22 @@ export function parseXperfTable(text) {
       continue;
     }
 
-    const cells = parseCsvLine(rawLine);
     if (!cols) {
-      const detected = detectColumns(cells);
+      const detected = detectColumns(parseCsvLine(rawLine));
       if (detected) cols = detected;
       continue;
     }
 
-    // Re-detect if a new section header appears in the same file
-    const maybeHeader = detectColumns(cells);
-    if (maybeHeader) {
-      cols = maybeHeader;
+    const cells =
+      cols.moduleSymbol !== -1 && cols.moduleSymbol === cols.columnCount - 1
+        ? parseCsvLine(rawLine, cols.columnCount)
+        : parseCsvLine(rawLine);
+
+    const weight = parseNumber(cols.weight !== -1 ? cells[cols.weight] : '');
+    if (!Number.isFinite(weight) || weight < 0) {
+      // Re-detect if a new section header appears in the same file
+      const maybeHeader = detectColumns(parseCsvLine(rawLine));
+      if (maybeHeader) cols = maybeHeader;
       continue;
     }
 
@@ -144,19 +230,26 @@ export function parseXperfTable(text) {
     if (processName.toLowerCase() === 'total' || processName.toLowerCase() === 'grand total') {
       continue;
     }
-
-    const weight = parseNumber(cols.weight !== -1 ? cells[cols.weight] : '');
-    if (!Number.isFinite(weight) || weight < 0) continue;
+    const pid = extractProcessPid(rawProcess);
 
     const usagePct = cols.usagePct !== -1 ? parseNumber(cells[cols.usagePct]) : Number.NaN;
-    const moduleName = cols.module !== -1 ? (cells[cols.module] || '').trim() : '';
-    const symbol = cols.symbol !== -1 ? (cells[cols.symbol] || '').trim() : '';
+    let moduleName = '';
+    let symbol = '';
+    if (cols.moduleSymbol !== -1) {
+      const parsed = splitModuleSymbol(cells[cols.moduleSymbol]);
+      moduleName = parsed.module;
+      symbol = parsed.symbol;
+    } else {
+      moduleName = cols.module !== -1 ? (cells[cols.module] || '').trim() : '';
+      symbol = cols.symbol !== -1 ? (cells[cols.symbol] || '').trim() : '';
+    }
 
     if (!processName && !moduleName && !symbol) continue;
 
     rows.push({
       rawProcess,
       process: processName,
+      pid,
       weight,
       usagePct: Number.isFinite(usagePct) ? usagePct : null,
       module: moduleName,
@@ -181,9 +274,13 @@ function makeHotspotKey(row) {
 
 function groupHotspots(rows, options = {}) {
   const all = Boolean(options.all);
-  const processes = (options.processes && options.processes.length > 0 ? options.processes : DEFAULT_PROCESSES).map(
-    (p) => p.toLowerCase().trim()
-  );
+  const pid = options.pid !== null && options.pid !== undefined ? options.pid : null;
+  const hasExplicitProcesses = Array.isArray(options.processes) && options.processes.length > 0;
+  const processes = hasExplicitProcesses
+    ? options.processes.map((p) => p.toLowerCase().trim())
+    : pid !== null
+      ? []
+      : DEFAULT_PROCESSES.map((p) => p.toLowerCase().trim());
 
   let totalWeight = 0;
   let targetWeight = 0;
@@ -192,8 +289,10 @@ function groupHotspots(rows, options = {}) {
   for (const row of rows) {
     totalWeight += row.weight;
     const procLower = row.process.toLowerCase();
-    const matched = all || processes.some((needle) => procLower.includes(needle));
-    if (!matched) continue;
+    const processMatched =
+      all || (pid !== null && processes.length === 0) || processes.some((needle) => procLower.includes(needle));
+    const pidMatched = pid === null || row.pid === pid;
+    if (!processMatched || !pidMatched) continue;
 
     targetWeight += row.weight;
     const key = makeHotspotKey(row);
@@ -230,13 +329,32 @@ function groupHotspots(rows, options = {}) {
 export function summarizeXperf(rows, options = {}) {
   const top = Number.isFinite(options.top) && options.top > 0 ? Math.floor(options.top) : 20;
   const all = Boolean(options.all);
-  const processes = all ? [] : options.processes && options.processes.length > 0 ? options.processes : DEFAULT_PROCESSES;
+  const hasPid = options.pid !== null && options.pid !== undefined;
+  const pid = hasPid ? Number(options.pid) : null;
+  if (hasPid && (!Number.isSafeInteger(pid) || pid < 0)) {
+    throw new Error(`Invalid pid filter: ${options.pid}`);
+  }
+  const processes = all
+    ? []
+    : options.processes && options.processes.length > 0
+      ? options.processes
+      : hasPid
+        ? []
+        : DEFAULT_PROCESSES;
 
-  const { totalWeight, targetWeight, allHotspots } = groupHotspots(rows, { all, processes });
+  const { totalWeight, targetWeight, allHotspots } = groupHotspots(rows, { all, processes, pid });
   const targetPctOfTotal = totalWeight > 0 ? round((targetWeight / totalWeight) * 100, 3) : 0;
 
+  let filter;
+  if (pid !== null) {
+    filter = processes.length > 0 ? `${processes.join(', ')} (pid=${pid})` : `pid=${pid}`;
+  } else {
+    filter = all ? 'all' : processes;
+  }
+
   return {
-    filter: all ? 'all' : processes,
+    filter,
+    pid,
     rowCount: rows.length,
     totalWeight,
     targetWeight,
@@ -378,12 +496,14 @@ export function parseCliArgs(argv) {
     mode: 'single',
     files: [],
     processes: [...DEFAULT_PROCESSES],
+    pid: null,
     all: false,
     top: 20,
     json: false,
     mdOut: null,
     help: false,
   };
+  let explicitProcess = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -398,10 +518,21 @@ export function parseCliArgs(argv) {
     } else if (arg === '--process') {
       const next = argv[++i];
       if (!next) throw new Error('Missing value for --process');
+      explicitProcess = true;
       opts.processes = next
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+    } else if (arg === '--pid') {
+      const next = argv[++i];
+      if (next === undefined || !/^\d+$/.test(String(next).trim())) {
+        throw new Error(`Invalid --pid value: ${next}`);
+      }
+      const n = Number(next);
+      if (!Number.isSafeInteger(n) || n < 0) {
+        throw new Error(`Invalid --pid value: ${next}`);
+      }
+      opts.pid = n;
     } else if (arg === '--top') {
       const next = argv[++i];
       const n = Number(next);
@@ -416,6 +547,9 @@ export function parseCliArgs(argv) {
     } else {
       opts.files.push(arg);
     }
+  }
+  if (opts.pid !== null && !explicitProcess) {
+    opts.processes = [];
   }
   return opts;
 }
@@ -432,8 +566,8 @@ function runCli(argv) {
     console.log(
       [
         'Usage:',
-        '  node tools/parse-xperf.mjs <profile.txt|csv> [--process nohitch-runtime,larp | --all] [--top 20] [--json]',
-        '  node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--top 20] [--json] [--md-out <path>]',
+        '  node tools/parse-xperf.mjs <profile.txt|csv> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json]',
+        '  node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json] [--md-out <path>]',
       ].join('\n')
     );
     return;
@@ -444,8 +578,8 @@ function runCli(argv) {
       throw new Error('--compare requires exactly 2 files: <a.txt> <b.txt>');
     }
     const [aFile, bFile] = opts.files;
-    const base = summarizeXperf(parseXperfTable(fs.readFileSync(aFile, 'utf8')), opts);
-    const cand = summarizeXperf(parseXperfTable(fs.readFileSync(bFile, 'utf8')), opts);
+    const base = summarizeXperf(parseXperfTable(readTextAutoEncoding(aFile)), opts);
+    const cand = summarizeXperf(parseXperfTable(readTextAutoEncoding(bFile)), opts);
     const diff = compareXperf(base, cand, opts);
     const labels = { baseline: path.basename(aFile), candidate: path.basename(bFile) };
     if (opts.mdOut) {
@@ -464,7 +598,7 @@ function runCli(argv) {
     throw new Error('Provide exactly 1 profile file (or use --compare <a.txt> <b.txt>).');
   }
   const file = opts.files[0];
-  const summary = summarizeXperf(parseXperfTable(fs.readFileSync(file, 'utf8')), opts);
+  const summary = summarizeXperf(parseXperfTable(readTextAutoEncoding(file)), opts);
   if (opts.json) {
     console.log(JSON.stringify(stripInternal(summary), null, 2));
   } else {
