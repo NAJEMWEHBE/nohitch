@@ -80,13 +80,15 @@ On a 32-lane host, a console wave64 runs as two 32-lane host halves unless the e
 - **`Context::exchange_storage: bool`** (conservative default `false`): whether lowering has reserved LDS exchange storage (fits within the 32 KiB / 8192-dword TGSM cap and `lds_ok` permits exchanging halves), decided before analysis and passed in `Context`.
 - **`one_host_wave(&self) -> bool`**: `1 <= group <= 32` ("small" group). One 32-lane host wave holds the entire thread group, so there is no upper half and no LDS + barrier halves exchange is ever needed. (`group == 0` is unknown and returns `false`.)
 - **`ExchangeSrc`**: `Vector` (`Operand::Vector`), `Scalar` (`Operand::Scalar` with `code != NULL`), or `Const` (inline constant, literal, `NULL`).
-- **`ExchangeKind`**: `ReadFirstLane(ExchangeSrc)`, `ReadLane(ExchangeSrc)`, `Ballot`, `SccWaveTest`, `WaveReduction`, `WideBranch`, `DsRead`.
-- **`exchange_mode(&self, b, kind) -> ExchangeMode`**:
+- **`ExchangeKind`**: `ReadFirstLane(ExchangeSrc)`, `ReadLane(ExchangeSrc)`, `Ballot`, `SccWaveTest`, `WaveReduction`, `HalfSum`, `WideBranch`, `DsRead`.
+- **`exchange_mode(&self, b, kind) -> ExchangeMode`** (mirrors `emit/lower.rs` on `dev/uniformity-barrier-gating` `a258409` per kind; returns `None` wherever lowering can never exchange):
   1. If `self.local || self.group == 0` → `ExchangeMode::None`.
   2. If `kind` is `ReadFirstLane(src)` or `ReadLane(src)` with `src != ExchangeSrc::Vector` → `ExchangeMode::None` (ISA meaning: lowering never exchanges scalar or constant `src0`; the op preserves its source class).
-  3. If `self.one_host_wave()`:
-     - For `ExchangeKind::DsRead`, requires `self.once_barrier(b)` (a divergent LDS read stays `PerLane`); otherwise returns `ExchangeMode::OneHostWave` (no halves exchange and no `exchange_storage` needed).
-  4. Otherwise (`group > 32`): returns `ExchangeMode::HalvesExchange` iff `self.exchange_storage && self.once_barrier(b)`, else `ExchangeMode::None`.
+  3. If `kind` is `HalfSum` (`Shape::Active(Op::AddH)`, `half_sum`): requires `group % 64 == 0` (refuses `group <= 32`, `group == 96`, etc. as `"in a wave that is not full"`), returning `ExchangeMode::HalvesExchange` iff `self.exchange_storage && self.once_barrier(b)`, else `ExchangeMode::None`.
+  4. If `kind` is `WideBranch` (`st.wide` / `wave_wide`): returns `ExchangeMode::None` for `self.one_host_wave()` (`group <= 32`, where lowering refuses when `exchange.1` is true); for `group > 32`, returns `ExchangeMode::HalvesExchange` iff `self.exchange_storage && self.once_barrier(b)`, else `ExchangeMode::None` (call site also requires `st.wave_any[d].is_some()`).
+  5. Otherwise if `self.one_host_wave()` (`1 <= group <= 32`):
+     - For `ExchangeKind::DsRead`, requires `self.once_barrier(b)` (a divergent LDS read stays `PerLane`); otherwise returns `ExchangeMode::OneHostWave` (no halves exchange and no `exchange_storage` needed; `Ballot` call site additionally requires `st.active.contains(&lo) || once_barrier(def_b)`).
+  6. Otherwise (`group > 32`): returns `ExchangeMode::HalvesExchange` iff `self.exchange_storage && self.once_barrier(b)`, else `ExchangeMode::None`.
 - **`exchange_at(&self, b, kind) -> bool`**: `exchange_mode(b, kind) == ExchangeMode::HalvesExchange` (true only when lowering performs a 2-half LDS + group-barrier exchange; always `false` for `group <= 32` so lowering never forces an unnecessary exchange on one-host-wave groups).
 - **`wave_wide_at(&self, b, kind) -> bool`**: `exchange_mode(b, kind) != ExchangeMode::None` (true for both `OneHostWave` and `HalvesExchange`).
 
@@ -102,13 +104,14 @@ On a 32-lane host, a console wave64 runs as two 32-lane host halves unless the e
 |---|---|---|---|
 | **Whole-wave section** (`wave::sections`, `start < i < sec.end`) | `Shape::K(_)` | `GroupUniform` | Constant (`wave.rs:129`). |
 | | `Shape::Value(v)` | `use(v)` | Pass-through (`wave.rs:130`). |
-| | `Shape::Active(..)` / `Shape::ActiveF64(..)` | `PerLane` if `own_bits.totals.contains(&w) && !once_barrier[b]`; else `wave_exch(b, WaveReduction)` | Wave reduction (`wave.rs:134-136`, `lower.rs:3307-3358, 3410-3429`). |
+| | `Shape::Active(Op::AddH, ..)` | `PerLane` if `own_bits.totals.contains(&w) && !once_barrier[b]`; else `wave_exch(b, HalfSum)` | 16-bit float balanced-tree sum (`half_sum`, `lower.rs:3461-3511`); refuses `group % 64 != 0` (incl. 32 and 96). |
+| | Other `Shape::Active(..)` / `Shape::ActiveF64(..)` | `PerLane` if `own_bits.totals.contains(&w) && !once_barrier[b]`; else `wave_exch(b, WaveReduction)` | Wave reduction (`wave.rs:134-136`, `lower.rs:3307-3358, 3410-3429`). |
 | | `Shape::Masked(..)` / `Shape::Prefix(..)` / `None` | `PerLane` | Prefix varies per lane (`wave.rs:132, 138`). |
 | **Special operands** (any `Sop`, `Smem`, `Valu`, `Buffer`, `Image`, or `Flat` reading them as source/offset/rsrc/saddr) | Non-inline `Operand::Const` (`251..=254`: `vccz`, `execz`, `scc`, `lds_direct`) or explicit `Operand::Scalar` overlapping `EXEC`/`EXEC+1` (outside mask SOPs) | `PerLane` | `ir.rs:1872-1875`, `fields.rs:327`, `lower.rs:4640-4642`; prevents `ops_class` from skipping explicit `EXEC`/`execz` or accepting `scc`/`lds_direct` in `Buffer::soffset`, `Smem`, `Image`, or `Flat`. |
 | **SALU** (`Fields::Sop`, `ir.rs:1542-1575`) | `s_getpc_b64` | `GroupUniform` (lo & hi) | Fixed `(offset + 4, 0)` at this PC (`lower.rs:7378-7390`). **Never merged in GVN** (Section 3.4). |
 | | `s_getreg_b32` | `PerLane` | Hardware register (`opcodes.rs:100`); unknown = `PerLane`. |
 | | `s_setreg_*`, `s_version`, `s_swappc_b64`, `s_setpc_b64` | *(no dst or refused in `lower.rs:7368-7376`)* | Any write treated as `PerLane`. |
-| | Mask-producing SOP (writes `EXEC` or `st.masks.contains_key(&dst_lo)`) | Mask dst: `bool_class(st.masks[lo], b)`. `Scc`: `wave_exch(b, SccWaveTest)` | Covers `s_*_saveexec_*`, `s_*_wrexec_*`, `s_wqm_b*`, mask `s_and/or/xor/not/cselect/mov` (`structure.rs:1369-1590`, `lower.rs:5328-5356`). |
+| | Mask-producing SOP (writes `EXEC` or `st.masks.contains_key(&dst_lo)`) | Mask dst: `bool_class(st.masks[lo], b)`. `Scc`: `wave_exch(b, SccWaveTest)` if `st.scc_some.contains_key(&w)`, else `PerLane` | Covers `s_*_saveexec_*`, `s_*_wrexec_*`, `s_wqm_b*`, mask `s_and/or/xor/not/cselect/mov` (`structure.rs:1369-1590`, `lower.rs:5328-5356`). Non-`scc_some` writes (e.g. `s_add_u32 exec_hi`, `s_lshl_b64 exec`) keep `Scc` as `PerLane`. |
 | | Mask-as-data SOP (`reads_mask_as_data(st, inst)`, `lower.rs:2285-2308`) | `⊔ { wave_exch(def_block(lo), Ballot) for mask ops } ⊔ { use(x) for non-mask ops }` (never `< WaveUniform`) | Covers `s_bcnt1/0`, `s_ff1/0`, `s_flbit`, `s_bitcmp*`, etc. on masks (`lower.rs:4567-4625`). |
 | | `s_mov_b64` (non-mask) | Per-dword: `dst_lo ← use(src_lo)`, `dst_hi ← use(src_hi)` | Preserves precision on packed pairs (`lower.rs:7602-7613`). |
 | | All other plain SALU (`SOP1`/`SOP2`/`SOPC`/`SOPK`, incl. `s_addk`, `s_mulk`, `s_bitset*`, `s_cmov*`, `s_cselect*`, `s_addc`, `s_subb`, `s_cmp*`, `s_bitcmp*`) | `⊔ { use(x) \| (_, x) ∈ inst.reads }` | `ir.rs:1555-1567` already puts old `dst` and `Scc` in `inst.reads`. |
@@ -166,7 +169,7 @@ On a 32-lane host, a console wave64 runs as two 32-lane host halves unless the e
 2. **Branch divergence (`branch_div[d]`):**
    - For `LaneExit::Branch { when, taken, not_taken }`:
      - If `taken == not_taken`: `GroupUniform`.
-     - Else if `st.wide.contains(&d) && wave_wide_at(d, ExchangeKind::WideBranch)`: `bool_class(when, d).min(WaveUniform)` (all 64 lanes of a console wave vote via `wave_wide`, `lower.rs:5358-5399`; different console waves in `group > 64` can still disagree; clamping applies only when `wave_wide_at(d, WideBranch)` holds — i.e., `!local`, and either `one_host_wave()` or `exchange_storage && once_barrier(d)`).
+     - Else if `st.wide.contains(&d) && st.wave_any[d].is_some() && wave_wide_at(d, ExchangeKind::WideBranch)`: `bool_class(when, d).min(WaveUniform)` (all 64 lanes of a console wave vote via `wave_wide`, `lower.rs:5363-5404`; different console waves in `group > 64` can still disagree; clamping applies only when `st.wave_any[d].is_some()` and `wave_wide_at(d, WideBranch)` holds — i.e., `!local`, `group > 32`, `exchange_storage`, and `once_barrier(d)`).
      - Else: `bool_class(when, d)`.
    - Non-branch blocks have `branch_div[d] = GroupUniform`.
 3. **Branch region `R(d)`:**
@@ -426,8 +429,8 @@ Observed file touchpoints against `origin/dev/fps`:
 
 1. **Precision regressions on shaders that "accidentally" passed on `dev/fps`:** Removing the unsound `!all_lanes` shortcut (`lower.rs:10553-10559`) and `lds_meetings(..., &all)` fallback (`lower.rs:2663-2668`), and switching `exchange.2` from `all` to `once_barrier`, may catch real shaders that previously ran with latent barrier hangs or half-wave corruption.
    - *Mitigation:* Run the full byte-identity / form comparison against `origin/dev/fps` before merging Wave 3; inspect every single shader whose form changes and confirm whether it is a genuine bug upgrade or a missing pure transfer rule.
-2. **Heap-picked descriptors where `used_kind(src)` is `None` (`lower.rs:7951-7954`):** Dynamic `ResourceDescriptorHeap` loads have no `used_kind` entry. Treating `used_kind == None` as UAV on SMEM (`s_buffer_load`) would wrongly demote read-only CBV/SRV scalar loads to `PerLane`.
-   - *Mitigation:* For `Fields::Smem`, check `cache.glc || used_kind == Some(ResourceType::Uav)` (GFX10 scalar cache is read-only unless `glc`); reserve `used_kind.is_none() && writes_uavs` for vector `Buffer`/`Image` loads only.
+2. **Heap-picked descriptors where `used_kind(src)` is `None` (`lower.rs:7951-7954`):** Dynamic `ResourceDescriptorHeap` loads have no `used_kind` entry, and an unproved heap descriptor (or missing `ctx.native`/`ctx.res`) may alias a writable UAV even without `glc`.
+   - *Mitigation:* Align `Fields::Smem` with Section 2 (`ro_load(site)` / `smem_load_readonly`): require `ctx.native.is_some() && ctx.res.is_some() && !cache.glc && !touches_memory_uav(site)`; for `s_buffer_load_dword*`, require `used_kind_site(site)` to prove `ResourceType::Srv | ResourceType::Cbv` (unproved heap descriptors conservatively stay `PerLane`); for `s_load_dword*`, allow `CODE`, immutable root parameters (`Table | ResourceHeap | SamplerHeap | Constants | ImmediateSampler`), or `RootType::Descriptor` proven `Srv | Cbv`.
 3. **Stale analysis across `emit_forms` retries (`emit/mod.rs:534-761`):** Stripping early-outs/skips or widening branches mutates `p`, `st`, and `st.wide`. `Uniformity::analyze` must run fresh inside `Lower::new` (and `branches_around_of`) for every form, never cached across forms.
 4. **FP rounding-mode changes in GVN:** Two identical FP VALU instructions separated by `s_round_mode` / `s_denorm_mode` can differ by 1 ULP. Gate FP VALU GVN on the absence of mode-changing instructions (or include mode epoch in `VnKey`).
 5. **Retiring `by_hash::ALIKE` (`emit/by_hash/alike.rs`):** Cross-check the 3 listed hashes against `Uniformity` before deleting `alike.rs` to confirm identical wave32 forms and barrier counts (especially `Shape::Active` reductions and `buffer_load_format_x` on probe descriptors).
