@@ -51,7 +51,16 @@ pub(super) struct Vn(pub u32);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum VnKey {
     Leaf(Value),
+    /// Exact 32-bit constant materialized in a register (`s_mov_b32`, `s_movk_i32`,
+    /// `s_mov_b64` halves, modifier-free unguarded `v_mov_b32`).
     Const(u32),
+    /// Direct `Operand::Const(c)` passed to an op, kept distinct from `Literal` and register
+    /// `Const` because 64-bit integer, f16, and f64 ops decode inline constants differently.
+    InlineConst(u8),
+    /// Direct `Operand::Literal(x)` passed to an op.
+    Literal(u32),
+    /// Direct `Operand::Scalar { code: NULL, dwords }` passed to an op.
+    Null(u8),
     Op {
         name: &'static str,
         out_idx: u8,
@@ -161,7 +170,8 @@ pub(super) struct Uniformity {
 
 impl Uniformity {
     /// Analyzes `p` as structured by `st` for a thread group of `group` threads.
-    /// Returns `None` if any block has an indirect exit (`Exit::Indirect` / `LaneExit::Indirect`).
+    /// Returns `None` if any block has an indirect exit (`Exit::Indirect` / `LaneExit::Indirect`)
+    /// or if the CFG is irreducible.
     pub(super) fn analyze(
         p: &Program,
         st: &Structured,
@@ -207,6 +217,9 @@ impl Uniformity {
         let mut rpo_index = vec![usize::MAX; n];
         for (k, &b) in order.iter().enumerate() {
             rpo_index[b] = k;
+        }
+        if crate::ir::irreducible_edge(&p.blocks, &order, &rpo_index).is_some() {
+            return None;
         }
         let reached = |b: usize| b < n && rpo_index[b] != usize::MAX;
         let idom = crate::ir::idoms(&p.blocks, &order, &rpo_index);
@@ -363,6 +376,71 @@ impl Uniformity {
             .collect();
 
         // ---- 4. Controlling branches for phis (phi_ctrl) ----
+        // A phi at `b` is controlled by branch `d` iff distinct predecessors of `b` in
+        // `cand_idxs` are reachable from different successors of `d` along edges in
+        // `allowed ∪ {d}` without passing through `b` (do NOT skip when `b ∈ R(d)`, because
+        // a side exit such as `s_endpgm` prevents `b` from post-dominating `d`).
+        let controlled_preds = |d: usize,
+                                b: usize,
+                                preds: &[usize],
+                                cand_idxs: &[usize],
+                                allowed: &[bool]|
+         -> Option<Vec<usize>> {
+            let LaneExit::Branch {
+                taken, not_taken, ..
+            } = st.exits[d]
+            else {
+                return None;
+            };
+            if taken == not_taken {
+                return None;
+            }
+            let arm_preds = |start: usize| -> Vec<usize> {
+                if start == b {
+                    return cand_idxs
+                        .iter()
+                        .copied()
+                        .filter(|&k| preds[k] == d)
+                        .collect();
+                }
+                if start >= n || start == d || !allowed[start] {
+                    return Vec::new();
+                }
+                let mut vis = vec![false; n];
+                let mut stack = vec![start];
+                while let Some(x) = stack.pop() {
+                    if vis[x] {
+                        continue;
+                    }
+                    vis[x] = true;
+                    for &t in &succ[x] {
+                        if t < n && t != b && t != d && allowed[t] && !vis[t] {
+                            stack.push(t);
+                        }
+                    }
+                }
+                cand_idxs
+                    .iter()
+                    .copied()
+                    .filter(|&k| vis[preds[k]])
+                    .collect()
+            };
+            let r_t = arm_preds(taken);
+            if r_t.is_empty() {
+                return None;
+            }
+            let r_f = arm_preds(not_taken);
+            if r_f.is_empty() {
+                return None;
+            }
+            let idxs: Vec<usize> = cand_idxs
+                .iter()
+                .copied()
+                .filter(|k| r_t.contains(k) || r_f.contains(k))
+                .collect();
+            (idxs.len() > 1).then_some(idxs)
+        };
+
         let mut phi_ctrl: Vec<Vec<(usize, Vec<usize>)>> = vec![Vec::new(); n];
         for &b in &order {
             if p.blocks[b].phis.is_empty() {
@@ -383,47 +461,14 @@ impl Uniformity {
                             continue;
                         }
                         let Some(reg) = regions[d].as_ref() else { continue };
-                        if reg[b] {
-                            continue;
-                        }
-                        let idxs: Vec<usize> = entry_idxs
-                            .iter()
-                            .copied()
-                            .filter(|&k| preds[k] == d || reg[preds[k]])
-                            .collect();
-                        if idxs.len() > 1 {
+                        if let Some(idxs) = controlled_preds(d, b, preds, &entry_idxs, reg) {
                             phi_ctrl[b].push((d, idxs));
                         }
                     }
                 }
                 if latch_idxs.len() > 1 {
                     for &d in &lo.block_list {
-                        if !matches!(st.exits[d], LaneExit::Branch { .. }) {
-                            continue;
-                        }
-                        let mut from_d = vec![false; n];
-                        let mut stack: Vec<usize> = succ[d]
-                            .iter()
-                            .copied()
-                            .filter(|&t| t < n && t != b && lo.blocks[t])
-                            .collect();
-                        while let Some(x) = stack.pop() {
-                            if from_d[x] {
-                                continue;
-                            }
-                            from_d[x] = true;
-                            for &t in &succ[x] {
-                                if t < n && t != b && lo.blocks[t] {
-                                    stack.push(t);
-                                }
-                            }
-                        }
-                        let idxs: Vec<usize> = latch_idxs
-                            .iter()
-                            .copied()
-                            .filter(|&k| preds[k] == d || from_d[preds[k]])
-                            .collect();
-                        if idxs.len() > 1 {
+                        if let Some(idxs) = controlled_preds(d, b, preds, &latch_idxs, &lo.blocks) {
                             phi_ctrl[b].push((d, idxs));
                         }
                     }
@@ -433,15 +478,7 @@ impl Uniformity {
                 if reach_idxs.len() > 1 {
                     for &d in &order {
                         let Some(reg) = regions[d].as_ref() else { continue };
-                        if reg[b] {
-                            continue;
-                        }
-                        let idxs: Vec<usize> = reach_idxs
-                            .iter()
-                            .copied()
-                            .filter(|&k| preds[k] == d || reg[preds[k]])
-                            .collect();
-                        if idxs.len() > 1 {
+                        if let Some(idxs) = controlled_preds(d, b, preds, &reach_idxs, reg) {
                             phi_ctrl[b].push((d, idxs));
                         }
                     }
@@ -518,19 +555,31 @@ impl Uniformity {
         // ---- 6. Single-pass RPO hash-consed GVN (VnTable) + cond_vn ----
         let vn = build_vn_table(p, st, &order, &rpo_index, &loops, &header_loop, &sections, max_val);
         let cond_vn: Vec<Option<(Vn, bool)>> = (0..n)
-            .map(|b| match st.exits[b] {
-                LaneExit::Branch { when, .. } => match st.bools.node(when) {
-                    Some((Atom::Uniform(v), Bool::FALSE, Bool::TRUE)) => vn.of(v).map(|id| (id, false)),
-                    Some((Atom::Uniform(v), Bool::TRUE, Bool::FALSE)) => vn.of(v).map(|id| (id, true)),
-                    Some((Atom::Lane(v), Bool::FALSE, Bool::TRUE)) if vn.is_pure_cmp(v) => {
-                        vn.of(v).map(|id| (id, false))
-                    }
-                    Some((Atom::Lane(v), Bool::TRUE, Bool::FALSE)) if vn.is_pure_cmp(v) => {
-                        vn.of(v).map(|id| (id, true))
-                    }
+            .map(|b| {
+                // A widened branch (`st.wide`) evaluates waveAnyTrue/waveAllTrue over the
+                // active lanes reaching `b`, which differs across divergent arms even when
+                // the per-lane predicate has the same VN.
+                if st.wide.contains(&b) {
+                    return None;
+                }
+                match st.exits[b] {
+                    LaneExit::Branch { when, .. } => match st.bools.node(when) {
+                        Some((Atom::Uniform(v), Bool::FALSE, Bool::TRUE)) => {
+                            vn.of(v).map(|id| (id, false))
+                        }
+                        Some((Atom::Uniform(v), Bool::TRUE, Bool::FALSE)) => {
+                            vn.of(v).map(|id| (id, true))
+                        }
+                        Some((Atom::Lane(v), Bool::FALSE, Bool::TRUE)) if vn.is_pure_cmp(v) => {
+                            vn.of(v).map(|id| (id, false))
+                        }
+                        Some((Atom::Lane(v), Bool::TRUE, Bool::FALSE)) if vn.is_pure_cmp(v) => {
+                            vn.of(v).map(|id| (id, true))
+                        }
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
+                }
             })
             .collect();
 
@@ -587,7 +636,7 @@ impl Uniformity {
                     } => {
                         if taken == not_taken {
                             Class::GroupUniform
-                        } else if st.wide.contains(&d) {
+                        } else if !local && st.wide.contains(&d) {
                             u.bool_class_cached(when, d).min(Class::WaveUniform)
                         } else {
                             u.bool_class_cached(when, d)
@@ -1048,13 +1097,9 @@ fn seed_entry_inputs(p: &Program, ctx: &Context<'_>, val_class: &mut [Class]) {
                 } else {
                     Class::PerLane
                 }
-            } else if let Some(io) = ctx.io {
-                if code < io.initialized_sgprs.unwrap_or(0) && code < VCC {
-                    Class::GroupUniform
-                } else {
-                    Class::PerLane
-                }
             } else {
+                // Without `ComputeIo`, `io.initialized_sgprs` includes the per-wave scratch
+                // offset SGPR when rsrc2 bit 0 is set, so unmapped SGPRs stay PerLane.
                 Class::PerLane
             }
         } else {
@@ -1189,25 +1234,38 @@ impl<'a> TransferEnv<'a> {
         let native = self.ctx.native?;
         match src {
             Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                // Conservatively treat as UAV if any branch is a UAV.
+                // Conservatively treat as UAV if any arm is a UAV; any unknown arm makes
+                // the kind unknown so the caller's `None` UAV-write guard still applies.
+                let mut first_known: Option<&'a UsedResource> = None;
+                let mut any_unknown = false;
                 for a in args {
-                    if let Some(u) = self.used_kind_src(a)
-                        && u.kind == ResourceType::Uav
-                    {
-                        return Some(u);
+                    match self.used_kind_src(a) {
+                        Some(u) if u.kind == ResourceType::Uav => return Some(u),
+                        Some(u) => {
+                            if first_known.is_none() {
+                                first_known = Some(u);
+                            }
+                        }
+                        None => any_unknown = true,
                     }
                 }
-                self.used_kind_src(args.first()?)
+                if any_unknown { None } else { first_known }
             }
             Source::LanePhi { args, .. } => {
+                let mut first_known: Option<&'a UsedResource> = None;
+                let mut any_unknown = false;
                 for a in args.iter().flatten() {
-                    if let Some(u) = self.used_kind_src(a)
-                        && u.kind == ResourceType::Uav
-                    {
-                        return Some(u);
+                    match self.used_kind_src(a) {
+                        Some(u) if u.kind == ResourceType::Uav => return Some(u),
+                        Some(u) => {
+                            if first_known.is_none() {
+                                first_known = Some(u);
+                            }
+                        }
+                        None => any_unknown = true,
                     }
                 }
-                args.iter().flatten().find_map(|a| self.used_kind_src(a))
+                if any_unknown { None } else { first_known }
             }
             Source::Built { address, .. } => {
                 let rp = native.layout.get(address.param)?;
@@ -1221,6 +1279,15 @@ impl<'a> TransferEnv<'a> {
                 let rp = native.layout.get(a.param)?;
                 if rp.root != RootType::Table {
                     return None;
+                }
+                if a.dynamic.is_some()
+                    && let Some(uav) = native.used.iter().find(|u| {
+                        u.root == RootType::Table
+                            && u.user_data == rp.user_data
+                            && u.kind == ResourceType::Uav
+                    })
+                {
+                    return Some(uav);
                 }
                 let dword = (a.offset / 4) + u32::from(*first);
                 native
@@ -1255,6 +1322,20 @@ impl<'a> TransferEnv<'a> {
 
     fn is_uav_or_glc(&self, site: Site, glc: bool, vector_mem: bool) -> bool {
         if glc {
+            return true;
+        }
+        if self
+            .scalar_addr
+            .get(&site)
+            .is_some_and(|a| a.param == MEMORY)
+        {
+            return true;
+        }
+        if self.desc_map.get(&site).is_some_and(|src| {
+            src.leaves()
+                .iter()
+                .any(|leaf| matches!(leaf, Source::Built { address, .. } if address.param == MEMORY))
+        }) {
             return true;
         }
         match self.used_kind_site(site).map(|u| u.kind) {
@@ -1548,7 +1629,7 @@ fn eval_inst(
                 .collect(),
             _ if name.starts_with("s_scratch_load_") => all_per_lane(),
             _ if name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword") => {
-                if env.is_uav_or_glc((b, i), cache.glc, false) {
+                if env.ctx.res.is_none() || env.is_uav_or_glc((b, i), cache.glc, false) {
                     return all_per_lane();
                 }
                 let mut c = Class::GroupUniform;
@@ -2096,23 +2177,10 @@ fn compute_loop_uniform(
                     }
                 }
             };
-            if new_s != stay[b] {
-                // Enforce strict progress if rank somehow didn't increase on a pathological cycle.
-                let next = if new_s.rank() < stay[b].rank()
-                    || (new_s.rank() == stay[b].rank() && stay[b] != Stay::Unset)
-                {
-                    if branch_div[b] <= scope {
-                        Stay::UniformOnly
-                    } else {
-                        Stay::Mixed
-                    }
-                } else {
-                    new_s
-                };
-                if next != stay[b] {
-                    stay[b] = next;
-                    changed = true;
-                }
+            let next = advance_stay(stay[b], new_s, branch_div[b] <= scope);
+            if next != stay[b] {
+                stay[b] = next;
+                changed = true;
             }
         }
         if !changed {
@@ -2158,6 +2226,26 @@ fn compute_loop_uniform(
         }
     }
     (false, causes)
+}
+
+/// Advances `cur` toward `new_s` while guaranteeing strict rank progress and never
+/// downgrading `Stay::Mixed`.
+fn advance_stay(cur: Stay, new_s: Stay, uniform_branch: bool) -> Stay {
+    if cur == Stay::Mixed || new_s == cur {
+        return cur;
+    }
+    if new_s == Stay::Mixed {
+        return Stay::Mixed;
+    }
+    if new_s.rank() < cur.rank() || (new_s.rank() == cur.rank() && cur != Stay::Unset) {
+        if uniform_branch && cur != Stay::UniformOnly {
+            Stay::UniformOnly
+        } else {
+            Stay::Mixed
+        }
+    } else {
+        new_s
+    }
 }
 
 // ---- Single-pass RPO hash-consed GVN (Section 3.4) ----
@@ -2483,10 +2571,18 @@ fn build_vn_table(
                             args.swap(1, 3);
                         }
                     }
-                    for (out_idx, &(_, w)) in inst.writes.iter().enumerate() {
+                    let mut s_idx: u8 = 0;
+                    for &(r, w) in &inst.writes {
+                        let out_idx = if r == Reg::Scc {
+                            255
+                        } else {
+                            let idx = s_idx;
+                            s_idx = s_idx.saturating_add(1);
+                            idx
+                        };
                         let id = vn.intern(VnKey::Op {
                             name,
-                            out_idx: out_idx as u8,
+                            out_idx,
                             imm: *imm,
                             mods: 0,
                             fp_epoch: 0,
@@ -2584,17 +2680,32 @@ fn build_vn_table(
                         args.swap(0, 1);
                     }
                     let fp_epoch = if is_pure_int_valu(name) { 0 } else { cur_epoch };
-                    for (out_idx, &(_, w)) in inst.writes.iter().enumerate() {
+                    let mut v_idx: u8 = 0;
+                    let mut s_idx: u8 = 0;
+                    for &(r, w) in &inst.writes {
+                        let (out_idx, is_first_cmp_word) = match r {
+                            Reg::V(_) => {
+                                let idx = v_idx;
+                                v_idx = v_idx.saturating_add(1);
+                                (idx, false)
+                            }
+                            _ => {
+                                let idx = s_idx;
+                                s_idx = s_idx.saturating_add(1);
+                                (128u8.saturating_add(idx), is_cmp && idx == 0)
+                            }
+                        };
                         let id = vn.intern(VnKey::Op {
                             name,
-                            out_idx: out_idx as u8,
+                            out_idx,
                             imm: None,
                             mods,
                             fp_epoch,
                             args: args.clone(),
                         });
                         vn.set(w, id);
-                        if is_cmp && out_idx == 0 && let Some(slot) = vn.pure_cmp.get_mut(w.0 as usize)
+                        if is_first_cmp_word
+                            && let Some(slot) = vn.pure_cmp.get_mut(w.0 as usize)
                         {
                             *slot = true;
                         }
@@ -2680,17 +2791,17 @@ fn push_operand_vns(
     out: &mut Vec<Vn>,
 ) -> bool {
     match *op {
-        Operand::Scalar { code: NULL, .. } => {
-            out.push(vn.intern(VnKey::Const(0)));
+        Operand::Scalar { code: NULL, dwords } => {
+            out.push(vn.intern(VnKey::Null(dwords)));
             true
         }
         Operand::Literal(x) => {
-            out.push(vn.intern(VnKey::Const(x)));
+            out.push(vn.intern(VnKey::Literal(x)));
             true
         }
         Operand::Const(c) => match crate::resource::inline(c) {
-            Some(bits) => {
-                out.push(vn.intern(VnKey::Const(bits)));
+            Some(_) => {
+                out.push(vn.intern(VnKey::InlineConst(c)));
                 true
             }
             None => false, // Const(251..=254) never folded
@@ -2801,6 +2912,11 @@ mod tests {
             );
         }
 
+        fn sop2_lit(&mut self, op: u32, sdst: u8, ssrc0: u8, lit: u32) {
+            self.sop2(op, sdst, ssrc0, 0xFF);
+            self.push32(lit);
+        }
+
         // SOPC: 101111110 | op[22:16] | ssrc1[15:8] | ssrc0[7:0]
         fn sopc(&mut self, op: u32, ssrc0: u8, ssrc1: u8) {
             self.push32((0x17E_u32 << 23) | (op << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0));
@@ -2842,6 +2958,10 @@ mod tests {
             self.sop2(0x00F, sdst, ssrc0, ssrc1);
         }
 
+        fn s_and_b64_lit(&mut self, sdst: u8, ssrc0: u8, lit: u32) {
+            self.sop2_lit(0x00F, sdst, ssrc0, lit);
+        }
+
         fn s_bcnt1_i32_b64(&mut self, sdst: u8, ssrc0: u8) {
             self.sop1(0x010, sdst, ssrc0);
         }
@@ -2864,6 +2984,14 @@ mod tests {
 
         fn s_cmp_lt_u32(&mut self, ssrc0: u8, ssrc1: u8) {
             self.sopc(0x00A, ssrc0, ssrc1);
+        }
+
+        fn s_cmp_eq_u64(&mut self, ssrc0: u8, ssrc1: u8) {
+            self.sopc(0x012, ssrc0, ssrc1);
+        }
+
+        fn s_cmp_eq_u64_lit(&mut self, ssrc0: u8, lit: u32) {
+            self.sopc_lit(0x012, ssrc0, lit);
         }
 
         fn s_endpgm(&mut self) {
@@ -2903,6 +3031,10 @@ mod tests {
                 | u32::from(sbase >> 1);
             let w1 = (u32::from(NULL) << 25) | (offset & 0x001F_FFFF);
             self.push64(w0, w1);
+        }
+
+        fn s_load_dword(&mut self, sdata: u8, sbase: u8, offset: u32) {
+            self.smem(0x000, sdata, sbase, offset, false);
         }
 
         fn s_load_dwordx4(&mut self, sdata: u8, sbase: u8, offset: u32) {
@@ -3035,6 +3167,10 @@ mod tests {
             self.vopc(0x0C1, src0, vsrc1);
         }
 
+        fn v_cmp_eq_u32_vcc(&mut self, src0: u16, vsrc1: u8) {
+            self.vopc(0x0C2, src0, vsrc1);
+        }
+
         fn v_cmp_ne_u32_vcc(&mut self, src0: u16, vsrc1: u8) {
             self.vopc(0x0C5, src0, vsrc1);
         }
@@ -3077,6 +3213,11 @@ mod tests {
             self.vop3p(0x00F, vdst, src0, src1, 0);
         }
 
+        fn v_pk_add_f16_lit(&mut self, vdst: u8, src0: u16, lit: u32) {
+            self.vop3p(0x00F, vdst, src0, 0xFF, 0);
+            self.push32(lit);
+        }
+
         fn v_fma_mixlo_f16(&mut self, vdst: u8, src0: u16, src1: u16, src2: u16) {
             self.vop3p(0x021, vdst, src0, src1, src2);
         }
@@ -3117,6 +3258,10 @@ mod tests {
             self.mubuf(0x024, vdata, 0, srsrc, 128, false);
         }
 
+        fn buffer_store_dword(&mut self, vdata: u8, srsrc: u8) {
+            self.mubuf(0x01C, vdata, 0, srsrc, 128, false);
+        }
+
         // MIMG image_load (op 0x000), dim=1 (2D), dmask=1
         fn image_load(&mut self, vdata: u8, vaddr: u8, srsrc: u8, d16: bool) {
             let w0 = (0x3C_u32 << 26) | (0x1 << 8) | (1 << 3);
@@ -3130,6 +3275,7 @@ mod tests {
 
     const K0: u16 = 128; // inline 0
     const K1: u16 = 129; // inline 1
+    const K2: u16 = 130; // inline 2
     const K4: u16 = 132; // inline 4
     const K7: u16 = 135; // inline 7
     const K8: u16 = 136; // inline 8
@@ -3635,6 +3781,7 @@ mod tests {
             a.v_mov_b32(4, K0); // GroupUniform
             a.v_mov_b32(5, 256); // v5 = v0 (PerLane)
             a.v_mov_b32(6, K42); // GroupUniform source
+            a.v_mov_b32(7, K42); // GroupUniform (prevents uninit v7 from tainting v[6..8])
             a.s_mov_b32(M0, K0 as u8); // uniform M0 = 0
             let op = match case {
                 0 => {
@@ -3660,6 +3807,14 @@ mod tests {
             let u = analyze_built(&b);
             let (blk, idx) = find_inst(&b.p, op);
             assert!(keeps_dst(&b.p.blocks[blk].insts[idx]), "{op} must set keeps_dst");
+            if case < 3 {
+                let v4_after = b.p.blocks[blk].insts[idx].write(Reg::V(4)).unwrap();
+                assert_eq!(
+                    u.use_class(v4_after, blk),
+                    Class::GroupUniform,
+                    "{op} must keep uniform v4 GroupUniform (non-vacuous test)"
+                );
+            }
             let v5_after = b.p.blocks[blk].insts[idx].write(Reg::V(5)).unwrap();
             assert_eq!(u.use_class(v5_after, blk), Class::PerLane, "{op} must keep old PerLane v5");
         }
@@ -4698,5 +4853,513 @@ mod tests {
             assert_eq!(got_w32, *exp_w32, "{name} w32 DXIL digest diverged from dev/fps 824db8a");
             assert_eq!(got_w64, *exp_w64, "{name} w64 DXIL digest diverged from dev/fps 824db8a");
         }
+    }
+
+    // ---- Round-1 Review Breaker Tests ----
+
+    #[test]
+    fn review_break_1_phi_ctrl_skips_branch_when_join_in_region() {
+        let mut a = Asm::new();
+        // B0: divergent branch on v0 & 1 -> arm1 | arm2
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        // arm1: side-exit s_endpgm on v0 & 2, else v3 = 1 -> join
+        a.v_and_b32(2, K2, 0);
+        a.v_cmp_ne_u32_vcc(K0, 2);
+        a.s_cbranch_vccnz("early_end");
+        a.v_mov_b32(3, K1);
+        a.s_branch("join");
+        a.label("early_end");
+        a.s_endpgm();
+        // arm2: v3 = 7 -> join
+        a.label("arm2");
+        a.v_mov_b32(3, K7);
+        // join: v_readfirstlane_b32 s4, v3
+        a.label("join");
+        a.v_readfirstlane_b32(4, 3);
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let u = analyze_built(&b);
+        let (join_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+        let v3 = b.p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+        assert_eq!(
+            u.use_class(v3, join_b),
+            Class::PerLane,
+            "v3 joined from distinct arms of divergent B0 must be PerLane even when join is in R(B0)"
+        );
+    }
+
+    #[test]
+    fn review_break_1b_phi_ctrl_loop_header_entry_when_header_in_region() {
+        let mut a = Asm::new();
+        // B0: divergent branch on v0 & 1 -> arm1 | arm2
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        // arm1: side-exit s_endpgm on v0 & 2, else v3 = 1 -> H
+        a.v_and_b32(2, K2, 0);
+        a.v_cmp_ne_u32_vcc(K0, 2);
+        a.s_cbranch_vccnz("early_end");
+        a.v_mov_b32(3, K1);
+        a.s_branch("H");
+        a.label("early_end");
+        a.s_endpgm();
+        // arm2: v3 = 7 -> H
+        a.label("arm2");
+        a.v_mov_b32(3, K7);
+        // Loop header H: counter s5 = 0..4, reads v3
+        a.label("H");
+        a.v_readfirstlane_b32(4, 3);
+        a.s_add_u32(5, 5, K1 as u8);
+        a.s_cmp_lt_u32(5, K4 as u8);
+        a.s_cbranch_scc1("H");
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let u = analyze_built(&b);
+        let (h, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+        let v3 = b.p.blocks[h].insts[rfl_i].read(Reg::V(3)).unwrap();
+        assert_eq!(
+            u.use_class(v3, h),
+            Class::PerLane,
+            "loop-header entry phi for v3 must be PerLane even when H is in R(B0)"
+        );
+    }
+
+    #[test]
+    fn review_break_2a_gvn_collides_64bit_const_neg1_and_literal_u32max_in_loop() {
+        let mut a = Asm::new();
+        a.s_mov_b32(3, K0 as u8); // preheader
+        a.label("H");
+        a.v_readfirstlane_b32(6, 0);
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        // arm 1: s_cmp_eq_u64 s[0:1], -1 (sign-extended to u64::MAX)
+        a.s_cmp_eq_u64(0, K_NEG1);
+        a.s_cbranch_scc1("H");
+        a.s_branch("exit");
+        // arm 2: s_cmp_eq_u64 s[0:1], 0xFFFF_FFFF (zero-extended to 0x0000_0000_FFFF_FFFF)
+        a.label("arm2");
+        a.s_cmp_eq_u64_lit(0, 0xFFFF_FFFF);
+        a.s_cbranch_scc1("H");
+        a.label("exit");
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let u = analyze_built(&b);
+        let (h, _) = find_inst(&b.p, "v_readfirstlane_b32");
+        assert!(
+            !u.once_wave(h),
+            "s_cmp_eq_u64 with Const(-1) and Literal(0xFFFF_FFFF) must not merge in GVN"
+        );
+    }
+
+    #[test]
+    fn review_break_2b_gvn_collides_64bit_and_const_neg1_and_literal_u32max() {
+        let mut a = Asm::new();
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        // arm 1: s_and_b64 s[4:5], s[0:1], -1 -> s5 = s1 & 0xFFFF_FFFF = s1
+        a.s_and_b64(4, 0, K_NEG1);
+        a.s_branch("join");
+        // arm 2: s_and_b64 s[4:5], s[0:1], 0xFFFF_FFFF -> s5 = s1 & 0 = 0
+        a.label("arm2");
+        a.s_and_b64_lit(4, 0, 0xFFFF_FFFF);
+        a.label("join");
+        a.s_add_u32(6, 5, K1 as u8);
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let u = analyze_built(&b);
+        let (join_b, add_i) = find_inst(&b.p, "s_add_u32");
+        let s5 = b.p.blocks[join_b].insts[add_i].read(Reg::S(5)).unwrap();
+        assert_eq!(
+            u.use_class(s5, join_b),
+            Class::PerLane,
+            "s5 from s_and_b64(-1) vs s_and_b64(0xFFFF_FFFF) must be PerLane"
+        );
+    }
+
+    #[test]
+    fn review_break_2c_gvn_collides_f16_inline_const_and_literal() {
+        let mut a = Asm::new();
+        a.v_mov_b32(4, K0);
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        // arm 1: v_pk_add_f16 v3, v4, 1.0 (Const(242) -> 0x3C00 f16)
+        a.v_pk_add_f16(3, 256 + 4, K_F1);
+        a.s_branch("join");
+        // arm 2: v_pk_add_f16 v3, v4, Literal(0x3F80_0000) (low 16 bits = 0x0000 f16!)
+        a.label("arm2");
+        a.v_pk_add_f16_lit(3, 256 + 4, 1.0f32.to_bits());
+        a.label("join");
+        a.v_readfirstlane_b32(5, 3);
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let u = analyze_built(&b);
+        let (join_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+        let v3 = b.p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+        assert_eq!(
+            u.use_class(v3, join_b),
+            Class::PerLane,
+            "v_pk_add_f16 with inline f16 Const(242) vs Literal(0x3F80_0000) must not merge"
+        );
+    }
+
+    #[test]
+    fn review_break_3a_wide_branch_in_local_mode_is_per_lane() {
+        let mut a = Asm::new();
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        a.v_mov_b32(3, K1);
+        a.s_branch("join");
+        a.label("arm2");
+        a.v_mov_b32(3, K7);
+        a.label("join");
+        a.v_readfirstlane_b32(4, 3);
+        a.s_endpgm();
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: a.finish(),
+        };
+        let p = crate::spill::build(&native).expect("ir build");
+        let wide: HashSet<usize> = [0usize].into_iter().collect();
+        let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+        assert!(st.wide.contains(&0));
+        let io = crate::io::raise(&p, &native).expect("io raise");
+        let res =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let ctx = Context {
+            io: Some(&io),
+            threads: Some([64, 1, 1]),
+            native: Some(&native),
+            res: Some(&res),
+            own_bits: None,
+            local: true,
+        };
+        let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+        let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+        let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+        assert_eq!(
+            u.use_class(v3, join_b),
+            Class::PerLane,
+            "st.wide branch in local=true mode does not exchange halves and must be PerLane"
+        );
+        let movs = find_all_insts(&p, "v_mov_b32");
+        assert!(
+            !u.once_wave(movs[0].0),
+            "arm inside st.wide branch must not be once_wave when local=true"
+        );
+    }
+
+    #[test]
+    fn review_break_3b_wide_per_lane_tail_duplicated_latch_falsely_merges_in_stay() {
+        let mut a = Asm::new();
+        a.s_mov_b32(3, K0 as u8); // preheader
+        a.label("H");
+        a.v_readfirstlane_b32(6, 0);
+        // Divergent split: even lanes -> arm1, odd lanes -> arm2
+        a.v_and_b32(1, K1, 0);
+        a.v_cmp_ne_u32_vcc(K0, 1);
+        a.s_cbranch_vccnz("arm2");
+        // arm1 (even lanes): widened per-lane latch on (v0 == 0) -> true for lane 0
+        a.v_cmp_eq_u32_vcc(K0, 0);
+        a.s_cbranch_vccnz("H");
+        a.s_branch("exit");
+        // arm2 (odd lanes): identical widened per-lane latch on (v0 == 0) -> false for all odd lanes
+        a.label("arm2");
+        a.v_cmp_eq_u32_vcc(K0, 0);
+        a.s_cbranch_vccnz("H");
+        a.label("exit");
+        a.s_endpgm();
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: a.finish(),
+        };
+        let p = crate::spill::build(&native).expect("ir build");
+        let cmps = find_all_insts(&p, "v_cmp_eq_u32");
+        assert_eq!(cmps.len(), 2);
+        let wide: HashSet<usize> = [cmps[0].0, cmps[1].0].into_iter().collect();
+        let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+        let io = crate::io::raise(&p, &native).expect("io raise");
+        let res =
+            crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let ctx = Context {
+            io: Some(&io),
+            threads: Some([64, 1, 1]),
+            native: Some(&native),
+            res: Some(&res),
+            own_bits: None,
+            local: false,
+        };
+        let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+        let (h, _) = find_inst(&p, "v_readfirstlane_b32");
+        assert!(
+            !u.once_wave(h),
+            "tail-duplicated widened per-lane latches evaluate waveAnyTrue on disjoint active sets and must not merge in Stay"
+        );
+    }
+
+    #[test]
+    fn review_break_4a_smem_load_from_writable_memory_classified_group_uniform() {
+        let mut a = Asm::new();
+        // s[0:1] are user-data SGPRs (not in root layout -> resource::track marks address MEMORY)
+        a.s_load_dword(4, 0, 0);
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let (blk, idx) = find_inst(&b.p, "s_load_dword");
+        assert!(
+            b.res
+                .scalar
+                .iter()
+                .any(|&(site, addr)| site == (blk, idx) && addr.param == MEMORY),
+            "test setup must record s_load_dword with param == MEMORY"
+        );
+        let u = analyze_built(&b);
+        let s4 = b.p.blocks[blk].insts[idx].write(Reg::S(4)).unwrap();
+        assert_eq!(
+            u.use_class(s4, blk),
+            Class::PerLane,
+            "s_load_dword from writable MEMORY UAV must be PerLane"
+        );
+    }
+
+    #[test]
+    fn review_break_4b_phi_descriptor_mixing_srv_and_unknown_bypasses_uav_guard() {
+        let mut a = Asm::new();
+        a.s_mov_b32_lit(1, 0);
+        a.s_mov_b32_lit(3, 0);
+        a.s_mov_b32_lit(5, 0);
+        // Write to UAV so has_uav_writes == true
+        a.s_load_dwordx4(12, 4, 0); // UAV descriptor in s[12:15]
+        a.v_mov_b32(1, K0);
+        a.buffer_store_dword(1, 12);
+        // Uniform branch choosing between SRV table descriptor (arm 1) and ResourceHeap descriptor (arm 2, unknown kind)
+        a.s_cmp_eq_u32(6, K0 as u8);
+        a.s_cbranch_scc0("heap_arm");
+        a.s_load_dwordx4(8, 0, 0); // SRV table
+        a.s_branch("join");
+        a.label("heap_arm");
+        a.s_load_dwordx4(8, 2, 0); // ResourceHeap (used_kind == None)
+        a.label("join");
+        a.buffer_load_dword(2, 8, false);
+        a.s_endpgm();
+
+        let layout = vec![
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 2,
+            },
+        ];
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 2,
+            },
+        ];
+        let b = build_cs([64, 1, 1], 7 << 1, 16, layout, used, a.finish());
+        let (blk, idx) = find_inst(&b.p, "buffer_load_dword");
+        assert!(
+            b.res
+                .descriptors
+                .iter()
+                .any(|d| d.site == (blk, idx) && matches!(d.source, Source::Phi { .. })),
+            "test setup must produce a Source::Phi descriptor at buffer_load_dword"
+        );
+        let u = analyze_built(&b);
+        let v2 = b.p.blocks[blk].insts[idx].write(Reg::V(2)).unwrap();
+        assert_eq!(
+            u.use_class(v2, blk),
+            Class::PerLane,
+            "Source::Phi mixing SRV and unknown arm must be PerLane when has_uav_writes is true"
+        );
+    }
+
+    #[test]
+    fn review_break_5_scratch_sgpr_seeded_group_uniform_when_native_none() {
+        let mut a = Asm::new();
+        // user_sgprs = 2 (s0, s1), rsrc2 bit 0 = 1 -> s2 is per-wave scratch offset SGPR
+        a.s_add_u32(4, 2, K1 as u8);
+        a.s_endpgm();
+
+        let rsrc2 = (2 << 1) | 1; // scratch enabled: initialized_sgprs() == 3
+        let b = build_cs([64, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
+        assert_eq!(b.io.initialized_sgprs, Some(3));
+        let ctx = Context {
+            io: Some(&b.io),
+            threads: Some([64, 1, 1]),
+            native: None,
+            res: Some(&b.res),
+            own_bits: None,
+            local: false,
+        };
+        let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx).expect("analyze");
+        let (blk, idx) = find_inst(&b.p, "s_add_u32");
+        let s2 = b.p.blocks[blk].insts[idx].read(Reg::S(2)).unwrap();
+        let s4 = b.p.blocks[blk].insts[idx].write(Reg::S(4)).unwrap();
+        assert_eq!(
+            u.use_class(s2, blk),
+            Class::PerLane,
+            "scratch wave-offset SGPR must be PerLane when ctx.native is None"
+        );
+        assert_eq!(u.use_class(s4, blk), Class::PerLane);
+    }
+
+    #[test]
+    fn review_break_6_movrel_and_swaprel_all_uniform_stays_group_uniform() {
+        for case in 0..4 {
+            let mut a = Asm::new();
+            a.v_mov_b32(4, K0);
+            a.v_mov_b32(5, K1);
+            a.v_mov_b32(6, K42);
+            a.v_mov_b32(7, K7);
+            a.s_mov_b32(M0, K0 as u8);
+            let op = match case {
+                0 => {
+                    a.v_movreld_b32(4, K42);
+                    "v_movreld_b32"
+                }
+                1 => {
+                    a.v_movrelsd_b32(4, 6);
+                    "v_movrelsd_b32"
+                }
+                2 => {
+                    a.v_movrelsd_2_b32(4, 6);
+                    "v_movrelsd_2_b32"
+                }
+                _ => {
+                    a.v_swaprel_b32(4, 6);
+                    "v_swaprel_b32"
+                }
+            };
+            a.s_endpgm();
+            let b = build_cs([64, 1, 1], 2 << 1, 8, Vec::new(), Vec::new(), a.finish());
+            let u = analyze_built(&b);
+            let (blk, idx) = find_inst(&b.p, op);
+            for vr in 4u8..8 {
+                let v_after = b.p.blocks[blk].insts[idx].write(Reg::V(vr)).unwrap();
+                assert_eq!(
+                    u.use_class(v_after, blk),
+                    Class::GroupUniform,
+                    "{op} with all-uniform v4..v7 and uniform M0 must stay GroupUniform for v{vr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn review_break_7a_irreducible_cfg_returns_none() {
+        // Start from a 4-block structured program and rewire B1 <-> B2 into a 2-entry irreducible loop.
+        let mut a = Asm::new();
+        a.s_cmp_eq_u32(0, K0 as u8);
+        a.s_cbranch_scc0("b2");
+        a.label("b1");
+        a.s_branch("b3");
+        a.label("b2");
+        a.s_branch("b3");
+        a.label("b3");
+        a.s_endpgm();
+
+        let mut b = build_simple_cs([64, 1, 1], 2, a.finish());
+        assert_eq!(b.p.blocks.len(), 4);
+        b.p.blocks[1].exit = Exit::Branch {
+            taken: 2,
+            not_taken: 3,
+        };
+        b.p.blocks[2].exit = Exit::Branch {
+            taken: 1,
+            not_taken: 3,
+        };
+        b.p.blocks[1].preds = vec![0, 2];
+        b.p.blocks[2].preds = vec![0, 1];
+        b.st.exits[1] = LaneExit::Branch {
+            when: Bool::TRUE,
+            taken: 2,
+            not_taken: 3,
+        };
+        b.st.exits[2] = LaneExit::Branch {
+            when: Bool::TRUE,
+            taken: 1,
+            not_taken: 3,
+        };
+        let ctx = Context::default();
+        assert!(
+            Uniformity::analyze(&b.p, &b.st, 64, &ctx).is_none(),
+            "irreducible CFG must return None from Uniformity::analyze"
+        );
+    }
+
+    #[test]
+    fn review_break_7b_stay_never_downgrades_mixed() {
+        assert_eq!(advance_stay(Stay::Mixed, Stay::UniformOnly, true), Stay::Mixed);
+        assert_eq!(advance_stay(Stay::Mixed, Stay::Always, true), Stay::Mixed);
+        assert_eq!(advance_stay(Stay::Mixed, Stay::Never, false), Stay::Mixed);
+        assert_eq!(
+            advance_stay(Stay::UniformOnly, Stay::Always, true),
+            Stay::Mixed,
+            "rank fallback from UniformOnly must advance to Mixed"
+        );
     }
 }
