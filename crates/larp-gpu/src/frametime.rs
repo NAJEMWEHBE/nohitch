@@ -1819,6 +1819,31 @@ pub fn log_exit_summary() {
 }
 
 #[cfg(test)]
+static TEST_ENABLED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct TestEnabledGuard {
+    prev: u8,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestEnabledGuard {
+    fn drop(&mut self) {
+        ENABLED.store(self.prev, Release);
+    }
+}
+
+/// Serializes tests that toggle `ENABLED` across `larp-gpu` modules and
+/// restores the previous state on drop.
+#[cfg(test)]
+pub(crate) fn force_enabled_for_test(on: bool) -> TestEnabledGuard {
+    let lock = TEST_ENABLED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = ENABLED.swap(if on { 2 } else { 1 }, AcqRel);
+    TestEnabledGuard { prev, _lock: lock }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1830,16 +1855,12 @@ mod tests {
 
     /// Temporarily forces `ENABLED` to a specific state (`1` = off, `2` = on)
     /// and restores the previous state on drop.
-    struct ForceEnabled(u8);
+    struct ForceEnabled {
+        _guard: TestEnabledGuard,
+    }
     impl ForceEnabled {
         fn set(on: bool) -> Self {
-            let prev = ENABLED.swap(if on { 2 } else { 1 }, AcqRel);
-            Self(prev)
-        }
-    }
-    impl Drop for ForceEnabled {
-        fn drop(&mut self) {
-            ENABLED.store(self.0, Release);
+            Self { _guard: force_enabled_for_test(on) }
         }
     }
 

@@ -498,6 +498,29 @@ pub fn mapped_pages_from(pages: MappedPages) {
     let _ = MAPPED_PAGES.set(pages);
 }
 
+/// Callback registered by `larp_hle::modules::xmem` to query whether `addr`
+/// lies inside a live fixed-base (`!constrained`) `XMemVirtualAlloc`
+/// reservation, returning its `(base, size)` if so.
+pub type FixedBaseReservationLookup = fn(addr: usize) -> Option<(usize, usize)>;
+
+/// [`FixedBaseReservationLookup`], once `larp_hle` gives it
+/// ([`fixed_base_reservation_from`]).
+static FIXED_BASE_LOOKUP: std::sync::OnceLock<FixedBaseReservationLookup> = std::sync::OnceLock::new();
+
+/// `larp_hle` gives the way to ask whether an address lies inside a live
+/// fixed-base (`!constrained`) reservation (which has no `MEM_WRITE_WATCH`).
+pub fn fixed_base_reservation_from(lookup: FixedBaseReservationLookup) {
+    let _ = FIXED_BASE_LOOKUP.set(lookup);
+}
+
+/// Queries `xmem` for a live fixed-base reservation containing `addr`.
+/// Returns `None` if `larp_hle` has not registered the lookup callback,
+/// `Some(None)` if `addr` is not in a fixed-base reservation, or
+/// `Some(Some((base, size)))` if it is.
+pub(crate) fn fixed_base_reservation_at(addr: usize) -> Option<Option<(usize, usize)>> {
+    FIXED_BASE_LOOKUP.get().map(|lookup| lookup(addr))
+}
+
 /// Logs what the alias pool's reservation holds on the card and in
 /// physical pages: the host copies of buffers in it (`crate::shadow`), of
 /// textures in it (`textures`: each one's title memory, start and end, and

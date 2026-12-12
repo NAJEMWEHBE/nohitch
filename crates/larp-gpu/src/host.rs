@@ -14432,6 +14432,15 @@ impl Meter {
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        // Unwatched whole copies and heap-pass asks over the same `frames` window
+        // when `LARP_FRAME_TIMELINE=1`.
+        let heap_timeline = if crate::frametime::enabled() {
+            let unwatched_whole = crate::shadow::UNWATCHED_WHOLE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            let heap_unwatched_asked = crate::draw::HEAP_UNWATCHED_ASKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            Some((unwatched_whole, heap_unwatched_asked))
+        } else {
+            None
+        };
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -14554,6 +14563,20 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::frametime::report_5s();
+            if let Some((unwatched_whole, heap_unwatched_asked)) = heap_timeline {
+                tracing::info!(
+                    "{}",
+                    format_heap_timeline_line(
+                        frames,
+                        picked,
+                        picked_ms,
+                        picked_views,
+                        picked_copies,
+                        unwatched_whole,
+                        heap_unwatched_asked,
+                    )
+                );
+            }
             crate::cardzones::report();
             crate::sampler::log_comparison_samplers_if_changed();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -15958,6 +15981,42 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+}
+
+/// Formats the `LARP_FRAME_TIMELINE=1` info line summarizing the heap-buffer
+/// pass and submit-time unwatched whole copies. Safe against `frames <= 0.0`
+/// (produces zeros rather than NaN/Inf).
+fn format_heap_timeline_line(
+    frames: f64,
+    picked: f64,
+    picked_ms: f64,
+    picked_views: f64,
+    picked_copies: f64,
+    unwatched_whole: [u64; 5],
+    heap_unwatched_asked: [u64; 3],
+) -> String {
+    let denom = if frames > 0.0 && frames.is_finite() { frames } else { 0.0 };
+    let per_frame = |v: u64| if denom > 0.0 { v as f64 / denom } else { 0.0 };
+    let safe = |v: f64| if denom > 0.0 && v.is_finite() { v } else { 0.0 };
+    let u = unwatched_whole.map(per_frame);
+    let a = heap_unwatched_asked.map(per_frame);
+    let picked = safe(picked);
+    let picked_ms = safe(picked_ms);
+    let picked_views = safe(picked_views);
+    let picked_copies = safe(picked_copies);
+    format!(
+        "frame timeline: heap pass {picked:.2} passes/frame, walk {picked_ms:.2} ms/frame, {picked_views:.0} views, \
+         {picked_copies:.0} copies; unwatched whole copies at submit {:.2} ms/frame {:.1} MB/frame ({:.0} copies), \
+         heap-pass share {:.2} ms/frame {:.1} MB/frame (asked {:.1} MB over {:.0} copies, {:.0} skipped by the 1/frame gate)",
+        u[1] / 1e6,
+        u[0] / 1_048_576.0,
+        u[2],
+        u[4] / 1e6,
+        u[3] / 1_048_576.0,
+        a[0] / 1_048_576.0,
+        a[1],
+        a[2],
+    )
 }
 
 #[cfg(test)]
@@ -17424,5 +17483,50 @@ mod per_draw_tests {
         );
         // SAFETY: open command list created for this test.
         assert!(unsafe { list.list.Close() }.is_ok());
+    }
+
+    #[test]
+    fn format_heap_timeline_line_exact_fields_and_zero_frames_safe() {
+        let mib = 1_048_576u64;
+        // 10 frames:
+        // unwatched_whole: 50 MiB total (5.0 MB/f), 25 ms total (2.50 ms/f), 30 copies (3/f),
+        //                  heap-pass share 30 MiB (3.0 MB/f), 15 ms (1.50 ms/f)
+        // heap_unwatched_asked: 40 MiB asked (4.0 MB/f), 20 copies (2/f), 10 skipped (1/f)
+        let line = format_heap_timeline_line(
+            10.0,
+            1.0,
+            0.75,
+            120.0,
+            14.0,
+            [50 * mib, 25_000_000, 30, 30 * mib, 15_000_000],
+            [40 * mib, 20, 10],
+        );
+        assert_eq!(
+            line,
+            "frame timeline: heap pass 1.00 passes/frame, walk 0.75 ms/frame, 120 views, \
+             14 copies; unwatched whole copies at submit 2.50 ms/frame 5.0 MB/frame (3 copies), \
+             heap-pass share 1.50 ms/frame 3.0 MB/frame (asked 4.0 MB over 2 copies, 1 skipped by the 1/frame gate)"
+        );
+
+        // Zero, negative, and NaN frames must never produce NaN or Inf.
+        for bad_frames in [0.0, -5.0, f64::NAN] {
+            let zero_line = format_heap_timeline_line(
+                bad_frames,
+                f64::NAN,
+                f64::INFINITY,
+                10.0,
+                5.0,
+                [10 * mib, 5_000_000, 4, 2 * mib, 1_000_000],
+                [8 * mib, 3, 1],
+            );
+            assert!(!zero_line.contains("NaN"), "unexpected NaN in {zero_line}");
+            assert!(!zero_line.contains("inf"), "unexpected inf in {zero_line}");
+            assert_eq!(
+                zero_line,
+                "frame timeline: heap pass 0.00 passes/frame, walk 0.00 ms/frame, 0 views, \
+                 0 copies; unwatched whole copies at submit 0.00 ms/frame 0.0 MB/frame (0 copies), \
+                 heap-pass share 0.00 ms/frame 0.0 MB/frame (asked 0.0 MB over 0 copies, 0 skipped by the 1/frame gate)"
+            );
+        }
     }
 }
