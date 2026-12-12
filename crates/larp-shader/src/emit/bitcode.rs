@@ -772,56 +772,6 @@ impl Module {
         out
     }
 
-    /// Traces the index operands of every `code` constant-table GEP back through
-    /// arithmetic/selects, stopping at LDS loads (`"lds"`). Returns
-    /// `(uses_raw_first_lane, uses_lds_exchange)`.
-    #[cfg(test)]
-    pub(crate) fn code_table_index_sources(&self) -> (bool, bool) {
-        let mut work = Vec::new();
-        for inst in &self.insts {
-            if let Op::Gep(_, V::Global(g), indices) = &inst.op
-                && self.globals[*g as usize].name == "code"
-            {
-                work.extend(indices.iter().copied());
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        let mut raw_first_lane = false;
-        let mut lds_exchange = false;
-        while let Some(v) = work.pop() {
-            if !seen.insert(v) {
-                continue;
-            }
-            let V::Inst(id) = v else { continue };
-            match &self.insts[id as usize].op {
-                Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32" => {
-                    raw_first_lane = true;
-                }
-                Op::Load(V::Inst(ptr_id))
-                    if matches!(
-                        &self.insts[*ptr_id as usize].op,
-                        Op::Gep(_, V::Global(g), _) if self.globals[*g as usize].name == "lds"
-                    ) =>
-                {
-                    lds_exchange = true;
-                }
-                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
-                    work.push(*a);
-                    work.push(*b);
-                }
-                Op::Cast(_, a) | Op::Extract(a, _) => work.push(*a),
-                Op::Select(c, t, f) => {
-                    work.push(*c);
-                    work.push(*t);
-                    work.push(*f);
-                }
-                Op::Phi(args) => work.extend(args.iter().map(|&(a, _)| a)),
-                _ => {}
-            }
-        }
-        (raw_first_lane, lds_exchange)
-    }
-
     /// Evaluates the emitted DPP write-enable predicate across all 64 console lanes
     /// for a host wave width of 32 (split wave: `wave_base` = 0 or 32) or 64 (native).
     /// Returns a 64-bit mask of enabled console lanes, plus whether the `row_mask` shift

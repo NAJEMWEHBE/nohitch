@@ -82,8 +82,6 @@ pub(crate) struct Lowered {
     #[cfg(test)]
     pub cmp_mip0_shortcuts: CmpMip0Shortcuts,
     #[cfg(test)]
-    pub code_table_sources: (bool, bool),
-    #[cfg(test)]
     pub dpp_enable_32: Option<(u64, bool)>,
     #[cfg(test)]
     pub dpp_enable_64: Option<(u64, bool)>,
@@ -2086,6 +2084,12 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread override of [`HOST_MAX_WAVE`] for parallel unit tests.
+    static HOST_MAX_WAVE_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2284,6 +2288,10 @@ pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
     if LANE_PAIRS.get() {
         return false;
+    }
+    #[cfg(test)]
+    if let Some(lanes) = HOST_MAX_WAVE_OVERRIDE.get() {
+        return lanes == 32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
@@ -3675,8 +3683,6 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
         #[cfg(test)]
-        let code_table_sources = self.s.m.code_table_index_sources();
-        #[cfg(test)]
         let dpp_enable_32 = self.s.m.dpp_enable_eval(32);
         #[cfg(test)]
         let dpp_enable_64 = self.s.m.dpp_enable_eval(64);
@@ -3704,8 +3710,6 @@ impl<'a> Lower<'a> {
             sample_cmp_extracts,
             #[cfg(test)]
             cmp_mip0_shortcuts,
-            #[cfg(test)]
-            code_table_sources,
             #[cfg(test)]
             dpp_enable_32,
             #[cfg(test)]
@@ -8424,56 +8428,12 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Whether a dynamic offset term in [`Self::code_smem`] is provably
-    /// wave-uniform across the whole console wave at `self.cur_ir`.
-    /// Fails closed (`false`, i.e. per-lane) unless proven uniform via
-    /// `alike` / `lane_uniform`, a compile-time constant, or a non-mask SGPR.
-    fn code_smem_dynamic_is_uniform(&self, value: Value) -> bool {
-        if let Some(al) = &self.alike {
-            return al.holds(value, self.cur_ir);
-        }
-        if self.uniform.contains(&value) {
-            return true;
-        }
-        if let Some(&Val::I32(v)) = self.vals.get(&value)
-            && self.s.m.int_value(v).is_some()
-        {
-            return true;
-        }
-        let is_mask =
-            self.x.st.masks.contains_key(&value) || self.x.st.highs.contains_key(&value);
-        if is_mask {
-            return false;
-        }
-        let is_scalar = |r: Reg| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
-        if let Some(&b) = self.def_block.get(&value) {
-            let block = &self.x.p.blocks[b];
-            block
-                .phis
-                .iter()
-                .any(|phi| phi.value == value && is_scalar(phi.reg))
-                || block
-                    .insts
-                    .iter()
-                    .any(|i| i.writes.iter().any(|&(r, w)| w == value && is_scalar(r)))
-        } else {
-            self.x
-                .p
-                .inputs
-                .iter()
-                .any(|&(r, v)| v == value && is_scalar(r))
-        }
-    }
-
     /// `s_load_dword*` from the program's constant table.
     fn code_smem(&mut self, inst: &Inst, a: Address) -> Result<(), Why> {
         let Fields::Smem {
-            base,
             data: Some(Operand::Scalar { code, .. }),
-            offset,
-            soffset,
             ..
-        } = &inst.fields
+        } = inst.fields
         else {
             return Err("a scalar load");
         };
@@ -8486,60 +8446,27 @@ impl<'a> Lower<'a> {
             _ => return Err("a scalar load from the code"),
         };
         let c = self.cur;
-        let addr = if let Some(value) = a.dynamic {
-            // Fail closed: treat any dynamic term as per-lane unless it is
-            // provably wave-uniform across the whole console wave.
-            let per_lane = !self.code_smem_dynamic_is_uniform(value);
-            let split_wave = self.x.native.wave64
-                && host_uses_wave32()
-                && self.s.wave_size != Some(64)
-                && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 32);
-            if per_lane && split_wave {
-                if self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local {
-                    if !self.all_lanes(self.cur_ir) {
-                        need(self.cur_ir);
-                        return Err("a constant table load from a per-lane address where not every lane runs");
-                    }
-                    // On a split wave with halves exchange in a uniform block, the
-                    // `v_readfirstlane_b32` that fed the address has already lowered
-                    // through `exchange_halves` (and `s_getpc_b64` lowered to `pc + 4`).
-                    // Read the lowered scalar address directly instead of emitting an
-                    // ungated half-wave `waveReadLaneFirst.i32`.
-                    let Operand::Scalar { code: base_code, .. } = *base else {
-                        return Err("an address not in SGPRs");
-                    };
-                    let lo = inst.read(Reg::S(base_code)).ok_or("an address not in SGPRs")?;
-                    let mut lowered_addr = self.i32_of(lo)?;
-                    if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-                        let so = self.operand(inst, soffset)?;
-                        lowered_addr = self.s.m.bin(c, Bin::Add, lowered_addr, so);
-                    }
-                    if *offset != 0 {
-                        let off = self.s.m.i32(*offset as u32);
-                        lowered_addr = self.s.m.bin(c, Bin::Add, lowered_addr, off);
-                    }
-                    lowered_addr
-                } else {
-                    return Err("a constant table load from a per-lane address in a split wave");
-                }
-            } else {
-                let base_off = self.s.m.i32(a.offset);
-                let mut d = self.i32_of(value)?;
-                if per_lane {
-                    self.s.flags |= flags::WAVE_OPS;
-                    let i32t = self.s.t.i32;
-                    d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
-                }
-                self.s.m.bin(c, Bin::Add, base_off, d)
+        let mut addr = self.s.m.i32(a.offset);
+        if let Some(value) = a.dynamic {
+            let mut d = self.i32_of(value)?;
+            // A term held per lane reached the address through
+            // `v_readfirstlane_b32`: the first lane's.
+            let per_lane = self.def_block.get(&value).is_some_and(|&b| {
+                let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
+                self.x.p.blocks[b].insts.iter().any(writes)
+            });
+            if per_lane {
+                self.s.flags |= flags::WAVE_OPS;
+                let i32t = self.s.t.i32;
+                d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
             }
-        } else {
-            self.s.m.i32(a.offset)
-        };
+            addr = self.s.m.bin(c, Bin::Add, addr, d);
+        }
         for k in 0..count {
             let off = self.s.m.i32(4 * k);
             let at = self.s.m.bin(c, Bin::Add, addr, off);
             let x = self.code_dword(at)?;
-            self.write(inst, Reg::S(*code + k as u8), x, None);
+            self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
     }
@@ -15401,62 +15328,23 @@ mod tests {
 mod split_wave_lowering_tests {
     use super::*;
     use crate::native::{ComputeIo, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
-    use std::sync::Mutex;
 
-    static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
-
-    struct HostWaveGuard(u32);
-    impl HostWaveGuard {
-        fn set(lanes: u32) -> (std::sync::MutexGuard<'static, ()>, Self) {
-            let lock = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
-            (lock, Self(prev))
+    fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+        let prev = HOST_MAX_WAVE_OVERRIDE.replace(Some(lanes));
+        struct Restore(Option<u32>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HOST_MAX_WAVE_OVERRIDE.set(self.0);
+            }
         }
-    }
-    impl Drop for HostWaveGuard {
-        fn drop(&mut self) {
-            HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
-        }
+        let _restore = Restore(prev);
+        f()
     }
 
     fn push_s_mov_lit(code: &mut Vec<u8>, sdst: u8, lit: u32) {
         let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x03 << 8) | 0xFF;
         code.extend_from_slice(&w0.to_le_bytes());
         code.extend_from_slice(&lit.to_le_bytes());
-    }
-
-    fn push_s_getpc_b64(code: &mut Vec<u8>, sdst: u8) -> usize {
-        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x1F << 8);
-        code.extend_from_slice(&w0.to_le_bytes());
-        code.len()
-    }
-
-    fn push_s_add_u32(code: &mut Vec<u8>, sdst: u8, ssrc0: u8, ssrc1: u8) {
-        let w0 = (0b10_u32 << 30)
-            | (u32::from(sdst) << 16)
-            | (u32::from(ssrc1) << 8)
-            | u32::from(ssrc0);
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_addc_u32_zero(code: &mut Vec<u8>, sdst: u8, ssrc0: u8) {
-        let w0 = (0b10_u32 << 30)
-            | (0x04 << 23)
-            | (u32::from(sdst) << 16)
-            | (128 << 8)
-            | u32::from(ssrc0);
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_load_dword(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) -> usize {
-        let at = code.len();
-        let w0 = (0x3D_u32 << 26)
-            | (u32::from(sdst) << 6)
-            | u32::from(sbase >> 1);
-        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
-        code.extend_from_slice(&w0.to_le_bytes());
-        code.extend_from_slice(&w1.to_le_bytes());
-        at
     }
 
     fn push_s_load_dwordx4(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
@@ -15477,14 +15365,6 @@ mod split_wave_lowering_tests {
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
-    fn push_v_readfirstlane_b32(code: &mut Vec<u8>, sdst: u8, vsrc0: u8) {
-        let w0 = (0x3F_u32 << 25)
-            | (u32::from(sdst) << 17)
-            | (0x002 << 9)
-            | (256 + u32::from(vsrc0));
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
     fn push_v_mbcnt_lo_u32_b32(code: &mut Vec<u8>, vdst: u8) {
         // v_mbcnt_lo_u32_b32 vdst, -1, 0 (triggers split-wave exchange on wave64 CS)
         let w0 = (0x35_u32 << 26) | (0x365 << 16) | u32::from(vdst);
@@ -15493,23 +15373,10 @@ mod split_wave_lowering_tests {
         code.extend_from_slice(&w1.to_le_bytes());
     }
 
-    fn push_v_mov_from_sgpr(code: &mut Vec<u8>, vdst: u8, ssrc: u8) {
-        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | u32::from(ssrc);
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
     fn push_v_mov_lit(code: &mut Vec<u8>, vdst: u8, lit: u32) {
         let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFF;
         code.extend_from_slice(&w0.to_le_bytes());
         code.extend_from_slice(&lit.to_le_bytes());
-    }
-
-    fn push_v_add_nc_u32_vv(code: &mut Vec<u8>, vdst: u8, vsrc0: u8, vsrc1: u8) {
-        let w0 = (0x25_u32 << 25)
-            | (u32::from(vdst) << 17)
-            | (u32::from(vsrc1) << 9)
-            | (256 + u32::from(vsrc0));
-        code.extend_from_slice(&w0.to_le_bytes());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15533,62 +15400,6 @@ mod split_wave_lowering_tests {
         code.extend_from_slice(&w1.to_le_bytes());
     }
 
-    fn push_v_cmp_ne_u32_zero(code: &mut Vec<u8>, vsrc1: u8) {
-        let w0 = (0x3E_u32 << 25) | (0xC5 << 17) | (u32::from(vsrc1) << 9) | 128;
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_and_saveexec_b64(code: &mut Vec<u8>, sdst: u8) {
-        // s_and_saveexec_b64 s[sdst:sdst+1], vcc (106)
-        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x24 << 8) | 106;
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_mov_b64_exec(code: &mut Vec<u8>, ssrc: u8) {
-        // s_mov_b64 exec (126), s[ssrc:ssrc+1]
-        let w0 = (0x17D_u32 << 23) | (126 << 16) | (0x04 << 8) | u32::from(ssrc);
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_and_b64(code: &mut Vec<u8>, sdst: u8, ssrc0: u8, ssrc1: u8) {
-        let w0 = (0b10_u32 << 30)
-            | (0x00F << 23)
-            | (u32::from(sdst) << 16)
-            | (u32::from(ssrc1) << 8)
-            | u32::from(ssrc0);
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_lshl_b32_imm(code: &mut Vec<u8>, sdst: u8, ssrc0: u8, shift: u8) {
-        let w0 = (0b10_u32 << 30)
-            | (0x01E << 23)
-            | (u32::from(sdst) << 16)
-            | (u32::from(128 + shift) << 8)
-            | u32::from(ssrc0);
-        code.extend_from_slice(&w0.to_le_bytes());
-    }
-
-    fn push_s_cbranch_execz(code: &mut Vec<u8>) -> usize {
-        let at = code.len();
-        let w0 = (0x17F_u32 << 23) | (0x008 << 16);
-        code.extend_from_slice(&w0.to_le_bytes());
-        at
-    }
-
-    fn push_s_cbranch_execnz(code: &mut Vec<u8>) -> usize {
-        let at = code.len();
-        let w0 = (0x17F_u32 << 23) | (0x009 << 16);
-        code.extend_from_slice(&w0.to_le_bytes());
-        at
-    }
-
-    fn patch_sopp_branch(code: &mut [u8], branch_at: usize, target: usize) {
-        let rel = ((target as isize) - ((branch_at + 4) as isize)) / 4;
-        let w0 = u32::from_le_bytes(code[branch_at..branch_at + 4].try_into().unwrap());
-        let patched = (w0 & !0xFFFF) | ((rel as i16) as u16 as u32);
-        code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
-    }
-
     fn push_buffer_store_dword(code: &mut Vec<u8>, vdata: u8, vaddr: u8, srsrc: u8) {
         let w0 = (0x38_u32 << 26) | (0x01C << 18) | (1 << 12);
         let w1 = u32::from(vaddr)
@@ -15608,20 +15419,6 @@ mod split_wave_lowering_tests {
         wave64: bool,
         threads: [u32; 3],
         lds_blocks: u32,
-        build: impl FnOnce(&mut Vec<u8>),
-    ) -> Result<Lowered, ShaderError> {
-        lower_cs_rsrc2(
-            wave64,
-            threads,
-            (1 << 1) | ((lds_blocks & 0x1FF) << 15),
-            build,
-        )
-    }
-
-    fn lower_cs_rsrc2(
-        wave64: bool,
-        threads: [u32; 3],
-        rsrc2: u32,
         build: impl FnOnce(&mut Vec<u8>),
     ) -> Result<Lowered, ShaderError> {
         let mut code = Vec::new();
@@ -15652,7 +15449,10 @@ mod split_wave_lowering_tests {
                 user_data: 0,
                 slot: 0,
             }],
-            io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (1 << 1) | ((lds_blocks & 0x1FF) << 15),
+                threads,
+            }),
             code,
         };
         let p = crate::spill::build(&native)?;
@@ -15673,352 +15473,6 @@ mod split_wave_lowering_tests {
         let lowered = lower(&parts)?;
         super::shadow_lowering_tests::validate_dxil_container(&lowered.dxil);
         Ok(lowered)
-    }
-
-    /// Builds a CS that loads from the trailing constant table via `s_getpc_b64` +
-    /// `v_readfirstlane_b32(v0 << 2)` + `s_load_dword`.
-    fn emit_code_smem_program(code: &mut Vec<u8>, with_exchange: bool, divergent: bool) {
-        emit_code_smem_program_src(code, with_exchange, divergent, false);
-    }
-
-    /// Builds a CS that loads from the trailing constant table via `s_getpc_b64` +
-    /// `v_readfirstlane_b32(vsrc)` + `s_load_dword`, where `vsrc` is either `v0`
-    /// directly (`direct_input_v0 = true`) or `v1 = v0 << 2`.
-    fn emit_code_smem_program_src(
-        code: &mut Vec<u8>,
-        with_exchange: bool,
-        divergent: bool,
-        direct_input_v0: bool,
-    ) {
-        // v1 = v0 << 2 (per-lane byte offset)
-        push_v_lshlrev_b32_imm(code, 1, 2, 0);
-        if with_exchange {
-            // v2 = v_mbcnt_lo_u32_b32(-1, 0) puts split wave64 into exchange mode.
-            push_v_mbcnt_lo_u32_b32(code, 2);
-        } else {
-            push_v_mov_lit(code, 2, 0);
-        }
-        let branch_at = if divergent {
-            // Per-lane branch: only lanes with v0 != 0 enter the code_smem block.
-            push_v_cmp_ne_u32_zero(code, 0);
-            push_s_and_saveexec_b64(code, 12);
-            Some(push_s_cbranch_execz(code))
-        } else {
-            None
-        };
-        let pc_after = push_s_getpc_b64(code, 4);
-        push_v_readfirstlane_b32(code, 6, if direct_input_v0 { 0 } else { 1 });
-        push_s_add_u32(code, 4, 4, 6);
-        push_s_addc_u32_zero(code, 5, 5);
-        let load_at = push_s_load_dword(code, 7, 4, 0);
-        push_v_mov_from_sgpr(code, 3, 7);
-        push_v_add_nc_u32_vv(code, 3, 3, 2);
-        push_buffer_store_dword(code, 3, 1, 8);
-        if let Some(br) = branch_at {
-            let join = code.len();
-            patch_sopp_branch(code, br, join);
-            push_s_mov_b64_exec(code, 12);
-        }
-        push_s_endpgm(code);
-        append_code_table(code, pc_after, load_at);
-    }
-
-    fn append_code_table(code: &mut Vec<u8>, pc_after: usize, load_at: usize) {
-        let table_start = code.len();
-        let table_off = (table_start - pc_after) as u32;
-        // Patch s_load_dword immediate offset to point at the trailing constant table.
-        let w1 = (0x7D_u32 << 25) | (table_off & 0x001F_FFFF);
-        code[load_at + 4..load_at + 8].copy_from_slice(&w1.to_le_bytes());
-        for i in 0..64u32 {
-            code.extend_from_slice(&(0x1111_0000 + i).to_le_bytes());
-        }
-    }
-
-    fn emit_code_smem_post_if_vgpr_phi(code: &mut Vec<u8>) {
-        // v2 = v_mbcnt_lo_u32_b32(-1, 0) puts split wave64 into exchange mode.
-        push_v_mbcnt_lo_u32_b32(code, 2);
-        push_v_mov_lit(code, 1, 4);
-        // Divergent if (v0 != 0) { v1 = v0 << 2; } -> post-if join holds a VGPR phi on v1.
-        push_v_cmp_ne_u32_zero(code, 0);
-        push_s_and_saveexec_b64(code, 12);
-        let br = push_s_cbranch_execz(code);
-        push_v_lshlrev_b32_imm(code, 1, 2, 0);
-        let join = code.len();
-        patch_sopp_branch(code, br, join);
-        push_s_mov_b64_exec(code, 12);
-        let pc_after = push_s_getpc_b64(code, 4);
-        push_v_readfirstlane_b32(code, 6, 1);
-        push_s_add_u32(code, 4, 4, 6);
-        push_s_addc_u32_zero(code, 5, 5);
-        let load_at = push_s_load_dword(code, 7, 4, 0);
-        push_v_mov_from_sgpr(code, 3, 7);
-        push_v_add_nc_u32_vv(code, 3, 3, 2);
-        push_buffer_store_dword(code, 3, 1, 8);
-        push_s_endpgm(code);
-        append_code_table(code, pc_after, load_at);
-    }
-
-    fn emit_code_smem_divergent_loop_vgpr_phi(code: &mut Vec<u8>) {
-        // v1 = v0 << 2; v2 = v_mbcnt_lo_u32_b32(-1, 0)
-        push_v_lshlrev_b32_imm(code, 1, 2, 0);
-        push_v_mbcnt_lo_u32_b32(code, 2);
-        // Divergent while (v1 != 0) loop with loop-carried VGPR phi on v1.
-        push_v_cmp_ne_u32_zero(code, 1);
-        push_s_and_saveexec_b64(code, 12);
-        let br_exit = push_s_cbranch_execz(code);
-        let loop_body = code.len();
-        let pc_after = push_s_getpc_b64(code, 4);
-        push_v_readfirstlane_b32(code, 6, 1);
-        push_s_add_u32(code, 4, 4, 6);
-        push_s_addc_u32_zero(code, 5, 5);
-        let load_at = push_s_load_dword(code, 7, 4, 0);
-        push_v_mov_from_sgpr(code, 3, 7);
-        push_v_add_nc_u32_vv(code, 3, 3, 2);
-        push_buffer_store_dword(code, 3, 1, 8);
-        // Update v1 and narrow exec per lane so the loop is divergent.
-        push_v_add_nc_u32_vv(code, 1, 1, 0);
-        push_v_cmp_ne_u32_zero(code, 1);
-        push_s_and_b64(code, 126, 126, 106);
-        let br_back = push_s_cbranch_execnz(code);
-        patch_sopp_branch(code, br_back, loop_body);
-        let after_loop = code.len();
-        patch_sopp_branch(code, br_exit, after_loop);
-        push_s_mov_b64_exec(code, 12);
-        push_s_endpgm(code);
-        append_code_table(code, pc_after, load_at);
-    }
-
-    #[test]
-    fn split_wave_code_smem_uniform_uses_exchanged_first_lane() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let lowered = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program(code, true, false);
-        })
-        .expect("uniform split-wave code_smem with exchange must lower");
-        assert_eq!(lowered.wave_size, Some(32));
-        let (uses_raw_first_lane, uses_lds_exchange) = lowered.code_table_sources;
-        assert!(
-            !uses_raw_first_lane,
-            "code_smem on a split wave must not feed the code table from a raw half-wave waveReadLaneFirst"
-        );
-        assert!(
-            uses_lds_exchange,
-            "code_smem on a split wave must inherit the LDS-exchanged v_readfirstlane_b32 scalar"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_divergent_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let err = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program(code, true, true);
-        })
-        .err()
-        .expect("divergent split-wave per-lane code_smem must be refused, not silently lowered");
-        assert!(
-            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
-            "expected divergent split-wave refusal, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_without_exchange_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        // lds_blocks = 1 puts wave64 CS [64,1,1] into split-wave mode (halves=Some) without exchange.
-        let err = lower_cs(true, [64, 1, 1], 1, |code| {
-            emit_code_smem_program(code, false, false);
-        })
-        .err()
-        .expect("split-wave per-lane code_smem without halves exchange must be refused");
-        assert!(
-            matches!(err, ShaderError::Unsupported { .. }),
-            "expected Unsupported error, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_without_halves_lds0_64_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        // wave64 CS [64,1,1] with lds_blocks = 0 and no console_lanes op leaves halves=None, wave_size=None,
-        // yet runs in 32-lane host waves: per-lane code_smem must be refused.
-        let err = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program(code, false, false);
-        })
-        .err()
-        .expect("wave64 [64,1,1] lds=0 host32 per-lane code_smem without halves must be refused");
-        assert!(
-            matches!(err, ShaderError::Unsupported { .. }),
-            "expected Unsupported error, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_without_halves_lds1_128_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        // wave64 CS [128,1,1] with lds_blocks = 1 (one_wave is false) and no console_lanes op leaves
-        // halves=None, wave_size=None, yet runs in 32-lane host waves: per-lane code_smem must be refused.
-        let err = lower_cs(true, [128, 1, 1], 1, |code| {
-            emit_code_smem_program(code, false, false);
-        })
-        .err()
-        .expect("wave64 [128,1,1] lds=1 host32 per-lane code_smem without halves must be refused");
-        assert!(
-            matches!(err, ShaderError::Unsupported { .. }),
-            "expected Unsupported error, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_input_vgpr_uniform_uses_exchanged_first_lane() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let lowered = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program_src(code, true, false, true);
-        })
-        .expect("uniform split-wave code_smem from input v0 with exchange must lower");
-        assert_eq!(lowered.wave_size, Some(32));
-        assert_eq!(
-            lowered.code_table_sources,
-            (false, true),
-            "input VGPR v0 on split wave must use LDS-exchanged first-lane value, not raw half-wave or per-lane v0"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_input_vgpr_divergent_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let err = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program_src(code, true, true, true);
-        })
-        .err()
-        .expect("divergent split-wave code_smem from input v0 must be refused");
-        assert!(
-            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
-            "expected divergent split-wave refusal, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_post_if_vgpr_phi_uses_exchanged_first_lane() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let lowered = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_post_if_vgpr_phi(code);
-        })
-        .expect("post-if VGPR phi split-wave code_smem in uniform join must lower");
-        assert_eq!(lowered.wave_size, Some(32));
-        assert_eq!(
-            lowered.code_table_sources,
-            (false, true),
-            "post-if VGPR phi on split wave must use LDS-exchanged first-lane value"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_divergent_loop_vgpr_phi_64_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let err = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_divergent_loop_vgpr_phi(code);
-        })
-        .err()
-        .expect("divergent loop VGPR phi code_smem at [64, 1, 1] must be refused");
-        assert!(
-            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
-            "expected divergent split-wave refusal at [64, 1, 1], got {err:?}"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_divergent_loop_vgpr_phi_128_is_refused() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        let err = lower_cs(true, [128, 1, 1], 0, |code| {
-            emit_code_smem_divergent_loop_vgpr_phi(code);
-        })
-        .err()
-        .expect("divergent loop VGPR phi code_smem at [128, 1, 1] must be refused");
-        assert!(
-            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
-            "expected divergent split-wave refusal at [128, 1, 1], got {err:?}"
-        );
-    }
-
-    #[test]
-    fn code_smem_input_vgpr_native_controls_emit_wave_read_first_lane() {
-        let (_lock, _guard) = HostWaveGuard::set(64);
-        // with_exchange=false keeps console_lanes=false so v0 is plain threadIdInGroup.i32;
-        // waveReadLaneFirst can only come from code_smem itself.
-        let native64 = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program_src(code, false, false, true);
-        })
-        .expect("native wave64 input-VGPR code_smem must lower");
-        assert_eq!(native64.wave_size, None);
-        assert_eq!(
-            native64.code_table_sources,
-            (true, false),
-            "native wave64 input VGPR v0 must emit waveReadLaneFirst.i32"
-        );
-
-        HOST_MAX_WAVE.store(32, std::sync::atomic::Ordering::Relaxed);
-        let wave32 = lower_cs(false, [64, 1, 1], 0, |code| {
-            emit_code_smem_program_src(code, false, false, true);
-        })
-        .expect("native wave32 input-VGPR code_smem must lower");
-        assert_eq!(wave32.wave_size, None);
-        assert_eq!(
-            wave32.code_table_sources,
-            (true, false),
-            "native wave32 input VGPR v0 must emit waveReadLaneFirst.i32"
-        );
-    }
-
-    #[test]
-    fn split_wave_code_smem_uniform_sgpr_still_lowers() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        // user_sgpr = 2 (s0=table, s1=zeroed), tgid_x_en = 1 (bit 7) -> s2 is GroupId(0) (uniform SGPR).
-        let rsrc2 = (2 << 1) | (1 << 7);
-        let lowered = lower_cs_rsrc2(true, [64, 1, 1], rsrc2, |code| {
-            push_v_lshlrev_b32_imm(code, 1, 2, 0);
-            let pc_after = push_s_getpc_b64(code, 4);
-            push_s_lshl_b32_imm(code, 6, 2, 2);
-            push_s_add_u32(code, 4, 4, 6);
-            push_s_addc_u32_zero(code, 5, 5);
-            let load_at = push_s_load_dword(code, 7, 4, 0);
-            push_v_mov_from_sgpr(code, 3, 7);
-            push_buffer_store_dword(code, 3, 1, 8);
-            push_s_endpgm(code);
-            append_code_table(code, pc_after, load_at);
-        })
-        .expect("wave-uniform SGPR dynamic code_smem on wave64 [64,1,1] host32 must lower");
-        assert_eq!(
-            lowered.code_table_sources,
-            (false, false),
-            "uniform SGPR dynamic offset needs neither waveReadLaneFirst nor LDS exchange"
-        );
-    }
-
-    #[test]
-    fn code_smem_native_wave64_and_wave32_controls_unchanged() {
-        let (_lock, _guard) = HostWaveGuard::set(64);
-        let native64 = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_code_smem_program(code, true, false);
-        })
-        .expect("native wave64 code_smem control must lower");
-        assert_eq!(native64.wave_size, Some(64));
-        assert_eq!(
-            native64.code_table_sources,
-            (true, false),
-            "native wave64 keeps direct waveReadLaneFirst with no LDS exchange"
-        );
-
-        HOST_MAX_WAVE.store(32, std::sync::atomic::Ordering::Relaxed);
-        let wave32 = lower_cs(false, [64, 1, 1], 0, |code| {
-            emit_code_smem_program(code, true, false);
-        })
-        .expect("wave32 code_smem control must lower");
-        assert_eq!(wave32.wave_size, Some(32));
-        assert_eq!(
-            wave32.code_table_sources,
-            (true, false),
-            "native wave32 keeps direct waveReadLaneFirst with no LDS exchange"
-        );
     }
 
     fn emit_dpp_program(
@@ -16044,90 +15498,92 @@ mod split_wave_lowering_tests {
 
     #[test]
     fn split_wave_dpp_row_mask_uses_console_lane() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
-        // Test both DPP-only split wave (halves=Some, exchange=None) and exchange split wave.
-        for with_exchange in [false, true] {
-            // row_mask = 0x3: rows 0..1 enabled (lanes 0..31), rows 2..3 disabled (lanes 32..63).
-            let r3 = lower_cs(true, [64, 1, 1], 0, |code| {
-                emit_dpp_program(code, with_exchange, 0x140, 0x3, 0xF, true);
-            })
-            .expect("split-wave DPP row_mask 0x3 must lower");
-            assert_eq!(r3.wave_size, Some(32));
-            let (mask3, uses_cl3) = r3
-                .dpp_enable_32
-                .expect("DPP row_mask 0x3 must emit write-mask enable");
-            assert!(
-                uses_cl3,
-                "split-wave DPP row_mask 0x3 (exchange={with_exchange}) must derive row index from console lane"
-            );
-            assert_eq!(
-                mask3, 0x0000_0000_FFFF_FFFF,
-                "row_mask 0x3 must enable only console lanes 0..31 (got {mask3:#018x})"
-            );
+        with_host_max_wave(32, || {
+            // Test both DPP-only split wave (halves=Some, exchange=None) and exchange split wave.
+            for with_exchange in [false, true] {
+                // row_mask = 0x3: rows 0..1 enabled (lanes 0..31), rows 2..3 disabled (lanes 32..63).
+                let r3 = lower_cs(true, [64, 1, 1], 0, |code| {
+                    emit_dpp_program(code, with_exchange, 0x140, 0x3, 0xF, true);
+                })
+                .expect("split-wave DPP row_mask 0x3 must lower");
+                assert_eq!(r3.wave_size, Some(32));
+                let (mask3, uses_cl3) = r3
+                    .dpp_enable_32
+                    .expect("DPP row_mask 0x3 must emit write-mask enable");
+                assert!(
+                    uses_cl3,
+                    "split-wave DPP row_mask 0x3 (exchange={with_exchange}) must derive row index from console lane"
+                );
+                assert_eq!(
+                    mask3, 0x0000_0000_FFFF_FFFF,
+                    "row_mask 0x3 must enable only console lanes 0..31 (got {mask3:#018x})"
+                );
 
-            // row_mask = 0xC: rows 2..3 enabled (lanes 32..63), rows 0..1 disabled (lanes 0..31).
-            let rc = lower_cs(true, [64, 1, 1], 0, |code| {
-                emit_dpp_program(code, with_exchange, 0x140, 0xC, 0xF, true);
-            })
-            .expect("split-wave DPP row_mask 0xC must lower");
-            assert_eq!(rc.wave_size, Some(32));
-            let (maskc, uses_clc) = rc
-                .dpp_enable_32
-                .expect("DPP row_mask 0xC must emit write-mask enable");
-            assert!(
-                uses_clc,
-                "split-wave DPP row_mask 0xC (exchange={with_exchange}) must derive row index from console lane"
-            );
-            assert_eq!(
-                maskc, 0xFFFF_FFFF_0000_0000,
-                "row_mask 0xC must enable only console lanes 32..63 (got {maskc:#018x})"
-            );
-        }
+                // row_mask = 0xC: rows 2..3 enabled (lanes 32..63), rows 0..1 disabled (lanes 0..31).
+                let rc = lower_cs(true, [64, 1, 1], 0, |code| {
+                    emit_dpp_program(code, with_exchange, 0x140, 0xC, 0xF, true);
+                })
+                .expect("split-wave DPP row_mask 0xC must lower");
+                assert_eq!(rc.wave_size, Some(32));
+                let (maskc, uses_clc) = rc
+                    .dpp_enable_32
+                    .expect("DPP row_mask 0xC must emit write-mask enable");
+                assert!(
+                    uses_clc,
+                    "split-wave DPP row_mask 0xC (exchange={with_exchange}) must derive row index from console lane"
+                );
+                assert_eq!(
+                    maskc, 0xFFFF_FFFF_0000_0000,
+                    "row_mask 0xC must enable only console lanes 32..63 (got {maskc:#018x})"
+                );
+            }
 
-        // Combined row_mask=0xC, bank_mask=0x5 (banks 0 & 2), row_shl:1 (0x101), bound_ctrl=false vs true.
-        let mut expected_banks = 0u64;
-        let mut expected_banks_bound = 0u64;
-        for lane in 32..64u32 {
-            let bank = (lane >> 2) & 3;
-            if bank == 0 || bank == 2 {
-                expected_banks |= 1u64 << lane;
-                if (lane & 15) < 15 {
-                    expected_banks_bound |= 1u64 << lane;
+            // Combined row_mask=0xC, bank_mask=0x5 (banks 0 & 2), row_shl:1 (0x101), bound_ctrl=false vs true.
+            let mut expected_banks = 0u64;
+            let mut expected_banks_bound = 0u64;
+            for lane in 32..64u32 {
+                let bank = (lane >> 2) & 3;
+                if bank == 0 || bank == 2 {
+                    expected_banks |= 1u64 << lane;
+                    if (lane & 15) < 15 {
+                        expected_banks_bound |= 1u64 << lane;
+                    }
                 }
             }
-        }
-        let bc_true = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_dpp_program(code, false, 0x101, 0xC, 0x5, true);
-        })
-        .expect("split-wave DPP row_shl:1 row_mask 0xC bank_mask 0x5 bound_ctrl=1 must lower");
-        assert_eq!(bc_true.dpp_enable_32.unwrap().0, expected_banks);
+            let bc_true = lower_cs(true, [64, 1, 1], 0, |code| {
+                emit_dpp_program(code, false, 0x101, 0xC, 0x5, true);
+            })
+            .expect("split-wave DPP row_shl:1 row_mask 0xC bank_mask 0x5 bound_ctrl=1 must lower");
+            assert_eq!(bc_true.dpp_enable_32.unwrap().0, expected_banks);
 
-        let bc_false = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_dpp_program(code, false, 0x101, 0xC, 0x5, false);
-        })
-        .expect("split-wave DPP row_shl:1 row_mask 0xC bank_mask 0x5 bound_ctrl=0 must lower");
-        assert_eq!(bc_false.dpp_enable_32.unwrap().0, expected_banks_bound);
+            let bc_false = lower_cs(true, [64, 1, 1], 0, |code| {
+                emit_dpp_program(code, false, 0x101, 0xC, 0x5, false);
+            })
+            .expect("split-wave DPP row_shl:1 row_mask 0xC bank_mask 0x5 bound_ctrl=0 must lower");
+            assert_eq!(bc_false.dpp_enable_32.unwrap().0, expected_banks_bound);
+        });
     }
 
     #[test]
     fn dpp_row_mask_native_wave64_control() {
-        let (_lock, _guard) = HostWaveGuard::set(64);
-        let r3 = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_dpp_program(code, false, 0x140, 0x3, 0xF, true);
-        })
-        .expect("native wave64 DPP row_mask 0x3 control must lower");
-        assert_eq!(r3.wave_size, Some(64));
-        let (mask3, uses_cl3) = r3.dpp_enable_64.expect("DPP write-mask enable");
-        assert!(!uses_cl3, "native wave64 uses host waveGetLaneIndex directly");
-        assert_eq!(mask3, 0x0000_0000_FFFF_FFFF);
+        with_host_max_wave(64, || {
+            let r3 = lower_cs(true, [64, 1, 1], 0, |code| {
+                emit_dpp_program(code, false, 0x140, 0x3, 0xF, true);
+            })
+            .expect("native wave64 DPP row_mask 0x3 control must lower");
+            assert_eq!(r3.wave_size, Some(64));
+            let (mask3, uses_cl3) = r3.dpp_enable_64.expect("DPP write-mask enable");
+            assert!(!uses_cl3, "native wave64 uses host waveGetLaneIndex directly");
+            assert_eq!(mask3, 0x0000_0000_FFFF_FFFF);
 
-        let rc = lower_cs(true, [64, 1, 1], 0, |code| {
-            emit_dpp_program(code, false, 0x140, 0xC, 0xF, true);
-        })
-        .expect("native wave64 DPP row_mask 0xC control must lower");
-        assert_eq!(rc.wave_size, Some(64));
-        let (maskc, uses_clc) = rc.dpp_enable_64.expect("DPP write-mask enable");
-        assert!(!uses_clc, "native wave64 uses host waveGetLaneIndex directly");
-        assert_eq!(maskc, 0xFFFF_FFFF_0000_0000);
+            let rc = lower_cs(true, [64, 1, 1], 0, |code| {
+                emit_dpp_program(code, false, 0x140, 0xC, 0xF, true);
+            })
+            .expect("native wave64 DPP row_mask 0xC control must lower");
+            assert_eq!(rc.wave_size, Some(64));
+            let (maskc, uses_clc) = rc.dpp_enable_64.expect("DPP write-mask enable");
+            assert!(!uses_clc, "native wave64 uses host waveGetLaneIndex directly");
+            assert_eq!(maskc, 0xFFFF_FFFF_0000_0000);
+        });
     }
 }
