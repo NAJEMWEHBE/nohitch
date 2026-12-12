@@ -271,6 +271,7 @@ dependencies = [
  "larp-formats",
  "larp-game",
  "larp-gpu",
+ "larp-keymap",
  "larp-loader",
  "larp-pe",
  "larp-tracy",
@@ -278,6 +279,13 @@ dependencies = [
  "tracing",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "larp-keymap"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

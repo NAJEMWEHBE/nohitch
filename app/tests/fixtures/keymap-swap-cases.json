@@ -1,0 +1,52 @@
+[
+  {
+    "name": "sprint_to_x_clears_x_instead_of_duplicating_shift",
+    "ini": "Sprint = Shift\nLS = Shift\nX = R\nA = Enter, Space\n",
+    "action": "Sprint",
+    "slot": "primary",
+    "key": "R",
+    "expected": {
+      "Sprint": ["R", null],
+      "LS": ["Shift", null],
+      "X": [null, null],
+      "A": ["Enter", "Space"]
+    }
+  },
+  {
+    "name": "a_to_shift_moves_both_linked_sprint_and_ls_to_old_a_key",
+    "ini": "Sprint = Shift\nLS = Shift\nA = E\n",
+    "action": "A",
+    "slot": "primary",
+    "key": "Shift",
+    "expected": {
+      "A": ["Shift", null],
+      "Sprint": ["E", null],
+      "LS": ["E", null]
+    }
+  },
+  {
+    "name": "a_to_r_swaps_normally_with_x",
+    "ini": "A = Enter, Space\nX = R\nSprint = Shift\nLS = Shift\n",
+    "action": "A",
+    "slot": "primary",
+    "key": "R",
+    "expected": {
+      "A": ["R", "Space"],
+      "X": ["Enter", null],
+      "Sprint": ["Shift", null],
+      "LS": ["Shift", null]
+    }
+  },
+  {
+    "name": "sprint_to_ls_key_does_not_clash",
+    "ini": "Sprint = G\nLS = Shift\nX = R\n",
+    "action": "Sprint",
+    "slot": "primary",
+    "key": "Shift",
+    "expected": {
+      "Sprint": ["Shift", null],
+      "LS": ["Shift", null],
+      "X": ["R", null]
+    }
+  }
+]

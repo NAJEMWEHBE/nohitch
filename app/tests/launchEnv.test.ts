@@ -130,8 +130,13 @@ describe('wired and unwired labels', () => {
     );
   });
 
-  it('lists as wired only the catalog rows that reach a Runtime variable', () => {
-    expect([...RUNTIME_WIRED_CATALOG_IDS].sort()).toEqual(['dred-mode', 'shader-prewarm', 'upscaler-quality']);
+  it('lists as wired only the catalog rows that reach the Runtime', () => {
+    expect([...RUNTIME_WIRED_CATALOG_IDS].sort()).toEqual([
+      'dred-mode',
+      'input-mode',
+      'shader-prewarm',
+      'upscaler-quality',
+    ]);
     const unwired = listUnwiredCatalogIds([
       'window-mode',
       'upscaler-quality',

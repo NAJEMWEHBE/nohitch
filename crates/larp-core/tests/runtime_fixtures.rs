@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use larp_core::telemetry::{
-    PresentMode, StallInputs, StallKind, StallReport, TelemetrySample, TelemetrySnapshot,
+    InputFamily, InputPad, InputTelemetry, PresentMode, SdlTypes, StallInputs, StallKind, StallReport, TelemetrySample, TelemetrySnapshot,
     UpscalerMode, WarningFlags, WatchdogState, classify_stall,
 };
 
@@ -89,6 +89,48 @@ fn no_frames_yet() -> TelemetrySnapshot {
     TelemetrySnapshot::from_samples(&[], 16.667, 0, 250_000)
 }
 
+/// A period with no frame (a loading screen) that still says what input
+/// sees: a DualSense pressed last beside an Xbox pad, SDL types known.
+fn input_no_frames() -> TelemetrySnapshot {
+    TelemetrySnapshot {
+        input: Some(InputTelemetry {
+            active_family: InputFamily::PlayStation,
+            mode: "auto",
+            prompt_profile: "auto",
+            pads: vec![
+                InputPad {
+                    family: InputFamily::PlayStation,
+                    name: "DualSense Wireless Controller".into(),
+                },
+                InputPad {
+                    family: InputFamily::Xbox,
+                    name: "Xbox Series X Controller".into(),
+                },
+            ],
+            sdl_types: SdlTypes::Ok,
+        }),
+        ..TelemetrySnapshot::from_samples(&[], 16.667, 0, 500_000)
+    }
+}
+
+/// Frames and input together: keyboard and mouse last, a locked profile,
+/// Controller Only, no `SDL3.dll` (the Xbox fallback).
+fn input_with_frames() -> TelemetrySnapshot {
+    TelemetrySnapshot {
+        input: Some(InputTelemetry {
+            active_family: InputFamily::Pc,
+            mode: "controller",
+            prompt_profile: "playstation",
+            pads: vec![InputPad {
+                family: InputFamily::Xbox,
+                name: "Controller".into(),
+            }],
+            sdl_types: SdlTypes::Missing,
+        }),
+        ..frame_with_warnings()
+    }
+}
+
 fn shader_compile_stall() -> StallReport {
     StallReport {
         taken_us: 7_000_000,
@@ -155,6 +197,8 @@ fn cases() -> Vec<(&'static str, String)> {
             frame_with_warnings().to_json(),
         ),
         ("telemetry-no-frames-yet", no_frames_yet().to_json()),
+        ("telemetry-input-no-frames", input_no_frames().to_json()),
+        ("telemetry-input-with-frames", input_with_frames().to_json()),
         (
             "stall-shader-compile-saturation",
             shader_compile_stall().to_json(),
