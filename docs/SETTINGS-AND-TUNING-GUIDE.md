@@ -5,7 +5,7 @@
 **Auto-Detect** (**Detect my hardware**, on Compact Play and at the top of All Settings) reads your graphics card, video memory, system memory, processor and display, then proposes a value for each of the seven settings with its reason, tagged **Certain** or **Estimate**. Nothing changes until you press Apply, and only the ticked rows change. Values you set by hand start unticked, and Target FPS waits for your G-SYNC or FreeSync answer when the answer changes it. A value the detected card cannot run (DLSS on AMD or Intel) is shown ticked and locked, with its reason, because Apply must change it. Frame generation ticks together with the upscaler and the FPS target (with frame generation on, the target is the game's own rate, half the cap). Without Auto-Detect the Deck starts on the **60 FPS Locked** preset with the NVIDIA vendor selected, and you pick the vendor yourself.
 Change a knob only when a symptom in section 6 points to it.
 
-NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
+NoHitch has had one short play-test with a game, on a development build ([first play-test](PLAYTEST-2026-12-12.md)); the v1.1.0 download has not been played yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
 
 ## 1. How to use this guide
 

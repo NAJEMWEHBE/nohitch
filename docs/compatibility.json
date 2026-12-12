@@ -54,7 +54,7 @@
       "automatedTests": "verified",
       "automatedSummary": "Rust engine unit tests + Control Deck backend tests (7 DXGI probe tests, one a smoke test that accepts the fallback probe)",
       "physicalSilicon": "pending-hardware",
-      "notes": "Not verified on hardware: no saved DXGI probe output is kept in the repo. Not tested with a game."
+      "notes": "No saved DXGI probe output is kept in the repo. One short play-test with a game on an RTX 40-series card, development build only (docs/PLAYTEST-2026-12-12.md)."
     },
     {
       "id": "nvidia-rtx-20-30",

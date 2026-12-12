@@ -2,7 +2,7 @@
 
 Short steps. Skip what you don't need.
 
-NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
+NoHitch has had one short play-test with a game, on a development build ([first play-test](PLAYTEST-2026-12-12.md)); the v1.1.0 download has not been played yet. AMD Radeon and Intel Arc pass static checks only and are untested on hardware.
 
 ---
 
