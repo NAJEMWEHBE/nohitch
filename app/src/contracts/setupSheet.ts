@@ -19,7 +19,11 @@ export const SETTING_LABELS: Record<LaunchSettingId, string> = {
   upscaler: 'Upscaler',
   'upscaler-quality': 'Upscaler quality',
   'frame-generation': 'Frame generation',
+  reflex: 'NVIDIA Reflex',
+  anisotropy: 'Anisotropic filtering',
+  'texture-detail': 'Texture detail',
   'target-fps': 'Target FPS',
+  cores: 'CPU core placement',
   'compile-workers': 'Compile workers',
   'commit-reserve': 'Commit reserve',
   'prewarm-mode': 'Pipeline pre-warm',
@@ -32,7 +36,11 @@ const SETTING_VARS: Record<LaunchSettingId, readonly string[]> = {
   upscaler: ['LARP_UPSCALER'],
   'upscaler-quality': ['LARP_UPSCALER_SCALE'],
   'frame-generation': ['LARP_FRAME_GENERATION', 'LARP_FRAME_GENERATOR'],
+  reflex: ['LARP_REFLEX'],
+  anisotropy: ['LARP_ANISOTROPY'],
+  'texture-detail': ['LARP_TEXTURE_DETAIL'],
   'target-fps': ['LARP_FRAME_RATE'],
+  cores: ['LARP_CORES'],
   'compile-workers': ['LARP_PIPELINE_WORKERS'],
   'commit-reserve': ['LARP_COMMIT_RESERVE_GB'],
   'prewarm-mode': ['LARP_PREWARM_MODE'],
@@ -87,7 +95,11 @@ const SETTING_LABEL_KEYS: Record<LaunchSettingId, TranslationKey> = {
   upscaler: 'autoDetect.setting.upscaler',
   'upscaler-quality': 'autoDetect.setting.upscalerQuality',
   'frame-generation': 'autoDetect.setting.frameGeneration',
+  reflex: 'autoDetect.setting.reflex',
+  anisotropy: 'autoDetect.setting.anisotropy',
+  'texture-detail': 'autoDetect.setting.textureDetail',
   'target-fps': 'autoDetect.setting.targetFps',
+  cores: 'autoDetect.setting.cores',
   'compile-workers': 'autoDetect.setting.compileWorkers',
   'commit-reserve': 'autoDetect.setting.commitReserve',
   'prewarm-mode': 'autoDetect.setting.prewarmMode',
@@ -100,6 +112,34 @@ const UPSCALER_QUALITY_WORD_KEYS: Record<string, TranslationKey> = {
   Quality: 'settings.item.upscaler-quality.opt.quality',
   Balanced: 'settings.item.upscaler-quality.opt.balanced',
   Performance: 'settings.item.upscaler-quality.opt.performance',
+  'Ultra Performance': 'settings.item.upscaler-quality.opt.ultraPerformance',
+};
+
+const REFLEX_WORD_KEYS: Record<string, TranslationKey> = {
+  Off: 'settings.item.nvidia-reflex.opt.off',
+  On: 'settings.item.nvidia-reflex.opt.on',
+  'On + Boost': 'settings.item.nvidia-reflex.opt.boost',
+};
+
+const ANISOTROPY_WORD_KEYS: Record<string, TranslationKey> = {
+  Auto: 'settings.item.anisotropy.opt.auto',
+  '4x': 'settings.item.anisotropy.opt.4x',
+  '8x': 'settings.item.anisotropy.opt.8x',
+  '16x': 'settings.item.anisotropy.opt.16x',
+};
+
+const TEXTURE_DETAIL_WORD_KEYS: Record<string, TranslationKey> = {
+  Full: 'settings.item.texture-detail.opt.full',
+  '1 level down': 'settings.item.texture-detail.opt.1',
+  '2 levels down': 'settings.item.texture-detail.opt.2',
+};
+
+const CORES_WORD_KEYS: Record<string, TranslationKey> = {
+  Fast: 'settings.item.cpu-cores.opt.fast',
+  Split: 'settings.item.cpu-cores.opt.fast',
+  'Fast Shared': 'settings.item.cpu-cores.opt.fastShared',
+  Title: 'settings.item.cpu-cores.opt.title',
+  Free: 'settings.item.cpu-cores.opt.free',
 };
 
 const PREWARM_MODE_WORD_KEYS: Record<string, TranslationKey> = {
@@ -125,6 +165,14 @@ function words(id: LaunchSettingId, value: string, t: TranslateFn = defaultTrans
     case 'frame-generation':
       if (value === 'dlss') return t('autoDetect.value.fgOn');
       return value === 'fsr' ? t('autoDetect.value.fgOnFsr') : t('autoDetect.value.fgOff');
+    case 'reflex':
+      return Object.hasOwn(REFLEX_WORD_KEYS, value) ? t(REFLEX_WORD_KEYS[value]) : value;
+    case 'anisotropy':
+      return Object.hasOwn(ANISOTROPY_WORD_KEYS, value) ? t(ANISOTROPY_WORD_KEYS[value]) : value;
+    case 'texture-detail':
+      return Object.hasOwn(TEXTURE_DETAIL_WORD_KEYS, value) ? t(TEXTURE_DETAIL_WORD_KEYS[value]) : value;
+    case 'cores':
+      return Object.hasOwn(CORES_WORD_KEYS, value) ? t(CORES_WORD_KEYS[value]) : value;
     case 'target-fps':
       return t('autoDetect.value.fps', { fps: value });
     case 'commit-reserve':
@@ -402,6 +450,18 @@ export function applyTicked(
         break;
       case 'frame-generation':
         profile.presentMode = rec.profile.presentMode;
+        break;
+      case 'reflex':
+        overrides['nvidia-reflex'] = rec.overrides['nvidia-reflex'];
+        break;
+      case 'anisotropy':
+        overrides.anisotropy = rec.overrides.anisotropy;
+        break;
+      case 'texture-detail':
+        overrides['texture-detail'] = rec.overrides['texture-detail'];
+        break;
+      case 'cores':
+        overrides['cpu-cores'] = rec.overrides['cpu-cores'];
         break;
       case 'target-fps':
         profile.targetFps = rec.profile.targetFps;

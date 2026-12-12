@@ -1,4 +1,12 @@
-import { DRED_MODE_DEFAULT, PREWARM_MODE_DEFAULT, UPSCALER_QUALITY_DEFAULT } from './launch';
+import {
+  ANISOTROPY_DEFAULT,
+  CPU_CORES_DEFAULT,
+  DRED_MODE_DEFAULT,
+  PREWARM_MODE_DEFAULT,
+  REFLEX_DEFAULT,
+  TEXTURE_DETAIL_DEFAULT,
+  UPSCALER_QUALITY_DEFAULT,
+} from './launch';
 import type { TuningProfile } from './telemetry';
 
 /** The launch settings the Runtime reads, one id each (Auto-Detect's setup sheet rows). */
@@ -10,6 +18,10 @@ export type LaunchSettingId =
   | 'upscaler'
   | 'upscaler-quality'
   | 'frame-generation'
+  | 'reflex'
+  | 'anisotropy'
+  | 'texture-detail'
+  | 'cores'
   | 'subrender-workers'
   | 'dred';
 
@@ -17,10 +29,14 @@ export const LAUNCH_SETTING_IDS: readonly LaunchSettingId[] = [
   'upscaler',
   'upscaler-quality',
   'frame-generation',
+  'reflex',
+  'anisotropy',
+  'texture-detail',
   'target-fps',
   'compile-workers',
   'commit-reserve',
   'prewarm-mode',
+  'cores',
   'subrender-workers',
   'dred',
 ];
@@ -50,6 +66,14 @@ export function launchValue(id: LaunchSettingId, s: SettingsState): string {
       // The generator, so DLSS for FSR (or back) is a change too.
       if (s.profile.presentMode === 'frame_gen_dlss_g') return 'dlss';
       return s.profile.presentMode === 'frame_gen_fsr' ? 'fsr' : 'off';
+    case 'reflex':
+      return s.overrides['nvidia-reflex'] ?? REFLEX_DEFAULT;
+    case 'anisotropy':
+      return s.overrides.anisotropy ?? ANISOTROPY_DEFAULT;
+    case 'texture-detail':
+      return s.overrides['texture-detail'] ?? TEXTURE_DETAIL_DEFAULT;
+    case 'cores':
+      return s.overrides['cpu-cores'] ?? CPU_CORES_DEFAULT;
     case 'subrender-workers':
       return String(s.profile.subrenderWorkers);
     case 'dred':

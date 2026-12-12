@@ -73,16 +73,38 @@ const PRESENT_MODES: TuningProfile['presentMode'][] = [
 /** Catalog rows whose choice is kept in Deck storage; `input-mode` is owned by the Keymap. */
 const KEPT_OVERRIDE_IDS = new Set([
   'window-mode',
+  'output-resolution',
+  'edge-dpi-aware',
+  'edge-scaling',
+  'upscaler-quality',
+  'fg-multiplier',
+  'nvidia-reflex',
+  'upscaler-sharpening',
+  'anisotropy',
+  'sampler-mip-bias',
+  'texture-detail',
+  'dlss-preset',
+  'alias-share',
+  'overlay-keys',
+  'shader-prewarm',
+  'cache-cap',
+  'dstorage-cache',
+  'cpu-cores',
+  'exp-async-submit',
+  'exp-bind-cache',
+  'exp-lockfree-views',
+  'diag-frame-timeline',
+  'diag-perf-overlay',
+  'diag-stall-s',
+  'dred-mode',
+  // Legacy unwired keys kept silently in storage for backwards compatibility with older saves
+  // (never rendered as dead controls in the UI, never sent to the Runtime).
   'ultrawide-aspect',
   'hdr-mode',
-  'upscaler-quality',
   'fg-floor',
   'rt-quality',
-  'shader-prewarm',
   'dstorage-stream',
   'audio-engine',
-  'dred-mode',
-  'cache-cap',
 ]);
 
 /** Legacy `input-mode` value found in `nohitch.deck-choices.v1`, always migrated to `auto`. */
@@ -174,6 +196,11 @@ export function restoreDeckChoices(raw: unknown): DeckChoices | null {
   if (isObject(raw.overrides)) {
     for (const [k, v] of Object.entries(raw.overrides)) {
       if (!KEPT_OVERRIDE_IDS.has(k) || typeof v !== 'string' || v.length > 80) continue;
+      // Legacy duplicate CPU core placement 'Split' maps cleanly to 'Fast' (identical in Runtime placement.rs).
+      if (k === 'cpu-cores' && (v === 'Split' || v === 'split')) {
+        overrides[k] = 'Fast';
+        continue;
+      }
       // A setting sent at launch keeps only a value the launch can send.
       if (Object.hasOwn(WIRED_OVERRIDE_VALUES, k) && !WIRED_OVERRIDE_VALUES[k].includes(v)) continue;
       overrides[k] = v;

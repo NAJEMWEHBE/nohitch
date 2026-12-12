@@ -3,8 +3,15 @@
   "cases": [
     {
       "name": "telemetry only: every Deck-owned Runtime variable is removed",
-      "settings": { "telemetry": false },
-      "env": [["NOHITCH_TELEMETRY", "0"]],
+      "settings": {
+        "telemetry": false
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "0"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -15,7 +22,26 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
@@ -34,19 +60,72 @@
         "commitReserveGb": 4
       },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PIPELINE_WORKERS", "8"],
-        ["LARP_FRAME_RATE", "120"],
-        ["LARP_UPSCALER", "dlss"],
-        ["LARP_UPSCALER_SCALE", "0.6667"],
-        ["LARP_FRAME_GENERATION", "2x"],
-        ["LARP_FRAME_GENERATOR", "dlss"],
-        ["LARP_SUBRENDER_WORKERS", "6"],
-        ["LARP_D3D12_DRED", "1"],
-        ["LARP_PREWARM_MODE", "smart"],
-        ["LARP_COMMIT_RESERVE_GB", "4"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PIPELINE_WORKERS",
+          "8"
+        ],
+        [
+          "LARP_FRAME_RATE",
+          "120"
+        ],
+        [
+          "LARP_UPSCALER",
+          "dlss"
+        ],
+        [
+          "LARP_UPSCALER_SCALE",
+          "0.6667"
+        ],
+        [
+          "LARP_FRAME_GENERATION",
+          "2x"
+        ],
+        [
+          "LARP_FRAME_GENERATOR",
+          "dlss"
+        ],
+        [
+          "LARP_SUBRENDER_WORKERS",
+          "6"
+        ],
+        [
+          "LARP_D3D12_DRED",
+          "1"
+        ],
+        [
+          "LARP_PREWARM_MODE",
+          "smart"
+        ],
+        [
+          "LARP_COMMIT_RESERVE_GB",
+          "4"
+        ]
       ],
-      "unset": [],
+      "unset": [
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ],
       "warnings": []
     },
     {
@@ -62,11 +141,26 @@
         "dredAlwaysOn": false
       },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PIPELINE_WORKERS", "6"],
-        ["LARP_FRAME_RATE", "60"],
-        ["LARP_UPSCALER", "off"],
-        ["LARP_SUBRENDER_WORKERS", "5"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PIPELINE_WORKERS",
+          "6"
+        ],
+        [
+          "LARP_FRAME_RATE",
+          "60"
+        ],
+        [
+          "LARP_UPSCALER",
+          "off"
+        ],
+        [
+          "LARP_SUBRENDER_WORKERS",
+          "5"
+        ]
       ],
       "unset": [
         "LARP_UPSCALER_SCALE",
@@ -74,17 +168,50 @@
         "LARP_FRAME_GENERATOR",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
     {
       "name": "FSR with every quality tier mapping: balanced",
-      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "balanced", "presentMode": "vsync" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "fsr",
+        "upscalerQuality": "balanced",
+        "presentMode": "vsync"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "fsr"],
-        ["LARP_UPSCALER_SCALE", "0.58"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "fsr"
+        ],
+        [
+          "LARP_UPSCALER_SCALE",
+          "0.58"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -94,17 +221,49 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
     {
       "name": "quality tier: performance",
-      "settings": { "telemetry": true, "upscalerMode": "dlss_sr", "upscalerQuality": "performance" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "dlss_sr",
+        "upscalerQuality": "performance"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "dlss"],
-        ["LARP_UPSCALER_SCALE", "0.5"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "dlss"
+        ],
+        [
+          "LARP_UPSCALER_SCALE",
+          "0.5"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -114,17 +273,49 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
     {
       "name": "quality tier: native AA renders at the full output size",
-      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "native_aa" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "fsr",
+        "upscalerQuality": "native_aa"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "fsr"],
-        ["LARP_UPSCALER_SCALE", "1.0"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "fsr"
+        ],
+        [
+          "LARP_UPSCALER_SCALE",
+          "1.0"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -134,7 +325,26 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
@@ -146,7 +356,12 @@
         "upscalerQuality": "quality",
         "presentMode": "frame_gen_dlss_g"
       },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -157,14 +372,44 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["XeSS", "Frame Generation needs DLSS or FSR"]
+      "warnings": [
+        "XeSS",
+        "Frame Generation needs DLSS or FSR"
+      ]
     },
     {
       "name": "DLSS Ray Reconstruction is refused",
-      "settings": { "telemetry": true, "upscalerMode": "dlss_rr" },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "dlss_rr"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -175,16 +420,47 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Ray Reconstruction"]
+      "warnings": [
+        "Ray Reconstruction"
+      ]
     },
     {
       "name": "frame generation with native rendering is refused",
-      "settings": { "telemetry": true, "upscalerMode": "native", "presentMode": "frame_gen_dlss_g" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "native",
+        "presentMode": "frame_gen_dlss_g"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "off"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "off"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -195,41 +471,161 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Frame Generation needs DLSS or FSR"]
+      "warnings": [
+        "Frame Generation needs DLSS or FSR"
+      ]
     },
     {
       "name": "FSR frame generation with FSR upscaling: the generator is FSR",
-      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "quality", "presentMode": "frame_gen_fsr" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "fsr",
+        "upscalerQuality": "quality",
+        "presentMode": "frame_gen_fsr"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "fsr"],
-        ["LARP_UPSCALER_SCALE", "0.6667"],
-        ["LARP_FRAME_GENERATION", "2x"],
-        ["LARP_FRAME_GENERATOR", "fsr"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "fsr"
+        ],
+        [
+          "LARP_UPSCALER_SCALE",
+          "0.6667"
+        ],
+        [
+          "LARP_FRAME_GENERATION",
+          "2x"
+        ],
+        [
+          "LARP_FRAME_GENERATOR",
+          "fsr"
+        ]
       ],
-      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED", "LARP_PREWARM_MODE", "LARP_COMMIT_RESERVE_GB"],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ],
       "warnings": []
     },
     {
       "name": "FSR frame generation works beside DLSS upscaling",
-      "settings": { "telemetry": true, "upscalerMode": "dlss_sr", "presentMode": "frame_gen_fsr" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "dlss_sr",
+        "presentMode": "frame_gen_fsr"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "dlss"],
-        ["LARP_FRAME_GENERATION", "2x"],
-        ["LARP_FRAME_GENERATOR", "fsr"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "dlss"
+        ],
+        [
+          "LARP_FRAME_GENERATION",
+          "2x"
+        ],
+        [
+          "LARP_FRAME_GENERATOR",
+          "fsr"
+        ]
       ],
-      "unset": ["LARP_PIPELINE_WORKERS", "LARP_FRAME_RATE", "LARP_UPSCALER_SCALE", "LARP_SUBRENDER_WORKERS", "LARP_D3D12_DRED", "LARP_PREWARM_MODE", "LARP_COMMIT_RESERVE_GB"],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ],
       "warnings": []
     },
     {
       "name": "FSR frame generation with native rendering is refused",
-      "settings": { "telemetry": true, "upscalerMode": "native", "presentMode": "frame_gen_fsr" },
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "native",
+        "presentMode": "frame_gen_fsr"
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "off"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "off"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -240,16 +636,46 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["FSR Frame Generation needs DLSS or FSR upscaling on"]
+      "warnings": [
+        "FSR Frame Generation needs DLSS or FSR upscaling on"
+      ]
     },
     {
       "name": "compile workers are held to the Runtime's 1 to 24",
-      "settings": { "telemetry": true, "pipelineWorkers": 9999 },
+      "settings": {
+        "telemetry": true,
+        "pipelineWorkers": 9999
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PIPELINE_WORKERS", "24"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PIPELINE_WORKERS",
+          "24"
+        ]
       ],
       "unset": [
         "LARP_FRAME_RATE",
@@ -260,16 +686,46 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["held to 24"]
+      "warnings": [
+        "held to 24"
+      ]
     },
     {
       "name": "compile workers of zero are held to 1",
-      "settings": { "telemetry": true, "pipelineWorkers": 0 },
+      "settings": {
+        "telemetry": true,
+        "pipelineWorkers": 0
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PIPELINE_WORKERS", "1"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PIPELINE_WORKERS",
+          "1"
+        ]
       ],
       "unset": [
         "LARP_FRAME_RATE",
@@ -280,9 +736,30 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["held to 1"]
+      "warnings": [
+        "held to 1"
+      ]
     },
     {
       "name": "bad numbers are never passed",
@@ -295,8 +772,14 @@
         "upscalerQuality": "ultra"
       },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_UPSCALER", "dlss"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "dlss"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -307,14 +790,47 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Compile workers 2.5", "Target FPS 0", "Sub-render workers 4", "Upscaler quality ultra"]
+      "warnings": [
+        "Compile workers 2.5",
+        "Target FPS 0",
+        "Sub-render workers 4",
+        "Upscaler quality ultra"
+      ]
     },
     {
       "name": "frame rate above 1000 and sub-render above 8 are refused",
-      "settings": { "telemetry": true, "targetFps": 1001, "subrenderWorkers": 9 },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "settings": {
+        "telemetry": true,
+        "targetFps": 1001,
+        "subrenderWorkers": 9
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -325,14 +841,45 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Target FPS 1001", "Sub-render workers 9"]
+      "warnings": [
+        "Target FPS 1001",
+        "Sub-render workers 9"
+      ]
     },
     {
       "name": "unknown upscaler and present modes are refused",
-      "settings": { "telemetry": true, "upscalerMode": "unknown", "presentMode": "triple_buffer" },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "unknown",
+        "presentMode": "triple_buffer"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -343,14 +890,44 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Upscaler mode unknown", "Present mode triple_buffer"]
+      "warnings": [
+        "Upscaler mode unknown",
+        "Present mode triple_buffer"
+      ]
     },
     {
       "name": "a tiny fraction of a worker is not a whole number",
-      "settings": { "telemetry": true, "pipelineWorkers": 1e-17 },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "settings": {
+        "telemetry": true,
+        "pipelineWorkers": 1e-17
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -361,14 +938,48 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["is not a whole number; LARP_PIPELINE_WORKERS not sent."]
+      "warnings": [
+        "is not a whole number; LARP_PIPELINE_WORKERS not sent."
+      ]
     },
     {
       "name": "a quality named like a built-in object key has no scale",
-      "settings": { "telemetry": true, "upscalerMode": "fsr", "upscalerQuality": "constructor" },
-      "env": [["NOHITCH_TELEMETRY", "1"], ["LARP_UPSCALER", "fsr"]],
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "fsr",
+        "upscalerQuality": "constructor"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "fsr"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -378,17 +989,51 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Upscaler quality constructor has no Runtime scale; LARP_UPSCALER_SCALE not sent."]
+      "warnings": [
+        "Upscaler quality constructor has no Runtime scale; LARP_UPSCALER_SCALE not sent."
+      ]
     },
     {
       "name": "prewarm mode smart and valid commit reserve pass through",
-      "settings": { "telemetry": true, "prewarmMode": "smart", "commitReserveGb": 6 },
+      "settings": {
+        "telemetry": true,
+        "prewarmMode": "smart",
+        "commitReserveGb": 6
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PREWARM_MODE", "smart"],
-        ["LARP_COMMIT_RESERVE_GB", "6"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PREWARM_MODE",
+          "smart"
+        ],
+        [
+          "LARP_COMMIT_RESERVE_GB",
+          "6"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -398,17 +1043,49 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
     {
       "name": "prewarm mode full and minimum commit reserve 1 GiB",
-      "settings": { "telemetry": true, "prewarmMode": "full", "commitReserveGb": 1 },
+      "settings": {
+        "telemetry": true,
+        "prewarmMode": "full",
+        "commitReserveGb": 1
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PREWARM_MODE", "full"],
-        ["LARP_COMMIT_RESERVE_GB", "1"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PREWARM_MODE",
+          "full"
+        ],
+        [
+          "LARP_COMMIT_RESERVE_GB",
+          "1"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -418,17 +1095,49 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
     {
       "name": "prewarm mode on_demand and maximum commit reserve 32 GiB",
-      "settings": { "telemetry": true, "prewarmMode": "on_demand", "commitReserveGb": 32 },
+      "settings": {
+        "telemetry": true,
+        "prewarmMode": "on_demand",
+        "commitReserveGb": 32
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_PREWARM_MODE", "on_demand"],
-        ["LARP_COMMIT_RESERVE_GB", "32"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PREWARM_MODE",
+          "on_demand"
+        ],
+        [
+          "LARP_COMMIT_RESERVE_GB",
+          "32"
+        ]
       ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
@@ -438,14 +1147,41 @@
         "LARP_FRAME_GENERATION",
         "LARP_FRAME_GENERATOR",
         "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED"
+        "LARP_D3D12_DRED",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
       "warnings": []
     },
     {
       "name": "unknown prewarm mode is refused and unset",
-      "settings": { "telemetry": true, "prewarmMode": "turbo" },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
+      "settings": {
+        "telemetry": true,
+        "prewarmMode": "turbo"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -456,54 +1192,47 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent."]
+      "warnings": [
+        "Pre-warm mode turbo is not one the Runtime takes (smart, full or on_demand); LARP_PREWARM_MODE not sent."
+      ]
     },
     {
       "name": "commit reserve below 1 is held to 1 GiB",
-      "settings": { "telemetry": true, "commitReserveGb": 0 },
+      "settings": {
+        "telemetry": true,
+        "commitReserveGb": 0
+      },
       "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_COMMIT_RESERVE_GB", "1"]
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_COMMIT_RESERVE_GB",
+          "1"
+        ]
       ],
-      "unset": [
-        "LARP_PIPELINE_WORKERS",
-        "LARP_FRAME_RATE",
-        "LARP_UPSCALER",
-        "LARP_UPSCALER_SCALE",
-        "LARP_FRAME_GENERATION",
-        "LARP_FRAME_GENERATOR",
-        "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED",
-        "LARP_PREWARM_MODE"
-      ],
-      "warnings": ["Commit reserve 0 GiB: the Runtime takes 1 to 32 GiB, held to 1."]
-    },
-    {
-      "name": "commit reserve above 32 is held to 32 GiB",
-      "settings": { "telemetry": true, "commitReserveGb": 64 },
-      "env": [
-        ["NOHITCH_TELEMETRY", "1"],
-        ["LARP_COMMIT_RESERVE_GB", "32"]
-      ],
-      "unset": [
-        "LARP_PIPELINE_WORKERS",
-        "LARP_FRAME_RATE",
-        "LARP_UPSCALER",
-        "LARP_UPSCALER_SCALE",
-        "LARP_FRAME_GENERATION",
-        "LARP_FRAME_GENERATOR",
-        "LARP_SUBRENDER_WORKERS",
-        "LARP_D3D12_DRED",
-        "LARP_PREWARM_MODE"
-      ],
-      "warnings": ["Commit reserve 64 GiB: the Runtime takes 1 to 32 GiB, held to 32."]
-    },
-    {
-      "name": "fractional commit reserve is not a whole number and is omitted",
-      "settings": { "telemetry": true, "commitReserveGb": 4.5 },
-      "env": [["NOHITCH_TELEMETRY", "1"]],
       "unset": [
         "LARP_PIPELINE_WORKERS",
         "LARP_FRAME_RATE",
@@ -514,9 +1243,961 @@
         "LARP_SUBRENDER_WORKERS",
         "LARP_D3D12_DRED",
         "LARP_PREWARM_MODE",
-        "LARP_COMMIT_RESERVE_GB"
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
       ],
-      "warnings": ["Commit reserve 4.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent."]
+      "warnings": [
+        "Commit reserve 0 GiB: the Runtime takes 1 to 32 GiB, held to 1."
+      ]
+    },
+    {
+      "name": "commit reserve above 32 is held to 32 GiB",
+      "settings": {
+        "telemetry": true,
+        "commitReserveGb": 64
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_COMMIT_RESERVE_GB",
+          "32"
+        ]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ],
+      "warnings": [
+        "Commit reserve 64 GiB: the Runtime takes 1 to 32 GiB, held to 32."
+      ]
+    },
+    {
+      "name": "fractional commit reserve is not a whole number and is omitted",
+      "settings": {
+        "telemetry": true,
+        "commitReserveGb": 4.5
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ]
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ],
+      "warnings": [
+        "Commit reserve 4.5 is not a whole number; LARP_COMMIT_RESERVE_GB not sent."
+      ]
+    },
+    {
+      "name": "quality tier: ultra performance sends 0.3333",
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "dlss_sr",
+        "upscalerQuality": "ultra_performance"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "dlss"
+        ],
+        [
+          "LARP_UPSCALER_SCALE",
+          "0.3333"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "DLSS frame generation supports 3x and 4x multipliers",
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "dlss_sr",
+        "presentMode": "frame_gen_dlss_g",
+        "frameGenMultiplier": "4x"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "dlss"
+        ],
+        [
+          "LARP_FRAME_GENERATION",
+          "4x"
+        ],
+        [
+          "LARP_FRAME_GENERATOR",
+          "dlss"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "FSR frame generation holds 3x and 4x to 2x with a warning",
+      "settings": {
+        "telemetry": true,
+        "upscalerMode": "fsr",
+        "presentMode": "frame_gen_fsr",
+        "frameGenMultiplier": "3x"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_UPSCALER",
+          "fsr"
+        ],
+        [
+          "LARP_FRAME_GENERATION",
+          "2x"
+        ],
+        [
+          "LARP_FRAME_GENERATOR",
+          "fsr"
+        ]
+      ],
+      "warnings": [
+        "FSR Frame Generation supports 2x only"
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER_SCALE",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "display settings: borderless/windowed, explicit resolution, DPI aware, edge scaling",
+      "settings": {
+        "telemetry": true,
+        "windowMode": "windowed",
+        "resolution": "2560x1440",
+        "edgeDpiAware": "on",
+        "edgeScaling": "none"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_BORDERLESS",
+          "windowed"
+        ],
+        [
+          "LARP_RESOLUTION",
+          "2560x1440"
+        ],
+        [
+          "LARP_EDGE_DPI_AWARE",
+          "on"
+        ],
+        [
+          "LARP_EDGE_SCALING",
+          "none"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "display auto/defaults leave LARP_RESOLUTION, DPI aware and edge scaling unset",
+      "settings": {
+        "telemetry": true,
+        "windowMode": "borderless",
+        "resolution": "auto",
+        "edgeDpiAware": "off",
+        "edgeScaling": "stretch"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_BORDERLESS",
+          "borderless"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "graphics & clarity: reflex, sharpening, anisotropy, mip bias, texture detail, DLSS preset, alias share",
+      "settings": {
+        "telemetry": true,
+        "reflex": "boost",
+        "sharpening": "0.4",
+        "anisotropy": "16",
+        "samplerMipBias": "-1.0",
+        "textureDetail": "1",
+        "dlssPreset": "K",
+        "aliasShare": "1"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_REFLEX",
+          "boost"
+        ],
+        [
+          "LARP_SHARPENING",
+          "0.4"
+        ],
+        [
+          "LARP_ANISOTROPY",
+          "16"
+        ],
+        [
+          "LARP_SAMPLER_MIP_BIAS",
+          "-1.0"
+        ],
+        [
+          "LARP_TEXTURE_DETAIL",
+          "1"
+        ],
+        [
+          "LARP_DLSS_PRESET",
+          "K"
+        ],
+        [
+          "LARP_ALIAS_SHARE",
+          "1"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "texture detail full maps to 0 and sharpening 1 normalizes to 1.0",
+      "settings": {
+        "telemetry": true,
+        "textureDetail": "full",
+        "sharpening": "1",
+        "reflex": "on",
+        "anisotropy": "auto",
+        "samplerMipBias": "auto",
+        "dlssPreset": "auto",
+        "aliasShare": "auto"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_REFLEX",
+          "on"
+        ],
+        [
+          "LARP_SHARPENING",
+          "1.0"
+        ],
+        [
+          "LARP_TEXTURE_DETAIL",
+          "0"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "performance, experimental CPU boosters and diagnostics all wire cleanly",
+      "settings": {
+        "telemetry": true,
+        "pipelineCacheCapGb": 32,
+        "dstorageCacheGb": "8",
+        "cores": "fast-shared",
+        "asyncSubmit": true,
+        "bindCache": true,
+        "lockfreeViews": true,
+        "frameTimeline": true,
+        "perfOverlay": true,
+        "stallSeconds": 45
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PIPELINE_CACHE_CAP_GB",
+          "32"
+        ],
+        [
+          "LARP_DSTORAGE_CACHE_GB",
+          "8"
+        ],
+        [
+          "LARP_CORES",
+          "fast-shared"
+        ],
+        [
+          "LARP_ASYNC_SUBMIT",
+          "1"
+        ],
+        [
+          "LARP_BIND_CACHE",
+          "1"
+        ],
+        [
+          "LARP_LOCKFREE_VIEWS",
+          "1"
+        ],
+        [
+          "LARP_FRAME_TIMELINE",
+          "1"
+        ],
+        [
+          "LARP_PERF_OVERLAY",
+          "1"
+        ],
+        [
+          "LARP_STALL_S",
+          "45"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE"
+      ]
+    },
+    {
+      "name": "invalid Phase 1 values are refused with warnings and clamped where specified",
+      "settings": {
+        "telemetry": true,
+        "windowMode": "fullscreen",
+        "resolution": "800x600",
+        "reflex": "ultra",
+        "sharpening": "2.0",
+        "anisotropy": "32",
+        "samplerMipBias": "-5.0",
+        "textureDetail": "3",
+        "dlssPreset": "Z",
+        "aliasShare": "2",
+        "pipelineCacheCapGb": 128,
+        "dstorageCacheGb": "64",
+        "cores": "turbo",
+        "stallSeconds": -5
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_PIPELINE_CACHE_CAP_GB",
+          "64"
+        ]
+      ],
+      "warnings": [
+        "Window mode fullscreen",
+        "Output resolution 800x600",
+        "NVIDIA Reflex ultra",
+        "Upscaler sharpening 2.0",
+        "Anisotropic filtering 32",
+        "Sampler mip bias -5.0",
+        "Texture detail 3",
+        "DLSS preset Z",
+        "VRAM alias sharing 2",
+        "held to 64",
+        "DirectStorage cache 64",
+        "CPU core placement turbo",
+        "Stall timeout -5"
+      ],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_CORES",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    },
+    {
+      "name": "legacy split CPU core placement falls back cleanly to fast with no warning",
+      "settings": {
+        "telemetry": true,
+        "cores": "split"
+      },
+      "env": [
+        [
+          "NOHITCH_TELEMETRY",
+          "1"
+        ],
+        [
+          "LARP_CORES",
+          "fast"
+        ]
+      ],
+      "warnings": [],
+      "unset": [
+        "LARP_PIPELINE_WORKERS",
+        "LARP_FRAME_RATE",
+        "LARP_UPSCALER",
+        "LARP_UPSCALER_SCALE",
+        "LARP_FRAME_GENERATION",
+        "LARP_FRAME_GENERATOR",
+        "LARP_SUBRENDER_WORKERS",
+        "LARP_D3D12_DRED",
+        "LARP_PREWARM_MODE",
+        "LARP_COMMIT_RESERVE_GB",
+        "LARP_BORDERLESS",
+        "LARP_EDGE_DPI_AWARE",
+        "LARP_EDGE_SCALING",
+        "LARP_REFLEX",
+        "LARP_SHARPENING",
+        "LARP_ANISOTROPY",
+        "LARP_SAMPLER_MIP_BIAS",
+        "LARP_TEXTURE_DETAIL",
+        "LARP_DLSS_PRESET",
+        "LARP_ALIAS_SHARE",
+        "LARP_PIPELINE_CACHE_CAP_GB",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_ASYNC_SUBMIT",
+        "LARP_BIND_CACHE",
+        "LARP_LOCKFREE_VIEWS",
+        "LARP_FRAME_TIMELINE",
+        "LARP_PERF_OVERLAY",
+        "LARP_STALL_S"
+      ]
+    }
+  ],
+  "overlayKeysCases": [
+    {
+      "name": "empty string uses Runtime defaults",
+      "overlayKeys": "",
+      "userSet": null,
+      "valid": true,
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "spaces-only string uses Runtime defaults",
+      "overlayKeys": "   ",
+      "userSet": null,
+      "valid": true,
+      "env": [],
+      "warnings": []
+    },
+    {
+      "name": "single-letter f and g with modifier (rctrl+f,rctrl+g) are accepted identically in TS and Rust",
+      "overlayKeys": "rctrl+f,rctrl+g",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "rctrl+f,rctrl+g"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "bare single-letter keys (f,g) are accepted",
+      "overlayKeys": "f,g",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "f,g"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "standard F-key chords (rshift+f12,rshift+f11) are accepted",
+      "overlayKeys": "rshift+f12,rshift+f11",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "rshift+f12,rshift+f11"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "named key and numpad key (rctrl+home,numpad0) are accepted",
+      "overlayKeys": "rctrl+home,numpad0",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "rctrl+home,numpad0"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "tab inside chord is rejected in both TS and Rust",
+      "overlayKeys": "rctrl+\tf,rctrl+g",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "tabs or control characters"
+      ]
+    },
+    {
+      "name": "tab after comma is rejected in both TS and Rust",
+      "overlayKeys": "rshift+f12,\trshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "tabs or control characters"
+      ]
+    },
+    {
+      "name": "newline control character is rejected in both TS and Rust",
+      "overlayKeys": "rshift+f12,rshift+f11\n",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "tabs or control characters"
+      ]
+    },
+    {
+      "name": "reserved NoHitch hotkey F10 is rejected",
+      "overlayKeys": "rshift+f10,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "reserved for NoHitch"
+      ]
+    },
+    {
+      "name": "sideless modifier is rejected",
+      "overlayKeys": "shift+f12,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "Name the side of the modifier"
+      ]
+    },
+    {
+      "name": "duplicate toggle and cycle chords are rejected",
+      "overlayKeys": "rshift+f12,right_shift+f12",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "cannot be the same"
+      ]
+    },
+    {
+      "name": "out-of-range F25 key is rejected",
+      "overlayKeys": "rshift+f25,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "not a recognised key"
+      ]
+    },
+    {
+      "name": "single chord without comma is rejected",
+      "overlayKeys": "rshift+f12",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "two keys split by a comma"
+      ]
+    },
+    {
+      "name": "leading plus gives an empty modifier, refused",
+      "overlayKeys": "+f12,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "(\"\" is not a valid modifier.)"
+      ]
+    },
+    {
+      "name": "byte-order mark before the second chord is refused (Rust trim keeps it)",
+      "overlayKeys": "rshift+f12,﻿rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "is not a valid modifier."
+      ]
+    },
+    {
+      "name": "byte-order mark at the start of the value is refused (Rust trim keeps it)",
+      "overlayKeys": "﻿rshift+f12,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "is not a valid modifier."
+      ]
+    },
+    {
+      "name": "Kelvin sign is not lowercased to k (ASCII lowercasing only)",
+      "overlayKeys": "rshift+K,rshift+f11",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "is not a recognised key."
+      ]
+    },
+    {
+      "name": "upper-case ASCII K is lowercased and accepted",
+      "overlayKeys": "RShift+K,rshift+f11",
+      "userSet": null,
+      "valid": true,
+      "env": [
+        [
+          "LARP_OVERLAY_KEYS",
+          "RShift+K,rshift+f11"
+        ]
+      ],
+      "warnings": []
+    },
+    {
+      "name": "C1 control character (next line) is refused as a control character",
+      "overlayKeys": "rshift+f12,rshift+f11\u0085",
+      "userSet": null,
+      "valid": false,
+      "env": [],
+      "warnings": [
+        "cannot contain tabs or control characters"
+      ]
+    },
+    {
+      "name": "user PC env LARP_OVERLAY_KEYS wins over valid Deck choice",
+      "overlayKeys": "rctrl+f,rctrl+g",
+      "userSet": "f5,f6",
+      "valid": true,
+      "env": [],
+      "warnings": [
+        "already set on this PC"
+      ]
     }
   ]
 }

@@ -277,7 +277,11 @@ describe('Auto-Detect engine (recommendForHost)', () => {
       'Upscaler',
       'Upscaler quality',
       'Frame generation',
+      'NVIDIA Reflex',
+      'Anisotropic filtering',
+      'Texture detail',
       'Target FPS',
+      'CPU core placement',
       'Compile workers',
       'Commit reserve',
       'Pipeline pre-warm',
@@ -291,12 +295,12 @@ describe('Auto-Detect engine (recommendForHost)', () => {
         expect(line.startsWith(`${AUTO_DETECT_REASON_LABELS[i]}: `)).toBe(true);
         expect(line.length).toBeGreaterThan(30);
       });
-      expect(r.reasons[3]).toContain(`${r.profile.targetFps} FPS`);
-      expect(r.reasons[4]).toContain(`${r.profile.compileWorkersCap}`);
-      expect(r.reasons[5]).toContain(`${r.profile.commitReserveGb} GB`);
-      expect(r.reasons[6]).toMatch(/^Pipeline pre-warm: Smart Pre-warm/);
-      expect(r.reasons[7]).toContain(`${r.profile.subrenderWorkers}`);
-      expect(r.reasons[8]).toMatch(/^DRED: off/);
+      expect(r.settings['target-fps'].reason).toContain(`${r.profile.targetFps} FPS`);
+      expect(r.settings['compile-workers'].reason).toContain(`${r.profile.compileWorkersCap}`);
+      expect(r.settings['commit-reserve'].reason).toContain(`${r.profile.commitReserveGb} GB`);
+      expect(r.settings['prewarm-mode'].reason).toMatch(/^Pipeline pre-warm: Smart Pre-warm/);
+      expect(r.settings['subrender-workers'].reason).toContain(`${r.profile.subrenderWorkers}`);
+      expect(r.settings.dred.reason).toMatch(/^DRED: off/);
     }
   });
 
@@ -327,7 +331,7 @@ describe('Auto-Detect engine (recommendForHost)', () => {
     expect(noRam.profile.commitReserveGb).toBe(6);
     expect(noRam.settings['commit-reserve'].certainty).toBe('estimate');
     expect(noRam.hardwareSummary).toMatch(/RAM not detected/);
-    expect(noRam.reasons[4]).toMatch(/RAM was not detected/);
+    expect(noRam.settings['compile-workers'].reason).toMatch(/RAM was not detected/);
     expect(noRam.settings['commit-reserve'].reason).toMatch(/RAM was not detected/);
 
     const override = recommendForHost(p32, 8);
@@ -380,7 +384,11 @@ const SETTING_IDS: AutoDetectSettingId[] = [
   'upscaler',
   'upscaler-quality',
   'frame-generation',
+  'reflex',
+  'anisotropy',
+  'texture-detail',
   'target-fps',
+  'cores',
   'compile-workers',
   'commit-reserve',
   'prewarm-mode',
@@ -442,7 +450,11 @@ describe('Auto-Detect choices (bias and VRR)', () => {
         'upscaler-quality': t.certainty.upscalerQuality,
         // Only the safe profile settles frame generation; otherwise the display and the aim decide.
         'frame-generation': t.profileId.startsWith('fallback-') ? 'certain' : 'estimate',
+        reflex: t.certainty.reflex,
+        anisotropy: t.certainty.anisotropy,
+        'texture-detail': t.certainty.textureDetail,
         'target-fps': generator ? 'estimate' : t.certainty.targetFps,
+        cores: t.certainty.cores,
         'compile-workers': t.certainty.compileWorkers,
         'commit-reserve': t.certainty.commitReserve,
         'prewarm-mode': t.certainty.prewarmMode,
@@ -478,7 +490,11 @@ describe('Auto-Detect choices (bias and VRR)', () => {
         upscaler: `Upscaler: ${upscaler}`,
         'upscaler-quality': `Upscaler quality: ${r.overrides['upscaler-quality']} (`,
         'frame-generation': fg ? `Frame generation: ${fg} Frame Generation 2x on` : 'Frame generation: off',
+        reflex: `NVIDIA Reflex: ${r.overrides['nvidia-reflex']}`,
+        anisotropy: `Anisotropic filtering: ${r.overrides.anisotropy}`,
+        'texture-detail': `Texture detail: ${r.overrides['texture-detail']}`,
         'target-fps': `Target FPS: ${r.profile.targetFps} FPS (`,
+        cores: `CPU core placement: ${r.overrides['cpu-cores']}`,
         'compile-workers': `Compile workers: ${r.profile.compileWorkersCap},`,
         'commit-reserve': `Commit reserve: ${r.profile.commitReserveGb} GB,`,
         'prewarm-mode': 'Pipeline pre-warm: Smart Pre-warm,',
@@ -505,8 +521,9 @@ describe('Auto-Detect choices (bias and VRR)', () => {
     expect(r.profile.targetFps).toBe(60);
     expect(r.settings['target-fps'].reason).toContain('the game runs at 60 and Frame Generation shows about 120 on the 120 Hz display');
     expect(r.settings['target-fps'].certainty).toBe('estimate');
-    expect(r.notWired.join(' ')).toMatch(/Reflex/);
-    expect(r.notWired.join(' ')).not.toMatch(/VRR/);
+    // NVIDIA Reflex is now wired directly as LARP_REFLEX (On + Boost with DLSS Frame Gen).
+    expect(r.overrides['nvidia-reflex']).toBe('On + Boost');
+    expect(r.notWired.join(' ')).not.toMatch(/Reflex|VRR/);
   });
 
   it('144 Hz with VRR unsure: Frame Generation on, the game targets 70', () => {

@@ -59,7 +59,7 @@
     "displayHzSnapToleranceHz": 0.1,
     "dxrTierRtClass": 1.1,
     "upscalerQualityMinVramGb": 12,
-    "upscalerQualityScalePercent": { "Native AA": 100, "Quality": 67, "Balanced": 58, "Performance": 50 },
+    "upscalerQualityScalePercent": { "Native AA": 100, "Quality": 67, "Balanced": 58, "Performance": 50, "Ultra Performance": 33 },
     "vramShieldMaxVramGb": 10,
     "vramShieldMiB": 512,
     "intelConservativeShieldMaxVramGb": 8,
