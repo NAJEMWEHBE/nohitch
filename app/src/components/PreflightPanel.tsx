@@ -6,8 +6,10 @@ interface PreflightPanelProps {
   verdict: 'READY' | 'CHECK' | 'BLOCKED';
   checks: PreflightCheck[];
   simulateFault: boolean;
-  onToggleSimulateFault: () => void;
+  onToggleSimulateFault?: () => void;
   onRerunPreflight: () => void;
+  onAction?: (check: PreflightCheck) => void;
+  probePending?: boolean;
   lastCheckedLabel: string;
 }
 
@@ -17,6 +19,8 @@ export function PreflightPanel({
   simulateFault,
   onToggleSimulateFault,
   onRerunPreflight,
+  onAction,
+  probePending = false,
   lastCheckedLabel,
 }: PreflightPanelProps) {
   const { t } = useI18n();
@@ -39,16 +43,22 @@ export function PreflightPanel({
               verdict === 'BLOCKED' ? 'is-blocked' : verdict === 'CHECK' ? 'is-check' : 'is-ready'
             }`}
           >
-            {formatVerdict(verdict, t)}
+            {probePending ? t('preflight.verdictChecking') : formatVerdict(verdict, t)}
           </div>
-          <div className="kd-subtitle">{t('preflight.lastVerified', { label: lastCheckedLabel })}</div>
+          <div className="kd-subtitle">
+            {probePending
+              ? t('preflight.checkingHostEnvironment')
+              : t('preflight.lastVerified', { label: lastCheckedLabel })}
+          </div>
         </div>
         <div className="kd-row-actions">
-          <button type="button" className="kd-key is-muted" onClick={onToggleSimulateFault}>
-            {simulateFault ? t('preflight.clearSimulatedFault') : t('preflight.testBlockedState')}
-          </button>
-          <button type="button" className="kd-key" onClick={onRerunPreflight}>
-            {t('preflight.runPreflight')}
+          {onToggleSimulateFault ? (
+            <button type="button" className="kd-key is-muted" onClick={onToggleSimulateFault}>
+              {simulateFault ? t('preflight.clearSimulatedFault') : t('preflight.testBlockedState')}
+            </button>
+          ) : null}
+          <button type="button" className="kd-key" disabled={probePending} onClick={onRerunPreflight}>
+            {probePending ? t('preflight.checkingHostShort') : t('preflight.runPreflight')}
           </button>
         </div>
       </div>
@@ -80,24 +90,43 @@ export function PreflightPanel({
                 title={statusLabel(check.status)}
               />
               <strong style={{ fontWeight: 600 }}>{check.label}</strong>
-              <span style={{ color: 'var(--kd-text-mid)' }}>{check.detail}</span>
-              <span
-                style={{
-                  fontWeight: 600,
-                  color:
-                    check.status === 'blocked'
-                      ? 'var(--kd-flag-red)'
-                      : check.status === 'check'
-                        ? 'var(--kd-kerosene)'
-                        : 'var(--kd-text-low)',
-                }}
-              >
-                {check.status === 'pass'
-                  ? t('preflight.statusClear')
-                  : check.status === 'unchecked'
-                    ? t('preflight.statusNotChecked')
-                    : check.action ?? statusLabel(check.status)}
+              <span style={{ color: 'var(--kd-text-mid)' }}>
+                {check.detail}
+                {check.advice ? (
+                  <span
+                    style={{
+                      display: 'block',
+                      marginTop: 4,
+                      fontWeight: 600,
+                      color: check.status === 'blocked' ? 'var(--kd-flag-red)' : 'var(--kd-kerosene)',
+                    }}
+                  >
+                    {check.advice}
+                  </span>
+                ) : null}
               </span>
+              {check.status === 'pass' ? (
+                <span style={{ fontWeight: 600, color: 'var(--kd-text-low)' }}>{t('preflight.statusClear')}</span>
+              ) : check.status === 'unchecked' ? (
+                <span style={{ fontWeight: 600, color: 'var(--kd-text-low)' }}>{t('preflight.statusNotChecked')}</span>
+              ) : check.actionKind ? (
+                <button
+                  type="button"
+                  className={`kd-key ${check.status === 'blocked' ? 'is-danger' : 'is-muted'}`}
+                  onClick={() => onAction?.(check)}
+                >
+                  {check.action ?? statusLabel(check.status)}
+                </button>
+              ) : (
+                <span
+                  style={{
+                    fontWeight: 600,
+                    color: check.status === 'blocked' ? 'var(--kd-flag-red)' : 'var(--kd-kerosene)',
+                  }}
+                >
+                  {check.action ?? statusLabel(check.status)}
+                </span>
+              )}
             </div>
           ))}
         </div>

@@ -1015,12 +1015,21 @@ struct GateState<T> {
     /// Bytes queued and being written.
     bytes: u64,
     created: bool,
+    /// Producers waiting for room (tests: a waiter is known to wait).
+    #[cfg(test)]
+    waiting: usize,
 }
 
 impl<T> ByteGate<T> {
     pub(crate) const fn new() -> ByteGate<T> {
         ByteGate {
-            state: Mutex::new(GateState { queue: VecDeque::new(), bytes: 0, created: false }),
+            state: Mutex::new(GateState {
+                queue: VecDeque::new(),
+                bytes: 0,
+                created: false,
+                #[cfg(test)]
+                waiting: 0,
+            }),
             work: Condvar::new(),
             room: Condvar::new(),
         }
@@ -1028,6 +1037,12 @@ impl<T> ByteGate<T> {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, GateState<T>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Producers waiting for room now.
+    #[cfg(test)]
+    fn waiting(&self) -> usize {
+        self.lock().waiting
     }
 
     /// Queues `item` of `bytes` when it fits under `limit` with what is
@@ -1041,7 +1056,15 @@ impl<T> ByteGate<T> {
                 return Err(item);
             }
             waited = true;
+            #[cfg(test)]
+            {
+                s.waiting += 1;
+            }
             s = self.room.wait(s).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                s.waiting -= 1;
+            }
         }
         s.bytes += bytes;
         s.queue.push_back((item, bytes));
@@ -1658,7 +1681,12 @@ mod tests {
                 queued.store(true, SeqCst);
                 waited
             });
-            std::thread::sleep(Duration::from_millis(150));
+            // Until the worker waits for room (a fixed sleep let a late
+            // worker find the room already made, and not wait).
+            while gate.waiting() == 0 {
+                assert!(!queued.load(SeqCst), "a worker queued past the limit");
+                std::thread::yield_now();
+            }
             assert!(!queued.load(SeqCst), "a worker queued past the limit");
             // The writer takes and writes the first: room for the second.
             assert_eq!(gate.next(), Next::Entry(1, 90));

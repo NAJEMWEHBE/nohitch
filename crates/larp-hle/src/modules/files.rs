@@ -105,7 +105,7 @@ const LONG: usize = 248;
 /// here (`..` stops at the root).
 fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
+    let out = if root.starts_with(&VERBATIM) {
         root.to_vec()
     } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
         let mut out = VERBATIM.to_vec();
@@ -115,6 +115,13 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
     } else {
         [&VERBATIM[..], root].concat()
     };
+    clamped(out, tail)
+}
+
+/// `root` and `tail` joined with `\`, `.` and `..` resolved here (`..`
+/// stops at the root). A drive root keeps its separator.
+fn clamped(mut out: Vec<u16>, tail: &[u16]) -> Vec<u16> {
+    let backslash = u16::from(b'\\');
     while out.last() == Some(&backslash) {
         out.pop();
     }
@@ -128,11 +135,20 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
             _ => parts.push(part),
         }
     }
+    if parts.is_empty() && out.last() == Some(&u16::from(b':')) {
+        out.push(backslash);
+    }
     for part in parts {
         out.push(backslash);
         out.extend_from_slice(part);
     }
     out
+}
+
+/// Whether `tail` names a parent folder anywhere (`..` as a component).
+fn climbs(tail: &[u16]) -> bool {
+    let dot = u16::from(b'.');
+    tail.split(|c| SEPARATORS.contains(c)).any(|part| part == [dot; 2])
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
@@ -153,25 +169,25 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
+    // The `\\?\` form asked for, or needed for the length: built from the
+    // root's own form (a UNC root becomes `\\?\UNC\..`).
+    if !prefix.is_empty() || root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
         return Some(out);
     }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
+    // The host would resolve `..` above the root: resolved here instead.
+    if climbs(tail) {
+        let mut out = clamped(root.clone(), tail);
+        out.push(0);
+        return Some(out);
+    }
+    let mut out = root.clone();
     // `X:` and `X:name` are relative to the root.
     if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
         out.push(b'\\'.into());
     }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
-        }
-    }));
+    out.extend_from_slice(tail);
     out.push(0);
     Some(out)
 }
@@ -209,9 +225,15 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
     );
 }
 
+/// The host path, NUL-terminated, of a title's wide `path` if it is on a
+/// virtual drive.
+pub(crate) fn host_wide(path: *const u16) -> Option<Vec<u16>> {
+    wide(path).1
+}
+
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
-fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+pub(crate) fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
@@ -793,5 +815,50 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn host(path: &str) -> String {
+        let out = translate(&w(path)).expect("a path on a mounted drive");
+        assert_eq!(out.last(), Some(&0));
+        String::from_utf16(&out[..out.len() - 1]).unwrap()
+    }
+
+    #[test]
+    fn dotdot_stops_at_the_mount_root() {
+        mount_at('Q', Path::new(r"C:\fake\mount"));
+        assert_eq!(host(r"Q:\..\..\Windows\win.ini"), r"C:\fake\mount\Windows\win.ini");
+        assert_eq!(host("Q:/a/../../b.txt"), r"C:\fake\mount\b.txt");
+        assert_eq!(host(r"Q:..\x"), r"C:\fake\mount\x");
+        // Paths without `..` are as before.
+        assert_eq!(host(r"Q:\dir\file.bin"), r"C:\fake\mount\dir\file.bin");
+        assert_eq!(host(r"Q:\dir\"), r"C:\fake\mount\dir\");
+        assert_eq!(host("Q:name"), r"C:\fake\mount\name");
+    }
+
+    #[test]
+    fn verbatim_drive_root_keeps_its_separator() {
+        mount_at('S', Path::new(r"C:\"));
+        let tail = r"\a\..".repeat(60);
+        assert_eq!(host(&format!("S:{tail}")), r"\\?\C:\");
+        assert_eq!(host(&format!(r"S:{tail}\x")), r"\\?\C:\x");
+    }
+
+    #[test]
+    fn explicit_verbatim_on_a_unc_root() {
+        mount_at('R', Path::new(r"\\server\share\pkg"));
+        assert_eq!(host(r"\\?\R:\a.txt"), r"\\?\UNC\server\share\pkg\a.txt");
+        mount_at('P', Path::new(r"\\?\C:\fake\long"));
+        assert_eq!(host(r"\\?\P:\a/b.txt"), r"\\?\C:\fake\long\a\b.txt");
+        mount_at('O', Path::new(r"C:\fake\plain"));
+        assert_eq!(host(r"\\?\O:\a/b.txt"), r"\\?\C:\fake\plain\a\b.txt");
     }
 }

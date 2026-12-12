@@ -683,8 +683,9 @@ export const ar: TranslationDictionary = {
 
   // ── Shader Inspector ────────────────────────────────────────────────────
   'shaders.pageTitle': 'فاحص دقة المظلّلات والرسوميات',
-  'shaders.pageSubtitle': 'تدقيق حي لمظلّلات \u2066NoHitch\u2069 البديلة الأصلية بالكامل، وحرّاس الدقة، وعروض بنية الأشعة.',
-  'shaders.heroTotalLabel': 'المظلّلات البديلة (مخزون الأساس الحقيقي)',
+  'shaders.pageSubtitle':
+    'قائمة المظلّلات المرفقة (لقطة ثابتة وقت البناء للمظلّلات البديلة وحرّاس الدقة وعروض بنية الأشعة).',
+  'shaders.heroTotalLabel': 'قائمة المظلّلات المرفقة (لقطة ثابتة)',
   'shaders.heroSourceBase': 'أساس المصدر: \u2066{sourceBase}\u2069',
   'shaders.heroPreciseLabel': 'محدِّدات حارس الدقة',
   'shaders.heroFaultsFoot': 'أخطاء \u2066RGB9E5\u2069 المكتشفة: \u2066{count}\u2069',
@@ -717,7 +718,7 @@ export const ar: TranslationDictionary = {
   // ── Stall Diagnostics ───────────────────────────────────────────────────
   'stalls.pageTitle': 'تشخيص التقطّع',
   'stalls.pageSubtitle': 'مصنّف حوادث حتمي (\u2066nohitch.stall.v1\u2069) مع فك دقيق لأخطاء \u2066DXGI\u2069 وخطوات العلاج.',
-  'stalls.injectTitle': 'محاكاة سيناريو تشخيصي (لاختبار المصنّف مباشرة)',
+  'stalls.injectTitle': 'محاكاة سيناريو تشخيصي (معاينة مطوّر في المتصفح)',
   'stalls.injectGpu': 'قفزة \u2066GPU\u2069 (\u206656 ms\u2069)',
   'stalls.injectShader': 'دفعة مظلّلات (\u206614\u2069 إطارًا)',
   'stalls.injectCommit': 'ضغط \u2066Commit\u2069 (\u20666\u2069 إطارات)',
@@ -1165,6 +1166,101 @@ export const ar: TranslationDictionary = {
   'quickGuide.nav.next': 'التالي',
   'quickGuide.nav.startCompact': 'ابدأ في اللعب المختصر',
 
+  // ── Honest desktop/preview telemetry, preflight & status keys ───────────
+  'topbar.badgeBrowserPreview': 'معاينة المتصفح (محاكاة)',
+  'topbar.badgeLiveRuntime': 'بيئة التشغيل حية',
+  'topbar.badgeLaunching': 'جارٍ إطلاق بيئة التشغيل…',
+  'topbar.badgeWaitingFrames': 'بيئة التشغيل نشطة · بانتظار الإطارات',
+  'topbar.badgeDesktopIdle': 'جاهز على سطح المكتب · بيئة التشغيل خاملة',
+  'deck.waitingForRuntime': 'بانتظار بيئة تشغيل اللعبة',
+  'deck.waitingForRuntimePeriod': 'بانتظار بيئة تشغيل اللعبة.',
+  'deck.sessionLive': 'جلسة حية',
+  'deck.sessionLastRun': 'آخر تشغيل (خامل)',
+  'deck.sessionLastRunAt': 'آخر تشغيل (خامل · \u2066{time}\u2069)',
+  'deck.sessionSimulated': 'معاينة المتصفح (محاكاة)',
+  'deck.heroBundledShadersFootSingular': 'مظلّلات مرفقة: \u2066{total}\u2069 (متحقَّق \u2066RGB9E5\u2069: \u2066{verified}\u2069) · خطأ \u2066{faults}\u2069',
+  'deck.heroBundledShadersFootPlural': 'مظلّلات مرفقة: \u2066{total}\u2069 (متحقَّق \u2066RGB9E5\u2069: \u2066{verified}\u2069) · أخطاء: \u2066{faults}\u2069',
+  'deck.pacingSummaryMetricsFormatted':
+    'المتوسط \u2066{mean}\u2069 · أدنى \u20661%\u2069: \u2066{low1} FPS\u2069 · أدنى \u20660.1%\u2069: \u2066{low01} FPS\u2069',
+  'deck.zeroFramesCaptured': '\u20660\u2069 إطارات ملتقطة · أطلق لعبة لتسجيل انتظام الإطارات والتقطّعات.',
+  'deck.pitwallSubtitleLive':
+    'بيانات أداء حية (لقطات \u2066~4 Hz\u2069 · {session})، وأدنى \u20661%\u2069 و\u20660.1%\u2069 وفق \u2066CapFrameX\u2069، وميزانية \u2066Commit\u2069 في \u2066Windows\u2069، وتشخيص التقطّع.',
+  'deck.pitwallSubtitlePreview':
+    'راسم محاكى لمعاينة المتصفح، وأدنى \u20661%\u2069 و\u20660.1%\u2069 وفق \u2066CapFrameX\u2069، وميزانية \u2066Commit\u2069 في \u2066Windows\u2069، وتشخيص التقطّع.',
+  'deck.resumeStreamPlain': 'استئناف البث',
+  'deck.waitingAndTargetFoot': 'بانتظار بيئة تشغيل اللعبة · المستهدف \u2066{targetMs} ms\u2069',
+  'deck.lowsFootFormatted': 'أدنى \u20660.1%\u2069: \u2066{low01} FPS\u2069 · تذبذب \u2066P95\u2069: \u2066{jitter}\u2069',
+  'deck.scopeShadersCountSession': 'مظلّلات مجمّعة: \u2066{compiled}\u2069 · الطابور \u2066{queue}\u2069 · {session}',
+  'deck.scopeQueueSession': 'الطابور \u2066{queue}\u2069 · {session}',
+  'deck.vramNotAvailable': 'غير متاح',
+  'deck.vramWaitingFoot': 'بانتظار بيانات بيئة التشغيل',
+  'deck.vramNotReportedFoot': 'لم تُبلغ عنه بيئة التشغيل',
+  'deck.vramUsedUnit': '\u2066GiB\u2069 مستخدمة',
+  'deck.vramBudgetNotReportedFoot': 'لم يُبلَّغ عن ميزانية \u2066VRAM\u2069',
+  'launch.resumeDeck': 'استئناف اللوحة',
+  'launch.hiddenGamingCollecting': '{status} يستمر جمع البيانات في الخلفية؛ وتتوقف الرسوم أثناء اللعب.',
+  'launch.telemetryFeedError': 'خطأ في بيانات الأداء: {error}',
+  'launch.statusStoppedByUser': 'أُوقفت من قِبل المستخدم.',
+  'backend.cannotOpenFilePicker': 'تعذّر فتح نافذة اختيار الملف: {error}',
+  'backend.cannotReadRuntimeStatus': 'تعذّرت قراءة حالة بيئة التشغيل: {error}',
+  'backend.cannotStopRuntime': 'تعذّر إيقاف بيئة التشغيل: {error}',
+  'preflight.verdictChecking': 'جارٍ الفحص',
+  'preflight.checkingHostEnvironment': 'جارٍ فحص بيئة الجهاز…',
+  'preflight.checkingHostShort': 'جارٍ فحص الجهاز…',
+  'preflight.browserPreviewNotProbed': 'معاينة المتصفح (لم يُفحص)',
+  'preflight.lastCheckedBrowserPreview': '\u2066{time}\u2069 (معاينة المتصفح)',
+  'preflight.lastCheckedProbeFailed': '\u2066{time}\u2069 (فشل فحص الجهاز: {error})',
+  'preflight.lastCheckedAdapter': '\u2066{time}\u2069 (\u2066{adapter}\u2069، الأنوية المنطقية: \u2066{cores}\u2069)',
+  'preflight.lastCheckedNoReport': '\u2066{time}\u2069 (لم يُعد فحص الجهاز تقريرًا)',
+  'preflight.check.hostProbe.detailFailed': 'فشل فحص الجهاز: {error}',
+  'preflight.check.hostProbe.detailPending': 'جارٍ فحص النظام والمجلدات وبطاقة \u2066GPU\u2069 عبر \u2066DXGI\u2069…',
+  'preflight.check.hostProbe.detailIncomplete': 'لم يكتمل فحص الجهاز بعد.',
+  'preflight.check.hostProbe.detailPreviewDxgi':
+    'معاينة المتصفح: شغّل داخل تطبيق \u2066Tauri\u2069 لسطح المكتب لفحص النظام والمجلدات وبطاقة \u2066GPU\u2069 عبر \u2066DXGI\u2069.',
+  'preflight.check.hostProbe.actionRetry': 'إعادة فحص الجهاز',
+  'preflight.check.hostProbe.actionRun': 'تشغيل فحص الجهاز',
+  'preflight.check.hostProbe.vramKnown': '\u2066{gib} GiB VRAM\u2069',
+  'preflight.check.hostProbe.vramUnknown': 'ذاكرة \u2066VRAM\u2069 غير معروفة',
+  'preflight.check.hostProbe.dxrKnown': '\u2066DXR {tier}\u2069',
+  'preflight.check.hostProbe.dxrUnknown': '\u2066DXR\u2069 غير معروف',
+  'preflight.check.hostProbe.gpuValid': '\u2066{adapter}\u2069 ({vram}، {dxr})',
+  'preflight.check.hostProbe.gpuFallback': 'تراجع فحص \u2066GPU\u2069 (\u2066{mode}\u2069): تعذّرت قراءة البطاقة عبر \u2066DXGI\u2069',
+  'preflight.check.hostProbe.folderWritable': 'مجلد الحالة قابل للكتابة',
+  'preflight.check.hostProbe.folderNotWritable': 'لا يستطيع \u2066NoHitch\u2069 الكتابة في مجلد حالته',
+  'preflight.check.hostProbe.detailMeasured': '\u2066{os}/{arch}\u2069 · الأنوية المنطقية: \u2066{cores}\u2069 · {gpu} · {folder}.',
+  'preflight.check.shaderPrecision.manifestBreakdown':
+    'قائمة المظلّلات المرفقة (عدد المظلّلات: \u2066{count}\u2069 — متحقَّق \u2066RGB9E5\u2069: \u2066{verified}\u2069، محمي: \u2066{guarded}\u2069، قياسي: \u2066{standard}\u2069)',
+  'preflight.check.shaderPrecision.manifestSimple':
+    'قائمة المظلّلات المرفقة (عدد المظلّلات: \u2066{count}\u2069، \u20660\u2069 أخطاء \u2066RGB9E5\u2069)',
+  'preflight.check.shaderPrecision.installDirFound':
+    'مجلد \u2066shader-replace\u2069: ملفات \u2066DXIL\u2069 مجمّعة بجانب بيئة التشغيل: \u2066{count}\u2069.',
+  'preflight.check.shaderPrecision.installDirEmpty':
+    'مجلد \u2066shader-replace\u2069: ملفات \u2066DXIL\u2069 مجمّعة بجانب بيئة التشغيل: \u20660\u2069.',
+  'preflight.check.shaderPrecision.detailBundled': '{manifest}.',
+  'preflight.check.shaderPrecision.detailBundledWithInstallDir': '{manifest} · {installNote}',
+  'preflight.check.shaderPrecision.actionOpenInspector': 'فتح فاحص المظلّلات',
+  'preflight.check.vendorUpscaler.detailMissingStreamline':
+    'لم يُعثر على مكتبة توليد الإطارات \u2066Streamline DLSS (sl.interposer.dll)\u2069 في \u2066LARP_STREAMLINE_DIR\u2069 أو مجلد \u2066streamline\\\u2069 لبيئة التشغيل؛ لن يعمل \u2066DLSS FG\u2069 حتى تتوفر هناك.',
+  'preflight.check.vendorUpscaler.detailMissingFsr':
+    'لم يُعثر على مكتبة \u2066AMD FidelityFX FSR (amd_fidelityfx_loader_dx12.dll)\u2069؛ اضبط \u2066LARP_FSR_PATH\u2069 إلى المجلد الذي يحويها وإلا ستستخدم اللعبة رافع الدقة الخاص بها.',
+  'preflight.check.vendorUpscaler.actionReviewSettings': 'مراجعة الإعدادات',
+  'preflight.check.vendorUpscaler.probedVendor': 'المكتشف \u2066{vendor}\u2069',
+  'preflight.check.vendorUpscaler.detailMatchDlssOverride':
+    'الوضع الفعّال \u2066{upscalerMode} / {presentMode}\u2069 متوافق مع {vendor} (يستخدم نواة \u2066NGX\u2069 في تعريف \u2066NVIDIA\u2069؛ تم رصد تجاوز \u2066LARP_DLSS_PATH\u2069).',
+  'preflight.check.vendorUpscaler.detailMatchDlssNgx':
+    'الوضع الفعّال \u2066{upscalerMode} / {presentMode}\u2069 متوافق مع {vendor} (يستخدم نواة \u2066NGX\u2069 في تعريف \u2066NVIDIA\u2069).',
+  'preflight.check.commitHeadroom.detailConfigured':
+    'الهدف المضبوط: احتياطي \u2066Commit\u2069 هو \u2066{reserveGb} GiB\u2069 ويُرسَل في \u2066LARP_COMMIT_RESERVE_GB\u2069. مسارات التجميع \u2066{compileWorkers}\u2069 وتُرسَل في \u2066LARP_PIPELINE_WORKERS\u2069. لا يُقاس \u2066Commit\u2069 النظام في فحص الجاهزية.',
+  'preflight.check.flipIsolation.detailConfiguredPaused':
+    'إعداد اللوحة المضبوط: تتوقف الرسوم عند إخفاء اللوحة (لا تُفحص حالة \u2066DWM\u2069 الفعلية)؛ وتظل تتحقق من بيئة التشغيل مرة كل ثانية.',
+  'preflight.check.flipIsolation.detailConfiguredActive':
+    'إعداد اللوحة المضبوط: تستمر الرسوم في العرض عند إخفاء اللوحة؛ وقد يستهلك ذلك تركيب \u2066DWM\u2069.',
+  'preflight.check.flipIsolation.actionOpenSettings': 'فتح الإعدادات',
+  'preflight.check.cleanPaths.actionRecheck': 'إعادة فحص المجلدات',
+  'shaders.heroBreakdown': 'متحقَّق \u2066RGB9E5\u2069: \u2066{verified}\u2069 · محمي: \u2066{guarded}\u2069 · قياسي: \u2066{standard}\u2069',
+  'oscilloscope.waitingForRuntime': 'بانتظار بيئة تشغيل اللعبة — ستظهر الإطارات فور تشغيل لعبة.',
+  'oscilloscope.cursorCpuEmpty': '\u2066CPU —\u2069',
+  'oscilloscope.cursorGpuEmpty': '\u2066GPU —\u2069',
   // ── Controls Tab, Device Badge & Quick Guide Card 6 ─────────────────────
   'nav.controls': 'التحكم',
   'settings.wired.input-mode': 'مباشر في ملف الأزرار: \u2066InputMode (bindings.ini)\u2069',

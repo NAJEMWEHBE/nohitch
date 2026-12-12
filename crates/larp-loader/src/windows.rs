@@ -214,9 +214,14 @@ impl LoadedImage {
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
-            // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
-            ImportSymbol::Ordinal(o) => unsafe { GetProcAddress(self.module, *o as usize as _) }
-                .map(|f| f as *const () as usize),
+            // `GetProcAddress` answers any ordinal inside the export table's
+            // range, a gap of a sparse table too (with the image base): only
+            // an ordinal the image exports is looked up.
+            ImportSymbol::Ordinal(o) if self.info.exports.iter().any(|e| e.ordinal == *o) => {
+                // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
+                unsafe { GetProcAddress(self.module, *o as usize as _) }.map(|f| f as *const () as usize)
+            }
+            ImportSymbol::Ordinal(_) => None,
         }
     }
 
@@ -280,13 +285,16 @@ impl LoadedImage {
 
     /// The IAT slot (RVA) of the import of a DLL whose name holds `dll`
     /// (any case) and whose symbol name holds `symbol`, and the address it
-    /// was bound to; None if the image has no such import.
+    /// was bound to; None if the image has no such import. Delay-load
+    /// imports are bound too ([`Self::bind_imports`]) and searched after
+    /// the normal ones.
     pub fn bound_import(&self, dll: &str, symbol: &str) -> Option<(u32, usize)> {
         let dll = dll.to_ascii_lowercase();
         let entry = self
             .info
             .imports
             .iter()
+            .chain(&self.info.delay_imports)
             .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
             .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
@@ -457,5 +465,77 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_pe::{ExportInfo, ImportEntry, ImportModule};
+
+    fn info(imports: Vec<ImportModule>, delay_imports: Vec<ImportModule>, exports: Vec<ExportInfo>) -> ImageInfo {
+        ImageInfo {
+            machine: 0x8664,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0,
+            size_of_image: 0,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: Vec::new(),
+            imports,
+            delay_imports,
+            exports,
+            tls: None,
+            has_relocations: false,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        }
+    }
+
+    fn import(dll: &str, name: &str, iat_slot_rva: u32) -> ImportModule {
+        ImportModule {
+            dll: dll.into(),
+            entries: vec![ImportEntry { symbol: ImportSymbol::Name { hint: 0, name: name.into() }, iat_slot_rva }],
+        }
+    }
+
+    /// A delay-loaded import is found (and so can be hooked) like any
+    /// other: `bind_imports` binds both tables. A normal import comes first.
+    #[test]
+    fn bound_import_finds_delay_imports_too() {
+        let slots = [0u64, 0x1111, 0x2222];
+        let image = LoadedImage {
+            module: slots.as_ptr() as HMODULE,
+            path: PathBuf::new(),
+            info: info(
+                vec![import("normal.dll", "Shared", 8)],
+                vec![import("delayed.dll", "OnlyDelayed", 16), import("normal.dll", "Shared", 16)],
+                Vec::new(),
+            ),
+        };
+        assert_eq!(image.bound_import("delayed", "OnlyDelayed"), Some((16, 0x2222)));
+        assert_eq!(image.bound_import("normal", "Shared"), Some((8, 0x1111)));
+        assert_eq!(image.bound_import("delayed", "Missing"), None);
+    }
+
+    /// `GetProcAddress` answers any ordinal inside an export table's range,
+    /// a gap of a sparse table too; only an ordinal the image exports is
+    /// taken, so the rest get the missing-import stub.
+    #[test]
+    fn only_exported_ordinals_resolve() {
+        let wide: Vec<u16> = "kernel32.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a module of every process, by a NUL-terminated name; no reference taken.
+        let module = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr()) };
+        assert!(!module.is_null());
+        let exported = ExportInfo { name: None, ordinal: 1, rva: Some(0x1000), forward: None };
+        let listed = LoadedImage { module, path: PathBuf::new(), info: info(Vec::new(), Vec::new(), vec![exported]) };
+        assert!(listed.export_symbol(&ImportSymbol::Ordinal(1)).is_some());
+        let gap = LoadedImage { module, path: PathBuf::new(), info: info(Vec::new(), Vec::new(), Vec::new()) };
+        assert_eq!(gap.export_symbol(&ImportSymbol::Ordinal(1)), None);
     }
 }

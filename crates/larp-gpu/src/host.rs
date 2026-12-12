@@ -4501,8 +4501,36 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it.
+    Signal(FenceRef, u64),
+}
+
+/// A fence a signal in the line names, with a reference of its own while
+/// the signal waits: the title may let go of the fence before the flights
+/// land.
+struct FenceRef(usize);
+
+impl FenceRef {
+    fn new(fence: usize) -> FenceRef {
+        crate::object::add_ref(fence as crate::object::This);
+        FenceRef(fence)
+    }
+
+    fn this(&self) -> crate::object::This {
+        self.0 as crate::object::This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        // SAFETY: a fence of ours, alive through the reference taken in
+        // `new`; its release is slot 2 of its table.
+        unsafe {
+            let table = *(self.0 as *const *const *const ());
+            let release: extern "system" fn(crate::object::This) -> u32 = std::mem::transmute(*table.add(2));
+            release(self.this());
+        }
+    }
 }
 
 struct Line {
@@ -5536,16 +5564,25 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !signal_behind(&mut line, fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
-    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
+    true
+}
+
+/// [`late_signal`] on `line`: puts the signal behind what the line holds,
+/// if it holds anything or a settle is under way. Whether it did.
+fn signal_behind(line: &mut Line, fence: usize, value: u64) -> bool {
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(FenceRef::new(fence), value));
+    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     true
 }
 
@@ -8501,7 +8538,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => crate::fence::set(fence.this(), value),
             }
         }
         if last > 0 {
@@ -15145,6 +15182,49 @@ mod touch_tests {
             vec![(0x50, 1, 8, 7), (0x60, 2, 8, 9)],
             "each write marked by its list's group, the last group's by the fence"
         );
+    }
+}
+
+#[cfg(test)]
+mod late_signal_tests {
+    use super::*;
+    use crate::object::{S_OK, This};
+
+    /// A fence's release through its table (slot 2): its references left.
+    fn release_fence(f: This) -> u32 {
+        // SAFETY: a live fence of ours.
+        unsafe {
+            let vtbl = *(f as *const *const *const ());
+            let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+            rel(f)
+        }
+    }
+
+    #[test]
+    fn a_signal_behind_the_flights_keeps_its_fence_alive() {
+        let mut f: This = std::ptr::null_mut();
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+        // A line of its own (not the shared one), with a settle under way:
+        // the signal goes behind it.
+        let mut line = Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: true,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        };
+        assert!(signal_behind(&mut line, f as usize, 5));
+        // The title's reference, the line's, and one the test keeps so the
+        // fence is never read freed.
+        assert_eq!(crate::object::add_ref(f), 3, "a signal behind the flights does not keep its fence");
+        // The title lets go first: the fence stays for the signal.
+        assert_eq!(release_fence(f), 2);
+        // Landed (or dropped): the line lets go of its reference.
+        line.line.clear();
+        assert_eq!(release_fence(f), 0);
     }
 }
 
