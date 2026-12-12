@@ -59,8 +59,12 @@ export function ShaderInspectorPanel({ inventory }: ShaderInspectorPanelProps) {
             <span className="kd-hero-unit">HLSL</span>
           </div>
           <span className="kd-metric-foot">
-            {verifiedCount} RGB9E5-verified · {guardedCount} guarded · {standardCount} standard ·{' '}
-            {t('shaders.heroSourceBase', { sourceBase: inventory.sourceBase })}
+            {t('shaders.heroBreakdown', {
+              verified: verifiedCount,
+              guarded: guardedCount,
+              standard: standardCount,
+            })}{' '}
+            · {t('shaders.heroSourceBase', { sourceBase: inventory.sourceBase })}
           </span>
         </div>
         <div className="kd-hero-cell">

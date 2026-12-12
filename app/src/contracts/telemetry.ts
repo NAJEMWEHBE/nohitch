@@ -117,6 +117,7 @@ export interface PreflightCheck {
   label: string;
   status: 'pass' | 'check' | 'blocked' | 'unchecked';
   detail: string;
+  advice?: string;
   action?: string;
   actionKind?: PreflightActionKind;
 }

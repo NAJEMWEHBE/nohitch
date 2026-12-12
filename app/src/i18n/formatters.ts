@@ -3,8 +3,17 @@ import {
   type CommitFields,
   type CommitReadout,
   type RuntimeProcessStatus,
+  type RuntimeStatusDisplayOptions,
 } from '../contracts/launch';
-import type { HardwareVendor, StallCategory, StallDiagnostic, TuningProfile, UpscalerMode } from '../contracts/telemetry';
+import type { VramReadout } from '../contracts/runtimeFeed';
+import type {
+  HardwareVendor,
+  StallCategory,
+  StallDiagnostic,
+  TelemetryFrame,
+  TuningProfile,
+  UpscalerMode,
+} from '../contracts/telemetry';
 import { translate } from './index';
 import type { TranslationKey, TranslationParams } from './types';
 
@@ -99,9 +108,14 @@ export function formatCommit(f: CommitFields, t: TranslateFn): CommitReadout {
   };
 }
 
-export function formatRuntimeStatus(status: RuntimeProcessStatus | null, t: TranslateFn): string {
+export function formatRuntimeStatus(
+  status: RuntimeProcessStatus | null,
+  t: TranslateFn,
+  opts: RuntimeStatusDisplayOptions = {}
+): string {
   if (!status || status.pid === null) return t('launch.statusNotStarted');
   if (status.running) return t('launch.statusRunning', { pid: status.pid });
+  if (opts.stoppedByUser) return t('launch.statusStoppedByUser');
   const code = status.exit_code;
   const last = [...status.log_tail].reverse().find((l) => l.trim().length > 0);
   const lastText = last ? ` ${t('launch.statusLastOutput', { line: last.trim() })}` : '';
@@ -109,6 +123,88 @@ export function formatRuntimeStatus(status: RuntimeProcessStatus | null, t: Tran
   const base =
     code === null ? t('launch.statusStoppedNoCode') : t('launch.statusStoppedCode', { code });
   return `${base}${lastText}`;
+}
+
+export function formatMetricMsLocalized(
+  ms: number | null | undefined,
+  digits: number,
+  t: TranslateFn
+): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return '—';
+  return `${ms.toFixed(digits)} ${t('deck.unitMs')}`;
+}
+
+export function formatVram(
+  frame: Pick<TelemetryFrame, 'vram_used_mb' | 'vram_budget_mb'> | null | undefined,
+  t: TranslateFn
+): VramReadout {
+  if (!frame) {
+    return {
+      primary: t('deck.vramNotAvailable'),
+      unit: '',
+      foot: t('deck.vramWaitingFoot'),
+      barPercent: 0,
+      overTarget: false,
+    };
+  }
+  const used = Number.isFinite(frame.vram_used_mb) ? frame.vram_used_mb : 0;
+  const budget = Number.isFinite(frame.vram_budget_mb) ? frame.vram_budget_mb : 0;
+  if (used <= 0 && budget <= 0) {
+    return {
+      primary: t('deck.vramNotAvailable'),
+      unit: '',
+      foot: t('deck.vramNotReportedFoot'),
+      barPercent: 0,
+      overTarget: false,
+    };
+  }
+  if (budget <= 0) {
+    return {
+      primary: (used / 1024).toFixed(1),
+      unit: t('deck.vramUsedUnit'),
+      foot: t('deck.vramBudgetNotReportedFoot'),
+      barPercent: 0,
+      overTarget: false,
+    };
+  }
+  const pct = Math.max(0, Math.min(100, (used / budget) * 100));
+  return {
+    primary: (used / 1024).toFixed(1),
+    unit: t('deck.vramBudgetUnit', { budget: (budget / 1024).toFixed(1) }),
+    foot: '',
+    barPercent: pct,
+    overTarget: pct > 85,
+  };
+}
+
+export function formatPrimaryControlLabels(
+  input: {
+    launchState: 'standby' | 'launching' | 'hidden-gaming';
+    runtimeRunning: boolean;
+    preflightVerdict: 'READY' | 'CHECK' | 'BLOCKED';
+  },
+  t: TranslateFn
+): { topbarLabel: string; compactLabel: string } {
+  const { launchState, runtimeRunning, preflightVerdict } = input;
+  const topbarLabel =
+    launchState === 'launching'
+      ? t('topbar.launchStarting')
+      : launchState === 'hidden-gaming'
+        ? t('launch.resumeDeck')
+        : runtimeRunning
+          ? t('topbar.launchStopRuntime')
+          : preflightVerdict === 'BLOCKED'
+            ? t('topbar.launchInspectBlock')
+            : t('topbar.launchStartRuntime');
+  const compactLabel =
+    preflightVerdict === 'BLOCKED'
+      ? t('deck.fixPreflightBlock')
+      : launchState === 'launching'
+        ? t('topbar.launchStarting')
+        : runtimeRunning
+          ? t('topbar.launchStopRuntime')
+          : t('deck.launchRuntimeCleanly');
+  return { topbarLabel, compactLabel };
 }
 
 const UNWIRED_FIELD_KEYS: Partial<Record<keyof TuningProfile, TranslationKey>> = {

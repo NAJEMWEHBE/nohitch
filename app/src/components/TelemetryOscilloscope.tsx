@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StallDiagnostic } from '../contracts/telemetry';
-import { formatMetricMs } from '../contracts/runtimeFeed';
 import type { TelemetryStreamSample } from '../services/telemetryFeed';
 import { useI18n } from '../i18n/context';
 import { formatCommit } from '../i18n/formatters';
@@ -294,7 +293,7 @@ export function TelemetryOscilloscope({
         <div>
           {activeSample
             ? t('oscilloscope.legendHint')
-            : 'Waiting for game runtime — frames will appear once a title runs.'}
+            : t('oscilloscope.waitingForRuntime')}
         </div>
         {activeSample && (
           <div className="kd-cursor-chip kd-scope-cursor">
@@ -308,14 +307,14 @@ export function TelemetryOscilloscope({
               <bdi dir="ltr">
                 {activeSample.frame.cpu_ms > 0
                   ? t('oscilloscope.cursorCpu', { ms: activeSample.frame.cpu_ms.toFixed(1) })
-                  : `CPU ${formatMetricMs(activeSample.frame.cpu_ms, 1)}`}
+                  : t('oscilloscope.cursorCpuEmpty')}
               </bdi>
             </span>
             <span>
               <bdi dir="ltr">
                 {activeSample.frame.gpu_ms > 0
                   ? t('oscilloscope.cursorGpu', { ms: activeSample.frame.gpu_ms.toFixed(1) })
-                  : `GPU ${formatMetricMs(activeSample.frame.gpu_ms, 1)}`}
+                  : t('oscilloscope.cursorGpuEmpty')}
               </bdi>
             </span>
             <span>

@@ -43,10 +43,12 @@ export function PreflightPanel({
               verdict === 'BLOCKED' ? 'is-blocked' : verdict === 'CHECK' ? 'is-check' : 'is-ready'
             }`}
           >
-            {probePending ? 'CHECKING' : formatVerdict(verdict, t)}
+            {probePending ? t('preflight.verdictChecking') : formatVerdict(verdict, t)}
           </div>
           <div className="kd-subtitle">
-            {probePending ? 'Checking host environment…' : t('preflight.lastVerified', { label: lastCheckedLabel })}
+            {probePending
+              ? t('preflight.checkingHostEnvironment')
+              : t('preflight.lastVerified', { label: lastCheckedLabel })}
           </div>
         </div>
         <div className="kd-row-actions">
@@ -56,7 +58,7 @@ export function PreflightPanel({
             </button>
           ) : null}
           <button type="button" className="kd-key" disabled={probePending} onClick={onRerunPreflight}>
-            {probePending ? 'Checking host…' : t('preflight.runPreflight')}
+            {probePending ? t('preflight.checkingHostShort') : t('preflight.runPreflight')}
           </button>
         </div>
       </div>
@@ -88,12 +90,26 @@ export function PreflightPanel({
                 title={statusLabel(check.status)}
               />
               <strong style={{ fontWeight: 600 }}>{check.label}</strong>
-              <span style={{ color: 'var(--kd-text-mid)' }}>{check.detail}</span>
+              <span style={{ color: 'var(--kd-text-mid)' }}>
+                {check.detail}
+                {check.advice ? (
+                  <span
+                    style={{
+                      display: 'block',
+                      marginTop: 4,
+                      fontWeight: 600,
+                      color: check.status === 'blocked' ? 'var(--kd-flag-red)' : 'var(--kd-kerosene)',
+                    }}
+                  >
+                    {check.advice}
+                  </span>
+                ) : null}
+              </span>
               {check.status === 'pass' ? (
                 <span style={{ fontWeight: 600, color: 'var(--kd-text-low)' }}>{t('preflight.statusClear')}</span>
               ) : check.status === 'unchecked' ? (
                 <span style={{ fontWeight: 600, color: 'var(--kd-text-low)' }}>{t('preflight.statusNotChecked')}</span>
-              ) : (
+              ) : check.actionKind ? (
                 <button
                   type="button"
                   className={`kd-key ${check.status === 'blocked' ? 'is-danger' : 'is-muted'}`}
@@ -101,6 +117,15 @@ export function PreflightPanel({
                 >
                   {check.action ?? statusLabel(check.status)}
                 </button>
+              ) : (
+                <span
+                  style={{
+                    fontWeight: 600,
+                    color: check.status === 'blocked' ? 'var(--kd-flag-red)' : 'var(--kd-kerosene)',
+                  }}
+                >
+                  {check.action ?? statusLabel(check.status)}
+                </span>
               )}
             </div>
           ))}

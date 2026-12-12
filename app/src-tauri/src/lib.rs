@@ -145,30 +145,33 @@ pub struct RuntimeBundleProbe {
 }
 
 /// Checks whether `nohitch-runtime.exe`, Streamline/DLSS/FSR DLLs, and compiled
-/// `shader-replace/*.dxil` files are present using the exact paths the Runtime loads from.
+/// `shader-replace/*.dxil` files are present using the exact paths the launcher and Runtime use.
 pub fn probe_runtime_bundle_in(
     runtime_dir: &Path,
+    state_dir: &Path,
     streamline_dir_env: Option<&Path>,
     dlss_path_env: Option<&Path>,
     fsr_path_env: Option<&Path>,
     shader_replace_env: Option<&Path>,
 ) -> RuntimeBundleProbe {
-    let has_file = |dir: Option<&Path>, name: &str| -> bool {
-        dir.is_some_and(|d| d.join(name).is_file())
-    };
     let runtime_exe_found = runtime_dir.join(launcher::RUNTIME_EXE_NAME).is_file();
-    // Matches `crates/larp-gpu/src/streamline.rs:369-373`: LARP_STREAMLINE_DIR if set,
-    // else `<runtime_dir>/streamline/sl.interposer.dll` (never `<runtime_dir>/sl.interposer.dll`).
-    let streamline_sub = runtime_dir.join("streamline");
-    let streamline_dir = streamline_dir_env.unwrap_or(&streamline_sub);
-    let streamline_dlls_present = streamline_dir.join("sl.interposer.dll").is_file();
-    // Matches `crates/larp-gpu/src/dlss.rs:653`: DLSS SR loads `_nvngx.dll` from the NVIDIA
-    // driver automatically; `LARP_DLSS_PATH` is strictly an optional model-folder override.
-    let dlss_dll_present =
-        dlss_path_env.is_some_and(|p| p.is_file() || p.join("nvngx_dlss.dll").is_file());
-    // Matches `crates/larp-gpu/src/ffx.rs:329-333`: FSR loads ONLY from `LARP_FSR_PATH`,
-    // never from `runtime_dir` directly.
-    let fsr_dll_present = has_file(fsr_path_env, "amd_fidelityfx_loader_dx12.dll");
+    // Matches `launcher::nvidia_folder` (user `LARP_STREAMLINE_DIR`, else fetched
+    // `<state_dir>/streamline/` when complete, else `<runtime_dir>/streamline/`).
+    let sl_os = streamline_dir_env.map(|p| p.as_os_str().to_os_string());
+    let nvidia = launcher::nvidia_folder(state_dir, runtime_dir, sl_os);
+    let streamline_dlls_present = nvidia.is_some();
+    // Matches `launcher::dlss_path` + `crates/larp-gpu/src/dlss.rs:653`: DLSS SR uses NVIDIA
+    // driver NGX core automatically; `LARP_DLSS_PATH` is set either by the user or by the
+    // launcher from the fetched/bundled Streamline folder when it holds `nvngx_dlss.dll`.
+    let dlss_os = dlss_path_env.map(|p| p.as_os_str().to_os_string());
+    let dlss_dll_present = launcher::dlss_path(nvidia.as_ref(), dlss_os).is_some()
+        || dlss_path_env
+            .is_some_and(|p| p.is_file() || p.join(nvidia_files::DLSS_MODEL).is_file());
+    // Matches `launcher::fsr_path` + `crates/larp-gpu/src/ffx.rs:329-333`: user `LARP_FSR_PATH`
+    // if set, else the shipped `<runtime_dir>/fidelityfx/` folder the launcher passes at launch.
+    let fsr_os = fsr_path_env.map(|p| p.as_os_str().to_os_string());
+    let fsr_dll_present = launcher::fsr_path(runtime_dir, fsr_os).is_some()
+        || fsr_path_env.is_some_and(|p| p.join(launcher::FIDELITYFX_LOADER).is_file());
     // Matches `crates/larp-gpu/src/shader_replace.rs:215`: `LARP_SHADER_REPLACE` if set,
     // else `<runtime_dir>/shader-replace`, counting compiled `.dxil` replacements.
     let default_shader_replace = runtime_dir.join("shader-replace");
@@ -250,11 +253,11 @@ pub struct HostProbeReport {
     pub total_ram_mb: u64,
     /// Whether `nohitch-runtime.exe` exists beside the Control Deck (or at `NOHITCH_RUNTIME_EXE`).
     pub runtime_exe_found: bool,
-    /// Whether NVIDIA Streamline (`sl.interposer.dll`) is present in `LARP_STREAMLINE_DIR` or `<runtime_dir>/streamline/`.
+    /// Whether NVIDIA Streamline (`sl.interposer.dll`) is present in `LARP_STREAMLINE_DIR`, fetched `<state_dir>/streamline/`, or `<runtime_dir>/streamline/`.
     pub streamline_dlls_present: bool,
-    /// Whether an optional custom NVIDIA DLSS override (`LARP_DLSS_PATH`) is present (DLSS SR uses NVIDIA driver NGX core by default).
+    /// Whether NVIDIA's DLSS model (`nvngx_dlss.dll`) is present via `LARP_DLSS_PATH` or the fetched/bundled Streamline folder (DLSS SR uses NVIDIA driver NGX core by default).
     pub dlss_dll_present: bool,
-    /// Whether AMD FidelityFX FSR (`amd_fidelityfx_loader_dx12.dll`) is present in `LARP_FSR_PATH`.
+    /// Whether AMD FidelityFX FSR (`amd_fidelityfx_loader_dx12.dll`) is present in `LARP_FSR_PATH` or shipped `<runtime_dir>/fidelityfx/`.
     pub fsr_dll_present: bool,
     /// Count of compiled `.dxil` files found in `LARP_SHADER_REPLACE` or `<runtime_dir>/shader-replace` (0 when absent).
     pub shader_replace_dir_count: u32,
@@ -456,6 +459,7 @@ fn probe_host_environment(
             let shader_replace_env = env_dir("LARP_SHADER_REPLACE");
             probe_runtime_bundle_in(
                 &runtime_dir,
+                &state_root,
                 sl_env.as_deref(),
                 dlss_env.as_deref(),
                 fsr_env.as_deref(),
@@ -1979,7 +1983,8 @@ mod tests {
     #[test]
     fn runtime_bundle_probe_checks_runtime_dlls_and_shader_replace_dir() {
         let root = unique_test_dir("runtime-bundle");
-        let empty = probe_runtime_bundle_in(&root, None, None, None, None);
+        let state = root.join("state");
+        let empty = probe_runtime_bundle_in(&root, &state, None, None, None, None);
         assert!(!empty.runtime_exe_found);
         assert!(!empty.streamline_dlls_present);
         assert!(!empty.dlss_dll_present);
@@ -1987,9 +1992,9 @@ mod tests {
         assert_eq!(empty.shader_replace_dir_count, 0);
 
         // Stray DLLs placed directly in runtime_dir and .hlsl-only shaders MUST NOT count:
-        // - FSR only loads from LARP_FSR_PATH (ffx.rs), never runtime_dir
-        // - Streamline only loads from LARP_STREAMLINE_DIR or runtime_dir/streamline/ (streamline.rs)
-        // - DLSS SR uses NVIDIA driver NGX core; dlss_dll_present only reflects optional LARP_DLSS_PATH
+        // - FSR only loads from LARP_FSR_PATH or <runtime_dir>/fidelityfx/ (launcher::fsr_path), never runtime_dir directly
+        // - Streamline only loads from LARP_STREAMLINE_DIR, fetched <state_dir>/streamline/, or <runtime_dir>/streamline/ (launcher::nvidia_folder)
+        // - DLSS SR uses NVIDIA driver NGX core; dlss_dll_present only reflects LARP_DLSS_PATH or fetched/bundled Streamline folder (launcher::dlss_path)
         // - shader-replace ships compiled .dxil files (shader_replace.rs), never .hlsl
         fs::write(root.join(launcher::RUNTIME_EXE_NAME), b"exe").unwrap();
         fs::write(root.join("sl.interposer.dll"), b"sl-wrong-dir").unwrap();
@@ -2001,7 +2006,7 @@ mod tests {
         fs::write(shaders.join("b.pixel.hlsl"), b"//").unwrap();
         fs::write(shaders.join("a.compute.views"), b"//").unwrap();
 
-        let misplaced = probe_runtime_bundle_in(&root, None, None, None, None);
+        let misplaced = probe_runtime_bundle_in(&root, &state, None, None, None, None);
         assert!(misplaced.runtime_exe_found);
         assert!(!misplaced.streamline_dlls_present);
         assert!(!misplaced.dlss_dll_present);
@@ -2022,7 +2027,7 @@ mod tests {
         fs::create_dir_all(&dlss_env).unwrap();
         fs::write(dlss_env.join("nvngx_dlss.dll"), b"dlss").unwrap();
 
-        let full = probe_runtime_bundle_in(&root, None, Some(&dlss_env), Some(&fsr_env), None);
+        let full = probe_runtime_bundle_in(&root, &state, None, Some(&dlss_env), Some(&fsr_env), None);
         assert!(full.runtime_exe_found);
         assert!(full.streamline_dlls_present);
         assert!(full.dlss_dll_present);
@@ -2033,11 +2038,79 @@ mod tests {
         let sl_env_valid = root.join("custom-sl");
         fs::create_dir_all(&sl_env_valid).unwrap();
         fs::write(sl_env_valid.join("sl.interposer.dll"), b"sl-env").unwrap();
-        assert!(probe_runtime_bundle_in(&root, Some(&sl_env_valid), None, None, None).streamline_dlls_present);
+        assert!(probe_runtime_bundle_in(&root, &state, Some(&sl_env_valid), None, None, None).streamline_dlls_present);
 
         let sl_env_empty = root.join("empty-sl");
         fs::create_dir_all(&sl_env_empty).unwrap();
-        assert!(!probe_runtime_bundle_in(&root, Some(&sl_env_empty), None, None, None).streamline_dlls_present);
+        assert!(!probe_runtime_bundle_in(&root, &state, Some(&sl_env_empty), None, None, None).streamline_dlls_present);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_bundle_probe_finds_shipped_fidelityfx_and_fetched_streamline() {
+        let root = unique_test_dir("runtime-bundle-launcher-paths");
+        let runtime_dir = root.join("runtime");
+        let state_dir = root.join("state");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // Shipped AMD FidelityFX folder beside the Runtime (<runtime_dir>/fidelityfx/).
+        let ffx_dir = runtime_dir.join(launcher::FIDELITYFX_DIR_NAME);
+        fs::create_dir_all(&ffx_dir).unwrap();
+        fs::write(ffx_dir.join(launcher::FIDELITYFX_LOADER), b"fsr").unwrap();
+
+        let shipped_fsr = probe_runtime_bundle_in(&runtime_dir, &state_dir, None, None, None, None);
+        assert!(
+            shipped_fsr.fsr_dll_present,
+            "shipped <runtime_dir>/fidelityfx/amd_fidelityfx_loader_dx12.dll must be detected"
+        );
+        assert!(!shipped_fsr.streamline_dlls_present);
+        assert!(!shipped_fsr.dlss_dll_present);
+
+        // An explicit LARP_FSR_PATH override without the loader still overrides <runtime_dir>/fidelityfx/.
+        let empty_fsr = root.join("empty-fsr");
+        fs::create_dir_all(&empty_fsr).unwrap();
+        assert!(
+            !probe_runtime_bundle_in(&runtime_dir, &state_dir, None, None, Some(&empty_fsr), None).fsr_dll_present
+        );
+
+        // Incomplete fetched folder in <state_dir>/streamline/ (only interposer, missing the other 6 files)
+        // is NOT ready per launcher::nvidia_folder / nvidia_files::status_of.
+        let fetched = nvidia_files::folder_in(&state_dir);
+        fs::create_dir_all(&fetched).unwrap();
+        fs::write(fetched.join("sl.interposer.dll"), b"partial").unwrap();
+        let partial = probe_runtime_bundle_in(&runtime_dir, &state_dir, None, None, None, None);
+        assert!(!partial.streamline_dlls_present);
+        assert!(!partial.dlss_dll_present);
+        assert!(!nvidia_frame_gen_status_in(&state_dir, &runtime_dir).ready);
+
+        // Complete fetched folder in <state_dir>/streamline/ (all 7 files Auto-Detect downloads).
+        for file in nvidia_files::FILES {
+            fs::write(fetched.join(file), b"nv").unwrap();
+        }
+        let fetched_probe = probe_runtime_bundle_in(&runtime_dir, &state_dir, None, None, None, None);
+        assert!(
+            fetched_probe.streamline_dlls_present,
+            "fetched <state_dir>/streamline/ must agree with Auto-Detect and launcher::nvidia_folder"
+        );
+        assert!(
+            fetched_probe.dlss_dll_present,
+            "fetched <state_dir>/streamline/nvngx_dlss.dll must agree with launcher::dlss_path"
+        );
+        assert!(nvidia_frame_gen_status_in(&state_dir, &runtime_dir).ready);
+
+        // Explicit empty LARP_STREAMLINE_DIR / LARP_DLSS_PATH overrides win over fetched folders.
+        let empty_override = root.join("empty-override");
+        fs::create_dir_all(&empty_override).unwrap();
+        assert!(
+            !probe_runtime_bundle_in(&runtime_dir, &state_dir, Some(&empty_override), None, None, None)
+                .streamline_dlls_present
+        );
+        assert!(
+            !probe_runtime_bundle_in(&runtime_dir, &state_dir, None, Some(&empty_override), None, None)
+                .dlss_dll_present
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2045,13 +2118,14 @@ mod tests {
     #[test]
     fn shader_replace_env_overrides_runtime_dir_shader_replace() {
         let root = unique_test_dir("shader-replace-override");
+        let state = root.join("state");
         let default_shaders = root.join("shader-replace");
         fs::create_dir_all(&default_shaders).unwrap();
         fs::write(default_shaders.join("0001.compute.dxil"), b"dxbc").unwrap();
         fs::write(default_shaders.join("0002.pixel.dxil"), b"dxbc").unwrap();
 
         // Without LARP_SHADER_REPLACE, falls back to <runtime_dir>/shader-replace.
-        let fallback = probe_runtime_bundle_in(&root, None, None, None, None);
+        let fallback = probe_runtime_bundle_in(&root, &state, None, None, None, None);
         assert_eq!(fallback.shader_replace_dir_count, 2);
 
         // LARP_SHADER_REPLACE pointing to a custom folder overrides <runtime_dir>/shader-replace.
@@ -2060,13 +2134,13 @@ mod tests {
         fs::write(custom_shaders.join("aaaa.compute.dxil"), b"dxbc").unwrap();
         fs::write(custom_shaders.join("bbbb.pixel.dxil"), b"dxbc").unwrap();
         fs::write(custom_shaders.join("cccc.vertex.DXIL"), b"dxbc").unwrap();
-        let overridden = probe_runtime_bundle_in(&root, None, None, None, Some(&custom_shaders));
+        let overridden = probe_runtime_bundle_in(&root, &state, None, None, None, Some(&custom_shaders));
         assert_eq!(overridden.shader_replace_dir_count, 3);
 
         // LARP_SHADER_REPLACE pointing to an empty folder yields 0 even though <runtime_dir>/shader-replace has files.
         let empty_shaders = root.join("empty-shader-replace");
         fs::create_dir_all(&empty_shaders).unwrap();
-        let overridden_empty = probe_runtime_bundle_in(&root, None, None, None, Some(&empty_shaders));
+        let overridden_empty = probe_runtime_bundle_in(&root, &state, None, None, None, Some(&empty_shaders));
         assert_eq!(overridden_empty.shader_replace_dir_count, 0);
 
         let _ = fs::remove_dir_all(&root);
