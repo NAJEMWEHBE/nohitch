@@ -1880,23 +1880,50 @@ pub fn on_every_report(report: fn()) {
     let _ = ON_EVERY_REPORT.set(report);
 }
 
-/// What each of the layer's threads that does a frame's work beside the
-/// title's threads calls first (`larp-hle`'s placement: binds it where
-/// the title's threads run).
+/// What each of the layer's latency-critical frame threads calls first
+/// (`larp-hle`'s placement: keeps them off secondary-only masks in split mode,
+/// or binds them alongside title threads in `fast-shared`).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
-/// Sets what each of the layer's frame threads calls first.
+/// What each of the layer's background service threads (`larp-relay`,
+/// `larp-land`, `larp-late-wait`, `larp-value-wait`) calls first
+/// (`larp-hle`'s placement: binds them to secondary cores when enough
+/// secondary cores exist).
+static ON_BACKGROUND_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each of the layer's latency-critical frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
-/// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
+/// Sets what each of the layer's background service threads calls first.
+pub fn on_background_frame_thread(start: fn()) {
+    let _ = ON_BACKGROUND_FRAME_THREAD.set(start);
+}
+
+fn select_background_hook(background: Option<fn()>, frame: Option<fn()>) -> Option<fn()> {
+    background.or(frame)
+}
+
+/// Called first by each of the layer's latency-critical frame threads: the
+/// shadow refresh workers (`larp-wide-*`), the texture thread (`larp-textures`),
+/// the frame pacer (`larp-frame-pacer`), and async submit workers. The layer's
+/// other threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by each of the layer's genuinely background service threads:
+/// the relay (`larp-relay`), its helper (`larp-late-wait`), the lander
+/// (`larp-land`), and the memory value watcher (`larp-value-wait`).
+pub(crate) fn background_frame_thread() {
+    if let Some(start) = select_background_hook(
+        ON_BACKGROUND_FRAME_THREAD.get().copied(),
+        ON_FRAME_THREAD.get().copied(),
+    ) {
         start();
     }
 }
@@ -2155,6 +2182,25 @@ fn held_place(copy: usize, fed: bool) -> usize {
     if fed { HELD_LATELY } else { (copy >> 6) % HELD_LATELY }
 }
 
+/// Per-list GPU-write epoch counter, incremented whenever `Shadow::gpu_writes`
+/// records a shader or on-card write into a shadow copy on the list.
+#[derive(Default)]
+pub(crate) struct GpuWriteEpoch(std::sync::atomic::AtomicU64);
+
+impl GpuWriteEpoch {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    pub(crate) fn note(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -2261,6 +2307,9 @@ pub(crate) struct HostList {
     /// Moved wherever `Deferred::refreshed` is emptied while the list
     /// records: with [`HostList::id`], [`HostList::refresh_key`].
     refresh_epoch: std::sync::atomic::AtomicU64,
+    /// Moved wherever a GPU write into a shadow copy (`Shadow::gpu_writes`,
+    /// including on-card copies such as `copy_owned`) is recorded on this list.
+    gpu_write_epoch: GpuWriteEpoch,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -5933,7 +5982,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    background_frame_thread();
     loop {
         let landed = {
             let mut line = line();
@@ -5955,7 +6004,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
+    background_frame_thread();
     loop {
         {
             let mut line = line();
@@ -6049,7 +6098,7 @@ struct RelayFetch {
 /// texture's one-time creation, [`Host::upload_buffer`] and the read of
 /// title memory itself.
 fn relay_worker() {
-    frame_thread();
+    background_frame_thread();
     let Some(host) = host() else {
         return;
     };
@@ -6806,6 +6855,7 @@ impl Host {
                 card_closed: Mutex::default(),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
+                gpu_write_epoch: GpuWriteEpoch::new(),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11720,6 +11770,17 @@ impl HostList {
         (self.id(), self.refresh_epoch.load(Ordering::Relaxed))
     }
 
+    /// Notes that a GPU write (shader UAV write or on-card copy such as
+    /// `list::copy_owned`) modified a shadow copy on this list.
+    pub(crate) fn note_gpu_write(&self) {
+        self.gpu_write_epoch.note();
+    }
+
+    /// How many GPU writes into shadow copies this list has recorded so far.
+    pub(crate) fn gpu_write_epoch(&self) -> u64 {
+        self.gpu_write_epoch.get()
+    }
+
     /// Diagnostics (the repeat check): whether the list asked a refresh of
     /// `len` bytes at `address` of `shadow` since `refreshed` was last
     /// emptied.
@@ -15721,6 +15782,21 @@ mod per_draw_tests {
         assert_eq!(take(SCRATCH_FIRST - 1024 - 48, LIST_ALIGN), (0, 1024));
         assert_eq!(take(40, SCRATCH_ALIGN), (1, 0));
         assert_eq!(chunks.iter().map(|c| c.1).collect::<Vec<_>>(), [SCRATCH_FIRST, SCRATCH_CHUNK]);
+    }
+
+    #[test]
+    fn background_thread_hook_prefers_background_and_falls_back_to_frame() {
+        fn frame_fn() {}
+        fn bg_fn() {}
+        assert_eq!(
+            select_background_hook(Some(bg_fn), Some(frame_fn)).map(|f| f as *const () as usize),
+            Some(bg_fn as *const () as usize)
+        );
+        assert_eq!(
+            select_background_hook(None, Some(frame_fn)).map(|f| f as *const () as usize),
+            Some(frame_fn as *const () as usize)
+        );
+        assert!(select_background_hook(None, None).is_none());
     }
 
     #[test]

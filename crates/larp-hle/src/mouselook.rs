@@ -50,15 +50,17 @@ const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2;
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
 
 /// Radians per mouse count at a zoom scale of 1 (Darner's default).
-const DEFAULT_SENS: f32 = 0.0015;
+pub(crate) const DEFAULT_SENS: f32 = 0.0015;
 /// Counts older than this when the look runs again are dropped: the
 /// cameras did not run (a map, a cut-scene), and the camera must not jump.
 const STALE_US: u64 = 100_000;
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
-static SENS_BITS: AtomicU32 = AtomicU32::new(0);
+static SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SENS.to_bits());
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
+static MENU_MOUSE_ENABLED: AtomicBool = AtomicBool::new(true);
+static KBM_ALLOWED: AtomicBool = AtomicBool::new(false);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
@@ -83,38 +85,106 @@ fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
+/// Normalizes `AimSensitivity` into the safe radians-per-count range.
+pub(crate) fn normalize_aim_sensitivity(sensitivity: Option<f32>) -> f32 {
+    sensitivity
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(DEFAULT_SENS)
+        .clamp(larp_keymap::AIM_SENSITIVITY_MIN, larp_keymap::AIM_SENSITIVITY_MAX)
+}
+
+/// Live native mouse look sensitivity (radians per mouse count).
+pub fn aim_sensitivity() -> f32 {
+    f32::from_bits(SENS_BITS.load(Ordering::Relaxed))
+}
+
+/// Live `InvertY` setting for mouse look.
+pub fn invert_y() -> bool {
+    INVERT_Y.load(Ordering::Relaxed)
+}
+
+/// Live `MenuMouse` setting from the active Keymap.
+pub fn menu_mouse_enabled() -> bool {
+    MENU_MOUSE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether a Keymap is active and the current `InputMode` allows mouse input.
+pub fn kbm_allowed() -> bool {
+    KBM_ALLOWED.load(Ordering::Acquire)
+}
+
+/// Publishes live aim settings and `InputMode` mouse gating from `KeymapStore`
+/// into lock-free atomics read by native look and menu/map mouse hooks.
+pub(crate) fn apply_keymap_state(aim: larp_keymap::AimSettings, kbm_allowed: bool) {
+    let sens = normalize_aim_sensitivity(aim.sensitivity);
+    SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
+    INVERT_Y.store(aim.invert_y, Ordering::Relaxed);
+    MENU_MOUSE_ENABLED.store(aim.menus, Ordering::Relaxed);
+    KBM_ALLOWED.store(kbm_allowed, Ordering::Release);
+    mm::set_allowed(kbm_allowed && aim.menus);
+    if !kbm_allowed {
+        set_captured(std::ptr::null_mut(), false);
+    }
+}
+
+/// Boot-time hook installation decision for [`install_for`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum InstallPlan {
+    Install(larp_keymap::AimSettings),
+    DisabledByNativeAim,
+    UnsupportedBuild,
+}
+
+/// Plans whether native mouse look and menu-mouse hooks should be installed at boot.
+/// Installs on supported builds even when no Keymap exists at boot unless `NativeAim = 0`.
+pub(crate) fn plan_install(blake3_hex: &str, boot_aim: Option<larp_keymap::AimSettings>) -> InstallPlan {
+    if let Some(aim) = boot_aim
+        && !aim.native
+    {
+        return InstallPlan::DisabledByNativeAim;
+    }
+    if blake3_hex != BUILD {
+        return InstallPlan::UnsupportedBuild;
+    }
+    InstallPlan::Install(boot_aim.unwrap_or_default())
+}
+
 /// The look hook is in: the mouse aims 1:1.
 pub fn installed() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Installs the look hook if mouse and keyboard is on (`bindings.ini`), its
-/// `NativeAim` not off and the image (`blake3_hex`) is [`BUILD`]. Call
-/// before the title runs.
+/// Installs the look and menu-mouse hooks whenever the image (`blake3_hex`) is
+/// [`BUILD`] and `NativeAim` is not explicitly `0` at boot. When no Keymap is
+/// loaded yet, hooks stay idle until one loads and `InputMode` allows mouse.
+/// Call before the title runs.
 pub fn install_for(blake3_hex: &str, base: usize) {
-    let Some(aim) = crate::modules::gameinput::aim_settings() else { return };
-    if !aim.native {
-        tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
-        return;
+    let boot_aim = crate::modules::gameinput::aim_settings();
+    match plan_install(blake3_hex, boot_aim) {
+        InstallPlan::DisabledByNativeAim => {
+            tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
+        }
+        InstallPlan::UnsupportedBuild => {
+            tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
+        }
+        InstallPlan::Install(aim) => {
+            // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
+            unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
+        }
     }
-    if blake3_hex != BUILD {
-        tracing::info!("mouse aiming: through the right stick (no look hook for this build)");
-        return;
-    }
-    // SAFETY: the image of [`BUILD`] at `base`, before the title runs.
-    unsafe { install(base, aim.sensitivity, aim.invert_y, aim.menus) };
 }
 
 /// Installs the look hook: `base` the title's image, of [`BUILD`];
 /// `sensitivity` radians per count (`None`: the default), `invert_y` up and
-/// down swapped.
+/// down swapped, `menus` initial `MenuMouse` state (toggleable live later).
 ///
 /// # Safety
 /// `base` is the mapped title image of [`BUILD`], and no title thread runs.
 pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, menus: bool) {
-    let sens = sensitivity.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(DEFAULT_SENS).clamp(0.00005, 0.05);
+    let sens = normalize_aim_sensitivity(sensitivity);
     SENS_BITS.store(sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(invert_y, Ordering::Relaxed);
+    MENU_MOUSE_ENABLED.store(menus, Ordering::Relaxed);
     let stub = match callhook::after_stub(look_returned) {
         Ok(stub) => stub,
         Err(e) => {
@@ -131,12 +201,14 @@ pub unsafe fn install(base: usize, sensitivity: Option<f32>, invert_y: bool, men
                 at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
                 sensitivity = sens,
                 invert_y,
+                menus,
+                active = KBM_ALLOWED.load(Ordering::Acquire),
                 "mouse aiming: 1:1 through the title's look (released on its menus, F10 and the weapon wheel)"
             );
+            // Always install menu/map hooks so `MenuMouse` and Keymap creation
+            // can activate live without restarting.
             // SAFETY: as this function.
-            if menus {
-                unsafe { install_menus(base) };
-            }
+            unsafe { install_menus(base) };
         }
         Err(e) => {
             BASE.store(0, Ordering::Release);
@@ -156,6 +228,18 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
+/// Computes `(heading_delta, pitch_delta)` in radians from raw mouse counts,
+/// sensitivity (radians/count), `invert_y`, and camera zoom scales `(sx, sy)`.
+pub(crate) fn compute_look_delta(dx: i32, dy: i32, sens: f32, invert_y: bool, zoom: (f32, f32)) -> (f32, f32) {
+    let sx = if zoom.0.is_finite() && (0.02..=2.0).contains(&zoom.0) { zoom.0 } else { 1.0 };
+    let sy = if zoom.1.is_finite() && (0.02..=2.0).contains(&zoom.1) { zoom.1 } else { 1.0 };
+    // RAGE axes: mouse right turns clockwise (heading down), mouse
+    // up (dy < 0) raises the pitch.
+    let dh = -(dx as f32) * sens * sx;
+    let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+    (dh, dp)
+}
+
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
@@ -168,19 +252,13 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+        let sens = aim_sensitivity();
         // SAFETY: `block` is the live `LookInputBlock` the look just filled;
         // the engine clock lies in the image's data.
         unsafe {
-            let zoom = |at: usize| {
-                let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
-                if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
-            };
-            let (sx, sy) = (zoom(0x30), zoom(0x34));
-            // RAGE axes: mouse right turns clockwise (heading down), mouse
-            // up (dy < 0) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
+            let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
+            let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+            let (dh, dp) = compute_look_delta(dx, dy, sens, invert_y(), (zoom_x, zoom_y));
             let heading = (block as *mut u8).cast::<f32>();
             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
@@ -195,13 +273,30 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
+/// Whether native mouse look should capture the cursor right now.
+pub(crate) fn should_capture(installed: bool, kbm_allowed: bool, menu_or_paused: bool) -> bool {
+    installed && kbm_allowed && !menu_or_paused
+}
+
+/// Whether queued raw mouse deltas should be injected into `LookInputBlock`.
+fn should_inject_delta(captured: bool, kbm_allowed: bool, radial_wheel_active: bool, stale: bool) -> bool {
+    captured && kbm_allowed && !radial_wheel_active && !stale
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    if !CAPTURED.load(Ordering::Relaxed) || radial_wheel_active() || now.saturating_sub(last) > STALE_US {
+    let stale = now.saturating_sub(last) > STALE_US;
+    if !should_inject_delta(
+        CAPTURED.load(Ordering::Relaxed),
+        KBM_ALLOWED.load(Ordering::Acquire),
+        radial_wheel_active(),
+        stale,
+    ) {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
+        *LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0);
         return (0, 0);
     }
     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,19 +317,24 @@ pub fn captured() -> bool {
 
 /// Captures the mouse (`on`) for the look in `hwnd`, or lets it go: held in
 /// the client area while captured. Called every poll; the counts gathered
-/// while not captured are dropped.
+/// while not captured or when `InputMode` blocks mouse are dropped.
 pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+    let on = on && KBM_ALLOWED.load(Ordering::Acquire);
     let was = CAPTURED.swap(on, Ordering::Relaxed);
     if !on {
         RAW_DX.store(0, Ordering::Relaxed);
         RAW_DY.store(0, Ordering::Relaxed);
+        *LATCH.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0, 0, 0);
         if was {
             // SAFETY: releases the clip.
             unsafe { ClipCursor(std::ptr::null()) };
         }
+        return;
+    }
+    if hwnd.is_null() {
         return;
     }
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -255,10 +355,10 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
 
 /// A window message for the look: raw input registered for the window the
 /// first time it sends one, and `WM_INPUT`'s counts gathered while
-/// captured. Every message goes on to the window.
+/// captured and allowed by `InputMode`. Every message goes on to the window.
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
-    if !installed() || hwnd.is_null() {
+    if !installed() || hwnd.is_null() || !KBM_ALLOWED.load(Ordering::Acquire) {
         return;
     }
     // The window with the focus (the title's or the one shown in), on its
@@ -268,7 +368,7 @@ pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) 
     if foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
         register_raw(hwnd);
     }
-    if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) {
+    if message == WM_INPUT && CAPTURED.load(Ordering::Relaxed) && KBM_ALLOWED.load(Ordering::Acquire) {
         raw_input(lparam);
     }
 }
@@ -307,8 +407,19 @@ fn raw_input(lparam: isize) {
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        apply_raw_motion(mouse.lLastX, mouse.lLastY);
+    }
+}
+
+fn apply_raw_motion(dx: i32, dy: i32) {
+    if !KBM_ALLOWED.load(Ordering::Acquire) || !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    if dx != 0 || dy != 0 {
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+        let mag = u64::from(dx.unsigned_abs()).saturating_add(u64::from(dy.unsigned_abs()));
+        crate::modules::gameinput::tracker::NATIVE_LOOK.motion(mag);
     }
 }
 
@@ -515,8 +626,8 @@ static MAP_ZOOM_HOOKED: AtomicBool = AtomicBool::new(false);
 static MAP_HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static MAP_RAYCAST_OK: AtomicBool = AtomicBool::new(false);
 static LOGGED_MAP: AtomicBool = AtomicBool::new(false);
-/// The menus' and the map's mouse is on (`MenuMouse`, its hooks tried).
-static MENUS_ON: AtomicBool = AtomicBool::new(false);
+/// The menus' and the map's hooks were installed at boot.
+static MENUS_HOOKED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// Active `get_map_cam` calls from the map's update on this thread: the real return.
@@ -525,16 +636,34 @@ thread_local! {
 
 use crate::modules::gameinput::menumouse::{self as mm, UiMode};
 
-/// What the mouse is for now: the map, a menu, or the world (also with F10
-/// open, or without the hooks).
-pub fn ui_mode() -> UiMode {
-    if !MENUS_ON.load(Ordering::Relaxed) || crate::modules::gameinput::f10_open() {
+pub(crate) fn resolve_ui_mode(
+    menus_hooked: bool,
+    menu_mouse_enabled: bool,
+    kbm_allowed: bool,
+    f10_open: bool,
+    map_open: bool,
+    menu_open: bool,
+) -> UiMode {
+    if !menus_hooked || !menu_mouse_enabled || !kbm_allowed || f10_open {
         return UiMode::None;
     }
-    if map_active() {
+    if map_open {
         return UiMode::Map;
     }
-    if menu_or_paused().is_some() { UiMode::Menu } else { UiMode::None }
+    if menu_open { UiMode::Menu } else { UiMode::None }
+}
+
+/// What the mouse is for now: the map, a menu, or the world (also with F10
+/// open, `MenuMouse` off, `InputMode::Controller`, no Keymap, or without the hooks).
+pub fn ui_mode() -> UiMode {
+    let hooked = MENUS_HOOKED.load(Ordering::Acquire);
+    let enabled = MENU_MOUSE_ENABLED.load(Ordering::Relaxed);
+    let allowed = KBM_ALLOWED.load(Ordering::Acquire);
+    let f10 = crate::modules::gameinput::f10_open();
+    if !hooked || !enabled || !allowed || f10 {
+        return UiMode::None;
+    }
+    resolve_ui_mode(hooked, enabled, allowed, f10, map_active(), menu_or_paused().is_some())
 }
 
 /// The wheel zooms the map about the cursor (else the triggers zoom it).
@@ -1137,7 +1266,7 @@ unsafe extern "C" fn ui_screens_before(regs: *mut Regs) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_menus(base: usize) {
-    MENUS_ON.store(true, Ordering::Release);
+    MENUS_HOOKED.store(true, Ordering::Release);
     let same = |rva: usize, bytes: &[u8]| image_bytes(base, rva, bytes.len()) == bytes;
     // SAFETY (each hook below): the image of [`BUILD`] before the title
     // runs; each entry's prologue (or call site's target) is compared first.
@@ -1219,5 +1348,164 @@ unsafe fn install_menus(base: usize) {
             Ok(()) => tracing::info!("menu mouse: hover-to-select on the title's menus hooked"),
             Err(e) => tracing::warn!("menu mouse: no hover-to-select ({e})"),
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_keymap::AimSettings;
+
+    fn lock_globals() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn plan_install_installs_without_keymap_unless_native_aim_disabled_or_wrong_build() {
+        assert_eq!(plan_install(BUILD, None), InstallPlan::Install(AimSettings::default()));
+
+        let menus_off = AimSettings { native: true, sensitivity: Some(0.002), invert_y: true, menus: false };
+        assert_eq!(plan_install(BUILD, Some(menus_off)), InstallPlan::Install(menus_off));
+
+        let native_off = AimSettings { native: false, ..AimSettings::default() };
+        assert_eq!(plan_install(BUILD, Some(native_off)), InstallPlan::DisabledByNativeAim);
+        assert_eq!(plan_install("0000", None), InstallPlan::UnsupportedBuild);
+    }
+
+    #[test]
+    fn live_aim_swap_updates_atomics_and_look_delta_without_restart() {
+        let _guard = lock_globals();
+        apply_keymap_state(AimSettings::default(), true);
+        assert!((aim_sensitivity() - DEFAULT_SENS).abs() < 1e-7);
+        assert!(!invert_y());
+        assert!(menu_mouse_enabled());
+        assert!(kbm_allowed());
+
+        let (dh1, dp1) = compute_look_delta(10, -20, aim_sensitivity(), invert_y(), (1.0, 1.0));
+        assert!(dh1 < 0.0, "mouse right turns heading negative");
+        assert!(dp1 > 0.0, "mouse up raises pitch when InvertY is off");
+
+        apply_keymap_state(
+            AimSettings { native: true, sensitivity: Some(0.003), invert_y: true, menus: false },
+            true,
+        );
+        assert!((aim_sensitivity() - 0.003).abs() < 1e-7);
+        assert!(invert_y());
+        assert!(!menu_mouse_enabled());
+
+        let (dh2, dp2) = compute_look_delta(10, -20, aim_sensitivity(), invert_y(), (1.0, 1.0));
+        assert!((dh2 - dh1 * 2.0).abs() < 1e-6, "live AimSensitivity doubled heading delta");
+        assert!((dp2 + dp1 * 2.0).abs() < 1e-6, "live InvertY flipped pitch delta sign");
+
+        // Invalid or out-of-range sensitivity normalizes safely.
+        assert!((normalize_aim_sensitivity(None) - DEFAULT_SENS).abs() < 1e-7);
+        assert!((normalize_aim_sensitivity(Some(f32::NAN)) - DEFAULT_SENS).abs() < 1e-7);
+        assert!((normalize_aim_sensitivity(Some(0.0)) - DEFAULT_SENS).abs() < 1e-7);
+        assert!((normalize_aim_sensitivity(Some(10.0)) - 0.05).abs() < 1e-7);
+        assert!((normalize_aim_sensitivity(Some(0.000001)) - 0.00005).abs() < 1e-7);
+
+        apply_keymap_state(AimSettings::default(), false);
+    }
+
+    #[test]
+    fn boot_without_keymap_hooks_idle_until_keymap_activates_and_controller_gates_deltas_and_ui() {
+        use crate::modules::gameinput::tracker::NATIVE_LOOK;
+        let _guard = lock_globals();
+        let before = NATIVE_LOOK.read();
+
+        // Boot without Keymap: hooks installed, but KBM is not allowed yet.
+        apply_keymap_state(AimSettings::default(), false);
+        assert!(!should_capture(true, kbm_allowed(), false));
+        set_captured(std::ptr::null_mut(), true);
+        assert!(!captured(), "must not capture cursor before Keymap activates");
+        apply_raw_motion(30, -15);
+        assert_eq!(take_delta(0x1000), (0, 0));
+        assert_eq!(NATIVE_LOOK.read(), before);
+        assert_eq!(resolve_ui_mode(true, true, kbm_allowed(), false, false, true), UiMode::None);
+        assert_eq!(resolve_ui_mode(true, true, kbm_allowed(), false, true, true), UiMode::None);
+
+        // Keymap loads in Auto mode: hooks activate live without restart.
+        apply_keymap_state(AimSettings::default(), true);
+        assert!(should_capture(true, kbm_allowed(), false));
+        CAPTURED.store(true, Ordering::Relaxed);
+        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        apply_raw_motion(12, -8);
+        assert_eq!(take_delta(0x1000), (12, -8));
+        assert_eq!(NATIVE_LOOK.read().motion - before.motion, 20);
+        assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, false, true), UiMode::Menu);
+        assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::Map);
+
+        // Queue a delta and then switch to Controller Only: capture releases and deltas drop.
+        apply_raw_motion(25, 10);
+        apply_keymap_state(AimSettings::default(), false);
+        assert!(!captured(), "Controller Only must release cursor capture immediately");
+        assert_eq!(take_delta(0x1000), (0, 0), "Controller Only must drop queued raw deltas");
+        assert_eq!(take_delta(0x2000), (0, 0), "Controller Only must drop latched blending deltas");
+        let after_disable = NATIVE_LOOK.read();
+        apply_raw_motion(40, -40);
+        assert_eq!(take_delta(0x1000), (0, 0));
+        assert_eq!(NATIVE_LOOK.read(), after_disable);
+        assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, false, true), UiMode::None);
+        assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::None);
+
+        // Live MenuMouse toggle off/on while KBM is allowed.
+        apply_keymap_state(AimSettings { menus: false, ..AimSettings::default() }, true);
+        assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::None);
+        apply_keymap_state(AimSettings { menus: true, ..AimSettings::default() }, true);
+        assert_eq!(resolve_ui_mode(true, menu_mouse_enabled(), kbm_allowed(), false, true, true), UiMode::Map);
+
+        apply_keymap_state(AimSettings::default(), false);
+    }
+
+    #[test]
+    fn native_mouse_look_motion_switches_tracker_to_pc() {
+        use crate::modules::gameinput::PadState;
+        use crate::modules::gameinput::tracker::{HOLD_US, Mice, NATIVE_LOOK, PadFamily, Tracker};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = lock_globals();
+
+        // Enable native mouse look and capture cursor (in-world Auto / KBM).
+        apply_keymap_state(AimSettings::default(), true);
+        CAPTURED.store(true, Ordering::Relaxed);
+
+        let mut tracker = Tracker::new();
+        let ps_pressed = [Some((PadFamily::PlayStation, PadState { buttons: 0x4, ..Default::default() })), None, None, None];
+        let ps_idle = [Some((PadFamily::PlayStation, PadState::default())), None, None, None];
+        let native_mice = || Mice { native_look: NATIVE_LOOK.read(), ..Mice::default() };
+
+        // Establish PlayStation pad as the active family.
+        assert_eq!(tracker.observe(0, &ps_pressed, &[], &native_mice()), InputFamily::PlayStation);
+        assert_eq!(tracker.observe(20_000, &ps_idle, &[], &native_mice()), InputFamily::PlayStation);
+
+        // One brief stray raw mouse nudge increments NATIVE_LOOK but does not flip the tracker yet.
+        let before = NATIVE_LOOK.read().motion;
+        apply_raw_motion(3, -2);
+        assert_eq!(NATIVE_LOOK.read().motion, before + 5);
+        assert_eq!(tracker.observe(40_000, &ps_idle, &[], &native_mice()), InputFamily::PlayStation);
+
+        // Sustained raw mouse-look motion past HOLD_US switches the tracker to PC Keyboard & Mouse.
+        let mut now = 40_000u64;
+        let mut active = InputFamily::PlayStation;
+        for _ in 0..6 {
+            now += 25_000;
+            apply_raw_motion(10, -5);
+            active = tracker.observe(now, &ps_idle, &[], &native_mice());
+        }
+        assert!(now - 40_000 >= HOLD_US);
+        assert_eq!(active, InputFamily::Pc, "sustained native mouse-look motion must switch tracker to PC");
+
+        // Switch back to PlayStation, then disable KBM (Controller Only): raw motion must not feed NATIVE_LOOK.
+        now += 20_000;
+        assert_eq!(tracker.observe(now, &ps_pressed, &[], &native_mice()), InputFamily::PlayStation);
+        apply_keymap_state(AimSettings::default(), false);
+        let gated_before = NATIVE_LOOK.read().motion;
+        apply_raw_motion(40, 40);
+        assert_eq!(NATIVE_LOOK.read().motion, gated_before, "Controller Only must not count native look motion");
+        now += HOLD_US + 50_000;
+        assert_eq!(tracker.observe(now, &ps_idle, &[], &native_mice()), InputFamily::PlayStation);
     }
 }

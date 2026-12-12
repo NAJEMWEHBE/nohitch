@@ -8,8 +8,9 @@ import react from '@vitejs/plugin-react';
 const sharedToolsDir = fileURLToPath(new URL('../tools', import.meta.url));
 // The Controls list reads the shipped mouse and keyboard layout (assets/bindings.ini).
 const sharedAssetsDir = fileURLToPath(new URL('../assets', import.meta.url));
-// tests/controls.test.ts checks that layout against the Runtime's own input names.
+// tests/controls.test.ts checks that layout against the shared Keymap crate's input names.
 const runtimeInputDir = fileURLToPath(new URL('../crates/larp-hle/src/modules/gameinput', import.meta.url));
+const runtimeKeymapDir = fileURLToPath(new URL('../crates/larp-keymap/src', import.meta.url));
 // tests/outputSizes.test.ts checks the launcher's output sizes against the Runtime's settings.
 const runtimeSettingsDir = fileURLToPath(new URL('../crates/larp-game/src', import.meta.url));
 
@@ -20,7 +21,7 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
     fs: {
-      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir, sharedAssetsDir, runtimeInputDir, runtimeSettingsDir],
+      allow: [searchForWorkspaceRoot(process.cwd()), sharedToolsDir, sharedAssetsDir, runtimeInputDir, runtimeKeymapDir, runtimeSettingsDir],
     },
   },
   test: {

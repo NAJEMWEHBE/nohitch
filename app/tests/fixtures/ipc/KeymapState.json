@@ -1,0 +1,25 @@
+{
+  "keymap_path": "D:\\NoHitchState\\bindings.ini",
+  "exists": true,
+  "read_only": false,
+  "input_mode": "auto",
+  "prompt_profile": "auto",
+  "profile_indicator": true,
+  "menu_mouse": true,
+  "sensitivity": 0.045,
+  "aim_sensitivity": 0.0025,
+  "native_aim": true,
+  "invert_y": false,
+  "sprint_mode": "click",
+  "bindings": [
+    {
+      "output": "A",
+      "primary": "Enter",
+      "secondary": "Space",
+      "extra_count": 0
+    }
+  ],
+  "error_line": 2,
+  "error_line_text": "BadAction = ???",
+  "error": "Keymap line 2 is invalid: BadAction = ???"
+}
