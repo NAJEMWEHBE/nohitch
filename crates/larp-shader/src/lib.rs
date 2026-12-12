@@ -50,7 +50,6 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
-        include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
@@ -70,6 +69,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/uniform.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -93,4 +93,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_TILED_SHADOW_LANE_PAIRS",
 ];

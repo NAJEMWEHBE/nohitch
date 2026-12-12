@@ -63,6 +63,24 @@
     // tile's scalar coordinates and of values made of scalars.
     (0x922e1d0ee1e19a85, Rule::LanePairs),
     (0xbe6ce5d849d51127, Rule::LanePairs),
+    // Twelve more tiled shadow render variants of the same family as the six above: they get
+    // `Rule::LanePairs` for the same reason — each console wave makes wave-wide decisions that
+    // steer its block's filter and diverge from sibling waves in the group, so half-wave
+    // exchange barriers cannot safely sit inside wave-divergent branches, whereas lane pairs
+    // keeps each console wave whole without group barriers. Controlled by
+    // `LARP_TILED_SHADOW_LANE_PAIRS` (default on; `0` turns this rule off for these twelve).
+    (0xd7db57731ada919b, Rule::LanePairs),
+    (0xab5455fc6abb804f, Rule::LanePairs),
+    (0x191ecaed66eea3b1, Rule::LanePairs),
+    (0x31d703207b51549a, Rule::LanePairs),
+    (0x56f3bf2d9388e5a7, Rule::LanePairs),
+    (0x804b342cb4b9d1e9, Rule::LanePairs),
+    (0xabd7a22106898c66, Rule::LanePairs),
+    (0x1d44a723bdebbf27, Rule::LanePairs),
+    (0xb4b0427232707598, Rule::LanePairs),
+    (0x240cb516c1af0bc3, Rule::LanePairs),
+    (0x466ec41d3f9d24c0, Rule::LanePairs),
+    (0x65de113e23fa4fdd, Rule::LanePairs),
     // The program (64 x 1 x 1: an 8 x 8 pixel tile). Near the start a scalar holds the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop takes the lowest decal of every lane's own mask and asks

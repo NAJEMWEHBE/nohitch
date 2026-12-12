@@ -221,6 +221,13 @@ impl Shader {
                 }
                 if let Ok(t) = &done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
+                    crate::shadow_diag::on_shader_translated(
+                        &self.hash,
+                        self.stage,
+                        &t.host,
+                        t.threads,
+                        t.replaced,
+                    );
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
                         && made + left > 0
@@ -1460,6 +1467,8 @@ mod tests {
                 lds_meetings: [0; 2],
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
+                wave64_form: larp_shader::emit::Wave64Form::NotApplicable,
+                wave64_rule_fell_through: false,
             },
             used: Vec::new(),
             stores: false,

@@ -90,11 +90,6 @@ pub fn code_key(bytes: &[u8]) -> u64 {
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
-    /// `ds_swizzle_b32` gives 0 for a source lane outside EXEC, as the ISA has it (the
-    /// instruction reads `thread_valid[j] ? data[j] : 0`), where every lane of the wave walks
-    /// the code and EXEC is each lane's guard. Without the rule a swizzle reads whatever the
-    /// source lane's register holds.
-    pub swizzle_exec: bool,
     /// Registers whose values coming into a join over one of its edges the console never
     /// reads ([`Unread`]): the lowering takes those edges for dead (`Lower::live_edges`), so a
     /// value without a host form there stops nothing. The entry's comment says why no lane
@@ -137,7 +132,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 thread_local! {
     /// The rules of the program being emitted on this thread ([`enter`]).
     static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
+        const { std::cell::Cell::new(Rules { unread: &[] }) };
 }
 
 /// Restores the rules that held before [`enter`] when dropped.
@@ -242,6 +237,42 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// The twelve tiled shadow render variants gated by `LARP_TILED_SHADOW_LANE_PAIRS` (default on;
+/// `0` turns their [`Rule::LanePairs`] entry in [`WHOLE`] off so one build can compare the new
+/// and previous translations).
+const TILED_SHADOW_LANE_PAIRS: &[u64] = &[
+    0xd7db57731ada919b,
+    0xab5455fc6abb804f,
+    0x191ecaed66eea3b1,
+    0x31d703207b51549a,
+    0x56f3bf2d9388e5a7,
+    0x804b342cb4b9d1e9,
+    0xabd7a22106898c66,
+    0x1d44a723bdebbf27,
+    0xb4b0427232707598,
+    0x240cb516c1af0bc3,
+    0x466ec41d3f9d24c0,
+    0x65de113e23fa4fdd,
+];
+
+/// Whether the twelve tiled shadow render variants in [`TILED_SHADOW_LANE_PAIRS`] use
+/// [`Rule::LanePairs`]: on by default, turned off by `LARP_TILED_SHADOW_LANE_PAIRS=0`.
+/// Listed in [`crate::SWITCHES`] so the shader cache keys on it.
+fn tiled_shadow_lane_pairs() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TILED_SHADOW_LANE_PAIRS_OVERRIDE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_tiled_shadow_lane_pairs(std::env::var_os("LARP_TILED_SHADOW_LANE_PAIRS").as_deref())
+    })
+}
+
+fn parse_tiled_shadow_lane_pairs(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -261,12 +292,10 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
-/// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
-/// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
-/// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
-/// `lower::all_lane_blocks`. A first-lane read of a value alike in every lane is then the
-/// lane's own value (no exchange), and a branch on such values is one the wave takes
-/// together (the two host waves can meet behind it).
+/// Programs that are one console wave per group and keep wave-uniform data in VGPRs:
+/// when [`super::uniform::Uniformity`] proves a `v_readfirstlane_b32` operand is alike in
+/// every lane of the console wave, lowering returns this lane's own value directly (no
+/// wave op and no exchange).
 const ALIKE: &[u64] = include!("by_hash/alike.rs");
 
 /// Programs whose LDS is read and written in one lane-branch region that only lanes of one
@@ -431,6 +460,9 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    if !tiled_shadow_lane_pairs() && TILED_SHADOW_LANE_PAIRS.contains(&h) {
+        return None;
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -470,9 +502,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules { unread } = r;
         f.u64(2);
-        f.bool(swizzle_exec);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
             f.usize(*join);
@@ -574,8 +605,130 @@ impl Feed {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TILED_SHADOW_LANE_PAIRS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`tiled_shadow_lane_pairs`] overridden on this thread, restoring the previous
+/// override on return or unwind.
+#[cfg(test)]
+pub(super) fn with_tiled_shadow_lane_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TILED_SHADOW_LANE_PAIRS_OVERRIDE.set(self.0);
+        }
+    }
+    let _reset = Reset(TILED_SHADOW_LANE_PAIRS_OVERRIDE.replace(Some(on)));
+    f()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    const SIX_TILED_SHADOW_SIBLINGS: [u64; 6] = [
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    fn empty_dxbc() -> Vec<u8> {
+        let mut raw = Vec::with_capacity(0x20);
+        raw.extend_from_slice(b"DXBC");
+        raw.extend_from_slice(&[0u8; 16]);
+        raw.extend_from_slice(&1u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&0x20u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn parse_tiled_shadow_lane_pairs_values() {
+        use std::ffi::OsStr;
+
+        assert!(parse_tiled_shadow_lane_pairs(None));
+        assert!(parse_tiled_shadow_lane_pairs(Some(OsStr::new(""))));
+        assert!(!parse_tiled_shadow_lane_pairs(Some(OsStr::new("0"))));
+        assert!(parse_tiled_shadow_lane_pairs(Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn tiled_shadow_render_variants_use_lane_pairs_unless_disabled_by_switch() {
+        assert_eq!(TILED_SHADOW_LANE_PAIRS.len(), 12);
+
+        let raw = empty_dxbc();
+        let c = Container::parse(&raw).expect("empty DXBC container");
+
+        with_tiled_shadow_lane_pairs(true, || {
+            for &h in TILED_SHADOW_LANE_PAIRS {
+                assert_eq!(
+                    rule_of(h),
+                    Some(Rule::LanePairs),
+                    "tiled shadow variant {h:#018x} should get Rule::LanePairs when switch is on"
+                );
+                assert!(
+                    stripped_gone_of(h),
+                    "tiled shadow variant {h:#018x} must stay in STRIPPED_GONE for fallback and switch=0"
+                );
+            }
+            for h in SIX_TILED_SHADOW_SIBLINGS {
+                assert_eq!(rule_of(h), Some(Rule::LanePairs));
+            }
+            assert_eq!(rule(&c), None);
+            assert_eq!(rules_for(&raw), NO_RULES);
+        });
+
+        with_tiled_shadow_lane_pairs(false, || {
+            for &h in TILED_SHADOW_LANE_PAIRS {
+                assert_eq!(
+                    rule_of(h),
+                    None,
+                    "tiled shadow variant {h:#018x} should revert to old rule (None) when switch is off"
+                );
+                assert!(
+                    stripped_gone_of(h),
+                    "tiled shadow variant {h:#018x} must still keep STRIPPED_GONE when switch is off"
+                );
+            }
+            for h in SIX_TILED_SHADOW_SIBLINGS {
+                assert_eq!(
+                    rule_of(h),
+                    Some(Rule::LanePairs),
+                    "existing tiled shadow sibling {h:#018x} must stay LanePairs when switch is off"
+                );
+            }
+            assert_eq!(rule(&c), None);
+            assert_eq!(rules_for(&raw), NO_RULES);
+        });
+    }
+
+    #[test]
+    fn switches_lists_tiled_shadow_lane_pairs() {
+        assert!(
+            crate::SWITCHES.contains(&"LARP_TILED_SHADOW_LANE_PAIRS"),
+            "LARP_TILED_SHADOW_LANE_PAIRS must be in larp_shader::SWITCHES so the shader cache keys on it"
+        );
+    }
+
+    #[test]
+    fn whole_has_no_duplicate_hashes() {
+        let mut seen = std::collections::HashSet::new();
+        for &(h, _) in WHOLE {
+            assert!(seen.insert(h), "duplicate hash {h:#018x} in by_hash::WHOLE");
+        }
+        for &h in TILED_SHADOW_LANE_PAIRS {
+            assert!(
+                WHOLE.contains(&(h, Rule::LanePairs)),
+                "gated tiled shadow hash {h:#018x} must be listed in WHOLE as Rule::LanePairs"
+            );
+        }
+    }
 
     /// Wording that marks instruction words or stretches as the title's own (CONTRIBUTING.md,
     /// "Clean-Room & Legal Boundary"; REVIEW.md rule 5): a table entry may say which console

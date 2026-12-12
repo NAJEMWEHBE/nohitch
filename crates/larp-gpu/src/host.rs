@@ -2878,6 +2878,7 @@ fn record_twin_copy(
     // it only test), so the twin lacks nothing. Counted.
     if colour && twin.plane.is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+        crate::shadow_diag::on_depth_plane_twin_skip();
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -14949,6 +14950,7 @@ impl Meter {
             }
             crate::cardzones::report();
             crate::sampler::log_comparison_samplers_if_changed();
+            crate::shadow_diag::log_summary_if_changed();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

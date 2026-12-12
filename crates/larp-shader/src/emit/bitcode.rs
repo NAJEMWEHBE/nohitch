@@ -37,6 +37,7 @@ pub(crate) enum V {
 }
 
 /// A global variable declaration (thread-group shared memory).
+#[cfg_attr(test, derive(Clone))]
 struct Global {
     name: String,
     ty: Ty,
@@ -53,6 +54,22 @@ enum Const {
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CodeTableSources {
+    pub geps: usize,
+    /// Code-table index depends on `dx.op.waveReadLaneFirst.*` without passing through an LDS load.
+    pub direct_wave_read_first: bool,
+    /// Code-table index depends on a thread-id intrinsic without passing through `waveReadLaneFirst` or LDS.
+    pub direct_thread_id: bool,
+    /// Code-table index depends on `dx.op.waveActiveBallot` without passing through an LDS load.
+    pub direct_ballot: bool,
+    /// Code-table index depends on `dx.op.waveReadLaneAt.*` without passing through an LDS load.
+    pub direct_read_lane: bool,
+    /// Code-table index passes through a load from LDS (addrspace 3).
+    pub from_lds: bool,
 }
 
 /// Simplified operand view for test assertions on emitted `dx.op.*` calls.
@@ -196,6 +213,7 @@ pub(crate) enum Attr {
     NoDuplicate = 4,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Func {
     name: String,
     ty: Ty,
@@ -207,6 +225,7 @@ struct Func {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Md(u32);
 
+#[cfg_attr(test, derive(Clone))]
 enum MdDef {
     Str(String),
     Value(Ty, V),
@@ -214,6 +233,7 @@ enum MdDef {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
     type_ids: HashMap<TypeDef, u32>,
@@ -767,6 +787,494 @@ impl Module {
                 let name = self.funcs[*f as usize].name.clone();
                 let resolved = args.iter().map(|&a| self.resolve_call_arg(a)).collect();
                 out.push((name, resolved));
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval_u32_with_wave(&self, v: V, wave_base: u32, host_lane: u32) -> Option<u32> {
+        match v {
+            V::Const(i) => {
+                let (ty, c) = &self.consts[i as usize];
+                match c {
+                    Const::Int(x) if self.types[ty.0 as usize] == TypeDef::Int(1) => {
+                        Some(u32::from(*x != 0))
+                    }
+                    Const::Int(x) => Some(*x as u32),
+                    _ => None,
+                }
+            }
+            V::Inst(id) => match &self.insts[id as usize].op {
+                Op::Bin(op, a, b) => {
+                    let a = self.eval_u32_with_wave(*a, wave_base, host_lane)?;
+                    let b = self.eval_u32_with_wave(*b, wave_base, host_lane)?;
+                    Some(match op {
+                        Bin::Add => a.wrapping_add(b),
+                        Bin::Sub => a.wrapping_sub(b),
+                        Bin::Mul => a.wrapping_mul(b),
+                        Bin::UDiv => a.checked_div(b)?,
+                        Bin::URem => a.checked_rem(b)?,
+                        Bin::Shl => a.wrapping_shl(b),
+                        Bin::LShr => a.wrapping_shr(b),
+                        Bin::AShr => (a as i32).wrapping_shr(b) as u32,
+                        Bin::And => a & b,
+                        Bin::Or => a | b,
+                        Bin::Xor => a ^ b,
+                        Bin::SDiv => return None,
+                    })
+                }
+                Op::Cmp(p, a, b) => {
+                    let a = self.eval_u32_with_wave(*a, wave_base, host_lane)?;
+                    let b = self.eval_u32_with_wave(*b, wave_base, host_lane)?;
+                    let r = match *p {
+                        pred::EQ => a == b,
+                        pred::NE => a != b,
+                        pred::IUGT => a > b,
+                        pred::IUGE => a >= b,
+                        pred::IULT => a < b,
+                        pred::IULE => a <= b,
+                        pred::SGT => (a as i32) > (b as i32),
+                        pred::SGE => (a as i32) >= (b as i32),
+                        pred::SLT => (a as i32) < (b as i32),
+                        pred::SLE => (a as i32) <= (b as i32),
+                        _ => return None,
+                    };
+                    Some(u32::from(r))
+                }
+                Op::Select(c, t, f) => {
+                    let c = self.eval_u32_with_wave(*c, wave_base, host_lane)?;
+                    self.eval_u32_with_wave(if c != 0 { *t } else { *f }, wave_base, host_lane)
+                }
+                Op::Cast(Cast::ZExt | Cast::Trunc, x) => {
+                    self.eval_u32_with_wave(*x, wave_base, host_lane)
+                }
+                Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
+                    "dx.op.waveGetLaneIndex" => Some(host_lane),
+                    "dx.op.waveReadLaneFirst.i32" => match args.get(1) {
+                        Some(&V::Inst(src))
+                            if matches!(self.insts[src as usize].op, Op::AtomicRmw(Rmw::Add, _, _)) =>
+                        {
+                            Some(wave_base)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn select_conds_for_false_const(&self, false_val: u32) -> Vec<V> {
+        let target = i64::from(false_val as i32);
+        self.insts
+            .iter()
+            .filter_map(|inst| match inst.op {
+                Op::Select(c, _, f) if self.int_value(f) == Some(target) => Some(c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wave_read_lane_at_zero_guarded(&self) -> Vec<bool> {
+        self.insts
+            .iter()
+            .enumerate()
+            .filter_map(|(id, inst)| match &inst.op {
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.waveReadLaneAt.i32" =>
+                {
+                    let call_val = V::Inst(id as u32);
+                    let guarded = match args.get(1) {
+                        Some(&V::Inst(src)) => match self.insts[src as usize].op {
+                            Op::Select(cond, _, z) if self.int_value(z) == Some(0) => {
+                                // Verify the select condition is the same (uninverted) guard
+                                // used for the destination write of this call's result, so
+                                // `select(!g, x, 0)` fails.
+                                self.insts.iter().any(|use_inst| {
+                                    matches!(
+                                        use_inst.op,
+                                        Op::Select(write_cond, t, _)
+                                            if t == call_val && write_cond == cond
+                                    )
+                                })
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    Some(guarded)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_wave_base_atomic(&self) -> bool {
+        self.insts.iter().any(|inst| {
+            matches!(
+                &inst.op,
+                Op::Call(f, args)
+                    if self.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32"
+                        && matches!(
+                            args.get(1),
+                            Some(&V::Inst(src)) if matches!(self.insts[src as usize].op, Op::AtomicRmw(Rmw::Add, _, _))
+                        )
+            )
+        })
+    }
+
+    /// Evaluates the emitted DPP write-enable predicate across all 64 console lanes
+    /// for a host wave width of 32 (split wave: `wave_base` = 0 or 32) or 64 (native).
+    /// Returns a 64-bit mask of enabled console lanes, plus whether the `row_mask` shift
+    /// operand traced back to `wave_base` (console lane) vs bare `waveGetLaneIndex`.
+    #[cfg(test)]
+    pub(crate) fn dpp_enable_eval(&self, host_wave_width: u32) -> Option<(u64, bool)> {
+        // Locate `on = icmp ne (and (and (lshr rm, ri), (lshr bm, bi)), 1), 0`.
+        let mut on_id = None;
+        let mut ri_val = None;
+        for (id, inst) in self.insts.iter().enumerate() {
+            let Op::Cmp(pred::NE, V::Inst(both1_id), z) = inst.op else {
+                continue;
+            };
+            if self.int_value(z) != Some(0) {
+                continue;
+            }
+            let Op::Bin(Bin::And, V::Inst(both_id), one) = self.insts[both1_id as usize].op else {
+                continue;
+            };
+            if self.int_value(one) != Some(1) {
+                continue;
+            }
+            let Op::Bin(Bin::And, V::Inst(rb_id), V::Inst(bb_id)) = self.insts[both_id as usize].op else {
+                continue;
+            };
+            let Op::Bin(Bin::LShr, rm, ri) = self.insts[rb_id as usize].op else {
+                continue;
+            };
+            let Op::Bin(Bin::LShr, bm, _bi) = self.insts[bb_id as usize].op else {
+                continue;
+            };
+            if self.int_value(rm).is_some() && self.int_value(bm).is_some() {
+                on_id = Some(id as u32);
+                ri_val = Some(ri);
+                break;
+            }
+        }
+        let on_v = V::Inst(on_id?);
+        // If `bound_ctrl == false` combined `inside` with `on` via `and(inside, on)`,
+        // evaluate that combined enable predicate instead.
+        let mut enable_v = on_v;
+        for (id, inst) in self.insts.iter().enumerate() {
+            if let Op::Bin(Bin::And, a, b) = inst.op
+                && (a == on_v || b == on_v)
+            {
+                enable_v = V::Inst(id as u32);
+                break;
+            }
+        }
+        let is_wave_base = |v: V| -> bool {
+            let V::Inst(id) = v else { return false };
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                return false;
+            };
+            if self.funcs[*f as usize].name != "dx.op.waveReadLaneFirst.i32" {
+                return false;
+            }
+            matches!(
+                args.get(1),
+                Some(&V::Inst(a)) if matches!(self.insts[a as usize].op, Op::AtomicRmw(Rmw::Add, _, _))
+            )
+        };
+        let mut ri_uses_wave_base = false;
+        let mut stack = vec![ri_val?];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(v) = stack.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if is_wave_base(v) {
+                ri_uses_wave_base = true;
+                break;
+            }
+            if let V::Inst(id) = v {
+                match self.insts[id as usize].op {
+                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                        stack.push(a);
+                        stack.push(b);
+                    }
+                    Op::Cast(_, a) => stack.push(a),
+                    Op::Select(c, t, f) => {
+                        stack.push(c);
+                        stack.push(t);
+                        stack.push(f);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let eval = |root: V, wave_base: u32, host_lane: u32| -> Option<u32> {
+            fn go(m: &Module, v: V, wave_base: u32, host_lane: u32) -> Option<u32> {
+                match v {
+                    V::Const(i) => match m.consts[i as usize].1 {
+                        Const::Int(x) => Some(x as u32),
+                        _ => None,
+                    },
+                    V::Inst(id) => match &m.insts[id as usize].op {
+                        Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                            "dx.op.waveGetLaneIndex" => Some(host_lane),
+                            "dx.op.waveReadLaneFirst.i32"
+                                if matches!(
+                                    args.get(1),
+                                    Some(&V::Inst(a)) if matches!(m.insts[a as usize].op, Op::AtomicRmw(Rmw::Add, _, _))
+                                ) =>
+                            {
+                                Some(wave_base)
+                            }
+                            _ => None,
+                        },
+                        Op::Bin(op, a, b) => {
+                            let (x, y) = (go(m, *a, wave_base, host_lane)?, go(m, *b, wave_base, host_lane)?);
+                            Some(match op {
+                                Bin::Add => x.wrapping_add(y),
+                                Bin::Sub => x.wrapping_sub(y),
+                                Bin::Mul => x.wrapping_mul(y),
+                                Bin::LShr => x.wrapping_shr(y),
+                                Bin::Shl => x.wrapping_shl(y),
+                                Bin::And => x & y,
+                                Bin::Or => x | y,
+                                Bin::Xor => x ^ y,
+                                _ => return None,
+                            })
+                        }
+                        Op::Cmp(p, a, b) => {
+                            let (x, y) = (go(m, *a, wave_base, host_lane)?, go(m, *b, wave_base, host_lane)?);
+                            let r = match *p {
+                                pred::EQ => x == y,
+                                pred::NE => x != y,
+                                pred::IULT => x < y,
+                                pred::IUGE => x >= y,
+                                pred::IUGT => x > y,
+                                pred::IULE => x <= y,
+                                _ => return None,
+                            };
+                            Some(u32::from(r))
+                        }
+                        Op::Select(c, t, f) => {
+                            if go(m, *c, wave_base, host_lane)? != 0 {
+                                go(m, *t, wave_base, host_lane)
+                            } else {
+                                go(m, *f, wave_base, host_lane)
+                            }
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            go(self, root, wave_base, host_lane)
+        };
+        let mut mask = 0u64;
+        for console_lane in 0..64u32 {
+            let (wave_base, host_lane) = if host_wave_width == 32 {
+                ((console_lane / 32) * 32, console_lane % 32)
+            } else {
+                (0, console_lane)
+            };
+            if eval(enable_v, wave_base, host_lane)? != 0 {
+                mask |= 1u64 << console_lane;
+            }
+        }
+        Some((mask, ri_uses_wave_base))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ret_count(&self) -> usize {
+        self.blocks.iter().filter(|b| matches!(b.term, Some(Term::Ret))).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_table_sources(&self) -> CodeTableSources {
+        let mut out = CodeTableSources::default();
+        let code_gid = self
+            .globals
+            .iter()
+            .position(|g| g.name == "code")
+            .map(|i| i as u32);
+        let Some(code_gid) = code_gid else {
+            return out;
+        };
+
+        let is_lds_ptr = |v: V| -> bool {
+            let mut cur = v;
+            let mut steps = 0;
+            while steps < 16 {
+                steps += 1;
+                match cur {
+                    V::Global(g) => return self.globals[g as usize].space == 3,
+                    V::Inst(id) => match &self.insts[id as usize].op {
+                        Op::Gep(_, base, _) => cur = *base,
+                        Op::Cast(_, inner) => cur = *inner,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        let mut stack = Vec::new();
+        for inst in &self.insts {
+            if let Op::Gep(_, V::Global(gid), idxs) = &inst.op
+                && *gid == code_gid
+            {
+                out.geps += 1;
+                if let Some(&idx) = idxs.last() {
+                    stack.push(idx);
+                }
+            }
+        }
+        let mut visited = std::collections::HashSet::new();
+        while let Some(v) = stack.pop() {
+            let V::Inst(id) = v else { continue };
+            if !visited.insert(id) {
+                continue;
+            }
+            match &self.insts[id as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) => {
+                    stack.push(*a);
+                }
+                Op::Select(c, a, b) => {
+                    stack.push(*c);
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::Phi(args) => {
+                    for &(a, _) in args {
+                        stack.push(a);
+                    }
+                }
+                Op::Gep(_, base, idxs) => {
+                    stack.push(*base);
+                    for &idx in idxs {
+                        stack.push(idx);
+                    }
+                }
+                Op::Load(ptr) => {
+                    if is_lds_ptr(*ptr) {
+                        out.from_lds = true;
+                    } else {
+                        stack.push(*ptr);
+                    }
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLaneFirst.") {
+                        out.direct_wave_read_first = true;
+                    } else if name == "dx.op.waveActiveBallot" {
+                        out.direct_ballot = true;
+                    } else if name.starts_with("dx.op.waveReadLaneAt.") {
+                        out.direct_read_lane = true;
+                    } else if name.starts_with("dx.op.threadIdInGroup.")
+                        || name.starts_with("dx.op.flattenedThreadIdInGroup.")
+                        || name.starts_with("dx.op.threadId.")
+                        || name == "dx.op.waveGetLaneIndex"
+                    {
+                        out.direct_thread_id = true;
+                    } else {
+                        for &a in args {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {}
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_table_const_indices(&self) -> Vec<Option<u32>> {
+        let Some(code_gid) = self
+            .globals
+            .iter()
+            .position(|g| g.name == "code")
+            .map(|i| i as u32)
+        else {
+            return Vec::new();
+        };
+
+        fn eval(m: &Module, v: V, depth: u8) -> Option<u32> {
+            if depth == 0 {
+                return None;
+            }
+            match v {
+                V::Const(cid) => match m.consts.get(cid as usize)? {
+                    (_, Const::Int(x)) => Some(*x as u32),
+                    _ => None,
+                },
+                V::Inst(id) => match &m.insts.get(id as usize)?.op {
+                    Op::Bin(op, a, b) => {
+                        let (x, y) = (eval(m, *a, depth - 1)?, eval(m, *b, depth - 1)?);
+                        match op {
+                            Bin::Add => Some(x.wrapping_add(y)),
+                            Bin::Sub => Some(x.wrapping_sub(y)),
+                            Bin::Mul => Some(x.wrapping_mul(y)),
+                            Bin::Shl => Some(x.wrapping_shl(y & 31)),
+                            Bin::LShr => Some(x.wrapping_shr(y & 31)),
+                            Bin::And => Some(x & y),
+                            Bin::Or => Some(x | y),
+                            Bin::Xor => Some(x ^ y),
+                            _ => None,
+                        }
+                    }
+                    Op::Cmp(p, a, b) => {
+                        let (x, y) = (eval(m, *a, depth - 1)?, eval(m, *b, depth - 1)?);
+                        match *p {
+                            pred::EQ => Some(u32::from(x == y)),
+                            pred::NE => Some(u32::from(x != y)),
+                            pred::IUGT => Some(u32::from(x > y)),
+                            pred::IUGE => Some(u32::from(x >= y)),
+                            pred::IULT => Some(u32::from(x < y)),
+                            pred::IULE => Some(u32::from(x <= y)),
+                            _ => None,
+                        }
+                    }
+                    Op::Select(cond, a, b) => {
+                        if let Some(c) = eval(m, *cond, depth - 1) {
+                            eval(m, if c != 0 { *a } else { *b }, depth - 1)
+                        } else {
+                            let va = eval(m, *a, depth - 1)?;
+                            let vb = eval(m, *b, depth - 1)?;
+                            (va == vb).then_some(va)
+                        }
+                    }
+                    Op::Call(f, args)
+                        if m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32" =>
+                    {
+                        eval(m, *args.get(1)?, depth - 1)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+
+        let mut out = Vec::new();
+        for inst in &self.insts {
+            if let Op::Gep(_, V::Global(gid), idxs) = &inst.op
+                && *gid == code_gid
+            {
+                out.push(idxs.last().and_then(|&idx| eval(self, idx, 32)));
             }
         }
         out
