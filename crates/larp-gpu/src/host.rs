@@ -6148,7 +6148,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    crate::submitphase::mark_late_helper();
+    crate::submitphase::mark_background_submitter();
     background_frame_thread();
     loop {
         {
@@ -14210,6 +14210,11 @@ struct Meter {
 
 impl Meter {
     fn new() -> Self {
+        if crate::frametime::enabled() {
+            // Discard pre-swap-chain loading submissions so the first 5 s window
+            // divides only post-swap-chain submission time by post-swap-chain frames.
+            let _ = crate::submitphase::swap_snapshot();
+        }
         let now = std::time::Instant::now();
         Meter {
             live: crate::livetelemetry::Producer::take(),

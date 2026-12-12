@@ -167,7 +167,7 @@ pub(crate) fn now_ns() -> u64 {
     epoch.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
-pub(crate) fn mark_late_helper() {
+pub(crate) fn mark_background_submitter() {
     IN_LATE_HELPER.with(|f| f.set(true));
 }
 
@@ -531,6 +531,23 @@ mod tests {
         assert!(
             waited > 0,
             "contended lock_held must record > 0 ns, got {waited}"
+        );
+    }
+
+    #[test]
+    fn background_submitter_classifies_as_worker() {
+        let (title_cls, worker_cls) = std::thread::spawn(|| {
+            let before = current_thread_class();
+            mark_background_submitter();
+            let after = current_thread_class();
+            (before, after)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(title_cls, 0, "unmarked thread should default to title class 0");
+        assert_eq!(
+            worker_cls, 1,
+            "thread marked via mark_background_submitter (e.g. larp-value-wait / larp-late-wait) must classify as worker class 1"
         );
     }
 }

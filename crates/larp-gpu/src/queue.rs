@@ -413,6 +413,7 @@ fn any_value_wait_met() -> bool {
 /// (five runs, the first frame of the world at a cap of
 /// 60).
 fn watch_values() {
+    crate::submitphase::mark_background_submitter();
     crate::host::background_frame_thread();
     loop {
         {
