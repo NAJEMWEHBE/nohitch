@@ -118,6 +118,10 @@ function makeInputs(
     fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
     fs.writeFileSync(path.join(root, 'assets', 'bindings.ini'), bindingsText);
   }
+  const d3d12maDir = path.join(root, 'crates', 'larp-gpu', 'd3d12ma');
+  fs.mkdirSync(d3d12maDir, { recursive: true });
+  fs.writeFileSync(path.join(d3d12maDir, 'LICENSE.txt'), 'MIT License (test stand-in)\n');
+  fs.writeFileSync(path.join(d3d12maDir, 'NOTICES.txt'), 'D3D12 Memory Allocator notices (test stand-in)\n');
 
   const args = [
     '-Version', VERSION,

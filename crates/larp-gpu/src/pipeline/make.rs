@@ -1059,7 +1059,7 @@ static FEEDS: AtomicU64 = AtomicU64::new(0);
 ///   output; one it runs once has no next frame. At world entry in one cold run
 ///   753 pipelines' lasting work and 562 others
 ///   were dropped in one frame; "made after drops" showed most of them
-///   running every frame (CS_ComputeImposterTransform: 16,294 dispatches
+///   running every frame (an imposter-transform pass: 16,294 dispatches
 ///   dropped over 54 frames), and 15 of the 17 waits were lost, at
 ///   4 s a frame, until the 60 s the run had were gone.
 /// - The pipeline waited for goes to the front of the queue: it waited
@@ -1086,7 +1086,7 @@ fn bump(p: &Arc<Pending>) {
 ///   thread that waits for it, within the frame's wait ([`wait`]), not
 ///   behind the queued ones. In one run the workers were
 ///   at the compute programs a change had made new (1,757 queued), and the
-///   decoration bake's first draw (`PS_BakeDecorations`) waited
+///   decoration bake's first draw (a decoration-bake pixel shader) waited
 ///   its 500 ms for one of them to come free and was dropped: its pipeline
 ///   was made 0.8 s after its first bind, the driver's part in 11 ms.
 ///   Graphics pipelines took a driver at most 2.1 s in those runs
@@ -4045,13 +4045,22 @@ mod tests {
         let (b, _) = gate.enter(|| 2);
         assert_eq!(gate.busy(), 2);
         let entered = AtomicBool::new(false);
+        // Set once the third has read the count with both slots held: it
+        // waits from then on (a fixed sleep let a late third come after
+        // `drop(a)` and go in without waiting).
+        let asked = AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                let (_c, waited) = gate.enter(|| 2);
+                let (_c, waited) = gate.enter(|| {
+                    asked.store(true, Ordering::SeqCst);
+                    2
+                });
                 assert!(waited);
                 entered.store(true, Ordering::SeqCst);
             });
-            std::thread::sleep(Duration::from_millis(150));
+            while !asked.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             assert!(!entered.load(Ordering::SeqCst), "a third entered a gate of two slots");
             drop(a);
         });
@@ -4144,9 +4153,20 @@ mod tests {
         // The count is asked again while waiting: when it grows, a waiter
         // goes in without anyone leaving.
         let slots = AtomicUsize::new(1);
+        // Set once the waiter has read a count of one: it waits from then on.
+        let asked = AtomicBool::new(false);
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| gate.enter(|| slots.load(Ordering::SeqCst)).1);
-            std::thread::sleep(Duration::from_millis(50));
+            let waiter = s.spawn(|| {
+                gate.enter(|| {
+                    let n = slots.load(Ordering::SeqCst);
+                    asked.store(true, Ordering::SeqCst);
+                    n
+                })
+                .1
+            });
+            while !asked.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
             slots.store(2, Ordering::SeqCst);
             assert!(waiter.join().unwrap());
         });

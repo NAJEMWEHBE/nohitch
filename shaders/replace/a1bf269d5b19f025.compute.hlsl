@@ -1,5 +1,5 @@
-// a1bf269d5b19f025, compute: CS_SortRayTiles, the scattering chain's sort of the classified ray-tile lists
-// (pass_scattering_classify_sort_ray_tiles 0x143274DC0 dispatches it, (32, 1, 1)). Group g sorts list g:
+// a1bf269d5b19f025, compute: the scattering chain's sort of the classified ray-tile lists
+// (dispatched as (32, 1, 1)). Group g sorts list g:
 // its count at byte g * 32 of table 1 +0x0's buffer (0x60), its words from element c0 * g * c1 (table 0
 // +0xca0's constants at 0x970 and 0x974, 0x80-0x90) of table 1 +0x40's buffer B, with table 1 +0x20's
 // buffer A for the pass between. Two passes of a radix sort, each a histogram of 256 bins in LDS bytes 0 to

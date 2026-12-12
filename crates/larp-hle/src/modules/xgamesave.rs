@@ -293,14 +293,22 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
         let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        // Every blob or none: one left out would be lost when the old
+        // folder goes, so an unreadable one leaves it all for a later start.
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for e in std::fs::read_dir(old).ok()? {
+            let e = e.ok()?;
+            let Some(blob) = e.file_name().to_str().and_then(decode) else {
+                continue;
+            };
+            match std::fs::read(e.path()) {
+                Ok(data) => blobs.push((blob, data)),
+                Err(error) => {
+                    tracing::warn!(container = name, blob, %error, "game save: a blob of the old layout is unreadable; not moved yet");
+                    return None;
+                }
+            }
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -415,6 +423,13 @@ impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        // The old layout's save moves first: a version committed past it
+        // would have the next start drop the blobs it still holds.
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let old = root.join(file_name(&self.name));
+        if old.is_dir() && migrate(root, &self.name, &old).is_none() {
+            return NO_ACCESS;
+        }
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -454,7 +469,6 @@ impl Update {
             let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
             changed.map(|(_, size)| size).sum()
         });
-        let root = self.dir.parent().unwrap_or(&self.dir);
         let free = storage::disk_free(root);
         if let Some(hr) = no_room(written as u64, replaced, used_bytes(root), free) {
             return hr;
@@ -977,6 +991,7 @@ static VTABLE: Methods<30> = Methods([
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     /// Reading a save is a load request: it arms the loading watch, and
     /// the read (here of a container that does not exist) is in its report.
@@ -991,5 +1006,56 @@ mod tests {
         let line = &waiting_lines()[0];
         assert!(line.starts_with("game save: the last read 0 s ago took "), "{line}");
         assert!(line.ends_with("0 blobs, 0 bytes, failed 0x80830008; the saves' lock is free"), "{line}");
+    }
+
+    #[test]
+    fn migration_keeps_the_old_save_when_a_blob_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("larp-save-migration-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join(file_name("slot1"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(file_name("a")), b"first").unwrap();
+        std::fs::write(old.join(file_name("b")), b"second").unwrap();
+        {
+            // Another program holds blob `b` open: it cannot be read now.
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b"))).unwrap();
+            assert_eq!(migrate(&root, "slot1", &old), None);
+        }
+        // Readable again: the next start moves both blobs.
+        let dir = migrate(&root, "slot1", &old).expect("migrated");
+        let version = current_named(&dir, "slot1").unwrap().expect("a committed version");
+        let mut names: Vec<String> = version.sizes().iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn update_waits_for_the_old_save_to_move() {
+        let root = std::env::temp_dir().join(format!("larp-save-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join(file_name("slot1"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(file_name("a")), b"first").unwrap();
+        std::fs::write(old.join(file_name("b")), b"second").unwrap();
+        let update = Update {
+            name: "slot1".into(),
+            dir: container_dir(&root, "slot1"),
+            display: None,
+            changes: vec![("c".into(), Some(b"third".to_vec()))],
+        };
+        let first = {
+            // Blob `b` unreadable: the old save cannot move yet.
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(old.join(file_name("b"))).unwrap();
+            update.submit()
+        };
+        // Readable again: the update keeps the old save's blobs.
+        let second = update.submit();
+        let version = current_named(&update.dir, "slot1").unwrap().expect("a committed version");
+        let mut names: Vec<String> = version.sizes().iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((first, second), (NO_ACCESS, S_OK));
+        assert_eq!(names, ["a", "b", "c"]);
     }
 }

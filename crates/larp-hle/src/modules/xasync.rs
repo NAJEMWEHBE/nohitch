@@ -202,6 +202,8 @@ pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
+    /// Held while a task is checked against `terminated` and queued.
+    admission: Mutex<()>,
 }
 
 impl Queue {
@@ -210,6 +212,7 @@ impl Queue {
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
+            admission: Mutex::new(()),
         })
     }
 
@@ -235,7 +238,32 @@ impl Queue {
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
+        self.deliver_with(port, task, || {});
+    }
+
+    /// [`Queue::deliver`], with `checked` called after the termination
+    /// check (a test's window into the race with terminate).
+    fn deliver_with(self: &Arc<Self>, port: u32, task: Task, checked: impl FnOnce()) {
+        let target = &self.ports[port as usize];
+        // Terminate sets its flag under this lock, then drains: a task is
+        // queued before the drain, or sees the flag.
+        let admission = lock(&self.admission);
+        // Terminated meanwhile: cancel it, as terminate does with what was
+        // already queued.
+        if self.terminated.load(Ordering::Acquire) {
+            drop(admission);
+            task.run(true);
+            return;
+        }
+        checked();
+        if target.mode == Mode::Immediate {
+            // Runs the task now, so after the lock: it may terminate the queue.
+            drop(admission);
+            target.submit(task);
+        } else {
+            target.submit(task);
+            drop(admission);
+        }
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -388,7 +416,12 @@ pub fn XTaskQueueTerminate(
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
+    // After a delivery under way, which the drain below then sees (see
+    // `Queue::deliver_with`).
+    {
+        let _admission = lock(&queue.admission);
+        queue.terminated.store(true, Ordering::Release);
+    }
     for port in &queue.ports {
         let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
         // Dispatches waiting on this queue end: nothing more will come.
@@ -1086,5 +1119,67 @@ mod tests {
             calls_line(std::iter::empty()),
             "async calls: 0 begun and not complete; 0 complete, their results not yet taken"
         );
+    }
+}
+
+#[cfg(test)]
+mod delay_tests {
+    use super::*;
+
+    // 0: not run, 1: run canceled, 2: run as live work.
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn record(_: *mut c_void, canceled: bool) {
+        SEEN.store(if canceled { 1 } else { 2 }, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn delayed_callback_after_terminate_runs_canceled() {
+        let mut handle: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(1, 1, &mut handle), S_OK);
+        let hr = XTaskQueueSubmitDelayedCallback(
+            handle,
+            WORK,
+            100,
+            std::ptr::null_mut(),
+            Some(record),
+        );
+        assert_eq!(hr, S_OK);
+        assert_eq!(XTaskQueueTerminate(handle, false, std::ptr::null_mut(), None), S_OK);
+        let mut waited = 0;
+        while SEEN.load(Ordering::SeqCst) == 0 && waited < 2000 {
+            std::thread::sleep(Duration::from_millis(10));
+            waited += 10;
+        }
+        assert_eq!(SEEN.load(Ordering::SeqCst), 1, "callback must see canceled");
+        XTaskQueueCloseHandle(handle);
+    }
+
+    // As `SEEN`, for the race below.
+    static RACED: AtomicUsize = AtomicUsize::new(0);
+
+    extern "system" fn note(_: *mut c_void, canceled: bool) {
+        RACED.store(if canceled { 1 } else { 2 }, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn delivery_racing_terminate_runs_canceled() {
+        // Manual ports: a task left queued would wait for a dispatch, live.
+        let mut handle: *const Queue = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut handle), S_OK);
+        let queue = queue(handle).unwrap();
+        let raw = handle as usize;
+        let mut terminate = None;
+        queue.deliver_with(WORK, Task::new(std::ptr::null_mut(), note), || {
+            // Terminate comes between the check and the queueing.
+            terminate = Some(std::thread::spawn(move || {
+                XTaskQueueTerminate(raw as *const Queue, false, std::ptr::null_mut(), None)
+            }));
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        assert_eq!(terminate.unwrap().join().unwrap(), S_OK);
+        assert_eq!(RACED.load(Ordering::SeqCst), 1, "canceled, not queued as live work");
+        drop(queue);
+        XTaskQueueCloseHandle(handle);
     }
 }

@@ -1,7 +1,7 @@
 # Replacement shaders
 
-HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
-the translation (below, "From a translation"). Each file here,
+HLSL of our own, written by hand, for title programs whose translation is the wrong shape (below, "Not
+from a translation"). Each file here,
 `<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
 container in place of the translator's code for that program. The layer finds that folder from its executable's
 place (or `shader-replace` beside it, a distribution's), and `LARP_SHADER_REPLACE=<folder, as a Windows path>`
@@ -11,7 +11,9 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
   "shader translated").
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
-- Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
+- Nothing derived from the title's files goes in this folder: no translation or decompile of a title program,
+  no constant table copied out of its code, no listing of its instructions (CONTRIBUTING.md, "Clean-Room & Legal
+  Boundary").
 
 ## The one rule: you replace the code, not the interface
 
@@ -254,23 +256,19 @@ sampler 0 00000000 00c00000 18500000 00000000  # s0 from the console's four word
 ```
 
 The `.views` structure views follow, as for any replacement. Take the indices and samplers from the translation
-of the program changed so that it translates (the "Starting text" of `07c93bfb77fecebb.compute.hlsl` says how); the
+of the program changed so that it translates; the
 `shader does not translate: its replacement's interface is made ...` line prints the interface made.
 A program with a spilled user-data table is refused.
 
-## From a translation
+## Not from a translation
 
-Some files here are the translation itself turned into HLSL (dxil-spirv, SPIRV-Cross) with its bindings restored:
-`<hash>.compute.hlsl` and `<hash>.compute.views` for a program whose query sites the translator substitutes by
-host ray queries (an entry in `crates/larp-shader/src/emit/sites/table.rs`). Such a file reads the user data as
-the translation without the entry numbers it, so it is for a build whose table no longer has the entry. The
-heap's clamps and the heap view's slot in it are the host's, by name (`nohitch_slots.hlsli`). Its header comment is the
-reading of the sites, and each `TraceRayInline` is marked with its site. In some, each waterfall loop of the
-translation over the wave's textures (the console compiler's loop that serves one texture a pass, by
-`v_readfirstlane`) is one read of the lane's own texture.
-
-Others started from the translation without an entry, its walks left in: the starting point of a replacement
-converted by hand, as `6d7fe7745ab9c6d8`'s was.
+A translation is the title's program in another form, so no file here is one: not the translation turned into
+HLSL (dxil-spirv, SPIRV-Cross), not a decompile with some sites changed, not the console instructions one
+statement each, and no constant table the title's compiler appended to the code. A translation may be read on
+your own machine to learn the interface (above) and what the program does; the file here is then written by
+hand from that understanding, says so in its header, and holds none of the translation's text. Earlier
+replacements made from translations were taken out of the repository; their programs run as the translator
+gives them.
 
 ## Compiling
 
