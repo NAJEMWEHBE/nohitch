@@ -81,6 +81,11 @@ vi.mock('../src/services/tauriBridge', async (importOriginal) => {
     probeHostEnvironment: vi.fn(() => never()),
     readLiveTelemetrySnapshot: vi.fn(() => never()),
     readLiveStallSnapshot: vi.fn(() => never()),
+    readLiveInputSnapshot: vi.fn(() => never()),
+    listInputDevices: vi.fn(() => never()),
+    readInputMode: vi.fn(() => never()),
+    readKeymap: vi.fn(() => never()),
+    getPrewarmStatus: vi.fn(() => never()),
     persistTuningProfile: vi.fn(() => never()),
   };
 });
@@ -130,13 +135,13 @@ const textOf = (node: ReactNode): string =>
         : '';
 
 let store: ReturnType<typeof memoryStorage>;
-let App: () => ReactNode;
+let App: (props: Record<string, never>) => ReactNode;
 
 /** One render of App: a fresh effect list, state kept from earlier renders. */
 function render(): Element[] {
   hooks.next = 0;
   hooks.effects = [];
-  return elements(App());
+  return elements(App({}));
 }
 
 /** Runs the effects of the last render (each alone: one that needs a real DOM just stops). */

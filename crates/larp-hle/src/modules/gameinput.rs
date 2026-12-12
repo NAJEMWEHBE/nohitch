@@ -31,6 +31,7 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+pub(crate) mod controls_overlay;
 pub(crate) mod menumouse;
 pub(crate) mod mnk;
 pub(crate) use mnk::aim_settings;
@@ -42,6 +43,7 @@ pub(crate) fn f10_open() -> bool {
 mod script;
 mod sdl;
 mod stats;
+pub(crate) mod tracker;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -106,14 +108,14 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PadState {
-    buttons: u32,
-    left_trigger: f32,
-    right_trigger: f32,
-    left_x: f32,
-    left_y: f32,
-    right_x: f32,
-    right_y: f32,
+pub(crate) struct PadState {
+    pub(crate) buttons: u32,
+    pub(crate) left_trigger: f32,
+    pub(crate) right_trigger: f32,
+    pub(crate) left_x: f32,
+    pub(crate) left_y: f32,
+    pub(crate) right_x: f32,
+    pub(crate) right_y: f32,
 }
 
 impl PadState {
@@ -200,10 +202,20 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// The host's input.
 trait Source: Send {
-    /// The pad in host slot `slot`, `None` when the slot is empty.
-    fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// The pad in host slot `slot` with its family, `None` when the slot is
+    /// empty.
+    fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// The name of the pad in `slot`, as its driver gives it (asked only
+    /// when the pads change).
+    fn name(&self, _slot: usize) -> Option<String> {
+        None
+    }
+    /// Whether pad types are known (`SDL3.dll` with its type export).
+    fn sdl_types(&self) -> larp_gpu::livetelemetry::SdlTypes {
+        larp_gpu::livetelemetry::SdlTypes::Missing
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -283,13 +295,25 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// The Quick Controls Overlay key, F1 (`0x70`): intercepted before the
+/// keyboard & mouse gate in every `InputMode` and stripped so the title
+/// never receives it.
+fn extract_f1_key(mut keys: Vec<KeyState>) -> (bool, Vec<KeyState>) {
+    let held = keys.iter().any(|k| k.virtual_key == controls_overlay::VK_F1);
+    keys.retain(|k| k.virtual_key != controls_overlay::VK_F1);
+    (held, keys)
+}
+
 /// The performance overlay's keys (`larp_gpu::overlay::hud`, Right Shift +
 /// F12 and + F11 unless `LARP_OVERLAY_KEYS` names others): the window's
 /// procedure acts on them, and the title is not given them while held
-/// (nothing allocated).
-fn overlay_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+/// (nothing allocated). `LARP_OVERLAY_KEYS` values that collide with F1,
+/// F9, or F10 are refused with a warning in `larp_gpu::overlay::hud`.
+/// Returns `(stripped_any, remaining_keys)`.
+fn overlay_keys(mut keys: Vec<KeyState>) -> (bool, Vec<KeyState>) {
+    let before = keys.len();
     larp_gpu::overlay::hud::leave_out_taken(&mut keys, |k| k.virtual_key);
-    keys
+    (keys.len() < before, keys)
 }
 
 /// Diagnostics: F7 captures the next frame with its targets
@@ -318,10 +342,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The settings menu's share of a poll (`crate::settings`): the actions
-/// held on the host's pads (joined) and keyboard. While the menu takes the
-/// input the title gets a pad at rest and no keys.
-fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
+/// The settings menu's share of a poll (`crate::settings`) plus F1 Quick
+/// Controls coordination: the actions held on the host's pads (joined) and
+/// keyboard. While F10 takes the input the title gets a pad at rest and no
+/// keys; while only the F1 Quick Controls peek card is shown, gameplay input
+/// still passes through to the title normally.
+fn menu_input(pad: PadState, keys: Vec<KeyState>, f1_held: bool) -> (PadState, Vec<KeyState>) {
     use crate::settings as menu;
     // Virtual keys: F10, the arrows, Enter, Escape, Tab, Page Up, Page Down.
     const KEYS: [(u8, u32); 10] = [
@@ -346,10 +372,20 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
         (LEFT_SHOULDER, menu::PREV_PAGE),
         (RIGHT_SHOULDER, menu::NEXT_PAGE),
     ];
+    let f10_was_open = menu::is_open();
+    let f10_toggle_held = keys.iter().any(|k| k.virtual_key == 0x79);
+    let f1_shortcut = controls_overlay::handle_f1_poll_live(
+        f1_held,
+        f10_was_open,
+        f10_toggle_held,
+    );
     let mut held = KEYS
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
+    if f1_shortcut {
+        held |= menu::CONTROLS_SHORTCUT;
+    }
     held |= BUTTONS.iter().filter(|(bit, _)| pad.buttons & bit != 0).fold(0, |all, (_, action)| all | action);
     // The left stick as a d-pad.
     for (on, action) in [(pad.left_y > 0.5, menu::UP), (pad.left_y < -0.5, menu::DOWN), (pad.left_x < -0.5, menu::LEFT), (pad.left_x > 0.5, menu::RIGHT)] {
@@ -360,7 +396,13 @@ fn menu_input(pad: PadState, keys: Vec<KeyState>) -> (PadState, Vec<KeyState>) {
     let anything = !keys.is_empty() || pad.pressed();
     let taken = menu::input(held, anything);
     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
-    if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
+    if taken {
+        (PadState::default(), Vec::new())
+    } else {
+        let mut keys = keys;
+        keys.retain(|k| k.virtual_key != 0x79);
+        (pad, keys)
+    }
 }
 
 /// While the layer makes the title's pipelines the title gets a pad at
@@ -575,6 +617,13 @@ pub struct Hub {
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
+    /// The device touched last, for the reports (the poll thread's alone).
+    report: Mutex<tracker::Report>,
+    /// 2-second bottom-right Prompt Profile switch notice timer (`Place::Notice`).
+    notice: Mutex<controls_overlay::ProfileNotice>,
+    /// HUD chord modifier VKs suppressed while a HUD chord was stripped and held
+    /// until released so releasing F12/F11 before RShift never creates a spurious PC edge.
+    suppressed_hud_mods: Mutex<[u8; 2]>,
 }
 
 fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -612,6 +661,9 @@ impl Hub {
                 running: Vec::new(),
             }),
             returned: Condvar::new(),
+            report: Mutex::new(tracker::Report::new()),
+            notice: Mutex::new(controls_overlay::ProfileNotice::new()),
+            suppressed_hud_mods: Mutex::new([0, 0]),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
         unsafe {
@@ -666,21 +718,97 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let mut report = lock(&self.report);
+        let (slots, keys, sdl_types) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let slots: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            if report.roster_changed(&slots) {
+                report.set_names(&slots, std::array::from_fn(|slot| slots[slot].and_then(|_| source.name(slot))));
+            }
+            (slots, keys, source.sdl_types())
         };
-        stats::host_pads(&pads, now());
+        let poll_now = now();
+        let pads = slots.map(|slot| slot.map(|(_, pad)| pad));
+        stats::host_pads(&pads, poll_now);
+        let mode = mnk::input_mode();
+        let prompt_profile = mnk::prompt_profile();
+        // Strip NoHitch hotkeys (diagnostics, HUD overlay, F9 perf, F1 quick card)
+        // before device tracking so hotkeys never flip active_family to PC.
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let (pad, keys) = held_at_menu(menu_input(merged(&pads), perf_key(overlay_keys(keys))));
-        let events = self.state().poll(&self.devices, pad, keys);
+        let (overlay_stripped, keys) = overlay_keys(keys);
+        let (f1_held, keys) = extract_f1_key(perf_key(keys));
+        // Build the tracker's key list into a stack buffer (no per-poll Vec) omitting F10
+        // and any active HUD chord modifier (kept suppressed until that modifier is released,
+        // so releasing F12/F11 while RShift remains held never causes a spurious PC key-edge).
+        let hud_mods = if overlay_stripped {
+            let hk = larp_gpu::overlay::hud::keys();
+            [hk.toggle.modifier.vk(), hk.cycle.modifier.vk()]
+        } else {
+            [0, 0]
+        };
+        let suppressed_now = {
+            let mut suppressed = lock(&self.suppressed_hud_mods);
+            for slot in suppressed.iter_mut() {
+                if *slot != 0 && !keys.iter().any(|k| k.virtual_key == *slot) {
+                    *slot = 0;
+                }
+            }
+            if overlay_stripped {
+                for &m in &hud_mods {
+                    if m != 0
+                        && keys.iter().any(|k| k.virtual_key == m)
+                        && !suppressed.contains(&m)
+                        && let Some(empty) = suppressed.iter_mut().find(|s| **s == 0)
+                    {
+                        *empty = m;
+                    }
+                }
+            }
+            *suppressed
+        };
+        let mut held_buf = [0u8; 256];
+        let mut held_len = 0usize;
+        for k in &keys {
+            let vk = k.virtual_key;
+            if vk == 0x79 || (vk != 0 && suppressed_now.contains(&vk)) {
+                continue;
+            }
+            if held_len < held_buf.len() {
+                held_buf[held_len] = vk;
+                held_len += 1;
+            }
+        }
+        let active = report.update(
+            poll_now,
+            &slots,
+            &held_buf[..held_len],
+            &tracker::Mice::now(),
+            mode,
+            prompt_profile,
+            sdl_types,
+            larp_gpu::livetelemetry::publish_input,
+        );
+        drop(report);
+        controls_overlay::set_live_input(active, sdl_types);
+        let effective = controls_overlay::effective_family(active, prompt_profile);
+        match lock(&self.notice).step(poll_now, effective, mnk::profile_indicator()) {
+            controls_overlay::NoticeAction::Show(fam) => {
+                larp_gpu::overlay::show_notice(controls_overlay::build_notice_panel(fam));
+            }
+            controls_overlay::NoticeAction::Hide => {
+                larp_gpu::overlay::hide_notice();
+            }
+            controls_overlay::NoticeAction::None => {}
+        }
+        let pads = gate_pads(mode, pads);
+        let (pad, keys) = held_at_menu(menu_input(merged(&pads), keys, f1_held));
+        let events = self.state().poll(&self.devices, mode, pad, keys);
         stats::polled();
         self.deliver(events);
     }
@@ -723,20 +851,25 @@ impl Hub {
 impl State {
     /// A poll's state for the two devices: `pad` the host's pads joined,
     /// `keys` the keyboard's.
-    fn poll(&mut self, devices: &[Device; DEVICES], pad: PadState, keys: Vec<KeyState>) -> Vec<Event> {
+    fn poll(
+        &mut self,
+        devices: &[Device; DEVICES],
+        mode: larp_keymap::InputMode,
+        pad: PadState,
+        keys: Vec<KeyState>,
+    ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        // The keyboard's and mouse's presses on the pad: from bindings.ini
-        // when it is on (`mnk`), with a host pad or without; else the fixed
-        // table's keys until a host pad has pressed something (with a pad
-        // in the user's hands the keyboard is a keyboard).
-        let typed = match mnk::sample(&keys) {
-            Some(pad) => pad,
-            None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
-            None => fallback(&keys),
+        let mnk_pad = if mode == larp_keymap::InputMode::Controller {
+            mnk::release_mouse_capture();
+            None
+        } else {
+            mnk::sample(&keys)
         };
-        self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let (final_pad, final_keys) =
+            apply_kbm_gate(mode, pad, keys, mnk_pad, HOST_PAD_USED.load(Ordering::Relaxed));
+        self.update(devices, PAD, Some(Value::Pad(final_pad)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(final_keys)), now, &mut events);
         events
     }
 
@@ -1466,7 +1599,8 @@ mod host {
     }
 
     impl Source for Host {
-        fn pad(&mut self, slot: usize) -> Option<PadState> {
+        /// XInput tells no pad type: every pad gets the Xbox family.
+        fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
             // The slots are asked about once here, so that the first poll
             // sees the pads there are, then by a thread of their own.
             static EMPTY: std::sync::Once = std::sync::Once::new();
@@ -1498,11 +1632,15 @@ mod host {
                 | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
             let pad = convert(&state.Gamepad);
             self.packets.read(slot, state.dwPacketNumber, down, &pad);
-            Some(pad)
+            Some((tracker::PadFamily::Xbox, pad))
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
             keys()
+        }
+
+        fn name(&self, slot: usize) -> Option<String> {
+            CONNECTED[slot].load(Ordering::Relaxed).then(|| "XInput controller".to_string())
         }
 
         fn rumbler(&self) -> Rumbler {
@@ -1558,4 +1696,364 @@ mod host {
         }
     }
 
+}
+
+/// Applies the pad half of the Input Mode gate before physical host pad slots are merged.
+/// In `Keyboard & Mouse Only`, every physical pad slot is zeroed so a drifting pad moves
+/// neither the title nor the F10 menu.
+fn gate_pads(mode: larp_keymap::InputMode, pads: [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+    if mode == larp_keymap::InputMode::Kbm {
+        [None; PADS]
+    } else {
+        pads
+    }
+}
+
+/// Applies the keyboard & mouse half of the Input Mode gate after NoHitch hotkeys and F10.
+/// In `Controller Only`, `mnk`, the fixed fallback table, and guest `KEYBOARD` readings are all
+/// skipped. In `Keyboard & Mouse Only`, physical pads are disabled so fallback ignores `host_pad_used`.
+fn apply_kbm_gate(
+    mode: larp_keymap::InputMode,
+    pad: PadState,
+    keys: Vec<KeyState>,
+    mnk_pad: Option<PadState>,
+    host_pad_used: bool,
+) -> (PadState, Vec<KeyState>) {
+    if mode == larp_keymap::InputMode::Controller {
+        return (pad, Vec::new());
+    }
+    let typed = match mnk_pad {
+        Some(p) => p,
+        None if mode == larp_keymap::InputMode::Auto && host_pad_used => PadState::default(),
+        None => fallback(&keys),
+    };
+    (with_keys(pad, &typed), keys)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_keymap::InputMode;
+
+    fn key(vk: u8) -> KeyState {
+        KeyState { virtual_key: vk, ..Default::default() }
+    }
+
+    #[test]
+    fn input_mode_auto_passes_pads_kbm_and_guest_keyboard() {
+        let host = PadState { buttons: A, left_x: 0.5, ..Default::default() };
+        let pads = [Some(host), None, None, None];
+        assert_eq!(gate_pads(InputMode::Auto, pads), pads);
+
+        let mnk_pad = PadState { buttons: B, right_trigger: 1.0, ..Default::default() };
+        let keys = vec![key(b'W'), key(0x0D)];
+        let (final_pad, final_keys) = apply_kbm_gate(InputMode::Auto, host, keys.clone(), Some(mnk_pad), false);
+        assert_eq!(final_pad.buttons, A | B);
+        assert_eq!(final_pad.right_trigger, 1.0);
+        assert_eq!(final_keys, keys);
+    }
+
+    #[test]
+    fn input_mode_controller_blocks_mnk_fallback_and_guest_keyboard_while_keeping_pads() {
+        let host = PadState { buttons: X, left_trigger: 0.75, ..Default::default() };
+        let pads = [Some(host), None, None, None];
+        assert_eq!(gate_pads(InputMode::Controller, pads), pads);
+
+        // Even with mnk present, Controller Only drops mnk and empties guest keys.
+        let mnk_pad = PadState { buttons: Y, right_trigger: 1.0, ..Default::default() };
+        let keys = vec![key(0x0D), key(b'W')];
+        let (final_pad, final_keys) =
+            apply_kbm_gate(InputMode::Controller, host, keys.clone(), Some(mnk_pad), false);
+        assert_eq!(final_pad, host);
+        assert!(final_keys.is_empty());
+
+        // Even with mnk = None and host_pad_used = false, fallback(&keys) is ALSO blocked.
+        let (final_pad_fb, final_keys_fb) =
+            apply_kbm_gate(InputMode::Controller, PadState::default(), keys, None, false);
+        assert_eq!(final_pad_fb, PadState::default());
+        assert!(final_keys_fb.is_empty());
+    }
+
+    #[test]
+    fn input_mode_kbm_zeroes_all_host_pads_before_merge_and_passes_kbm() {
+        let drifting = PadState { buttons: A, left_x: 0.8, right_y: -0.6, ..Default::default() };
+        let pads = [Some(drifting), Some(drifting), None, None];
+        let gated = gate_pads(InputMode::Kbm, pads);
+        assert_eq!(gated, [None; PADS]);
+        assert_eq!(merged(&gated), PadState::default());
+
+        // Keyboard fallback still works in Kbm mode even if a host pad had been touched earlier.
+        let keys = vec![key(0x0D), key(b'W')];
+        let (final_pad, final_keys) =
+            apply_kbm_gate(InputMode::Kbm, PadState::default(), keys.clone(), None, true);
+        assert_eq!(final_pad.buttons & A, A);
+        assert_eq!(final_pad.left_y, 1.0);
+        assert_eq!(final_keys, keys);
+    }
+
+    #[test]
+    fn nohitch_hotkeys_and_f10_run_before_kbm_gate() {
+        // F9 (0x78) is stripped by perf_key regardless of InputMode, and F10 (0x79) reaches menu_input
+        // even when Controller Only is active because hotkeys and F10 precede apply_kbm_gate.
+        let keys_with_f9 = vec![key(0x78), key(b'W')];
+        let after_perf = perf_key(keys_with_f9);
+        assert!(after_perf.iter().all(|k| k.virtual_key != 0x78));
+        assert!(after_perf.iter().any(|k| k.virtual_key == b'W'));
+        // Toggle F9 back so global state stays clean.
+        let _ = perf_key(vec![key(0x78)]);
+        let _ = perf_key(vec![]);
+    }
+
+    #[test]
+    fn f1_hotkey_stripped_in_all_modes_and_peek_passes_gameplay_input_through() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        controls_overlay::reset_quick_card_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        // Ensure F1 (0x70) is stripped by extract_f1_key and works in Auto, Controller Only, and KBM Only.
+        let (f1_held, stripped) = extract_f1_key(vec![key(controls_overlay::VK_F1), key(b'W')]);
+        assert!(f1_held);
+        assert!(stripped.iter().all(|k| k.virtual_key != controls_overlay::VK_F1));
+        assert!(stripped.iter().any(|k| k.virtual_key == b'W'));
+
+        // Open F1 peek card while F10 is closed; gameplay pad + keyboard MUST pass through!
+        let gameplay_pad = PadState { buttons: A, left_x: 0.75, ..Default::default() };
+        let (out_pad, out_keys) = menu_input(gameplay_pad, vec![key(b'W')], true);
+        assert!(
+            larp_gpu::overlay::middle_panel().is_some(),
+            "F1 must open the Quick Controls card in Place::Middle"
+        );
+        assert!(!mnk::MENU_OPEN.load(Ordering::Relaxed), "F1 peek must NOT set MENU_OPEN");
+        assert_eq!(out_pad, gameplay_pad, "F1 peek must pass pad input through");
+        assert_eq!(out_keys, vec![key(b'W')], "F1 peek must pass keyboard input through");
+
+        // Verify gameplay input continues through apply_kbm_gate in Auto, Controller Only, and Kbm Only.
+        let (p_auto, k_auto) = apply_kbm_gate(InputMode::Auto, out_pad, out_keys.clone(), None, false);
+        assert_eq!(p_auto.buttons & A, A);
+        assert_eq!(k_auto, vec![key(b'W')]);
+
+        let (p_ctrl, k_ctrl) = apply_kbm_gate(InputMode::Controller, out_pad, out_keys.clone(), None, false);
+        assert_eq!(p_ctrl, gameplay_pad);
+        assert!(k_ctrl.is_empty());
+
+        let (p_kbm, k_kbm) = apply_kbm_gate(InputMode::Kbm, PadState::default(), out_keys, None, true);
+        assert_eq!(p_kbm.left_y, 1.0);
+        assert_eq!(k_kbm, vec![key(b'W')]);
+
+        // Release F1, then press F1 again -> closes card.
+        let _ = menu_input(PadState::default(), vec![], false);
+        let _ = menu_input(PadState::default(), vec![], true);
+        assert!(larp_gpu::overlay::middle_panel().is_none());
+        let _ = menu_input(PadState::default(), vec![], false);
+        controls_overlay::reset_quick_card_for_test();
+    }
+
+    #[test]
+    fn f1_and_f10_live_overlay_precedence_and_pad_navigation() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::settings::install_empty_menu_for_test();
+        controls_overlay::reset_quick_card_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        let panel_str = || {
+            larp_gpu::overlay::middle_panel().map(|p| {
+                assert!(larp_gpu::overlay::is_printable_ascii(&p));
+                p.rows
+                    .iter()
+                    .flat_map(|r| r.spans.iter().map(|s| s.text.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        };
+
+        // 1. F1 with F10 closed opens Quick Controls card; gameplay input still flows through.
+        let gameplay_pad = PadState { buttons: X, ..Default::default() };
+        let (out_pad, out_keys) = menu_input(gameplay_pad, vec![key(b'W')], true);
+        assert_eq!(out_pad, gameplay_pad);
+        assert_eq!(out_keys, vec![key(b'W')]);
+        assert!(panel_str().unwrap().contains("Quick Controls"));
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 2. Opening F10 hides F1 card, displays F10 Settings, and swallows gameplay input.
+        let (out_pad, out_keys) = menu_input(gameplay_pad, vec![key(0x79), key(b'W')], false);
+        assert_eq!(out_pad, PadState::default());
+        assert!(out_keys.is_empty());
+        assert!(mnk::MENU_OPEN.load(Ordering::Relaxed));
+        let txt = panel_str().unwrap();
+        assert!(txt.contains("Settings") && txt.contains("[Picture]"), "{txt}");
+        assert!(!txt.contains("Quick Controls"), "{txt}");
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 3. Pressing F1 while F10 is open switches directly to F10's Controls page (never draws F1 card).
+        let _ = menu_input(PadState::default(), vec![], true);
+        let txt = panel_str().unwrap();
+        assert!(txt.contains("Settings") && txt.contains("[Controls]"), "{txt}");
+        assert!(!txt.contains("Quick Controls"), "{txt}");
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 4. Pad navigation (RB / RIGHT_SHOULDER) navigates pages while F10 is open.
+        let rb_pad = PadState { buttons: RIGHT_SHOULDER, ..Default::default() };
+        let _ = menu_input(rb_pad, vec![], false);
+        assert!(panel_str().unwrap().contains("[Picture]"));
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 5. Pressing F1 jumps to Controls, and pressing F1 again returns to Picture.
+        let _ = menu_input(PadState::default(), vec![], true);
+        assert!(panel_str().unwrap().contains("[Controls]"));
+        let _ = menu_input(PadState::default(), vec![], false);
+        let _ = menu_input(PadState::default(), vec![], true);
+        assert!(panel_str().unwrap().contains("[Picture]"));
+        let _ = menu_input(PadState::default(), vec![], false);
+
+        // 6. Closing F10 does NOT restore the F1 card.
+        let _ = menu_input(PadState::default(), vec![key(0x79)], false);
+        assert!(larp_gpu::overlay::middle_panel().is_none());
+        let _ = menu_input(PadState::default(), vec![], false);
+        assert!(larp_gpu::overlay::middle_panel().is_none());
+        assert!(!mnk::MENU_OPEN.load(Ordering::Relaxed));
+
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
+    }
+
+    #[test]
+    fn hotkeys_and_controller_only_mode_never_flip_active_family_to_pc() {
+        use std::sync::{Arc, Mutex};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        struct FakeSource {
+            pads: Arc<Mutex<[Option<(tracker::PadFamily, PadState)>; PADS]>>,
+            keys: Arc<Mutex<Vec<KeyState>>>,
+        }
+        impl Source for FakeSource {
+            fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
+                self.pads.lock().unwrap()[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.keys.lock().unwrap().clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+
+        let pads = Arc::new(Mutex::new([
+            Some((tracker::PadFamily::PlayStation, PadState::default())),
+            None,
+            None,
+            None,
+        ]));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(Box::new(FakeSource {
+            pads: Arc::clone(&pads),
+            keys: Arc::clone(&keys),
+        }));
+
+        // Initial poll establishes PlayStation as active family.
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // Pressing F1, F9, F10, or HUD overlay chord (RShift+F12 / RShift+F11) must NOT flip to PC.
+        for hotkey_seq in [
+            vec![key(controls_overlay::VK_F1)],
+            vec![key(0x78)], // F9
+            vec![key(0x79)], // F10
+            vec![key(0xA1), key(0x7B)], // RShift + F12
+            vec![key(0xA1), key(0x7A)], // RShift + F11
+        ] {
+            *keys.lock().unwrap() = hotkey_seq.clone();
+            hub.poll();
+            assert_eq!(
+                controls_overlay::active_family(),
+                InputFamily::PlayStation,
+                "hotkey {hotkey_seq:?} must not flip active_family to PC"
+            );
+            *keys.lock().unwrap() = Vec::new();
+            hub.poll();
+        }
+        // Toggle F9 back off if it was toggled.
+        let _ = perf_key(vec![key(0x78)]);
+        let _ = perf_key(vec![]);
+        larp_gpu::overlay::hide();
+        controls_overlay::reset_quick_card_for_test();
+    }
+
+    #[test]
+    fn releasing_f12_while_rshift_remains_held_does_not_flip_active_family_to_pc() {
+        use std::sync::{Arc, Mutex};
+        use larp_gpu::livetelemetry::InputFamily;
+
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        controls_overlay::reset_quick_card_for_test();
+        crate::settings::clear_menu_for_test();
+        larp_gpu::overlay::hide();
+        mnk::MENU_OPEN.store(false, Ordering::Relaxed);
+
+        struct FakeSource {
+            pads: Arc<Mutex<[Option<(tracker::PadFamily, PadState)>; PADS]>>,
+            keys: Arc<Mutex<Vec<KeyState>>>,
+        }
+        impl Source for FakeSource {
+            fn pad(&mut self, slot: usize) -> Option<(tracker::PadFamily, PadState)> {
+                self.pads.lock().unwrap()[slot]
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                self.keys.lock().unwrap().clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+
+        let pads = Arc::new(Mutex::new([
+            Some((tracker::PadFamily::PlayStation, PadState::default())),
+            None,
+            None,
+            None,
+        ]));
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let hub = Hub::new(Box::new(FakeSource {
+            pads: Arc::clone(&pads),
+            keys: Arc::clone(&keys),
+        }));
+
+        // Initial poll establishes PlayStation.
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // Press RShift + F12 chord.
+        *keys.lock().unwrap() = vec![key(0xA1), key(0x7B)];
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // Release F12 while RShift is still held: must NOT produce a spurious PC key-edge.
+        *keys.lock().unwrap() = vec![key(0xA1)];
+        hub.poll();
+        assert_eq!(
+            controls_overlay::active_family(),
+            InputFamily::PlayStation,
+            "releasing F12 while RShift stays held must not flip active_family to PC"
+        );
+
+        // Release RShift completely.
+        *keys.lock().unwrap() = Vec::new();
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::PlayStation);
+
+        // A later fresh standalone RShift press DOES flip to PC.
+        *keys.lock().unwrap() = vec![key(0xA1)];
+        hub.poll();
+        assert_eq!(controls_overlay::active_family(), InputFamily::Pc);
+
+        larp_gpu::overlay::hide();
+        controls_overlay::reset_quick_card_for_test();
+    }
 }
