@@ -8867,9 +8867,14 @@ impl Host {
             return;
         }
         let compute_is_compute = crate::queues::compute_is_compute();
-        let flags: Vec<bool> = runs.iter().map(|r| r.is_compute()).collect();
-        for (seg_queue, range) in partition_runs_by_queue(crate::queues::GRAPHICS, compute_is_compute, &flags) {
-            let _ = self.submit(&runs[range], false, false, seg_queue, crate::queues::GRAPHICS, [0; 2]);
+        if let Some(segments) =
+            plan_submission_segments(crate::queues::GRAPHICS, compute_is_compute, runs.len(), |i| runs[i].is_compute())
+        {
+            for (seg_queue, range) in segments {
+                let _ = self.submit(&runs[range], false, false, seg_queue, crate::queues::GRAPHICS, [0; 2]);
+            }
+        } else {
+            let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, crate::queues::GRAPHICS, [0; 2]);
         }
     }
 
@@ -9250,8 +9255,12 @@ impl Host {
             return;
         }
         let compute_is_compute = crate::queues::compute_is_compute();
-        let flags: Vec<bool> = order.iter().map(|&i| lists[i].host().is_compute()).collect();
-        let segments = partition_runs_by_queue(queue, compute_is_compute, &flags);
+        let Some(segments) = plan_submission_segments(queue, compute_is_compute, order.len(), |idx| {
+            lists[order[idx]].host().is_compute()
+        }) else {
+            let _ = self.execute_late_homogeneous(lists, order, queue, queue, after);
+            return;
+        };
         if segments.len() == 1 {
             let seg_queue = segments[0].0;
             let _ = self.execute_late_homogeneous(lists, order, seg_queue, queue, after);
@@ -10584,6 +10593,23 @@ pub(crate) fn partition_runs_by_queue(
     out
 }
 
+/// Plans submission queue segments for a batch of `len` lists.
+/// Returns `None` when the default single-queue fast path applies (no `flags`
+/// or `segments` vector allocation), or `Some(segments)` when `COMPUTE` queue
+/// partitioning is active.
+pub(crate) fn plan_submission_segments(
+    requested_queue: usize,
+    compute_is_compute: bool,
+    len: usize,
+    mut is_compute_at: impl FnMut(usize) -> bool,
+) -> Option<Vec<(usize, std::ops::Range<usize>)>> {
+    if !compute_is_compute {
+        return None;
+    }
+    let flags: Vec<bool> = (0..len).map(&mut is_compute_at).collect();
+    Some(partition_runs_by_queue(requested_queue, true, &flags))
+}
+
 /// Outcome of planning a legacy `ResourceBarrier` transition for a texture of
 /// the layer's own (`HostTexture::rest`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -10657,6 +10683,13 @@ impl HostList {
         Self::test_list_of(crate::allocators::DIRECT, D3D12_COMMAND_LIST_TYPE_DIRECT)
     }
 
+    /// Creates a real open `D3D12_COMMAND_LIST_TYPE_DIRECT` `HostList` on an
+    /// existing `ID3D12Device` (e.g. a WARP device) for unit tests.
+    #[cfg(test)]
+    pub(crate) fn test_direct_list_on(device: &ID3D12Device) -> Option<(ID3D12CommandAllocator, HostList)> {
+        Self::test_list_on(device, crate::allocators::DIRECT, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
     #[cfg(test)]
     fn test_list_of(
         alloc_kind: usize,
@@ -10673,6 +10706,16 @@ impl HostList {
         }
         .ok()?;
         let device = device?;
+        let (alloc, host_list) = Self::test_list_on(&device, alloc_kind, list_type)?;
+        Some((device, alloc, host_list))
+    }
+
+    #[cfg(test)]
+    fn test_list_on(
+        device: &ID3D12Device,
+        alloc_kind: usize,
+        list_type: D3D12_COMMAND_LIST_TYPE,
+    ) -> Option<(ID3D12CommandAllocator, HostList)> {
         // SAFETY: plain allocator and command list creation.
         let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(list_type) }.ok()?;
         let list: ID3D12GraphicsCommandList =
@@ -10721,7 +10764,7 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
         };
-        Some((device, alloc, host_list))
+        Some((alloc, host_list))
     }
 
     /// Marks that at least one GPU command or barrier has been recorded onto
@@ -10736,6 +10779,12 @@ impl HostList {
     #[inline]
     pub(crate) fn request_direct_retry(&self) {
         self.needs_direct_retry.store(true, Ordering::Release);
+    }
+
+    /// Test helper: clears recorded/pending state on this list between test cases.
+    #[cfg(test)]
+    pub(crate) fn test_clear(&self) {
+        self.clear();
     }
 
     /// Test helper: returns a snapshot of deferred bottom-of-pipe writes queued on this list.
@@ -11592,6 +11641,26 @@ impl HostList {
         }
         let at = *used;
         *used += room;
+        self.record_card_constants_copy(buffer, at, readable, &shadow.buffer, offset, len);
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::ptr::from_ref(shadow) as usize,
+            address as usize,
+            (address + len) as usize,
+        ));
+        Some((buffer.clone(), at))
+    }
+
+    /// Records the barrier + `CopyBufferRegion` + barrier sequence for
+    /// [`Self::card_constants_at`].
+    fn record_card_constants_copy(
+        &self,
+        buffer: &ID3D12Resource,
+        at: u64,
+        readable: &mut bool,
+        src: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+    ) {
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes (compute
         // lists omit PIXEL_SHADER_RESOURCE).
@@ -11604,6 +11673,7 @@ impl HostList {
                 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         };
         self.flush_barriers();
+        self.mark_recorded();
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -11615,15 +11685,9 @@ impl HostList {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            self.list.CopyBufferRegion(buffer, at, src, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
-            Some((buffer.clone(), at))
         }
     }
 
@@ -12029,6 +12093,7 @@ impl HostList {
             Value: 0,
         });
         self.flush_barriers();
+        self.mark_recorded();
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -16680,5 +16745,92 @@ mod per_draw_tests {
         // Unpromoted COMPUTE submissions do not publish GRAPHICS sends_at.
         let normal_cmp = plan_promoted_compute_fifo(COMPUTE, COMPUTE, 0, 7);
         assert!(!normal_cmp.publish_sends_at_under_lock);
+    }
+
+    #[test]
+    fn plan_submission_segments_skips_allocation_when_compute_queue_off() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+
+        let mut probes = 0usize;
+        let fast = plan_submission_segments(GRAPHICS, false, 4, |_| {
+            probes += 1;
+            false
+        });
+        assert!(
+            fast.is_none(),
+            "when compute_is_compute is false, plan_submission_segments must return None without allocating segments"
+        );
+        assert_eq!(probes, 0, "default path must not probe per-list is_compute() flags");
+
+        let mut active_probes = 0usize;
+        let flags = [true, false, true];
+        let segs = plan_submission_segments(COMPUTE, true, flags.len(), |i| {
+            active_probes += 1;
+            flags[i]
+        });
+        assert_eq!(active_probes, 3);
+        assert_eq!(segs, Some(vec![(COMPUTE, 0..1), (GRAPHICS, 1..2), (COMPUTE, 2..3)]));
+    }
+
+    #[test]
+    fn card_constants_and_zero_card_budget_mark_list_recorded() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+        let Some((device, _alloc, list)) = HostList::test_compute_list() else {
+            return;
+        };
+        let make_buf = |flags: D3D12_RESOURCE_FLAGS| -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 512,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            // SAFETY: plain default buffer creation on the test device.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buf,
+                    )
+                    .unwrap();
+            }
+            buf.unwrap()
+        };
+        let dst = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let src = make_buf(D3D12_RESOURCE_FLAG_NONE);
+        let budget = make_buf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+        assert!(list.untouched(), "fresh list starts untouched");
+        let mut readable = false;
+        list.record_card_constants_copy(&dst, 0, &mut readable, &src, 0, 256);
+        assert!(readable);
+        assert!(
+            !list.untouched(),
+            "card_constants_at must mark the list recorded so promote_to_direct does not drop the copy"
+        );
+
+        list.clear();
+        assert!(list.untouched(), "cleared list is untouched");
+        list.zero_card_budget(&budget);
+        assert!(
+            !list.untouched(),
+            "zero_card_budget must mark the list recorded so promote_to_direct does not drop WriteBufferImmediate"
+        );
+        // SAFETY: open command list created for this test.
+        assert!(unsafe { list.list.Close() }.is_ok());
     }
 }
