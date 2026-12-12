@@ -967,7 +967,7 @@ export const de: TranslationDictionary = {
 
   // ── Controls Tab, Device Badge & Quick Guide Card 6 ─────────────────────
   'nav.controls': 'Steuerung',
-  'settings.wired.input-mode': 'Live in Keymap: InputMode (bindings.ini)',
+  'settings.wired.input-mode': 'Live in der Keymap: InputMode (bindings.ini)',
   'settings.item.input-mode.readOnly': 'Schreibgeschützt (LARP_MNK_BINDINGS gesetzt)',
   'settings.item.input-mode.readOnlyPath': 'Schreibgeschützt (LARP_MNK_BINDINGS gesetzt: {path})',
   'deviceBadge.label': 'Eingabegerät',
