@@ -1896,30 +1896,6 @@ fn record_heap_pass_phases(timeline: bool, phase_us: [u64; 4]) {
     }
 }
 
-/// Opt-in same-record skip for write-only-named slots in [`State::heap_buffers`]
-/// (`LARP_HEAP_PASS_SAME_RECORD=1`, strictly off by default).
-static HEAP_PASS_SAME_RECORD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
-fn parse_heap_pass_same_record(val: Option<&str>) -> bool {
-    val.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-}
-
-#[inline]
-fn heap_pass_same_record() -> bool {
-    *HEAP_PASS_SAME_RECORD
-        .get_or_init(|| parse_heap_pass_same_record(std::env::var("LARP_HEAP_PASS_SAME_RECORD").ok().as_deref()))
-}
-
-#[inline]
-fn should_skip_same_record(
-    enabled: bool,
-    all: bool,
-    write_only: bool,
-    cached_record: Option<u64>,
-    current_record: u64,
-) -> bool {
-    enabled && !all && write_only && current_record != 0 && cached_record == Some(current_record)
-}
 /// LARP_FRAME_TIMELINE: bytes / copies the heap pass asked whole-refreshed
 /// from unwatched upload copies, and the copies skipped by the one-a-frame gate.
 pub(crate) static HEAP_UNWATCHED_ASKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -1970,9 +1946,6 @@ struct Picked {
     watch: (u64, u64),
     /// The view table's entry the slot's record names, if it names one.
     entry: Option<u32>,
-    /// Key of the descriptor record when this slot was resolved
-    /// (`descriptor::record_key`).
-    record: u64,
 }
 
 /// Sorted prefix-max index over [`Picks::by_watch`] keys so change-range
@@ -4207,11 +4180,9 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
-        let same_record_skip = heap_pass_same_record();
-        let mut written_len = 0usize;
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
-                written_len = slots.len();
+                let written = slots.len();
                 for entry in entries {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
@@ -4220,8 +4191,8 @@ impl State {
                     let changes = joined(changes);
                     picks.named_by_changes(&changes, &mut slots);
                 }
-                why[0] = written_len as u64;
-                why[1] = (released - written_len) as u64;
+                why[0] = written as u64;
+                why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
                 false
             }
@@ -4231,19 +4202,10 @@ impl State {
                 true
             }
         };
-        let non_written: Vec<u32> = if !all && same_record_skip && written_len < slots.len() {
-            let mut v = slots[written_len..].to_vec();
-            v.sort_unstable();
-            v.dedup();
-            v
-        } else {
-            Vec::new()
-        };
         slots.sort_unstable();
         slots.dedup();
-        let named_len = slots.len();
         if all {
-            why[3] = named_len as u64;
+            why[3] = slots.len() as u64;
         }
         picks.seq = seq;
         picks.ended = ended;
@@ -4257,7 +4219,7 @@ impl State {
         // Without it a slot is looked at when an event names it, and at no
         // other time.
         #[cfg(feature = "diagnostics")]
-        let named = named_len;
+        let named = slots.len();
         #[cfg(feature = "diagnostics")]
         if !all {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
@@ -4282,22 +4244,6 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let handle = heap.handle(index);
-            if same_record_skip && !all {
-                let write_only = n < named_len && non_written.binary_search(&index).is_err();
-                if write_only
-                    && let Some(h) = handle
-                    && should_skip_same_record(
-                        true,
-                        false,
-                        true,
-                        picks.slots.get(&index).map(|p| p.record),
-                        crate::descriptor::record_key(h),
-                    )
-                {
-                    continue;
-                }
-            }
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4305,6 +4251,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+            let handle = heap.handle(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -4333,12 +4280,7 @@ impl State {
                             }
                             (shadow.shared(), address, address + len)
                         });
-                        Picked {
-                            copy,
-                            watch,
-                            entry: crate::descriptor::entry_at(handle),
-                            record: crate::descriptor::record_key(handle),
-                        }
+                        Picked { copy, watch, entry: crate::descriptor::entry_at(handle) }
                     })
                 }
                 _ => None,
@@ -8638,7 +8580,7 @@ mod tests {
     #[test]
     fn watch_index_names_same_slots_as_full_scan() {
         fn picked_watch(watch: (u64, u64)) -> Picked {
-            Picked { copy: None, watch, entry: None, record: 0 }
+            Picked { copy: None, watch, entry: None }
         }
 
         // Explicit edge cases: empty, zero-len, u64::MAX, multi-slot watches, multi-change overlap.
@@ -8740,7 +8682,7 @@ mod tests {
     #[test]
     fn watch_index_rebuilds_only_when_keys_change() {
         fn picked_watch(watch: (u64, u64)) -> Picked {
-            Picked { copy: None, watch, entry: None, record: 0 }
+            Picked { copy: None, watch, entry: None }
         }
 
         let mut picks = Picks::default();
@@ -8869,63 +8811,5 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&snap10, &snap11));
         assert_eq!(snap11.as_ref(), &[(10, 100, 900)]);
         assert_eq!(book.views(), 2);
-    }
-
-    #[test]
-    fn parse_heap_pass_same_record() {
-        for off in [None, Some(""), Some("  "), Some("0"), Some("false"), Some("off"), Some("no"), Some("2"), Some("junk")] {
-            assert!(!super::parse_heap_pass_same_record(off), "expected false for {off:?}");
-        }
-        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some(" True\t"), Some("on"), Some("ON"), Some(" On\n")] {
-            assert!(super::parse_heap_pass_same_record(on), "expected true for {on:?}");
-        }
-    }
-
-    #[test]
-    fn same_record_skip_decision_table() {
-        let key = (3u64 << 32) | 42;
-        let other = (4u64 << 32) | 42;
-
-        // Flag off: never skip.
-        assert!(!should_skip_same_record(false, false, true, Some(key), key));
-        // Full pass (`all`): never skip.
-        assert!(!should_skip_same_record(true, true, true, Some(key), key));
-        // Not write-only (named by entries, changes, or sweep): never skip.
-        assert!(!should_skip_same_record(true, false, false, Some(key), key));
-        // No cached Picked for this slot: never skip.
-        assert!(!should_skip_same_record(true, false, true, None, key));
-        // Invalid/zero current record (e.g. freed or non-VIEW_TAG): never skip, even if cached was 0.
-        assert!(!should_skip_same_record(true, false, true, Some(0), 0));
-        assert!(!should_skip_same_record(true, false, true, Some(key), 0));
-        // Different record key: never skip.
-        assert!(!should_skip_same_record(true, false, true, Some(key), other));
-        // Flag on + incremental + write-only + non-zero matching record: skip!
-        assert!(should_skip_same_record(true, false, true, Some(key), key));
-
-        // Verify `record_key` matches `make_from`'s `generation << 32 | i` layout.
-        assert_eq!(crate::descriptor::record_key(0), 0);
-        #[repr(C, align(32))]
-        struct Slot([u32; 8]);
-        let valid = Slot([u32::from_le_bytes(*b"vVIE"), 42, 3, 0, 0, 0, 0, 0]);
-        assert_eq!(crate::descriptor::record_key(std::ptr::from_ref(&valid) as u64), key);
-        let invalid = Slot([0xDEAD_BEEF, 42, 3, 0, 0, 0, 0, 0]);
-        assert_eq!(crate::descriptor::record_key(std::ptr::from_ref(&invalid) as u64), 0);
-
-        // Verify write-only classification excludes slots also named by entries/changes or sweep.
-        let mut raw = vec![5u32, 10, 10, 20]; // written=[5, 10], entries/changes=[10, 20]
-        let written_len = 2;
-        let mut non_written = raw[written_len..].to_vec();
-        non_written.sort_unstable();
-        non_written.dedup();
-        raw.sort_unstable();
-        raw.dedup();
-        let named_len = raw.len();
-        raw.push(99); // simulated diagnostics sweep slot at n == named_len
-        let write_only: Vec<(u32, bool)> = raw
-            .iter()
-            .enumerate()
-            .map(|(n, &idx)| (idx, n < named_len && non_written.binary_search(&idx).is_err()))
-            .collect();
-        assert_eq!(write_only, vec![(5, true), (10, false), (20, false), (99, false)]);
     }
 }
