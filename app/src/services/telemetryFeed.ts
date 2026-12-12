@@ -59,17 +59,20 @@ export function allowSimulatedControls(isDesktop: boolean, isDev: boolean): bool
 }
 
 /** Honest top-bar connection badge based on real Tauri desktop vs browser preview and runtime state. */
-export function describeConnectionBadge(input: {
-  isDesktop: boolean;
-  liveRuntimeConnected: boolean;
-  runtimeRunning: boolean;
-  launchState: 'standby' | 'launching' | 'hidden-gaming';
-}): string {
-  if (!input.isDesktop) return 'Browser Preview (Simulated)';
-  if (input.liveRuntimeConnected) return 'Live Runtime';
-  if (input.launchState === 'launching') return 'Runtime Launching...';
-  if (input.runtimeRunning) return 'Runtime Active · Waiting for frames';
-  return 'Desktop Ready · Runtime idle';
+export function describeConnectionBadge(
+  input: {
+    isDesktop: boolean;
+    liveRuntimeConnected: boolean;
+    runtimeRunning: boolean;
+    launchState: 'standby' | 'launching' | 'hidden-gaming';
+  },
+  t: TranslateFn = defaultTranslate
+): string {
+  if (!input.isDesktop) return t('topbar.badgeBrowserPreview');
+  if (input.liveRuntimeConnected) return t('topbar.badgeLiveRuntime');
+  if (input.launchState === 'launching') return t('topbar.badgeLaunching');
+  if (input.runtimeRunning) return t('topbar.badgeWaitingFrames');
+  return t('topbar.badgeDesktopIdle');
 }
 
 /** Whether the desktop live telemetry poller should stay active (keeps capturing during hidden-gaming!). */
@@ -662,59 +665,84 @@ export function evaluatePreflightChecks(
 
   if (probeError) {
     hostStatus = 'blocked';
-    hostDetail = `Host probe failed: ${probeError}`;
-    hostAction = 'Retry host probe';
+    hostDetail = t('preflight.check.hostProbe.detailFailed', { error: tBackend(probeError) });
+    hostAction = t('preflight.check.hostProbe.actionRetry');
     hostActionKind = 'rerun-probe';
   } else if (probePending) {
     hostStatus = 'check';
-    hostDetail = 'Checking host OS, folders, and GPU via DXGI…';
-    hostAction = 'Retry host probe';
+    hostDetail = t('preflight.check.hostProbe.detailPending');
+    hostAction = t('preflight.check.hostProbe.actionRetry');
     hostActionKind = 'rerun-probe';
   } else if (hostProbe) {
     const vramStr =
       typeof hostProbe.dedicated_vram_mb === 'number' && hostProbe.dedicated_vram_mb > 0
-        ? `${(hostProbe.dedicated_vram_mb / 1024).toFixed(1)} GiB VRAM`
-        : 'VRAM unknown';
-    const dxrStr = hostProbe.dxr_tier ? `DXR ${hostProbe.dxr_tier}` : 'DXR unknown';
+        ? t('preflight.check.hostProbe.vramKnown', { gib: (hostProbe.dedicated_vram_mb / 1024).toFixed(1) })
+        : t('preflight.check.hostProbe.vramUnknown');
+    const dxrStr = hostProbe.dxr_tier
+      ? t('preflight.check.hostProbe.dxrKnown', { tier: hostProbe.dxr_tier })
+      : t('preflight.check.hostProbe.dxrUnknown');
     const gpuSummary = dxgiValid
-      ? `${hostProbe.adapter_name} (${vramStr}, ${dxrStr})`
-      : `GPU probe fell back (${hostProbe.probe_mode ?? 'fallback'}): adapter could not be read via DXGI`;
+      ? t('preflight.check.hostProbe.gpuValid', {
+          adapter: hostProbe.adapter_name ?? '',
+          vram: vramStr,
+          dxr: dxrStr,
+        })
+      : t('preflight.check.hostProbe.gpuFallback', { mode: hostProbe.probe_mode ?? 'fallback' });
     const folderSummary = hostProbe.state_dir_writable
-      ? 'state folder is writable'
-      : 'NoHitch cannot write to its state folder';
+      ? t('preflight.check.hostProbe.folderWritable')
+      : t('preflight.check.hostProbe.folderNotWritable');
 
     if (!hostProbe.state_dir_writable) {
       hostStatus = 'blocked';
-      hostAction = 'Retry host probe';
+      hostAction = t('preflight.check.hostProbe.actionRetry');
       hostActionKind = 'rerun-probe';
     } else if (dxgiFallback) {
       hostStatus = 'check';
-      hostAction = 'Retry host probe';
+      hostAction = t('preflight.check.hostProbe.actionRetry');
       hostActionKind = 'rerun-probe';
     }
-    hostDetail = `${hostProbe.os}/${hostProbe.arch} · ${hostProbe.cpu_logical_cores} logical cores · ${gpuSummary} · ${folderSummary}.`;
+    hostDetail = t('preflight.check.hostProbe.detailMeasured', {
+      os: hostProbe.os,
+      arch: hostProbe.arch,
+      cores: hostProbe.cpu_logical_cores,
+      gpu: gpuSummary,
+      folder: folderSummary,
+    });
   } else if (isDesktop) {
     hostStatus = 'check';
-    hostDetail = 'Host probe has not completed yet.';
-    hostAction = 'Run host probe';
+    hostDetail = t('preflight.check.hostProbe.detailIncomplete');
+    hostAction = t('preflight.check.hostProbe.actionRun');
     hostActionKind = 'rerun-probe';
   } else {
-    hostDetail = 'Browser preview: run inside Tauri desktop to probe host OS, folders, and GPU via DXGI.';
+    hostDetail = t('preflight.check.hostProbe.detailPreviewDxgi');
   }
 
   // Shader Precision Guards row
   const breakdown = options.shaderBreakdown;
   const manifestSummary = breakdown
-    ? `Bundled shader manifest (${shaderCount} shaders: ${breakdown.verified} RGB9E5-verified, ${breakdown.guarded} guarded, ${breakdown.standard} standard)`
-    : `Bundled shader manifest (${shaderCount} shaders, 0 RGB9E5 faults)`;
-  const installShaderNote =
+    ? t('preflight.check.shaderPrecision.manifestBreakdown', {
+        count: shaderCount,
+        verified: breakdown.verified,
+        guarded: breakdown.guarded,
+        standard: breakdown.standard,
+      })
+    : t('preflight.check.shaderPrecision.manifestSimple', { count: shaderCount });
+  const shaderDetailBase =
     hostProbe && typeof hostProbe.shader_replace_dir_count === 'number'
       ? hostProbe.shader_replace_dir_count > 0
-        ? ` · Install shader-replace folder: ${hostProbe.shader_replace_dir_count} compiled DXIL files found beside Runtime.`
+        ? t('preflight.check.shaderPrecision.detailBundledWithInstallDir', {
+            manifest: manifestSummary,
+            installNote: t('preflight.check.shaderPrecision.installDirFound', {
+              count: hostProbe.shader_replace_dir_count,
+            }),
+          })
         : hostProbe.runtime_exe_found
-          ? ' · Install shader-replace folder: 0 compiled DXIL files found beside Runtime.'
-          : '.'
-      : '.';
+          ? t('preflight.check.shaderPrecision.detailBundledWithInstallDir', {
+              manifest: manifestSummary,
+              installNote: t('preflight.check.shaderPrecision.installDirEmpty'),
+            })
+          : t('preflight.check.shaderPrecision.detailBundled', { manifest: manifestSummary })
+      : t('preflight.check.shaderPrecision.detailBundled', { manifest: manifestSummary });
 
   // GPU Vendor & Upscaler/FG Match row
   let vendorStatus: PreflightCheck['status'] = 'pass';
@@ -745,23 +773,35 @@ export function evaluatePreflightChecks(
     vendorActionKind = 'open-settings';
   } else if (missingStreamline) {
     vendorStatus = 'check';
-    vendorDetail = `Streamline DLSS Frame Generation DLL (sl.interposer.dll) not found in LARP_STREAMLINE_DIR or the Runtime's streamline\\ subfolder; DLSS FG will not activate until bundled there.`;
-    vendorAction = 'Review Settings';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailMissingStreamline');
+    vendorAction = t('preflight.check.vendorUpscaler.actionReviewSettings');
     vendorActionKind = 'open-settings';
   } else if (missingFsrDll) {
     vendorStatus = 'check';
-    vendorDetail = `AMD FidelityFX FSR DLL (amd_fidelityfx_loader_dx12.dll) not found; set LARP_FSR_PATH to the folder containing amd_fidelityfx_loader_dx12.dll, otherwise the title will fall back to its own upscaler.`;
-    vendorAction = 'Review Settings';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailMissingFsr');
+    vendorAction = t('preflight.check.vendorUpscaler.actionReviewSettings');
     vendorActionKind = 'open-settings';
   } else {
-    const vendorSource = dxgiValid ? `probed ${effectiveVendor}` : effectiveVendor;
+    const vendorSource = dxgiValid
+      ? t('preflight.check.vendorUpscaler.probedVendor', { vendor: effectiveVendor })
+      : effectiveVendor;
     if (profile.upscalerMode === 'dlss_sr') {
-      const ngxNote = hostProbe?.dlss_dll_present
-        ? 'uses NVIDIA driver NGX core; LARP_DLSS_PATH override detected'
-        : 'uses NVIDIA driver NGX core';
-      vendorDetail = `Active mode ${profile.upscalerMode} / ${profile.presentMode} matches ${vendorSource} (${ngxNote}).`;
+      vendorDetail = t(
+        hostProbe?.dlss_dll_present
+          ? 'preflight.check.vendorUpscaler.detailMatchDlssOverride'
+          : 'preflight.check.vendorUpscaler.detailMatchDlssNgx',
+        {
+          upscalerMode: profile.upscalerMode,
+          presentMode: profile.presentMode,
+          vendor: vendorSource,
+        }
+      );
     } else {
-      vendorDetail = `Active mode ${profile.upscalerMode} / ${profile.presentMode} matches ${vendorSource}.`;
+      vendorDetail = t('preflight.check.vendorUpscaler.detailMatch', {
+        upscalerMode: profile.upscalerMode,
+        presentMode: profile.presentMode,
+        vendor: vendorSource,
+      });
     }
   }
 
@@ -806,12 +846,12 @@ export function evaluatePreflightChecks(
       status: preciseFault ? 'blocked' : 'pass',
       detail: preciseFault
         ? t('preflight.check.shaderPrecision.detailFault')
-        : `${manifestSummary}${installShaderNote}${
+        : `${shaderDetailBase}${
             profile.precisionGuardStrict
               ? ''
               : t('preflight.check.shaderPrecision.detailNotWiredSuffix', { notWiredLabel })
           }`,
-      action: preciseFault ? 'Open Shader Inspector' : undefined,
+      action: preciseFault ? t('preflight.check.shaderPrecision.actionOpenInspector') : undefined,
       actionKind: preciseFault ? 'open-shaders' : undefined,
     },
     {
@@ -829,7 +869,10 @@ export function evaluatePreflightChecks(
       id: 'commit-headroom',
       label: t('preflight.check.commitHeadroom.label'),
       status: 'pass',
-      detail: `Configured target: commit reserve ${profile.commitReserveGb} GiB, sent as LARP_COMMIT_RESERVE_GB. Compile workers ${profile.compileWorkersCap}, sent as LARP_PIPELINE_WORKERS. OS commit is not measured in Preflight.`,
+      detail: t('preflight.check.commitHeadroom.detailConfigured', {
+        reserveGb: profile.commitReserveGb,
+        compileWorkers: profile.compileWorkersCap,
+      }),
       action: undefined,
     },
     {
@@ -837,9 +880,9 @@ export function evaluatePreflightChecks(
       label: t('preflight.check.flipIsolation.label'),
       status: profile.telemetryPauseWhenHidden ? 'pass' : 'check',
       detail: profile.telemetryPauseWhenHidden
-        ? 'Configured Deck setting: graphs pause while the Deck is hidden (actual DWM flip state is not probed); it still checks the Runtime once a second.'
-        : 'Configured Deck setting: graphs keep drawing while the Deck is hidden; may cost DWM composition.',
-      action: !profile.telemetryPauseWhenHidden ? 'Open Settings' : undefined,
+        ? t('preflight.check.flipIsolation.detailConfiguredPaused')
+        : t('preflight.check.flipIsolation.detailConfiguredActive'),
+      action: !profile.telemetryPauseWhenHidden ? t('preflight.check.flipIsolation.actionOpenSettings') : undefined,
       actionKind: !profile.telemetryPauseWhenHidden ? 'open-settings' : undefined,
     },
     {
@@ -855,9 +898,13 @@ export function evaluatePreflightChecks(
               })
             : t('preflight.check.cleanPaths.detailOverlap')
         : t('preflight.check.cleanPaths.detailPreview'),
-      action:
+      advice:
         hostProbe && !hostProbe.cache_save_isolated
           ? t('preflight.check.cleanPaths.action')
+          : undefined,
+      action:
+        hostProbe && !hostProbe.cache_save_isolated
+          ? t('preflight.check.cleanPaths.actionRecheck')
           : undefined,
       actionKind: hostProbe && !hostProbe.cache_save_isolated ? 'rerun-probe' : undefined,
     },

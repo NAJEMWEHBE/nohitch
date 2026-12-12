@@ -623,6 +623,11 @@ select {
   transition: background-color 80ms var(--kd-ease), transform 60ms var(--kd-ease);
 }
 
+[lang]:not([lang="en"]) .kd-key {
+  white-space: normal;
+  flex-shrink: 1;
+}
+
 [dir="rtl"] .kd-key {
   clip-path: polygon(6px 0, 100% 0, 100% 100%, 0 100%, 0 6px);
 }

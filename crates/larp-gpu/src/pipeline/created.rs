@@ -478,13 +478,17 @@ impl ShaderStore {
     /// exists but cannot be opened or read (so a save will not treat it as empty
     /// and truncate it).
     fn try_open_in(dir: &Path) -> std::io::Result<ShaderStore> {
-        let mut store = ShaderStore::empty(Some(dir));
         let mut file = match std::fs::File::open(dir.join(SHADERS_FILE)) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ShaderStore::empty(Some(dir))),
             Err(e) => return Err(e),
         };
         let file_len = file.metadata()?.len();
+        ShaderStore::try_open_with_reader(dir, &mut file, file_len)
+    }
+
+    fn try_open_with_reader<R: Read + Seek>(dir: &Path, file: &mut R, file_len: u64) -> std::io::Result<ShaderStore> {
+        let mut store = ShaderStore::empty(Some(dir));
         let mut tag = [0u8; 8];
         match file.read_exact(&mut tag) {
             Ok(()) => {}
@@ -495,7 +499,10 @@ impl ShaderStore {
             return Ok(store);
         }
         let path = dir.join(INDEX_FILE);
-        let kept = std::fs::read(&path).ok().and_then(|bytes| kept_index(&bytes, &file, file_len));
+        let kept = match std::fs::read(&path) {
+            Ok(bytes) => kept_index(&bytes, file, file_len)?,
+            Err(_) => None,
+        };
         let (entries, covered, index_whole, rebuild) = match kept {
             Some((entries, covered, index_whole)) => (entries, covered, index_whole, false),
             None => (Vec::new(), SHADERS_TAG.len() as u64, 0, true),
@@ -504,7 +511,7 @@ impl ShaderStore {
         let mut whole = covered;
         let mut written = Some(index_whole);
         if covered < file_len {
-            let (found, end, scanned) = scan(&mut file, covered, file_len);
+            let (found, end, scanned) = scan(file, covered, file_len)?;
             store.scanned = scanned;
             whole = end;
             let new: Vec<u8> = found.iter().flat_map(|e| entry_bytes(*e)).collect();
@@ -608,17 +615,27 @@ fn cut_index(path: &Path, whole: u64) -> Option<u64> {
 
 /// The entries of an index's `bytes` that fit the containers' `file` of
 /// `file_len` bytes, where they end in it and the index's length up to its
-/// last whole entry; `None` for an index to be made again (another tag, an
-/// entry outside the file, or an end that is not where a container ends).
-fn kept_index(bytes: &[u8], file: &std::fs::File, file_len: u64) -> Option<(Vec<(u64, u64, u32)>, u64, u64)> {
-    let body = bytes.strip_prefix(INDEX_TAG.as_slice())?;
+/// last whole entry; `Ok(None)` for an index to be made again (another tag,
+/// an entry outside the file, or an end that is not where a container ends).
+/// Any non-EOF I/O error reading `file` propagates as `Err`.
+fn kept_index<R: Read + Seek>(
+    bytes: &[u8],
+    file: &mut R,
+    file_len: u64,
+) -> std::io::Result<Option<(Vec<(u64, u64, u32)>, u64, u64)>> {
+    let Some(body) = bytes.strip_prefix(INDEX_TAG.as_slice()) else {
+        return Ok(None);
+    };
     let mut entries = Vec::with_capacity(body.len() / INDEX_ENTRY);
     for e in body.chunks_exact(INDEX_ENTRY) {
-        let hash = u64::from_le_bytes(e[..8].try_into().ok()?);
-        let offset = u64::from_le_bytes(e[8..16].try_into().ok()?);
-        let len = u32::from_le_bytes(e[16..].try_into().ok()?);
-        if offset < (SHADERS_TAG.len() + 4) as u64 || offset.checked_add(u64::from(len))? > file_len {
-            return None;
+        let hash = u64::from_le_bytes(e[..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(e[8..16].try_into().unwrap());
+        let len = u32::from_le_bytes(e[16..].try_into().unwrap());
+        let Some(end) = offset.checked_add(u64::from(len)) else {
+            return Ok(None);
+        };
+        if offset < (SHADERS_TAG.len() + 4) as u64 || end > file_len {
+            return Ok(None);
         }
         entries.push((hash, offset, len));
     }
@@ -626,46 +643,65 @@ fn kept_index(bytes: &[u8], file: &std::fs::File, file_len: u64) -> Option<(Vec<
         None => SHADERS_TAG.len() as u64,
         Some(&(_, offset, len)) => {
             // The container's own length stands before its bytes.
+            file.seek(SeekFrom::Start(offset - 4))?;
             let mut before = [0u8; 4];
-            file.seek_read(&mut before, offset - 4).ok().filter(|&n| n == 4)?;
-            (u32::from_le_bytes(before) == len).then_some(offset + u64::from(len))?
+            match file.read_exact(&mut before) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            if u32::from_le_bytes(before) != len {
+                return Ok(None);
+            }
+            offset + u64::from(len)
         }
     };
     let whole = (INDEX_TAG.len() + entries.len() * INDEX_ENTRY) as u64;
-    Some((entries, covered, whole))
+    Ok(Some((entries, covered, whole)))
 }
 
 /// The containers whole in `file` from offset `from` (a container's start)
 /// to `file_len`: hash, offset and length of each, where the last whole one
-/// ends, and the bytes read.
-fn scan(file: &mut std::fs::File, from: u64, file_len: u64) -> (Vec<(u64, u64, u32)>, u64, u64) {
+/// ends, and the bytes read. Only a real EOF (`UnexpectedEof` or a length
+/// past `file_len`) ends the scan as a torn tail; any other I/O error
+/// propagates as `Err`.
+fn scan<R: Read + Seek>(
+    file: &mut R,
+    from: u64,
+    file_len: u64,
+) -> std::io::Result<(Vec<(u64, u64, u32)>, u64, u64)> {
     let mut found = Vec::new();
     let mut at = from;
     let mut scanned = 0;
-    if file.seek(SeekFrom::Start(from)).is_err() {
-        return (found, at, scanned);
-    }
+    file.seek(SeekFrom::Start(from))?;
     let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
     let mut container = Vec::new();
-    loop {
+    while at < file_len {
         let mut len = [0u8; 4];
-        if reader.read_exact(&mut len).is_err() {
-            break;
+        match reader.read_exact(&mut len) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
         }
         let len = u32::from_le_bytes(len);
-        if at + 4 + u64::from(len) > file_len {
+        let Some(end) = at.checked_add(4).and_then(|v| v.checked_add(u64::from(len))) else {
+            break;
+        };
+        if end > file_len {
             break;
         }
         container.resize(len as usize, 0);
-        if reader.read_exact(&mut container).is_err() {
-            break;
+        match reader.read_exact(&mut container) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
         }
         scanned += 4 + u64::from(len);
         let hash = u64::from_be_bytes(blake3::hash(&container).as_bytes()[..8].try_into().unwrap_or_default());
         found.push((hash, at + 4, len));
-        at += 4 + u64::from(len);
+        at = end;
     }
-    (found, at, scanned)
+    Ok((found, at, scanned))
 }
 
 /// The keys of the pipelines a draw of some run asked a quad mask variant

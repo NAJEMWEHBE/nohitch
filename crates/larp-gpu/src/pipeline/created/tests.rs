@@ -246,3 +246,133 @@ fn no_folder_or_no_files_is_an_empty_store() {
         "nothing is written for nothing"
     );
 }
+
+/// A reader backed by bytes that injects a non-EOF I/O error once a read crosses `fail_read_at`
+/// or when `fail_seek_at` is sought to.
+struct FaultyReader {
+    data: Vec<u8>,
+    pos: usize,
+    fail_read_at: Option<usize>,
+    fail_seek_at: Option<u64>,
+}
+
+impl FaultyReader {
+    fn fail_read_at(data: Vec<u8>, offset: usize) -> Self {
+        Self { data, pos: 0, fail_read_at: Some(offset), fail_seek_at: None }
+    }
+
+    fn fail_seek_at(data: Vec<u8>, offset: u64) -> Self {
+        Self { data, pos: 0, fail_read_at: None, fail_seek_at: Some(offset) }
+    }
+}
+
+impl Read for FaultyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(limit) = self.fail_read_at {
+            if self.pos >= limit {
+                return Err(std::io::Error::other("simulated mid-file read I/O error"));
+            }
+            let allowed = (limit - self.pos).min(buf.len()).min(self.data.len().saturating_sub(self.pos));
+            if allowed == 0 {
+                return Ok(0);
+            }
+            buf[..allowed].copy_from_slice(&self.data[self.pos..self.pos + allowed]);
+            self.pos += allowed;
+            return Ok(allowed);
+        }
+        let avail = self.data.len().saturating_sub(self.pos).min(buf.len());
+        buf[..avail].copy_from_slice(&self.data[self.pos..self.pos + avail]);
+        self.pos += avail;
+        Ok(avail)
+    }
+}
+
+impl Seek for FaultyReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::End(d) => self.data.len() as i128 + i128::from(d),
+            SeekFrom::Current(d) => self.pos as i128 + i128::from(d),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        let next = next as u64;
+        if self.fail_seek_at == Some(next) {
+            return Err(std::io::Error::other("simulated seek I/O error"));
+        }
+        self.pos = next as usize;
+        Ok(next)
+    }
+}
+
+#[test]
+fn try_open_in_returns_err_when_shaders_path_is_a_directory() {
+    let dir = temp_dir("dir-at-shaders-file");
+    std::fs::create_dir_all(dir.join(SHADERS_FILE)).unwrap();
+    assert!(
+        ShaderStore::try_open_in(&dir).is_err(),
+        "an unreadable path (directory at created-shaders.bin) must return Err, not an empty store"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn try_open_propagates_mid_file_scan_and_kept_index_io_errors_without_truncating() {
+    let dir = temp_dir("io-error-no-truncate");
+    let bodies = containers_of(&[32, 64, 96]);
+    saved(&dir, &bodies);
+    let bin_bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+    let file_len = bin_bytes.len() as u64;
+    let first_end = SHADERS_TAG.len() + 4 + bodies[0].1.len();
+
+    // 1. Mid-file read error inside `scan` (index absent -> must scan from tag end).
+    std::fs::remove_file(dir.join(INDEX_FILE)).unwrap();
+    let mut mid_body = FaultyReader::fail_read_at(bin_bytes.clone(), first_end + 10);
+    let res = ShaderStore::try_open_with_reader(&dir, &mut mid_body, file_len);
+    assert!(
+        res.is_err(),
+        "a mid-file read I/O error during scan must propagate as Err so save() cannot truncate created-shaders.bin"
+    );
+    assert!(
+        !dir.join(INDEX_FILE).exists(),
+        "a failed scan must not write a partial index"
+    );
+
+    // 2. Read error on container length header inside `scan`.
+    let mut at_len = FaultyReader::fail_read_at(bin_bytes.clone(), first_end);
+    assert!(
+        ShaderStore::try_open_with_reader(&dir, &mut at_len, file_len).is_err(),
+        "an I/O error reading the next container length in scan must propagate as Err"
+    );
+
+    // 3. Seek error entering `scan`.
+    let mut bad_seek = FaultyReader::fail_seek_at(bin_bytes.clone(), SHADERS_TAG.len() as u64);
+    assert!(
+        ShaderStore::try_open_with_reader(&dir, &mut bad_seek, file_len).is_err(),
+        "a seek I/O error entering scan must propagate as Err"
+    );
+
+    // 4. Mid-file read error inside `kept_index` when verifying the last entry's length prefix.
+    saved(&dir, &bodies);
+    let last_len_offset = bin_bytes.len() - bodies[2].1.len() - 4;
+    let mut kept_err = FaultyReader::fail_read_at(bin_bytes.clone(), last_len_offset);
+    assert!(
+        ShaderStore::try_open_with_reader(&dir, &mut kept_err, file_len).is_err(),
+        "a read I/O error inside kept_index must propagate as Err instead of treating the file as torn"
+    );
+
+    // 5. Genuine EOF mid-container (torn tail) still succeeds and stops at the last whole container.
+    std::fs::remove_file(dir.join(INDEX_FILE)).unwrap();
+    let mut torn = FaultyReader {
+        data: bin_bytes[..first_end + 10].to_vec(),
+        pos: 0,
+        fail_read_at: None,
+        fail_seek_at: None,
+    };
+    let store = ShaderStore::try_open_with_reader(&dir, &mut torn, file_len).unwrap();
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.whole(), first_end as u64);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

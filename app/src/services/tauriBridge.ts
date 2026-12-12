@@ -62,11 +62,11 @@ export interface HostProbeReport {
   total_ram_mb: number;
   /** Whether `nohitch-runtime.exe` exists beside the Control Deck (or at `NOHITCH_RUNTIME_EXE`). */
   runtime_exe_found: boolean;
-  /** Whether NVIDIA Streamline (`sl.interposer.dll`) is present in `LARP_STREAMLINE_DIR` or `<runtime_dir>/streamline/`. */
+  /** Whether NVIDIA Streamline (`sl.interposer.dll`) is present in `LARP_STREAMLINE_DIR`, fetched `<state_dir>/streamline/`, or `<runtime_dir>/streamline/`. */
   streamline_dlls_present: boolean;
-  /** Whether an optional custom DLSS model override (`LARP_DLSS_PATH`) is present (DLSS SR uses the NVIDIA driver NGX core by default). */
+  /** Whether NVIDIA's DLSS model (`nvngx_dlss.dll`) is present via `LARP_DLSS_PATH` or the fetched/bundled Streamline folder (DLSS SR uses the NVIDIA driver NGX core by default). */
   dlss_dll_present: boolean;
-  /** Whether AMD FidelityFX FSR (`amd_fidelityfx_loader_dx12.dll`) is present in `LARP_FSR_PATH`. */
+  /** Whether AMD FidelityFX FSR (`amd_fidelityfx_loader_dx12.dll`) is present in `LARP_FSR_PATH` or shipped `<runtime_dir>/fidelityfx/`. */
   fsr_dll_present: boolean;
   /** Count of compiled `.dxil` files in `LARP_SHADER_REPLACE` or `<runtime_dir>/shader-replace` (0 when absent). */
   shader_replace_dir_count: number;
