@@ -2089,17 +2089,43 @@ pub fn set_host_max_wave(lanes: u32) {
 }
 
 #[cfg(test)]
-pub(super) fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    struct Restore(u32);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+static HOST_WAVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct HostWaveReset(u32);
+
+#[cfg(test)]
+impl Drop for HostWaveReset {
+    fn drop(&mut self) {
+        HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Serializes tests that mutate [`HOST_MAX_WAVE`] and restores the previous value before
+/// releasing the lock on drop.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct HostWaveGuard {
+    // Field drop order is declaration order: restore `HOST_MAX_WAVE` before unlocking.
+    _reset: HostWaveReset,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl HostWaveGuard {
+    pub(crate) fn set(lanes: u32) -> Self {
+        let lock = HOST_WAVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            _reset: HostWaveReset(prev),
+            _lock: lock,
         }
     }
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
-    let _restore = Restore(prev);
+}
+
+#[cfg(test)]
+pub(super) fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let _guard = HostWaveGuard::set(lanes);
     f()
 }
 
@@ -15643,30 +15669,6 @@ mod tests {
 mod wave64_lane_tests {
     use super::*;
     use crate::native::{ComputeIo, RootParam};
-    use std::sync::Mutex;
-
-    static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
-
-    #[must_use]
-    struct HostWaveGuard {
-        prev: u32,
-        // Drop::drop runs before field drops, so HOST_MAX_WAVE is restored while the lock is held.
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl HostWaveGuard {
-        fn set(lanes: u32) -> Self {
-            let lock = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
-            Self { prev, _lock: lock }
-        }
-    }
-
-    impl Drop for HostWaveGuard {
-        fn drop(&mut self) {
-            HOST_MAX_WAVE.store(self.prev, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
 
     fn push_sop1(code: &mut Vec<u8>, op: u8, sdst: u8, src0: u8) {
         let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (u32::from(op) << 8) | u32::from(src0);
@@ -16162,5 +16164,24 @@ mod wave64_lane_tests {
         assert_eq!(exchanged.calls_to("dx.op.waveActiveOp.f64").len(), 2);
         assert_eq!(exchanged.calls_to("dx.op.makeDouble.f64").len(), 6);
         assert_eq!(exchanged.calls_to("dx.op.splitDouble.f64").len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod host_wave_guard_tests {
+    use super::*;
+
+    #[test]
+    fn host_wave_guard_restores_previous_value() {
+        let _outer = HostWaveGuard::set(64);
+        assert_eq!(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed), 64);
+        assert!(!host_uses_wave32());
+        {
+            let _inner = HostWaveReset(HOST_MAX_WAVE.swap(32, std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed), 32);
+            assert!(host_uses_wave32());
+        }
+        assert_eq!(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed), 64);
+        assert!(!host_uses_wave32());
     }
 }
