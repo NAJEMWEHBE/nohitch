@@ -47,11 +47,17 @@ enum Held {
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
-    /// (which it may reset meanwhile), and the order they run in; and per
+    /// (which it may reset meanwhile), and the order they run in; per
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
-    /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    /// it ([`value_met`]; 0: none); and its own `PendingSubmit` reservation
+    /// keeping retired objects alive until this held run starts and finishes.
+    Run(
+        Vec<crate::list::Detached>,
+        Vec<usize>,
+        [u64; 2],
+        crate::host::PendingSubmit,
+    ),
     /// A signal of the queue's, due after what it holds before it.
     Signal(usize, u64),
 }
@@ -548,7 +554,12 @@ fn submit_cut(this: This, lists: &[This]) {
             let mut held = lock(&queue(this).held);
             for (waits, taken, order) in parts {
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(
+                    taken,
+                    order,
+                    [0; 2],
+                    crate::host::PendingSubmit::reserve_held(),
+                ));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -582,6 +593,39 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
+    release_held_with(all, by, |kind, lists, order, after| {
+        if crate::host::late()
+            && let Some(host) = crate::host::host()
+        {
+            // Not waited for: the host keeps the lists
+            // until they are settled.
+            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+        } else {
+            let _ = after;
+            let ran = {
+                let runs: Vec<&crate::host::HostList> =
+                    order.iter().map(|&i| lists[i].host()).collect();
+                match crate::host::host() {
+                    Some(host) => {
+                        host.execute(&runs);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            // They have run: their host lists are used again.
+            if ran {
+                crate::list::recycle(lists, &order);
+            }
+        }
+    });
+}
+
+fn release_held_with(
+    all: bool,
+    by: Releaser,
+    mut run_part: impl FnMut(u32, Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+) {
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -625,7 +669,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -644,7 +688,8 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                             }
                         }
                     }
-                    Held::Run(lists, order, after) => {
+                    Held::Run(lists, order, after, pending) => {
+                        let _active = pending.activate();
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -670,32 +715,9 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
-                        if crate::host::late()
-                            && let Some(host) = crate::host::host()
-                        {
-                            // Not waited for: the host keeps the lists
-                            // until they are settled.
-                            // SAFETY: a live queue, as above.
-                            let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
-                        } else {
-                            let _ = after;
-                            let ran = {
-                                let runs: Vec<&crate::host::HostList> =
-                                    order.iter().map(|&i| lists[i].host()).collect();
-                                match crate::host::host() {
-                                    Some(host) => {
-                                        host.execute(&runs);
-                                        true
-                                    }
-                                    None => false,
-                                }
-                            };
-                            // They have run: their host lists are used again.
-                            if ran {
-                                crate::list::recycle(lists, &order);
-                            }
-                        }
+                        // SAFETY: a live queue, as above.
+                        let kind = unsafe { (*(q as *const Queue)).kind };
+                        run_part(kind, lists, order, after);
                         if all {
                             #[cfg(feature = "diagnostics")]
                             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -760,7 +782,7 @@ fn held_report_with_worker(worker: Option<&SubmitWorker<SubmitOp>>) -> Vec<Strin
                 format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
             Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
@@ -914,7 +936,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
+            Held::Run(
+                taken,
+                order,
+                [0; 2],
+                crate::host::PendingSubmit::reserve_held(),
+            )
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
@@ -1456,17 +1483,17 @@ impl Drop for InReleaseHeldGuard {
     }
 }
 
-/// Parses `LARP_ASYNC_SUBMIT`: enabled by default; `"0"` (or `"false"` / `"off"`) disables it.
+/// Parses `LARP_ASYNC_SUBMIT`: disabled by default (opt-in); `"1"`, `"true"`, or `"on"` enables it.
 fn parse_async_submit_env(val: Option<&str>) -> bool {
     match val.map(str::trim) {
-        Some("0") => false,
-        Some(v) if v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => false,
-        _ => true,
+        Some("1") => true,
+        Some(v) if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") => true,
+        _ => false,
     }
 }
 
 /// Whether offloading queue submissions onto `larp-submit` is enabled
-/// (`LARP_ASYNC_SUBMIT=0` turns it off for A/B measurements).
+/// (off by default; set `LARP_ASYNC_SUBMIT=1` to opt in).
 fn async_submit_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| parse_async_submit_env(std::env::var("LARP_ASYNC_SUBMIT").ok().as_deref()))
@@ -1578,6 +1605,7 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
                     IN_SUBMIT_WORKER.with(|flag| flag.set(false));
                     let panicking = std::thread::panicking();
                     let mut state = lock(&self.shared.state);
+                    let already_panicked = state.panicked;
                     state.closed = true;
                     if panicking {
                         state.panicked = true;
@@ -1592,7 +1620,7 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
                     }
                     let remaining = state.queue.len();
                     drop(state);
-                    if panicking {
+                    if panicking && !already_panicked {
                         tracing::error!(
                             worker = %self.shared.name,
                             remaining,
@@ -1604,13 +1632,62 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
                 }
             }
 
+            let drain_remaining_on_panic = |shared: &WorkerShared<Op>,
+                                            in_flight: &AtomicBool,
+                                            handle: &mut Box<dyn FnMut(Op) + Send>| {
+                loop {
+                    let next = {
+                        let mut state = lock(&shared.state);
+                        match state.queue.pop_front() {
+                            Some((op, weight)) => {
+                                state.queued_weight = state.queued_weight.saturating_sub(weight);
+                                state.in_flight_weight = weight;
+                                in_flight.store(true, Ordering::Release);
+                                Some(op)
+                            }
+                            None => None,
+                        }
+                    };
+                    let Some(next_op) = next else {
+                        break;
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        (**handle)(next_op);
+                    }));
+                    in_flight.store(false, Ordering::Release);
+                    let mut state = lock(&shared.state);
+                    state.in_flight_weight = 0;
+                    state.completed += 1;
+                    shared.completed.store(state.completed, Ordering::Release);
+                }
+            };
+
             let in_flight = std::sync::Arc::new(AtomicBool::new(false));
             IN_SUBMIT_WORKER.with(|flag| flag.set(true));
             let _exit = ExitGuard {
                 shared: worker_shared.clone(),
                 in_flight: in_flight.clone(),
             };
-            on_start();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_start)).is_err() {
+                let mut handle = lock(&worker_shared.handler);
+                let remaining = {
+                    let mut state = lock(&worker_shared.state);
+                    state.panicked = true;
+                    state.closed = true;
+                    worker_shared.panicked.store(true, Ordering::Release);
+                    state.queue.len()
+                };
+                tracing::error!(
+                    worker = %worker_shared.name,
+                    remaining,
+                    "submissions: async submit worker panicked during startup; draining queued ops and falling back to synchronous execution"
+                );
+                worker_shared.drained.notify_all();
+                worker_shared.space_available.notify_all();
+                drain_remaining_on_panic(&worker_shared, &in_flight, &mut handle);
+                drop(handle);
+                return;
+            }
             loop {
                 let op = {
                     let mut state = lock(&worker_shared.state);
@@ -1636,11 +1713,37 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
                 let Some(op) = op else {
                     break;
                 };
-                {
-                    let mut handle = lock(&worker_shared.handler);
-                    handle(op);
-                }
+                let mut handle = lock(&worker_shared.handler);
+                let op_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (*handle)(op);
+                }))
+                .is_err();
                 in_flight.store(false, Ordering::Release);
+                if op_panicked {
+                    let remaining = {
+                        let mut state = lock(&worker_shared.state);
+                        state.in_flight_weight = 0;
+                        state.completed += 1;
+                        worker_shared
+                            .completed
+                            .store(state.completed, Ordering::Release);
+                        state.panicked = true;
+                        state.closed = true;
+                        worker_shared.panicked.store(true, Ordering::Release);
+                        state.queue.len()
+                    };
+                    tracing::error!(
+                        worker = %worker_shared.name,
+                        remaining,
+                        "submissions: async submit worker panicked; draining queued ops and falling back to synchronous execution"
+                    );
+                    worker_shared.drained.notify_all();
+                    worker_shared.space_available.notify_all();
+                    drain_remaining_on_panic(&worker_shared, &in_flight, &mut handle);
+                    drop(handle);
+                    break;
+                }
+                drop(handle);
                 let (notify_drain, notify_space) = {
                     let mut state = lock(&worker_shared.state);
                     state.in_flight_weight = 0;
@@ -1757,7 +1860,9 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
                 }
             }
             let _complete = CompleteGuard(&self.shared);
-            handle(op);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (*handle)(op);
+            }));
         }
     }
 
@@ -1903,7 +2008,7 @@ fn submit_worker() -> Option<&'static SubmitWorker<SubmitOp>> {
         .get_or_init(|| match SubmitWorker::spawn("larp-submit", submit_worker_start, run_submit_op) {
             Ok(worker) => {
                 tracing::info!(
-                    "submissions: async submit worker on (LARP_ASYNC_SUBMIT=0 to turn off)"
+                    "submissions: async submit worker on (enabled via LARP_ASYNC_SUBMIT=1; default is off)"
                 );
                 Some(worker)
             }
@@ -1931,55 +2036,23 @@ fn run_submit_op(op: SubmitOp) {
             queue: q,
             kind,
             list_count,
-            mut parts,
+            parts,
             pending,
         } => {
-            let mut active_pending = pending.activate();
             let Some(host) = crate::host::host() else {
                 return;
             };
-            let this = q as This;
-            let immediate = {
-                let held = lock(&queue(this).held);
-                if held.is_empty() && !parts.is_empty() && parts[0].0.is_empty() {
-                    Some(parts.remove(0))
-                } else {
-                    None
-                }
-            };
-            let mut run_at_once = 0usize;
-            if let Some((_, taken, order)) = immediate {
-                run_at_once = order.len();
-                host.execute_late(taken, order, crate::queues::for_kind(kind), [0; 2]);
-            }
-            if !parts.is_empty() {
-                static SEEN: AtomicU64 = AtomicU64::new(0);
-                if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
-                    tracing::debug!(
-                        kind,
-                        lists = list_count,
-                        run_at_once,
-                        parts = parts.len(),
-                        waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
-                        "queues: a submission is given to its queue part by part (its lists wait for memory values)"
-                    );
-                }
-                {
-                    let mut held = lock(&queue(this).held);
-                    for (waits, taken, order) in parts {
-                        held.extend(waits.into_iter().map(Held::Value));
-                        held.push(Held::Run(taken, order, [0; 2]));
-                    }
-                }
-                active_pending.keep_stamps();
-                let mut waiting = lock(&WAITING);
-                if !waiting.contains(&q) {
-                    waiting.push(q);
-                }
-            }
-            // What ran may be what another queue waits for, and what was just
-            // given to the queue may be free to run already.
-            release_held(false, Releaser::Queue);
+            run_submit_execute_with(
+                q,
+                kind,
+                list_count,
+                parts,
+                pending,
+                |taken, order, host_queue| {
+                    host.execute_late(taken, order, host_queue, [0; 2]);
+                },
+                || release_held(false, Releaser::Queue),
+            );
         }
         SubmitOp::Signal {
             queue: q,
@@ -1998,15 +2071,87 @@ fn run_submit_op(op: SubmitOp) {
     }
 }
 
+fn run_submit_execute_with(
+    q: usize,
+    kind: u32,
+    list_count: usize,
+    mut parts: crate::list::Parts,
+    mut pending: crate::host::PendingSubmit,
+    run_immediate: impl FnOnce(Vec<crate::list::Detached>, Vec<usize>, usize),
+    run_release: impl FnOnce(),
+) {
+    let this = q as This;
+    let immediate = {
+        let held = lock(&queue(this).held);
+        if held.is_empty() && !parts.is_empty() && parts[0].0.is_empty() {
+            Some(parts.remove(0))
+        } else {
+            None
+        }
+    };
+    let mut run_at_once = 0usize;
+    if let Some((_, taken, order)) = immediate {
+        run_at_once = order.len();
+        let _active = pending.take_one().activate();
+        run_immediate(taken, order, crate::queues::for_kind(kind));
+    }
+    if !parts.is_empty() {
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::debug!(
+                kind,
+                lists = list_count,
+                run_at_once,
+                parts = parts.len(),
+                waits = parts.iter().map(|p| p.0.len()).sum::<usize>(),
+                "queues: a submission is given to its queue part by part (its lists wait for memory values)"
+            );
+        }
+        {
+            let mut held = lock(&queue(this).held);
+            for (waits, taken, order) in parts {
+                held.extend(waits.into_iter().map(Held::Value));
+                let part_pending = pending.take_one_held();
+                held.push(Held::Run(taken, order, [0; 2], part_pending));
+            }
+        }
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&q) {
+            waiting.push(q);
+        }
+    }
+    // Release any leftover tokens from this op (e.g. empty Execute) BEFORE
+    // `release_held` so an unrelated queue's `Held::Run` cannot consume them.
+    drop(pending);
+    // What ran may be what another queue waits for, and what was just
+    // given to the queue may be free to run already.
+    run_release();
+}
+
 #[cfg(test)]
 pub(crate) static DRAIN_SUBMIT_WORKER_CALLS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+type TestDrainHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+static TEST_DRAIN_HOOK: std::sync::Mutex<Option<TestDrainHook>> = std::sync::Mutex::new(None);
 
 /// Waits until every queue operation enqueued on `larp-submit` so far has
 /// finished. Lock-free fast path when caught up, and an immediate no-op when
 /// called re-entrantly from `larp-submit` or from inside [`release_held`].
 pub(crate) fn drain_submit_worker() {
     #[cfg(test)]
-    DRAIN_SUBMIT_WORKER_CALLS.fetch_add(1, Ordering::AcqRel);
+    {
+        DRAIN_SUBMIT_WORKER_CALLS.fetch_add(1, Ordering::AcqRel);
+        let hook = TEST_DRAIN_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     if let Some(Some(worker)) = SUBMIT_WORKER.get() {
         worker.drain();
     }
@@ -2152,9 +2297,10 @@ mod tests {
 
     #[test]
     fn queue_fence_wait_preserves_fifo_signal_order_and_cleans_up_on_release() {
-        // Serialize tests that touch process-wide WAITING/RELEASING globals.
-        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize tests that touch process-wide WAITING/RELEASING/SUBMISSION_STATE globals.
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
         let mut q1: This = std::ptr::null_mut();
@@ -2229,15 +2375,20 @@ mod tests {
     }
 
     #[test]
-    fn async_submit_env_defaults_enabled_and_respects_zero_opt_out() {
-        assert!(parse_async_submit_env(None), "default must enable async submit");
-        assert!(parse_async_submit_env(Some("")), "empty value must enable async submit");
-        assert!(parse_async_submit_env(Some("1")), "1 must enable async submit");
-        assert!(parse_async_submit_env(Some("true")), "true must enable async submit");
+    fn async_submit_env_defaults_disabled_and_requires_opt_in() {
+        assert!(!parse_async_submit_env(None), "default must disable async submit");
+        assert!(!parse_async_submit_env(Some("")), "empty value must disable async submit");
+        assert!(!parse_async_submit_env(Some("   ")), "whitespace value must disable async submit");
         assert!(!parse_async_submit_env(Some("0")), "0 must disable async submit");
         assert!(!parse_async_submit_env(Some(" 0 ")), "whitespace-padded 0 must disable async submit");
         assert!(!parse_async_submit_env(Some("false")), "false must disable async submit");
         assert!(!parse_async_submit_env(Some("OFF")), "OFF must disable async submit");
+        assert!(parse_async_submit_env(Some("1")), "1 must enable async submit");
+        assert!(parse_async_submit_env(Some(" 1 ")), "whitespace-padded 1 must enable async submit");
+        assert!(parse_async_submit_env(Some("true")), "true must enable async submit");
+        assert!(parse_async_submit_env(Some("TRUE")), "TRUE must enable async submit");
+        assert!(parse_async_submit_env(Some("on")), "on must enable async submit");
+        assert!(parse_async_submit_env(Some("ON")), "ON must enable async submit");
     }
 
     #[test]
@@ -2951,27 +3102,86 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let before = DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
-        crate::host::before_sync_execute();
-        let after = DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
-        assert!(
-            after > before,
-            "Host::execute entry must call drain_submit_worker before taking host.submitted"
+        struct ClearDrainHook;
+        impl Drop for ClearDrainHook {
+            fn drop(&mut self) {
+                *TEST_DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let entered_c = entered.clone();
+        let release_c = release_gate.clone();
+        let events_c = events.clone();
+
+        let worker = Arc::new(
+            SubmitWorker::spawn("probe-43-sync-exec", || {}, move |op: u32| {
+                if op == 1 {
+                    entered_c.store(true, Ordering::Release);
+                    while !release_c.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    events_c.lock().unwrap_or_else(|e| e.into_inner()).push("worker_op");
+                }
+            })
+            .expect("worker should spawn"),
         );
 
-        // When already on the submit worker thread (IN_SUBMIT_WORKER), draining must return
-        // immediately without blocking or deadlocking.
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        let entered_c = entered.clone();
-        let release_c = release.clone();
-        let worker = SubmitWorker::spawn("probe-43-sync-exec", || {}, move |_: u32| {
-            entered_c.store(true, Ordering::Release);
-            while !release_c.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        })
-        .expect("worker should spawn");
+        let hook_worker = worker.clone();
+        *TEST_DRAIN_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(move || hook_worker.drain()));
+        let _clear = ClearDrainHook;
+
+        worker.enqueue(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker never started op 1");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Calling the real Host::execute seam from another thread must block until
+        // the queued worker op finishes, preserving strict ordering before submit.
+        let sync_started = Arc::new(AtomicBool::new(false));
+        let sync_finished = Arc::new(AtomicBool::new(false));
+        let sync_started_c = sync_started.clone();
+        let sync_finished_c = sync_finished.clone();
+        let events_sync = events.clone();
+        let caller = std::thread::spawn(move || {
+            sync_started_c.store(true, Ordering::Release);
+            crate::host::execute_sync_with(&[], |_| {
+                events_sync.lock().unwrap_or_else(|e| e.into_inner()).push("host_submit");
+            });
+            sync_finished_c.store(true, Ordering::Release);
+        });
+
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        while !sync_started.load(Ordering::Acquire) {
+            assert!(Instant::now() < start_deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let ran_before_drain = sync_finished.load(Ordering::Acquire);
+
+        release_gate.store(true, Ordering::Release);
+        caller.join().expect("caller thread must finish once worker drains");
+        worker.drain();
+
+        assert!(
+            !ran_before_drain,
+            "Host::execute seam ran submit body without waiting for larp-submit to drain"
+        );
+        assert_eq!(
+            *events.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["worker_op", "host_submit"],
+            "Host::execute seam must drain queued worker ops before running host submit"
+        );
+
+        // When already on the submit worker thread (IN_SUBMIT_WORKER) or inside
+        // release_held (IN_RELEASE_HELD), Host::execute must not deadlock.
+        entered.store(false, Ordering::Release);
+        release_gate.store(false, Ordering::Release);
         worker.enqueue(1);
         let deadline = Instant::now() + Duration::from_secs(2);
         while !entered.load(Ordering::Acquire) {
@@ -2980,17 +3190,426 @@ mod tests {
         }
 
         let t0 = Instant::now();
+        let mut ran_in_worker = false;
         {
             let _in_worker = InSubmitWorkerGuard::enter();
-            crate::host::before_sync_execute();
-            worker.drain();
+            crate::host::execute_sync_with(&[], |_| {
+                ran_in_worker = true;
+            });
         }
-        assert!(
-            t0.elapsed() < Duration::from_millis(10),
-            "before_sync_execute/drain on IN_SUBMIT_WORKER must not block"
-        );
-        release.store(true, Ordering::Release);
+        let mut ran_in_release = false;
+        {
+            let _in_release = InReleaseHeldGuard::enter();
+            crate::host::execute_sync_with(&[], |_| {
+                ran_in_release = true;
+            });
+        }
+        let reentrant_elapsed = t0.elapsed();
+
+        release_gate.store(true, Ordering::Release);
         worker.drain();
+
+        assert!(ran_in_worker && ran_in_release);
+        assert!(
+            reentrant_elapsed < Duration::from_millis(20),
+            "Host::execute seam on IN_SUBMIT_WORKER / IN_RELEASE_HELD must not block ({reentrant_elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn probe_43_worker_panic_drains_queued_signal_and_wakes_fence_waiter() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        struct FenceGuard(This);
+        impl Drop for FenceGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: valid Fence COM object created in this test.
+                    unsafe {
+                        let vtbl = *(self.0 as *const *const *const ());
+                        let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                        let _ = rel(self.0);
+                    }
+                }
+            }
+        }
+
+        struct EventGuard(windows_sys::Win32::Foundation::HANDLE);
+        impl Drop for EventGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: valid Win32 event handle created in this test.
+                    unsafe { CloseHandle(self.0) };
+                }
+            }
+        }
+
+        let mut fence: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+            S_OK
+        );
+        let _fence_guard = FenceGuard(fence);
+
+        // SAFETY: creating an unnamed manual-reset Win32 event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null(), "CreateEventW must succeed");
+        let _event_guard = EventGuard(event);
+
+        // Register the Win32 event on the fence via SetEventOnCompletion (vtable slot 9).
+        // SAFETY: valid Fence COM object and valid Win32 event handle.
+        let hr = unsafe {
+            let vtbl = *(fence as *const *const *const ());
+            let set_ev: extern "system" fn(This, u64, *mut std::ffi::c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(9));
+            set_ev(fence, 1, event)
+        };
+        assert_eq!(hr, S_OK);
+
+        enum MockTitleOp {
+            Gate,
+            PanicExecute(&'static str),
+            SignalFence(usize, u64),
+        }
+
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let entered_c = entered_gate.clone();
+        let release_c = release_gate.clone();
+
+        let worker = SubmitWorker::spawn("probe-43-panic-fence", || {}, move |op: MockTitleOp| match op {
+            MockTitleOp::Gate => {
+                entered_c.store(true, Ordering::Release);
+                while !release_c.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            MockTitleOp::PanicExecute(msg) => panic!("{msg}"),
+            MockTitleOp::SignalFence(f, v) => {
+                let _ = crate::fence::signal(f as This, v);
+            }
+        })
+        .expect("worker should spawn");
+
+        worker.enqueue(MockTitleOp::Gate);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Title submits ExecuteCommandLists (panics), a second panicking op, then Signal(fence, 1),
+        // then blocks on WaitForSingleObject without ever calling drain() or enqueue() again.
+        worker.enqueue(MockTitleOp::PanicExecute("probe_43 primary worker panic"));
+        worker.enqueue(MockTitleOp::PanicExecute("probe_43 secondary drain panic"));
+        worker.enqueue(MockTitleOp::SignalFence(fence as usize, 1));
+        release_gate.store(true, Ordering::Release);
+
+        // SAFETY: waiting on our own valid Win32 event handle with a finite timeout.
+        let wait_rc = unsafe { WaitForSingleObject(event, 1500) };
+        assert_eq!(
+            wait_rc, WAIT_OBJECT_0,
+            "queued SubmitOp::Signal behind a panicking op must drain on the worker and wake WaitForSingleObject without another thread calling drain/enqueue"
+        );
+        assert_eq!(crate::fence::value(fence), 1);
+        assert!(worker.has_panicked(), "worker must still record panicked state");
+    }
+
+    #[test]
+    fn probe_43_empty_execute_must_not_drop_retired_object_for_held_run() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = crate::host::test_advance_idle_submission();
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct QueueGuard(This);
+        impl Drop for QueueGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    let _ = release(self.0);
+                }
+            }
+        }
+        struct FenceGuard(This);
+        impl Drop for FenceGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: valid Fence COM object created in this test.
+                    unsafe {
+                        let vtbl = *(self.0 as *const *const *const ());
+                        let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                        let _ = rel(self.0);
+                    }
+                }
+            }
+        }
+
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q1: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q1), S_OK);
+        let _q1_guard = QueueGuard(q1);
+
+        let mut gate_fence: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut gate_fence),
+            S_OK
+        );
+        let _fence_guard = FenceGuard(gate_fence);
+
+        // Queue q1 waits on gate_fence >= 1 so Op 1 becomes a Held::Run in q1.held.
+        execute_wait_now(q1, gate_fence, 1);
+
+        let pending1 = crate::host::PendingSubmit::reserve(1);
+        let dropped1 = Arc::new(AtomicBool::new(false));
+        crate::host::retire(DropFlag(dropped1.clone()));
+
+        run_submit_execute_with(
+            q1 as usize,
+            0,
+            1,
+            vec![(Vec::new(), Vec::new(), vec![0])],
+            pending1,
+            |_, _, _| panic!("op 1 must be held while q1 waits on gate_fence"),
+            || {
+                release_held_with(false, Releaser::Queue, |_, _, _, _| {
+                    panic!("held op 1 must not run while gate_fence is 0");
+                })
+            },
+        );
+        assert!(
+            !dropped1.load(Ordering::Acquire),
+            "retired object must remain alive after op 1 moves into q1.held"
+        );
+
+        // An empty SubmitOp::Execute runs while op 1's Held::Run is still waiting in q1.held.
+        let pending_empty = crate::host::PendingSubmit::reserve(1);
+        run_submit_execute_with(
+            q1 as usize,
+            0,
+            0,
+            Vec::new(),
+            pending_empty,
+            |_, _, _| {},
+            || {
+                release_held_with(false, Releaser::Queue, |_, _, _, _| {
+                    panic!("held op 1 must still wait on gate_fence");
+                })
+            },
+        );
+        assert!(
+            !dropped1.load(Ordering::Acquire),
+            "empty SubmitOp::Execute must not clamp/drop retired objects while an earlier Held::Run still waits in queue.held"
+        );
+
+        // Also verify an immediate SubmitOp::Execute whose order is empty (mirroring
+        // Host::execute_late returning early on order.is_empty()) does not wipe stamps
+        // for q1's waiting Held::Run either.
+        let mut q_empty: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q_empty), S_OK);
+        let _q_empty_guard = QueueGuard(q_empty);
+        let pending_empty_order = crate::host::PendingSubmit::reserve(1);
+        run_submit_execute_with(
+            q_empty as usize,
+            0,
+            0,
+            vec![(Vec::new(), Vec::new(), Vec::new())],
+            pending_empty_order,
+            |_taken, order, _q| {
+                // Mirrors Host::execute_late returning early when order.is_empty().
+                assert!(order.is_empty());
+            },
+            || {
+                release_held_with(false, Releaser::Queue, |_, _, _, _| {
+                    panic!("held op 1 must still wait on gate_fence");
+                })
+            },
+        );
+        assert!(
+            !dropped1.load(Ordering::Acquire),
+            "empty-order immediate Execute must not drop retired objects while an earlier Held::Run still waits"
+        );
+
+        // An object retired AFTER op 1 is in q1.held must also survive an overtaking
+        // submission finishing on another queue while op 1 is still blocked.
+        let dropped2 = Arc::new(AtomicBool::new(false));
+        crate::host::retire(DropFlag(dropped2.clone()));
+        let overtake = crate::host::test_start_submission();
+        assert_eq!(overtake, base + 1);
+        crate::host::test_finish_submission(overtake);
+        assert!(
+            !dropped1.load(Ordering::Acquire) && !dropped2.load(Ordering::Acquire),
+            "overtaking submission finishing must not drop objects still needed by Held::Run"
+        );
+
+        // Now unblock gate_fence so op 1 runs, then finish op 1's submission.
+        crate::fence::set(gate_fence, 1);
+        let mut ran_sub = 0u64;
+        release_held_with(false, Releaser::Fence, |_, _, _, _| {
+            ran_sub = crate::host::test_start_submission();
+        });
+        assert_eq!(ran_sub, overtake + 1);
+        assert!(
+            !dropped1.load(Ordering::Acquire) && !dropped2.load(Ordering::Acquire),
+            "objects must stay alive until Held::Run submission {ran_sub} finishes"
+        );
+        crate::host::test_finish_submission(ran_sub);
+        assert!(
+            dropped1.load(Ordering::Acquire) && dropped2.load(Ordering::Acquire),
+            "objects must drop cleanly once Held::Run submission {ran_sub} finishes"
+        );
+
+        // Releasing a queue that still holds an unrun Held::Run must release its
+        // PendingSubmit cleanly without leaking PENDING or stranding retired objects.
+        let mut q_drop: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q_drop), S_OK);
+        execute_wait_now(q_drop, gate_fence, 99);
+        run_submit_execute_with(
+            q_drop as usize,
+            0,
+            1,
+            vec![(Vec::new(), Vec::new(), vec![0])],
+            crate::host::PendingSubmit::reserve(1),
+            |_, _, _| panic!("q_drop must hold while gate_fence < 99"),
+            || {},
+        );
+        let dropped_on_q_release = Arc::new(AtomicBool::new(false));
+        crate::host::retire(DropFlag(dropped_on_q_release.clone()));
+        assert!(!dropped_on_q_release.load(Ordering::Acquire));
+        assert_eq!(release(q_drop), 0);
+        assert!(
+            dropped_on_q_release.load(Ordering::Acquire),
+            "releasing a queue with an unrun Held::Run must cancel its PendingSubmit and bury retired objects"
+        );
+        assert_eq!(
+            crate::host::queued_or_started(),
+            crate::host::started(),
+            "no PENDING tokens may remain after all Held::Run entries are finished or released"
+        );
+    }
+
+    #[test]
+    fn probe_43_release_held_must_not_steal_active_pending_token_from_other_queue() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = crate::host::test_advance_idle_submission();
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct QueueGuard(This);
+        impl Drop for QueueGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    let _ = release(self.0);
+                }
+            }
+        }
+        struct FenceGuard(This);
+        impl Drop for FenceGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: valid Fence COM object created in this test.
+                    unsafe {
+                        let vtbl = *(self.0 as *const *const *const ());
+                        let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+                        let _ = rel(self.0);
+                    }
+                }
+            }
+        }
+
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q1: This = std::ptr::null_mut();
+        let mut q2: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q1), S_OK);
+        let _q1_guard = QueueGuard(q1);
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q2), S_OK);
+        let _q2_guard = QueueGuard(q2);
+
+        let mut f1: This = std::ptr::null_mut();
+        let mut f2: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f1),
+            S_OK
+        );
+        let _f1_guard = FenceGuard(f1);
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut f2),
+            S_OK
+        );
+        let _f2_guard = FenceGuard(f2);
+
+        // Place an unrelated Held::Run on q2 waiting on f2 >= 1, and make q1 wait on
+        // f1 >= 1 (stays 0) before advancing f2 to 1 so q2's Held::Run fires inside
+        // q1's release_held() rather than during execute_wait_now(q1, ...).
+        execute_wait_now(q2, f2, 1);
+        run_submit_execute_with(
+            q2 as usize,
+            0,
+            1,
+            vec![(Vec::new(), Vec::new(), vec![0])],
+            crate::host::PendingSubmit::reserve(1),
+            |_, _, _| panic!("q2 must hold while f2 == 0"),
+            || {},
+        );
+
+        // q1 waits on f1 >= 1 (stays 0) so q1's op must stay held while q2 runs in release_held.
+        execute_wait_now(q1, f1, 1);
+        crate::fence::set(f2, 1);
+        let pending_q1 = crate::host::PendingSubmit::reserve(1);
+        let dropped_q1 = Arc::new(AtomicBool::new(false));
+        crate::host::retire(DropFlag(dropped_q1.clone()));
+
+        let mut q2_sub = 0u64;
+        run_submit_execute_with(
+            q1 as usize,
+            0,
+            1,
+            vec![(Vec::new(), Vec::new(), vec![0])],
+            pending_q1,
+            |_, _, _| panic!("q1 must hold while f1 == 0"),
+            || {
+                release_held_with(false, Releaser::Queue, |_, _, _, _| {
+                    q2_sub = crate::host::test_start_submission();
+                })
+            },
+        );
+        assert_eq!(q2_sub, base + 1, "q2's ready Held::Run should run during release_held");
+
+        // Finishing q2's submission MUST NOT bury q1's retired object because q1's Held::Run has not started yet.
+        crate::host::test_finish_submission(q2_sub);
+        assert!(
+            !dropped_q1.load(Ordering::Acquire),
+            "unrelated queue's Held::Run inside release_held stole q1's pending token and buried q1's retired object early"
+        );
+
+        // Now unblock f1 so q1's Held::Run starts and finishes.
+        crate::fence::set(f1, 1);
+        let mut q1_sub = 0u64;
+        release_held_with(false, Releaser::Fence, |_, _, _, _| {
+            q1_sub = crate::host::test_start_submission();
+        });
+        assert_eq!(q1_sub, q2_sub + 1);
+        assert!(
+            !dropped_q1.load(Ordering::Acquire),
+            "q1's retired object must wait until q1's submission {q1_sub} finishes"
+        );
+        crate::host::test_finish_submission(q1_sub);
+        assert!(
+            dropped_q1.load(Ordering::Acquire),
+            "q1's retired object must drop once q1's submission {q1_sub} finishes"
+        );
     }
 
     #[test]
