@@ -4242,7 +4242,9 @@ impl<'a> Lower<'a> {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
-            let val = if self.section_out.contains(&w) {
+            let val = if self.x.st.masks.contains_key(&w) || self.x.st.highs.contains_key(&w) {
+                Val::Missing(LANE_MASK)
+            } else if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
                 match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(w, sh, own)) {
@@ -4728,6 +4730,11 @@ impl<'a> Lower<'a> {
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
+                    _ if self.x.st.masks.contains_key(&phi.value)
+                        || self.x.st.highs.contains_key(&phi.value) =>
+                    {
+                        Val::Missing(LANE_MASK)
+                    }
                     _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
                     Reg::Scc => {
                         let v = self.s.m.phi(self.cur, self.s.t.i1);
@@ -22291,6 +22298,550 @@ mod wave64_barrier_gating_tests {
                 panicked,
                 "record_mask_dword_read hook must panic when mask_dword is called for an uncollected key"
             );
+        });
+    }
+
+    fn push_s_cselect_b64(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
+        let w0 = (0x2_u32 << 30) | (0x00B << 23) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_cmov_b64(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x006 << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_cmov_b32(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x005 << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_cmp_ne_u32_vop3(code: &mut Vec<u8>, sdst: u8, src0: u32, src1: u32) {
+        // VOP3 v_cmp_ne_u32 (op 0x0C5).
+        let w0 = (0x35_u32 << 26) | (0x0C5_u32 << 16) | u32::from(sdst);
+        let w1 = (src0 & 0x1FF) | ((src1 & 0x1FF) << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    /// Uniform diamond writing tracked mask `s[20:21]` (or `s20` on wave32) in both arms;
+    /// join block uses it as BOTH a tracked mask (`v_cndmask_b32`) and integer data
+    /// (`v_mov_b32 v10, data_sgpr`).
+    fn build_tracked_mask_phi_diamond(wave64: bool, threads: [u32; 3], data_sgpr: u8) -> NativeProgram {
+        build_cs_wave(wave64, threads, 0, |code| {
+            push_s_cmp_eq_u32(code, 0, 128); // uniform branch on user SGPR s0 == 0
+            let to_arm2 = code.len();
+            code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 arm2
+            // arm 1: s[20:21] = (v0 == 0)
+            push_v_cmp_eq_u32_vop3(code, 20, 128, 256);
+            let to_join = code.len();
+            code.extend_from_slice(&0u32.to_le_bytes()); // s_branch join
+            let arm2 = code.len();
+            patch_s_cbranch(code, to_arm2, 0x004, arm2);
+            // arm 2: s[20:21] = (v0 != 1)
+            push_v_cmp_ne_u32_vop3(code, 20, 129, 256);
+            let join = code.len();
+            patch_s_cbranch(code, to_join, 0x002, join);
+            // join: use s[20:21] as tracked mask AND read data_sgpr (s20 or s21) as data.
+            push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+            push_v_mov_src(code, 10, u32::from(data_sgpr));
+            push_v_add_nc_u32(code, 10, 256 + 10, 2);
+            push_image_store_2d(code, 10, 0, 12);
+        })
+    }
+
+    #[test]
+    fn tracked_mask_phi_wave64_on_32_low_dword() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_tracked_mask_phi_diamond(true, [64, 1, 1], 20);
+            let run = lower_once(&native);
+            let join_b = block_of_inst(&run.p, "v_cndmask_b32");
+            let phi_lo = run.p.blocks[join_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("s20 phi at join")
+                .value;
+            assert!(
+                run.st.masks.contains_key(&phi_lo),
+                "setup: s20 phi must be a tracked mask"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("wave64-on-32 low-dword tracked-mask phi must lower Ok: {e}"));
+            assert!(
+                run.needs.is_empty(),
+                "must not pollute NEEDS with arm blocks; got {:?}",
+                run.needs
+            );
+            assert_eq!(l.plan.mode(SiteKey::Ballot(phi_lo)), SiteMode::HalvesExchange);
+            assert_eq!(l.emitted_sites, vec![SiteKey::Ballot(phi_lo)]);
+            assert_eq!(l.mask_dword_reads, vec![phi_lo]);
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn tracked_mask_phi_wave64_on_32_high_dword() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_tracked_mask_phi_diamond(true, [64, 1, 1], 21);
+            let run = lower_once(&native);
+            let join_b = block_of_inst(&run.p, "v_cndmask_b32");
+            let phi_lo = run.p.blocks[join_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("s20 phi at join")
+                .value;
+            let phi_hi = run.p.blocks[join_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(21))
+                .expect("s21 phi at join")
+                .value;
+            assert_eq!(run.st.highs.get(&phi_hi).copied(), Some(phi_lo));
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("wave64-on-32 high-dword tracked-mask phi must lower Ok: {e}"));
+            assert!(
+                run.needs.is_empty(),
+                "must not pollute NEEDS with arm blocks; got {:?}",
+                run.needs
+            );
+            assert_eq!(l.plan.mode(SiteKey::Ballot(phi_lo)), SiteMode::HalvesExchange);
+            assert_eq!(l.emitted_sites, vec![SiteKey::Ballot(phi_lo)]);
+            assert_eq!(l.mask_dword_reads, vec![phi_lo]);
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn tracked_mask_phi_native_wave32() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_tracked_mask_phi_diamond(false, [32, 1, 1], 20);
+            let run = lower_once(&native);
+            let join_b = block_of_inst(&run.p, "v_cndmask_b32");
+            let phi_lo = run.p.blocks[join_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("s20 phi at join")
+                .value;
+            assert!(run.st.masks.contains_key(&phi_lo));
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("native wave32 tracked-mask phi must lower Ok: {e}"));
+            assert!(run.needs.is_empty());
+            assert_eq!(l.plan.mode(SiteKey::Ballot(phi_lo)), SiteMode::OneHostWave);
+            assert!(l.emitted_sites.is_empty());
+            assert_eq!(l.mask_dword_reads, vec![phi_lo]);
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn tracked_mask_phi_non_active_arm_mask() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) Native wave32: divergent arm 1 writes !vcc (`!st.active` in a `!once_wave` block),
+            // joins with arm 2 at a `once_wave` join block read as both mask and integer data.
+            let native_w32 = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1); // divergent vcc
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccz arm2
+                // arm 1 (!once_wave): narrow EXEC so s_not_b32 produces !st.active mask
+                push_s_and_saveexec_b32(code, 24, 106);
+                push_s_not_b32(code, 20, 106); // s20 = !vcc (!st.active)
+                push_s_mov_src(code, crate::ir::EXEC, 24);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x006, arm2);
+                push_v_cmp_eq_u32_vop3(code, 20, 128, 256);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 10, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_w32 = lower_once(&native_w32);
+            let join_b = block_of_inst(&run_w32.p, "v_cndmask_b32");
+            let phi_w32 = run_w32.p.blocks[join_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("s20 phi at join")
+                .value;
+            let not_b = block_of_inst(&run_w32.p, "s_not_b32");
+            let arm1_w32 = run_w32.p.blocks[not_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_not_b32")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s_not_b32 write");
+            assert!(
+                run_w32.st.masks.contains_key(&arm1_w32) && !run_w32.st.active.contains(&arm1_w32),
+                "setup: wave32 arm1 mask must be tracked and !st.active"
+            );
+            let l_w32 = run_w32
+                .result
+                .unwrap_or_else(|e| panic!("wave32 !st.active arm mask phi must lower Ok: {e}"));
+            assert!(run_w32.needs.is_empty());
+            assert_eq!(l_w32.plan.mode(SiteKey::Ballot(phi_w32)), SiteMode::OneHostWave);
+            assert_eq!(l_w32.mask_dword_reads, vec![phi_w32]);
+            validate_dxil(&l_w32.dxil);
+
+            // (b) Wave64-on-32: divergent arm 1 writes !vcc (`!st.active`), join block is once_barrier.
+            let native_w64 = build_cs_wave(true, [64, 1, 1], 0, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_and_saveexec_b64(code, 24, 106);
+                push_s_not_b64(code, 20, 106); // s[20:21] = !vcc (!st.active)
+                push_s_mov_b64(code, crate::ir::EXEC, 24);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x006, arm2);
+                push_v_cmp_eq_u32_vop3(code, 20, 128, 256);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 10, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_w64 = lower_once(&native_w64);
+            let join_b64 = block_of_inst(&run_w64.p, "v_cndmask_b32");
+            let phi_w64 = run_w64.p.blocks[join_b64]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("s20 phi at join")
+                .value;
+            let not_b64 = block_of_inst(&run_w64.p, "s_not_b64");
+            let arm1_w64 = run_w64.p.blocks[not_b64]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_not_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s_not_b64 write");
+            assert!(
+                run_w64.st.masks.contains_key(&arm1_w64) && !run_w64.st.active.contains(&arm1_w64),
+                "setup: wave64 arm1 mask must be tracked and !st.active"
+            );
+            let l_w64 = run_w64
+                .result
+                .unwrap_or_else(|e| panic!("wave64 !st.active arm mask phi must lower Ok: {e}"));
+            assert!(run_w64.needs.is_empty());
+            assert_eq!(l_w64.plan.mode(SiteKey::Ballot(phi_w64)), SiteMode::HalvesExchange);
+            assert_eq!(l_w64.emitted_sites, vec![SiteKey::Ballot(phi_w64)]);
+            assert_eq!(l_w64.mask_dword_reads, vec![phi_w64]);
+            validate_dxil(&l_w64.dxil);
+        });
+    }
+
+    #[test]
+    fn tracked_mask_phis_of_phis() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) Phis of phis: nested diamonds (phi1 -> phi2), phi2 read as both mask and data.
+            let nested = build_cs_wave(true, [64, 1, 1], 0, |code| {
+                push_s_cmp_eq_u32(code, 0, 128);
+                let to_outer2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                // outer arm 1: inner diamond writing s[20:21]
+                push_s_cmp_eq_u32(code, 0, 129);
+                let to_inner2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_cmp_eq_u32_vop3(code, 20, 128, 256);
+                let to_inner_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let inner2 = code.len();
+                patch_s_cbranch(code, to_inner2, 0x004, inner2);
+                push_v_cmp_ne_u32_vop3(code, 20, 129, 256);
+                let inner_join = code.len();
+                patch_s_cbranch(code, to_inner_join, 0x002, inner_join);
+                // phi1 is here; jump to outer join
+                let to_outer_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let outer2 = code.len();
+                patch_s_cbranch(code, to_outer2, 0x004, outer2);
+                push_v_cmp_eq_u32_vop3(code, 20, 130, 256);
+                let outer_join = code.len();
+                patch_s_cbranch(code, to_outer_join, 0x002, outer_join);
+                // phi2 = phi(phi1, m3) used as both mask and data
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 10, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_nested = lower_once(&nested);
+            let join2 = block_of_inst(&run_nested.p, "v_cndmask_b32");
+            let phi2 = run_nested.p.blocks[join2]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("phi2")
+                .value;
+            let l_nested = run_nested
+                .result
+                .unwrap_or_else(|e| panic!("phis of phis must lower Ok: {e}"));
+            assert!(run_nested.needs.is_empty());
+            assert_eq!(l_nested.plan.mode(SiteKey::Ballot(phi2)), SiteMode::HalvesExchange);
+            assert_eq!(l_nested.emitted_sites, vec![SiteKey::Ballot(phi2)]);
+            assert_eq!(l_nested.mask_dword_reads, vec![phi2]);
+            validate_dxil(&l_nested.dxil);
+
+            // (b) Non-mask phi whose incoming arg is a tracked-mask phi (`phi_data = phi(phi_mask, 42)`).
+            let mixed = build_cs_wave(true, [64, 1, 1], 0, |code| {
+                push_s_cmp_eq_u32(code, 0, 128);
+                let to_plain = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                // arm A: inner diamond produces tracked-mask phi in s[20:21], used as mask here
+                push_s_cmp_eq_u32(code, 0, 129);
+                let to_a2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_cmp_eq_u32_vop3(code, 20, 128, 256);
+                let to_aj = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let a2 = code.len();
+                patch_s_cbranch(code, to_a2, 0x004, a2);
+                push_v_cmp_ne_u32_vop3(code, 20, 129, 256);
+                let aj = code.len();
+                patch_s_cbranch(code, to_aj, 0x002, aj);
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20); // makes s[20:21] at aj a tracked-mask phi
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let plain = code.len();
+                patch_s_cbranch(code, to_plain, 0x004, plain);
+                push_s_mov_lit(code, 20, 42);
+                push_v_mov_src(code, 2, 128);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                // join: s20 is NOT used as a mask -> non-mask phi joining phi_mask with literal 42
+                push_v_mov_src(code, 10, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_mixed = lower_once(&mixed);
+            let aj_b = block_of_inst(&run_mixed.p, "v_cndmask_b32");
+            let phi_mask = run_mixed.p.blocks[aj_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("phi_mask")
+                .value;
+            let l_mixed = run_mixed
+                .result
+                .unwrap_or_else(|e| panic!("non-mask phi of tracked-mask phi must lower Ok: {e}"));
+            assert!(run_mixed.needs.is_empty());
+            assert_eq!(l_mixed.plan.mode(SiteKey::Ballot(phi_mask)), SiteMode::HalvesExchange);
+            assert_eq!(l_mixed.emitted_sites, vec![SiteKey::Ballot(phi_mask)]);
+            assert_eq!(l_mixed.mask_dword_reads, vec![phi_mask]);
+            validate_dxil(&l_mixed.dxil);
+        });
+    }
+
+    #[test]
+    fn tracked_mask_loop_carried_phi() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Loop-carried tracked-mask phi (uniform loop), read as both mask and data inside loop and after exit.
+            let loop_prog = build_cs_wave(true, [64, 1, 1], 0, |code| {
+                push_s_mov_lit(code, 6, 0); // i = 0
+                push_v_cmp_eq_u32_vop3(code, 20, 128, 256); // init tracked mask s[20:21]
+                push_v_mov_src(code, 10, 128);
+                let header = code.len();
+                // use loop-carried s[20:21] as both tracked mask and integer data
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 3, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_v_add_nc_u32(code, 10, 256 + 10, 3);
+                // update s[20:21] from itself & vcc
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, 20, 106);
+                push_s_add_u32(code, 6, 6, 129); // i += 1
+                push_s_cmp_lt_u32(code, 6, 132); // i < 4
+                push_s_cbranch(code, 0x005, header); // s_cbranch_scc1 header
+                // also read s21 after loop exit
+                push_v_mov_src(code, 4, 21);
+                push_v_add_nc_u32(code, 10, 256 + 10, 4);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_loop = lower_once(&loop_prog);
+            let hdr_b = block_of_inst(&run_loop.p, "v_cndmask_b32");
+            let phi_loop = run_loop.p.blocks[hdr_b]
+                .phis
+                .iter()
+                .find(|phi| phi.reg == Reg::S(20))
+                .expect("loop phi s20")
+                .value;
+            let and_val = run_loop.p.blocks[hdr_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s_and_b64 write");
+            let l_loop = run_loop
+                .result
+                .unwrap_or_else(|e| panic!("loop-carried tracked-mask phi must lower Ok: {e}"));
+            assert!(run_loop.needs.is_empty());
+            assert_eq!(l_loop.plan.mode(SiteKey::Ballot(phi_loop)), SiteMode::HalvesExchange);
+            assert_eq!(l_loop.plan.mode(SiteKey::Ballot(and_val)), SiteMode::HalvesExchange);
+            assert!(l_loop.mask_dword_reads.contains(&phi_loop));
+            assert!(l_loop.mask_dword_reads.contains(&and_val));
+            validate_dxil(&l_loop.dxil);
+        });
+    }
+
+    #[test]
+    fn tracked_mask_cselect_and_cmov_merges() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) s_cselect_b64 (wave64-on-32) and s_cselect_b32 (wave32) merging two tracked masks.
+            let csel64 = build_cs_wave(true, [64, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256);
+                push_v_cmp_ne_u32_vop3(code, 26, 129, 256);
+                push_s_cmp_eq_u32(code, 0, 128);
+                push_s_cselect_b64(code, 20, 24, 26);
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 10, 21);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_csel64 = lower_once(&csel64);
+            let csel_b = block_of_inst(&run_csel64.p, "s_cselect_b64");
+            let csel_lo = run_csel64.p.blocks[csel_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_cselect_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s_cselect_b64 write");
+            let l_csel64 = run_csel64
+                .result
+                .unwrap_or_else(|e| panic!("s_cselect_b64 merge must lower Ok: {e}"));
+            assert!(run_csel64.needs.is_empty());
+            assert_eq!(l_csel64.plan.mode(SiteKey::Ballot(csel_lo)), SiteMode::HalvesExchange);
+            assert_eq!(l_csel64.emitted_sites, vec![SiteKey::Ballot(csel_lo)]);
+            assert_eq!(l_csel64.mask_dword_reads, vec![csel_lo]);
+            validate_dxil(&l_csel64.dxil);
+
+            let csel32 = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256);
+                push_v_cmp_ne_u32_vop3(code, 26, 129, 256);
+                push_s_cmp_eq_u32(code, 0, 128);
+                push_s_cselect_b32(code, 20, 24, 26);
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 10, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_csel32 = lower_once(&csel32);
+            let csel32_b = block_of_inst(&run_csel32.p, "s_cselect_b32");
+            let csel32_lo = run_csel32.p.blocks[csel32_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_cselect_b32")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s_cselect_b32 write");
+            let l_csel32 = run_csel32
+                .result
+                .unwrap_or_else(|e| panic!("s_cselect_b32 merge must lower Ok: {e}"));
+            assert!(run_csel32.needs.is_empty());
+            assert_eq!(l_csel32.plan.mode(SiteKey::Ballot(csel32_lo)), SiteMode::OneHostWave);
+            assert_eq!(l_csel32.mask_dword_reads, vec![csel32_lo]);
+            validate_dxil(&l_csel32.dxil);
+
+            // (b) s_cmov_b64 / s_cmov_b32 with a tracked mask: neither tracked nor lowered as data
+            // (must refuse cleanly with "s_cmov_b64"/"s_cmov_b32", never panic on uncollected mask_dword).
+            let cmov64 = build_cs_wave(true, [64, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256);
+                push_v_cmp_ne_u32_vop3(code, 20, 129, 256);
+                push_s_cmp_eq_u32(code, 0, 128);
+                push_s_cmov_b64(code, 20, 24);
+                push_v_mov_src(code, 10, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_cmov64 = lower_once(&cmov64);
+            assert!(
+                matches!(run_cmov64.result, Err(ShaderError::Unsupported { what: "s_cmov_b64", .. })),
+                "s_cmov_b64 must refuse cleanly without uncollected mask_dword; got {:?}",
+                run_cmov64.result.as_ref().map(|l| l.wave_size)
+            );
+            let cmov32 = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256);
+                push_v_cmp_ne_u32_vop3(code, 20, 129, 256);
+                push_s_cmp_eq_u32(code, 0, 128);
+                push_s_cmov_b32(code, 20, 24);
+                push_v_mov_src(code, 10, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_cmov32 = lower_once(&cmov32);
+            assert!(
+                matches!(run_cmov32.result, Err(ShaderError::Unsupported { what: "s_cmov_b32", .. })),
+                "s_cmov_b32 must refuse cleanly without uncollected mask_dword; got {:?}",
+                run_cmov32.result.as_ref().map(|l| l.wave_size)
+            );
+        });
+    }
+
+    #[test]
+    fn tracked_mask_wave32_section_mov() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Whole-wave section `s_mov_b32` copying a tracked mask on wave32:
+            // `section_inst` must not materialize a tracked mask via `Shape::Value(src)` calling
+            // `mask_dword(src)` uncollected.
+            let sec_mov = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256); // s24 tracked mask
+                push_s_or_saveexec_b32(code, 26, 193); // whole-wave section start (s26 = saved exec, exec = -1)
+                push_s_mov_src(code, 20, 24); // s20 = s24 (tracked mask copy inside section)
+                push_s_mov_src(code, crate::ir::EXEC, 26); // section end
+                push_v_cndmask_b32_vop3(code, 2, 128, 129, 20);
+                push_v_mov_src(code, 10, 20);
+                push_v_add_nc_u32(code, 10, 256 + 10, 2);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run_sec = lower_once(&sec_mov);
+            let sec_b = block_of_inst(&run_sec.p, "s_or_saveexec_b32");
+            let sec_s20 = run_sec.p.blocks[sec_b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_mov_b32" && i.write(Reg::S(20)).is_some())
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20 write in section");
+            assert!(
+                run_sec.st.masks.contains_key(&sec_s20),
+                "setup: s20 written inside wave32 section must be a tracked mask"
+            );
+            let l_sec = run_sec
+                .result
+                .unwrap_or_else(|e| panic!("wave32 section tracked-mask s_mov_b32 must lower Ok: {e}"));
+            assert!(run_sec.needs.is_empty());
+            assert_eq!(l_sec.plan.mode(SiteKey::Ballot(sec_s20)), SiteMode::OneHostWave);
+            assert_eq!(l_sec.mask_dword_reads, vec![sec_s20]);
+            validate_dxil(&l_sec.dxil);
         });
     }
 }
