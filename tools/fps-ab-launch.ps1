@@ -8,7 +8,8 @@
     every inherited LARP_* variable except an explicit runtime asset-path preserve
     list (LARP_MNK_BINDINGS, LARP_STREAMLINE_DIR, LARP_DLSS_PATH, LARP_FSR_PATH),
     then sets ONLY LARP_FRAME_TIMELINE=1 plus optional -Resolution/-FrameRate and
-    the single named A/B variant toggle. When -Variant custom is selected, all
+    the single named A/B variant toggle (the fg-off-async-on / fg-on-async-off
+    pair sets two keys each). When -Variant custom is selected, all
     keys passed via -CustomEnv are applied without single-variable enforcement.
     On exit, every LARP_* variable added during the run is removed with
     Remove-Item and all snapshotted caller variables are restored cleanly.
@@ -45,6 +46,9 @@ param(
         'subrender-5',
         'cores-shared',
         'lockfree-views',
+        'feed-stripes',
+        'fg-off-async-on',
+        'fg-on-async-off',
         'custom'
     )]
     [string]$Variant = 'baseline',
@@ -177,6 +181,20 @@ switch ($Variant) {
     }
     'lockfree-views' {
         $effectiveEnv['LARP_LOCKFREE_VIEWS'] = '1'
+    }
+    'feed-stripes' {
+        $effectiveEnv['LARP_FEED_STRIPES'] = '1'
+    }
+    # A pair: frame generation against async submit. Each side sets both keys,
+    # so the two runs differ only in which one is on. Frame generation needs
+    # DLSS or FSR upscaling from the caller's settings; 2x is the lowest step.
+    'fg-off-async-on' {
+        $effectiveEnv['LARP_FRAME_GENERATION'] = 'off'
+        $effectiveEnv['LARP_ASYNC_SUBMIT'] = '1'
+    }
+    'fg-on-async-off' {
+        $effectiveEnv['LARP_FRAME_GENERATION'] = '2x'
+        $effectiveEnv['LARP_ASYNC_SUBMIT'] = '0'
     }
     'custom' {
         if ($null -ne $CustomEnv) {
