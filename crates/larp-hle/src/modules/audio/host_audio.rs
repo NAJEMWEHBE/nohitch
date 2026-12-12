@@ -849,14 +849,16 @@ pub(super) fn ensure_started() {
             return;
         }
         let env = read_env_config();
-        let initial_stat = ini_path
-            .as_deref()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| (m.len(), m.modified().ok()));
-        let initial_ini = ini_path
-            .as_deref()
-            .and_then(read_audio_ini_bounded)
-            .unwrap_or_default();
+        let (initial_ini, initial_stat) = match ini_path.as_deref() {
+            Some(path) => {
+                let stat = fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+                match read_audio_ini_bounded(path) {
+                    Some(parsed) => (parsed, stat),
+                    None => (AudioIni::default(), None),
+                }
+            }
+            None => (AudioIni::default(), None),
+        };
         // Apply initial `audio.ini` ReverbDsp synchronously before DSP commands run.
         if let Some(reverb) = initial_ini.reverb_dsp {
             dsp::set_reverb(reverb);
@@ -951,11 +953,11 @@ fn run_control_thread(
             match fs::metadata(path) {
                 Ok(meta) => {
                     let stat = Some((meta.len(), meta.modified().ok()));
-                    if stat != last_ini_stat {
+                    if stat != last_ini_stat
+                        && let Some(parsed) = read_audio_ini_bounded(path)
+                    {
                         last_ini_stat = stat;
-                        if let Some(parsed) = read_audio_ini_bounded(path) {
-                            controller.update_ini(parsed, &mut backend);
-                        }
+                        controller.update_ini(parsed, &mut backend);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

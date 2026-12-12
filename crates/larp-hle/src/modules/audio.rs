@@ -1043,11 +1043,13 @@ fn step_with_mode(
         {
             return false;
         }
+        let before = voice.pcm.len();
         let progressed = decode(context, voice);
         let has_more_pcm = !voice.pcm.is_empty()
             || (voice.overlap.is_none() && voice.decoder.is_some() && !voice.ended);
         slot.pcm_buffered.store(has_more_pcm, Ordering::Release);
         return progressed
+            && voice.pcm.len() > before
             && !voice.ended
             && voice.pcm.len() < DECODE_AHEAD_SAMPLES
             && context.field(0, 20, 2) != 0;
@@ -2397,5 +2399,97 @@ mod tests {
             .collect();
         assert_eq!(second_block_samples, expected[512..1024]);
         ctx_ll.xma.disable(0);
+    }
+
+    /// A full-ring context in `low_latency` mode whose infinite loop (`loops = 255`)
+    /// starts and ends in the same frame with start skip >= kept subframes yields
+    /// zero PCM samples per pass; `pump_with_mode` must terminate promptly instead
+    /// of spinning forever.
+    #[test]
+    fn low_latency_full_ring_zero_sample_loop_terminates_without_spinning() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let packets = xma::synth::packets(1, 73);
+            let input = Memory::new(xma::PACKET_BYTES, 2048);
+            input.write(0, &packets);
+            let ring = Memory::new(4 * BLOCK_BYTES, 256);
+            let overlap = Memory::new(256, 16);
+            let mut contexts = Contexts::new(1);
+
+            // Case 1: initial start_skip >= kept subframes -> 0 samples on first pass.
+            // Full ring (`writable = 0`, bit 31 of word 1 clear), infinite loop
+            // (`loops = 255`) starting and ending on frame 0 (bit 32), keeping 1
+            // subframe (`loop_subframe_end = 0`) while skipping 2 subframes
+            // (`start_skip = 2`, `loop_subframe_skip = 2`).
+            {
+                let w = &mut contexts.words[0..16];
+                w.fill(0);
+                w[0] = 1 | (255 << 12) | (1 << 20) | (4 << 22);
+                w[1] = (2 << 17) | (2 << 24) | (3 << 27);
+                w[3] = 32;
+                w[4] = 32;
+                w[5] = input.apu;
+                w[7] = ring.apu;
+                w[8] = overlap.apu;
+            }
+            contexts.xma.enable(0);
+
+            let active_zero = contexts
+                .xma
+                .pump_with_mode(&mut Vec::new(), host_audio::AudioMode::LowLatency);
+            let (frames_zero, pcm_len_zero) = {
+                let voice = lock(&contexts.xma.slots[0].voice);
+                let voice = voice.as_ref().expect("enabled");
+                (voice.trace.frames, voice.pcm.len())
+            };
+            let buffered_zero = contexts.xma.slots[0].pcm_buffered.load(Ordering::Acquire);
+            contexts.xma.disable(0);
+
+            // Case 2: first pass yields 1 subframe (128 samples) with `start_skip = 0`,
+            // then the loop back sets `loop_subframe_skip = 2` (>= 1 kept subframe) so
+            // the second pass yields 0 samples and stops while keeping `pcm_buffered` true.
+            {
+                let w = &mut contexts.words[0..16];
+                w.fill(0);
+                w[0] = 1 | (255 << 12) | (1 << 20) | (4 << 22);
+                w[1] = (2 << 17) | (3 << 27);
+                w[3] = 32;
+                w[4] = 32;
+                w[5] = input.apu;
+                w[7] = ring.apu;
+                w[8] = overlap.apu;
+            }
+            contexts.xma.enable(0);
+
+            let active_partial = contexts
+                .xma
+                .pump_with_mode(&mut Vec::new(), host_audio::AudioMode::LowLatency);
+            let (frames_partial, pcm_len_partial) = {
+                let voice = lock(&contexts.xma.slots[0].voice);
+                let voice = voice.as_ref().expect("enabled");
+                (voice.trace.frames, voice.pcm.len())
+            };
+            let buffered_partial = contexts.xma.slots[0].pcm_buffered.load(Ordering::Acquire);
+            contexts.xma.disable(0);
+
+            let _ = tx.send((
+                (active_zero, frames_zero, pcm_len_zero, buffered_zero),
+                (active_partial, frames_partial, pcm_len_partial, buffered_partial),
+            ));
+        });
+
+        let ((active_zero, frames_zero, pcm_len_zero, buffered_zero), (active_partial, frames_partial, pcm_len_partial, buffered_partial)) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pump_with_mode spun on a zero-sample-yielding loop in low_latency mode");
+        worker.join().expect("pump worker panicked");
+        assert_eq!(active_zero, 1);
+        assert_eq!(frames_zero, 1, "zero-sample decode-ahead pass must stop immediately");
+        assert_eq!(pcm_len_zero, 0);
+        assert!(!buffered_zero);
+
+        assert_eq!(active_partial, 1);
+        assert_eq!(frames_partial, 2, "must stop on the first zero-sample loop pass after growing");
+        assert_eq!(pcm_len_partial, xma::SUBFRAME_SAMPLES);
+        assert!(buffered_partial, "slot.pcm_buffered must reflect decoded-ahead samples");
     }
 }
