@@ -2306,7 +2306,9 @@ mod tests {
     use crate::modules::sparse_uma::{TILE_SIZE, TILE_SIZE_U64};
 
     const GIB: u64 = 1024 * 1024 * 1024;
-    static TEST_MEM_LOCK: Mutex<()> = Mutex::new(());
+    /// Serialises every test that allocates title memory, since the
+    /// working-set totals (`PHYSICAL`, `VIRTUAL_STATE`) are process-wide.
+    pub(super) static TEST_MEM_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn sparse_uma_tile_size_matches_xmem_page_size() {
@@ -4154,6 +4156,9 @@ mod map_tests {
 
     #[test]
     fn unknown_page_keeps_the_old_mapping() {
+        // It allocates a physical page, so it must not run inside another
+        // test's before/after working-set measurement.
+        let _mem_guard = super::tests::TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // A reservation of 64 KiB pages and one physical page mapped into it.
         let at = XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
         assert!(!at.is_null());
