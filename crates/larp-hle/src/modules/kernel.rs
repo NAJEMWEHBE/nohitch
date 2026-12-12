@@ -211,6 +211,16 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// The registry key of a `GetProcAddress` `name`: `#n` for an ordinal (a
+/// value below 0x10000), else the NUL-terminated name it points to.
+fn host_symbol_name(name: *const u8) -> String {
+    if (name as usize) < 0x1_0000 {
+        format!("#{}", name as usize)
+    } else {
+        narrow(name)
+    }
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
@@ -218,16 +228,17 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if module.is_null() || runtime::image_path(module as usize).is_some() {
         return None;
     }
-    let symbol = if (name as usize) < 0x1_0000 {
-        format!("#{}", name as usize)
-    } else {
-        narrow(name)
-    };
+    let symbol = host_symbol_name(name);
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
     let file = path.rsplit('\\').next()?;
-    crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void)
+    let found = crate::registry::lookup(file, &symbol).map(|address| address as *mut c_void);
+    if found.is_none() {
+        // The host answers this one: flag creation exports device routing misses.
+        super::audio::note_host_resolution(file, &symbol);
+    }
+    found
 }
 
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
@@ -680,6 +691,23 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `GetProcAddress` by ordinal of an unrouted `xaudio2_9.dll` creation
+    /// variant (#8, #10) is flagged like its name; #1 and #9 are routed.
+    #[test]
+    fn get_proc_address_by_ordinal_of_unrouted_create_variants_is_flagged() {
+        for (ordinal, flagged) in [(1usize, false), (8, true), (9, false), (10, true)] {
+            let symbol = host_symbol_name(ordinal as *const u8);
+            assert_eq!(symbol, format!("#{ordinal}"));
+            assert_eq!(
+                super::super::audio::is_unrouted_create_export("xaudio2_9.dll", &symbol),
+                flagged,
+                "GetProcAddress(xaudio2_9.dll, #{ordinal})"
+            );
+        }
+        let name = c"XAudio2CreateV2_9";
+        assert_eq!(host_symbol_name(name.as_ptr().cast()), "XAudio2CreateV2_9");
+    }
 
     #[test]
     fn data_file_load_of_unknown_dll_goes_to_the_host() {

@@ -89,10 +89,13 @@ impl ImportResolver for HleResolver {
             };
         }
         match self.host.resolve(dll, symbol) {
-            Some(address) => Resolution::Found {
-                address,
-                provenance: Provenance::Host,
-            },
+            Some(address) => {
+                modules::audio::note_host_resolution(dll, &symbol.to_string());
+                Resolution::Found {
+                    address,
+                    provenance: Provenance::Host,
+                }
+            }
             None => Resolution::Missing,
         }
     }
