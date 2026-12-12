@@ -8,9 +8,10 @@
     every inherited LARP_* variable except an explicit runtime asset-path preserve
     list (LARP_MNK_BINDINGS, LARP_STREAMLINE_DIR, LARP_DLSS_PATH, LARP_FSR_PATH),
     then sets ONLY LARP_FRAME_TIMELINE=1 plus optional -Resolution/-FrameRate and
-    the single named A/B variant toggle. On exit, every LARP_* variable added
-    during the run is removed with Remove-Item and all snapshotted caller
-    variables are restored cleanly.
+    the single named A/B variant toggle. When -Variant custom is selected, all
+    keys passed via -CustomEnv are applied without single-variable enforcement.
+    On exit, every LARP_* variable added during the run is removed with
+    Remove-Item and all snapshotted caller variables are restored cleanly.
 
     Use -DryRun to emit the resolved launch plan, inherited snapshot, effective
     environment, and single-variable diff as JSON without launching any process
@@ -43,6 +44,7 @@ param(
         'heap-inline',
         'subrender-5',
         'cores-shared',
+        'lockfree-views',
         'custom'
     )]
     [string]$Variant = 'baseline',
@@ -173,6 +175,9 @@ switch ($Variant) {
     'cores-shared' {
         $effectiveEnv['LARP_CORES'] = 'fast-shared'
     }
+    'lockfree-views' {
+        $effectiveEnv['LARP_LOCKFREE_VIEWS'] = '1'
+    }
     'custom' {
         if ($null -ne $CustomEnv) {
             $sortedCustomKeys = @($CustomEnv.Keys | Sort-Object)
@@ -273,6 +278,9 @@ foreach ($key in $effectiveEnv.Keys) {
 }
 
 $wprStarted = $false
+$etwCaptured = $null
+$etwError = $null
+$etwStopExitCode = 0
 try {
     foreach ($name in $clearedLarpEnvNames) {
         Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
@@ -312,8 +320,63 @@ try {
         while ((-not $proc.HasExited) -and ([System.DateTime]::UtcNow -lt $deadline)) {
             [System.Threading.Thread]::Sleep(250)
         }
-        & wpr -stop $etwTraceFile
-        $wprStarted = $false
+        $prevStopEap = $ErrorActionPreference
+        $stopExitCode = 0
+        $stopException = $null
+        try {
+            $ErrorActionPreference = 'Continue'
+            $global:LASTEXITCODE = 0
+            & wpr -stop $etwTraceFile
+            $stopExitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        }
+        catch {
+            $stopException = $_.Exception.Message
+            $stopExitCode = if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { [int]$LASTEXITCODE } else { 1 }
+        }
+        finally {
+            $ErrorActionPreference = $prevStopEap
+        }
+
+        $traceCreated = Test-Path -LiteralPath $etwTraceFile -PathType Leaf
+        if ($stopExitCode -ne 0 -or -not $traceCreated) {
+            $reasons = @()
+            if ($stopExitCode -ne 0) {
+                $reasons += "wpr -stop exited with code $stopExitCode"
+            }
+            if (-not $traceCreated) {
+                $reasons += "trace file was not created: $etwTraceFile"
+            }
+            if ($null -ne $stopException) {
+                $reasons += $stopException
+            }
+            $etwError = ($reasons -join '; ')
+            $etwCaptured = $false
+            $etwStopExitCode = if ($stopExitCode -ne 0) { $stopExitCode } else { 1 }
+            $plan['etwTraceFile'] = $null
+
+            $prevCancelEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                & wpr -cancel 2>&1 | Out-Null
+            }
+            catch {
+                # Ignore wpr -cancel errors so log capture and env restore still complete.
+            }
+            finally {
+                $ErrorActionPreference = $prevCancelEap
+            }
+            $wprStarted = $false
+
+            [Console]::Error.WriteLine("WARNING: ETW capture failed ($etwError)")
+        }
+        else {
+            $etwCaptured = $true
+            $etwError = $null
+            $wprStarted = $false
+        }
+        $plan['etwCaptured'] = $etwCaptured
+        $plan['etwError'] = $etwError
+        [System.IO.File]::WriteAllText($metaFile, (($plan | ConvertTo-Json -Depth 6) + "`n"), $Utf8NoBom)
     }
 
     $proc.WaitForExit()
@@ -323,7 +386,11 @@ try {
         $combined = $outText + "`n" + $combined
     }
     [System.IO.File]::WriteAllText($logFile, $combined, $Utf8NoBom)
-    exit $proc.ExitCode
+    $exitCode = $proc.ExitCode
+    if ($exitCode -eq 0 -and $etwCaptured -eq $false) {
+        $exitCode = $etwStopExitCode
+    }
+    exit $exitCode
 }
 finally {
     if ($wprStarted) {

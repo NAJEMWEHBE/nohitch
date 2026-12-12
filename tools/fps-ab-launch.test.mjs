@@ -41,13 +41,13 @@ const SINGLE_VAR_VARIANTS = {
   'heap-inline': { key: 'LARP_HEAP_COPY_QUEUE', baseline: null, value: '0' },
   'subrender-5': { key: 'LARP_SUBRENDER_WORKERS', baseline: null, value: '5' },
   'cores-shared': { key: 'LARP_CORES', baseline: null, value: 'fast-shared' },
+  'lockfree-views': { key: 'LARP_LOCKFREE_VIEWS', baseline: null, value: '1' },
 };
 
 const UNIMPLEMENTED_VARS = [
   'LARP_SHADOW_DIAG',
   'LARP_DLSSFG_DIAG',
   'LARP_TILED_SHADOW_LANE_PAIRS',
-  'LARP_LOCKFREE_VIEWS',
 ];
 
 function psQuote(value) {
@@ -285,14 +285,57 @@ test('DryRun snapshots inherited LARP_* vars, clears non-asset toggles, and pres
   );
 });
 
-test('rejects lockfree-views variant until runtime supports LARP_LOCKFREE_VIEWS', { skip: !IS_WINDOWS }, () => {
-  const text = fs.readFileSync(SCRIPT_PATH, 'utf8');
-  assert.doesNotMatch(text, /lockfree-views/i);
-  assert.doesNotMatch(text, /LARP_LOCKFREE_VIEWS/i);
+for (const shellExe of [PS_EXE, PWSH_EXE]) {
+  const skipShell = !IS_WINDOWS || (shellExe === PWSH_EXE && !HAS_PWSH);
+  test(
+    `[${shellExe}] lockfree-views variant sets ONLY LARP_FRAME_TIMELINE=1 and LARP_LOCKFREE_VIEWS=1 and restores cleanly`,
+    { skip: skipShell },
+    (t) => {
+      const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-lfv-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const res = runDryRun(['-Variant', 'lockfree-views']);
-  assert.notEqual(res.status, 0, 'lockfree-views should be rejected by ValidateSet');
-});
+      const stubExe = path.join(dir, 'nohitch-runtime.exe');
+      const titleExe = path.join(dir, 'title.exe');
+      const logsDir = path.join(dir, 'logs');
+      buildStubRuntimeExe(stubExe);
+      fs.writeFileSync(titleExe, 'stub title', 'utf8');
+
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+      );
+
+      const psLines = [
+        'Remove-Item -LiteralPath Env:\\LARP_FRAME_TIMELINE -ErrorAction SilentlyContinue',
+        'Remove-Item -LiteralPath Env:\\LARP_LOCKFREE_VIEWS -ErrorAction SilentlyContinue',
+        "$env:LARP_D3D12_GBV = '1'",
+        `& ${psQuote(SCRIPT_PATH)} -RuntimeExe ${psQuote(stubExe)} -TitleExe ${psQuote(titleExe)} -LogDir ${psQuote(logsDir)} -Variant lockfree-views`,
+        'Write-Output ("AFTER_TIMELINE_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_FRAME_TIMELINE))',
+        'Write-Output ("AFTER_LOCKFREE_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_LOCKFREE_VIEWS))',
+        'Write-Output ("AFTER_GBV_VAL=" + [System.Environment]::GetEnvironmentVariable("LARP_D3D12_GBV", "Process"))',
+      ];
+
+      const res = spawnSync(
+        shellExe,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psLines.join('; ')],
+        { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env: cleanEnv }
+      );
+      assert.equal(res.status, 0, `${shellExe} failed: ${res.stderr || res.stdout}`);
+
+      const logName = fs.readdirSync(logsDir).find((f) => f.endsWith('.log'));
+      assert.ok(logName, 'expected log file from lockfree-views launch');
+      const childEnv = parseChildLarpEnv(fs.readFileSync(path.join(logsDir, logName), 'utf8'));
+
+      assert.equal('LARP_D3D12_GBV' in childEnv, false, `${shellExe}: LARP_D3D12_GBV leaked into lockfree-views child`);
+      assert.deepEqual({ ...childEnv }, {
+        LARP_FRAME_TIMELINE: '1',
+        LARP_LOCKFREE_VIEWS: '1',
+      });
+      assert.match(res.stdout, /^AFTER_TIMELINE_EXISTS=False\r?$/m);
+      assert.match(res.stdout, /^AFTER_LOCKFREE_EXISTS=False\r?$/m);
+      assert.match(res.stdout, /^AFTER_GBV_VAL=1\r?$/m);
+    }
+  );
+}
 
 test('resolves relative -RuntimeExe, -TitleExe, and -LogDir when Set-Location differs from process CWD', { skip: !IS_WINDOWS }, (t) => {
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-rel-')));
@@ -525,3 +568,166 @@ test('restores caller env vars and removes added vars even when wpr -cancel thro
     assert.match(res.stdout, /^RESTORED_GBV=1\r?$/m);
   }
 });
+
+for (const shellExe of [PS_EXE, PWSH_EXE]) {
+  const skipShell = !IS_WINDOWS || (shellExe === PWSH_EXE && !HAS_PWSH);
+  test(
+    `[${shellExe}] exits non-zero, cancels trace, warns on stderr, and records etwCaptured=false when wpr -stop fails`,
+    { skip: skipShell },
+    (t) => {
+      const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-wpr-stop-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+      const stubExe = path.join(dir, 'nohitch-runtime.exe');
+      const titleExe = path.join(dir, 'title.exe');
+      const logsDir = path.join(dir, 'logs');
+      const fakeBin = path.join(dir, 'bin');
+      const wprCallsLog = path.join(dir, 'wpr-calls.log');
+      fs.mkdirSync(fakeBin, { recursive: true });
+      buildStubRuntimeExe(stubExe);
+      fs.writeFileSync(titleExe, 'stub title', 'utf8');
+
+      const fakeWprCmd = [
+        '@echo off',
+        `echo %*>>"${wprCallsLog}"`,
+        'if /I "%~1"=="-start" exit /b 0',
+        'if /I "%~1"=="-stop" exit /b 5',
+        'if /I "%~1"=="-cancel" exit /b 0',
+        'exit /b 0',
+        '',
+      ].join('\r\n');
+      fs.writeFileSync(path.join(fakeBin, 'wpr.cmd'), fakeWprCmd, 'utf8');
+
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+      );
+      const pathKey = Object.keys(cleanEnv).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      const testEnv = {
+        ...cleanEnv,
+        [pathKey]: `${fakeBin};${cleanEnv[pathKey] || ''}`,
+      };
+
+      const res = spawnSync(
+        shellExe,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          SCRIPT_PATH,
+          '-RuntimeExe',
+          stubExe,
+          '-TitleExe',
+          titleExe,
+          '-LogDir',
+          logsDir,
+          '-Variant',
+          'baseline',
+          '-EtwSeconds',
+          '2',
+        ],
+        { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env: testEnv }
+      );
+
+      assert.notEqual(
+        res.status,
+        0,
+        `${shellExe}: expected non-zero exit when wpr -stop returns exit 5 and creates no .etl`
+      );
+      assert.match(res.stderr, /ETW|wpr -stop/i, `${shellExe}: expected stderr warning, got: ${res.stderr}`);
+
+      const files = fs.readdirSync(logsDir);
+      const metaName = files.find((f) => f.endsWith('.meta.json'));
+      const logName = files.find((f) => f.endsWith('.log'));
+      assert.ok(metaName, `${shellExe}: expected meta.json`);
+      assert.ok(logName, `${shellExe}: expected runtime log even after wpr -stop failure`);
+      assert.equal(
+        files.some((f) => f.endsWith('.etl')),
+        false,
+        `${shellExe}: fake wpr -stop must not create an .etl file`
+      );
+
+      const meta = JSON.parse(fs.readFileSync(path.join(logsDir, metaName), 'utf8'));
+      assert.equal(meta.etwCaptured, false, `${shellExe}: meta.json must record etwCaptured: false`);
+      assert.equal(meta.etwTraceFile, null, `${shellExe}: meta.json must clear etwTraceFile when capture fails`);
+      assert.ok(
+        typeof meta.etwError === 'string' && meta.etwError.length > 0,
+        `${shellExe}: meta.json must record a non-empty etwError`
+      );
+
+      const wprCalls = fs.readFileSync(wprCallsLog, 'utf8');
+      assert.match(wprCalls, /-start\b/i, `${shellExe}: expected wpr -start invocation`);
+      assert.match(wprCalls, /-stop\b/i, `${shellExe}: expected wpr -stop invocation`);
+      assert.match(wprCalls, /-cancel\b/i, `${shellExe}: expected wpr -cancel cleanup after failed -stop`);
+    }
+  );
+
+  test(
+    `[${shellExe}] records etwCaptured=true and exits 0 when wpr -stop creates the .etl cleanly`,
+    { skip: skipShell },
+    (t) => {
+      const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-wpr-ok-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+      const stubExe = path.join(dir, 'nohitch-runtime.exe');
+      const titleExe = path.join(dir, 'title.exe');
+      const logsDir = path.join(dir, 'logs');
+      const fakeBin = path.join(dir, 'bin');
+      fs.mkdirSync(fakeBin, { recursive: true });
+      buildStubRuntimeExe(stubExe);
+      fs.writeFileSync(titleExe, 'stub title', 'utf8');
+
+      const fakeWprCmd = [
+        '@echo off',
+        'if /I "%~1"=="-start" exit /b 0',
+        'if /I "%~1"=="-stop" (echo fake-etl>"%~2" & exit /b 0)',
+        'exit /b 0',
+        '',
+      ].join('\r\n');
+      fs.writeFileSync(path.join(fakeBin, 'wpr.cmd'), fakeWprCmd, 'utf8');
+
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+      );
+      const pathKey = Object.keys(cleanEnv).find((k) => k.toLowerCase() === 'path') || 'PATH';
+      const testEnv = {
+        ...cleanEnv,
+        [pathKey]: `${fakeBin};${cleanEnv[pathKey] || ''}`,
+      };
+
+      const res = spawnSync(
+        shellExe,
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          SCRIPT_PATH,
+          '-RuntimeExe',
+          stubExe,
+          '-TitleExe',
+          titleExe,
+          '-LogDir',
+          logsDir,
+          '-Variant',
+          'baseline',
+          '-EtwSeconds',
+          '2',
+        ],
+        { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env: testEnv }
+      );
+
+      assert.equal(res.status, 0, `${shellExe} failed: ${res.stderr || res.stdout}`);
+      const files = fs.readdirSync(logsDir);
+      const metaName = files.find((f) => f.endsWith('.meta.json'));
+      const etlName = files.find((f) => f.endsWith('.etl'));
+      assert.ok(metaName, `${shellExe}: expected meta.json`);
+      assert.ok(etlName, `${shellExe}: expected .etl file`);
+      const meta = JSON.parse(fs.readFileSync(path.join(logsDir, metaName), 'utf8'));
+      assert.equal(meta.etwCaptured, true);
+      assert.equal(meta.etwError, null);
+    }
+  );
+}
