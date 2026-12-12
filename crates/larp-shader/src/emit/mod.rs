@@ -112,6 +112,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod uniform;
 pub mod validator;
 mod wave;
 
