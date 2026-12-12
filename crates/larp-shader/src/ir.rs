@@ -1018,16 +1018,31 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 return None;
             }
         }
-        // the join sees no scalar the region changed
+        // `v_writelane_b32` ignores EXEC on hardware, so a VGPR it writes inside
+        // the region changes even when EXEC is empty and must be checked at the
+        // join just like a scalar register.
+        let mut writelane_vgprs = [false; 256];
+        for x in (0..n).filter(|&x| inside[x]) {
+            for inst in &p.blocks[x].insts {
+                if inst.name() == "v_writelane_b32" {
+                    for &(reg, _) in &inst.writes {
+                        if let Reg::V(r) = reg {
+                            writelane_vgprs[usize::from(r)] = true;
+                        }
+                    }
+                }
+            }
+        }
+        // the join sees no scalar (or unmasked `v_writelane_b32` VGPR) the region changed
         let join = &p.blocks[target];
         for phi in &join.phis {
-            let scalar = match phi.reg {
+            let unmasked = match phi.reg {
                 Reg::S(c) => c != 126 && c != 127,
                 Reg::Scc => true,
-                Reg::V(_) => false,
+                Reg::V(r) => writelane_vgprs[usize::from(r)],
             };
             // (a join nothing reads shows no one the difference)
-            if !scalar || deep && !live.contains(&phi.value) {
+            if !unmasked || deep && !live.contains(&phi.value) {
                 continue;
             }
             let before: Vec<Value> =

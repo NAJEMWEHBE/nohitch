@@ -9881,70 +9881,111 @@ impl<'a> Lower<'a> {
         };
         let lane_mask = if self.x.p.wave64 { 63 } else { 31 };
         let lane = Self::parked_lane_of(lane)? & lane_mask;
-        self.spilled_lane(inst.read(Reg::V(reg))?, lane, lane_mask, &mut Vec::new())
-            .ok()
-            .flatten()
+        let use_block = inst
+            .writes
+            .first()
+            .and_then(|w| self.def_block.get(&w.1).copied())
+            .unwrap_or(self.cur_ir);
+        const MAX_SPILLED_LANE_STEPS: usize = 256;
+        const MAX_SPILLED_LANE_DEPTH: u8 = 32;
+        let mut steps = MAX_SPILLED_LANE_STEPS;
+        self.spilled_lane(
+            inst.read(Reg::V(reg))?,
+            lane,
+            lane_mask,
+            use_block,
+            MAX_SPILLED_LANE_DEPTH,
+            &mut steps,
+            &mut Vec::new(),
+        )
+        .ok()
+        .flatten()
     }
 
     /// What constant lane `lane` (masked by `lane_mask`) of VGPR value `v` holds when it was
     /// parked there by `v_writelane_b32`: `Ok(None)` for a cycle phi in `seen`, `Err(())` if
-    /// not a single parked scalar/constant across all paths.
+    /// not a single parked scalar/constant across all paths (or if the trace exceeds its work
+    /// bound or crosses out of a stripped `s_cbranch_execz` region).
+    #[allow(clippy::too_many_arguments)]
     fn spilled_lane(
         &self,
-        v: Value,
+        mut v: Value,
         lane: u32,
         lane_mask: u32,
+        use_block: usize,
+        depth: u8,
+        steps: &mut usize,
         seen: &mut Vec<Value>,
     ) -> Result<Option<Result<Value, u32>>, ()> {
-        if let Some(&(b, i)) = self.phi_at.get(&v) {
-            if seen.contains(&v) {
-                return Ok(None);
+        loop {
+            if *steps == 0 {
+                return Err(());
             }
-            seen.push(v);
-            let mut found = None;
-            for &arg in &self.x.p.blocks[b].phis[i].args {
-                if let Some(m) = self.spilled_lane(arg, lane, lane_mask, seen)? {
-                    if found.is_some_and(|f| f != m) {
-                        return Err(());
-                    }
-                    found = Some(m);
+            *steps -= 1;
+            if let Some(&(b, i)) = self.phi_at.get(&v) {
+                if seen.contains(&v) {
+                    return Ok(None);
                 }
+                if depth == 0 {
+                    return Err(());
+                }
+                seen.push(v);
+                let mut found = None;
+                for &arg in &self.x.p.blocks[b].phis[i].args {
+                    if let Some(m) =
+                        self.spilled_lane(arg, lane, lane_mask, use_block, depth - 1, steps, seen)?
+                    {
+                        if found.is_some_and(|f| f != m) {
+                            return Err(());
+                        }
+                        found = Some(m);
+                    }
+                }
+                return Ok(found);
             }
-            return Ok(found);
-        }
-        let inst = self.def_inst(v).ok_or(())?;
-        let Fields::Valu(w) = &inst.fields else {
-            return Err(());
-        };
-        if inst.name() != "v_writelane_b32"
-            || w.abs != 0
-            || w.neg != 0
-            || w.opsel != 0
-            || w.clamp
-            || w.omod != 0
-            || w.sdwa.is_some()
-            || w.dpp.is_some()
-        {
-            return Err(());
-        }
-        let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
-            return Err(());
-        };
-        let at_lane = Self::parked_lane_of(*at).ok_or(())? & lane_mask;
-        if at_lane != lane {
-            return self.spilled_lane(inst.read(Reg::V(reg)).ok_or(())?, lane, lane_mask, seen);
-        }
-        match *value {
-            Operand::Scalar { code, .. } if code != NULL => {
-                inst.read(Reg::S(code)).map(Ok)
+            let &def_b = self.def_block.get(&v).ok_or(())?;
+            let inst = self.def_inst(v).ok_or(())?;
+            let Fields::Valu(w) = &inst.fields else {
+                return Err(());
+            };
+            if inst.name() != "v_writelane_b32"
+                || w.abs != 0
+                || w.neg != 0
+                || w.opsel != 0
+                || w.clamp
+                || w.omod != 0
+                || w.sdwa.is_some()
+                || w.dpp.is_some()
+            {
+                return Err(());
             }
-            Operand::Scalar { .. } => Some(Err(0)),
-            Operand::Literal(x) => Some(Err(x)),
-            Operand::Const(c) => crate::resource::inline(c).map(Err),
-            _ => None,
+            let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+                return Err(());
+            };
+            let at_lane = Self::parked_lane_of(*at).ok_or(())? & lane_mask;
+            if at_lane != lane {
+                v = inst.read(Reg::V(reg)).ok_or(())?;
+                continue;
+            }
+            if self
+                .left
+                .iter()
+                .any(|site| site.region[def_b] && !site.region[use_block])
+            {
+                return Err(());
+            }
+            return match *value {
+                Operand::Scalar { code, .. } if code != NULL => {
+                    inst.read(Reg::S(code)).map(Ok)
+                }
+                Operand::Scalar { .. } => Some(Err(0)),
+                Operand::Literal(x) => Some(Err(x)),
+                Operand::Const(c) => crate::resource::inline(c).map(Err),
+                _ => None,
+            }
+            .map(Some)
+            .ok_or(());
         }
-        .map(Some)
-        .ok_or(())
     }
 
     /// Re-evaluate a constant-table SMEM scalar address value when lowering failed because a
@@ -25357,6 +25398,306 @@ mod wave64_barrier_gating_tests {
             assert!(
                 lower_once(&cs_unexchanged_rfl_parked).result.is_err(),
                 "parking a failed partial-lane v_readfirstlane_b32 MUST still refuse"
+            );
+        });
+    }
+
+    #[test]
+    fn review_r2_parked_scalar_behind_stripped_skip_reads_stale_constant() {
+        with_host_max_wave(32, || {
+            for half_parked in [false, true] {
+                for dead_scalar_at_join in [false, true] {
+                    for threads in [[64, 1, 1], [128, 1, 1]] {
+                        // Lane 0 of v3 is either parked with s7 (table index 1) outside the skip
+                        // (`half_parked == false`) or not parked outside (`half_parked == true`),
+                        // then (re-)parked with s4 (table index 3) ONLY inside an `s_cbranch_execz`
+                        // skip region. On hardware, when EXEC == 0 the console skips `v_writelane_b32`
+                        // completely (whereas `v_writelane_b32` ignores EXEC when executed).
+                        // Restoring v3 lane 0 behind an unskippable `s_cbranch_vccnz` must NEVER
+                        // strip that skip or ship stale constant table index 3.
+                        let native = build_cs_code_table(true, threads, 0, false, |code| {
+                            push_s_lshl_b32(code, 7, 129, 130); // s7 = 1 << 2 = 4 (table index 1)
+                            push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12 (table index 3)
+                            if dead_scalar_at_join {
+                                push_s_mov_lit(code, 6, 0);
+                            }
+                            push_v_mov_src(code, 3, 256); // v3 = v0 (prevents ir::unspill)
+                            if !half_parked {
+                                push_v_writelane_b32(code, 3, 7, 128); // park s7 (index 1) outside skip
+                            }
+                            // Divergent s_cbranch_execz skip region containing v_writelane_b32 v3, s4, 0
+                            push_v_and_b32(code, 1, 129, 0);
+                            push_v_cmp_ne_u32_vcc(code, 128, 1);
+                            push_s_and_saveexec_b64(code, 8, 106);
+                            let to_join = code.len();
+                            code.extend_from_slice(&0u32.to_le_bytes());
+                            if dead_scalar_at_join {
+                                // Dead scalar write -> tests deep without_skips(true) too
+                                push_s_mov_lit(code, 6, 1);
+                            }
+                            push_v_writelane_b32(code, 3, 4, 128); // park s4 (index 3) INSIDE skip!
+                            let join = code.len();
+                            patch_s_cbranch(code, to_join, 0x008, join);
+                            push_s_mov_b64(code, crate::ir::EXEC, 8);
+                            if dead_scalar_at_join {
+                                push_s_add_u32(code, 9, 6, 129); // dead use forcing unused phi for s6
+                            }
+                            // Unskippable partial-lane block (s_cbranch_vccnz) restoring v3 lane 0
+                            push_v_and_b32(code, 2, 130, 0);
+                            push_v_cmp_ne_u32_vcc(code, 128, 2);
+                            let to_end = code.len();
+                            code.extend_from_slice(&0u32.to_le_bytes());
+                            push_v_readlane_b32(code, 5, 3, 128);
+                            let patch = emit_code_table_load_add(code, 5);
+                            let end = code.len();
+                            patch_s_cbranch(code, to_end, 0x007, end);
+                            Some(patch)
+                        });
+
+                        let run = lower_once(&native);
+                        assert_has_dynamic_code_smem(
+                            &run,
+                            &format!(
+                                "r2 skip half_parked={half_parked} dead={dead_scalar_at_join} threads={threads:?}"
+                            ),
+                        );
+                        assert!(
+                            run.result.is_err(),
+                            "unstripped lowering must refuse (half_parked={half_parked}, dead={dead_scalar_at_join}, threads={threads:?})"
+                        );
+
+                        for deep in [false, true] {
+                            assert!(
+                                crate::ir::without_skips(&run.p, deep).is_none(),
+                                "without_skips(deep={deep}) MUST NOT strip skip containing live v_writelane_b32 \
+                                 (half_parked={half_parked}, dead={dead_scalar_at_join}, threads={threads:?})"
+                            );
+                        }
+
+                        if threads[0] > 64 {
+                            // Multi-wave group cannot widen; emit_full must refuse cleanly.
+                            assert!(
+                                emit_full(&native).is_err(),
+                                "emit_full on multi-wave group MUST refuse stale parked scalar behind skip \
+                                 (half_parked={half_parked}, dead={dead_scalar_at_join})"
+                            );
+                        } else {
+                            // Single-wave group: emit_full may only lower via `widen` on the UNSTRIPPED IR
+                            // (keeping the s_cbranch_execz skip intact and using LDS HalvesExchange,
+                            // never folding to stale constant index 3).
+                            let emitted = emit_full(&native)
+                                .expect("single-wave emit_full should widen unstripped IR cleanly");
+                            let branches = branches_around_for(&native, &run)
+                                .expect("widen must find s_cbranch_vccnz around v_readlane_b32");
+                            let wide: HashSet<usize> = branches.into_iter().collect();
+                            let st_w = crate::structure::structure_wide(&run.p, &wide).expect("st_w");
+                            let io_w = crate::io::raise(&run.p, &native).expect("io_w");
+                            let res_w = crate::resource::track(
+                                &run.p,
+                                &native.layout,
+                                native.stage,
+                                Some(&st_w),
+                            )
+                            .expect("res_w");
+                            let widened = lower(&Parts {
+                                native: &native,
+                                p: &run.p,
+                                st: &st_w,
+                                io: &io_w,
+                                res: &res_w,
+                                inputs: Vec::new(),
+                                outputs: Vec::new(),
+                                prims: Vec::new(),
+                                mesh_stride: 0,
+                            })
+                            .expect("widened unstripped IR must lower Ok");
+                            assert!(
+                                widened.code_table_sources.from_lds
+                                    && widened.code_table_const_indices == vec![None],
+                                "widened unstripped IR must exchange runtime v3 via LDS, never constant 3: \
+                                 sources={:?} indices={:?}",
+                                widened.code_table_sources,
+                                widened.code_table_const_indices,
+                            );
+                            assert_eq!(
+                                emitted.dxil, widened.dxil,
+                                "emit_full must match widened unstripped IR (not a stripped skip form)"
+                            );
+                        }
+                    }
+
+                    // Two-skip shape: Skip #1 contains `v_writelane_b32 v3, s4, 0` (must NOT strip),
+                    // Skip #2 contains `v_readlane_b32 s5, v3, 0` + `code_smem` (safe to strip).
+                    // Stripping Skip #2 while preserving Skip #1 must keep the v3 join phi and
+                    // exchange runtime v3 via LDS rather than folding to stale constant index 3.
+                    let two_skips = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                        push_s_lshl_b32(code, 7, 129, 130); // s7 = 4 (table index 1)
+                        push_s_lshl_b32(code, 4, 131, 130); // s4 = 12 (table index 3)
+                        if dead_scalar_at_join {
+                            push_s_mov_lit(code, 6, 0);
+                        }
+                        push_v_mov_src(code, 3, 256); // v3 = v0 (prevents ir::unspill)
+                        if !half_parked {
+                            push_v_writelane_b32(code, 3, 7, 128);
+                        }
+                        // Skip #1: contains v_writelane_b32 v3, s4, 0 (escapes to join #1)
+                        push_v_and_b32(code, 1, 129, 0);
+                        push_v_cmp_ne_u32_vcc(code, 128, 1);
+                        push_s_and_saveexec_b64(code, 8, 106);
+                        let to_join1 = code.len();
+                        code.extend_from_slice(&0u32.to_le_bytes());
+                        if dead_scalar_at_join {
+                            push_s_mov_lit(code, 6, 1);
+                        }
+                        push_v_writelane_b32(code, 3, 4, 128);
+                        let join1 = code.len();
+                        patch_s_cbranch(code, to_join1, 0x008, join1);
+                        push_s_mov_b64(code, crate::ir::EXEC, 8);
+                        if dead_scalar_at_join {
+                            push_s_add_u32(code, 9, 6, 129);
+                        }
+                        // Skip #2: restores v3 lane 0 and reads code table (no v_writelane_b32)
+                        push_v_and_b32(code, 2, 130, 0);
+                        push_v_cmp_ne_u32_vcc(code, 128, 2);
+                        push_s_and_saveexec_b64(code, 10, 106);
+                        let to_join2 = code.len();
+                        code.extend_from_slice(&0u32.to_le_bytes());
+                        push_v_readlane_b32(code, 5, 3, 128);
+                        let patch = emit_code_table_load_add(code, 5);
+                        let join2 = code.len();
+                        patch_s_cbranch(code, to_join2, 0x008, join2);
+                        push_s_mov_b64(code, crate::ir::EXEC, 10);
+                        Some(patch)
+                    });
+                    let run2 = lower_once(&two_skips);
+                    assert_has_dynamic_code_smem(&run2, "r2 two-skip");
+                    for deep in [false, true] {
+                        let p_strip = crate::ir::without_skips(&run2.p, deep)
+                            .expect("Skip #2 should still strip while Skip #1 is kept");
+                        let st_s = crate::structure::structure(&p_strip).expect("st_s");
+                        let io_s = crate::io::raise(&p_strip, &two_skips).expect("io_s");
+                        let res_s = crate::resource::track(
+                            &p_strip,
+                            &two_skips.layout,
+                            two_skips.stage,
+                            Some(&st_s),
+                        )
+                        .expect("res_s");
+                        let l_s = lower(&Parts {
+                            native: &two_skips,
+                            p: &p_strip,
+                            st: &st_s,
+                            io: &io_s,
+                            res: &res_s,
+                            inputs: Vec::new(),
+                            outputs: Vec::new(),
+                            prims: Vec::new(),
+                            mesh_stride: 0,
+                        })
+                        .expect("two-skip stripped form must lower via LDS exchange");
+                        assert!(
+                            l_s.code_table_sources.from_lds
+                                && l_s.code_table_const_indices == vec![None],
+                            "two-skip without_skips(deep={deep}) MUST preserve Skip #1 and exchange via LDS \
+                             (half_parked={half_parked}, dead={dead_scalar_at_join}): sources={:?} indices={:?}",
+                            l_s.code_table_sources,
+                            l_s.code_table_const_indices,
+                        );
+                        validate_dxil(&l_s.dxil);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn review_r2_parked_scalar_unrelated_skip_and_step_cap() {
+        with_host_max_wave(32, || {
+            // (a) Parked scalar BEFORE an unrelated s_cbranch_execz skip (touching v4, not v3):
+            //     without_skips still strips the unrelated skip, and lowering still resolves index 3.
+            let cs_unrelated = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12 (table index 3)
+                push_v_mov_src(code, 3, 256); // v3 = v0 (prevents ir::unspill)
+                push_v_writelane_b32(code, 3, 4, 128); // park s4 in v3 lane 0 outside skip
+                // Unrelated s_cbranch_execz skip that only modifies v4
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                push_s_and_saveexec_b64(code, 8, 106);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_mov_src(code, 4, 129);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x008, join);
+                push_s_mov_b64(code, crate::ir::EXEC, 8);
+                // Partial-lane block restoring v3 lane 0
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x007, end);
+                Some(patch)
+            });
+            let run_unrel = lower_once(&cs_unrelated);
+            assert_has_dynamic_code_smem(&run_unrel, "r2 unrelated skip");
+            assert!(
+                crate::ir::without_skips(&run_unrel.p, false).is_some(),
+                "unrelated skip without v_writelane_b32 must still strip"
+            );
+            let l_unrel = run_unrel
+                .result
+                .expect("parked scalar before unrelated skip must still lower Ok");
+            assert_eq!(l_unrel.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_unrel.dxil);
+
+            // (b) Short chain of other-lane v_writelane_b32 writes after parking lane 0 still resolves.
+            let cs_short_chain = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130); // s4 = 3 << 2 = 12 (table index 3)
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128); // park s4 in v3 lane 0
+                for lane in 1u32..=8 {
+                    push_v_writelane_b32(code, 3, 128, 128 + lane);
+                }
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x007, end);
+                Some(patch)
+            });
+            let l_short = lower_once(&cs_short_chain)
+                .result
+                .expect("short chain of other-lane v_writelane_b32 must resolve cleanly");
+            assert_eq!(l_short.code_table_const_indices, vec![Some(3)]);
+            validate_dxil(&l_short.dxil);
+
+            // (c) Pathological chain of >256 other-lane v_writelane_b32 writes hits the step cap
+            //     and fails closed cleanly without stack overflow.
+            let cs_long_chain = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_lshl_b32(code, 4, 131, 130);
+                push_v_mov_src(code, 3, 256);
+                push_v_writelane_b32(code, 3, 4, 128); // lane 0
+                for _ in 0..300 {
+                    push_v_writelane_b32(code, 3, 128, 129); // lane 1 (other lane)
+                }
+                push_v_and_b32(code, 2, 130, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_end = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_readlane_b32(code, 5, 3, 128);
+                let patch = emit_code_table_load_add(code, 5);
+                let end = code.len();
+                patch_s_cbranch(code, to_end, 0x007, end);
+                Some(patch)
+            });
+            assert!(
+                lower_once(&cs_long_chain).result.is_err(),
+                "pathological >256-step v_writelane_b32 chain must fail closed cleanly at the step cap"
             );
         });
     }
