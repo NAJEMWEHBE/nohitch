@@ -12238,11 +12238,44 @@ impl HostList {
         ask: Ask,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len, ask));
+        let deferred = &mut *deferred;
+        record_refresh_step(
+            &mut deferred.refreshed,
+            &mut deferred.copies,
+            std::sync::Arc::as_ptr(shadow) as usize,
+            shadow,
+            address,
+            len,
+            ask,
+            Step::Refresh,
+        );
+    }
+
+    /// Batched [`HostList::defer_refresh`]: takes the deferred lock once,
+    /// reserves space for `asks`, and records the exact same deduplicated
+    /// refresh steps in the exact same order.
+    pub(crate) fn defer_refresh_many(
+        &self,
+        asks: &[(&std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)],
+    ) {
+        if asks.is_empty() {
+            return;
+        }
+        let mut deferred = self.deferred();
+        let deferred = &mut *deferred;
+        deferred.copies.reserve(asks.len());
+        deferred.refreshed.reserve(asks.len());
+        for &(shadow, address, len, ask) in asks {
+            record_refresh_step(
+                &mut deferred.refreshed,
+                &mut deferred.copies,
+                std::sync::Arc::as_ptr(shadow) as usize,
+                shadow,
+                address,
+                len,
+                ask,
+                Step::Refresh,
+            );
         }
     }
 
@@ -14510,7 +14543,8 @@ impl Meter {
         let heap_timeline = if crate::frametime::enabled() {
             let unwatched_whole = crate::shadow::UNWATCHED_WHOLE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
             let heap_unwatched_asked = crate::draw::HEAP_UNWATCHED_ASKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-            Some((unwatched_whole, heap_unwatched_asked))
+            let heap_pass_phase_us = crate::draw::HEAP_PASS_PHASE_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            Some((unwatched_whole, heap_unwatched_asked, heap_pass_phase_us))
         } else {
             None
         };
@@ -14645,7 +14679,7 @@ impl Meter {
                     format_submit_phase_line(phase_frames, &snap, release_us)
                 );
             }
-            if let Some((unwatched_whole, heap_unwatched_asked)) = heap_timeline {
+            if let Some((unwatched_whole, heap_unwatched_asked, heap_pass_phase_us)) = heap_timeline {
                 tracing::info!(
                     "{}",
                     format_heap_timeline_line(
@@ -14656,6 +14690,7 @@ impl Meter {
                         picked_copies,
                         unwatched_whole,
                         heap_unwatched_asked,
+                        heap_pass_phase_us,
                     )
                 );
             }
@@ -16071,9 +16106,47 @@ fn pump() {
     }
 }
 
+/// Deduplicates one refresh ask `(ptr, address, len)` against `refreshed` and
+/// appends the step built by `make_step` into `copies` when newly inserted.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn record_refresh_step<T: Clone, S>(
+    refreshed: &mut FastSet<(usize, usize, usize)>,
+    copies: &mut Vec<S>,
+    ptr: usize,
+    payload: &T,
+    address: usize,
+    len: usize,
+    ask: Ask,
+    make_step: impl FnOnce(T, usize, usize, Ask) -> S,
+) {
+    let key = (ptr, address, len);
+    if refreshed.insert(key) {
+        copies.push(make_step(payload.clone(), address, len, ask));
+    }
+}
+
+#[cfg(test)]
+fn record_refresh_steps_many<T: Clone, S>(
+    refreshed: &mut FastSet<(usize, usize, usize)>,
+    copies: &mut Vec<S>,
+    asks: &[(usize, &T, usize, usize, Ask)],
+    mut make_step: impl FnMut(T, usize, usize, Ask) -> S,
+) {
+    if asks.is_empty() {
+        return;
+    }
+    copies.reserve(asks.len());
+    refreshed.reserve(asks.len());
+    for &(ptr, payload, address, len, ask) in asks {
+        record_refresh_step(refreshed, copies, ptr, payload, address, len, ask, &mut make_step);
+    }
+}
+
 /// Formats the `LARP_FRAME_TIMELINE=1` info line summarizing the heap-buffer
 /// pass and submit-time unwatched whole copies. Safe against `frames <= 0.0`
 /// (produces zeros rather than NaN/Inf).
+#[allow(clippy::too_many_arguments)]
 fn format_heap_timeline_line(
     frames: f64,
     picked: f64,
@@ -16082,12 +16155,14 @@ fn format_heap_timeline_line(
     picked_copies: f64,
     unwatched_whole: [u64; 5],
     heap_unwatched_asked: [u64; 3],
+    heap_pass_phase_us: [u64; 4],
 ) -> String {
     let denom = if frames > 0.0 && frames.is_finite() { frames } else { 0.0 };
     let per_frame = |v: u64| if denom > 0.0 { v as f64 / denom } else { 0.0 };
     let safe = |v: f64| if denom > 0.0 && v.is_finite() { v } else { 0.0 };
     let u = unwatched_whole.map(per_frame);
     let a = heap_unwatched_asked.map(per_frame);
+    let p = heap_pass_phase_us.map(|us| per_frame(us) / 1e3);
     let picked = safe(picked);
     let picked_ms = safe(picked_ms);
     let picked_views = safe(picked_views);
@@ -16095,7 +16170,8 @@ fn format_heap_timeline_line(
     format!(
         "frame timeline: heap pass {picked:.2} passes/frame, walk {picked_ms:.2} ms/frame, {picked_views:.0} views, \
          {picked_copies:.0} copies; unwatched whole copies at submit {:.2} ms/frame {:.1} MB/frame ({:.0} copies), \
-         heap-pass share {:.2} ms/frame {:.1} MB/frame (asked {:.1} MB over {:.0} copies, {:.0} skipped by the 1/frame gate)",
+         heap-pass share {:.2} ms/frame {:.1} MB/frame (asked {:.1} MB over {:.0} copies, {:.0} skipped by the 1/frame gate); \
+         walk phases: events {:.2} ms, slots {:.2} ms, spans {:.2} ms, asks {:.2} ms",
         u[1] / 1e6,
         u[0] / 1_048_576.0,
         u[2],
@@ -16104,6 +16180,10 @@ fn format_heap_timeline_line(
         a[0] / 1_048_576.0,
         a[1],
         a[2],
+        p[0],
+        p[1],
+        p[2],
+        p[3],
     )
 }
 
@@ -17639,6 +17719,7 @@ mod per_draw_tests {
         // unwatched_whole: 50 MiB total (5.0 MB/f), 25 ms total (2.50 ms/f), 30 copies (3/f),
         //                  heap-pass share 30 MiB (3.0 MB/f), 15 ms (1.50 ms/f)
         // heap_unwatched_asked: 40 MiB asked (4.0 MB/f), 20 copies (2/f), 10 skipped (1/f)
+        // heap_pass_phase_us: 1_200 us (0.12 ms/f), 3_400 us (0.34 ms/f), 500 us (0.05 ms/f), 2_400 us (0.24 ms/f)
         let line = format_heap_timeline_line(
             10.0,
             1.0,
@@ -17647,12 +17728,14 @@ mod per_draw_tests {
             14.0,
             [50 * mib, 25_000_000, 30, 30 * mib, 15_000_000],
             [40 * mib, 20, 10],
+            [1_200, 3_400, 500, 2_400],
         );
         assert_eq!(
             line,
             "frame timeline: heap pass 1.00 passes/frame, walk 0.75 ms/frame, 120 views, \
              14 copies; unwatched whole copies at submit 2.50 ms/frame 5.0 MB/frame (3 copies), \
-             heap-pass share 1.50 ms/frame 3.0 MB/frame (asked 4.0 MB over 2 copies, 1 skipped by the 1/frame gate)"
+             heap-pass share 1.50 ms/frame 3.0 MB/frame (asked 4.0 MB over 2 copies, 1 skipped by the 1/frame gate); \
+             walk phases: events 0.12 ms, slots 0.34 ms, spans 0.05 ms, asks 0.24 ms"
         );
 
         // Zero, negative, and NaN frames must never produce NaN or Inf.
@@ -17665,6 +17748,7 @@ mod per_draw_tests {
                 5.0,
                 [10 * mib, 5_000_000, 4, 2 * mib, 1_000_000],
                 [8 * mib, 3, 1],
+                [1_000, 2_000, 3_000, 4_000],
             );
             assert!(!zero_line.contains("NaN"), "unexpected NaN in {zero_line}");
             assert!(!zero_line.contains("inf"), "unexpected inf in {zero_line}");
@@ -17672,9 +17756,48 @@ mod per_draw_tests {
                 zero_line,
                 "frame timeline: heap pass 0.00 passes/frame, walk 0.00 ms/frame, 0 views, \
                  0 copies; unwatched whole copies at submit 0.00 ms/frame 0.0 MB/frame (0 copies), \
-                 heap-pass share 0.00 ms/frame 0.0 MB/frame (asked 0.0 MB over 0 copies, 0 skipped by the 1/frame gate)"
+                 heap-pass share 0.00 ms/frame 0.0 MB/frame (asked 0.0 MB over 0 copies, 0 skipped by the 1/frame gate); \
+                 walk phases: events 0.00 ms, slots 0.00 ms, spans 0.00 ms, asks 0.00 ms"
             );
         }
+    }
+
+    #[test]
+    fn batched_refresh_keys_equal_sequential() {
+        let mut seq_refreshed: FastSet<(usize, usize, usize)> = FastSet::default();
+        let mut seq_copies: Vec<(u32, usize, usize)> = Vec::new();
+        let mut batch_refreshed: FastSet<(usize, usize, usize)> = FastSet::default();
+        let mut batch_copies: Vec<(u32, usize, usize)> = Vec::new();
+
+        // Pre-populate one already-refreshed key to verify dedup against existing state.
+        seq_refreshed.insert((0x1000, 0x2000, 256));
+        batch_refreshed.insert((0x1000, 0x2000, 256));
+
+        let payloads = [1u32, 2, 3, 4];
+        let asks: Vec<(usize, &u32, usize, usize, Ask)> = vec![
+            (0x1000, &payloads[0], 0x2000, 256, Ask::sized(crate::askwhy::Who::HeapViews, 256)), // already present
+            (0x1000, &payloads[0], 0x2000, 512, Ask::sized(crate::askwhy::Who::HeapViews, 512)), // different len
+            (0x2000, &payloads[1], 0x3000, 128, Ask::sized(crate::askwhy::Who::HeapViews, 128)),
+            (0x2000, &payloads[1], 0x3000, 128, Ask::sized(crate::askwhy::Who::HeapViews, 128)), // dup in batch
+            (0x3000, &payloads[2], 0x3000, 128, Ask::sized(crate::askwhy::Who::HeapViews, 128)), // diff ptr, same range
+            (0x1000, &payloads[0], 0x2000, 512, Ask::sized(crate::askwhy::Who::HeapViews, 512)), // dup in batch
+            (0x4000, &payloads[3], 0x4000, 64, Ask::sized(crate::askwhy::Who::HeapViews, 64)),
+        ];
+
+        for &(ptr, payload, addr, len, ask) in &asks {
+            record_refresh_step(&mut seq_refreshed, &mut seq_copies, ptr, payload, addr, len, ask, |p, a, l, _| (p, a, l));
+        }
+        record_refresh_steps_many(&mut batch_refreshed, &mut batch_copies, &asks, |p, a, l, _| (p, a, l));
+
+        assert_eq!(batch_refreshed, seq_refreshed);
+        assert_eq!(batch_copies, seq_copies);
+        assert_eq!(batch_copies, vec![(1, 0x2000, 512), (2, 0x3000, 128), (3, 0x3000, 128), (4, 0x4000, 64)]);
+
+        // Empty batch is a no-op.
+        let empty: &[(usize, &u32, usize, usize, Ask)] = &[];
+        record_refresh_steps_many(&mut batch_refreshed, &mut batch_copies, empty, |p, a, l, _| (p, a, l));
+        assert_eq!(batch_refreshed, seq_refreshed);
+        assert_eq!(batch_copies, seq_copies);
     }
 
     #[test]

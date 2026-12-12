@@ -332,6 +332,9 @@ test('parseHeapTimelineLine parses PR #78 5-second heap timeline lines including
   assert.equal(parsed.askedMb, 4.0);
   assert.equal(parsed.askedCopies, 2);
   assert.equal(parsed.skippedByGate, 1);
+  // Appended walk phases breakdown stays backwards-compatible with parseHeapTimelineLine.
+  const withPhases = `${line}; walk phases: events 0.12 ms, slots 0.34 ms, spans 0.05 ms, asks 0.24 ms`;
+  assert.deepEqual(parseHeapTimelineLine(withPhases), parsed);
   assert.equal(parseHeapTimelineLine('unrelated info line'), null);
 });
 

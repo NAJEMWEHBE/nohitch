@@ -201,6 +201,11 @@ fn is_heap_attributed(heap_asked: u64, current_frame: u64) -> bool {
 }
 
 #[inline]
+fn clamp_refresh_len(start: u64, copy_len: u64, address: u64, len: u64) -> u64 {
+    len.min(start + copy_len - address)
+}
+
+#[inline]
 fn record_unwatched_whole(bytes: u64, ns: u64, heap_asked: u64, current_frame: u64) {
     UNWATCHED_WHOLE[0].fetch_add(bytes, Ordering::Relaxed);
     UNWATCHED_WHOLE[1].fetch_add(ns, Ordering::Relaxed);
@@ -1773,6 +1778,13 @@ impl Shadow {
         address - self.start
     }
 
+    /// Clamps a refresh length `[address, address + len)` to this copy's
+    /// `[start, start + self.len)` bounds, matching [`Shadow::refresh`].
+    #[inline]
+    pub(crate) fn clamp_refresh_len(&self, address: u64, len: u64) -> u64 {
+        clamp_refresh_len(self.start, self.len, address, len)
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
@@ -1783,7 +1795,7 @@ impl Shadow {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
+        let len = self.clamp_refresh_len(address, len);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -1796,7 +1808,7 @@ impl Shadow {
         if self.owned {
             return list.holds_copy(self);
         }
-        let len = len.min(self.start + self.len - address);
+        let len = self.clamp_refresh_len(address, len);
         list.refresh_asked(self, address as usize, len as usize)
     }
 
@@ -4917,5 +4929,27 @@ mod tests {
         // Already NOT_WATCHED (2) never fires.
         let already = AtomicU8::new(NOT_WATCHED);
         assert!(!transition_to_not_watched(&already));
+    }
+
+    #[test]
+    fn refresh_clamp_matches_shadow_refresh() {
+        let cases = [
+            // (start, copy_len, address, len)
+            (0x1000u64, 0x1000u64, 0x1000u64, 0x1000u64),         // exact copy
+            (0x1000, 0x1000, 0x1200, 0x400),                      // interior
+            (0x1000, 0x1000, 0x1200, 0x2000),                     // overshoot past end
+            (0x1000, 0x1000, 0x2000, 0x100),                      // at end -> 0
+            (0x1000, 0x1000, 0x1400, 0),                          // zero len
+            (0x7FFF_0000_0000, 0x8000, 0x7FFF_0000_1000, 0x9000), // high address overshoot
+            (0x7FFF_0000_0000, 0x8000, 0x7FFF_0000_1000, 0x1000), // high address interior
+        ];
+        for (start, copy_len, address, len) in cases {
+            let expected = len.min(start + copy_len - address);
+            assert_eq!(
+                clamp_refresh_len(start, copy_len, address, len),
+                expected,
+                "mismatch for start={start:#x} copy_len={copy_len:#x} address={address:#x} len={len:#x}"
+            );
+        }
     }
 }
