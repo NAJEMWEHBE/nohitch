@@ -445,6 +445,7 @@ export function ProfilesPanel({
 
   // DLSS RR and XeSS have no Runtime support: the Deck never sends them (LARP_UPSCALER takes off, dlss, fsr).
   const upscalers: { id: UpscalerMode; label: string; supported: boolean }[] = [
+    // LARP_UPSCALER=off: the title keeps its own upscaler (it renders at two thirds of the output).
     { id: 'native', label: t('profiles.upscaler.native'), supported: true },
     { id: 'dlss_sr', label: t('profiles.upscaler.dlss_sr'), supported: hardwareTier === 'nvidia-rtx' },
     { id: 'dlss_rr', label: t('profiles.upscaler.dlss_rr'), supported: hardwareTier === 'nvidia-rtx' },

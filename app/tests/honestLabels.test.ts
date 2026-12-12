@@ -15,7 +15,7 @@ import {
   launchSettingsFor,
 } from '../src/contracts/launch';
 import { adaptRuntimeStall } from '../src/contracts/runtimeFeed';
-import { STOCK_PROFILES } from '../src/contracts/telemetry';
+import { NO_REPLACEMENT_SHADERS_LABEL, STOCK_PROFILES } from '../src/contracts/telemetry';
 import { SETUP_PREVIEW_LABEL, SETUP_STEPS } from '../src/contracts/setupWizard';
 import setupWizardSource from '../src/components/SetupWizardPanel.tsx?raw';
 
@@ -127,10 +127,11 @@ describe('All Settings pause text', () => {
 });
 
 describe('setup wizard', () => {
-  const render = (summary: string | null) =>
+  // No replacement shaders ship: the bundled inventory the Deck passes in is empty.
+  const render = (summary: string | null, shaderCount = 0) =>
     renderToStaticMarkup(
       createElement(SetupWizardPanel, {
-        shaderCount: 7,
+        shaderCount,
         hardwareLabel: 'NVIDIA RTX',
         hostProbeSummary: summary,
         onRunHostProbe: () => {},
@@ -168,6 +169,24 @@ describe('setup wizard', () => {
     expect(recovery).toMatch(/crash rollback.*Not built yet/i);
     expect(recovery).toMatch(/Portable.*Not built yet/i);
     expect(html).not.toMatch(/are supported without admin prompts/);
+  });
+
+  it('says plainly that no replacement shaders ship, and counts them when some do', () => {
+    const none = render(null).replace(/<[^>]+>/g, ' ');
+    expect(none).toContain(NO_REPLACEMENT_SHADERS_LABEL);
+    expect(none).not.toMatch(/\b0 shaders in the bundled inventory/);
+    const some = render(null, 3).replace(/<[^>]+>/g, ' ');
+    expect(some).toMatch(/3 shaders in the bundled inventory/);
+    expect(some).not.toContain(NO_REPLACEMENT_SHADERS_LABEL);
+  });
+});
+
+describe('Preflight Health with no replacement shaders', () => {
+  it('says no replacement shaders ship and every program runs as translated', () => {
+    const html = renderToStaticMarkup(createElement(App));
+    const health = section(html, 'Preflight Health', 'Hardware profile');
+    expect(health).toMatch(/No replacement shaders ship · every program runs as translated/);
+    expect(health).not.toMatch(/\b0 bundled shaders/);
   });
 });
 

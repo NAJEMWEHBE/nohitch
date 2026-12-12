@@ -7,6 +7,7 @@ import {
 } from '../contracts/setupWizard';
 import { useI18n } from '../i18n/context';
 import type { TranslationKey } from '../i18n/types';
+import { NO_REPLACEMENT_SHADERS_LABEL } from '../contracts/telemetry';
 
 interface SetupWizardPanelProps {
   shaderCount: number;
@@ -104,7 +105,7 @@ export function SetupWizardPanel({
             {hostProbeSummary
               ? t('setup.measuredHost', { summary: hostProbeSummary })
               : t('setup.selectedProfilePreview', { hardwareLabel })}{' '}
-            · {t('setup.bundledShadersCount', { count: shaderCount })}
+            · {shaderCount === 0 ? NO_REPLACEMENT_SHADERS_LABEL : t('setup.bundledShadersCount', { count: shaderCount })}
           </span>
 
           <div style={{ border: 'var(--kd-rule)' }}>{performedSteps.map(stepRow)}</div>

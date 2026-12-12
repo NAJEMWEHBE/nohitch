@@ -1525,7 +1525,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             // The multiply and the add above in one instruction: a prefix times a plain size,
             // onto the reserved base or not. The compiler makes it where every lane takes the
             // same number of slots (the first lane reserves count * size, each lane takes
-            // base + prefix * size; the four mip-scan passes at 0x6b4 / 0x61c).
+            // base + prefix * size; the four mip-scan passes' appends).
             ("v_mad_u32_u24", [Wave::Prefix, Wave::Plain, c] | [Wave::Plain, Wave::Prefix, c]) if !wild(*c) => {
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
@@ -1662,9 +1662,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     // A guarded write leaves the old value in the lanes outside EXEC: mixed,
                     // but plain to what reads it under the same guard (`own`). The compiler
                     // reuses a register that held a prefix for the record the lanes store
-                    // (a temporal-resolve pass with frame statistics at 0x2098: v4, the count
-                    // below from 0x2060, becomes a copy of the record under the guard of the
-                    // store at 0x20a4).
+                    // (a temporal-resolve pass with frame statistics: the register holding the
+                    // count below becomes a copy of the record under the guard of the record's
+                    // store).
                     if let Some(g) = guard
                         && matches!(r, Reg::V(_))
                         && kw == Wave::Plain
@@ -6699,7 +6699,7 @@ impl<'a> Lower<'a> {
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
         // A read is a load every lane that gets here makes, whose result a lane outside EXEC
         // drops (`write`): such a lane's address register holds whatever it last got (a
-        // texel's float bits in the first mip-scan pass at 0x424), and the load would follow it out of
+        // texel's float bits in the first mip-scan pass's 2 x 2 reduction), and the load would follow it out of
         // the group's memory. A console wave run as two host waves has its skips left out so
         // that every lane walks to the barriers, which puts many lanes there outside EXEC:
         // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.

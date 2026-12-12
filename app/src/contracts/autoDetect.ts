@@ -378,6 +378,7 @@ export function recommendForHost(
   const biasWord = tr(BIAS_WORD_KEYS[t.bias as AutoDetectBias]);
   let qualityReason: string;
   if (upscalerMode === 'native') {
+    // LARP_UPSCALER=off keeps the title's own upscaler, which sets its own render size.
     qualityReason = tr('autoDetect.reason.qualityNative', { quality: qualityLabel, scale: scalePct });
   } else if (quality !== t.baseUpscalerQuality) {
     const kept = quality === 'Native AA' ? tr('autoDetect.reason.qualityKeptAa') : '';
@@ -400,6 +401,7 @@ export function recommendForHost(
 
   const multiplier = generator === 'dlss' ? T.frameGenMultiplier : FSR_MULTIPLIER;
   const minBase = T.frameGenMinBaseFps;
+  // VSync and VRR tearing have no Runtime setting: the Deck sends nothing for them.
   const presentText = presentMode === 'tearing_vrr'
     ? tr('autoDetect.reason.fgPresentVrr')
     : tr('autoDetect.reason.fgPresentVsync');

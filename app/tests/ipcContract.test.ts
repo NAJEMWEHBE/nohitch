@@ -139,6 +139,22 @@ describe('IPC contract: UI <-> Tauri backend', () => {
     expect(problems).toEqual([]);
   });
 
+  it('checks array elements and tuple positions, not only that a field is an array', () => {
+    const status = fixtures.get('RuntimeProcessStatus') as Record<string, unknown>;
+    expect(compareInterfaceWithSample('RuntimeProcessStatus', status, typeIndex)).toEqual([]);
+    // log_tail is string[] in the UI: numbers must be caught.
+    const numbers = compareInterfaceWithSample('RuntimeProcessStatus', { ...status, log_tail: [1, 2] }, typeIndex);
+    expect(numbers.join('\n')).toMatch(/log_tail\[0\]/);
+
+    // sent_env is Array<[string, string]>: a number in the value position must be caught.
+    const launch = fixtures.get('LaunchOutcome') as Record<string, unknown>;
+    expect(compareInterfaceWithSample('RuntimeLaunchResult', launch, typeIndex)).toEqual([]);
+    const badPair = compareInterfaceWithSample('RuntimeLaunchResult', { ...launch, sent_env: [['LARP_X', 8]] }, typeIndex);
+    expect(badPair.join('\n')).toMatch(/sent_env\[0\]\[1\]/);
+    const shortPair = compareInterfaceWithSample('RuntimeLaunchResult', { ...launch, sent_env: [['LARP_X']] }, typeIndex);
+    expect(shortPair.join('\n')).toMatch(/sent_env\[0\]/);
+  });
+
   it("each invoke's result type matches what the backend returns, field by field", () => {
     const problems = invokes.flatMap((call) => {
       const cmd = call.command ? backend.get(call.command) : undefined;

@@ -1,0 +1,41 @@
+{
+  "generatedAt": "2026-12-12T07:39:37.481Z",
+  "sourceBase": "ce4db14 (cnf src_3 / 67a25de)",
+  "totalShaders": 1,
+  "byStage": {
+    "compute": 1
+  },
+  "withViews": 0,
+  "withInterface": 0,
+  "withRayQuery": 0,
+  "withPrecisionGuard": 1,
+  "totalPreciseQualifiers": 3,
+  "precisionFaults": 0,
+  "rootSigViolations": 0,
+  "orphanCompanions": [],
+  "hardcodedNvHeapCount": 0,
+  "hardcodedNvNullCount": 0,
+  "ok": true,
+  "items": [
+    {
+      "file": "f00000000000c0de.compute.hlsl",
+      "hash": "f00000000000c0de",
+      "stage": "compute",
+      "bytes": 489,
+      "lines": 13,
+      "preciseCount": 3,
+      "rayQueries": 0,
+      "hasViews": false,
+      "hasInterface": false,
+      "hasPositions": false,
+      "hasHeap": false,
+      "hasRgb9e5": false,
+      "unguardedRgb9e5Lines": 0,
+      "unresolvedRgb9e5Inputs": 0,
+      "hasEmbeddedRootSig": false,
+      "hardcodedNvHeapSlot": false,
+      "hardcodedNvNullSlot": false,
+      "precisionGuardStatus": "guarded"
+    }
+  ]
+}

@@ -11,6 +11,7 @@ import {
   computeMetrics,
   compareCaptures,
   formatMarkdownScorecard,
+  isSameFile,
 } from './bench-harness.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -676,6 +677,10 @@ test('14. CLI --capture reads the Runtime state-dir file and a JSONL of snapshot
     const rep3 = JSON.parse(r3.stdout);
     const gate = rep3.gates.find((g) => g.id === 'peakCommitMiB');
     assert.equal(gate.candidate, null);
+    // No commit-used figure means the budget cannot be shown to hold: a failed gate.
+    assert.equal(gate.passed, false);
+    assert.equal(rep3.verdict, 'FAIL');
+    assert.equal(r3.status, 1, r3.stderr);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -722,4 +727,211 @@ test('15. Comparing two Runtime snapshots gates on the Runtime\'s own 1% and 0.1
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// A JSONL of Runtime snapshots: `count` distinct samples of `ft` microseconds,
+// with `stallAt` samples of 80 ms, all under one Runtime summary.
+function snapshotSeries(count, { ft = 16_670, stallAt = [], low1 = 50, low01 = 40 } = {}) {
+  const lines = [];
+  for (let i = 0; i < count; i += 1) {
+    const frameTime = stallAt.includes(i) ? 80_000 : ft;
+    lines.push(
+      rustSnapshotJson(
+        runtimeSnapshot(
+          { low_1pct_fps: low1, low_01pct_fps: low01, frames: 1000 + i },
+          { frame: i, timestamp_us: (i + 1) * 20_000, frame_time_us: frameTime }
+        )
+      )
+    );
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+test('16. Both captures use one low estimator: 99 and 100 snapshot samples of one run do not flip the source', () => {
+  const base = parseTelemetryContent(snapshotSeries(99), 'base.jsonl');
+  const cand = parseTelemetryContent(snapshotSeries(100), 'cand.jsonl');
+  const report = compareCaptures(base, cand);
+  assert.equal(report.lows.baseline.source, report.lows.candidate.source);
+  assert.equal(report.lows.baseline.source, 'runtime');
+  assert.equal(report.gates.find((g) => g.id === 'low1Fps').passed, true);
+  assert.equal(report.gates.find((g) => g.id === 'low01Fps').passed, true);
+  assert.equal(report.verdict, 'PASS');
+});
+
+test('17. Stalls seen only in sampled Runtime snapshots are reported but never decide the verdict', () => {
+  // Under and over the 100-frame line: one sampled 80 ms frame decides neither the stall
+  // gate nor (through the sampled frame times) the low-FPS gates.
+  for (const count of [99, 120]) {
+    const base = parseTelemetryContent(snapshotSeries(count), 'base.jsonl');
+    const cand = parseTelemetryContent(snapshotSeries(count, { stallAt: [40] }), 'cand.jsonl');
+    const report = compareCaptures(base, cand);
+    const stall = report.gates.find((g) => g.id === 'stallCount');
+    assert.equal(stall.candidate, 1, String(count));
+    assert.equal(stall.judged, false);
+    assert.match(stall.detail, /not judged/i);
+    assert.equal(report.lows.candidate.source, 'runtime');
+    assert.equal(report.verdict, 'PASS', String(count));
+    assert.match(formatMarkdownScorecard(report), /\| NOT JUDGED \|/);
+  }
+
+  // Complete frame captures still gate on stalls.
+  const fullBase = parseTelemetryContent(buildJsonlCapture('nohitch.telemetry.v1', Array(200).fill(16.67)), 'b.jsonl');
+  const fullCand = parseTelemetryContent(
+    buildJsonlCapture('nohitch.telemetry.v1', [...Array(199).fill(16.67), 80]),
+    'c.jsonl'
+  );
+  const full = compareCaptures(fullBase, fullCand);
+  assert.equal(full.gates.find((g) => g.id === 'stallCount').passed, false);
+  assert.equal(full.verdict, 'FAIL');
+});
+
+test('18. Single-capture mode rejects comparison-only gates instead of silently ignoring them', () => {
+  const dir = makeTempDir();
+  try {
+    const cap = path.join(dir, 'run.jsonl');
+    fs.writeFileSync(cap, buildJsonlCapture('nohitch.telemetry.v1', [...Array(150).fill(16.67), 75]), 'utf8');
+    for (const flag of [['--max-new-stalls', '0'], ['--max-low1-drop-pct', '2'], ['--max-low01-drop-pct', '3']]) {
+      const r = runHarnessCli(['--capture', cap, ...flag]);
+      assert.equal(r.status, 2, flag[0]);
+      assert.match(r.stderr, new RegExp(`${flag[0]} compares two captures`));
+    }
+    const ok = runHarnessCli(['--capture', cap, '--max-commit-mb', '99999']);
+    assert.equal(ok.status, 0, ok.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('19. --md-out never overwrites an input capture, under any spelling of its path', () => {
+  const dir = makeTempDir();
+  try {
+    const cap = path.join(dir, 'run.jsonl');
+    const other = path.join(dir, 'other.jsonl');
+    const text = buildJsonlCapture('nohitch.telemetry.v1', Array(150).fill(16.67));
+    fs.writeFileSync(cap, text, 'utf8');
+    fs.writeFileSync(other, text, 'utf8');
+    const aliases = [cap, path.join(dir, '.', 'sub', '..', 'run.jsonl')];
+    if (process.platform === 'win32') aliases.push(cap.toUpperCase());
+    for (const out of aliases) {
+      const r = runHarnessCli(['--capture', cap, '--md-out', out]);
+      assert.equal(r.status, 2, out);
+      assert.match(r.stderr, /--md-out .*input capture/);
+      assert.equal(fs.readFileSync(cap, 'utf8'), text, 'capture untouched');
+    }
+    const r2 = runHarnessCli(['--baseline', cap, '--candidate', other, '--md-out', other]);
+    assert.equal(r2.status, 2);
+    assert.equal(fs.readFileSync(other, 'utf8'), text);
+    // A hard link is another name for the same file (same device and inode).
+    const link = path.join(dir, 'link-to-run.jsonl');
+    fs.linkSync(cap, link);
+    const r3 = runHarnessCli(['--capture', cap, '--md-out', link]);
+    assert.equal(r3.status, 2, r3.stderr);
+    assert.equal(fs.readFileSync(cap, 'utf8'), text, 'capture untouched through its hard link');
+    // A separate report path still works.
+    const md = path.join(dir, 'score.md');
+    assert.equal(runHarnessCli(['--capture', cap, '--md-out', md]).status, 0);
+    assert.ok(fs.existsSync(md));
+
+    // A symlink/junction + ".." output path must be checked natively BEFORE lexical
+    // path.resolve collapses "link/.." away.
+    const subDir = path.join(dir, 'sub');
+    const deepDir = path.join(subDir, 'deep');
+    fs.mkdirSync(deepDir, { recursive: true });
+    const nestedCap = path.join(subDir, 'nested.jsonl');
+    fs.writeFileSync(nestedCap, text, 'utf8');
+    const linkDir = path.join(dir, 'link');
+    try {
+      fs.symlinkSync(deepDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      // Direct symlink/junction alias (no "..") works on every OS.
+      const subLink = path.join(dir, 'sub-link');
+      fs.symlinkSync(subDir, subLink, process.platform === 'win32' ? 'junction' : 'dir');
+      const viaSubLink = path.join(subLink, 'nested.jsonl');
+      const rLink = runHarnessCli(['--capture', nestedCap, '--md-out', viaSubLink]);
+      assert.equal(rLink.status, 2, rLink.stderr);
+      assert.equal(fs.readFileSync(nestedCap, 'utf8'), text, 'capture untouched through dir link');
+
+      // On POSIX, the OS resolves link/.. through the symlink to sub/nested.jsonl.
+      if (process.platform !== 'win32') {
+        const rawDotDot = `${dir}/link/../nested.jsonl`;
+        const rDotDot = runHarnessCli(['--capture', nestedCap, '--md-out', rawDotDot]);
+        assert.equal(rDotDot.status, 2, rDotDot.stderr);
+        assert.equal(fs.readFileSync(nestedCap, 'utf8'), text, 'capture untouched through symlink + ..');
+      }
+    } catch (err) {
+      if (err?.code !== 'EPERM' && err?.code !== 'EACCES') throw err;
+    }
+
+    // Verify isSameFile passes the raw un-normalized arguments to native realpathSync and statSync
+    // before falling back to lexical path.resolve (covers POSIX symlink + ".." semantics on all OSes).
+    const rawOut = `${dir}${path.sep}link${path.sep}..${path.sep}nested.jsonl`;
+    const seenRealpath = [];
+    const seenStat = [];
+    const mockOps = {
+      realpathSync: {
+        native(p) {
+          seenRealpath.push(p);
+          if (p === rawOut) return nestedCap;
+          if (p === nestedCap) return nestedCap;
+          const e = new Error('ENOENT');
+          e.code = 'ENOENT';
+          throw e;
+        },
+      },
+      statSync(p) {
+        seenStat.push(p);
+        const e = new Error('ENOENT');
+        e.code = 'ENOENT';
+        throw e;
+      },
+    };
+    assert.equal(isSameFile(rawOut, nestedCap, mockOps), true);
+    assert.equal(seenRealpath[0], rawOut, 'realpathSync.native must receive the raw symlink/.. path');
+
+    // Same check when realpathSync differs (hard link behind symlink + "..") and statSync decides.
+    const seenStat2 = [];
+    const mockStatOps = {
+      realpathSync: {
+        native(p) {
+          return p === rawOut ? `${dir}/other-name` : nestedCap;
+        },
+      },
+      statSync(p) {
+        seenStat2.push(p);
+        if (p === rawOut || p === nestedCap) return { dev: 7n, ino: 42n };
+        const e = new Error('ENOENT');
+        e.code = 'ENOENT';
+        throw e;
+      },
+    };
+    assert.equal(isSameFile(rawOut, nestedCap, mockStatOps), true);
+    assert.equal(seenStat2[0], rawOut, 'statSync must receive the raw symlink/.. path');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('20. The parser reads the bytes the Rust writer produced (app/tests/fixtures/runtime, pinned by runtime_fixtures.rs)', () => {
+  const fixtures = path.join(__dirname, '..', 'app', 'tests', 'fixtures', 'runtime');
+  const withFrame = fs.readFileSync(path.join(fixtures, 'telemetry-frame-with-warnings.json'), 'utf8');
+  const parsed = parseTelemetryContent(withFrame, 'telemetry-frame-with-warnings.json');
+  assert.deepEqual(parsed.frametimesMs, [8.4]);
+  assert.equal(parsed.peakVramMiB, 6100);
+  assert.equal(parsed.minCommitAvailMiB, 9000);
+  assert.equal(parsed.shaderQueueMaxDepth, 3);
+  assert.equal(parsed.psoInFlightMax, 2);
+  assert.deepEqual(parsed.runtimeWarnings, ['commit_low', 'pso_backlog', 'frame_gen_stuck']);
+  assert.equal(parsed.runtimeSummary.frames, 300);
+  assert.equal(parsed.runtimeSummary.low1Fps, 50);
+  assert.equal(parsed.runtimeSummary.low01Fps, 40);
+
+  // The JavaScript stand-in used by the tests above writes the same fields in the
+  // same order as the Rust writer, so a rename on either side fails here.
+  const rust = JSON.parse(withFrame);
+  const js = JSON.parse(rustSnapshotJson(runtimeSnapshot()));
+  assert.deepEqual(Object.keys(js), Object.keys(rust));
+  assert.deepEqual(Object.keys(js.last), Object.keys(rust.last));
+
+  const empty = fs.readFileSync(path.join(fixtures, 'telemetry-no-frames-yet.json'), 'utf8');
+  assert.throws(() => parseTelemetryContent(empty, 'telemetry-no-frames-yet.json'), /holds no frame yet/);
+  assert.deepEqual(Object.keys(JSON.parse(rustSnapshotJson(runtimeSnapshot(EMPTY_SNAPSHOT)))), Object.keys(JSON.parse(empty)));
 });
