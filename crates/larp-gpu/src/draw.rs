@@ -1947,6 +1947,106 @@ pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// their logs keep); in a diagnostics build, the sweep's share
 /// (`SWEEP_PASSES`).
 pub(crate) static HEAP_PASS_WHY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Indexes of [`HEAP_PASS_STATS`].
+mod heap_stat {
+    /// Passes counted since the last line.
+    pub(super) const PASSES: usize = 0;
+    /// Slots named because the title wrote them.
+    pub(super) const WRITTEN: usize = 1;
+    /// Slots named by a release that ended their view.
+    pub(super) const RELEASED: usize = 2;
+    /// Slots named by a change of the host copies of their memory.
+    pub(super) const CHANGED: usize = 3;
+    /// Slots looked at by a pass over every slot.
+    pub(super) const ALL: usize = 4;
+    /// Full rebuilds of the watch index ([`super::WatchIndex`]).
+    pub(super) const REBUILDS: usize = 5;
+    /// Sorts of newly added watch keys into the index's small part.
+    pub(super) const MERGES: usize = 6;
+    /// Copy-change ranges the pass was told, before and after [`super::joined`].
+    pub(super) const CHANGES_RAW: usize = 7;
+    pub(super) const CHANGES_JOINED: usize = 8;
+    /// Index entries the change lookups looked at.
+    pub(super) const SCANNED: usize = 9;
+    /// Looked-at slots whose kept record came out identical.
+    pub(super) const SAME: usize = 10;
+    /// Nanoseconds inside `HostHeap::mirror` and inside
+    /// `descriptor::host::buffer_copy_watched`.
+    pub(super) const MIRROR_NS: usize = 11;
+    pub(super) const COPY_NS: usize = 12;
+    pub(super) const COUNT: usize = 13;
+}
+
+/// LARP_FRAME_TIMELINE: what the pass over the buffer views picked by index
+/// ([`State::heap_buffers`]) spends its time on, by [`heap_stat`]. Apart
+/// from [`HEAP_PASS_WHY`] (the frame line swaps that one): the pass says
+/// these itself every [`HEAP_PASS_STATS_EVERY`] passes and starts them over.
+static HEAP_PASS_STATS: [AtomicU64; heap_stat::COUNT] =
+    [const { AtomicU64::new(0) }; heap_stat::COUNT];
+/// Passes between two lines of [`HEAP_PASS_STATS`].
+const HEAP_PASS_STATS_EVERY: u64 = 256;
+
+/// The band of a watched range's width: under 64 KiB, under 1 MiB, under
+/// 16 MiB, larger.
+fn watch_width_band((start, end): (u64, u64)) -> usize {
+    match end.saturating_sub(start) {
+        w if w < 64 << 10 => 0,
+        w if w < 1 << 20 => 1,
+        w if w < 16 << 20 => 2,
+        _ => 3,
+    }
+}
+
+/// The line [`HEAP_PASS_STATS`] are said in: per pass over the passes
+/// counted, with the watch keys by [`watch_width_band`] as they are now.
+fn heap_pass_stats_line(stats: &[u64; heap_stat::COUNT], bands: [u64; 4]) -> String {
+    use heap_stat::*;
+    let passes = stats[PASSES];
+    let per = |i: usize| stats[i] as f64 / passes.max(1) as f64;
+    format!(
+        "heap pass, per pass over {passes} passes: named {:.1} written, {:.1} released, {:.1} by copy changes, {:.1} in \
+         all-slot passes; watch keys by width {} under 64 KiB, {} under 1 MiB, {} under 16 MiB, {} larger; index {:.2} \
+         full rebuilds, {:.2} merges; changes {:.1} before joining, {:.1} after; index entries scanned {:.1}; records \
+         unchanged {:.1}; inside mirror {:.0} us, inside buffer_copy_watched {:.0} us",
+        per(WRITTEN),
+        per(RELEASED),
+        per(CHANGED),
+        per(ALL),
+        bands[0],
+        bands[1],
+        bands[2],
+        bands[3],
+        per(REBUILDS),
+        per(MERGES),
+        per(CHANGES_RAW),
+        per(CHANGES_JOINED),
+        per(SCANNED),
+        per(SAME),
+        per(MIRROR_NS) / 1e3,
+        per(COPY_NS) / 1e3,
+    )
+}
+
+#[inline]
+fn heap_stat_add(timeline: bool, index: usize, n: u64) {
+    if timeline && n != 0 {
+        HEAP_PASS_STATS[index].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// [`HEAP_PASS_STATS`] as they are, started over.
+fn take_heap_pass_stats() -> [u64; heap_stat::COUNT] {
+    HEAP_PASS_STATS
+        .each_ref()
+        .map(|c| c.swap(0, Ordering::Relaxed))
+}
+
+/// Nanoseconds since `since`, if timed.
+#[inline]
+fn nanos_since(since: Option<std::time::Instant>) -> u64 {
+    since.map_or(0, |t| t.elapsed().as_nanos() as u64)
+}
 /// What the sweep's looks found that none of the events had named
 /// ([`Picks::unheard`]): a view that had ended; a view whose memory has no
 /// copy any more; a copy where there was none; another copy; another range
@@ -1972,6 +2072,22 @@ struct Picked {
     entry: Option<u32>,
 }
 
+impl Picked {
+    /// Whether two records are both there and say the same: the same copy
+    /// object and range, watched range and entry.
+    fn same(a: Option<&Picked>, b: Option<&Picked>) -> bool {
+        let (Some(a), Some(b)) = (a, b) else {
+            return false;
+        };
+        let copy = match (&a.copy, &b.copy) {
+            (None, None) => true,
+            (Some(x), Some(y)) => std::sync::Arc::ptr_eq(&x.0, &y.0) && (x.1, x.2) == (y.1, y.2),
+            _ => false,
+        };
+        copy && a.watch == b.watch && a.entry == b.entry
+    }
+}
+
 /// Sorted prefix-max index over [`Picks::by_watch`] keys so change-range
 /// lookups avoid scanning every watched range on every pass.
 #[derive(Default)]
@@ -1979,8 +2095,10 @@ struct WatchIndex {
     /// `(start, prefix_max_end, watch)` sorted ascending by `start` (then `end`).
     entries: Vec<(u64, u64, (u64, u64))>,
     dirty: bool,
-    #[cfg(test)]
+    /// Full rebuilds so far, and index entries the lookups looked at
+    /// ([`heap_stat`]).
     rebuilds: u64,
+    scanned: u64,
 }
 
 impl WatchIndex {
@@ -2005,10 +2123,7 @@ impl WatchIndex {
             entry.1 = max_end;
         }
         self.dirty = false;
-        #[cfg(test)]
-        {
-            self.rebuilds += 1;
-        }
+        self.rebuilds += 1;
     }
 }
 
@@ -2194,6 +2309,7 @@ impl Picks {
                 if start >= b {
                     break;
                 }
+                self.watch_index.scanned += 1;
                 if watch.1 > a
                     && let Some(at) = self.by_watch.get(&watch)
                 {
@@ -2209,6 +2325,7 @@ impl Picks {
                 if start >= b {
                     break;
                 }
+                self.watch_index.scanned += 1;
                 if watch.1 > a {
                     matched.push(start_idx + offset);
                 }
@@ -4215,6 +4332,7 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let index_before = (picks.watch_index.rebuilds, picks.watch_index.scanned);
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
@@ -4223,7 +4341,9 @@ impl State {
                 }
                 let released = slots.len();
                 if !changes.is_empty() {
+                    heap_stat_add(timeline, heap_stat::CHANGES_RAW, changes.len() as u64);
                     let changes = joined(changes);
+                    heap_stat_add(timeline, heap_stat::CHANGES_JOINED, changes.len() as u64);
                     picks.named_by_changes(&changes, &mut slots);
                 }
                 why[0] = written as u64;
@@ -4273,6 +4393,16 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        {
+            use heap_stat::*;
+            for (index, n) in [WRITTEN, RELEASED, CHANGED, ALL].into_iter().zip(why) {
+                heap_stat_add(timeline, index, n);
+            }
+            let index = &picks.watch_index;
+            heap_stat_add(timeline, REBUILDS, index.rebuilds - index_before.0);
+            heap_stat_add(timeline, SCANNED, index.scanned - index_before.1);
+        }
+        let (mut mirror_ns, mut copy_ns, mut same) = (0u64, 0u64, 0u64);
         let t1 = timeline.then(std::time::Instant::now);
         // Whether the device was there before the pass: a view that removes
         // it is named below.
@@ -4287,7 +4417,9 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let timed = timeline.then(std::time::Instant::now);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
+            mirror_ns += nanos_since(timed);
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
                     // Every 64 views while the device lives (a cheap query).
@@ -4307,7 +4439,10 @@ impl State {
                     }
                     // The copy the slot shows (`buffer_copy`), not the one
                     // the view's range alone would find.
-                    crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
+                    let timed = timeline.then(std::time::Instant::now);
+                    let found = crate::descriptor::host::buffer_copy_watched(view);
+                    copy_ns += nanos_since(timed);
+                    found.map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
                             if host.shows(index, &shadow.buffer) == Some(false) {
@@ -4320,6 +4455,9 @@ impl State {
                 }
                 _ => None,
             };
+            if timeline && Picked::same(_before.as_ref(), now.as_ref()) {
+                same += 1;
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
                 && let before = &_before
@@ -4370,6 +4508,20 @@ impl State {
         // Per host copy, the span its picked views cover ([`SpanBook`]'s cached snapshot).
         let views = picks.spans.views();
         let spans = picks.spans.snapshot();
+        if timeline {
+            heap_stat_add(timeline, heap_stat::MIRROR_NS, mirror_ns);
+            heap_stat_add(timeline, heap_stat::COPY_NS, copy_ns);
+            heap_stat_add(timeline, heap_stat::SAME, same);
+            let passes = HEAP_PASS_STATS[heap_stat::PASSES].fetch_add(1, Ordering::Relaxed) + 1;
+            if passes >= HEAP_PASS_STATS_EVERY {
+                let stats = take_heap_pass_stats();
+                let mut bands = [0u64; 4];
+                for &watch in picks.by_watch.keys() {
+                    bands[watch_width_band(watch)] += 1;
+                }
+                tracing::info!("{}", heap_pass_stats_line(&stats, bands));
+            }
+        }
         drop(kept);
         let t3 = timeline.then(std::time::Instant::now);
         // Memory that is not write-watched is copied whole by every refresh.
@@ -8888,6 +9040,38 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&snap10, &snap11));
         assert_eq!(snap11.as_ref(), &[(10, 100, 900)]);
         assert_eq!(book.views(), 2);
+    }
+
+    #[test]
+    fn heap_pass_stats_line_with_zero_passes() {
+        let stats = [0u64; heap_stat::COUNT];
+        assert_eq!(
+            heap_pass_stats_line(&stats, [0; 4]),
+            "heap pass, per pass over 0 passes: named 0.0 written, 0.0 released, 0.0 by copy changes, 0.0 in all-slot \
+             passes; watch keys by width 0 under 64 KiB, 0 under 1 MiB, 0 under 16 MiB, 0 larger; index 0.00 full \
+             rebuilds, 0.00 merges; changes 0.0 before joining, 0.0 after; index entries scanned 0.0; records unchanged \
+             0.0; inside mirror 0 us, inside buffer_copy_watched 0 us"
+        );
+        let mut stats = [0u64; heap_stat::COUNT];
+        stats[heap_stat::PASSES] = 2;
+        stats[heap_stat::WRITTEN] = 3;
+        stats[heap_stat::REBUILDS] = 1;
+        stats[heap_stat::SCANNED] = 10;
+        stats[heap_stat::MIRROR_NS] = 4_000;
+        let line = heap_pass_stats_line(&stats, [5, 6, 7, 8]);
+        let start = "heap pass, per pass over 2 passes: named 1.5 written,";
+        assert!(line.starts_with(start), "{line}");
+        let bands = "watch keys by width 5 under 64 KiB, 6 under 1 MiB, 7 under 16 MiB, 8 larger";
+        assert!(line.contains(bands), "{line}");
+        assert!(line.contains("index 0.50 full rebuilds"), "{line}");
+        assert!(line.contains("index entries scanned 5.0"), "{line}");
+        assert!(line.contains("inside mirror 2 us"), "{line}");
+        assert_eq!(watch_width_band((0, 0)), 0);
+        assert_eq!(watch_width_band((0, (64 << 10) - 1)), 0);
+        assert_eq!(watch_width_band((0, 64 << 10)), 1);
+        assert_eq!(watch_width_band((0, 1 << 20)), 2);
+        assert_eq!(watch_width_band((0, 16 << 20)), 3);
+        assert_eq!(watch_width_band((10, 5)), 0);
     }
 
     #[test]
