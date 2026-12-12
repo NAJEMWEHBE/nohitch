@@ -69,11 +69,15 @@ const BUILT_SUBRENDER_WORKERS: f64 = 5.0;
 const MAX_SUBRENDER_WORKERS: f64 = 8.0;
 /// The Runtime's commit reserve in GiB, 1 to 32 (`LARP_COMMIT_RESERVE_GB`).
 const MAX_COMMIT_RESERVE_GB: f64 = 32.0;
+/// The Runtime's pipeline cache cap in GiB, 1 to 64 (`LARP_PIPELINE_CACHE_CAP_GB`).
+const MAX_PIPELINE_CACHE_CAP_GB: f64 = 64.0;
+/// The Runtime's stall watchdog timeout in seconds, 0 to 300 (`LARP_STALL_S`).
+const MAX_STALL_SECONDS: f64 = 300.0;
 
 /// Every Runtime variable the Deck decides. Each launch either sets it or removes it
 /// from the child's environment, so a value left in the Deck's own environment never
 /// reaches the Runtime by accident (DRED is on for any value at all, even `0`).
-pub const DECK_RUNTIME_VARS: [&str; 10] = [
+pub const DECK_RUNTIME_VARS: [&str; 30] = [
     "LARP_PIPELINE_WORKERS",
     "LARP_FRAME_RATE",
     "LARP_UPSCALER",
@@ -84,6 +88,26 @@ pub const DECK_RUNTIME_VARS: [&str; 10] = [
     "LARP_D3D12_DRED",
     "LARP_PREWARM_MODE",
     "LARP_COMMIT_RESERVE_GB",
+    "LARP_BORDERLESS",
+    "LARP_RESOLUTION",
+    "LARP_EDGE_DPI_AWARE",
+    "LARP_EDGE_SCALING",
+    "LARP_REFLEX",
+    "LARP_SHARPENING",
+    "LARP_ANISOTROPY",
+    "LARP_SAMPLER_MIP_BIAS",
+    "LARP_TEXTURE_DETAIL",
+    "LARP_DLSS_PRESET",
+    "LARP_ALIAS_SHARE",
+    "LARP_PIPELINE_CACHE_CAP_GB",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_CORES",
+    "LARP_ASYNC_SUBMIT",
+    "LARP_BIND_CACHE",
+    "LARP_LOCKFREE_VIEWS",
+    "LARP_FRAME_TIMELINE",
+    "LARP_PERF_OVERLAY",
+    "LARP_STALL_S",
 ];
 
 /// Settings sent with a launch, as the Deck has them (camelCase over IPC). Each is
@@ -103,14 +127,17 @@ pub struct LaunchSettings {
     /// Deck upscaler mode: `native`, `dlss_sr` or `fsr` (`LARP_UPSCALER` off, dlss, fsr).
     #[serde(default)]
     pub upscaler_mode: Option<String>,
-    /// Catalog upscaler quality: `native_aa`, `quality`, `balanced` or `performance`
-    /// (`LARP_UPSCALER_SCALE`), sent only with DLSS or FSR.
+    /// Catalog upscaler quality: `native_aa`, `quality`, `balanced`, `performance` or
+    /// `ultra_performance` (`LARP_UPSCALER_SCALE`), sent only with DLSS or FSR.
     #[serde(default)]
     pub upscaler_quality: Option<String>,
     /// Deck present mode; only `frame_gen_dlss_g` and `frame_gen_fsr` have a Runtime knob
-    /// (`LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR` dlss or fsr).
+    /// (`LARP_FRAME_GENERATION` with `LARP_FRAME_GENERATOR` dlss or fsr).
     #[serde(default)]
     pub present_mode: Option<String>,
+    /// Frame generation multiplier: `2x`, `3x`, or `4x` for DLSS (FSR held to `2x`).
+    #[serde(default)]
+    pub frame_gen_multiplier: Option<String>,
     /// Sub-render (recording) workers: `LARP_SUBRENDER_WORKERS`, 5 (async compute on)
     /// or 6 to 8 (async compute off; default 8 when unset unless `LARP_ASYNC_COMPUTE=1`).
     #[serde(default)]
@@ -128,6 +155,69 @@ pub struct LaunchSettings {
     /// Commit reserve in GiB: `LARP_COMMIT_RESERVE_GB`, held to 1 to 32.
     #[serde(default)]
     pub commit_reserve_gb: Option<f64>,
+    /// Display window mode: `borderless` or `windowed` (`LARP_BORDERLESS`).
+    #[serde(default)]
+    pub window_mode: Option<String>,
+    /// Display explicit output resolution: `auto` or `1280x720`..`3840x2160` (`LARP_RESOLUTION`).
+    #[serde(default)]
+    pub resolution: Option<String>,
+    /// Display per-monitor DPI awareness: `off` or `on` (`LARP_EDGE_DPI_AWARE`).
+    #[serde(default)]
+    pub edge_dpi_aware: Option<String>,
+    /// Display swap-chain edge scaling: `stretch` or `none` (`LARP_EDGE_SCALING`).
+    #[serde(default)]
+    pub edge_scaling: Option<String>,
+    /// NVIDIA Reflex low latency: `off`, `on`, or `boost` (`LARP_REFLEX`).
+    #[serde(default)]
+    pub reflex: Option<String>,
+    /// Upscaler sharpening: `off` or `0.1`..`1.0` (`LARP_SHARPENING`).
+    #[serde(default)]
+    pub sharpening: Option<String>,
+    /// Anisotropic texture filtering floor: `auto`, `4`, `8`, or `16` (`LARP_ANISOTROPY`).
+    #[serde(default)]
+    pub anisotropy: Option<String>,
+    /// Sampler mip LOD bias: `auto`, `off`, `-0.5`, `-1.0`, or `-1.5` (`LARP_SAMPLER_MIP_BIAS`).
+    #[serde(default)]
+    pub sampler_mip_bias: Option<String>,
+    /// Streamed texture detail: `full` (`0`), `1`, or `2` (`LARP_TEXTURE_DETAIL`).
+    #[serde(default)]
+    pub texture_detail: Option<String>,
+    /// DLSS model preset: `auto`, `E`, `F`, `J`, `K`, `L`, or `M` (`LARP_DLSS_PRESET`).
+    #[serde(default)]
+    pub dlss_preset: Option<String>,
+    /// VRAM alias pool sharing: `auto`, `1`, or `0` (`LARP_ALIAS_SHARE`).
+    #[serde(default)]
+    pub alias_share: Option<String>,
+    /// Pipeline disk cache cap in GiB: held to 1 to 64 (`LARP_PIPELINE_CACHE_CAP_GB`).
+    #[serde(default)]
+    pub pipeline_cache_cap_gb: Option<f64>,
+    /// DirectStorage decode cache cap: `auto`, `2`, `4`, `8`, or `16` (`LARP_DSTORAGE_CACHE_GB`).
+    #[serde(default)]
+    pub dstorage_cache_gb: Option<String>,
+    /// Thread CPU core placement: `fast`, `split`, `fast-shared`, `title`, or `free` (`LARP_CORES`).
+    #[serde(default)]
+    pub cores: Option<String>,
+    /// Experimental async submit worker (`LARP_ASYNC_SUBMIT=1`).
+    #[serde(default)]
+    pub async_submit: bool,
+    /// Experimental draw bind cache (`LARP_BIND_CACHE=1`).
+    #[serde(default)]
+    pub bind_cache: bool,
+    /// Experimental lock-free descriptor views (`LARP_LOCKFREE_VIEWS=1`).
+    #[serde(default)]
+    pub lockfree_views: bool,
+    /// Diagnostics CPU frame timeline bar (`LARP_FRAME_TIMELINE=1`).
+    #[serde(default)]
+    pub frame_timeline: bool,
+    /// Diagnostics perf overlay (`LARP_PERF_OVERLAY=1`).
+    #[serde(default)]
+    pub perf_overlay: bool,
+    /// Diagnostics stall watchdog timeout in seconds: 0 to 300 (`LARP_STALL_S`).
+    #[serde(default)]
+    pub stall_seconds: Option<f64>,
+    /// Controls custom overlay hotkeys: `<toggle>,<cycle>` (`LARP_OVERLAY_KEYS`), default unset.
+    #[serde(default)]
+    pub overlay_keys: Option<String>,
 }
 
 /// The in-game performance overlay as the Deck has it (camelCase over IPC). Mirrors
@@ -344,6 +434,7 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
             "quality" => Some("0.6667"),
             "balanced" => Some("0.58"),
             "performance" => Some("0.5"),
+            "ultra_performance" => Some("0.3333"),
             _ => None,
         };
         match scale {
@@ -365,7 +456,26 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
     };
     match (s.present_mode.as_deref(), generator) {
         (_, Some((value, _))) if upscaling => {
-            put(&mut set, "LARP_FRAME_GENERATION", "2x".to_string());
+            let mult = match s.frame_gen_multiplier.as_deref() {
+                None | Some("2x") => "2x",
+                Some(m @ ("3x" | "4x")) => {
+                    if value == "fsr" {
+                        warnings.push(format!(
+                            "FSR Frame Generation supports 2x only ({m} needs DLSS); LARP_FRAME_GENERATION held to 2x."
+                        ));
+                        "2x"
+                    } else {
+                        m
+                    }
+                }
+                Some(other) => {
+                    warnings.push(format!(
+                        "Frame generation multiplier {other} is not one the Runtime takes (2x, 3x or 4x); LARP_FRAME_GENERATION held to 2x."
+                    ));
+                    "2x"
+                }
+            };
+            put(&mut set, "LARP_FRAME_GENERATION", mult.to_string());
             put(&mut set, "LARP_FRAME_GENERATOR", value.to_string());
         }
         (_, Some((_, name))) => warnings.push(format!(
@@ -423,12 +533,291 @@ pub fn settings_env(s: &LaunchSettings) -> SettingsEnv {
         }
     }
 
+    match s.window_mode.as_deref() {
+        None => {}
+        Some(mode @ ("borderless" | "windowed")) => put(&mut set, "LARP_BORDERLESS", mode.to_string()),
+        Some(other) => warnings.push(format!(
+            "Window mode {other} is not one the Runtime takes (borderless or windowed); LARP_BORDERLESS not sent."
+        )),
+    }
+
+    match s.resolution.as_deref() {
+        None | Some("auto") => {}
+        Some(res @ ("1280x720" | "1664x936" | "1920x1080" | "2560x1440" | "3840x2160")) => {
+            put(&mut set, "LARP_RESOLUTION", res.to_string());
+        }
+        Some(other) => warnings.push(format!(
+            "Output resolution {other} is not one the Runtime takes (auto, 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160); LARP_RESOLUTION not sent."
+        )),
+    }
+
+    match s.edge_dpi_aware.as_deref() {
+        None | Some("off") => {}
+        Some("on") => put(&mut set, "LARP_EDGE_DPI_AWARE", "on".to_string()),
+        Some(other) => warnings.push(format!(
+            "DPI awareness {other} is not one the Runtime takes (off or on); LARP_EDGE_DPI_AWARE not sent."
+        )),
+    }
+
+    match s.edge_scaling.as_deref() {
+        None | Some("stretch") => {}
+        Some("none") => put(&mut set, "LARP_EDGE_SCALING", "none".to_string()),
+        Some(other) => warnings.push(format!(
+            "Edge scaling {other} is not one the Runtime takes (stretch or none); LARP_EDGE_SCALING not sent."
+        )),
+    }
+
+    match s.reflex.as_deref() {
+        None => {}
+        Some(mode @ ("off" | "on" | "boost")) => put(&mut set, "LARP_REFLEX", mode.to_string()),
+        Some(other) => warnings.push(format!(
+            "NVIDIA Reflex {other} is not one the Runtime takes (off, on or boost); LARP_REFLEX not sent."
+        )),
+    }
+
+    match s.sharpening.as_deref() {
+        None => {}
+        Some("off") => put(&mut set, "LARP_SHARPENING", "off".to_string()),
+        Some("1") => put(&mut set, "LARP_SHARPENING", "1.0".to_string()),
+        Some(v @ ("0.1" | "0.2" | "0.3" | "0.4" | "0.5" | "0.6" | "0.7" | "0.8" | "0.9" | "1.0")) => {
+            put(&mut set, "LARP_SHARPENING", v.to_string());
+        }
+        Some(other) => warnings.push(format!(
+            "Upscaler sharpening {other} is not one the Runtime takes (off or 0.1 to 1.0); LARP_SHARPENING not sent."
+        )),
+    }
+
+    match s.anisotropy.as_deref() {
+        None | Some("auto") => {}
+        Some(v @ ("4" | "8" | "16")) => put(&mut set, "LARP_ANISOTROPY", v.to_string()),
+        Some(other) => warnings.push(format!(
+            "Anisotropic filtering {other} is not one the Runtime takes (auto, 4, 8 or 16); LARP_ANISOTROPY not sent."
+        )),
+    }
+
+    match s.sampler_mip_bias.as_deref() {
+        None | Some("auto") => {}
+        Some(v @ ("off" | "-0.5" | "-1.0" | "-1.5")) => put(&mut set, "LARP_SAMPLER_MIP_BIAS", v.to_string()),
+        Some(other) => warnings.push(format!(
+            "Sampler mip bias {other} is not one the Runtime takes (auto, off, -0.5, -1.0 or -1.5); LARP_SAMPLER_MIP_BIAS not sent."
+        )),
+    }
+
+    match s.texture_detail.as_deref() {
+        None => {}
+        Some("full" | "0") => put(&mut set, "LARP_TEXTURE_DETAIL", "0".to_string()),
+        Some(v @ ("1" | "2")) => put(&mut set, "LARP_TEXTURE_DETAIL", v.to_string()),
+        Some(other) => warnings.push(format!(
+            "Texture detail {other} is not one the Runtime takes (full, 0, 1 or 2); LARP_TEXTURE_DETAIL not sent."
+        )),
+    }
+
+    match s.dlss_preset.as_deref() {
+        None | Some("auto") => {}
+        Some(v @ ("E" | "F" | "J" | "K" | "L" | "M")) => put(&mut set, "LARP_DLSS_PRESET", v.to_string()),
+        Some(other) => warnings.push(format!(
+            "DLSS preset {other} is not one the Runtime takes (auto, E, F, J, K, L or M); LARP_DLSS_PRESET not sent."
+        )),
+    }
+
+    match s.alias_share.as_deref() {
+        None | Some("auto") => {}
+        Some(v @ ("1" | "0")) => put(&mut set, "LARP_ALIAS_SHARE", v.to_string()),
+        Some(other) => warnings.push(format!(
+            "VRAM alias sharing {other} is not one the Runtime takes (auto, 1 or 0); LARP_ALIAS_SHARE not sent."
+        )),
+    }
+
+    if let Some(n) = s.pipeline_cache_cap_gb {
+        match whole(n) {
+            Some(n) => {
+                let held = n.clamp(1.0, MAX_PIPELINE_CACHE_CAP_GB);
+                if !(1.0..=MAX_PIPELINE_CACHE_CAP_GB).contains(&n) {
+                    warnings.push(format!(
+                        "Pipeline cache cap {n} GiB: the Runtime takes 1 to {MAX_PIPELINE_CACHE_CAP_GB} GiB, held to {held}."
+                    ));
+                }
+                put(&mut set, "LARP_PIPELINE_CACHE_CAP_GB", format!("{held}"));
+            }
+            None => warnings.push(format!(
+                "Pipeline cache cap {n} is not a whole number; LARP_PIPELINE_CACHE_CAP_GB not sent."
+            )),
+        }
+    }
+
+    match s.dstorage_cache_gb.as_deref() {
+        None | Some("auto") => {}
+        Some(v @ ("2" | "4" | "8" | "16")) => put(&mut set, "LARP_DSTORAGE_CACHE_GB", v.to_string()),
+        Some(other) => warnings.push(format!(
+            "DirectStorage cache {other} is not one the Runtime takes (auto, 2, 4, 8 or 16); LARP_DSTORAGE_CACHE_GB not sent."
+        )),
+    }
+
+    match s.cores.as_deref() {
+        None => {}
+        Some(v @ ("fast" | "split" | "fast-shared" | "title" | "free")) => {
+            put(&mut set, "LARP_CORES", v.to_string());
+        }
+        Some(other) => warnings.push(format!(
+            "CPU core placement {other} is not one the Runtime takes (fast, split, fast-shared, title or free); LARP_CORES not sent."
+        )),
+    }
+
+    if s.async_submit {
+        put(&mut set, "LARP_ASYNC_SUBMIT", "1".to_string());
+    }
+    if s.bind_cache {
+        put(&mut set, "LARP_BIND_CACHE", "1".to_string());
+    }
+    if s.lockfree_views {
+        put(&mut set, "LARP_LOCKFREE_VIEWS", "1".to_string());
+    }
+    if s.frame_timeline {
+        put(&mut set, "LARP_FRAME_TIMELINE", "1".to_string());
+    }
+    if s.perf_overlay {
+        put(&mut set, "LARP_PERF_OVERLAY", "1".to_string());
+    }
+
+    if let Some(n) = s.stall_seconds {
+        match whole(n).filter(|n| (0.0..=MAX_STALL_SECONDS).contains(n)) {
+            Some(n) => put(&mut set, "LARP_STALL_S", format!("{n}")),
+            None => warnings.push(format!(
+                "Stall timeout {n} is not a whole number from 0 to {MAX_STALL_SECONDS}; LARP_STALL_S not sent."
+            )),
+        }
+    }
+
     let unset = DECK_RUNTIME_VARS
         .iter()
         .filter(|&&var| !set.iter().any(|(name, _)| name == var))
         .map(|&var| var.to_string())
         .collect();
     SettingsEnv { set, unset, warnings }
+}
+
+fn canonical_overlay_key(name: &str) -> Option<String> {
+    if let Some(rest) = name.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return Some(format!("f{n}"));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = name.strip_prefix("numpad") {
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit() {
+            return Some(name.to_string());
+        }
+        return None;
+    }
+    if name.len() == 1 {
+        let b = name.as_bytes()[0];
+        if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            return Some(name.to_string());
+        }
+    }
+    match name {
+        "insert" | "ins" => Some("insert".to_string()),
+        "delete" | "del" => Some("delete".to_string()),
+        "home" => Some("home".to_string()),
+        "end" => Some("end".to_string()),
+        "pageup" | "pgup" => Some("pageup".to_string()),
+        "pagedown" | "pgdn" => Some("pagedown".to_string()),
+        "pause" => Some("pause".to_string()),
+        "scrolllock" => Some("scrolllock".to_string()),
+        _ => None,
+    }
+}
+
+fn parse_overlay_chord(text: &str) -> Result<String, String> {
+    let cleaned: String = text
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '\t' | '-' | '_'))
+        .collect();
+    if cleaned.is_empty() {
+        return Err("Enter two keys split by a comma (for example rshift+f12,rshift+f11).".to_string());
+    }
+    let (modifier, key_part) = match cleaned.rsplit_once('+') {
+        Some((m, k)) => {
+            let norm = match m {
+                "rshift" | "rightshift" => "rshift",
+                "lshift" | "leftshift" => "lshift",
+                "rctrl" | "rightctrl" | "rcontrol" | "rightcontrol" => "rctrl",
+                "lctrl" | "leftctrl" | "lcontrol" | "leftcontrol" => "lctrl",
+                "ralt" | "rightalt" => "ralt",
+                "lalt" | "leftalt" => "lalt",
+                "shift" | "ctrl" | "control" | "alt" => {
+                    return Err(
+                        "Name the side of the modifier (rshift, lshift, rctrl, lctrl, ralt, lalt).".to_string()
+                    );
+                }
+                _ => return Err(format!("\"{m}\" is not a valid modifier.")),
+            };
+            (Some(norm), k)
+        }
+        None => (None, cleaned.as_str()),
+    };
+    let key = canonical_overlay_key(key_part).ok_or_else(|| {
+        let shown = if key_part.is_empty() { text.trim() } else { key_part };
+        format!("\"{shown}\" is not a recognised key.")
+    })?;
+    if matches!(key.as_str(), "f1" | "f9" | "f10") {
+        return Err(format!("{} is reserved for NoHitch (F1, F9, F10).", key.to_ascii_uppercase()));
+    }
+    Ok(match modifier {
+        Some(m) => format!("{m}+{key}"),
+        None => key,
+    })
+}
+
+/// Validates a custom `LARP_OVERLAY_KEYS` string (`<toggle>,<cycle>`).
+/// Empty or spaces-only is valid (means Runtime default `rshift+f12,rshift+f11`).
+pub fn validate_overlay_keys(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let mut parts = trimmed.split(',');
+    let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("Enter two keys split by a comma (toggle,cycle), for example rshift+f12,rshift+f11.".to_string());
+    };
+    let a = parse_overlay_chord(first)?;
+    let b = parse_overlay_chord(second)?;
+    if a == b {
+        return Err("The toggle key and cycle key cannot be the same.".to_string());
+    }
+    Ok(())
+}
+
+/// Plans `LARP_OVERLAY_KEYS` without ever removing it from the child's environment.
+/// Respects any non-empty value the user already set on this PC. Mirrored by `planOverlayKeysEnv`
+/// in contracts/launch.ts.
+pub fn overlay_keys_env(
+    overlay_keys: Option<&str>,
+    user_value: impl Fn(&'static str) -> Option<OsString>,
+) -> OverlayEnv {
+    let mut out = OverlayEnv::default();
+    let trimmed = overlay_keys.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return out;
+    }
+    if let Err(err) = validate_overlay_keys(trimmed) {
+        out.warnings.push(format!(
+            "Overlay hotkeys \"{trimmed}\" refused ({err}); LARP_OVERLAY_KEYS not sent."
+        ));
+        return out;
+    }
+    if user_value("LARP_OVERLAY_KEYS").is_some_and(|own| own.to_str().is_some_and(|s| !s.trim().is_empty())) {
+        out.warnings.push(format!(
+            "LARP_OVERLAY_KEYS is already set on this PC, so the Runtime uses that value; the Deck's choice ({trimmed}) is not sent."
+        ));
+    } else {
+        out.set.push(("LARP_OVERLAY_KEYS".to_string(), trimmed.to_string()));
+    }
+    out
 }
 
 /// Everything needed to start the child, decided before spawning.
@@ -675,9 +1064,11 @@ pub fn fall_back_to_fsr(env: &mut [(String, String)], files: VendorFiles) -> Vec
         None => false,
     };
 
+    let mut fell_back_to_fsr_fg = false;
     if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "LARP_FRAME_GENERATOR") {
         if v == "dlss" && !files.streamline {
             *v = "fsr".to_string();
+            fell_back_to_fsr_fg = true;
             if files.fidelityfx && upscaling {
                 warnings.push(NO_NVIDIA_FILES_WARNING.to_string());
             } else {
@@ -695,6 +1086,13 @@ pub fn fall_back_to_fsr(env: &mut [(String, String)], files: VendorFiles) -> Vec
             warnings.push(format!(
                 "FSR Frame Generation needs {FIDELITYFX}, which is not there, so no frames are generated."
             ));
+        }
+    }
+    if fell_back_to_fsr_fg {
+        if let Some((_, v)) = env.iter_mut().find(|(k, _)| k == "LARP_FRAME_GENERATION") {
+            if v != "2x" {
+                *v = "2x".to_string();
+            }
         }
     }
     warnings
@@ -738,8 +1136,11 @@ pub fn build_launch_plan(
     if let Some(layout) = mnk_bindings_in(&cwd, state_dir, std::env::var_os("LARP_MNK_BINDINGS")) {
         env.push(("LARP_MNK_BINDINGS".to_string(), layout.to_string_lossy().into_owned()));
     }
-    if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
-        env.push(("LARP_RESOLUTION_MAX".to_string(), size));
+    let explicit_resolution = env.iter().any(|(k, _)| k == "LARP_RESOLUTION");
+    if !explicit_resolution {
+        if let Some(size) = output_size_for(crate::dxgi_probe::primary_display_size(), user_output_size()) {
+            env.push(("LARP_RESOLUTION_MAX".to_string(), size));
+        }
     }
     // The vendors' runtimes for upscaling and frame generation (ADR 0006).
     let user_fsr = std::env::var_os("LARP_FSR_PATH");
@@ -770,6 +1171,9 @@ pub fn build_launch_plan(
     let overlay = overlay_env(settings.overlay.as_ref(), std::env::var_os);
     env.extend(overlay.set);
     warnings.extend(overlay.warnings);
+    let overlay_keys = overlay_keys_env(settings.overlay_keys.as_deref(), std::env::var_os);
+    env.extend(overlay_keys.set);
+    warnings.extend(overlay_keys.warnings);
 
     Ok(LaunchPlan {
         program: runtime_exe.to_path_buf(),
@@ -1986,7 +2390,13 @@ mod tests {
             assert!(has(&set, "LARP_UPSCALER", runtime), "{deck}");
         }
 
-        for (tier, scale) in [("native_aa", "1.0"), ("quality", "0.6667"), ("balanced", "0.58"), ("performance", "0.5")] {
+        for (tier, scale) in [
+            ("native_aa", "1.0"),
+            ("quality", "0.6667"),
+            ("balanced", "0.58"),
+            ("performance", "0.5"),
+            ("ultra_performance", "0.3333"),
+        ] {
             let set = env(LaunchSettings {
                 upscaler_mode: Some("dlss_sr".into()),
                 upscaler_quality: Some(tier.into()),
@@ -2124,6 +2534,110 @@ mod tests {
         assert_eq!(overlay.items, vec!["fps".to_string(), "vram".to_string()]);
         assert_eq!(overlay.position.as_deref(), Some("bottom-left"));
         assert_eq!(overlay.scale.as_deref(), Some("150"));
+    }
+
+    #[test]
+    fn phase1_settings_and_overlay_keys_round_trip_and_respect_rules() {
+        let s: LaunchSettings = serde_json::from_value(serde_json::json!({
+            "telemetry": true,
+            "upscalerMode": "dlss_sr",
+            "upscalerQuality": "ultra_performance",
+            "presentMode": "frame_gen_dlss_g",
+            "frameGenMultiplier": "4x",
+            "windowMode": "windowed",
+            "resolution": "2560x1440",
+            "edgeDpiAware": "on",
+            "edgeScaling": "none",
+            "reflex": "boost",
+            "sharpening": "0.4",
+            "anisotropy": "16",
+            "samplerMipBias": "-1.0",
+            "textureDetail": "1",
+            "dlssPreset": "K",
+            "aliasShare": "1",
+            "pipelineCacheCapGb": 32,
+            "dstorageCacheGb": "8",
+            "cores": "split",
+            "asyncSubmit": true,
+            "bindCache": true,
+            "lockfreeViews": true,
+            "frameTimeline": true,
+            "perfOverlay": true,
+            "stallSeconds": 45,
+            "overlayKeys": "rctrl+home,f6"
+        }))
+        .unwrap();
+        let out = settings_env(&s);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        for pair in [
+            ("LARP_UPSCALER_SCALE", "0.3333"),
+            ("LARP_FRAME_GENERATION", "4x"),
+            ("LARP_FRAME_GENERATOR", "dlss"),
+            ("LARP_BORDERLESS", "windowed"),
+            ("LARP_RESOLUTION", "2560x1440"),
+            ("LARP_EDGE_DPI_AWARE", "on"),
+            ("LARP_EDGE_SCALING", "none"),
+            ("LARP_REFLEX", "boost"),
+            ("LARP_SHARPENING", "0.4"),
+            ("LARP_ANISOTROPY", "16"),
+            ("LARP_SAMPLER_MIP_BIAS", "-1.0"),
+            ("LARP_TEXTURE_DETAIL", "1"),
+            ("LARP_DLSS_PRESET", "K"),
+            ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_PIPELINE_CACHE_CAP_GB", "32"),
+            ("LARP_DSTORAGE_CACHE_GB", "8"),
+            ("LARP_CORES", "split"),
+            ("LARP_ASYNC_SUBMIT", "1"),
+            ("LARP_BIND_CACHE", "1"),
+            ("LARP_LOCKFREE_VIEWS", "1"),
+            ("LARP_FRAME_TIMELINE", "1"),
+            ("LARP_PERF_OVERLAY", "1"),
+            ("LARP_STALL_S", "45"),
+        ] {
+            assert!(
+                out.set.contains(&(pair.0.to_string(), pair.1.to_string())),
+                "missing {pair:?} in {:?}",
+                out.set
+            );
+        }
+
+        // FSR fallback clamps 3x/4x DLSS FG down to 2x.
+        let mut fallback_env = env_of(&[
+            ("LARP_UPSCALER", "dlss"),
+            ("LARP_FRAME_GENERATION", "4x"),
+            ("LARP_FRAME_GENERATOR", "dlss"),
+        ]);
+        let _ = fall_back_to_fsr(&mut fallback_env, VendorFiles { fidelityfx: true, ..VendorFiles::default() });
+        assert!(fallback_env.contains(&("LARP_FRAME_GENERATOR".into(), "fsr".into())));
+        assert!(fallback_env.contains(&("LARP_FRAME_GENERATION".into(), "2x".into())));
+
+        // Explicit LARP_RESOLUTION skips LARP_RESOLUTION_MAX in build_launch_plan.
+        let state = temp_dir("explicit-res");
+        let plan = build_launch_plan(
+            &system32("where.exe"),
+            &system32("hostname.exe"),
+            &LaunchSettings { telemetry: true, resolution: Some("1920x1080".into()), ..Default::default() },
+            &state,
+        )
+        .unwrap();
+        assert!(plan.env.contains(&("LARP_RESOLUTION".into(), "1920x1080".into())));
+        assert!(plan.env.iter().all(|(k, _)| k != "LARP_RESOLUTION_MAX"));
+
+        // Overlay keys: empty -> nothing; valid -> sent unless PC env already sets it; invalid -> warning.
+        assert!(overlay_keys_env(None, |_| None).set.is_empty());
+        assert!(overlay_keys_env(Some("  "), |_| None).set.is_empty());
+        let ok = overlay_keys_env(Some("rctrl+home,f6"), |_| None);
+        assert_eq!(ok.set, vec![("LARP_OVERLAY_KEYS".into(), "rctrl+home,f6".into())]);
+        assert!(ok.warnings.is_empty());
+        let user_wins = overlay_keys_env(Some("rctrl+home,f6"), |_| Some(OsString::from("f5,f6")));
+        assert!(user_wins.set.is_empty());
+        assert_eq!(user_wins.warnings.len(), 1);
+        let reserved = overlay_keys_env(Some("rshift+f10,rshift+f11"), |_| None);
+        assert!(reserved.set.is_empty());
+        assert_eq!(reserved.warnings.len(), 1);
+        let sideless = overlay_keys_env(Some("shift+f12,rshift+f11"), |_| None);
+        assert!(sideless.set.is_empty());
+        assert_eq!(sideless.warnings.len(), 1);
     }
 
     #[test]

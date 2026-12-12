@@ -132,20 +132,44 @@ describe('wired and unwired labels', () => {
 
   it('lists as wired only the catalog rows that reach the Runtime', () => {
     expect([...RUNTIME_WIRED_CATALOG_IDS].sort()).toEqual([
+      'alias-share',
+      'anisotropy',
+      'cache-cap',
+      'cpu-cores',
+      'diag-frame-timeline',
+      'diag-perf-overlay',
+      'diag-stall-s',
+      'dlss-preset',
       'dred-mode',
+      'dstorage-cache',
+      'edge-dpi-aware',
+      'edge-scaling',
+      'exp-async-submit',
+      'exp-bind-cache',
+      'exp-lockfree-views',
+      'fg-multiplier',
       'input-mode',
+      'nvidia-reflex',
+      'output-resolution',
+      'overlay-keys',
+      'sampler-mip-bias',
       'shader-prewarm',
+      'texture-detail',
       'upscaler-quality',
+      'upscaler-sharpening',
+      'window-mode',
     ]);
     const unwired = listUnwiredCatalogIds([
       'window-mode',
       'upscaler-quality',
       'fg-floor',
+      'hdr-mode',
+      'rt-quality',
       'shader-prewarm',
       'dred-mode',
       'cache-cap',
     ]);
-    expect(unwired).toEqual(['window-mode', 'fg-floor', 'cache-cap']);
+    expect(unwired).toEqual(['fg-floor', 'hdr-mode', 'rt-quality']);
   });
 
   it('no longer offers the old NOHITCH_* launch-args builder the Runtime never read', () => {

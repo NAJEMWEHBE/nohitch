@@ -405,6 +405,7 @@ describe('i18n all 10 locales completeness, placeholders, RTL & render smoke', (
               Quality: 'settings.item.upscaler-quality.opt.quality',
               Balanced: 'settings.item.upscaler-quality.opt.balanced',
               Performance: 'settings.item.upscaler-quality.opt.performance',
+              'Ultra Performance': 'settings.item.upscaler-quality.opt.ultraPerformance',
             } as const
           )[rec.overrides['upscaler-quality']]
         );

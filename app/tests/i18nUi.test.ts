@@ -108,9 +108,10 @@ describe('i18n UI wiring & LanguageSwitcher', () => {
     for (const meta of SUPPORTED_LOCALES) {
       expect(html, `missing ${meta.nativeName} in Settings switcher`).toContain(meta.nativeName);
     }
-    // Honest wired / unwired labels stay intact.
+    // Honest wired labels stay intact and zero dead placeholder rows remain in ProfilesPanel.
     expect(html).toContain('Sent to the Runtime at launch');
-    expect(html).toContain('No Runtime support yet');
+    expect(html).not.toContain('No Runtime support yet');
+    expect(html).toContain('Reset Tab to Auto-Detect');
   });
 
   it('renders ProfilesPanel launch command placeholders bidi-safely in Arabic', () => {

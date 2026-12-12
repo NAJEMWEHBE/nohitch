@@ -150,7 +150,7 @@ export function createAutoTuner(profileData) {
 
   // "certain": the hardware or the user's answer settles it. "estimate": a sensible starting
   // point that was not measured on this PC.
-  function certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, ramDetected, vrr }) {
+  function certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, ramDetected, vrr, vramGiven }) {
     const sure = (yes) => (yes ? 'certain' : 'estimate');
     const frameGenHardwareCertain = frameGenBlock === 'fallback'
       || frameGenBlock === 'vendor'
@@ -165,6 +165,10 @@ export function createAutoTuner(profileData) {
       prewarmMode: 'certain',
       subrenderWorkers: 'estimate',
       dred: 'certain',
+      reflex: sure(frameGenHardwareCertain),
+      anisotropy: 'certain',
+      textureDetail: sure(vramGiven),
+      cores: 'certain',
     };
   }
 
@@ -195,6 +199,8 @@ export function createAutoTuner(profileData) {
     const discrete = vendor !== 'unknown' && vramGb >= T.discreteMinVramGb && !integratedByName;
     const dred = PROFILE_DATA.dred.mode;
     const prewarmMode = 'smart';
+    const anisotropy = bias === 'performance' ? 8 : 16;
+    const cores = 'fast';
     const dredReason = `DRED ${dred}: its GPU crash breadcrumbs cost about ${PROFILE_DATA.dred.costPercentMin} to ${PROFILE_DATA.dred.costPercentMax}% of performance, so they are only worth it while diagnosing GPU crashes.`;
 
     if (!discrete) {
@@ -205,6 +211,8 @@ export function createAutoTuner(profileData) {
       else if (!vramGiven) why = `${PROFILE_DATA.vendors[vendor].label} GPU with VRAM not given, so it is treated as integrated`;
       else why = `${PROFILE_DATA.vendors[vendor].label} GPU looks integrated (${fmtGb(vramGb)} dedicated VRAM, under ${T.discreteMinVramGb} GB)`;
       const targetFps = Math.min(F.targetFps, displayHz);
+      const textureDetail = '1';
+      const reflex = 'on';
       return {
         profileId: `fallback-${vendor}-safe-${ramTag}`,
         upscalerMode: F.upscalerMode,
@@ -242,7 +250,11 @@ export function createAutoTuner(profileData) {
         subrenderCoresText: cm.subrenderCoresText,
         prewarmMode,
         dred,
-        certainty: certaintyOf({ upscalerKnown: true, gpuGenConfirmed: false, frameGenBlock: 'fallback', targetFps, displayHz, displayDetected, ramDetected, vrr }),
+        reflex,
+        anisotropy,
+        textureDetail,
+        cores,
+        certainty: certaintyOf({ upscalerKnown: true, gpuGenConfirmed: false, frameGenBlock: 'fallback', targetFps, displayHz, displayDetected, ramDetected, vrr, vramGiven: false }),
       };
     }
 
@@ -346,6 +358,8 @@ export function createAutoTuner(profileData) {
     // Only an NVIDIA card whose generation is not in its name is a guess.
     const gpuGenConfirmed = arch.fromNameRule === true;
     const upscalerKnown = vendor !== 'nvidia' || gpuGenConfirmed;
+    const reflex = vendor === 'nvidia' && frameGenEnabled ? 'boost' : 'on';
+    const textureDetail = vramGb <= 8 ? '1' : 'full';
 
     return {
       profileId: `${vendor}-${arch.arch}-${vramBucket(vramGb)}-${ramTag}`,
@@ -376,7 +390,11 @@ export function createAutoTuner(profileData) {
       subrenderCoresText: cm.subrenderCoresText,
       prewarmMode,
       dred,
-      certainty: certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, ramDetected, vrr }),
+      reflex,
+      anisotropy,
+      textureDetail,
+      cores,
+      certainty: certaintyOf({ upscalerKnown, gpuGenConfirmed, frameGenBlock, targetFps, displayHz, displayDetected, ramDetected, vrr, vramGiven }),
     };
   }
 

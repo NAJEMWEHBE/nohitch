@@ -12,16 +12,20 @@ import { STOCK_PROFILES } from '../src/contracts/telemetry';
 const base: SettingsState = { profile: { ...STOCK_PROFILES[1] }, overrides: {} };
 
 describe('which launch settings the user set by hand', () => {
-  it('covers exactly the nine settings the Runtime reads', () => {
+  it('covers exactly the thirteen Auto-Detect launch settings the Runtime reads', () => {
     expect([...LAUNCH_SETTING_IDS].sort()).toEqual(
       [
+        'anisotropy',
         'commit-reserve',
         'compile-workers',
+        'cores',
         'dred',
         'frame-generation',
         'prewarm-mode',
+        'reflex',
         'subrender-workers',
         'target-fps',
+        'texture-detail',
         'upscaler',
         'upscaler-quality',
       ].sort()

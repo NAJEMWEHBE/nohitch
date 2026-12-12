@@ -545,7 +545,11 @@ test('present mode: Frame Generation first, then the VRR answer, then the vendor
 // DRED, certainty tags, and reasons built from the profile data
 // ---------------------------------------------------------------------------
 
-const CERTAINTY_KEYS = ['upscaler', 'upscalerQuality', 'frameGeneration', 'targetFps', 'compileWorkers', 'commitReserve', 'prewarmMode', 'subrenderWorkers', 'dred'];
+const CERTAINTY_KEYS = [
+  'upscaler', 'upscalerQuality', 'frameGeneration', 'targetFps',
+  'compileWorkers', 'commitReserve', 'prewarmMode', 'subrenderWorkers', 'dred',
+  'reflex', 'anisotropy', 'textureDetail', 'cores',
+];
 
 test('DRED is off, prewarmMode is smart, and every result carries one certainty tag per setting', () => {
   for (const over of [{}, EXAMPLE_AMD, EXAMPLE_ARC, EXAMPLE_UNKNOWN]) {
@@ -642,4 +646,40 @@ test('values and reasons both follow the numbers in hardwareProfiles.json', () =
   assert.match(low.reason, /24 GB or less.*compile workers capped at 3/);
   assert.match(low.reason, /below the 40 fps it needs/);
   assert.equal(tuned({ ...EXAMPLE_UNKNOWN, displayHz: 144 }).targetFps, 40);
+});
+
+test('Phase 1 auto-detect fields: reflex, anisotropy, textureDetail, and cores', () => {
+  // Reflex: boost when Frame Gen active on NVIDIA, on otherwise
+  const rtx40Fg = rec({ displayHz: 144, bias: 'balanced' });
+  assert.equal(rtx40Fg.frameGenEnabled, true);
+  assert.equal(rtx40Fg.reflex, 'boost');
+  const rtx40NoFg = rec({ displayHz: 60, bias: 'balanced' });
+  assert.equal(rtx40NoFg.frameGenEnabled, false);
+  assert.equal(rtx40NoFg.reflex, 'on');
+  const rtx30 = rec({ gpuName: 'Example RTX 3080', displayHz: 144 });
+  assert.equal(rtx30.reflex, 'on');
+  const amd = rec({ ...EXAMPLE_AMD, displayHz: 144 });
+  assert.equal(amd.reflex, 'on');
+  const fallback = rec({ ...EXAMPLE_UNKNOWN });
+  assert.equal(fallback.reflex, 'on');
+
+  // Anisotropy: 16 on Balanced/Quality, 8 on Performance
+  assert.equal(rec({ bias: 'balanced' }).anisotropy, 16);
+  assert.equal(rec({ bias: 'quality' }).anisotropy, 16);
+  assert.equal(rec({ bias: 'performance' }).anisotropy, 8);
+  assert.equal(rec({ ...EXAMPLE_UNKNOWN, bias: 'performance' }).anisotropy, 8);
+  assert.equal(rec({ ...EXAMPLE_UNKNOWN, bias: 'balanced' }).anisotropy, 16);
+
+  // Texture detail: 1 on <= 8 GB VRAM cards (and fallback), full above 8 GB
+  assert.equal(rec({ vramGb: 8 }).textureDetail, '1');
+  assert.equal(rec({ vramGb: 8100 / 1024 }).textureDetail, '1');
+  assert.equal(rec({ vramGb: 6 }).textureDetail, '1');
+  assert.equal(rec({ vramGb: 10 }).textureDetail, 'full');
+  assert.equal(rec({ vramGb: 12 }).textureDetail, 'full');
+  assert.equal(fallback.textureDetail, '1');
+
+  // Cores: always fast
+  assert.equal(rtx40Fg.cores, 'fast');
+  assert.equal(amd.cores, 'fast');
+  assert.equal(fallback.cores, 'fast');
 });

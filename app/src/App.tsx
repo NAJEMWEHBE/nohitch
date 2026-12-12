@@ -73,7 +73,8 @@ import {
 import { formatMetricFps } from './contracts/runtimeFeed';
 import { TelemetryOscilloscope } from './components/TelemetryOscilloscope';
 import { PreflightPanel } from './components/PreflightPanel';
-import { ProfilesPanel } from './components/ProfilesPanel';
+import { ProfilesPanel, resetSettingsTabToAutoDetect, type SettingsTabId } from './components/ProfilesPanel';
+import { recommendForHost } from './contracts/autoDetect';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import {
   choicesToSave,
@@ -2028,6 +2029,26 @@ export function App(props: AppProps) {
               activeProfile={activeProfile}
               hardwareTier={hardwareTier}
               overrides={settingsOverrides}
+              touched={touchedSettings}
+              autoDetectRecommended={recommendForHost(hostProbe, { t })}
+              onResetSettingsTab={(tab: SettingsTabId) => {
+                const rec = recommendForHost(hostProbe, { t });
+                const next = resetSettingsTabToAutoDetect(
+                  tab,
+                  activeProfile,
+                  settingsOverrides,
+                  touchedSettings,
+                  rec,
+                  hardwareTier
+                );
+                setSettingsOverrides(next.overrides);
+                setTouchedSettings(next.touched);
+                applyProfileSafely(next.profile);
+                if (next.resetInputMode && !inputModeReadOnly) {
+                  handleChangeInputMode(INPUT_MODE_DEFAULT);
+                }
+              }}
+              onOpenControlsTab={() => setActiveTab('controls')}
               inputMode={inputMode}
               inputModeReadOnly={inputModeReadOnly}
               inputModePath={inputModePath}

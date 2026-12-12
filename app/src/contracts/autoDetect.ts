@@ -44,7 +44,13 @@ export interface AutoDetectProbe {
 
 export type AutoDetectVendor = HardwareVendor | 'unknown';
 
-export const UPSCALER_QUALITY_OPTIONS = ['Native AA', 'Quality', 'Balanced', 'Performance'] as const;
+export const UPSCALER_QUALITY_OPTIONS = [
+  'Native AA',
+  'Quality',
+  'Balanced',
+  'Performance',
+  'Ultra Performance',
+] as const;
 export type UpscalerQuality = (typeof UPSCALER_QUALITY_OPTIONS)[number];
 export const PREWARM_MODE_OPTIONS = ['Smart Pre-warm', 'Full Pre-warm', 'On-Demand'] as const;
 export type PrewarmModeOption = (typeof PREWARM_MODE_OPTIONS)[number];
@@ -59,6 +65,10 @@ export type AutoDetectSettingId =
   | 'upscaler'
   | 'upscaler-quality'
   | 'frame-generation'
+  | 'reflex'
+  | 'anisotropy'
+  | 'texture-detail'
+  | 'cores'
   | 'subrender-workers'
   | 'dred';
 export type Certainty = 'certain' | 'estimate';
@@ -84,7 +94,11 @@ export const AUTO_DETECT_REASON_LABELS = [
   'Upscaler',
   'Upscaler quality',
   'Frame generation',
+  'NVIDIA Reflex',
+  'Anisotropic filtering',
+  'Texture detail',
   'Target FPS',
+  'CPU core placement',
   'Compile workers',
   'Commit reserve',
   'Pipeline pre-warm',
@@ -97,7 +111,11 @@ const REASON_ORDER: readonly AutoDetectSettingId[] = [
   'upscaler',
   'upscaler-quality',
   'frame-generation',
+  'reflex',
+  'anisotropy',
+  'texture-detail',
   'target-fps',
+  'cores',
   'compile-workers',
   'commit-reserve',
   'prewarm-mode',
@@ -114,7 +132,15 @@ export interface AutoDetectResult {
   dlssFrameGenCard: boolean;
   hardwareSummary: string;
   profile: TuningProfile;
-  overrides: { 'upscaler-quality': UpscalerQuality; 'shader-prewarm': PrewarmModeOption; 'dred-mode': 'Off' };
+  overrides: {
+    'upscaler-quality': UpscalerQuality;
+    'shader-prewarm': PrewarmModeOption;
+    'dred-mode': 'Off';
+    'nvidia-reflex': 'On' | 'On + Boost';
+    anisotropy: '8x' | '16x';
+    'texture-detail': 'Full' | '1 level down';
+    'cpu-cores': 'Fast';
+  };
   settings: Record<AutoDetectSettingId, { reason: string; certainty: Certainty }>;
   /** The settings' reasons, in AUTO_DETECT_REASON_LABELS order. */
   reasons: string[];
@@ -140,6 +166,7 @@ const QUALITY_LABEL_KEYS: Readonly<Record<UpscalerQuality, TranslationKey>> = {
   Quality: 'settings.item.upscaler-quality.opt.quality',
   Balanced: 'settings.item.upscaler-quality.opt.balanced',
   Performance: 'settings.item.upscaler-quality.opt.performance',
+  'Ultra Performance': 'settings.item.upscaler-quality.opt.ultraPerformance',
 };
 
 const BIAS_WORD_KEYS: Readonly<Record<AutoDetectBias, TranslationKey>> = {
@@ -557,6 +584,25 @@ export function recommendForHost(
         : tr('autoDetect.reason.subrenderAssumed', { cores: coresUsed }),
   });
 
+  const reflexOverride: 'On' | 'On + Boost' = vendor === 'nvidia-rtx' && frameGen ? 'On + Boost' : 'On';
+  const anisotropyOverride: '8x' | '16x' = t.anisotropy === 8 ? '8x' : '16x';
+  const textureDetailOverride: 'Full' | '1 level down' = t.textureDetail === '1' ? '1 level down' : 'Full';
+  const coresOverride: 'Fast' = 'Fast';
+
+  const reflexReason =
+    reflexOverride === 'On + Boost'
+      ? tr('autoDetect.reason.reflexBoost')
+      : tr('autoDetect.reason.reflexOn');
+  const anisotropyReason =
+    anisotropyOverride === '8x'
+      ? tr('autoDetect.reason.anisotropy8')
+      : tr('autoDetect.reason.anisotropy16');
+  const textureDetailReason =
+    textureDetailOverride === '1 level down'
+      ? tr('autoDetect.reason.textureDetail1', { vram: vramText })
+      : tr('autoDetect.reason.textureDetailFull', { vram: vramText });
+  const coresReason = tr('autoDetect.reason.coresFast');
+
   const dredReason = tr('autoDetect.reason.dred', {
     minPct: DRED.costPercentMin,
     maxPct: DRED.costPercentMax,
@@ -567,7 +613,11 @@ export function recommendForHost(
     'upscaler-quality': { reason: qualityReason, certainty: t.certainty.upscalerQuality },
     // Only the safe profile settles frame generation; otherwise the display and the aim decide.
     'frame-generation': { reason: frameGenReason, certainty: fallback ? 'certain' : 'estimate' },
+    reflex: { reason: reflexReason, certainty: t.certainty.reflex },
+    anisotropy: { reason: anisotropyReason, certainty: t.certainty.anisotropy },
+    'texture-detail': { reason: textureDetailReason, certainty: t.certainty.textureDetail },
     'target-fps': { reason: fpsReason, certainty: frameGen ? 'estimate' : t.certainty.targetFps },
+    cores: { reason: coresReason, certainty: t.certainty.cores },
     'compile-workers': { reason: compileReason, certainty: t.certainty.compileWorkers },
     'commit-reserve': { reason: commitReserveReason, certainty: t.certainty.commitReserve },
     'prewarm-mode': { reason: prewarmReason, certainty: t.certainty.prewarmMode },
@@ -588,11 +638,6 @@ export function recommendForHost(
     ? tr(DESCRIPTOR_HEAP_KEYS[t.descriptorHeapMode])
     : t.descriptorHeapMode;
   notWired.push(tr('autoDetect.notWired.descriptorHeap', { mode: descriptorHeapLabel }));
-  if (generator === 'dlss') {
-    notWired.push(
-      t.vrr === 'no' ? tr('autoDetect.notWired.reflex') : tr('autoDetect.notWired.reflexVrr')
-    );
-  }
   if (!fallback && t.vendor === 'intel') {
     notWired.push(tr('autoDetect.notWired.xess', { quality: qualityLabel }));
   }
@@ -618,7 +663,15 @@ export function recommendForHost(
     dlssFrameGenCard,
     hardwareSummary,
     profile,
-    overrides: { 'upscaler-quality': quality, 'shader-prewarm': 'Smart Pre-warm', 'dred-mode': 'Off' },
+    overrides: {
+      'upscaler-quality': quality,
+      'shader-prewarm': 'Smart Pre-warm',
+      'dred-mode': 'Off',
+      'nvidia-reflex': reflexOverride,
+      anisotropy: anisotropyOverride,
+      'texture-detail': textureDetailOverride,
+      'cpu-cores': coresOverride,
+    },
     settings,
     reasons: REASON_ORDER.map((id) => settings[id].reason),
     notWired,

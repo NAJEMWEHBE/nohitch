@@ -80,7 +80,7 @@ describe('the user\'s own settings survive a restart', () => {
     const out = restoreDeckChoices({
       ...custom,
       overrides: {
-        'upscaler-quality': 'Ultra Performance',
+        'upscaler-quality': 'Hyper Turbo',
         'shader-prewarm': 'Pre-warm + Strict',
         'dred-mode': 'Sometimes',
         'hdr-mode': 'On',
@@ -89,9 +89,13 @@ describe('the user\'s own settings survive a restart', () => {
     expect(out.overrides).toEqual({ 'hdr-mode': 'On' });
     const kept = restoreDeckChoices({
       ...custom,
-      overrides: { 'upscaler-quality': 'Native AA', 'shader-prewarm': 'On-Demand', 'dred-mode': 'Off' },
+      overrides: { 'upscaler-quality': 'Ultra Performance', 'shader-prewarm': 'On-Demand', 'dred-mode': 'Off' },
     })!;
-    expect(kept.overrides).toEqual({ 'upscaler-quality': 'Native AA', 'shader-prewarm': 'On-Demand', 'dred-mode': 'Off' });
+    expect(kept.overrides).toEqual({
+      'upscaler-quality': 'Ultra Performance',
+      'shader-prewarm': 'On-Demand',
+      'dred-mode': 'Off',
+    });
   });
 
   it('a broken field falls back to the stock value of that profile, the rest is kept', () => {

@@ -7,6 +7,11 @@ export type TunerQualityTier = 'Native AA' | 'Quality' | 'Balanced' | 'Performan
 /** Why Frame Generation is off; null when it is on. */
 export type TunerFrameGenBlock = 'fallback' | 'vendor' | 'no-dlss' | 'arch' | 'bias' | 'refresh' | null;
 
+export type TunerReflexMode = 'off' | 'on' | 'boost';
+export type TunerAnisotropyFloor = 8 | 16;
+export type TunerTextureDetail = 'full' | '1';
+export type TunerCoresMode = 'fast';
+
 export interface TunerCertaintyBySetting {
   upscaler: TunerCertainty;
   upscalerQuality: TunerCertainty;
@@ -17,6 +22,10 @@ export interface TunerCertaintyBySetting {
   prewarmMode: TunerCertainty;
   subrenderWorkers: TunerCertainty;
   dred: TunerCertainty;
+  reflex: TunerCertainty;
+  anisotropy: TunerCertainty;
+  textureDetail: TunerCertainty;
+  cores: TunerCertainty;
 }
 
 export interface HardwareProfileInput {
@@ -75,6 +84,10 @@ export interface HardwareProfileRecommendation {
   subrenderCoresText: string;
   prewarmMode: 'smart';
   dred: 'off';
+  reflex: TunerReflexMode;
+  anisotropy: TunerAnisotropyFloor;
+  textureDetail: TunerTextureDetail;
+  cores: TunerCoresMode;
   certainty: TunerCertaintyBySetting;
 }
 

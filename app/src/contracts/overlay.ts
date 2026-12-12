@@ -499,8 +499,8 @@ export function overlayPanel(level: OverlayLevel, custom: readonly OverlayItemId
 }
 
 /** The FPS line's text: with `base`, the shown FPS and the base FPS (the Runtime's "72 base ×2 FG"). */
-export function fpsLineValue(shownFps: number, base: boolean): string {
-  return base ? `${shownFps} · ${Math.round(shownFps / 2)} base ×2 FG` : String(shownFps);
+export function fpsLineValue(shownFps: number, base: boolean, multiplier = 2): string {
+  return base ? `${shownFps} · ${Math.round(shownFps / multiplier)} base ×${multiplier} FG` : String(shownFps);
 }
 
 /** What the launch sends that the preview's upscaler and frame generation lines show. */
@@ -511,6 +511,8 @@ export interface OverlayPreviewOptions {
    * generation line is drawn (as in game).
    */
   frameGen?: 'dlss' | 'fsr' | false;
+  /** Frame generation multiple (`2`, `3`, or `4`; default `2`). */
+  frameGenMultiplier?: number;
   /** The upscaler the launch sends (`LARP_UPSCALER`); `off` is the title's own. Default: DLSS. */
   upscaler?: 'dlss' | 'fsr' | 'off';
   /** The render scale the launch sends (`LARP_UPSCALER_SCALE`). Default: 2/3 (quality). */
@@ -529,6 +531,9 @@ export function overlayPreviewOptions(set: ReadonlyArray<readonly [string, strin
   if (sent.has('LARP_UPSCALER_SCALE') && scale > 0 && scale <= 1) options.upscalerScale = scale;
   const generator = sent.has('LARP_FRAME_GENERATION') ? sent.get('LARP_FRAME_GENERATOR') : undefined;
   options.frameGen = generator === 'dlss' || generator === 'fsr' ? generator : false;
+  const fgRaw = sent.get('LARP_FRAME_GENERATION');
+  if (fgRaw === '3x') options.frameGenMultiplier = 3;
+  else if (fgRaw === '4x') options.frameGenMultiplier = 4;
   const flagOn = (k: string) => {
     const v = sent.get(k);
     return v !== undefined && v !== '' && v !== '0';
@@ -570,7 +575,7 @@ function previewUpscaler(upscaler: 'dlss' | 'fsr', scale: number): { value: stri
 export function overlayPreviewLines(
   choice: OverlayChoice,
   targetFps: number,
-  { frameGen = false, upscaler = 'dlss', upscalerScale = 2 / 3, frameTimeline = false }: OverlayPreviewOptions = {}
+  { frameGen = false, frameGenMultiplier = 2, upscaler = 'dlss', upscalerScale = 2 / 3, frameTimeline = false }: OverlayPreviewOptions = {}
 ): OverlayLine[] {
   const fps = targetFps;
   const frameMs = 1000 / targetFps;
@@ -581,7 +586,7 @@ export function overlayPreviewLines(
     ? `sub ${(frameMs * 0.25).toFixed(1)} · rec ${(frameMs * 0.17).toFixed(1)} · xlat ${(frameMs * 0.08).toFixed(1)}`
     : undefined;
   const sample: Record<OverlayItemId, string> = {
-    fps: fpsLineValue(fps, frameGen !== false && !ids.includes('framegen')),
+    fps: fpsLineValue(fps, frameGen !== false && !ids.includes('framegen'), frameGenMultiplier),
     frametime: `${frameMs.toFixed(1)} ms`,
     low1: `${low} fps · 10 s`,
     shaders: '312 left · 46/s',
@@ -594,7 +599,7 @@ export function overlayPreviewLines(
     vram: '6.2 / 9.8 GB',
     upscaler: upscaling ? upscaling.value : "the game's own",
     // The generator's name as the Runtime gives it (`Generator::name` in its dlssfg.rs).
-    framegen: frameGen ? `${frameGen === 'fsr' ? 'FSR' : 'DLSS'} · ${Math.round(fps / 2)} → ${fps} fps` : 'off',
+    framegen: frameGen ? `${frameGen === 'fsr' ? 'FSR' : 'DLSS'} · ${Math.round(fps / frameGenMultiplier)} → ${fps} fps` : 'off',
     cost: '0.08 ms · GPU 0.05',
   };
   // The Runtime's colours where the preview has them: the FPS rule for FPS and the 1% low,
@@ -630,6 +635,7 @@ export function overlayPreviewPanel(
   options: OverlayPreviewOptions = {}
 ): OverlayPanel | null {
   const frameGen = options.frameGen ?? false;
+  const mult = options.frameGenMultiplier ?? 2;
   const values: NonNullable<OverlayPanelFigures['values']> = {};
   for (const line of overlayPreviewLines(choice, targetFps, options)) {
     const quiet = (line.id === 'upscaler' && !line.sub) || (line.id === 'framegen' && !frameGen) || line.id === 'cost';
@@ -637,12 +643,12 @@ export function overlayPreviewPanel(
     values[line.id] = { value: line.value, tone, ...(line.sub ? { sub: line.sub } : {}) };
   }
   return overlayPanel(choice.level, choice.items, {
-    fps: frameGen ? Math.round(targetFps / 2) : targetFps,
+    fps: frameGen ? Math.round(targetFps / mult) : targetFps,
     frameMs: 1000 / targetFps,
     target: targetFps,
     low: Math.round(targetFps * 0.88),
     shaders: [312, 46],
-    ...(frameGen ? { generation: [frameGen === 'fsr' ? 'FSR' : 'DLSS', targetFps, 2] as const } : {}),
+    ...(frameGen ? { generation: [frameGen === 'fsr' ? 'FSR' : 'DLSS', targetFps, mult] as const } : {}),
     values,
   });
 }
