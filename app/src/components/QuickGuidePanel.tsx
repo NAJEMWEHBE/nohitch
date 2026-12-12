@@ -42,6 +42,7 @@ export interface QuickGuidePanelProps {
   nvidiaStatus?: () => Promise<NvidiaFilesStatus | null>;
   onOpenPreflightTab: () => void;
   onOpenAllSettingsTab: () => void;
+  onOpenControlsTab: () => void;
   onOpenCompactPlay: () => void;
   onOpenPitWall: () => void;
   onDismiss?: () => void;
@@ -148,6 +149,7 @@ export interface QuickGuideViewProps {
   onRunPreflight: () => void;
   onOpenPreflightTab: () => void;
   onOpenAllSettingsTab: () => void;
+  onOpenControlsTab: () => void;
   onOpenCompactPlay: () => void;
   onOpenPitWall: () => void;
   onToggleFixes: () => void;
@@ -517,6 +519,25 @@ export function QuickGuideView(p: QuickGuideViewProps) {
               </div>
             </div>
           )}
+
+          {/* Card 6: Your Controls (PS5, Xbox & PC) */}
+          {step.id === 'controls' && (
+            <div className="qg-action-box">
+              <div className="qg-status-row">
+                <span className="qg-badge is-green">{t('quickGuide.controls.badge')}</span>
+                <span className="qg-status-head">{t('quickGuide.controls.statusHead')}</span>
+              </div>
+              <div className="kd-row-actions">
+                <button
+                  type="button"
+                  className="kd-key"
+                  onClick={p.onOpenControlsTab}
+                >
+                  {t('quickGuide.controls.cta')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -760,6 +781,7 @@ export function QuickGuidePanel(props: QuickGuidePanelProps) {
       onRunPreflight={() => void handleRunPreflightClick()}
       onOpenPreflightTab={() => handleJump(props.onOpenPreflightTab)}
       onOpenAllSettingsTab={() => handleJump(props.onOpenAllSettingsTab)}
+      onOpenControlsTab={() => handleJump(props.onOpenControlsTab)}
       onOpenCompactPlay={() => handleJump(props.onOpenCompactPlay)}
       onOpenPitWall={() => handleJump(props.onOpenPitWall)}
       onToggleFixes={() => setFixesOpen((open) => !open)}
