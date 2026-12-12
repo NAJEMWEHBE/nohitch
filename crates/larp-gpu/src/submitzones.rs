@@ -29,6 +29,8 @@ pub(crate) enum Place {
     Sweep,
     /// `make_waiting`, `shadow::preparing`.
     Begin,
+    /// `Host::object_send`.
+    ObjectSend,
     /// The one write-watch asking, its rechecks and the settles they ask for.
     AskOnce,
     /// `run_deferred` of each list (with its planned fills' wait).
@@ -42,6 +44,8 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    /// `crate::heapfeed::send`.
+    HeapFeed,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -100,6 +104,7 @@ fn of(place: Place) -> Zone {
         Place::Blocked => at!("submit: late_blocked"),
         Place::Sweep => at!("submit: sweep"),
         Place::Begin => at!("submit: make_waiting"),
+        Place::ObjectSend => at!("submit: object_send"),
         Place::AskOnce => at!("submit: the write-watch asking"),
         Place::Steps => at!("submit: steps (copies, refreshes, fills)"),
         Place::Preludes => at!("submit: preludes"),
@@ -108,6 +113,7 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapFeed => at!("submit: heapfeed"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -129,30 +135,49 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    prev_phase: Option<crate::submitphase::SubPhase>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let prev_phase = if crate::frametime::enabled() {
+        let prev = crate::submitphase::suspend();
+        crate::submitphase::enter(place);
+        prev
+    } else {
+        None
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, prev_phase };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, prev_phase }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let prev_phase = if crate::frametime::enabled() {
+        crate::submitphase::suspend()
+    } else {
+        None
+    };
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, prev_phase };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, prev_phase }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if crate::frametime::enabled() {
+            crate::submitphase::finish();
+            if let Some(prev) = self.prev_phase.take() {
+                crate::submitphase::enter_phase(prev);
+            }
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +192,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::frametime::enabled() {
+        crate::submitphase::enter(place);
+    }
     if !larp_tracy::ON {
         return;
     }

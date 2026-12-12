@@ -1749,7 +1749,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_held::<Heap, _>(this, || {
-        crate::queue::drain_submit_worker();
+        crate::queue::drain_submit_worker_for(crate::queue::Drainer::DescHeapRelease);
     })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
