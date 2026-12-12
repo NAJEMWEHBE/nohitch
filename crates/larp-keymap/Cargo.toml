@@ -1,0 +1,15 @@
+[package]
+name = "larp-keymap"
+description = "Shared bindings.ini parser, key-token table, line-preserving patcher, and cross-process atomic writer."
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "GPL-3.0-or-later"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
