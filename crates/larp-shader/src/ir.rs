@@ -640,7 +640,9 @@ fn end_only(block: &Block) -> bool {
 }
 
 /// Whether `inst` has a wave- or group-wide effect that [`without_skips`] must not pull
-/// across a removed skip edge (barriers, mode/hwreg writes, messages, SMEM stores/atomics).
+/// across a removed skip edge (barriers, GWS sync, mode/hwreg writes, messages, SMEM stores/atomics).
+/// Cache-invalidation and wakeup hints (`s_dcache_*`, `s_gl1_inv`, `s_icache_inv`, `s_wakeup`) emit
+/// no host DXIL side effects and remain allowed.
 fn unskippable(inst: &Inst) -> bool {
     let name = inst.name();
     matches!(
@@ -652,8 +654,9 @@ fn unskippable(inst: &Inst) -> bool {
             | "s_denorm_mode"
             | "s_sendmsg"
             | "s_sendmsghalt"
-    ) || (matches!(inst.fields, crate::gfx10::Fields::Smem { .. })
-        && (name.contains("_store_") || name.contains("_atomic_")))
+    ) || name.starts_with("ds_gws_")
+        || (matches!(inst.fields, crate::gfx10::Fields::Smem { .. })
+            && (name.contains("_store_") || name.contains("_atomic_")))
 }
 
 /// The program without its early-outs: an `s_cbranch_execz` to a block that
