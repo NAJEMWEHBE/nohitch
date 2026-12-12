@@ -122,6 +122,20 @@ test('parseDlssFgLine parses DLSS frame generation running lines with quoted or 
   assert.equal(b.stateNote, 'frame_over_100ms (Streamline frame timer reset)');
 });
 
+test('parseDlssFgLine parses unquoted multi-word state_note to end of line', () => {
+  const over100 =
+    'INFO larp_gpu::dlssfg: DLSS frame generation: running status=0x0 (ok) presented_each=2 most_generated=1 base_fps=18.2 fg_generated_fps=18.2 shown_fps=36.4 over_100ms=1 vram_warn=false reflex_mode="on" reflex_low_latency=true hudless=true state_note=frame_over_100ms (Streamline frame timer reset)   ';
+  const parsedOver = parseDlssFgLine(over100);
+  assert.ok(parsedOver);
+  assert.equal(parsedOver.stateNote, 'frame_over_100ms (Streamline frame timer reset)');
+
+  const statusReason =
+    'INFO larp_gpu::dlssfg: DLSS frame generation: running status=0x5 (eErrorFeatureMissing) presented_each=1 most_generated=0 base_fps=18.2 fg_generated_fps=0.0 shown_fps=18.2 over_100ms=0 vram_warn=false state_note=status: eErrorFeatureMissing';
+  const parsedStatus = parseDlssFgLine(statusReason);
+  assert.ok(parsedStatus);
+  assert.equal(parsedStatus.stateNote, 'status: eErrorFeatureMissing');
+});
+
 test('parsePresentIntervalsLine and parseReflexLine parse pacing and Reflex stats', () => {
   const gap = parsePresentIntervalsLine(
     'INFO larp_gpu::host: times between presents over 91 frames: shortest 49.0 ms, median 55.0, 95th percentile 62.0, 99th 70.0, longest 118.4; change from one to the next: median 2.0 ms, 95th percentile 7.0, largest 52.0'
@@ -185,6 +199,35 @@ test('summarizeFpsLog filters menu samples, excludes menu timeline/DLSS-FG, and 
   assert.match(text, /57\.6 ms/);
   assert.match(text, /17\.4 fps/);
   assert.match(text, /title_record/);
+});
+
+test('summarizeFpsLog skips exit (and session) timeline rollups so 5s medians stay unpolluted', () => {
+  const logWithExit = [
+    '2026-12-12T10:00:10.100Z  INFO larp_gpu::host: 16.7 fps, 60.0 ms/frame (24.0 ms preparing: copies 0.1 ms 0.2 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8000 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; none',
+    '2026-12-12T10:00:10.101Z  INFO larp_gpu::frametime: frame timeline (5s, 83 frames, 60.0 ms/frame): title_record 18.0 ms, translation 14.0 ms, descriptors 6.0 ms, barriers 2.0 ms, submission 3.0 ms, present_pacing 1.0 ms, fence_wait 0.5 ms, pipeline_wait 0.0 ms, unknown 15.5 ms | sum 60.0 ms (100.0%) | record_wall 40.0 ms, serial_wall 4.5 ms, overlap 1.0 ms, cpu_sum 92.0 ms | rec_threads(8) R0:12.0(t5.0/x4.0/d2.0/b1.0) ms',
+    '2026-12-12T10:00:15.100Z  INFO larp_gpu::host: 17.9 fps, 56.0 ms/frame (22.0 ms preparing: copies 0.1 ms 0.2 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8100 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; none',
+    '2026-12-12T10:00:15.101Z  INFO larp_gpu::frametime: frame timeline (5s, 89 frames, 56.0 ms/frame): title_record 14.0 ms, translation 10.0 ms, descriptors 4.0 ms, barriers 1.0 ms, submission 2.0 ms, present_pacing 0.6 ms, fence_wait 0.1 ms, pipeline_wait 0.0 ms, unknown 24.3 ms | sum 56.0 ms (100.0%) | record_wall 29.0 ms, serial_wall 2.7 ms, overlap 0.5 ms, cpu_sum 74.0 ms | rec_threads(8) R0:9.0(t4.0/x3.0/d1.5/b0.5) ms',
+    '2026-12-12T10:00:20.000Z  INFO larp_gpu::frametime: frame timeline (exit, 850 frames, 12.0 ms/frame): title_record 2.0 ms, translation 1.5 ms, descriptors 0.5 ms, barriers 0.2 ms, submission 0.3 ms, present_pacing 6.0 ms, fence_wait 0.0 ms, pipeline_wait 0.0 ms, unknown 1.5 ms | sum 12.0 ms (100.0%) | record_wall 4.2 ms, serial_wall 6.3 ms, overlap 0.0 ms, cpu_sum 4.5 ms | rec_threads(8) R0:1.0(t0.5/x0.3/d0.1/b0.1) ms',
+  ].join('\n');
+
+  const summary = summarizeFpsLog(parseFpsLog(logWithExit), { minDraws: 1000 });
+  assert.ok(summary.timeline);
+  assert.equal(summary.timeline.count, 2);
+  assert.equal(summary.timeline.frameMs, 58.0);
+  assert.equal(summary.timeline.title_record, 16.0);
+  assert.equal(summary.timeline.translation, 12.0);
+  assert.equal(summary.timeline.descriptors, 5.0);
+  assert.equal(summary.timeline.unknown, 19.9);
+
+  // When only an exit summary exists, still report it as a fallback
+  const exitOnly = [
+    '2026-12-12T10:00:10.100Z  INFO larp_gpu::host: 16.7 fps, 60.0 ms/frame (24.0 ms preparing: copies 0.1 ms 0.2 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8000 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:00:20.000Z  INFO larp_gpu::frametime: frame timeline (exit, 850 frames, 12.0 ms/frame): title_record 2.0 ms, translation 1.5 ms, descriptors 0.5 ms, barriers 0.2 ms, submission 0.3 ms, present_pacing 6.0 ms, fence_wait 0.0 ms, pipeline_wait 0.0 ms, unknown 1.5 ms | sum 12.0 ms (100.0%) | record_wall 4.2 ms, serial_wall 6.3 ms, overlap 0.0 ms, cpu_sum 4.5 ms | rec_threads(8) R0:1.0(t0.5/x0.3/d0.1/b0.1) ms',
+  ].join('\n');
+  const fallbackSummary = summarizeFpsLog(parseFpsLog(exitOnly), { minDraws: 1000 });
+  assert.ok(fallbackSummary.timeline);
+  assert.equal(fallbackSummary.timeline.count, 1);
+  assert.equal(fallbackSummary.timeline.frameMs, 12.0);
 });
 
 test('summarizeFpsLog handles empty logs and menu-only logs without crashing', () => {

@@ -173,8 +173,11 @@ export function parseDlssFgLine(rawLine) {
   if (quotedNote) {
     stateNote = quotedNote[1];
   } else {
-    const unquotedNote = /\bstate_note=([^\s]+)/.exec(line);
-    if (unquotedNote) stateNote = unquotedNote[1];
+    const unquotedNote = /\bstate_note=(.+)$/.exec(line);
+    if (unquotedNote) {
+      const trimmed = unquotedNote[1].trim();
+      if (trimmed) stateNote = trimmed;
+    }
   }
 
   return {
@@ -285,9 +288,9 @@ export function summarizeFpsLog(parsed, options = {}) {
     return items.filter((item) => item.contextDraws !== null && item.contextDraws >= minDraws);
   };
 
-  // Timeline: prefer 5s windows (exclude session rollup from 5s medians unless only session exists)
+  // Timeline: prefer 5s windows (exclude exit/session rollups from 5s medians unless only rollups exist)
   const scopedTimelines = filterSecondary(parsed.timelineSamples);
-  const fiveSecTimelines = scopedTimelines.filter((t) => t.kind !== 'session');
+  const fiveSecTimelines = scopedTimelines.filter((t) => t.kind !== 'exit' && t.kind !== 'session');
   const activeTimelines = fiveSecTimelines.length > 0 ? fiveSecTimelines : scopedTimelines;
 
   let timeline = null;

@@ -37,7 +37,6 @@ param(
         'heap-inline',
         'subrender-5',
         'cores-shared',
-        'lockfree-views',
         'custom'
     )]
     [string]$Variant = 'baseline',
@@ -63,19 +62,37 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+$RuntimeExe = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($RuntimeExe)
+$TitleExe = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($TitleExe)
+$LogDir = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($LogDir)
+
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Get-BaselineEnv {
     $envMap = [ordered]@{
-        'LARP_ASYNC_COMPUTE'     = '0'
-        'LARP_ASYNC_SUBMIT'      = '0'
-        'LARP_BIND_CACHE'        = '0'
-        'LARP_CARD_TIMES'        = '0'
-        'LARP_CORES'             = 'fast'
-        'LARP_FRAME_TIMELINE'    = '1'
-        'LARP_HEAP_COPY_QUEUE'   = '1'
-        'LARP_LOCKFREE_VIEWS'    = '0'
-        'LARP_SUBRENDER_WORKERS' = '8'
+        'LARP_ASYNC_COMPUTE'           = '0'
+        'LARP_ASYNC_SUBMIT'            = '0'
+        'LARP_BARRIER_COALESCE'        = $null
+        'LARP_BIND_CACHE'              = '0'
+        'LARP_CARD_TIMES'              = '0'
+        'LARP_COMPUTE_DIRECT'          = $null
+        'LARP_COMPUTE_QUEUE'           = $null
+        'LARP_CORES'                   = 'fast'
+        'LARP_DLSSFG_DIAG'             = $null
+        'LARP_EDGE_DPI_AWARE'          = $null
+        'LARP_EDGE_LINEAR'             = $null
+        'LARP_EDGE_SCALING'            = $null
+        'LARP_FRAME_TIMELINE'          = '1'
+        'LARP_HEAP_CHECK'              = $null
+        'LARP_HEAP_COPY_QUEUE'         = '1'
+        'LARP_ONE_QUEUE'               = $null
+        'LARP_PIPELINE_WORKERS'        = $null
+        'LARP_RESOLUTION_MAX'          = $null
+        'LARP_SHADER_REPLACE'          = $null
+        'LARP_SHADOW_DIAG'             = $null
+        'LARP_SUBRENDER_WORKERS'       = '8'
+        'LARP_TILED_SHADOW_LANE_PAIRS' = $null
+        'LARP_UPSCALER_SCALE'          = $null
     }
     return $envMap
 }
@@ -84,7 +101,8 @@ function Copy-OrderedHashtable {
     param([System.Collections.IDictionary]$Source)
     $copy = [ordered]@{}
     foreach ($key in $Source.Keys) {
-        $copy[$key] = [string]$Source[$key]
+        $val = $Source[$key]
+        $copy[$key] = if ($null -eq $val) { $null } else { [string]$val }
     }
     return $copy
 }
@@ -122,14 +140,12 @@ switch ($Variant) {
     'cores-shared' {
         $effectiveEnv['LARP_CORES'] = 'fast-shared'
     }
-    'lockfree-views' {
-        $effectiveEnv['LARP_LOCKFREE_VIEWS'] = '1'
-    }
     'custom' {
         if ($null -ne $CustomEnv) {
             $sortedCustomKeys = @($CustomEnv.Keys | Sort-Object)
             foreach ($k in $sortedCustomKeys) {
-                $effectiveEnv[[string]$k] = [string]$CustomEnv[$k]
+                $val = $CustomEnv[$k]
+                $effectiveEnv[[string]$k] = if ($null -eq $val) { $null } else { [string]$val }
             }
         }
     }
@@ -145,9 +161,10 @@ if ($FrameRate -gt 0) {
 $envDiff = [ordered]@{}
 foreach ($key in $effectiveEnv.Keys) {
     $hasBase = $baselineEnv.Contains($key)
-    $baseVal = if ($hasBase) { [string]$baselineEnv[$key] } else { $null }
-    $curVal = [string]$effectiveEnv[$key]
-    if ((-not $hasBase) -or ($baseVal -cne $curVal)) {
+    $baseVal = if ($hasBase) { $baselineEnv[$key] } else { $null }
+    $curVal = $effectiveEnv[$key]
+    $same = ($null -eq $baseVal -and $null -eq $curVal) -or ($null -ne $baseVal -and $null -ne $curVal -and ([string]$baseVal -ceq [string]$curVal))
+    if ((-not $hasBase) -or (-not $same)) {
         $envDiff[$key] = [ordered]@{
             baseline = $baseVal
             value    = $curVal
@@ -209,7 +226,9 @@ if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
 $savedEnv = @{}
 foreach ($key in $effectiveEnv.Keys) {
     $savedEnv[$key] = [System.Environment]::GetEnvironmentVariable($key, 'Process')
-    [System.Environment]::SetEnvironmentVariable($key, [string]$effectiveEnv[$key], 'Process')
+    $val = $effectiveEnv[$key]
+    $targetVal = if ($null -eq $val) { $null } else { [string]$val }
+    [System.Environment]::SetEnvironmentVariable($key, $targetVal, 'Process')
 }
 
 $wprStarted = $false
@@ -260,7 +279,17 @@ try {
 }
 finally {
     if ($wprStarted) {
-        & wpr -cancel 2>$null | Out-Null
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & wpr -cancel 2>&1 | Out-Null
+        }
+        catch {
+            # Ignore wpr -cancel errors so caller env vars are always restored.
+        }
+        finally {
+            $ErrorActionPreference = $prevEap
+        }
     }
     foreach ($key in $savedEnv.Keys) {
         [System.Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process')
