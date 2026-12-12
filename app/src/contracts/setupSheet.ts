@@ -466,8 +466,16 @@ export function vrrChangesTarget(probe: AutoDetectProbe | null, bias: AutoDetect
   return target('yes') !== target('no');
 }
 
-/** True only when a saved Auto-Detect fingerprint exists and this PC's hardware differs from it. */
+/**
+ * True only when a saved Auto-Detect fingerprint exists and this PC's hardware differs from it.
+ * A fallback probe (DXGI could not be read) says nothing about the hardware, so it never counts.
+ */
 export function hardwareChanged(saved: string | null, probe: FingerprintProbe | null | undefined): boolean {
-  if (!saved || !probe) return false;
+  if (!saved || !probe || probe.probe_mode === 'fallback') return false;
   return hardwareFingerprint(probe) !== saved;
+}
+
+/** The fingerprint to keep after a detect: none for a fallback probe, so a later real detect sets it. */
+export function fingerprintToSave(probe: FingerprintProbe): string | null {
+  return probe.probe_mode === 'fallback' ? null : hardwareFingerprint(probe);
 }

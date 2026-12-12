@@ -68,11 +68,103 @@ function cleanList(list) {
 function identityRegex(names) {
   if (!names.length) return null;
   const alt = names.map(escapeRegExp).join('|');
-  return new RegExp(`(?<![A-Za-z0-9_<])(?:${alt})(?![A-Za-z0-9_>])`, 'gi');
+  // `_` is a boundary (MYPC_dump.log, x_user); `<` and `>` keep <HOST>/<USER>
+  // placeholders from being matched again.
+  return new RegExp(`(?<![A-Za-z0-9<])(?:${alt})(?![A-Za-z0-9>])`, 'gi');
 }
 
 function isValidOctet(s) {
   return /^\d{1,3}$/.test(s) && Number(s) <= 255;
+}
+
+function isEmailLocalChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 46 ||
+    c === 95 ||
+    c === 37 ||
+    c === 43 ||
+    c === 45
+  );
+}
+
+function isDomainLabelChar(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 45
+  );
+}
+
+function isAsciiLetter(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+}
+
+// Linear-time email scanner: anchors at each '@', walks backward no further than the
+// previous match's end (so adjacent addresses separated by '+' both redact), and scans
+// domain labels linearly with zero regex backtracking.
+function scrubEmails(text) {
+  let at = text.indexOf('@', 0);
+  if (at === -1) return { text, redactions: 0 };
+  let out = '';
+  let lastEnd = 0;
+  let redactions = 0;
+  const len = text.length;
+
+  while (at !== -1) {
+    let localStart = at;
+    while (localStart > lastEnd && isEmailLocalChar(text[localStart - 1])) {
+      localStart -= 1;
+    }
+    if (localStart === at) {
+      at = text.indexOf('@', at + 1);
+      continue;
+    }
+
+    const labels = [];
+    let pos = at + 1;
+    while (pos < len) {
+      const start = pos;
+      while (pos < len && isDomainLabelChar(text[pos])) pos += 1;
+      if (pos === start) break;
+      labels.push({ start, end: pos });
+      if (pos < len && text[pos] === '.') {
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+
+    let matchEnd = -1;
+    for (let j = labels.length - 1; j >= 1; j -= 1) {
+      let letterEnd = labels[j].start;
+      while (letterEnd < labels[j].end && isAsciiLetter(text[letterEnd])) {
+        letterEnd += 1;
+      }
+      if (letterEnd - labels[j].start >= 2) {
+        matchEnd = letterEnd;
+        break;
+      }
+    }
+
+    if (matchEnd !== -1) {
+      out += text.slice(lastEnd, localStart) + T.USER;
+      redactions += 1;
+      lastEnd = matchEnd;
+      at = text.indexOf('@', matchEnd);
+    } else {
+      at = text.indexOf('@', at + 1);
+    }
+  }
+
+  if (redactions === 0) return { text, redactions: 0 };
+  return { text: out + text.slice(lastEnd), redactions };
 }
 
 function buildRules(identities) {
@@ -87,8 +179,8 @@ function buildRules(identities) {
     { re: /\bsk-[A-Za-z0-9_-]{16,}/g, to: T.SECRET },
     { re: /\bAIza[0-9A-Za-z_-]{30,}/g, to: T.SECRET },
     { re: /\bAKIA[0-9A-Z]{16}\b/g, to: T.SECRET },
-    // Email addresses.
-    { re: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g, to: T.USER },
+    // Email addresses: linear-time scan permitting restarts at the previous match's end.
+    { fn: scrubEmails },
     // Windows user profile paths (backslash, forward slash, or JSON-escaped), including usernames with spaces.
     { re: /\b[A-Za-z]:(?:\\+|\/+)Users(?:\\+|\/+)(?:[^\\/\r\n"'<>|:*?]+(?=(?:\\+|\/+))|[^\\/\s"'<>|:*?]+)/gi, to: T.PATH },
     // UNC paths: \\server\share\... (also JSON-escaped \\\\server\\share).
@@ -117,7 +209,14 @@ export function scrubTextDetailed(input, options = {}) {
   const rules = options._rules || buildRules(options.identities);
   let text = input;
   let redactions = 0;
-  for (const { re, to } of rules) {
+  for (const rule of rules) {
+    if (rule.fn) {
+      const res = rule.fn(text);
+      text = res.text;
+      redactions += res.redactions;
+      continue;
+    }
+    const { re, to } = rule;
     re.lastIndex = 0;
     text = text.replace(re, (...args) => {
       const out = typeof to === 'function' ? to(...args) : to;
@@ -318,7 +417,15 @@ export function writeDiagnosticBundle(bundle, outPath) {
   let fd;
   try {
     fd = fs.openSync(tmp, 'wx', 0o600);
-    fs.writeSync(fd, body, 0, 'utf8');
+    // writeSync may write fewer bytes than asked (a nearly full disk); loop
+    // until the whole body is on disk, or let the error surface.
+    const bytes = Buffer.from(body, 'utf8');
+    let written = 0;
+    while (written < bytes.length) {
+      const n = fs.writeSync(fd, bytes, written, bytes.length - written);
+      if (n <= 0) throw new Error('could not write the diagnostic bundle (0 bytes written)');
+      written += n;
+    }
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;

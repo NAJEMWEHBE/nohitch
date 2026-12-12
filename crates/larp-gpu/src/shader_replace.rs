@@ -1194,18 +1194,37 @@ mod tests {
     #[test]
     fn the_repos_replacements_have_the_nv_slots() {
         // Every replacement in the repository names the heap's slots: the detector must
-        // see them in each.
+        // see them in each. None ships today (the folder keeps its README for future
+        // hand-written ones), so the loop may see none.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        let mut seen = 0;
+        assert!(dir.join("README.md").is_file(), "{} keeps its README", dir.display());
         for entry in std::fs::read_dir(&dir).expect("the repository's replacement folder") {
             let path = entry.expect("a replacement").path();
             if path.extension().is_some_and(|e| e == "hlsl") {
                 let text = std::fs::read_to_string(&path).expect("a replacement's text");
                 assert!(detect_hardcoded_nv_slots(&text), "{}", path.display());
-                seen += 1;
             }
         }
-        assert!(seen > 0, "no replacement in {}", dir.display());
+    }
+
+    #[test]
+    fn an_empty_folder_is_read_as_no_replacements() {
+        // The state NoHitch ships in: `larp run` and `translate` open the folder, find no
+        // replacement and go on with every program as translated.
+        let dir = std::env::temp_dir().join(format!("nohitch-replace-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary folder");
+        let read = read(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let files = read.expect("an empty folder reads");
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn a_missing_folder_is_still_refused() {
+        let dir = std::env::temp_dir().join(format!("nohitch-replace-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let Err(why) = read(&dir) else { panic!("a folder that is not there was read") };
+        assert!(why.contains("cannot be read"), "{why}");
     }
 
     fn dummy_file(bytes: &[u8]) -> File {

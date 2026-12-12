@@ -449,7 +449,7 @@ export const ko: TranslationDictionary = {
   'autoDetect.reason.upscalerNvidiaNoTensor': '업스케일러: FSR. {gpu} ({arch})의 텐서 코어가 확인되지 않아 DLSS는 꺼 둡니다.',
   'autoDetect.reason.upscalerIntel': '업스케일러: FSR. 튜너가 {gpu}용으로 고른 Intel XeSS는 아직 런타임이 지원하지 않고, FSR은 최신 GPU라면 어디서나 동작합니다.',
   'autoDetect.reason.upscalerAmd': '업스케일러: FSR. AMD 자체 업스케일러이며 {gpu} ({arch}) 역시 AMD 카드입니다.',
-  'autoDetect.reason.qualityNative': '업스케일러 품질: {quality} (렌더 배율 {scale}%). 업스케일러를 사용하지 않기 때문입니다.',
+  'autoDetect.reason.qualityNative': '업스케일러 품질: {quality} (전송 안 함). 타이틀 자체 업스케일러가 사용되며 렌더 크기도 직접 결정하기 때문입니다.',
   'autoDetect.reason.qualityBiasShifted': '업스케일러 품질: {quality} (렌더 배율 {scale}%{kept}). 우선순위를 ‘{bias}’(으)로 정해, {vram}에 맞춰 고른 {baseQuality} 모드보다 한 단계 {step} 설정입니다 ({minVram} GB 이상이면 ‘품질’).',
   'autoDetect.reason.qualityKeptAa': ', 안티앨리어싱을 위해 업스케일러는 켜 둠',
   'autoDetect.reason.qualityStepSharper': '더 선명한',

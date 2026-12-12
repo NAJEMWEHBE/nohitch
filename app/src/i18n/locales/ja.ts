@@ -449,7 +449,7 @@ export const ja: TranslationDictionary = {
   'autoDetect.reason.upscalerNvidiaNoTensor': 'アップスケーラー: FSR。{gpu}({arch})はテンソルコアを確認できないため、DLSS はオフのままです。',
   'autoDetect.reason.upscalerIntel': 'アップスケーラー: FSR。チューナーが {gpu} 向けに選ぶ Intel XeSS はランタイム未対応で、FSR は現行のどの GPU でも動くためです。',
   'autoDetect.reason.upscalerAmd': 'アップスケーラー: FSR。AMD 自社のアップスケーラーで、{gpu}({arch})は AMD カードのためです。',
-  'autoDetect.reason.qualityNative': 'アップスケーラー品質: {quality}(描画スケール {scale}%)。アップスケーラーを使わないためです。',
+  'autoDetect.reason.qualityNative': 'アップスケーラー品質: {quality}(送信なし)。タイトル自身のアップスケーラーが使われ、描画サイズもタイトル側が決めるためです。',
   'autoDetect.reason.qualityBiasShifted': 'アップスケーラー品質: {quality}(描画スケール {scale}%{kept})。「{bias}」を指定したため、{vram} 向けに選ばれる {baseQuality} モードより1段階{step}設定にしています({minVram} GB 以上は「品質」になります)。',
   'autoDetect.reason.qualityKeptAa': '、アンチエイリアスのためアップスケーラーは有効のまま',
   'autoDetect.reason.qualityStepSharper': '高精細な',

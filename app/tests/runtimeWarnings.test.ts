@@ -35,6 +35,19 @@ describe('Runtime warnings and stall codes', () => {
     expect(f.active_warnings).not.toContain('hwnd_occluded_or_sleep');
   });
 
+  it('maps pso_backlog and compile_saturated each on its own (the Runtime sets them independently)', () => {
+    expect(adaptRuntimeTelemetry(snapshotWith(['pso_backlog']))!.active_warnings).toEqual([
+      'pipeline_queue_backpressure',
+    ]);
+    expect(adaptRuntimeTelemetry(snapshotWith(['compile_saturated']))!.active_warnings).toEqual([
+      'pipeline_queue_backpressure',
+    ]);
+    // Both at once still show one warning.
+    expect(adaptRuntimeTelemetry(snapshotWith(['pso_backlog', 'compile_saturated']))!.active_warnings).toEqual([
+      'pipeline_queue_backpressure',
+    ]);
+  });
+
   it('shows no graphics error box for a stall whose last result was S_OK', () => {
     const s = adaptRuntimeStall({
       schema: 'nohitch.stall.v1',

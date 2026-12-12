@@ -14,7 +14,8 @@
       - AMD's FidelityFX runtime in fidelityfx\ beside the Runtime (x64 PE;
         FSR upscaling and frame generation) and its MIT licence as
         licenses/FidelityFX-LICENSE.md
-      - Compiled shader-replace/ directory
+      - Compiled shader-replace/ directory (empty while no replacement shaders ship; an
+        empty folder is kept in the ZIP as a folder entry, since the Runtime needs it)
       - LICENSE (strictly verified GNU GPL-3.0, excluding LGPL/AGPL)
       - README.md
       - Internal SHA256SUMS.txt (relative paths only, UTF-8 without BOM)
@@ -171,15 +172,20 @@ function Get-LowerSha256 {
     param([string]$FilePath)
     # .NET, not the hash cmdlet: Windows PowerShell started from PowerShell 7
     # (CI) inherits a module path where that cmdlet cannot load.
-    $stream = [System.IO.File]::OpenRead($FilePath)
-    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $bytes = $hasher.ComputeHash($stream)
-    } finally {
-        $hasher.Dispose()
-        $stream.Dispose()
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+        }
+        finally {
+            $stream.Dispose()
+        }
     }
-    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    finally {
+        $sha.Dispose()
+    }
 }
 
 function Get-HygieneRules {
@@ -300,6 +306,24 @@ function New-DeterministicZip {
             EntryName = "$RootFolderName/$($_.RelPath)"
         }
     })
+    # An empty folder has no file to carry it, so it gets a folder entry of its own ("<path>/",
+    # no data): shader-replace\ is empty while no replacement shaders ship, and the Runtime
+    # refuses to start without it.
+    # The same two spellings of the root Get-FilesUnder accepts (a short 8.3 name or its long form).
+    $sourcePrefixes = @([System.IO.Path]::GetFullPath($sourceFull), $sourceFull) | ForEach-Object { $_.TrimEnd('\', '/') + '\' }
+    $entries += @(Get-ChildItem -LiteralPath $sourceFull -Recurse -Directory |
+        Where-Object { -not (Get-ChildItem -LiteralPath $_.FullName -Force | Select-Object -First 1) } |
+        ForEach-Object {
+            $full = $_.FullName
+            $prefix = $sourcePrefixes | Where-Object { $full.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if (-not $prefix) {
+                throw "Cannot place $full under $SourceDir"
+            }
+            [pscustomobject]@{
+                FullName  = $null
+                EntryName = "$RootFolderName/$($full.Substring($prefix.Length).Replace('\', '/'))/"
+            }
+        })
     [System.Array]::Sort($entries, [System.Comparison[object]]{
         param($a, $b)
         [System.StringComparer]::Ordinal.Compare($a.EntryName, $b.EntryName)
@@ -308,6 +332,12 @@ function New-DeterministicZip {
     $archive = [System.IO.Compression.ZipFile]::Open($DestinationZip, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($item in $entries) {
+            if ($null -eq $item.FullName) {
+                # A folder entry: a name ending in "/" and no data.
+                $entry = $archive.CreateEntry($item.EntryName)
+                $entry.LastWriteTime = $DeterministicZipTimestamp
+                continue
+            }
             $entry = $archive.CreateEntry($item.EntryName, [System.IO.Compression.CompressionLevel]::Optimal)
             $entry.LastWriteTime = $DeterministicZipTimestamp
             $entryStream = $entry.Open()
@@ -395,7 +425,8 @@ if ($BuildNsis) {
         throw "No *-setup.exe installer artifact found in: $($existingNsisDirs -join ', ')"
     }
 
-    $versionPattern = '(?<![0-9A-Za-z\.])' + [regex]::Escape($Version) + '(?![0-9A-Za-z\.])'
+    # The whole version field: '-' or '+' after it would mean a pre-release or build of it.
+    $versionPattern = '(?<![0-9A-Za-z\.])' + [regex]::Escape($Version) + '(?![0-9A-Za-z\.+-])'
     $matchedInstallers = @($allInstallers | Where-Object {
         ($_.Name -match $versionPattern) -and ($_.LastWriteTime -ge $buildStart)
     } | Sort-Object -Property LastWriteTimeUtc -Descending)
@@ -609,7 +640,9 @@ try {
         $copiedShaderCount++
     }
     if ($copiedShaderCount -eq 0) {
-        throw "Compiled shader-replace directory contains zero packageable shader files: $resolvedShaders"
+        # No replacement shaders ship today: the folder goes into the package empty, because the
+        # Runtime refuses to start without it (New-DeterministicZip keeps empty folders).
+        Write-Step "No replacement shaders in $resolvedShaders; shader-replace\ ships empty (every program runs as translated)."
     }
 
     # Copy Microsoft DirectX 12 Agility SDK runtime DLLs (D3D12Core.dll / d3d12SDKLayers.dll) when provided

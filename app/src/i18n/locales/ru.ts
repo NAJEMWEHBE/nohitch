@@ -449,7 +449,7 @@ export const ru: TranslationDictionary = {
   'autoDetect.reason.upscalerNvidiaNoTensor': 'Апскейлер: FSR, так как у {gpu} ({arch}) тензорные ядра не подтверждены, поэтому DLSS остаётся выключенным.',
   'autoDetect.reason.upscalerIntel': 'Апскейлер: FSR, так как выбор тюнера для {gpu}, Intel XeSS, пока не поддерживается в Runtime, а FSR работает на любом современном GPU.',
   'autoDetect.reason.upscalerAmd': 'Апскейлер: FSR, так как это собственный апскейлер AMD, а {gpu} ({arch}) — карта AMD.',
-  'autoDetect.reason.qualityNative': 'Качество апскейлера: {quality} (масштаб рендера {scale}%), так как апскейлер не используется.',
+  'autoDetect.reason.qualityNative': 'Качество апскейлера: {quality} (не отправляется), так как используется собственный апскейлер игры и он сам задаёт размер рендера.',
   'autoDetect.reason.qualityBiasShifted': 'Качество апскейлера: {quality} (масштаб рендера {scale}%{kept}), так как ваш приоритет — «{bias}»: на шаг {step}, чем режим {baseQuality}, выбранный для {vram} (от {minVram} GB ставится «Качество»).',
   'autoDetect.reason.qualityKeptAa': ', апскейлер оставлен для сглаживания',
   'autoDetect.reason.qualityStepSharper': 'чётче',

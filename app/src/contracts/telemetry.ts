@@ -138,6 +138,12 @@ export interface ShaderInventoryItem {
   precisionGuardStatus: 'verified' | 'guarded' | 'standard' | 'fault';
 }
 
+/**
+ * What the Deck says when the bundled inventory is empty: no replacement shaders ship with this
+ * build (the last ones were removed), so the Runtime runs every program as the translator gives it.
+ */
+export const NO_REPLACEMENT_SHADERS_LABEL = 'No replacement shaders ship with this build; every program runs as translated.';
+
 export interface ShaderInventory {
   generatedAt: string;
   sourceBase: string;

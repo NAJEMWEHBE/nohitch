@@ -5,9 +5,8 @@
     // A pixel program in ten builds: the console's rasterizer-ordered views
     // (primitive-ordered pixel shading; the entries of `by_hash::CODE` for the same ten say
     // how the program enters its ordered section, and that their replacement leaves it
-    // unordered). The section loads three image descriptors from the table, at 0x1e60,
-    // 0x1e00 and 0x1de0 (into s[12:19], s[28:35], s[20:27]; 0x2de0-0x2df8 in the builds of
-    // 12,544 bytes of code, 0x3038-0x3050 in those of 13,120), reads each at the pixel
+    // unordered). The section loads three image descriptors from the table (the same three
+    // table offsets in every build), reads each at the pixel
     // (image_load glc dlc), and on two ways stores to them (three image_stores, or two)
     // before MSG_ORDERED_PS_DONE. No other instruction loads those three table offsets, and
     // these loads and stores are the program's only accesses that write or read glc: every

@@ -449,7 +449,7 @@ export const fr: TranslationDictionary = {
   'autoDetect.reason.upscalerNvidiaNoTensor': "Upscaler : FSR, car {gpu} ({arch}) n'a pas de cœurs Tensor confirmés, donc DLSS reste désactivé.",
   'autoDetect.reason.upscalerIntel': "Upscaler : FSR, car le choix idéal pour {gpu}, Intel XeSS, n'est pas encore supporté par le Runtime et FSR fonctionne sur toute GPU moderne.",
   'autoDetect.reason.upscalerAmd': "Upscaler : FSR, car c'est l'upscaler natif d'AMD et {gpu} ({arch}) est une carte AMD.",
-  'autoDetect.reason.qualityNative': "Qualité upscaler : {quality} (rendu à {scale}%), car aucun upscaler n'est utilisé.",
+  'autoDetect.reason.qualityNative': "Qualité upscaler : {quality} (non envoyé), car l'upscaler intégré du titre est utilisé et choisit sa propre taille de rendu.",
   'autoDetect.reason.qualityBiasShifted': "Qualité upscaler : {quality} (rendu à {scale}%{kept}), car vous visez {bias}, un cran {step} que le mode {baseQuality} choisi pour {vram} ({minVram} GB ou plus obtiennent Qualité).",
   'autoDetect.reason.qualityKeptAa': ", avec l'upscaler conservé pour l'anticrénelage",
   'autoDetect.reason.qualityStepSharper': "plus net",

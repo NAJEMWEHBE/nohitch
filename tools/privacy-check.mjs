@@ -8,6 +8,7 @@ import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { decodeText } from './release-audit.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -19,19 +20,37 @@ const RULES = [
   ['secret-token', /\b(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY)\b/],
 ];
 
-// Upstream doc-comment lines in the pure original base that use `@` syntax or generic user-dir placeholder
-const UPSTREAM_ALLOW = new Set([
-  'crates/larp-gpu/src/capture.rs',
-  'crates/larp-hle/src/modules/storage.rs',
+// Exact placeholder text in upstream doc comments of the original base. Only
+// these strings are skipped; the rest of each file is scanned by every rule.
+const UPSTREAM_PLACEHOLDERS = new Map([
+  ['crates/larp-hle/src/modules/storage.rs', ['C:\\Users\\<name>']],
 ]);
 
 export function scanTextForLeaks(text, relPath = '') {
-  if (UPSTREAM_ALLOW.has(relPath.replace(/\\/g, '/'))) return [];
+  let scanned = text;
+  for (const placeholder of UPSTREAM_PLACEHOLDERS.get(relPath.replace(/\\/g, '/')) ?? []) {
+    scanned = scanned.split(placeholder).join(' ');
+  }
   const findings = [];
   for (const [rule, regex] of RULES) {
-    if (regex.test(text)) findings.push(rule);
+    if (regex.test(scanned)) findings.push(rule);
   }
   return findings;
+}
+
+// Scan both raw UTF-8 and any UTF-16 decoding (BOM or NUL-pattern heuristic),
+// deduplicating findings so a NUL-padded prefix can never hide a plaintext secret.
+function scanFileForLeaks(full, relPath) {
+  const buf = fs.readFileSync(full);
+  const utf8 = buf.toString('utf8');
+  const decoded = decodeText(buf);
+  const hits = new Set(scanTextForLeaks(utf8, relPath));
+  if (decoded !== null && decoded !== utf8) {
+    for (const rule of scanTextForLeaks(decoded, relPath)) {
+      hits.add(rule);
+    }
+  }
+  return [...hits];
 }
 
 export function scanRepo(repoDir = REPO_ROOT) {
@@ -53,8 +72,7 @@ export function scanRepo(repoDir = REPO_ROOT) {
     }
     const full = path.join(repoDir, rel);
     if (!fs.existsSync(full)) continue;
-    const text = fs.readFileSync(full, 'utf8');
-    const hits = scanTextForLeaks(text, rel);
+    const hits = scanFileForLeaks(full, rel);
     if (hits.length > 0) violations[rel] = hits;
   }
   return { ok: Object.keys(violations).length === 0, filesScanned: files.length, violations };

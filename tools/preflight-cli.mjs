@@ -9,14 +9,14 @@
  *   3. CPU Logical Cores (>=6 PASS, 4..5 CHECK, <4 BLOCKED)
  *   4. Cache & Save Folder Isolation (non-nested, non-identical, both writable)
  *   5. Free Disk Space (>=5 GiB PASS, 2..5 GiB CHECK, <2 GiB BLOCKED)
- *   6. Shader Replacement Folder (optional --shaders <dir>, non-empty .dxil/.hlsl)
+ *   6. Shader Replacement Folder (optional --shaders <dir>: present; an empty folder passes, as none ship; no 0-byte .dxil/.hlsl)
  */
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DISK_BLOCK_GIB, DISK_WARN_GIB } from './runtime-contract.mjs';
+import { DISK_BLOCK_GIB, DISK_WARN_GIB, resolveCacheDir, resolveDataDir } from './runtime-contract.mjs';
 
 export const TOOL_NAME = 'nohitch-preflight';
 export const TOOL_VERSION = '1.0.0';
@@ -31,6 +31,10 @@ const CPU_PASS_CORES = 6;
 const CPU_BLOCK_CORES = 4;
 const DISK_PASS_BYTES = DISK_WARN_GIB * GiB;
 const DISK_BLOCK_BYTES = DISK_BLOCK_GIB * GiB;
+// Only physical RAM is read (os.totalmem / os.freemem); the Windows commit limit
+// and the commit already in use are not, so the name never claims commit headroom.
+// Setup Doctor's pagefile-commit check reads the commit figures.
+const RAM_CHECK_NAME = 'Physical RAM (commit not checked)';
 
 function roundGiB(bytes) {
   return Math.round((bytes / GiB) * 100) / 100;
@@ -250,11 +254,11 @@ export function checkRamCommit(env) {
   if (!Number.isFinite(totalBytes) || totalBytes <= 0 || !Number.isFinite(freeBytes) || freeBytes < 0) {
     return {
       id: 'ram_commit',
-      name: 'RAM & Commit Headroom',
+      name: RAM_CHECK_NAME,
       status: 'BLOCKED',
       detail: 'Unable to read valid system memory figures.',
       recommendation: 'Verify host OS memory reporting.',
-      metrics: { totalGiB: null, freeGiB: null, recommendedProfile: 'low-commit' },
+      metrics: { totalGiB: null, freeGiB: null, recommendedProfile: 'low-commit', commitChecked: false },
     };
   }
 
@@ -264,43 +268,43 @@ export function checkRamCommit(env) {
   if (totalBytes < RAM_BLOCK_BYTES) {
     return {
       id: 'ram_commit',
-      name: 'RAM & Commit Headroom',
+      name: RAM_CHECK_NAME,
       status: 'BLOCKED',
       detail: `${totalGiB} GiB total RAM (${freeGiB} GiB free) is below the 8 GiB hard minimum.`,
       recommendation: 'Upgrade system memory to at least 16 GiB (8 GiB absolute minimum).',
-      metrics: { totalGiB, freeGiB, recommendedProfile: 'low-commit' },
+      metrics: { totalGiB, freeGiB, recommendedProfile: 'low-commit', commitChecked: false },
     };
   }
 
   if (totalBytes < RAM_PASS_BYTES) {
     return {
       id: 'ram_commit',
-      name: 'RAM & Commit Headroom',
+      name: RAM_CHECK_NAME,
       status: 'CHECK',
       detail: `${totalGiB} GiB total RAM (${freeGiB} GiB free) is under 16 GiB recommended capacity.`,
       recommendation: 'Enable the Low-Commit profile and close background browsers/editors before launch.',
-      metrics: { totalGiB, freeGiB, recommendedProfile: 'low-commit' },
+      metrics: { totalGiB, freeGiB, recommendedProfile: 'low-commit', commitChecked: false },
     };
   }
 
   if (freeBytes < RAM_FREE_HEADROOM_WARN_BYTES) {
     return {
       id: 'ram_commit',
-      name: 'RAM & Commit Headroom',
+      name: RAM_CHECK_NAME,
       status: 'CHECK',
       detail: `${totalGiB} GiB total RAM, but only ${freeGiB} GiB currently free (< 2 GiB headroom).`,
       recommendation: 'Close memory-heavy background apps or use the Low-Commit profile to avoid commit stalls.',
-      metrics: { totalGiB, freeGiB, recommendedProfile: 'low-commit' },
+      metrics: { totalGiB, freeGiB, recommendedProfile: 'low-commit', commitChecked: false },
     };
   }
 
   return {
     id: 'ram_commit',
-    name: 'RAM & Commit Headroom',
+    name: RAM_CHECK_NAME,
     status: 'PASS',
     detail: `${totalGiB} GiB total RAM, ${freeGiB} GiB free (profile: standard)`,
     recommendation: null,
-    metrics: { totalGiB, freeGiB, recommendedProfile: 'standard' },
+    metrics: { totalGiB, freeGiB, recommendedProfile: 'standard', commitChecked: false },
   };
 }
 
@@ -356,7 +360,7 @@ export function checkCacheSaveIsolation({ cacheDir, saveDir, platform, probes })
       id: 'cache_save_isolation',
       name: 'Cache & Save Isolation',
       status: 'BLOCKED',
-      detail: 'Both cacheDir and saveDir must be configured to verify isolation.',
+      detail: 'The Runtime cache or save folder is unknown (no LARP_CACHE_DIR / LARP_DATA_DIR and no LOCALAPPDATA), so isolation is not verified.',
       recommendation: 'Provide separate writable --cache-dir and --save-dir paths.',
       metrics: { isolated: false, relation: 'missing_path', cacheWritable: false, saveWritable: false },
     };
@@ -416,6 +420,16 @@ export function checkCacheSaveIsolation({ cacheDir, saveDir, platform, probes })
 }
 
 export function checkDiskSpace({ cacheDir, probes }) {
+  if (!cacheDir) {
+    return {
+      id: 'disk_space',
+      name: 'Free Disk Space',
+      status: 'BLOCKED',
+      detail: 'The Runtime cache folder is unknown, so its free space was not measured.',
+      recommendation: 'Set LARP_CACHE_DIR or pass --cache-dir.',
+      metrics: { freeGiB: null },
+    };
+  }
   let freeBytes;
   try {
     freeBytes = Number(probes.statFreeDiskBytes(cacheDir));
@@ -598,17 +612,24 @@ export function checkShaderReplacements({ shadersDir, probes }) {
   }
 
   const validTotal = counts.validDxilCount + counts.validHlslCount;
+  if (validTotal === 0 && counts.emptyShaderCount === 0) {
+    // How NoHitch ships today: the folder is there and empty.
+    return {
+      id: 'shader_replacements',
+      name: 'Shader Replacements',
+      status: 'PASS',
+      detail: 'Folder present with no replacement shaders: none ship with this build, so every program runs as translated.',
+      recommendation: null,
+      metrics: { configured: true, exists: true, ...counts },
+    };
+  }
   if (validTotal === 0) {
-    const emptyNote =
-      counts.emptyShaderCount > 0
-        ? `Found ${counts.emptyShaderCount} empty (0-byte) .dxil/.hlsl file(s) and no valid shaders.`
-        : 'No non-empty .dxil or .hlsl files found in shader replacement directory.';
     return {
       id: 'shader_replacements',
       name: 'Shader Replacements',
       status: 'BLOCKED',
-      detail: emptyNote,
-      recommendation: 'Populate the shader directory with valid non-empty .dxil or .hlsl replacement files.',
+      detail: `Found ${counts.emptyShaderCount} empty (0-byte) .dxil/.hlsl file(s) and no valid shaders.`,
+      recommendation: 'Remove or rebuild the empty 0-byte shader files; a folder with no shader files is fine.',
       metrics: { configured: true, exists: true, ...counts },
     };
   }
@@ -655,9 +676,12 @@ export function computeExitCode(verdict, strict = false) {
 }
 
 export function evaluatePreflight(options = {}) {
-  const defaultBase = path.join(os.tmpdir(), 'nohitch-preflight');
-  const cacheDir = options.cacheDir ?? path.join(defaultBase, 'cache');
-  const saveDir = options.saveDir ?? path.join(defaultBase, 'saves');
+  // Defaults are the Runtime's own folders (runtime-contract.mjs): the shader
+  // cache root and the data root that holds every title's saves. When the
+  // Runtime could not resolve them either, they stay null and the checks say so.
+  const runtimeEnv = options.runtimeEnv ?? process.env;
+  const cacheDir = options.cacheDir ?? resolveCacheDir(runtimeEnv);
+  const saveDir = options.saveDir ?? resolveDataDir(runtimeEnv);
   const shadersDir = options.shadersDir ?? null;
   const strict = Boolean(options.strict);
 
@@ -767,7 +791,8 @@ export function parseCliArgs(argv) {
       }
     } else if (arg === '--cache-dir' || arg === '--save-dir' || arg === '--shaders') {
       const value = argv[i + 1];
-      if (!value || value.startsWith('--')) {
+      // An option (or -h) after the flag is a missing value; --shaders=-h still names a folder -h.
+      if (!value || value.startsWith('--') || value === '-h') {
         throw new Error(`Missing value for option ${arg}`);
       }
       i += 1;
@@ -793,7 +818,9 @@ const HELP_TEXT = [
   '  --json              Output structured JSON instead of plain-English summary',
   '  --strict            Exit with code 1 on CHECK as well as BLOCKED',
   '  --cache-dir <dir>   Derived shader cache directory to verify',
+  '                      (default: the Runtime cache, LARP_CACHE_DIR, else %LOCALAPPDATA%\\larp\\cache)',
   '  --save-dir <dir>    Save data directory to verify isolation against cache',
+  '                      (default: the Runtime data folder, LARP_DATA_DIR, else %LOCALAPPDATA%\\larp\\data)',
   '  --shaders <dir>     Optional shader replacement directory (.dxil / .hlsl)',
   '  -h, --help          Show this help message',
 ].join('\n');
@@ -845,6 +872,7 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
-  const code = runCli();
-  process.exit(code);
+  // exitCode, not exit(): a Windows console write can still be pending, and
+  // process.exit() would cut the report short.
+  process.exitCode = runCli();
 }

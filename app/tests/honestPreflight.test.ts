@@ -14,10 +14,21 @@ const VENDORS: HardwareVendor[] = ['nvidia-rtx', 'amd-rdna', 'intel-arc'];
 const check = (id: string, ...args: Parameters<typeof evaluatePreflightChecks>) =>
   evaluatePreflightChecks(...args).checks.find((c) => c.id === id)!;
 
+// A host probe that passes, so only the setting under test can move the verdict
+// (with no probe, cache and save isolation is "Not checked").
+const HEALTHY_HOST = {
+  os: 'windows',
+  arch: 'x86_64',
+  cpu_logical_cores: 16,
+  state_dir_writable: true,
+  cache_save_isolated: true,
+  cache_save_isolation_reason: null,
+};
+
 describe('Preflight only lets settings the Runtime reads move the verdict', () => {
   it('commit reserve and compile workers report their wired Runtime variables', () => {
     const p = { ...STOCK_PROFILES[0], commitReserveGb: 2 };
-    const out = evaluatePreflightChecks(85, 0, p, 'nvidia-rtx', false, null);
+    const out = evaluatePreflightChecks(85, 0, p, 'nvidia-rtx', false, HEALTHY_HOST);
     expect(out.verdict).toBe('READY');
     const c = out.checks.find((x) => x.id === 'commit-headroom')!;
     expect(c.detail).not.toContain(NOT_WIRED_LABEL);
@@ -29,7 +40,7 @@ describe('Preflight only lets settings the Runtime reads move the verdict', () =
 
   it('turning Strict Precision Guard off is labelled Not wired yet and does not lower the verdict', () => {
     const p = { ...STOCK_PROFILES[1], precisionGuardStrict: false };
-    const out = evaluatePreflightChecks(85, 0, p, 'nvidia-rtx', false, null);
+    const out = evaluatePreflightChecks(85, 0, p, 'nvidia-rtx', false, HEALTHY_HOST);
     expect(out.verdict).toBe('READY');
     const c = out.checks.find((x) => x.id === 'shader-precision')!;
     expect(c.detail).toContain(NOT_WIRED_LABEL);

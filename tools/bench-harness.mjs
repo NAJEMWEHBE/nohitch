@@ -768,9 +768,17 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
 
   // A 1% low needs at least 100 frames. A Runtime snapshot carries only its newest frame,
   // but also the Runtime's own lows over its whole window: those are judged instead.
+  // When both captures carry the Runtime's lows, both use them at any sample count: snapshot
+  // frame times are samples, not every frame, and 99 and 100 samples of one run must never
+  // be judged by two estimators.
+  const hasRuntimeLows = (parsed) => {
+    const rs = parsed.runtimeSummary;
+    return Boolean(rs && rs.low1Fps !== null && rs.low01Fps !== null);
+  };
+  const bothRuntime = hasRuntimeLows(baselineParsed) && hasRuntimeLows(candidateParsed);
   const lowsOf = (parsed, metrics) => {
     const rs = parsed.runtimeSummary;
-    if (metrics.frameCount < MIN_FRAMES_FOR_LOW1 && rs && rs.low1Fps !== null && rs.low01Fps !== null) {
+    if (hasRuntimeLows(parsed) && (bothRuntime || metrics.frameCount < MIN_FRAMES_FOR_LOW1)) {
       return { low1: rs.low1Fps, low01: rs.low01Fps, shown1: rs.low1Fps, shown01: rs.low01Fps, runtime: true };
     }
     return {
@@ -799,7 +807,10 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
   const low01Passed = low01DropPct <= merged.maxLow01DropPct + FLOAT_EPSILON;
 
   const newStalls = candMetrics.stallCount - baseMetrics.stallCount;
-  const stallsPassed = newStalls <= merged.maxNewStalls;
+  // Runtime snapshots are samples of the newest frame, not every frame: a stall between two
+  // samples is never seen, so a sampled count cannot decide the verdict either way.
+  const stallsJudged = !baselineParsed.runtimeSummary && !candidateParsed.runtimeSummary;
+  const stallsPassed = !stallsJudged || newStalls <= merged.maxNewStalls;
 
   const gates = [
     {
@@ -844,11 +855,14 @@ export function compareCaptures(baselineParsed, candidateParsed, thresholds = {}
       id: 'stallCount',
       metric: `Stall Count (>${merged.stallThresholdMs} ms)`,
       passed: stallsPassed,
+      judged: stallsJudged,
       baseline: baseMetrics.stallCount,
       candidate: candMetrics.stallCount,
       delta: newStalls,
       limit: `new stalls <= ${merged.maxNewStalls}`,
-      detail: stallsPassed
+      detail: !stallsJudged
+        ? `Not judged: a Runtime snapshot capture samples one frame per snapshot, so stalls between samples are missed (sampled counts ${baseMetrics.stallCount} -> ${candMetrics.stallCount}).`
+        : stallsPassed
         ? `Stall count ${candMetrics.stallCount} vs baseline ${baseMetrics.stallCount} (delta ${
             newStalls >= 0 ? `+${newStalls}` : newStalls
           }, limit <= +${merged.maxNewStalls}).`
@@ -1033,7 +1047,9 @@ export function formatMarkdownScorecard(report) {
     lines.push('| --- | :---: | --- | --- |');
     for (const gate of report.gates) {
       lines.push(
-        `| ${gate.metric} (\`${gate.id}\`) | ${gate.passed ? 'PASS' : 'FAIL'} | ${gate.limit} | ${gate.detail} |`
+        `| ${gate.metric} (\`${gate.id}\`) | ${
+          gate.judged === false ? 'NOT JUDGED' : gate.passed ? 'PASS' : 'FAIL'
+        } | ${gate.limit} | ${gate.detail} |`
       );
     }
   }
@@ -1061,6 +1077,8 @@ export function parseCliArgs(argv) {
     mdOut: null,
     help: false,
     thresholds: { ...DEFAULT_THRESHOLDS },
+    // Gates that only exist when two captures are compared, in the order given.
+    compareOnlyFlags: [],
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -1092,9 +1110,11 @@ export function parseCliArgs(argv) {
         break;
       case '--max-low1-drop-pct':
         args.thresholds.maxLow1DropPct = parseFiniteNumberArg(token, nextValue());
+        args.compareOnlyFlags.push(token);
         break;
       case '--max-low01-drop-pct':
         args.thresholds.maxLow01DropPct = parseFiniteNumberArg(token, nextValue());
+        args.compareOnlyFlags.push(token);
         break;
       case '--max-commit-mb':
       case '--max-commit-mib':
@@ -1104,6 +1124,7 @@ export function parseCliArgs(argv) {
         args.thresholds.maxNewStalls = Math.floor(
           parseFiniteNumberArg(token, nextValue())
         );
+        args.compareOnlyFlags.push(token);
         break;
       case '--stall-threshold-ms':
         args.thresholds.stallThresholdMs = parseFiniteNumberArg(token, nextValue());
@@ -1138,6 +1159,26 @@ export function getUsageText() {
   ].join('\n');
 }
 
+// True when two paths name one file: when both exist, the same OS-resolved real path or
+// the same device and inode (checked on the raw paths BEFORE lexical path.resolve collapses
+// symlink + ".." segments), falling back to lexical resolution (case-insensitive on Windows).
+export function isSameFile(a, b, ops = fs) {
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  try {
+    if (fold(ops.realpathSync.native(a)) === fold(ops.realpathSync.native(b))) return true;
+  } catch {
+    // Fall through to stat / lexical check.
+  }
+  try {
+    const sa = ops.statSync(a, { bigint: true });
+    const sb = ops.statSync(b, { bigint: true });
+    if (sa.ino !== 0n && sa.dev === sb.dev && sa.ino === sb.ino) return true;
+  } catch {
+    // Fall through to lexical check.
+  }
+  return fold(path.resolve(a)) === fold(path.resolve(b));
+}
+
 export function runCli(argv, io = { stdout: process.stdout, stderr: process.stderr }) {
   try {
     const parsed = parseCliArgs(argv);
@@ -1156,6 +1197,20 @@ export function runCli(argv, io = { stdout: process.stdout, stderr: process.stde
       throw new Error(
         'Provide either --capture <file> or both --baseline <file> and --candidate <file>.'
       );
+    }
+    if (hasSingle && parsed.compareOnlyFlags.length > 0) {
+      const flag = parsed.compareOnlyFlags[0];
+      throw new Error(
+        `${flag} compares two captures; it has no effect with --capture. Use --baseline and --candidate.`
+      );
+    }
+    if (parsed.mdOut) {
+      const inputs = hasSingle ? [parsed.capture] : [parsed.baseline, parsed.candidate];
+      for (const input of inputs) {
+        if (isSameFile(parsed.mdOut, input)) {
+          throw new Error(`--md-out "${parsed.mdOut}" is an input capture; choose another file for the scorecard.`);
+        }
+      }
     }
 
     let report;

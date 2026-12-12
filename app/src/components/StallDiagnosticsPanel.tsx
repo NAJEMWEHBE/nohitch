@@ -8,15 +8,29 @@ interface StallDiagnosticsPanelProps {
   selectedStall: StallDiagnostic | null;
   onSelectStall: (stall: StallDiagnostic) => void;
   onInjectStall?: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
+  /** Set while a live Runtime is attached: simulated incidents must not enter its capture. */
+  injectDisabledReason?: string | null;
 }
 
+/** A plain-looking native button, so a keyboard can reach and pick each incident row. */
+const ROW_BUTTON_STYLE = {
+  background: 'transparent',
+  border: 0,
+  padding: 0,
+  color: 'inherit',
+  font: 'inherit',
+  fontWeight: 600,
+  cursor: 'pointer',
+} as const;
 export function StallDiagnosticsPanel({
   stalls,
   selectedStall,
   onSelectStall,
   onInjectStall,
+  injectDisabledReason = null,
 }: StallDiagnosticsPanelProps) {
   const { t } = useI18n();
+  const injectDisabled = injectDisabledReason !== null;
   const active =
     (selectedStall
       ? (stalls.find((s) => s.incident_id === selectedStall.incident_id) ?? selectedStall)
@@ -30,20 +44,27 @@ export function StallDiagnosticsPanel({
           <div className="kd-panel-head">
             <h2 className="kd-panel-title">{t('stalls.injectTitle')}</h2>
             <div className="kd-row-actions">
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('gpu')}>
-                {t('stalls.injectGpu')}
-              </button>
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('shader')}>
-                {t('stalls.injectShader')}
-              </button>
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('commit')}>
-                {t('stalls.injectCommit')}
-              </button>
-              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('sleep')}>
-                {t('stalls.injectSleep')}
-              </button>
+              {(
+                [
+                  ['gpu', t('stalls.injectGpu')],
+                  ['shader', t('stalls.injectShader')],
+                  ['commit', t('stalls.injectCommit')],
+                  ['sleep', t('stalls.injectSleep')],
+                ] as const
+              ).map(([kind, label]) => (
+                <button
+                  key={kind}
+                  type="button"
+                  className="kd-key is-muted"
+                  onClick={() => onInjectStall(kind)}
+                  disabled={injectDisabled}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
+          {injectDisabled && <div className="kd-panel-body">{injectDisabledReason}</div>}
         </div>
       ) : null}
 
@@ -145,8 +166,18 @@ export function StallDiagnosticsPanel({
                     style={{ cursor: 'pointer' }}
                     onClick={() => onSelectStall(stall)}
                   >
-                    <td style={{ fontWeight: 600 }}>
-                      <bdi dir="ltr">#{stall.frame_index}</bdi>
+                    <td>
+                      <button
+                        type="button"
+                        style={ROW_BUTTON_STYLE}
+                        aria-pressed={active?.incident_id === stall.incident_id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelectStall(stall);
+                        }}
+                      >
+                        <bdi dir="ltr">#{stall.frame_index}</bdi>
+                      </button>
                     </td>
                     <td style={{ color: 'var(--kd-flag-red)', fontWeight: 600 }}>
                       <bdi dir="ltr">

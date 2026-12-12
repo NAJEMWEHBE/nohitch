@@ -2,6 +2,7 @@ import {
   classifyStall,
   computeP95JitterMs,
   computePercentileLowFps,
+  NO_REPLACEMENT_SHADERS_LABEL,
   type HardwareVendor,
   type PreflightCheck,
   type StallDiagnostic,
@@ -12,6 +13,7 @@ import {
 import { NOT_WIRED_LABEL } from '../contracts/launch';
 import type { StallFeedRead, TelemetryFeedRead } from '../contracts/runtimeFeed';
 import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
+import { attachStallToSamples, liveSampleFor } from './liveCapture';
 import type { HostProbeReport } from './tauriBridge';
 
 export interface TelemetryStreamSample {
@@ -196,6 +198,9 @@ export function applyLiveTelemetryPoll(
     wasLive = true;
     hadLiveFrame = true;
     awaitingFreshLaunch = false;
+    const stallPidMatches =
+      stall.runtimePid == null || liveFrame.pid === 0 || stall.runtimePid === liveFrame.pid;
+    const incomingStall = stall.status === 'live' && stall.stall && stallPidMatches ? stall.stall : null;
     if (liveFrame.frame_index > lastFrameIndex) {
       lastFrameIndex = liveFrame.frame_index;
       lastTimestampUs = liveFrame.timestamp_qpc_us;
@@ -203,19 +208,17 @@ export function applyLiveTelemetryPoll(
       if (state.historyMs.length > 1000) state.historyMs.shift();
       state.samples = [
         ...state.samples,
-        { frame: liveFrame, stallFlag: null, shaderEvent: liveFrame.shader_queue_depth > 0 },
+        liveSampleFor(liveFrame, incomingStall ? [incomingStall, ...state.stalls] : state.stalls),
       ].slice(-600);
       changed = true;
     }
-    const stallPidMatches =
-      stall.runtimePid == null || liveFrame.pid === 0 || stall.runtimePid === liveFrame.pid;
     if (
-      stall.status === 'live' &&
-      stall.stall &&
-      stallPidMatches &&
-      !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)
+      incomingStall &&
+      !state.stalls.some((s) => s.incident_id === incomingStall.incident_id)
     ) {
-      state.stalls = [stall.stall, ...state.stalls].slice(0, 24);
+      state.stalls = [incomingStall, ...state.stalls].slice(0, 24);
+      // The diagnostic can arrive after its frame: mark that frame if it is still shown.
+      state.samples = attachStallToSamples(state.samples, incomingStall);
       changed = true;
     }
     return {
@@ -240,6 +243,7 @@ export function applyLiveTelemetryPoll(
       !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)
     ) {
       state.stalls = [stall.stall, ...state.stalls].slice(0, 24);
+      state.samples = attachStallToSamples(state.samples, stall.stall);
     }
     changed = true;
     return {
@@ -266,7 +270,7 @@ export function applyLiveTelemetryPoll(
     lastTimestampUs = lastFrame.timestamp_qpc_us;
     if (lastFrame.pid > 0) lastPid = lastFrame.pid;
     state.historyMs = [lastFrame.frame_time_ms];
-    state.samples = [{ frame: lastFrame, stallFlag: null, shaderEvent: lastFrame.shader_queue_depth > 0 }];
+    state.samples = [liveSampleFor(lastFrame, stall.stall ? [stall.stall] : [])];
     if (stall.stall && !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)) {
       state.stalls = [stall.stall];
     }
@@ -719,14 +723,17 @@ export function evaluatePreflightChecks(
 
   // Shader Precision Guards row
   const breakdown = options.shaderBreakdown;
-  const manifestSummary = breakdown
-    ? t('preflight.check.shaderPrecision.manifestBreakdown', {
-        count: shaderCount,
-        verified: breakdown.verified,
-        guarded: breakdown.guarded,
-        standard: breakdown.standard,
-      })
-    : t('preflight.check.shaderPrecision.manifestSimple', { count: shaderCount });
+  const manifestSummary =
+    shaderCount === 0
+      ? NO_REPLACEMENT_SHADERS_LABEL
+      : breakdown
+        ? t('preflight.check.shaderPrecision.manifestBreakdown', {
+            count: shaderCount,
+            verified: breakdown.verified,
+            guarded: breakdown.guarded,
+            standard: breakdown.standard,
+          })
+        : t('preflight.check.shaderPrecision.manifestSimple', { count: shaderCount });
   const shaderDetailBase =
     hostProbe && typeof hostProbe.shader_replace_dir_count === 'number'
       ? hostProbe.shader_replace_dir_count > 0
@@ -888,7 +895,8 @@ export function evaluatePreflightChecks(
     {
       id: 'clean-paths',
       label: t('preflight.check.cleanPaths.label'),
-      status: hostProbe && !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
+      // Without a host probe nothing was checked, so this cannot pass.
+      status: !hostProbe ? 'check' : !hostProbe.cache_save_isolated ? 'blocked' : 'pass',
       detail: hostProbe
         ? hostProbe.cache_save_isolated
           ? t('preflight.check.cleanPaths.detailIsolated')

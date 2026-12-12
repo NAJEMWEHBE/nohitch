@@ -556,7 +556,7 @@ export const ar: TranslationDictionary = {
   'autoDetect.reason.upscalerAmd':
     'رافع الدقة: \u2066FSR\u2069، لأنه رافع الدقة الخاص بـ \u2066AMD\u2069 و{gpu} ({arch}) بطاقة \u2066AMD\u2069.',
   'autoDetect.reason.qualityNative':
-    'جودة رافع الدقة: {quality} (العرض بمقياس \u2066{scale}%\u2069)، لأنه لا يُستخدم رافع دقة.',
+    'جودة رافع الدقة: {quality} (لا يُرسل)، لأن اللعبة تستخدم رافع الدقة الخاص بها وتحدد حجم العرض بنفسها.',
   'autoDetect.reason.qualityBiasShifted':
     'جودة رافع الدقة: {quality} (العرض بمقياس \u2066{scale}%\u2069{kept})، لأنك طلبت {bias}، أي خطوة واحدة {step} من وضع {baseQuality} المختار لهذه الذاكرة ({vram}) (من لديه \u2066{minVram} GB\u2069 أو أكثر يحصل على وضع الجودة).',
   'autoDetect.reason.qualityKeptAa': '، مع إبقاء رافع الدقة مفعّلًا لتنعيم الحواف',

@@ -449,7 +449,7 @@ export const es: TranslationDictionary = {
   'autoDetect.reason.upscalerNvidiaNoTensor': "Reescalador: FSR, porque {gpu} ({arch}) no tiene núcleos Tensor confirmados, así que DLSS permanece desactivado.",
   'autoDetect.reason.upscalerIntel': "Reescalador: FSR, porque la opción ideal para {gpu}, Intel XeSS, aún no tiene soporte en el Runtime y FSR funciona en cualquier GPU moderna.",
   'autoDetect.reason.upscalerAmd': "Reescalador: FSR, porque es el reescalador propio de AMD y {gpu} ({arch}) es una tarjeta AMD.",
-  'autoDetect.reason.qualityNative': "Calidad del reescalador: {quality} (renderiza al {scale}% de escala), porque no se usa reescalador.",
+  'autoDetect.reason.qualityNative': "Calidad del reescalador: {quality} (no enviado), porque se usa el reescalador propio del título y este fija su tamaño de renderizado.",
   'autoDetect.reason.qualityBiasShifted': "Calidad del reescalador: {quality} (renderiza al {scale}% de escala{kept}), porque elegiste {bias}, un paso {step} que el modo {baseQuality} elegido para {vram} ({minVram} GB o más reciben Calidad).",
   'autoDetect.reason.qualityKeptAa': ", manteniendo el reescalador activo como antialiasing",
   'autoDetect.reason.qualityStepSharper': "más nítido",

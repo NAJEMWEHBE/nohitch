@@ -449,7 +449,7 @@ export const zhCN: TranslationDictionary = {
   'autoDetect.reason.upscalerNvidiaNoTensor': '超分：FSR，因为 {gpu}（{arch}）没有经确认的张量核心，所以 DLSS 保持关闭。',
   'autoDetect.reason.upscalerIntel': '超分：FSR，因为调校器为 {gpu} 选的 Intel XeSS 运行时尚不支持，而 FSR 可在任何现代 GPU 上运行。',
   'autoDetect.reason.upscalerAmd': '超分：FSR，因为它是 AMD 自家的超分，而 {gpu}（{arch}）是 AMD 显卡。',
-  'autoDetect.reason.qualityNative': '超分质量：{quality}（渲染比例 {scale}%），因为未使用超分。',
+  'autoDetect.reason.qualityNative': '超分质量：{quality}（不发送），因为使用的是游戏自带超分并由其决定渲染尺寸。',
   'autoDetect.reason.qualityBiasShifted': '超分质量：{quality}（渲染比例 {scale}%{kept}），因为你选择了“{bias}”，比按 {vram} 选出的 {baseQuality} 模式{step}一档（{minVram} GB 及以上默认为“质量”）。',
   'autoDetect.reason.qualityKeptAa': '，保留超分用于抗锯齿',
   'autoDetect.reason.qualityStepSharper': '更清晰',

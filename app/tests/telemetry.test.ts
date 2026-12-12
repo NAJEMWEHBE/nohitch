@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import shaderInventory from '../src/data/shaderInventory.json';
+// Made by tools/shader-audit.mjs from tests/fixtures/synthetic-shader-replace (a shader written
+// for the tests, no title code); tools/shader-audit.test.mjs keeps it equal to a fresh audit.
+import syntheticInventory from './fixtures/syntheticShaderInventory.json';
 import hostProbeFixture from './fixtures/ipc/HostProbeReport.json';
 import type { HostProbeReport } from '../src/services/tauriBridge';
 import {
@@ -10,12 +13,23 @@ import {
   computePercentileLowFps,
   describeDxgiCode,
   getHardwareGroupLabel,
+  type ShaderInventory,
 } from '../src/contracts/telemetry';
 import {
   createInitialTelemetryState,
   evaluatePreflightChecks,
   stepTelemetrySimulator,
 } from '../src/services/telemetryFeed';
+
+// A host probe that passes (with no probe, cache and save isolation is "Not checked").
+const HEALTHY_HOST = {
+  os: 'windows',
+  arch: 'x86_64',
+  cpu_logical_cores: 16,
+  state_dir_writable: true,
+  cache_save_isolated: true,
+  cache_save_isolation_reason: null,
+};
 
 describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
   it('computes exact CapFrameX integral 1% and 0.1% lows on multi-stall captures', () => {
@@ -28,10 +42,12 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
   });
 
   it('computes P95 pacing jitter cleanly around target frametime', () => {
-    const frames = [16.5, 16.6, 16.7, 16.8, 16.9, 17.2, 16.67, 16.67, 16.67, 21.67];
-    const jitter = computeP95JitterMs(frames, 16.67);
-    expect(jitter).toBeGreaterThan(0.4);
-    expect(jitter).toBeLessThanOrEqual(5.0);
+    // 20 frames: errors from target are 0.0 x2, 0.1 .. 1.7, then 5.0 (the max). The 95th
+    // percentile is the 19th smallest error, 1.7, by this rule and by the Runtime's nearest
+    // rank (ceil(0.95 x 20) = 19, larp-core telemetry.rs), so the max (5.0) is not it.
+    const errs = [0, 0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 5.0];
+    const frames = errs.map((e, i) => (i % 2 === 0 ? 16.67 + e : 16.67 - e));
+    expect(computeP95JitterMs(frames, 16.67)).toBe(1.7);
   });
 
   it('normalizes DXGI hex strings, whitespace, signed HRESULTs, and 64-bit sign-extended hex', () => {
@@ -138,7 +154,7 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     for (const vendor of ['amd-rdna', 'intel-arc'] as const) {
       for (const stock of STOCK_PROFILES) {
         const clamped = clampProfileForHardware(stock, vendor, true);
-        const preflight = evaluatePreflightChecks(85, 0, clamped, vendor, false, null);
+        const preflight = evaluatePreflightChecks(85, 0, clamped, vendor, false, HEALTHY_HOST);
         expect(preflight.verdict).toBe('READY');
         for (const check of preflight.checks) {
           expect(check.label).not.toMatch(forbidden);
@@ -215,6 +231,23 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(state.stalls.length).toBeLessThanOrEqual(before + 1);
   });
 
+  it('coalesces two consecutive qualifying shader stall frames into one incident that records both', () => {
+    const state = createInitialTelemetryState(STOCK_PROFILES[1]);
+    const before = state.stalls.length;
+    // A burst's peak frame (53.6 ms) crosses the 50 ms stall line; start two peaks back to back.
+    const peaks = [0, 1].map(() => {
+      state.pendingBurstFrames = 8;
+      return stepTelemetrySimulator(state, STOCK_PROFILES[1]);
+    });
+    expect(peaks.map((p) => p.frame.frame_time_ms)).toEqual([53.6, 53.6]);
+    expect(state.stalls.length).toBe(before + 1);
+    const incident = state.stalls[0];
+    expect(incident.category).toBe('shader_compile_saturation');
+    expect(incident.frame_index).toBe(peaks[0].frame.frame_index);
+    expect(incident.burst_frames).toBe(2);
+    expect(incident.burst_total_ms).toBeCloseTo(107.2, 1);
+  });
+
   it('tracks multi-frame burst count and total ms when Display Sleep coalesces 4 consecutive 62 ms frames', () => {
     const state = createInitialTelemetryState(STOCK_PROFILES[1]);
     state.pendingSleepFrames = 4;
@@ -232,17 +265,51 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
   it('keeps Preflight READY when the unwired Strict Precision Guard switch is turned off', () => {
     // The Runtime does not read this switch yet (see honestPreflight.test.ts), so it cannot move the verdict.
     const relaxed = { ...STOCK_PROFILES[1], precisionGuardStrict: false };
-    const check = evaluatePreflightChecks(85, 0, relaxed, 'nvidia-rtx', false, null);
+    const check = evaluatePreflightChecks(85, 0, relaxed, 'nvidia-rtx', false, HEALTHY_HOST);
     expect(check.verdict).toBe('READY');
   });
 
-  it('verifies real pure-base shader inventory has 7 shaders, 0 Precision Guard faults, and intact precise qualifiers', () => {
-    expect(shaderInventory.totalShaders).toBe(7);
+  it('the bundled shader inventory is empty: no replacement shaders ship', () => {
+    expect(shaderInventory.totalShaders).toBe(0);
+    expect(shaderInventory.items).toEqual([]);
+    expect(shaderInventory.byStage).toEqual({});
     expect(shaderInventory.precisionFaults).toBe(0);
-    expect(shaderInventory.totalPreciseQualifiers).toBeGreaterThan(640);
-    const smoke = shaderInventory.items.find((i) => i.hash === 'e4a9f58e3acfcf7b');
+    expect(shaderInventory.totalPreciseQualifiers).toBe(0);
+    expect(shaderInventory.ok).toBe(true);
+    const check = evaluatePreflightChecks(
+      shaderInventory.totalShaders,
+      shaderInventory.precisionFaults,
+      STOCK_PROFILES[1],
+      'nvidia-rtx',
+      false,
+      HEALTHY_HOST
+    ).checks.find((c) => c.id === 'shader-precision')!;
+    expect(check.status).toBe('pass');
+  });
+
+  it('smoke: an inventory the audit tool makes of a synthetic replacement reads by hash, with its precise qualifiers', () => {
+    // Stands in for the old check on a shipped replacement: the same tool, the same fields,
+    // on a shader written for the tests (no title code).
+    const synthetic: ShaderInventory = syntheticInventory as ShaderInventory;
+    expect(synthetic.totalShaders).toBe(1);
+    expect(synthetic.byStage).toEqual({ compute: 1 });
+    expect(synthetic.precisionFaults).toBe(0);
+    expect(synthetic.totalPreciseQualifiers).toBe(3);
+    const smoke = synthetic.items.find((i) => i.hash === 'f00000000000c0de');
     expect(smoke).toBeDefined();
-    expect(smoke?.preciseCount).toBeGreaterThan(300);
+    expect(smoke?.preciseCount).toBe(3);
+    expect(smoke?.precisionGuardStatus).toBe('guarded');
+    const check = evaluatePreflightChecks(
+      synthetic.totalShaders,
+      synthetic.precisionFaults,
+      STOCK_PROFILES[1],
+      'nvidia-rtx',
+      false,
+      HEALTHY_HOST,
+      { shaderBreakdown: { verified: 0, guarded: 1, standard: 0 } }
+    ).checks.find((c) => c.id === 'shader-precision')!;
+    expect(check.status).toBe('pass');
+    expect(check.detail).toContain('Bundled shader manifest (1 shaders: 0 RGB9E5-verified, 1 guarded, 0 standard)');
   });
 });
 
