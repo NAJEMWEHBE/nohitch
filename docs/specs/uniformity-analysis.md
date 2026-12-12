@@ -50,7 +50,7 @@ Because the chain has height 2, `Uniformity` fits in `u8` and `val_class: Vec<Un
        - `Atom::Constant(_)` → `PerLane` (`structure.rs:68-69, 1344-1348` already folds `0` → `FALSE` and all-ones → `TRUE`, so every `Atom::Constant` has mixed 0/1 bits across lanes).
    - **Role B — 32/64-bit integer mask read as data (`reads_mask_as_data`, `lower.rs:2285-2308`, `mask_dword`, `lower.rs:4567-4625`) and `st.scc_some` (`lower.rs:5328-5356`):**
      - A ballot (`waveActiveBallot`) or `scc_some` (`waveAnyTrue`) is wave-scoped and depends on the wave's active lane count (which even differs on tail waves in non-64-aligned groups).
-     - Reading a mask as data therefore NEVER produces `GroupUniform`: it yields `WaveUniform` iff `!local && (small || once_barrier[def_block(lo)])`, and `PerLane` otherwise.
+     - Reading a mask as data therefore NEVER produces `GroupUniform`: it yields `WaveUniform` iff `wave_wide_at(def_block(lo), ExchangeKind::Ballot)` holds (Section 2.1), and `PerLane` otherwise.
 
 ### 1.3 Program Entry Inputs (`p.inputs`, `ir.rs:53`)
 
@@ -73,48 +73,65 @@ Inputs are seeded once before iteration from `io::Io` (`crates/larp-shader/src/i
 
 Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-shader/src/ir.rs:1515-1790`), cross-checked against `crates/larp-shader/src/gfx10/opcodes.rs` and `crates/larp-shader/src/emit/lower.rs`.
 
+### 2.1 Single Exchange-Capability Model (`exchange_mode`, `exchange_at`, `wave_wide_at`)
+
+On a 32-lane host, a console wave64 runs as two 32-lane host halves unless the entire thread group fits in one host wave. Every `PerLane -> WaveUniform` upgrade (and every barrier-synchronized LDS read) goes through one explicit, documented capability check on `Uniformity` rather than re-deriving partial conditions per site:
+
+- **`Context::exchange_storage: bool`** (conservative default `false`): whether lowering has reserved LDS exchange storage (fits within the 32 KiB / 8192-dword TGSM cap and `lds_ok` permits exchanging halves), decided before analysis and passed in `Context`.
+- **`one_host_wave(&self) -> bool`**: `1 <= group <= 32` ("small" group). One 32-lane host wave holds the entire thread group, so there is no upper half and no LDS + barrier halves exchange is ever needed. (`group == 0` is unknown and returns `false`.)
+- **`ExchangeSrc`**: `Vector` (`Operand::Vector`), `Scalar` (`Operand::Scalar` with `code != NULL`), or `Const` (inline constant, literal, `NULL`).
+- **`ExchangeKind`**: `ReadFirstLane(ExchangeSrc)`, `ReadLane(ExchangeSrc)`, `Ballot`, `SccWaveTest`, `WaveReduction`, `WideBranch`, `DsRead`.
+- **`exchange_mode(&self, b, kind) -> ExchangeMode`**:
+  1. If `self.local || self.group == 0` → `ExchangeMode::None`.
+  2. If `kind` is `ReadFirstLane(src)` or `ReadLane(src)` with `src != ExchangeSrc::Vector` → `ExchangeMode::None` (ISA meaning: lowering never exchanges scalar or constant `src0`; the op preserves its source class).
+  3. If `self.one_host_wave()`:
+     - For `ExchangeKind::DsRead`, requires `self.once_barrier(b)` (a divergent LDS read stays `PerLane`); otherwise returns `ExchangeMode::OneHostWave` (no halves exchange and no `exchange_storage` needed).
+  4. Otherwise (`group > 32`): returns `ExchangeMode::HalvesExchange` iff `self.exchange_storage && self.once_barrier(b)`, else `ExchangeMode::None`.
+- **`exchange_at(&self, b, kind) -> bool`**: `exchange_mode(b, kind) == ExchangeMode::HalvesExchange` (true only when lowering performs a 2-half LDS + group-barrier exchange; always `false` for `group <= 32` so lowering never forces an unnecessary exchange on one-host-wave groups).
+- **`wave_wide_at(&self, b, kind) -> bool`**: `exchange_mode(b, kind) != ExchangeMode::None` (true for both `OneHostWave` and `HalvesExchange`).
+
 **Shorthand used in the table:**
 - `use(x)` = `use_class(x, b)` (definition class joined with temporal loop-exit divergence; Section 3.2).
 - `ops` = `⊔ { use(x) | reg ∈ operand_reads(p, inst), reg != EXEC/EXEC+1, x = inst.read(reg) }` (with `NULL`, inline constants `128..=208, 240..=248`, and `Literal` contributing `GroupUniform`).
 - `guard_eff(r)` = if `st.guards[b][i] == Some(g)` then `bool_class(g, b) ⊔ use(old_v(r))` else `GroupUniform`.
 - `old(r)` = `inst.read(Reg::V(r)).map_or(PerLane, use)`.
-- `exch(at)` = if `!local && (small || once_barrier[at])` then `WaveUniform` else `PerLane` (where `small` means `group <= 32`, `once_barrier` is `once_group` if `group > 64` else `once_wave`).
-- `is_uav_or_glc` = `cache.glc || scalar_addr[site].param == MEMORY || used_kind(site) == Some(ResourceType::Uav)` (plus `used_kind(site).is_none() && writes_uavs` for vector `Buffer`/`Image` loads, where `used_kind` returns `Some(Uav)` if any arm of `Source::Phi`/`Select`/`Lanes`/`LanePhi` is a UAV and `None` if any arm is unknown; see Section 8 Risk 2).
+- `wave_exch(at, kind)` = if `wave_wide_at(at, kind)` then `WaveUniform` else `PerLane`.
+- `ro_load(site)` = requires `ctx.native.is_some() && ctx.res.is_some() && !cache.glc && !touches_memory_uav(site)` and a proven read-only resource kind (`ResourceType::Srv | ResourceType::Cbv`, or for `s_load_dword*` an immutable descriptor table/heap/constants/code address); unknown context or unproved kind returns `false` (`PerLane`).
 
 | Opcode Class (`ir.rs` / `opcodes.rs`) | Condition / Subclass | Result Class per Written Value | Notes & `dev/fps` Reference |
 |---|---|---|---|
 | **Whole-wave section** (`wave::sections`, `start < i < sec.end`) | `Shape::K(_)` | `GroupUniform` | Constant (`wave.rs:129`). |
 | | `Shape::Value(v)` | `use(v)` | Pass-through (`wave.rs:130`). |
-| | `Shape::Active(..)` / `Shape::ActiveF64(..)` | `PerLane` if `own_bits.totals.contains(&w) && !once_barrier[b]`; else `exch(b)` | Wave reduction (`wave.rs:134-136`, `lower.rs:3307-3358, 3410-3429`). |
+| | `Shape::Active(..)` / `Shape::ActiveF64(..)` | `PerLane` if `own_bits.totals.contains(&w) && !once_barrier[b]`; else `wave_exch(b, WaveReduction)` | Wave reduction (`wave.rs:134-136`, `lower.rs:3307-3358, 3410-3429`). |
 | | `Shape::Masked(..)` / `Shape::Prefix(..)` / `None` | `PerLane` | Prefix varies per lane (`wave.rs:132, 138`). |
-| **Special operands** (any `Sop` or `Valu` reading them as source) | `Operand::Const(251..=254)` (`vccz`, `execz`, `scc`, `lds_direct`) or explicit `Operand::Scalar { code: EXEC \| EXEC+1 }` | `PerLane` | `ir.rs:1872-1875`, `lower.rs:4640-4642` (refuses `251..=254`); fixes Attempt 2 `Const(251..=254)` bug. |
+| **Special operands** (any `Sop`, `Smem`, `Valu`, `Buffer`, `Image`, or `Flat` reading them as source/offset/rsrc/saddr) | Non-inline `Operand::Const` (`251..=254`: `vccz`, `execz`, `scc`, `lds_direct`) or explicit `Operand::Scalar` overlapping `EXEC`/`EXEC+1` (outside mask SOPs) | `PerLane` | `ir.rs:1872-1875`, `fields.rs:327`, `lower.rs:4640-4642`; prevents `ops_class` from skipping explicit `EXEC`/`execz` or accepting `scc`/`lds_direct` in `Buffer::soffset`, `Smem`, `Image`, or `Flat`. |
 | **SALU** (`Fields::Sop`, `ir.rs:1542-1575`) | `s_getpc_b64` | `GroupUniform` (lo & hi) | Fixed `(offset + 4, 0)` at this PC (`lower.rs:7378-7390`). **Never merged in GVN** (Section 3.4). |
 | | `s_getreg_b32` | `PerLane` | Hardware register (`opcodes.rs:100`); unknown = `PerLane`. |
 | | `s_setreg_*`, `s_version`, `s_swappc_b64`, `s_setpc_b64` | *(no dst or refused in `lower.rs:7368-7376`)* | Any write treated as `PerLane`. |
-| | Mask-producing SOP (writes `EXEC` or `st.masks.contains_key(&dst_lo)`) | Mask dst: `bool_class(st.masks[lo], b)`. `Scc`: if `st.scc_some.contains_key(&scc)` → `exch(b)`; else `exch(b)` | Covers `s_*_saveexec_*`, `s_*_wrexec_*`, `s_wqm_b*`, mask `s_and/or/xor/not/cselect/mov` (`structure.rs:1369-1590`, `lower.rs:5328-5356`). |
-| | Mask-as-data SOP (`reads_mask_as_data(st, inst)`, `lower.rs:2285-2308`) | `⊔ { exch(def_block(lo)) for mask ops } ⊔ { use(x) for non-mask ops }` (never `< WaveUniform`) | Covers `s_bcnt1/0`, `s_ff1/0`, `s_flbit`, `s_bitcmp*`, etc. on masks (`lower.rs:4567-4625`). |
+| | Mask-producing SOP (writes `EXEC` or `st.masks.contains_key(&dst_lo)`) | Mask dst: `bool_class(st.masks[lo], b)`. `Scc`: `wave_exch(b, SccWaveTest)` | Covers `s_*_saveexec_*`, `s_*_wrexec_*`, `s_wqm_b*`, mask `s_and/or/xor/not/cselect/mov` (`structure.rs:1369-1590`, `lower.rs:5328-5356`). |
+| | Mask-as-data SOP (`reads_mask_as_data(st, inst)`, `lower.rs:2285-2308`) | `⊔ { wave_exch(def_block(lo), Ballot) for mask ops } ⊔ { use(x) for non-mask ops }` (never `< WaveUniform`) | Covers `s_bcnt1/0`, `s_ff1/0`, `s_flbit`, `s_bitcmp*`, etc. on masks (`lower.rs:4567-4625`). |
 | | `s_mov_b64` (non-mask) | Per-dword: `dst_lo ← use(src_lo)`, `dst_hi ← use(src_hi)` | Preserves precision on packed pairs (`lower.rs:7602-7613`). |
 | | All other plain SALU (`SOP1`/`SOP2`/`SOPC`/`SOPK`, incl. `s_addk`, `s_mulk`, `s_bitset*`, `s_cmov*`, `s_cselect*`, `s_addc`, `s_subb`, `s_cmp*`, `s_bitcmp*`) | `⊔ { use(x) \| (_, x) ∈ inst.reads }` | `ir.rs:1555-1567` already puts old `dst` and `Scc` in `inst.reads`. |
 | **SOPP** (`Fields::Sopp`, `ir.rs:1576-1592`) | `s_cbranch_*`, `s_barrier`, `s_endpgm*`, `s_branch`, `s_sendmsg*`, `s_round_mode`, `s_denorm_mode`, etc. | *(no register writes)* | Branches handled by `branch_div` (Section 3.1). |
 | **SMEM** (`Fields::Smem`, `ir.rs:1593-1617`) | `s_memtime`, `s_memrealtime` | `PerLane` | Wall-clock differs across waves and 32-lane host halves (`ir.rs:1599`). |
 | | `s_get_waveid_in_workgroup` | `WaveUniform` | Same across all 64 lanes of one console wave; differs across waves (`ir.rs:1599`). |
 | | `s_scratch_load_*` | `PerLane` | Private scratch; unmodeled in `lower.rs`. |
-| | `s_load_dword*`, `s_buffer_load_dword*` | If `ctx.res.is_none() \|\| cache.glc \|\| scalar_addr[site].param == MEMORY \|\| used_kind == Some(Uav)` → `PerLane`; else `use(base) ⊔ use(soffset)` | Read-only CBV/SRV/table/code loads at uniform addresses stay `GroupUniform` (`lower.rs:7881-8101`); `MEMORY` lowers as `rawBufferLoad` from the writable memory UAV (`lower.rs:4506`). |
+| | `s_load_dword*`, `s_buffer_load_dword*` | If `!ro_load(site)` or `EXEC`/special `base`/`soffset` → `PerLane`; else `use(base) ⊔ use(soffset)` | Read-only CBV/SRV/table/code loads at uniform addresses stay `GroupUniform` (`lower.rs:7881-8101`); unknown `ctx.native`/`ctx.res`, `MEMORY`, or UAV yields `PerLane`. |
 | | `s_store_*`, `s_buffer_store_*`, `s_gl1_inv`, `s_dcache_*` | *(no register writes)* | — |
 | **VALU — lane / cross-lane** (`Fields::Valu`, `ir.rs:1618-1675`) | `v_mbcnt_lo_u32_b32`, `v_mbcnt_hi_u32_b32` | `PerLane` | Depends on `console_lane` (`lower.rs:11705-11753`). |
 | | `v_writelane_b32` | `PerLane` | Writes one lane, leaves other 63 lanes at `old(dst)` (`lower.rs:10471-10489`). |
-| | `v_readfirstlane_b32` | If `own_reads.contains(&dst) \|\| own_bits.alike.contains(&src)` → `PerLane`. Else let `c = use(src)`: if `c <= WaveUniform` → `c`; else `exch(b)` | Fixes Attempt 2's unexchanged `!once` `readfirstlane` feeding a later one: `!once_barrier[b]` yields `PerLane` (`lower.rs:10490-10586`). |
-| | `v_readlane_b32` | Let `c_src = use(src0)`, `c_lane = use(src1)`: if `c_lane == PerLane` → `PerLane`; else if `c_src <= WaveUniform` → `c_src ⊔ c_lane`; else `exch(b)` | Checks lane index uniformity (fixes Attempt 2 bug; `lower.rs:10419-10470`). |
+| | `v_readfirstlane_b32` | If `own_reads.contains(&dst) \|\| own_bits.alike.contains(&src)` → `PerLane`. Else let `c = use(src)`: if `c <= WaveUniform` → `c`; else if `wave_wide_at(b, ReadFirstLane(src_kind))` → `WaveUniform`; else `c` | Non-vector `src0` (`Scalar`/`Const`) never exchanges and preserves `c` (`lower.rs:10490-10586`). |
+| | `v_readlane_b32` | Let `c_src = use(src0)`, `c_lane = use(src1)`: if `c_lane == PerLane` → `PerLane`; else if `c_src <= WaveUniform` → `c_src ⊔ c_lane`; else `wave_exch(b, ReadLane(src_kind))` | Checks lane index uniformity and routes through `wave_wide_at` (`lower.rs:10419-10470`). |
 | | `v_permlane16_b32`, `v_permlanex16_b32` | `PerLane` | Cross-lane shuffle; inactive source lanes read `old`/`0` (`lower.rs:10158-10195`). |
 | | Any VALU with `v.dpp.is_some()` (DPP16 `Dpp::Row` or DPP8 `Dpp::Lanes`) | `PerLane` | Partial `row_mask`/`bank_mask`, row-shift `bound_ctrl`, and inactive source lanes diverge even on uniform `src0` (`lower.rs:9546-9681`). Fixes Attempt 2 DPP bug. |
 | | Any VALU with `v.sdwa.is_some()` | `PerLane` | Sub-dword `dst_unused == 2` preserves untouched bits; matching `alike.rs:400` & `lower.rs:1103` keeps zero regression vs `dev/fps`. |
 | **VALU — M0-indexed & swap** | `v_movrels_b32` | `ops ⊔ guard_eff(dst)` (`ir.rs:1638, 1673` already puts `v[sreg..vgprs]` and `M0` in `operand_reads`) | Reads `v[sreg + M0]` (`lower.rs:9809-9839`). |
 | | `v_movreld_b32`, `v_movrelsd_b32`, `v_movrelsd_2_b32`, `v_swaprel_b32` | For **each** written `Reg::V(r)`: `ops ⊔ old(r) ⊔ guard_eff(r)` | Untouched registers in `[dreg..vgprs]` keep their old values (`ir.rs:1619-1624, 1648, 1663-1668`, `lower.rs:9840-9854`). Fixes Attempt 2 `keeps_dst` bug. |
 | | `v_swap_b32 vdst, vsrc` | `dst_new ← use(old_src) ⊔ guard_eff(dst)`; `src_new ← use(old_dst) ⊔ guard_eff(src)` | Exact per-register swap (`ir.rs:1657-1662`, `lower.rs:9855-9870`). |
-| **VALU — compares, selects, carries** | `v_cmp_*` | Mask dst (`lo`, `hi`): `ops` | Per-lane compare bit uniformity before EXEC masking (`structure.rs:1626-1633`). |
-| | `v_cmpx_*` | `EXEC` (`lo`, `hi`): `ops` (and `st.masks[exec_lo] = old_exec & Atom::Lane(exec_lo)`) | Fixes Attempt 2 `v_cmpx` EXEC-write bug (`ir.rs:1644-1645`, `structure.rs:1621-1624`). |
+| **VALU — compares, selects, carries** | `v_cmp_*` | Mask dst (`lo`, `hi`): `ops ⊔ bool_class(in_exec, b)` | Inactive lanes write 0 (`st.masks[dst] = in_exec & Atom::Lane(dst)`, `structure.rs:1626-1633`). |
+| | `v_cmpx_*` | `EXEC` (`lo`, `hi`): `ops ⊔ bool_class(in_exec, b)` | Joins incoming `EXEC` class so `use_class` on chained `v_cmpx` matches `st.masks[exec_lo]` (`ir.rs:1644-1645`, `structure.rs:1621-1624`). |
 | | `v_cndmask_b32` | `use(src0) ⊔ use(src1) ⊔ cond_div ⊔ guard_eff(dst)`, where `cond_div = st.masks.get(&m_lo).map_or(PerLane, \|&b\| bool_class(b, blk))` | Untracked constant bitmasks are `PerLane` (`lower.rs:10331-10385`). |
-| | Carry ops (`v_add/sub/subrev_co[_ci]_u32`, `v_mad_u64/i64_*`, `v_div_scale_f32/f64`, `v_div_fmas_f32/f64`) | Carry-in `cin_div = bool_class(st.masks[cin_lo], b)` (or `PerLane` if untracked). Carry-out mask: `ops_non_mask ⊔ cin_div`. VGPR dst: `ops_non_mask ⊔ cin_div ⊔ guard_eff(dst)` | `lower.rs:9700-9729, 9908-10006, 10386-10418`. |
+| | Carry ops (`v_add/sub/subrev_co[_ci]_u32`, `v_mad_u64/i64_*`, `v_div_scale_f32/f64`, `v_div_fmas_f32/f64`) | Carry-in `cin_div = bool_class(st.masks[cin_lo], b)` (or `PerLane` if untracked). Carry-out mask: `ops_non_mask ⊔ cin_div ⊔ bool_class(in_exec, b)`. VGPR dst: `ops_non_mask ⊔ cin_div ⊔ guard_eff(dst)` | `lower.rs:9700-9729, 9908-10006, 10386-10418`. |
 | **VALU — accumulators & partial 16/8-bit** | Accumulators (`v_fmac_f32`, `v_mac_f32`, `v_mac_legacy_f32`, `v_fmac_f16`, `v_pk_fmac_f16`, `v_dot2c_f32_f16`, `v_dot4c_i32_i8`) | `ops ⊔ old(dst) ⊔ guard_eff(dst)` (all `dwords` of `dst`) | Implicitly read `vdst` (`made.rs:145`, `lower.rs:10057-10082, 11014-11020`). |
 | | 16-bit / 8-bit partial-write VALU (`made::partial(name)`: `v_*_f16`, `v_*_u16/i16/b16`, `v_cvt_f16_f32`, `v_fma_mixlo_f16`, `v_fma_mixhi_f16`, `v_sat_pk_u8_i16`; **not** `v_pk_*`, `v_cvt_pk*`, `v_pack_b32_f16`) | `ops ⊔ old(dst) ⊔ guard_eff(dst)` | Untouched upper/lower 16 bits survive even when unguarded (`made.rs:126-137`, `lower.rs:10255-10298, 10900-11020`). |
 | | All other plain VALU (full 32/64-bit overwrites, `v_pk_*`, `v_pack_b32_f16`, `v_cvt_pk*`, 3-src `v_dot*`, `v_fma_mix_f32`) | For each written `Reg::V(r)`: `ops ⊔ guard_eff(r)` | `lower.rs:9683-10330, 11275-11704`. |
@@ -122,17 +139,17 @@ Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-sha
 | **DS / LDS** (`Fields::Ds`, `ir.rs:1681-1701`) | `ds_swizzle_b32`, `ds_permute_b32`, `ds_bpermute_b32` | `PerLane` | Cross-lane shuffles; inactive lanes yield 0/old (`lower.rs:6588-6695`). |
 | | Returning atomics & GDS/queue (`ds_*_rtn_*`, `ds_append`, `ds_consume`, `ds_ordered_count`, or `gds == true`) | `PerLane` | Atomic return values differ per lane (`opcodes.rs:846-922`). |
 | | `ds_read_addtid_b32` | `PerLane` | Adds lane index to address (`opcodes.rs:948`). |
-| | Plain `ds_read*` (`!gds`, not `_addtid`) | Let `d = ops ⊔ (old(r) if name.contains("_d16")) ⊔ guard_eff(r)`: if `local` → `PerLane`; else if `once_group[b]` → `d`; else if `once_wave[b]` → `d ⊔ WaveUniform`; else `PerLane` | Requires barrier-ordered LDS convergence (`lower.rs:6740-6835`). |
+| | Plain `ds_read*` (`!gds`, not `_addtid`) | If `!wave_wide_at(b, DsRead)` → `PerLane`; else let `d = ops ⊔ (old(r) if name.contains("_d16")) ⊔ guard_eff(r)`: if `once_group[b]` → `d`, else `d ⊔ WaveUniform` | Requires barrier-ordered LDS synchronization (`once_barrier[b]` and `exchange_storage` for `group > 32`, `lower.rs:6740-6835`). |
 | | `ds_write*`, non-returning atomics, `ds_gws*`, `ds_nop` | *(no VGPR writes)* | — |
 | **Buffer** (`Fields::Buffer`, `MUBUF`/`MTBUF`, `ir.rs:1702-1737`) | `buffer_atomic_*` (with `glc` returning old value) | `PerLane` | Returning atomic (`ir.rs:1728-1732`). |
-| | `buffer_load_*`, `tbuffer_load_*` (`!lds`) | If `tfe \|\| is_uav_or_glc` → `PerLane`; else `ops ⊔ (old(r) if name.contains("_d16")) ⊔ guard_eff(r)` | Read-only SRV/CBV; `_d16` preserves untouched half (`lower.rs:13157-13260`). |
+| | `buffer_load_*`, `tbuffer_load_*` (`!lds`) | If `tfe \|\| !ro_load(site)` or `EXEC`/special `soffset`/`rsrc` → `PerLane`; else `ops ⊔ (old(r) if name.contains("_d16")) ⊔ guard_eff(r)` | Proven read-only SRV/CBV only; `_d16` preserves untouched half (`lower.rs:13157-13260`). |
 | | `buffer_store_*`, `tbuffer_store_*`, `lds == true`, `buffer_gl*_inv` | *(no VGPR writes)* | — |
 | **Image** (`Fields::Image`, `MIMG`, `ir.rs:1738-1759`) | `image_atomic_*` (with `glc`) | `PerLane` | Returning atomic (`ir.rs:1751-1755`). |
-| | `image_load*`, `image_sample*`, `image_gather4*`, `image_get_resinfo`, `image_get_lod`, `image_msaa_load`, `image_bvh*_intersect_ray` | If `tfe \|\| lwe \|\| is_uav_or_glc` → `PerLane`; else let `d = ops ⊔ (old(r) if *d16 \|\| name.contains("_d16")) ⊔ guard_eff(r)`. If implicit-derivative (`image_get_lod` or `image_sample*` without `_l`/`_lz`/`_d`/`_cd`): if `!once_wave[b]` → `PerLane`, else if `!once_group[b]` → `d ⊔ WaveUniform`, else `d`. Otherwise `d` | Covers `d16` partial writes (`fields.rs:114`) and quad-derivative dependence (`lower.rs:12247-12330`). |
+| | `image_load*`, `image_sample*`, `image_gather4*`, `image_get_resinfo`, `image_get_lod`, `image_msaa_load`, `image_bvh*_intersect_ray` | If `tfe \|\| lwe \|\| !ro_load(site)` or `EXEC` `rsrc`/`sampler` → `PerLane`; else let `d = ops ⊔ (old(r) if *d16 \|\| name.contains("_d16")) ⊔ guard_eff(r)`. If implicit-derivative (`image_get_lod` or `image_sample*` without `_l`/`_lz`/`_d`/`_cd`): if `!once_wave[b]` → `PerLane`, else if `!once_group[b]` → `d ⊔ WaveUniform`, else `d`. Otherwise `d` | Covers `d16` partial writes (`fields.rs:114`) and quad-derivative dependence (`lower.rs:12247-12330`). |
 | | `image_store*` | *(no VGPR writes)* | — |
 | **Flat / Global / Scratch** (`Fields::Flat`, `ir.rs:1760-1773`) | `*_atomic_*` (with `glc`) | `PerLane` | Returning atomic. |
 | | `scratch_load_*`, `flat_load_*`, `global_load_dword_addtid` | `PerLane` | Thread-private scratch, unknown flat space, or lane-indexed `_addtid` (`opcodes.rs:1241, 1293-1315`). |
-| | `global_load_*` (`!lds`, not `_addtid`) | If `cache.glc \|\| scalar[site].param != CODE && not_readonly_srv` → `PerLane`; else `ops ⊔ (old(r) if name.contains("_d16")) ⊔ guard_eff(r)` | `lower.rs:3031-3124`. |
+| | `global_load_*` (`!lds`, not `_addtid`) | If `cache.glc \|\| ctx.native.is_none() \|\| ctx.res.is_none() \|\| (scalar[site].param != CODE && not_readonly_srv)` or `EXEC`/special `saddr` → `PerLane`; else `ops ⊔ (old(r) if name.contains("_d16")) ⊔ guard_eff(r)` | `lower.rs:3031-3124`. |
 | | `*_store_*` | *(no VGPR writes)* | — |
 | **Export / Synthetic** | `Fields::Exp`, `Synthetic::of(&inst.machine).is_some()` | `Exp`: no writes. `Synthetic` (ray query): `PerLane` | Unknown/synthetic = `PerLane`. |
 
@@ -149,7 +166,7 @@ Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-sha
 2. **Branch divergence (`branch_div[d]`):**
    - For `LaneExit::Branch { when, taken, not_taken }`:
      - If `taken == not_taken`: `GroupUniform`.
-     - Else if `!local && st.wide.contains(&d)`: `bool_class(when, d).min(WaveUniform)` (all 64 lanes of a console wave vote via `wave_wide`, `lower.rs:5358-5399`; different console waves in `group > 64` can still disagree; in `local == true` mode half-waves do not exchange, so no clamping applies).
+     - Else if `st.wide.contains(&d) && wave_wide_at(d, ExchangeKind::WideBranch)`: `bool_class(when, d).min(WaveUniform)` (all 64 lanes of a console wave vote via `wave_wide`, `lower.rs:5358-5399`; different console waves in `group > 64` can still disagree; clamping applies only when `wave_wide_at(d, WideBranch)` holds — i.e., `!local`, and either `one_host_wave()` or `exchange_storage && once_barrier(d)`).
      - Else: `bool_class(when, d)`.
    - Non-branch blocks have `branch_div[d] = GroupUniform`.
 3. **Branch region `R(d)`:**
@@ -221,7 +238,7 @@ enum VnKey {
 2. **Copies:** `s_mov_b32` (non-mask), `s_mov_b64` per-half (non-mask), or unguarded modifier-free `v_mov_b32` (source not `EXEC`/`Const(251..=254)`) → inherits source operand's `Vn`.
 3. **Pure deterministic ALU ops:**
    - **SALU:** pure arithmetic/bitwise/shift/BFE/BFM/sext/pack/compare (`s_cmp_*`, `s_cmpk_*`, `s_bitcmp*`), `s_cselect_*`, `s_cmov*`, `s_bitset*`, `s_addk_i32`, `s_mulk_i32`, `s_addc_u32`, `s_subb_u32` — **excluding** `s_getpc_b64`, `s_getreg_b32`, `s_setreg_*`, mask-writing SOPs, and `reads_mask_as_data`.
-   - **VALU:** unguarded (`st.guards[b][i].is_none()`), no `dpp`, no `sdwa`, full 32/64-bit overwrite (not `made::partial`, not `v_movrel*`/`v_swaprel`), not cross-lane/lane-indexed (`v_mbcnt*`, `v_readfirstlane*`, `v_readlane*`, `v_writelane*`, `v_permlane*`, `v_interp_*`), not `v_cmpx_*`, not inside a `wave::Section`, and (for FP VALU ops) only when the shader has no `s_round_mode`/`s_denorm_mode`/`s_setreg*` (or tagged with the block's mode epoch). Includes `out_idx` (so low dword, high dword, and `Scc` never collide) and packs `abs`/`neg`/`neg_hi`/`opsel`/`opsel_hi`/`clamp`/`omod` into `mods`; accumulators include `vn(old_vdst)` in `args`. Commutative ops sort their two commutative `args`.
+   - **VALU:** unguarded (`st.guards[b][i].is_none()`), no `dpp`, no `sdwa`, full 32/64-bit overwrite (not `made::partial`, not `v_movrel*`/`v_swaprel`), not cross-lane/lane-indexed (`v_mbcnt*`, `v_readfirstlane*`, `v_readlane*`, `v_writelane*`, `v_permlane*`, `v_interp_*`), not `v_cmpx_*`, not inside a `wave::Section`, and (for FP VALU ops or any VOP with `omod`/`clamp`/`abs`/`neg`, including `v_mov_b32` with output/input modifiers) tagged with the block's FP mode epoch across `s_round_mode`/`s_denorm_mode`/`s_setreg*`. Includes `out_idx` (so low dword, high dword, and `Scc` never collide) and packs `abs`/`neg`/`neg_hi`/`opsel`/`opsel_hi`/`clamp`/`omod` into `mods`; accumulators include `vn(old_vdst)` in `args`. Commutative ops sort their two commutative `args`.
 4. **Congruent Phis:** if all non-self arguments of `phi` already have the exact same `Vn` during the RPO pass, `vn[phi.value]` collapses to that `Vn`; otherwise `VnKey::Leaf(phi.value)`.
 
 **NEVER merged (`VnKey::Leaf(v)` unconditionally):**

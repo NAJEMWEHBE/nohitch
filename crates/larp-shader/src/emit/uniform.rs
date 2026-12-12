@@ -42,6 +42,71 @@ pub(super) struct Context<'a> {
     pub res: Option<&'a Resources>,
     pub own_bits: Option<&'a OwnBits>,
     pub local: bool,
+    /// Whether lowering has exchange storage available for 2-half wave64 exchanges
+    /// (fits within the 32 KiB TGSM cap and `lds_ok` / LDS barrier placement permits
+    /// exchanging halves). Conservative default is `false` so callers that have not
+    /// validated TGSM/LDS availability never assume an exchange lowering may disable.
+    pub exchange_storage: bool,
+}
+
+/// Source operand kind for cross-lane ops whose exchange behavior depends on
+/// whether `src0` is a vector register (e.g. `v_readfirstlane_b32`, where lowering
+/// never exchanges scalar or constant sources).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ExchangeSrc {
+    /// VGPR source (`Operand::Vector`).
+    Vector,
+    /// SGPR source (`Operand::Scalar` with `code != NULL`).
+    Scalar,
+    /// Inline constant, literal, or `NULL`.
+    Const,
+}
+
+impl ExchangeSrc {
+    /// Classifies a GFX10 source [`Operand`] for [`ExchangeKind`].
+    pub(super) fn of(op: Option<&Operand>) -> Self {
+        match op {
+            Some(Operand::Vector { .. }) => Self::Vector,
+            Some(Operand::Scalar { code, .. }) if *code != NULL => Self::Scalar,
+            _ => Self::Const,
+        }
+    }
+}
+
+/// Site kind that relies on wave-wide agreement across a console wave64's two
+/// 32-lane host halves (or on a single host wave holding a `group <= 32` group).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ExchangeKind {
+    /// `v_readfirstlane_b32` with its `src0` operand kind. Only `ExchangeSrc::Vector`
+    /// participates in a wave-wide exchange; `Scalar` and `Const` sources keep their
+    /// own input class (ISA meaning; lowering never exchanges non-vector `src0`).
+    ReadFirstLane(ExchangeSrc),
+    /// `v_readlane_b32` with its `src0` operand kind (for a `<= WaveUniform` lane
+    /// index; a `PerLane` lane index always stays `PerLane`). Only `ExchangeSrc::Vector`
+    /// upgrades `PerLane -> WaveUniform`.
+    ReadLane(ExchangeSrc),
+    /// Reading a tracked lane mask as integer data (`mask_dword` / ballot).
+    Ballot,
+    /// SCC written by a mask-producing SOP (`st.scc_some` / `waveAnyTrue`).
+    SccWaveTest,
+    /// Whole-wave reduction (`Shape::Active` / `Shape::ActiveF64`).
+    WaveReduction,
+    /// Wave-wide branch (`st.wide` / `wave_wide`).
+    WideBranch,
+    /// `ds_read*` synchronizing with prior LDS writes across console-wave halves.
+    DsRead,
+}
+
+/// How lowering achieves wave-wide agreement at a site `(b, kind)` on a 32-lane host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ExchangeMode {
+    /// Cannot achieve wave-wide agreement here (keep `PerLane` / source class).
+    None,
+    /// One 32-lane host wave holds the entire thread group (`1 <= group <= 32`):
+    /// wave-wide without any LDS + group-barrier halves exchange.
+    OneHostWave,
+    /// Two 32-lane host halves exchange/synchronize via LDS + group barrier at `b`.
+    HalvesExchange,
 }
 
 /// Canonical value number assigned by [`VnTable`].
@@ -152,6 +217,8 @@ impl Stay {
 #[derive(Debug)]
 pub(super) struct Uniformity {
     group: u32,
+    local: bool,
+    exchange_storage: bool,
     val_class: Vec<Class>,
     def_block: Vec<Option<usize>>,
     loops: Vec<NaturalLoop>,
@@ -517,14 +584,6 @@ impl Uniformity {
             cache_bool(m);
         }
 
-        let has_uav_writes = p.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
-            let name = inst.name();
-            matches!(
-                inst.fields,
-                Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } | Fields::Smem { .. }
-            ) && (name.contains("store") || name.contains("atomic"))
-        });
-
         let desc_map: HashMap<Site, &Source> = ctx
             .res
             .map(|r| {
@@ -599,6 +658,8 @@ impl Uniformity {
 
         let mut u = Uniformity {
             group,
+            local: ctx.local,
+            exchange_storage: ctx.exchange_storage,
             val_class,
             def_block,
             loops,
@@ -620,9 +681,6 @@ impl Uniformity {
         u.loop_div_causes_wave = vec![Vec::new(); n_loops];
         u.loop_exit_div = vec![Class::GroupUniform; n_loops];
 
-        let small = group <= 32;
-        let local = ctx.local;
-
         // ---- 8. Monotone fixed-point iteration ----
         let mut first_round = true;
         loop {
@@ -636,7 +694,9 @@ impl Uniformity {
                     } => {
                         if taken == not_taken {
                             Class::GroupUniform
-                        } else if !local && st.wide.contains(&d) {
+                        } else if st.wide.contains(&d)
+                            && u.wave_wide_at(d, ExchangeKind::WideBranch)
+                        {
                             u.bool_class_cached(when, d).min(Class::WaveUniform)
                         } else {
                             u.bool_class_cached(when, d)
@@ -741,7 +801,7 @@ impl Uniformity {
                     if u.val_class[phi.value.0 as usize] == Class::PerLane {
                         continue;
                     }
-                    let new_c = eval_phi(&u, st, block, b, phi, &phi_ctrl[b], &reached, small, local);
+                    let new_c = eval_phi(&u, st, block, b, phi, &phi_ctrl[b], &reached);
                     raise(&mut u.val_class, phi.value, new_c, &mut changed);
                 }
 
@@ -765,10 +825,12 @@ impl Uniformity {
                                 Some(&Shape::K(_)) => Class::GroupUniform,
                                 Some(&Shape::Value(v)) => u.use_class(v, b),
                                 Some(&Shape::Active(..) | &Shape::ActiveF64(..)) => {
-                                    if own_totals.contains(&w) && !u.once_barrier(b) {
+                                    if (own_totals.contains(&w) && !u.once_barrier(b))
+                                        || !u.wave_wide_at(b, ExchangeKind::WaveReduction)
+                                    {
                                         Class::PerLane
                                     } else {
-                                        exch_class(&u, b, small, local)
+                                        Class::WaveUniform
                                     }
                                 }
                                 _ => Class::PerLane,
@@ -782,9 +844,6 @@ impl Uniformity {
                         p,
                         st,
                         ctx,
-                        small,
-                        local,
-                        has_uav_writes,
                         desc_map: &desc_map,
                         scalar_addr: &scalar_addr,
                         own_reads: &own_reads,
@@ -899,6 +958,78 @@ impl Uniformity {
         } else {
             self.once_wave(b)
         }
+    }
+
+    /// Whether the entire thread group fits in one 32-lane host wave (`1 <= group <= 32`).
+    ///
+    /// A one-host-wave ("small") group has no upper 32-lane half, so wave-wide ops run
+    /// directly on the single host wave without an LDS + group-barrier halves exchange.
+    pub(super) fn one_host_wave(&self) -> bool {
+        self.group > 0 && self.group <= 32
+    }
+
+    /// Single source of truth for whether and how lowering achieves wave-wide agreement
+    /// at block `b` for `kind` on a 32-lane host.
+    ///
+    /// Inputs checked:
+    /// - `self.local`: in local half-wave mode, no site exchanges halves or upgrades to
+    ///   `WaveUniform`.
+    /// - `self.group` / [`Self::one_host_wave`]: groups of `1..=32` threads fit in a
+    ///   single 32-lane host wave and never need a halves exchange (`OneHostWave`);
+    ///   unknown/zero group size returns `None`.
+    /// - `kind` and its [`ExchangeSrc`]: `ReadFirstLane` and `ReadLane` only participate
+    ///   in wave-wide upgrades for `ExchangeSrc::Vector` (`Scalar` and `Const` keep their
+    ///   source class per ISA semantics; lowering never exchanges non-vector `src0`).
+    ///   `DsRead` always requires `once_barrier(b)` (even in `OneHostWave`, a divergent
+    ///   LDS read cannot be trusted uniform).
+    /// - `self.exchange_storage`: for `group > 32`, lowering must have exchange storage
+    ///   available (within the 32 KiB TGSM cap and `lds_ok`), decided before analysis
+    ///   and passed in [`Context::exchange_storage`] (conservative default `false`).
+    /// - [`Self::once_barrier`]: for `group > 32`, every thread required by a group
+    ///   barrier must reach `b` together (`once_group` if `group > 64`, `once_wave` if
+    ///   `group <= 64`).
+    pub(super) fn exchange_mode(&self, b: usize, kind: ExchangeKind) -> ExchangeMode {
+        if self.local || self.group == 0 {
+            return ExchangeMode::None;
+        }
+        match kind {
+            ExchangeKind::ReadFirstLane(src) | ExchangeKind::ReadLane(src)
+                if src != ExchangeSrc::Vector =>
+            {
+                return ExchangeMode::None;
+            }
+            _ => {}
+        }
+        if self.one_host_wave() {
+            if matches!(kind, ExchangeKind::DsRead) && !self.once_barrier(b) {
+                return ExchangeMode::None;
+            }
+            return ExchangeMode::OneHostWave;
+        }
+        if self.exchange_storage && self.once_barrier(b) {
+            ExchangeMode::HalvesExchange
+        } else {
+            ExchangeMode::None
+        }
+    }
+
+    /// Whether lowering will perform a 2-half LDS + group-barrier exchange at `(b, kind)`.
+    ///
+    /// Returns `false` for one-host-wave groups (`group <= 32`), which never need a
+    /// halves exchange, as well as whenever `local`, missing `exchange_storage`,
+    /// `!once_barrier(b)`, or a non-exchanging operand kind prevents exchanging halves.
+    pub(super) fn exchange_at(&self, b: usize, kind: ExchangeKind) -> bool {
+        self.exchange_mode(b, kind) == ExchangeMode::HalvesExchange
+    }
+
+    /// Whether `(b, kind)` achieves wave-wide agreement on a 32-lane host — either
+    /// directly in one host wave ([`ExchangeMode::OneHostWave`]) or via a halves
+    /// exchange ([`ExchangeMode::HalvesExchange`]).
+    ///
+    /// Every `PerLane -> WaveUniform` upgrade in this module that relies on wave-wide
+    /// host execution or halves exchange goes through this check.
+    pub(super) fn wave_wide_at(&self, b: usize, kind: ExchangeKind) -> bool {
+        self.exchange_mode(b, kind) != ExchangeMode::None
     }
 
     /// `PerLane` branches (by block) whose region contains a block of `needs`, or that
@@ -1111,23 +1242,20 @@ fn seed_entry_inputs(p: &Program, ctx: &Context<'_>, val_class: &mut [Class]) {
     }
 }
 
-fn exch_class(u: &Uniformity, at: usize, small: bool, local: bool) -> Class {
-    if !local && (small || u.once_barrier(at)) {
-        Class::WaveUniform
-    } else {
-        Class::PerLane
-    }
-}
-
 /// Role B: reading a lane mask dword `v` as integer data at block `at`.
 /// Never produces `GroupUniform`.
-fn mask_data_class(u: &Uniformity, st: &Structured, v: Value, at: usize, small: bool, local: bool) -> Class {
+fn mask_data_class(u: &Uniformity, st: &Structured, v: Value, at: usize) -> Class {
     let lo = st.highs.get(&v).copied().unwrap_or(v);
     if !st.masks.contains_key(&lo) {
         return Class::PerLane;
     }
     let def_b = u.def_block.get(lo.0 as usize).copied().flatten().unwrap_or(0);
-    exch_class(u, def_b, small, local).max(u.temporal_div(lo, at))
+    let base = if u.wave_wide_at(def_b, ExchangeKind::Ballot) {
+        Class::WaveUniform
+    } else {
+        Class::PerLane
+    };
+    base.max(u.temporal_div(lo, at))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1139,8 +1267,6 @@ fn eval_phi(
     phi: &crate::ir::Phi,
     ctrl: &[(usize, Vec<usize>)],
     reached: &dyn Fn(usize) -> bool,
-    small: bool,
-    local: bool,
 ) -> Class {
     // High dword of a tracked mask mirrors its low dword.
     if let Some(&lo) = st.highs.get(&phi.value) {
@@ -1198,7 +1324,7 @@ fn eval_phi(
             continue;
         }
         if any_mask {
-            c = c.max(mask_data_class(u, st, arg, b, small, local));
+            c = c.max(mask_data_class(u, st, arg, b));
         } else {
             c = c.max(u.use_class(arg, b));
         }
@@ -1220,13 +1346,14 @@ struct TransferEnv<'a> {
     p: &'a Program,
     st: &'a Structured,
     ctx: &'a Context<'a>,
-    small: bool,
-    local: bool,
-    has_uav_writes: bool,
     desc_map: &'a HashMap<Site, &'a Source>,
     scalar_addr: &'a HashMap<Site, Address>,
     own_reads: &'a HashSet<Value>,
     own_alike: &'a HashSet<Value>,
+}
+
+fn is_readonly_kind(kind: ResourceType) -> bool {
+    matches!(kind, ResourceType::Srv | ResourceType::Cbv)
 }
 
 impl<'a> TransferEnv<'a> {
@@ -1234,38 +1361,39 @@ impl<'a> TransferEnv<'a> {
         let native = self.ctx.native?;
         match src {
             Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
-                // Conservatively treat as UAV if any arm is a UAV; any unknown arm makes
-                // the kind unknown so the caller's `None` UAV-write guard still applies.
-                let mut first_known: Option<&'a UsedResource> = None;
+                // Only treat a joined descriptor as read-only if every arm is proven
+                // read-only (`Srv` / `Cbv`); any non-RO arm (e.g. `Uav`, `Other`) or
+                // unknown arm prevents proving read-only.
+                let mut first_ro: Option<&'a UsedResource> = None;
                 let mut any_unknown = false;
                 for a in args {
                     match self.used_kind_src(a) {
-                        Some(u) if u.kind == ResourceType::Uav => return Some(u),
+                        Some(u) if !is_readonly_kind(u.kind) => return Some(u),
                         Some(u) => {
-                            if first_known.is_none() {
-                                first_known = Some(u);
+                            if first_ro.is_none() {
+                                first_ro = Some(u);
                             }
                         }
                         None => any_unknown = true,
                     }
                 }
-                if any_unknown { None } else { first_known }
+                if any_unknown { None } else { first_ro }
             }
             Source::LanePhi { args, .. } => {
-                let mut first_known: Option<&'a UsedResource> = None;
+                let mut first_ro: Option<&'a UsedResource> = None;
                 let mut any_unknown = false;
                 for a in args.iter().flatten() {
                     match self.used_kind_src(a) {
-                        Some(u) if u.kind == ResourceType::Uav => return Some(u),
+                        Some(u) if !is_readonly_kind(u.kind) => return Some(u),
                         Some(u) => {
-                            if first_known.is_none() {
-                                first_known = Some(u);
+                            if first_ro.is_none() {
+                                first_ro = Some(u);
                             }
                         }
                         None => any_unknown = true,
                     }
                 }
-                if any_unknown { None } else { first_known }
+                if any_unknown { None } else { first_ro }
             }
             Source::Built { address, .. } => {
                 let rp = native.layout.get(address.param)?;
@@ -1281,13 +1409,13 @@ impl<'a> TransferEnv<'a> {
                     return None;
                 }
                 if a.dynamic.is_some()
-                    && let Some(uav) = native.used.iter().find(|u| {
+                    && let Some(non_ro) = native.used.iter().find(|u| {
                         u.root == RootType::Table
                             && u.user_data == rp.user_data
-                            && u.kind == ResourceType::Uav
+                            && !is_readonly_kind(u.kind)
                     })
                 {
-                    return Some(uav);
+                    return Some(non_ro);
                 }
                 let dword = (a.offset / 4) + u32::from(*first);
                 native
@@ -1320,10 +1448,7 @@ impl<'a> TransferEnv<'a> {
         None
     }
 
-    fn is_uav_or_glc(&self, site: Site, glc: bool, vector_mem: bool) -> bool {
-        if glc {
-            return true;
-        }
+    fn touches_memory_uav(&self, site: Site) -> bool {
         if self
             .scalar_addr
             .get(&site)
@@ -1331,22 +1456,66 @@ impl<'a> TransferEnv<'a> {
         {
             return true;
         }
-        if self.desc_map.get(&site).is_some_and(|src| {
+        self.desc_map.get(&site).is_some_and(|src| {
             src.leaves()
                 .iter()
                 .any(|leaf| matches!(leaf, Source::Built { address, .. } if address.param == MEMORY))
-        }) {
+        })
+    }
+
+    /// Whether an SMEM load (`s_load_dword*` or `s_buffer_load_dword*`) is proven read-only.
+    /// Absent `ctx.native` or `ctx.res`, `glc`, `MEMORY`, or any unproved resource kind
+    /// returns `false` (conservative `PerLane`).
+    fn smem_load_readonly(&self, site: Site, name: &str, glc: bool) -> bool {
+        if glc || self.touches_memory_uav(site) {
+            return false;
+        }
+        let (Some(native), Some(_)) = (self.ctx.native, self.ctx.res) else {
+            return false;
+        };
+        if name.starts_with("s_buffer_load_dword") {
+            return self
+                .used_kind_site(site)
+                .is_some_and(|u| is_readonly_kind(u.kind));
+        }
+        let Some(a) = self.scalar_addr.get(&site) else {
+            return false;
+        };
+        if a.param == CODE {
             return true;
         }
-        match self.used_kind_site(site).map(|u| u.kind) {
-            Some(ResourceType::Uav) => true,
-            None if vector_mem && self.has_uav_writes => true,
-            _ => false,
+        let Some(rp) = native.layout.get(a.param) else {
+            return false;
+        };
+        match rp.root {
+            RootType::Table
+            | RootType::ResourceHeap
+            | RootType::SamplerHeap
+            | RootType::Constants
+            | RootType::ImmediateSampler => true,
+            RootType::Descriptor => self
+                .used_kind_site(site)
+                .is_some_and(|u| is_readonly_kind(u.kind)),
+            RootType::Other(_) => false,
         }
     }
 
+    /// Whether a descriptor-backed Buffer/Image load is proven read-only (`Srv` or `Cbv`).
+    /// Absent `ctx.native` or `ctx.res`, `glc`, `MEMORY`, or any unknown/UAV resource kind
+    /// returns `false` (conservative `PerLane`).
+    fn descriptor_load_readonly(&self, site: Site, glc: bool) -> bool {
+        if glc || self.touches_memory_uav(site) {
+            return false;
+        }
+        if self.ctx.native.is_none() || self.ctx.res.is_none() {
+            return false;
+        }
+        self.used_kind_site(site)
+            .is_some_and(|u| is_readonly_kind(u.kind))
+    }
+
     fn global_load_readonly(&self, site: Site, glc: bool) -> bool {
-        if glc {
+        if glc || self.ctx.native.is_none() || self.ctx.res.is_none() {
             return false;
         }
         let Some(addr) = self.scalar_addr.get(&site) else {
@@ -1358,20 +1527,30 @@ impl<'a> TransferEnv<'a> {
         if addr.param == MEMORY {
             return false;
         }
-        matches!(
-            self.used_kind_site(site).map(|u| u.kind),
-            Some(ResourceType::Srv | ResourceType::Cbv)
-        )
+        self.used_kind_site(site)
+            .is_some_and(|u| is_readonly_kind(u.kind))
+    }
+}
+
+fn has_special_const_op(op: &Operand) -> bool {
+    matches!(*op, Operand::Const(c) if crate::resource::inline(c).is_none())
+}
+
+fn has_exec_op(op: &Operand) -> bool {
+    match *op {
+        Operand::Scalar { code, dwords } if code != NULL => {
+            (0..dwords).any(|k| is_exec_reg(Reg::S(code.wrapping_add(k))))
+        }
+        _ => false,
     }
 }
 
 fn has_special_const_src(srcs: &[Operand]) -> bool {
-    srcs.iter().any(|op| matches!(*op, Operand::Const(251..=254)))
+    srcs.iter().any(has_special_const_op)
 }
 
 fn has_exec_src(srcs: &[Operand]) -> bool {
-    srcs.iter()
-        .any(|op| matches!(*op, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1))
+    srcs.iter().any(has_exec_op)
 }
 
 fn pair_mask_bool(st: &Structured, wave64: bool, inst: &Inst, code: u8, write: bool) -> Option<Bool> {
@@ -1398,17 +1577,9 @@ fn reads_mask_as_data_local(st: &Structured, inst: &Inst) -> bool {
     }
 }
 
-fn read_data_class(
-    u: &Uniformity,
-    st: &Structured,
-    reg: Reg,
-    v: Value,
-    at: usize,
-    small: bool,
-    local: bool,
-) -> Class {
+fn read_data_class(u: &Uniformity, st: &Structured, reg: Reg, v: Value, at: usize) -> Class {
     if is_exec_reg(reg) || is_mask_value(st, v) {
-        mask_data_class(u, st, v, at, small, local)
+        mask_data_class(u, st, v, at)
     } else {
         u.use_class(v, at)
     }
@@ -1420,8 +1591,6 @@ fn operand_data_class(
     inst: &Inst,
     op: &Operand,
     at: usize,
-    small: bool,
-    local: bool,
 ) -> Class {
     match *op {
         Operand::Scalar { code: NULL, .. } | Operand::Literal(_) => Class::GroupUniform,
@@ -1436,9 +1605,9 @@ fn operand_data_class(
             let mut c = Class::GroupUniform;
             for k in 0..dwords {
                 let r = Reg::S(code + k);
-                let rc = inst.read(r).map_or(Class::PerLane, |v| {
-                    read_data_class(u, st, r, v, at, small, local)
-                });
+                let rc = inst
+                    .read(r)
+                    .map_or(Class::PerLane, |v| read_data_class(u, st, r, v, at));
                 c = c.max(rc);
             }
             c
@@ -1478,8 +1647,6 @@ fn eval_inst(
     let name = inst.name();
     let st = env.st;
     let p = env.p;
-    let small = env.small;
-    let local = env.local;
 
     let guard_eff = |r: u8| -> Class {
         match st.guards[b][i] {
@@ -1503,7 +1670,7 @@ fn eval_inst(
             if is_exec_reg(r) || !regs.contains(&r) {
                 continue;
             }
-            c = c.max(read_data_class(u, st, r, v, b, small, local));
+            c = c.max(read_data_class(u, st, r, v, b));
         }
         c
     };
@@ -1543,7 +1710,11 @@ fn eval_inst(
                     Class::PerLane
                 };
                 let dst_c = dst_mask.map_or(Class::PerLane, |(_, m)| u.bool_class_cached(m, b));
-                let scc_c = exch_class(u, b, small, local);
+                let scc_c = if u.wave_wide_at(b, ExchangeKind::SccWaveTest) {
+                    Class::WaveUniform
+                } else {
+                    Class::PerLane
+                };
                 return inst
                     .writes
                     .iter()
@@ -1568,7 +1739,7 @@ fn eval_inst(
             if reads_mask_as_data_local(st, inst) {
                 let mut c = Class::WaveUniform;
                 for &(r, v) in &inst.reads {
-                    c = c.max(read_data_class(u, st, r, v, b, small, local));
+                    c = c.max(read_data_class(u, st, r, v, b));
                 }
                 return inst.writes.iter().map(|&(_, w)| (w, c)).collect();
             }
@@ -1613,14 +1784,19 @@ fn eval_inst(
             // Plain SALU.
             let mut c = Class::GroupUniform;
             for &(r, v) in &inst.reads {
-                c = c.max(read_data_class(u, st, r, v, b, small, local));
+                c = c.max(read_data_class(u, st, r, v, b));
             }
             inst.writes.iter().map(|&(_, w)| (w, c)).collect()
         }
 
         Fields::Sopp { .. } | Fields::Exp { .. } => Vec::new(),
 
-        Fields::Smem { cache, .. } => match name {
+        Fields::Smem {
+            base,
+            soffset,
+            cache,
+            ..
+        } => match name {
             "s_memtime" | "s_memrealtime" => all_per_lane(),
             "s_get_waveid_in_workgroup" => inst
                 .writes
@@ -1629,12 +1805,16 @@ fn eval_inst(
                 .collect(),
             _ if name.starts_with("s_scratch_load_") => all_per_lane(),
             _ if name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword") => {
-                if env.ctx.res.is_none() || env.is_uav_or_glc((b, i), cache.glc, false) {
+                if has_exec_op(base)
+                    || has_exec_op(soffset)
+                    || has_special_const_op(soffset)
+                    || !env.smem_load_readonly((b, i), name, cache.glc)
+                {
                     return all_per_lane();
                 }
                 let mut c = Class::GroupUniform;
                 for &(r, v) in &inst.reads {
-                    c = c.max(read_data_class(u, st, r, v, b, small, local));
+                    c = c.max(read_data_class(u, st, r, v, b));
                 }
                 inst.writes.iter().map(|&(_, w)| (w, c)).collect()
             }
@@ -1662,8 +1842,12 @@ fn eval_inst(
                 return all_per_lane();
             }
             if name.starts_with("ds_read") {
+                if !u.wave_wide_at(b, ExchangeKind::DsRead) {
+                    return all_per_lane();
+                }
                 let ops = ops_class();
                 let d16 = name.contains("_d16");
+                let once_group = u.once_group(b);
                 return inst
                     .writes
                     .iter()
@@ -1673,14 +1857,10 @@ fn eval_inst(
                                 let d = ops
                                     .max(if d16 { old_v(vr) } else { Class::GroupUniform })
                                     .max(guard_eff(vr));
-                                if local {
-                                    Class::PerLane
-                                } else if u.once_group(b) {
+                                if once_group {
                                     d
-                                } else if u.once_wave(b) {
-                                    d.max(Class::WaveUniform)
                                 } else {
-                                    Class::PerLane
+                                    d.max(Class::WaveUniform)
                                 }
                             }
                             _ => Class::PerLane,
@@ -1692,12 +1872,25 @@ fn eval_inst(
             all_per_lane()
         }
 
-        Fields::Buffer { lds, tfe, cache, .. } => {
-            if name.contains("_atomic_") || *lds || *tfe {
+        Fields::Buffer {
+            rsrc,
+            soffset,
+            lds,
+            tfe,
+            cache,
+            ..
+        } => {
+            if name.contains("_atomic_")
+                || *lds
+                || *tfe
+                || has_special_const_op(soffset)
+                || has_exec_op(soffset)
+                || has_exec_op(rsrc)
+            {
                 return all_per_lane();
             }
             if name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_") {
-                if env.is_uav_or_glc((b, i), cache.glc, true) {
+                if !env.descriptor_load_readonly((b, i), cache.glc) {
                     return all_per_lane();
                 }
                 let ops = ops_class();
@@ -1720,13 +1913,20 @@ fn eval_inst(
         }
 
         Fields::Image {
+            rsrc,
+            sampler,
             d16,
             tfe,
             lwe,
             cache,
             ..
         } => {
-            if name.contains("_atomic_") || *tfe || *lwe {
+            if name.contains("_atomic_")
+                || *tfe
+                || *lwe
+                || has_exec_op(rsrc)
+                || sampler.as_ref().is_some_and(has_exec_op)
+            {
                 return all_per_lane();
             }
             let is_load_like = name.starts_with("image_load")
@@ -1735,7 +1935,7 @@ fn eval_inst(
                 || matches!(name, "image_get_resinfo" | "image_get_lod")
                 || name.starts_with("image_msaa_load")
                 || name.starts_with("image_bvh");
-            if !is_load_like || env.is_uav_or_glc((b, i), cache.glc, true) {
+            if !is_load_like || !env.descriptor_load_readonly((b, i), cache.glc) {
                 return all_per_lane();
             }
             let ops = ops_class();
@@ -1776,12 +1976,17 @@ fn eval_inst(
                 .collect()
         }
 
-        Fields::Flat { lds, cache, .. } => {
+        Fields::Flat {
+            saddr, lds, cache, ..
+        } => {
             if name.contains("_atomic_")
                 || *lds
                 || name.starts_with("scratch_")
                 || name.starts_with("flat_")
                 || name.contains("addtid")
+                || saddr
+                    .as_ref()
+                    .is_some_and(|op| has_exec_op(op) || has_special_const_op(op))
             {
                 return all_per_lane();
             }
@@ -1831,8 +2036,6 @@ fn eval_valu(
     let name = inst.name();
     let st = env.st;
     let p = env.p;
-    let small = env.small;
-    let local = env.local;
 
     if has_special_const_src(&v.src) || has_exec_src(&v.src) {
         return all_per_lane();
@@ -1862,15 +2065,17 @@ fn eval_valu(
             {
                 return vec![(w, Class::PerLane)];
             }
-            let c_src = v.src.first().map_or(Class::PerLane, |op| {
-                operand_data_class(u, st, inst, op, b, small, local)
-            });
-            let c = if !matches!(v.src.first(), Some(Operand::Vector { .. }))
-                || c_src <= Class::WaveUniform
-            {
+            let c_src = v
+                .src
+                .first()
+                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+            let src_kind = ExchangeSrc::of(v.src.first());
+            let c = if c_src <= Class::WaveUniform {
                 c_src
+            } else if u.wave_wide_at(b, ExchangeKind::ReadFirstLane(src_kind)) {
+                Class::WaveUniform
             } else {
-                exch_class(u, b, small, local)
+                c_src
             };
             return vec![(w, c)];
         }
@@ -1878,18 +2083,23 @@ fn eval_valu(
             let Some(&(_, w)) = inst.writes.first() else {
                 return Vec::new();
             };
-            let c_src = v.src.first().map_or(Class::PerLane, |op| {
-                operand_data_class(u, st, inst, op, b, small, local)
-            });
-            let c_lane = v.src.get(1).map_or(Class::PerLane, |op| {
-                operand_data_class(u, st, inst, op, b, small, local)
-            });
+            let c_src = v
+                .src
+                .first()
+                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+            let c_lane = v
+                .src
+                .get(1)
+                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+            let src_kind = ExchangeSrc::of(v.src.first());
             let c = if c_lane == Class::PerLane {
                 Class::PerLane
             } else if c_src <= Class::WaveUniform {
                 c_src.max(c_lane)
+            } else if u.wave_wide_at(b, ExchangeKind::ReadLane(src_kind)) {
+                Class::WaveUniform
             } else {
-                exch_class(u, b, small, local)
+                Class::PerLane
             };
             return vec![(w, c)];
         }
@@ -1945,12 +2155,14 @@ fn eval_valu(
                 .collect();
         }
         "v_cndmask_b32" => {
-            let c0 = v.src.first().map_or(Class::PerLane, |op| {
-                operand_data_class(u, st, inst, op, b, small, local)
-            });
-            let c1 = v.src.get(1).map_or(Class::PerLane, |op| {
-                operand_data_class(u, st, inst, op, b, small, local)
-            });
+            let c0 = v
+                .src
+                .first()
+                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
+            let c1 = v
+                .src
+                .get(1)
+                .map_or(Class::PerLane, |op| operand_data_class(u, st, inst, op, b));
             let cond_div = match v.src.get(2) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     pair_mask_bool(st, p.wave64, inst, code, false)
@@ -1974,18 +2186,23 @@ fn eval_valu(
         _ => {}
     }
 
-    // v_cmpx_* writes EXEC.
+    let exec_in_class = || {
+        pair_mask_bool(st, p.wave64, inst, EXEC, false)
+            .map_or(Class::PerLane, |m| u.bool_class_cached(m, b))
+    };
+
+    // v_cmpx_* writes EXEC (masked by incoming EXEC: dst = incoming_exec & cmp).
     if name.starts_with("v_cmpx") {
         let ops = ops_class();
         let c = if pair_mask_bool(st, p.wave64, inst, EXEC, true).is_some() {
-            ops
+            ops.max(exec_in_class())
         } else {
             Class::PerLane
         };
         return inst.writes.iter().map(|&(_, w)| (w, c)).collect();
     }
 
-    // v_cmp_* writes a lane-mask scalar pair.
+    // v_cmp_* writes a lane-mask scalar pair (masked by incoming EXEC: dst = incoming_exec & cmp).
     if name.starts_with("v_cmp") {
         let ops = ops_class();
         let tracked = match v.dst {
@@ -1994,7 +2211,11 @@ fn eval_valu(
             }
             _ => false,
         };
-        let c = if tracked { ops } else { Class::PerLane };
+        let c = if tracked {
+            ops.max(exec_in_class())
+        } else {
+            Class::PerLane
+        };
         return inst.writes.iter().map(|&(_, w)| (w, c)).collect();
     }
 
@@ -2023,7 +2244,7 @@ fn eval_valu(
         };
         let mut ops_non_mask = Class::GroupUniform;
         for op in data_srcs {
-            ops_non_mask = ops_non_mask.max(operand_data_class(u, st, inst, op, b, small, local));
+            ops_non_mask = ops_non_mask.max(operand_data_class(u, st, inst, op, b));
         }
         let combined = ops_non_mask.max(cin_div);
         let carry_tracked = match v.carry {
@@ -2031,6 +2252,11 @@ fn eval_valu(
                 pair_mask_bool(st, p.wave64, inst, code, true).is_some()
             }
             _ => false,
+        };
+        let carry_c = if carry_tracked {
+            combined.max(exec_in_class())
+        } else {
+            Class::PerLane
         };
         let keeps = keeps_dst(inst);
         return inst
@@ -2041,7 +2267,7 @@ fn eval_valu(
                     Reg::V(vr) => combined
                         .max(if keeps { old_v(vr) } else { Class::GroupUniform })
                         .max(guard_eff(vr)),
-                    Reg::S(_) if carry_tracked => combined,
+                    Reg::S(_) => carry_c,
                     _ => Class::PerLane,
                 };
                 (w, c)
@@ -2681,7 +2907,16 @@ fn build_vn_table(
                     {
                         args.swap(0, 1);
                     }
-                    let fp_epoch = if is_pure_int_valu(name) { 0 } else { cur_epoch };
+                    let fp_epoch = if v.omod == 0
+                        && !v.clamp
+                        && v.abs == 0
+                        && v.neg == 0
+                        && is_pure_int_valu(name)
+                    {
+                        0
+                    } else {
+                        cur_epoch
+                    };
                     let mut v_idx: u8 = 0;
                     let mut s_idx: u8 = 0;
                     for &(r, w) in &inst.writes {
@@ -3051,6 +3286,15 @@ mod tests {
             self.smem(0x008, sdata, sbase, offset, glc);
         }
 
+        fn s_buffer_load_dword_soffset(&mut self, sdata: u8, sbase: u8, soffset: u8) {
+            let w0 = (0x3D_u32 << 26)
+                | (0x008_u32 << 18)
+                | (u32::from(sdata) << 6)
+                | u32::from(sbase >> 1);
+            let w1 = u32::from(soffset & 0x7F) << 25;
+            self.push64(w0, w1);
+        }
+
         fn s_memtime(&mut self, sdata: u8) {
             self.smem(0x024, sdata, 0, 0, false);
         }
@@ -3206,6 +3450,19 @@ mod tests {
             self.vop3(0x360, sdst, 256 + u16::from(vsrc0), ssrc1, 0);
         }
 
+        fn v_readlane_b32_src(&mut self, sdst: u8, src0: u16, ssrc1: u16) {
+            self.vop3(0x360, sdst, src0, ssrc1, 0);
+        }
+
+        fn v_mov_b32_vop3(&mut self, vdst: u8, src0: u16, clamp: bool, omod: u8) {
+            let w0 = (0x35_u32 << 26)
+                | (0x181_u32 << 16)
+                | (u32::from(clamp) << 15)
+                | u32::from(vdst);
+            let w1 = (u32::from(omod & 3) << 27) | u32::from(src0 & 0x1FF);
+            self.push64(w0, w1);
+        }
+
         // VOP3P: w0 = 0x33<<26 | op<<16 | vdst; w1 = src0 | src1<<9 | src2<<18
         fn vop3p(&mut self, op: u32, vdst: u8, src0: u16, src1: u16, src2: u16) {
             let w0 = (0x33_u32 << 26) | ((op & 0x7F) << 16) | u32::from(vdst);
@@ -3336,6 +3593,7 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
+            exchange_storage: true,
         };
         Uniformity::analyze(&b.p, &b.st, group, &ctx).expect("Uniformity::analyze must succeed")
     }
@@ -4188,6 +4446,7 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
+            exchange_storage: true,
         };
         assert!(Uniformity::analyze(&b.p, &b.st, 64, &ctx).is_none());
     }
@@ -5058,6 +5317,7 @@ mod tests {
             res: Some(&res),
             own_bits: None,
             local: true,
+            exchange_storage: true,
         };
         let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
         let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
@@ -5122,6 +5382,7 @@ mod tests {
             res: Some(&res),
             own_bits: None,
             local: false,
+            exchange_storage: true,
         };
         let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
         let (h, _) = find_inst(&p, "v_readfirstlane_b32");
@@ -5260,6 +5521,7 @@ mod tests {
             res: Some(&b.res),
             own_bits: None,
             local: false,
+            exchange_storage: true,
         };
         let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx).expect("analyze");
         let (blk, idx) = find_inst(&b.p, "s_add_u32");
@@ -5412,5 +5674,825 @@ mod tests {
         );
         assert_eq!(u.use_class(s8, rfls[1].0), Class::GroupUniform);
         assert_eq!(u.use_class(s9, rfls[2].0), Class::GroupUniform);
+    }
+
+    // ---- Round-2 Review Regression Tests ----
+
+    #[test]
+    fn review_r2_1_ds_read_in_once_wave_not_once_barrier_is_per_lane() {
+        // Group 128 (> 64): inside a WaveUniform branch (s_get_waveid_in_workgroup == 0),
+        // once_wave is true but once_group / once_barrier is false. Lowering cannot insert
+        // a group_sync barrier between the two 32-lane host halves, so ds_read_b32 must be PerLane.
+        let mut a = Asm::new();
+        a.s_get_waveid_in_workgroup(4);
+        a.s_cmp_eq_u32(4, K0 as u8);
+        a.s_cbranch_scc0("skip");
+        a.v_mov_b32(2, K0);
+        a.ds_read_b32(3, 2);
+        a.label("skip");
+        a.s_endpgm();
+
+        let rsrc2 = (2 << 1) | (1 << 15);
+        let b = build_cs([128, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
+        let u = analyze_built(&b);
+        let (blk, ds_i) = find_inst(&b.p, "ds_read_b32");
+        let v3 = b.p.blocks[blk].insts[ds_i].write(Reg::V(3)).unwrap();
+        assert!(u.once_wave(blk), "WaveUniform branch keeps once_wave true");
+        assert!(!u.once_group(blk), "WaveUniform branch clears once_group");
+        assert!(!u.once_barrier(blk), "group=128 requires once_group for once_barrier");
+        assert_eq!(
+            u.use_class(v3, blk),
+            Class::PerLane,
+            "ds_read* in once_wave && !once_barrier block cannot synchronize halves and must be PerLane"
+        );
+    }
+
+    #[test]
+    fn review_r2_2_buffer_load_special_and_exec_soffset() {
+        // Read-only SRV buffer_load_dword with special/EXEC soffset codes:
+        // 126 (EXEC_LO), 251 (vccz), 252 (execz), 253 (scc), 254 (lds_direct).
+        // Seed uniform VCC, SCC, and M0 beforehand so only explicit special/EXEC
+        // handling forces PerLane.
+        for soffset in [EXEC, 251u8, 252, 253, 254] {
+            let mut a = Asm::new();
+            a.s_mov_b32_lit(1, 0);
+            a.s_load_dwordx4(8, 0, 0); // SRV descriptor in s[8:11]
+            a.s_cmp_eq_u32(0, 0); // GroupUniform SCC
+            a.s_mov_b32(M0, K0 as u8); // GroupUniform M0
+            a.v_mov_b32(4, K0);
+            a.v_cmp_eq_u32_vcc(K0, 4); // GroupUniform VCC
+            a.mubuf(0x00C, 2, 0, 8, soffset, false); // buffer_load_dword v2, off, s[8:11], soffset
+            a.s_endpgm();
+
+            let layout = vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }];
+            let used = vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }];
+            let b = build_cs([64, 1, 1], 2 << 1, 16, layout, used, a.finish());
+            let u = analyze_built(&b);
+            let (blk, idx) = find_inst(&b.p, "buffer_load_dword");
+            let v2 = b.p.blocks[blk].insts[idx].write(Reg::V(2)).unwrap();
+            assert_eq!(
+                u.use_class(v2, blk),
+                Class::PerLane,
+                "buffer_load_dword with soffset={soffset} must be PerLane"
+            );
+        }
+    }
+
+    #[test]
+    fn review_r2_3_uav_loads_without_native_or_res_classified_group_uniform() {
+        // Shader with UAV loads (s_buffer_load_dword, buffer_load_dword, image_load) and NO
+        // stores/atomics. Missing ctx.native or ctx.res means the resource kind is unknown,
+        // so every load whose kind is not proven read-only must be PerLane.
+        let mut a = Asm::new();
+        a.s_mov_b32_lit(1, 0);
+        a.s_load_dwordx4(8, 0, 0); // UAV buffer descriptor in s[8:11]
+        a.s_load_dwordx8(12, 0, 16); // UAV image descriptor in s[12:19]
+        a.s_buffer_load_dword(20, 8, 0, false);
+        a.buffer_load_dword(2, 8, false);
+        a.v_mov_b32(4, K0);
+        a.v_mov_b32(5, K0);
+        a.image_load(3, 4, 12, false);
+        a.s_endpgm();
+
+        let layout = vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let used = vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 4,
+                lower_bound: 1,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            },
+        ];
+        let b = build_cs([64, 1, 1], 2 << 1, 16, layout, used, a.finish());
+        let (sb_b, sb_i) = find_inst(&b.p, "s_buffer_load_dword");
+        let (vb_b, vb_i) = find_inst(&b.p, "buffer_load_dword");
+        let (im_b, im_i) = find_inst(&b.p, "image_load");
+        let s20 = b.p.blocks[sb_b].insts[sb_i].write(Reg::S(20)).unwrap();
+        let v2 = b.p.blocks[vb_b].insts[vb_i].write(Reg::V(2)).unwrap();
+        let v3 = b.p.blocks[im_b].insts[im_i].write(Reg::V(3)).unwrap();
+
+        let cases = [
+            (
+                "native=None,res=Some",
+                Context {
+                    io: Some(&b.io),
+                    threads: Some([64, 1, 1]),
+                    native: None,
+                    res: Some(&b.res),
+                    own_bits: None,
+                    local: false,
+                    exchange_storage: true,
+                },
+            ),
+            (
+                "native=Some,res=None",
+                Context {
+                    io: Some(&b.io),
+                    threads: Some([64, 1, 1]),
+                    native: Some(&b.native),
+                    res: None,
+                    own_bits: None,
+                    local: false,
+                    exchange_storage: true,
+                },
+            ),
+            ("default", Context::default()),
+        ];
+
+        for (label, ctx) in cases {
+            let u = Uniformity::analyze(&b.p, &b.st, 64, &ctx).expect("analyze");
+            assert_eq!(
+                u.use_class(s20, sb_b),
+                Class::PerLane,
+                "{label}: s_buffer_load_dword without full context must be PerLane"
+            );
+            assert_eq!(
+                u.use_class(v2, vb_b),
+                Class::PerLane,
+                "{label}: buffer_load_dword without full context must be PerLane"
+            );
+            assert_eq!(
+                u.use_class(v3, im_b),
+                Class::PerLane,
+                "{label}: image_load without full context must be PerLane"
+            );
+        }
+    }
+
+    #[test]
+    fn review_r2_4_wide_branch_without_once_barrier_is_not_clamped() {
+        // Case A: group=128, inner st.wide branch inside a WaveUniform branch (once_wave=true,
+        // once_barrier=false). Lowering's wave_wide cannot exchange halves here, so the inner
+        // wide branch must NOT clamp to WaveUniform.
+        {
+            let mut a = Asm::new();
+            a.s_get_waveid_in_workgroup(4);
+            a.s_cmp_eq_u32(4, K0 as u8);
+            a.s_cbranch_scc0("outer_skip");
+            // inner branch (marked st.wide)
+            a.v_and_b32(1, K1, 0);
+            a.v_cmp_ne_u32_vcc(K0, 1);
+            a.s_cbranch_vccnz("arm2");
+            a.v_mov_b32(3, K1);
+            a.s_branch("inner_join");
+            a.label("arm2");
+            a.v_mov_b32(3, K7);
+            a.label("inner_join");
+            a.v_readfirstlane_b32(5, 3);
+            a.label("outer_skip");
+            a.s_endpgm();
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [128, 1, 1],
+                }),
+                code: a.finish(),
+            };
+            let p = crate::spill::build(&native).expect("ir build");
+            let (inner_d, _) = find_inst(&p, "v_cmp_ne_u32");
+            let wide: HashSet<usize> = [inner_d].into_iter().collect();
+            let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+            assert!(st.wide.contains(&inner_d));
+            let io = crate::io::raise(&p, &native).expect("io raise");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("track");
+            let ctx = Context {
+                io: Some(&io),
+                threads: Some([128, 1, 1]),
+                native: Some(&native),
+                res: Some(&res),
+                own_bits: None,
+                local: false,
+                exchange_storage: true,
+            };
+            let u = Uniformity::analyze(&p, &st, 128, &ctx).expect("analyze");
+            let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+            let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+            assert!(!u.once_barrier(inner_d));
+            assert_eq!(
+                u.use_class(v3, join_b),
+                Class::PerLane,
+                "group=128: st.wide inside WaveUniform branch (!once_barrier) must not clamp to WaveUniform"
+            );
+        }
+
+        // Case B: group=64, inner st.wide branch inside a PerLane branch (!once_barrier).
+        {
+            let mut a = Asm::new();
+            a.v_and_b32(1, K1, 0);
+            a.v_cmp_ne_u32_vcc(K0, 1);
+            a.s_cbranch_vccnz("outer_skip");
+            // inner branch (marked st.wide)
+            a.v_and_b32(2, K2, 0);
+            a.v_cmp_ne_u32_vcc(K0, 2);
+            a.s_cbranch_vccnz("arm2");
+            a.v_mov_b32(3, K1);
+            a.s_branch("inner_join");
+            a.label("arm2");
+            a.v_mov_b32(3, K7);
+            a.label("inner_join");
+            a.v_readfirstlane_b32(5, 3);
+            a.label("outer_skip");
+            a.s_endpgm();
+
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 16,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: a.finish(),
+            };
+            let p = crate::spill::build(&native).expect("ir build");
+            let cmps = find_all_insts(&p, "v_cmp_ne_u32");
+            assert_eq!(cmps.len(), 2);
+            let inner_d = cmps[1].0;
+            let wide: HashSet<usize> = [inner_d].into_iter().collect();
+            let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+            assert!(st.wide.contains(&inner_d));
+            let io = crate::io::raise(&p, &native).expect("io raise");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("track");
+            let ctx = Context {
+                io: Some(&io),
+                threads: Some([64, 1, 1]),
+                native: Some(&native),
+                res: Some(&res),
+                own_bits: None,
+                local: false,
+                exchange_storage: true,
+            };
+            let u = Uniformity::analyze(&p, &st, 64, &ctx).expect("analyze");
+            let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+            let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+            assert!(!u.once_barrier(inner_d));
+            assert_eq!(
+                u.use_class(v3, join_b),
+                Class::PerLane,
+                "group=64: st.wide inside PerLane branch (!once_barrier) must not clamp to WaveUniform"
+            );
+        }
+    }
+
+    #[test]
+    fn review_r2_5_v_mov_b32_omod_merges_across_s_round_mode() {
+        for (label, clamp, omod) in [("omod=1 (mul:2)", false, 1u8), ("clamp=true", true, 0u8)] {
+            let mut a = Asm::new();
+            a.v_mov_b32(2, K_F1);
+            a.v_and_b32(1, K1, 0);
+            a.v_cmp_ne_u32_vcc(K0, 1);
+            a.s_cbranch_vccnz("arm2");
+            // arm 1: default rounding mode
+            a.v_mov_b32_vop3(3, 256 + 2, clamp, omod);
+            a.s_branch("join");
+            // arm 2: changed rounding mode
+            a.label("arm2");
+            a.s_round_mode(3);
+            a.v_mov_b32_vop3(3, 256 + 2, clamp, omod);
+            a.label("join");
+            a.v_readfirstlane_b32(4, 3);
+            a.s_endpgm();
+
+            let b = build_simple_cs([64, 1, 1], 2, a.finish());
+            let u = analyze_built(&b);
+            let (join_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+            let v3 = b.p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+            assert_eq!(
+                u.use_class(v3, join_b),
+                Class::PerLane,
+                "v_mov_b32 ({label}) must key on FP mode epoch and not merge across s_round_mode"
+            );
+        }
+    }
+
+    #[test]
+    fn review_r2_6_second_v_cmpx_use_class_reports_group_uniform() {
+        let mut a = Asm::new();
+        a.v_mov_b32(1, K0); // GroupUniform
+        a.v_cmpx_eq_u32(K0, 0); // first v_cmpx: EXEC becomes PerLane (v0 is ThreadIdInGroup)
+        a.v_cmpx_eq_u32(K0, 1); // second v_cmpx: uniform operands under PerLane EXEC!
+        a.v_cmp_eq_u32_vcc(K0, 1); // v_cmp: uniform operands under PerLane EXEC!
+        a.s_endpgm();
+
+        let b = build_simple_cs([64, 1, 1], 2, a.finish());
+        let u = analyze_built(&b);
+        let cmpxs = find_all_insts(&b.p, "v_cmpx_eq_u32");
+        assert_eq!(cmpxs.len(), 2);
+        let (b2, i2) = cmpxs[1];
+        let exec2 = b.p.blocks[b2].insts[i2].write(Reg::S(EXEC)).unwrap();
+        assert_eq!(
+            u.use_class(exec2, b2),
+            Class::PerLane,
+            "second v_cmpx under PerLane EXEC must report PerLane via use_class"
+        );
+        let (cb, ci) = find_inst(&b.p, "v_cmp_eq_u32");
+        let vcc_w = b.p.blocks[cb].insts[ci].write(Reg::S(VCC)).unwrap();
+        assert_eq!(
+            u.use_class(vcc_w, cb),
+            Class::PerLane,
+            "v_cmp under PerLane EXEC must report PerLane via use_class"
+        );
+    }
+
+    #[test]
+    fn review_r2_2b_smem_exec_soffset_is_per_lane() {
+        for soffset in [EXEC, EXEC + 1] {
+            let mut a = Asm::new();
+            a.s_mov_b32_lit(1, 0);
+            a.s_load_dwordx4(8, 0, 0); // SRV descriptor in s[8:11]
+            a.s_buffer_load_dword_soffset(16, 8, soffset);
+            a.s_endpgm();
+
+            let layout = vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }];
+            let used = vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }];
+            let b = build_cs([64, 1, 1], 2 << 1, 16, layout, used, a.finish());
+            let u = analyze_built(&b);
+            let (blk, idx) = find_inst(&b.p, "s_buffer_load_dword");
+            let s16 = b.p.blocks[blk].insts[idx].write(Reg::S(16)).unwrap();
+            assert_eq!(
+                u.use_class(s16, blk),
+                Class::PerLane,
+                "s_buffer_load_dword with EXEC soffset={soffset} must be PerLane"
+            );
+        }
+    }
+
+    #[test]
+    fn review_r2_storage_false_blocks_exchange_upgrade() {
+        // PR #75 round-1 HIGH-2: when TGSM budget or !lds_ok leaves exchange_storage=false
+        // (also Context::default()), no group > 32 site may upgrade PerLane -> WaveUniform.
+        let mut a = Asm::new();
+        a.v_add_nc_u32(1, K1, 0);
+        a.v_readfirstlane_b32(4, 0);
+        a.v_readlane_b32(5, 1, K0);
+        a.s_bcnt1_i32_b64(6, EXEC);
+        a.v_cmp_ne_u32_vcc(K0, 0);
+        a.s_and_b64(8, EXEC, VCC);
+        a.v_mov_b32(2, K0);
+        a.ds_read_b32(3, 2);
+        a.s_endpgm();
+
+        let rsrc2 = (2 << 1) | (1 << 15);
+        let b = build_cs([128, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
+        let ctx = Context {
+            io: Some(&b.io),
+            threads: Some([128, 1, 1]),
+            native: Some(&b.native),
+            res: Some(&b.res),
+            own_bits: None,
+            local: false,
+            exchange_storage: false,
+        };
+        assert!(!Context::default().exchange_storage);
+        let u = Uniformity::analyze(&b.p, &b.st, 128, &ctx).expect("analyze");
+        let (rfl_b, rfl_i) = find_inst(&b.p, "v_readfirstlane_b32");
+        let (rl_b, rl_i) = find_inst(&b.p, "v_readlane_b32");
+        let (bc_b, bc_i) = find_inst(&b.p, "s_bcnt1_i32_b64");
+        let (and_b, and_i) = find_inst(&b.p, "s_and_b64");
+        let (ds_b, ds_i) = find_inst(&b.p, "ds_read_b32");
+
+        assert!(u.once_barrier(0));
+        assert!(!u.exchange_at(0, ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)));
+        assert_eq!(
+            u.use_class(b.p.blocks[rfl_b].insts[rfl_i].write(Reg::S(4)).unwrap(), rfl_b),
+            Class::PerLane
+        );
+        assert_eq!(
+            u.use_class(b.p.blocks[rl_b].insts[rl_i].write(Reg::S(5)).unwrap(), rl_b),
+            Class::PerLane
+        );
+        assert_eq!(
+            u.use_class(b.p.blocks[bc_b].insts[bc_i].write(Reg::S(6)).unwrap(), bc_b),
+            Class::PerLane
+        );
+        assert_eq!(
+            u.use_class(b.p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap(), and_b),
+            Class::PerLane
+        );
+        assert_eq!(
+            u.use_class(b.p.blocks[ds_b].insts[ds_i].write(Reg::V(3)).unwrap(), ds_b),
+            Class::PerLane
+        );
+    }
+
+    #[test]
+    fn review_r2_small_group_32_needs_no_halves_exchange() {
+        // PR #75 round-1 LOW: a group <= 32 fits in one 32-lane host wave (one_host_wave == true).
+        // exchange_at returns false (never forces a halves exchange), exchange_mode returns
+        // OneHostWave, and per-lane v_readfirstlane_b32 still yields WaveUniform even when
+        // exchange_storage == false.
+        let mut a = Asm::new();
+        a.v_readfirstlane_b32(4, 0);
+        a.s_endpgm();
+
+        let b = build_simple_cs([32, 1, 1], 2, a.finish());
+        let ctx = Context {
+            io: Some(&b.io),
+            threads: Some([32, 1, 1]),
+            native: Some(&b.native),
+            res: Some(&b.res),
+            own_bits: None,
+            local: false,
+            exchange_storage: false,
+        };
+        let u = Uniformity::analyze(&b.p, &b.st, 32, &ctx).expect("analyze");
+        let (blk, idx) = find_inst(&b.p, "v_readfirstlane_b32");
+        let s4 = b.p.blocks[blk].insts[idx].write(Reg::S(4)).unwrap();
+        assert!(u.one_host_wave());
+        assert_eq!(
+            u.exchange_mode(blk, ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)),
+            ExchangeMode::OneHostWave
+        );
+        assert!(
+            !u.exchange_at(blk, ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)),
+            "group <= 32 must not request a halves exchange"
+        );
+        assert_eq!(
+            u.use_class(s4, blk),
+            Class::WaveUniform,
+            "one-host-wave group <= 32 readfirstlane(v0) is WaveUniform without exchange storage"
+        );
+    }
+
+    #[test]
+    fn exchange_capability_matrix() {
+        // Table-driven test enumerating:
+        //   site kind x (local: false/true) x (group: 32/64/128/256)
+        //             x (once_barrier: true/false) x (storage: true/false)
+        //             x (src: Vector/Scalar/Const)
+        // Pins both exchange_mode / exchange_at and the real analyzed Uniformity class.
+        let groups = [32u32, 64, 128, 256];
+        let bools = [false, true];
+        let srcs = [ExchangeSrc::Vector, ExchangeSrc::Scalar, ExchangeSrc::Const];
+
+        let expected_mode = |kind: ExchangeKind,
+                             local: bool,
+                             group: u32,
+                             once_barrier: bool,
+                             storage: bool|
+         -> ExchangeMode {
+            if local || group == 0 {
+                return ExchangeMode::None;
+            }
+            if matches!(
+                kind,
+                ExchangeKind::ReadFirstLane(ExchangeSrc::Scalar | ExchangeSrc::Const)
+                    | ExchangeKind::ReadLane(ExchangeSrc::Scalar | ExchangeSrc::Const)
+            ) {
+                return ExchangeMode::None;
+            }
+            if group <= 32 {
+                if matches!(kind, ExchangeKind::DsRead) && !once_barrier {
+                    ExchangeMode::None
+                } else {
+                    ExchangeMode::OneHostWave
+                }
+            } else if storage && once_barrier {
+                ExchangeMode::HalvesExchange
+            } else {
+                ExchangeMode::None
+            }
+        };
+
+        // 1. Real assembled shaders covering ReadFirstLane(Vector/Scalar/Const),
+        //    ReadLane(Vector/Scalar/Const), Ballot, SccWaveTest, DsRead, and WaveReduction API.
+        for &group in &groups {
+            for &want_once_barrier in &bools {
+                // Build a shader with a PerLane SGPR s6 (via divergent branch) and a target block
+                // where once_barrier == want_once_barrier (for !want_once_barrier, wrap in a
+                // PerLane branch v0 & 2 != 0 so once_wave == once_group == once_barrier == false).
+                let mut a = Asm::new();
+                // Create PerLane SGPR s6 (1 in arm1, 2 in arm2)
+                a.v_and_b32(1, K1, 0);
+                a.v_cmp_ne_u32_vcc(K0, 1);
+                a.s_cbranch_vccnz("s6_arm2");
+                a.s_mov_b32(6, K1 as u8);
+                a.s_branch("s6_join");
+                a.label("s6_arm2");
+                a.s_mov_b32(6, K2 as u8);
+                a.label("s6_join");
+                // v5 = v0 + 1 (PerLane VGPR kept as VGPR by unspill)
+                a.v_add_nc_u32(5, K1, 0);
+                a.v_mov_b32(2, K0); // uniform LDS addr
+                if !want_once_barrier {
+                    a.v_and_b32(4, K2, 0);
+                    a.v_cmp_ne_u32_vcc(K0, 4);
+                    a.s_cbranch_vccz("skip");
+                }
+                // Target site instructions (all in the same block `site_b`):
+                a.v_readfirstlane_b32_src(10, 256); // Vector v0 (PerLane)
+                a.v_readfirstlane_b32_src(11, 6); // Scalar s6 (PerLane)
+                a.v_readfirstlane_b32_src(12, K42); // Const 42 (GroupUniform)
+                a.v_readlane_b32_src(13, 256 + 5, K0); // Vector v5 (PerLane), lane 0
+                a.v_readlane_b32_src(14, 6, K0); // Scalar s6 (PerLane), lane 0
+                a.v_readlane_b32_src(15, K42, K0); // Const 42 (GroupUniform), lane 0
+                a.v_cmp_ne_u32_vcc(K0, 0);
+                a.s_and_b64(18, EXEC, VCC); // SccWaveTest (SCC written) + mask defined in site_b
+                a.s_bcnt1_i32_b64(16, 18); // Ballot (reads mask s[18:19] defined in site_b)
+                a.ds_read_b32(7, 2); // DsRead (uniform addr v2)
+                if !want_once_barrier {
+                    a.label("skip");
+                }
+                a.s_endpgm();
+
+                let rsrc2 = (2 << 1) | (1 << 15); // 512B LDS
+                let b = build_cs([group, 1, 1], rsrc2, 16, Vec::new(), Vec::new(), a.finish());
+                let rfls = find_all_insts(&b.p, "v_readfirstlane_b32");
+                let rls = find_all_insts(&b.p, "v_readlane_b32");
+                let (bc_b, bc_i) = find_inst(&b.p, "s_bcnt1_i32_b64");
+                let (and_b, and_i) = find_inst(&b.p, "s_and_b64");
+                let (ds_b, ds_i) = find_inst(&b.p, "ds_read_b32");
+                assert_eq!(rfls.len(), 3);
+                assert_eq!(rls.len(), 3);
+                let site_b = ds_b;
+                assert_eq!(rfls[0].0, site_b);
+                assert_eq!(rls[0].0, site_b);
+                assert_eq!(bc_b, site_b);
+                assert_eq!(and_b, site_b);
+
+                for &local in &bools {
+                    for &storage in &bools {
+                        let ctx = Context {
+                            io: Some(&b.io),
+                            threads: Some([group, 1, 1]),
+                            native: Some(&b.native),
+                            res: Some(&b.res),
+                            own_bits: None,
+                            local,
+                            exchange_storage: storage,
+                        };
+                        let u = Uniformity::analyze(&b.p, &b.st, group, &ctx).expect("analyze");
+                        assert_eq!(
+                            u.once_barrier(site_b),
+                            want_once_barrier,
+                            "group={group} local={local} storage={storage}: once_barrier mismatch"
+                        );
+                        assert_eq!(u.one_host_wave(), group <= 32);
+
+                        // Check ReadFirstLane x src
+                        for (idx, &src) in srcs.iter().enumerate() {
+                            let kind = ExchangeKind::ReadFirstLane(src);
+                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                            assert_eq!(u.exchange_mode(site_b, kind), exp_m);
+                            assert_eq!(u.exchange_at(site_b, kind), exp_m == ExchangeMode::HalvesExchange);
+                            let dst = b.p.blocks[site_b].insts[rfls[idx].1].writes[0].1;
+                            let exp_c = match src {
+                                ExchangeSrc::Const => Class::GroupUniform,
+                                ExchangeSrc::Scalar => Class::PerLane,
+                                ExchangeSrc::Vector => {
+                                    if exp_m != ExchangeMode::None {
+                                        Class::WaveUniform
+                                    } else {
+                                        Class::PerLane
+                                    }
+                                }
+                            };
+                            assert_eq!(
+                                u.use_class(dst, site_b),
+                                exp_c,
+                                "ReadFirstLane({src:?}) group={group} local={local} once={want_once_barrier} storage={storage}"
+                            );
+                        }
+
+                        // Check ReadLane x src
+                        for (idx, &src) in srcs.iter().enumerate() {
+                            let kind = ExchangeKind::ReadLane(src);
+                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                            assert_eq!(u.exchange_mode(site_b, kind), exp_m);
+                            assert_eq!(u.exchange_at(site_b, kind), exp_m == ExchangeMode::HalvesExchange);
+                            let dst = b.p.blocks[site_b].insts[rls[idx].1].writes[0].1;
+                            let exp_c = match src {
+                                ExchangeSrc::Const => Class::GroupUniform,
+                                ExchangeSrc::Scalar => Class::PerLane,
+                                ExchangeSrc::Vector => {
+                                    if exp_m != ExchangeMode::None {
+                                        Class::WaveUniform
+                                    } else {
+                                        Class::PerLane
+                                    }
+                                }
+                            };
+                            assert_eq!(
+                                u.use_class(dst, site_b),
+                                exp_c,
+                                "ReadLane({src:?}) group={group} local={local} once={want_once_barrier} storage={storage}"
+                            );
+                        }
+
+                        // Check Ballot (s_bcnt1_i32_b64 on mask s[18:19] defined in site_b)
+                        {
+                            let kind = ExchangeKind::Ballot;
+                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                            assert_eq!(u.exchange_mode(site_b, kind), exp_m);
+                            assert_eq!(u.exchange_at(site_b, kind), exp_m == ExchangeMode::HalvesExchange);
+                            let s16 = b.p.blocks[bc_b].insts[bc_i].write(Reg::S(16)).unwrap();
+                            let exp_ballot_c = if exp_m != ExchangeMode::None {
+                                Class::WaveUniform
+                            } else {
+                                Class::PerLane
+                            };
+                            assert_eq!(
+                                u.use_class(s16, site_b),
+                                exp_ballot_c,
+                                "Ballot group={group} local={local} once={want_once_barrier} storage={storage}"
+                            );
+                        }
+
+                        // Check SccWaveTest (s_and_b64 SCC)
+                        {
+                            let kind = ExchangeKind::SccWaveTest;
+                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                            assert_eq!(u.exchange_mode(site_b, kind), exp_m);
+                            assert_eq!(u.exchange_at(site_b, kind), exp_m == ExchangeMode::HalvesExchange);
+                            let scc = b.p.blocks[and_b].insts[and_i].write(Reg::Scc).unwrap();
+                            let exp_c = if exp_m != ExchangeMode::None {
+                                Class::WaveUniform
+                            } else {
+                                Class::PerLane
+                            };
+                            assert_eq!(
+                                u.use_class(scc, site_b),
+                                exp_c,
+                                "SccWaveTest group={group} local={local} once={want_once_barrier} storage={storage}"
+                            );
+                        }
+
+                        // Check DsRead
+                        {
+                            let kind = ExchangeKind::DsRead;
+                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                            assert_eq!(u.exchange_mode(site_b, kind), exp_m);
+                            assert_eq!(u.exchange_at(site_b, kind), exp_m == ExchangeMode::HalvesExchange);
+                            let v7 = b.p.blocks[ds_b].insts[ds_i].write(Reg::V(7)).unwrap();
+                            let exp_c = if exp_m == ExchangeMode::None {
+                                Class::PerLane
+                            } else if u.once_group(site_b) {
+                                Class::GroupUniform
+                            } else {
+                                Class::WaveUniform
+                            };
+                            assert_eq!(
+                                u.use_class(v7, site_b),
+                                exp_c,
+                                "DsRead group={group} local={local} once={want_once_barrier} storage={storage}"
+                            );
+                        }
+
+                        // Check WaveReduction capability
+                        {
+                            let kind = ExchangeKind::WaveReduction;
+                            let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                            assert_eq!(u.exchange_mode(site_b, kind), exp_m);
+                            assert_eq!(u.exchange_at(site_b, kind), exp_m == ExchangeMode::HalvesExchange);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Real assembled shaders covering WideBranch across all (group, local, once_barrier, storage)
+        for &group in &groups {
+            for &want_once_barrier in &bools {
+                let mut a = Asm::new();
+                if !want_once_barrier {
+                    a.v_and_b32(4, K2, 0);
+                    a.v_cmp_ne_u32_vcc(K0, 4);
+                    a.s_cbranch_vccz("outer_skip");
+                }
+                a.v_and_b32(1, K1, 0);
+                a.v_cmp_ne_u32_vcc(K0, 1);
+                a.s_cbranch_vccnz("arm2");
+                a.v_mov_b32(3, K1);
+                a.s_branch("join");
+                a.label("arm2");
+                a.v_mov_b32(3, K7);
+                a.label("join");
+                a.v_readfirstlane_b32(5, 3);
+                if !want_once_barrier {
+                    a.label("outer_skip");
+                }
+                a.s_endpgm();
+
+                let native = NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 16,
+                    layout: Vec::new(),
+                    used: Vec::new(),
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 2 << 1,
+                        threads: [group, 1, 1],
+                    }),
+                    code: a.finish(),
+                };
+                let p = crate::spill::build(&native).expect("ir build");
+                let cmps = find_all_insts(&p, "v_cmp_ne_u32");
+                let wide_d = cmps.last().unwrap().0;
+                let wide: HashSet<usize> = [wide_d].into_iter().collect();
+                let st = crate::structure::structure_wide(&p, &wide).expect("structure_wide");
+                assert!(st.wide.contains(&wide_d));
+                let io = crate::io::raise(&p, &native).expect("io raise");
+                let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                    .expect("track");
+                let (join_b, rfl_i) = find_inst(&p, "v_readfirstlane_b32");
+                let v3 = p.blocks[join_b].insts[rfl_i].read(Reg::V(3)).unwrap();
+
+                for &local in &bools {
+                    for &storage in &bools {
+                        let ctx = Context {
+                            io: Some(&io),
+                            threads: Some([group, 1, 1]),
+                            native: Some(&native),
+                            res: Some(&res),
+                            own_bits: None,
+                            local,
+                            exchange_storage: storage,
+                        };
+                        let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
+                        assert_eq!(u.once_barrier(wide_d), want_once_barrier);
+                        let kind = ExchangeKind::WideBranch;
+                        let exp_m = expected_mode(kind, local, group, want_once_barrier, storage);
+                        assert_eq!(u.exchange_mode(wide_d, kind), exp_m);
+                        assert_eq!(
+                            u.exchange_at(wide_d, kind),
+                            exp_m == ExchangeMode::HalvesExchange
+                        );
+                        let exp_v3 = if exp_m != ExchangeMode::None {
+                            Class::WaveUniform
+                        } else {
+                            Class::PerLane
+                        };
+                        assert_eq!(
+                            u.use_class(v3, join_b),
+                            exp_v3,
+                            "WideBranch group={group} local={local} once={want_once_barrier} storage={storage}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
