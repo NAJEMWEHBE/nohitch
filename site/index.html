@@ -258,7 +258,7 @@
         <div class="section-head">
           <div>
             <h2 id="deck-ui-heading">Control Deck v1.2.0 Interface</h2>
-            <p>Every visible setting across the four tabs reaches the Runtime at launch or edits <code>bindings.ini</code> directly; unwired placeholder controls were removed.</p>
+            <p>Every visible setting across the four tabs reaches the Runtime at launch, edits <code>bindings.ini</code>, or configures the Control Deck itself; unwired placeholder controls were removed.</p>
           </div>
         </div>
 
@@ -296,12 +296,12 @@
               <span class="deck-tab-title">Controls</span>
               <span class="deck-tab-badge">Tab</span>
             </div>
-            <p class="deck-tab-desc">In-game overlay layout, custom hotkeys, and mouse/keyboard bindings.</p>
+            <p class="deck-tab-desc">Input mode, overlay hotkeys, and shortcut to the sidebar Controls view; overlay layout sits below the 4-tab card.</p>
             <ul class="deck-tab-items">
-              <li>Overlay Level (Off / FPS / Simple / Detailed / Custom)</li>
-              <li>Overlay Corner, Scale &amp; Custom Hotkeys</li>
-              <li>Input Mode &amp; <code>bindings.ini</code> Keymap Editor</li>
-              <li>PlayStation (<code>SDL3.dll</code>) &amp; Xbox Pad Support</li>
+              <li>Input Mode (<code>bindings.ini</code>)</li>
+              <li>Overlay Hotkeys (<code>LARP_OVERLAY_KEYS</code>)</li>
+              <li><strong>Open full Controls</strong> (sidebar keymaps, mouse aim &amp; controller tuning)</li>
+              <li>Below tabs &amp; on Control Deck: Overlay Level, Corner, Scale &amp; Custom items</li>
             </ul>
           </article>
 
@@ -404,7 +404,7 @@
 
             <div class="spec-grid">
               <div class="spec-item"><div class="spec-k">Upscaler</div><div class="spec-v" id="out-upscaler">DLSS Quality</div><div class="spec-sub" id="out-upscaler-sub">Frame generation off in this preset</div></div>
-              <div class="spec-item"><div class="spec-k">Frame Pacing Mode</div><div class="spec-v" id="out-pacing">VRR Tearing</div><div class="spec-sub" id="out-pacing-sub">Preset value</div></div>
+              <div class="spec-item"><div class="spec-k">Frame Pacing Mode</div><div class="spec-v" id="out-pacing">VRR Tearing (tearing_vrr)</div><div class="spec-sub" id="out-pacing-sub">profile-cli writes tearing_vrr (--vrr on)</div></div>
               <div class="spec-item"><div class="spec-k">Descriptor Heap</div><div class="spec-v tabular" id="out-heap">1M NVIDIA Heap</div><div class="spec-sub tabular">Host window [606783, 1000000)</div></div>
               <div class="spec-item"><div class="spec-k">Runtime VRAM Placement Cap</div><div class="spec-v tabular" id="out-vram">4/5 of budget</div><div class="spec-sub" id="out-vram-sub">+512 MiB kept free only with frame gen on and a budget under 10 GiB</div></div>
               <div class="spec-item"><div class="spec-k">PSO Workers (LARP_PIPELINE_WORKERS)</div><div class="spec-v tabular" id="out-pso">4 Workers</div><div class="spec-sub" id="out-pso-sub">Preset cap; the Runtime also limits compiles by free commit</div></div>
@@ -550,7 +550,7 @@
           <div class="tools-list">
             <div class="tool-row">
               <div class="tool-row-top"><span class="tool-name">Setup Doctor</span><button type="button" class="btn btn-sm copy-btn" data-copy-literal="node tools/setup-doctor.mjs">Copy</button></div>
-              <p class="tool-desc">Checks the VC++ runtime, DirectX 12, pagefile and commit, overlays, HAGS and display scaling, and cache/save folders.</p>
+              <p class="tool-desc">Checks the VC++ runtime, DirectX 12, pagefile and commit, overlays, HAGS and display scaling, and shader cache folder.</p>
               <code>node tools/setup-doctor.mjs</code>
             </div>
             <div class="tool-row">
@@ -614,7 +614,7 @@
             { v: '29+ Vars', k: 'Wired LARP_* launch variables + paths & bindings' }
           ],
           points: [
-            '<strong>Zero dead controls:</strong> Every setting in the 4-tab Settings UI maps to a real Runtime launch variable or <code>bindings.ini</code> entry; unwired placeholder controls were removed.',
+            '<strong>Zero dead controls:</strong> Every setting in the 4-tab Settings UI reaches the Runtime at launch, edits <code>bindings.ini</code>, or configures the Control Deck itself (such as pausing graphs while hidden); unwired placeholder controls were removed.',
             '<strong>Auto-Detect &amp; Reset Tab:</strong> Reads your GPU, VRAM, system RAM, CPU, and display to propose reasoned settings tagged Certain or Estimate, with per-tab <strong>Reset Tab</strong> to revert cleanly.',
             '<strong>First-Run Quick Guide:</strong> Walks new users through folder health, hardware detection, title selection, and preflight verification.',
             '<strong>Safe shader-cache reset:</strong> Clears <code>%LOCALAPPDATA%\\larp\\cache\\shaders</code> while refusing to run while the Runtime is active or when folders overlap save/data/Deck state paths.'
@@ -631,7 +631,7 @@
           points: [
             '<strong>Hotkeys:</strong> Default <strong>Right Shift + F12</strong> toggles visibility and <strong>Right Shift + F11</strong> cycles levels without passing keypresses to the title; customizable via <code>LARP_OVERLAY_KEYS</code> or the Controls tab.',
             '<strong>Progressive detail:</strong> FPS shows color-coded rate and FG base/multiplier; Simple adds frame time, 1% low, and shader build progress; Detailed adds a frame-time bar graph, CPU/GPU time, draws, pipelines, stalls, VRAM, upscaler, and overlay cost.',
-            '<strong>Control Deck wiring:</strong> Level (<code>LARP_OVERLAY</code>), corner (<code>LARP_OVERLAY_POS</code>), scale (<code>LARP_OVERLAY_SCALE</code>), custom items, and hotkeys are all configurable from the Controls tab.'
+            '<strong>Control Deck wiring:</strong> Level (<code>LARP_OVERLAY</code>), corner (<code>LARP_OVERLAY_POS</code>), scale (<code>LARP_OVERLAY_SCALE</code>), and custom items live in the Overlay section below the 4-tab Settings card in All Settings (plus the quick picker on the main Control Deck view); custom hotkeys (<code>LARP_OVERLAY_KEYS</code>) are in the Controls tab.'
           ]
         },
         framegen: {
@@ -673,7 +673,7 @@
           points: [
             '<strong>Unified host window [606783, 1000000):</strong> Keeps descriptor indices identical across NVIDIA, AMD, and Intel layouts; AMD and Intel pass static checks only and remain untested on hardware.',
             '<strong>Zero replacement shaders:</strong> Every title program runs as translated. Any future clean-room replacement takes slot numbers from build-generated macros in <code>nohitch_slots.hlsli</code>; <code>tools/cross-vendor-audit.mjs</code> rejects hardcoded literals.',
-            '<strong>Wave64 translator hardening:</strong> v1.2.0 adds uniformity analysis, barrier gating, split-wave DPP row-mask/lane handling, deterministic high-bit structuring, and <code>code_smem</code> / <code>writelane</code> guards — all unit-tested in Rust.'
+            '<strong>Wave64 translator hardening:</strong> v1.2.0 adds uniformity analysis, barrier gating, split-wave DPP row-mask/lane handling, deterministic high-dword structuring, and <code>code_smem</code> / <code>writelane</code> guards — all unit-tested in Rust.'
           ]
         },
         perf: {
@@ -748,9 +748,18 @@
         }
 
         let pacing = '', pacingSub = 'Preset value';
-        if (isFlagship && state.vrr) { pacing = 'Reflex + FG + VRR Tearing'; }
-        else if (state.vrr) { pacing = 'VRR Tearing'; }
-        else { pacing = 'Fixed refresh (V-Sync)'; }
+        if (isFlagship) {
+          pacing = 'DLSS Frame Gen (frame_gen_dlss_g)';
+          pacingSub = state.vrr
+            ? 'profile-cli writes frame_gen_dlss_g (VRR on)'
+            : 'profile-cli keeps frame_gen_dlss_g even with --vrr off';
+        } else if (state.vrr) {
+          pacing = 'VRR Tearing (tearing_vrr)';
+          pacingSub = 'profile-cli writes tearing_vrr (--vrr on)';
+        } else {
+          pacing = 'Fixed refresh V-Sync (vsync)';
+          pacingSub = 'profile-cli writes vsync (--vrr off)';
+        }
 
         const psoWorkers = isTightRam ? 2 : (isFlagship ? 8 : 4);
         el('out-upscaler').textContent = upscaler;
