@@ -8424,6 +8424,47 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Whether a dynamic offset term in [`Self::code_smem`] is provably
+    /// wave-uniform across the whole console wave at `self.cur_ir`.
+    /// Fails closed (`false`, i.e. per-lane) unless proven uniform via
+    /// `alike` / `lane_uniform`, a compile-time constant, or a non-mask SGPR.
+    fn code_smem_dynamic_is_uniform(&self, value: Value) -> bool {
+        if let Some(al) = &self.alike {
+            return al.holds(value, self.cur_ir);
+        }
+        if self.uniform.contains(&value) {
+            return true;
+        }
+        if let Some(&Val::I32(v)) = self.vals.get(&value)
+            && self.s.m.int_value(v).is_some()
+        {
+            return true;
+        }
+        let is_mask =
+            self.x.st.masks.contains_key(&value) || self.x.st.highs.contains_key(&value);
+        if is_mask {
+            return false;
+        }
+        let is_scalar = |r: Reg| matches!(r, Reg::S(c) if c != EXEC && c != EXEC + 1);
+        if let Some(&b) = self.def_block.get(&value) {
+            let block = &self.x.p.blocks[b];
+            block
+                .phis
+                .iter()
+                .any(|phi| phi.value == value && is_scalar(phi.reg))
+                || block
+                    .insts
+                    .iter()
+                    .any(|i| i.writes.iter().any(|&(r, w)| w == value && is_scalar(r)))
+        } else {
+            self.x
+                .p
+                .inputs
+                .iter()
+                .any(|&(r, v)| v == value && is_scalar(r))
+        }
+    }
+
     /// `s_load_dword*` from the program's constant table.
     fn code_smem(&mut self, inst: &Inst, a: Address) -> Result<(), Why> {
         let Fields::Smem {
@@ -8446,24 +8487,15 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let addr = if let Some(value) = a.dynamic {
-            // A term held per lane reached the address through
-            // `v_readfirstlane_b32`: the first lane's.
-            let per_lane = self.def_block.get(&value).is_some_and(|&b| {
-                let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
-                self.x.p.blocks[b].insts.iter().any(writes)
-            });
-            let split_wave = self.halves.is_some()
+            // Fail closed: treat any dynamic term as per-lane unless it is
+            // provably wave-uniform across the whole console wave.
+            let per_lane = !self.code_smem_dynamic_is_uniform(value);
+            let split_wave = self.x.native.wave64
+                && host_uses_wave32()
+                && self.s.wave_size != Some(64)
                 && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 32);
             if per_lane && split_wave {
-                let alike = match &self.alike {
-                    Some(al) => al.holds(value, self.cur_ir),
-                    None => self.uniform.contains(&value),
-                };
-                if alike {
-                    let base_off = self.s.m.i32(a.offset);
-                    let d = self.i32_of(value)?;
-                    self.s.m.bin(c, Bin::Add, base_off, d)
-                } else if self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local {
+                if self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local {
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
                         return Err("a constant table load from a per-lane address where not every lane runs");
@@ -14825,7 +14857,7 @@ mod shadow_lowering_tests {
         Ok(n)
     }
 
-    fn validate_dxil_container(dxil: &[u8]) {
+    pub(super) fn validate_dxil_container(dxil: &[u8]) {
         let loaded = match crate::emit::validator::Validator::default_path() {
             Some(path) => crate::emit::validator::Validator::load(Some(&path)),
             None => crate::emit::validator::Validator::load(None),
@@ -15518,9 +15550,34 @@ mod split_wave_lowering_tests {
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
+    fn push_s_and_b64(code: &mut Vec<u8>, sdst: u8, ssrc0: u8, ssrc1: u8) {
+        let w0 = (0b10_u32 << 30)
+            | (0x00F << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(ssrc1) << 8)
+            | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_lshl_b32_imm(code: &mut Vec<u8>, sdst: u8, ssrc0: u8, shift: u8) {
+        let w0 = (0b10_u32 << 30)
+            | (0x01E << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(128 + shift) << 8)
+            | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
     fn push_s_cbranch_execz(code: &mut Vec<u8>) -> usize {
         let at = code.len();
         let w0 = (0x17F_u32 << 23) | (0x008 << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+        at
+    }
+
+    fn push_s_cbranch_execnz(code: &mut Vec<u8>) -> usize {
+        let at = code.len();
+        let w0 = (0x17F_u32 << 23) | (0x009 << 16);
         code.extend_from_slice(&w0.to_le_bytes());
         at
     }
@@ -15547,22 +15604,24 @@ mod split_wave_lowering_tests {
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
-    fn validate_if_available(dxil: &[u8]) {
-        let loaded = match crate::emit::validator::Validator::default_path() {
-            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
-            None => crate::emit::validator::Validator::load(None),
-        };
-        if let Ok(mut v) = loaded {
-            let mut container = dxil.to_vec();
-            v.validate(&mut container)
-                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
-        }
-    }
-
     fn lower_cs(
         wave64: bool,
         threads: [u32; 3],
         lds_blocks: u32,
+        build: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<Lowered, ShaderError> {
+        lower_cs_rsrc2(
+            wave64,
+            threads,
+            (1 << 1) | ((lds_blocks & 0x1FF) << 15),
+            build,
+        )
+    }
+
+    fn lower_cs_rsrc2(
+        wave64: bool,
+        threads: [u32; 3],
+        rsrc2: u32,
         build: impl FnOnce(&mut Vec<u8>),
     ) -> Result<Lowered, ShaderError> {
         let mut code = Vec::new();
@@ -15571,8 +15630,6 @@ mod split_wave_lowering_tests {
         push_s_load_dwordx4(&mut code, 8, 0, 0);
         build(&mut code);
 
-        // rsrc2: user_sgpr = 1 (bits 1..=5), lds_size = lds_blocks (bits 15..=23)
-        let rsrc2 = (1 << 1) | ((lds_blocks & 0x1FF) << 15);
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64,
@@ -15614,13 +15671,25 @@ mod split_wave_lowering_tests {
             mesh_stride: 0,
         };
         let lowered = lower(&parts)?;
-        validate_if_available(&lowered.dxil);
+        super::shadow_lowering_tests::validate_dxil_container(&lowered.dxil);
         Ok(lowered)
     }
 
     /// Builds a CS that loads from the trailing constant table via `s_getpc_b64` +
     /// `v_readfirstlane_b32(v0 << 2)` + `s_load_dword`.
     fn emit_code_smem_program(code: &mut Vec<u8>, with_exchange: bool, divergent: bool) {
+        emit_code_smem_program_src(code, with_exchange, divergent, false);
+    }
+
+    /// Builds a CS that loads from the trailing constant table via `s_getpc_b64` +
+    /// `v_readfirstlane_b32(vsrc)` + `s_load_dword`, where `vsrc` is either `v0`
+    /// directly (`direct_input_v0 = true`) or `v1 = v0 << 2`.
+    fn emit_code_smem_program_src(
+        code: &mut Vec<u8>,
+        with_exchange: bool,
+        divergent: bool,
+        direct_input_v0: bool,
+    ) {
         // v1 = v0 << 2 (per-lane byte offset)
         push_v_lshlrev_b32_imm(code, 1, 2, 0);
         if with_exchange {
@@ -15638,7 +15707,7 @@ mod split_wave_lowering_tests {
             None
         };
         let pc_after = push_s_getpc_b64(code, 4);
-        push_v_readfirstlane_b32(code, 6, 1);
+        push_v_readfirstlane_b32(code, 6, if direct_input_v0 { 0 } else { 1 });
         push_s_add_u32(code, 4, 4, 6);
         push_s_addc_u32_zero(code, 5, 5);
         let load_at = push_s_load_dword(code, 7, 4, 0);
@@ -15651,6 +15720,10 @@ mod split_wave_lowering_tests {
             push_s_mov_b64_exec(code, 12);
         }
         push_s_endpgm(code);
+        append_code_table(code, pc_after, load_at);
+    }
+
+    fn append_code_table(code: &mut Vec<u8>, pc_after: usize, load_at: usize) {
         let table_start = code.len();
         let table_off = (table_start - pc_after) as u32;
         // Patch s_load_dword immediate offset to point at the trailing constant table.
@@ -15659,6 +15732,60 @@ mod split_wave_lowering_tests {
         for i in 0..64u32 {
             code.extend_from_slice(&(0x1111_0000 + i).to_le_bytes());
         }
+    }
+
+    fn emit_code_smem_post_if_vgpr_phi(code: &mut Vec<u8>) {
+        // v2 = v_mbcnt_lo_u32_b32(-1, 0) puts split wave64 into exchange mode.
+        push_v_mbcnt_lo_u32_b32(code, 2);
+        push_v_mov_lit(code, 1, 4);
+        // Divergent if (v0 != 0) { v1 = v0 << 2; } -> post-if join holds a VGPR phi on v1.
+        push_v_cmp_ne_u32_zero(code, 0);
+        push_s_and_saveexec_b64(code, 12);
+        let br = push_s_cbranch_execz(code);
+        push_v_lshlrev_b32_imm(code, 1, 2, 0);
+        let join = code.len();
+        patch_sopp_branch(code, br, join);
+        push_s_mov_b64_exec(code, 12);
+        let pc_after = push_s_getpc_b64(code, 4);
+        push_v_readfirstlane_b32(code, 6, 1);
+        push_s_add_u32(code, 4, 4, 6);
+        push_s_addc_u32_zero(code, 5, 5);
+        let load_at = push_s_load_dword(code, 7, 4, 0);
+        push_v_mov_from_sgpr(code, 3, 7);
+        push_v_add_nc_u32_vv(code, 3, 3, 2);
+        push_buffer_store_dword(code, 3, 1, 8);
+        push_s_endpgm(code);
+        append_code_table(code, pc_after, load_at);
+    }
+
+    fn emit_code_smem_divergent_loop_vgpr_phi(code: &mut Vec<u8>) {
+        // v1 = v0 << 2; v2 = v_mbcnt_lo_u32_b32(-1, 0)
+        push_v_lshlrev_b32_imm(code, 1, 2, 0);
+        push_v_mbcnt_lo_u32_b32(code, 2);
+        // Divergent while (v1 != 0) loop with loop-carried VGPR phi on v1.
+        push_v_cmp_ne_u32_zero(code, 1);
+        push_s_and_saveexec_b64(code, 12);
+        let br_exit = push_s_cbranch_execz(code);
+        let loop_body = code.len();
+        let pc_after = push_s_getpc_b64(code, 4);
+        push_v_readfirstlane_b32(code, 6, 1);
+        push_s_add_u32(code, 4, 4, 6);
+        push_s_addc_u32_zero(code, 5, 5);
+        let load_at = push_s_load_dword(code, 7, 4, 0);
+        push_v_mov_from_sgpr(code, 3, 7);
+        push_v_add_nc_u32_vv(code, 3, 3, 2);
+        push_buffer_store_dword(code, 3, 1, 8);
+        // Update v1 and narrow exec per lane so the loop is divergent.
+        push_v_add_nc_u32_vv(code, 1, 1, 0);
+        push_v_cmp_ne_u32_zero(code, 1);
+        push_s_and_b64(code, 126, 126, 106);
+        let br_back = push_s_cbranch_execnz(code);
+        patch_sopp_branch(code, br_back, loop_body);
+        let after_loop = code.len();
+        patch_sopp_branch(code, br_exit, after_loop);
+        push_s_mov_b64_exec(code, 12);
+        push_s_endpgm(code);
+        append_code_table(code, pc_after, load_at);
     }
 
     #[test]
@@ -15706,6 +15833,164 @@ mod split_wave_lowering_tests {
         assert!(
             matches!(err, ShaderError::Unsupported { .. }),
             "expected Unsupported error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_without_halves_lds0_64_is_refused() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        // wave64 CS [64,1,1] with lds_blocks = 0 and no console_lanes op leaves halves=None, wave_size=None,
+        // yet runs in 32-lane host waves: per-lane code_smem must be refused.
+        let err = lower_cs(true, [64, 1, 1], 0, |code| {
+            emit_code_smem_program(code, false, false);
+        })
+        .err()
+        .expect("wave64 [64,1,1] lds=0 host32 per-lane code_smem without halves must be refused");
+        assert!(
+            matches!(err, ShaderError::Unsupported { .. }),
+            "expected Unsupported error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_without_halves_lds1_128_is_refused() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        // wave64 CS [128,1,1] with lds_blocks = 1 (one_wave is false) and no console_lanes op leaves
+        // halves=None, wave_size=None, yet runs in 32-lane host waves: per-lane code_smem must be refused.
+        let err = lower_cs(true, [128, 1, 1], 1, |code| {
+            emit_code_smem_program(code, false, false);
+        })
+        .err()
+        .expect("wave64 [128,1,1] lds=1 host32 per-lane code_smem without halves must be refused");
+        assert!(
+            matches!(err, ShaderError::Unsupported { .. }),
+            "expected Unsupported error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_input_vgpr_uniform_uses_exchanged_first_lane() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        let lowered = lower_cs(true, [64, 1, 1], 0, |code| {
+            emit_code_smem_program_src(code, true, false, true);
+        })
+        .expect("uniform split-wave code_smem from input v0 with exchange must lower");
+        assert_eq!(lowered.wave_size, Some(32));
+        assert_eq!(
+            lowered.code_table_sources,
+            (false, true),
+            "input VGPR v0 on split wave must use LDS-exchanged first-lane value, not raw half-wave or per-lane v0"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_input_vgpr_divergent_is_refused() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        let err = lower_cs(true, [64, 1, 1], 0, |code| {
+            emit_code_smem_program_src(code, true, true, true);
+        })
+        .err()
+        .expect("divergent split-wave code_smem from input v0 must be refused");
+        assert!(
+            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
+            "expected divergent split-wave refusal, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_post_if_vgpr_phi_uses_exchanged_first_lane() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        let lowered = lower_cs(true, [64, 1, 1], 0, |code| {
+            emit_code_smem_post_if_vgpr_phi(code);
+        })
+        .expect("post-if VGPR phi split-wave code_smem in uniform join must lower");
+        assert_eq!(lowered.wave_size, Some(32));
+        assert_eq!(
+            lowered.code_table_sources,
+            (false, true),
+            "post-if VGPR phi on split wave must use LDS-exchanged first-lane value"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_divergent_loop_vgpr_phi_64_is_refused() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        let err = lower_cs(true, [64, 1, 1], 0, |code| {
+            emit_code_smem_divergent_loop_vgpr_phi(code);
+        })
+        .err()
+        .expect("divergent loop VGPR phi code_smem at [64, 1, 1] must be refused");
+        assert!(
+            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
+            "expected divergent split-wave refusal at [64, 1, 1], got {err:?}"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_divergent_loop_vgpr_phi_128_is_refused() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        let err = lower_cs(true, [128, 1, 1], 0, |code| {
+            emit_code_smem_divergent_loop_vgpr_phi(code);
+        })
+        .err()
+        .expect("divergent loop VGPR phi code_smem at [128, 1, 1] must be refused");
+        assert!(
+            matches!(err, ShaderError::Unsupported { what, .. } if what.contains("where not every lane runs")),
+            "expected divergent split-wave refusal at [128, 1, 1], got {err:?}"
+        );
+    }
+
+    #[test]
+    fn code_smem_input_vgpr_native_controls_emit_wave_read_first_lane() {
+        let (_lock, _guard) = HostWaveGuard::set(64);
+        // with_exchange=false keeps console_lanes=false so v0 is plain threadIdInGroup.i32;
+        // waveReadLaneFirst can only come from code_smem itself.
+        let native64 = lower_cs(true, [64, 1, 1], 0, |code| {
+            emit_code_smem_program_src(code, false, false, true);
+        })
+        .expect("native wave64 input-VGPR code_smem must lower");
+        assert_eq!(native64.wave_size, None);
+        assert_eq!(
+            native64.code_table_sources,
+            (true, false),
+            "native wave64 input VGPR v0 must emit waveReadLaneFirst.i32"
+        );
+
+        HOST_MAX_WAVE.store(32, std::sync::atomic::Ordering::Relaxed);
+        let wave32 = lower_cs(false, [64, 1, 1], 0, |code| {
+            emit_code_smem_program_src(code, false, false, true);
+        })
+        .expect("native wave32 input-VGPR code_smem must lower");
+        assert_eq!(wave32.wave_size, None);
+        assert_eq!(
+            wave32.code_table_sources,
+            (true, false),
+            "native wave32 input VGPR v0 must emit waveReadLaneFirst.i32"
+        );
+    }
+
+    #[test]
+    fn split_wave_code_smem_uniform_sgpr_still_lowers() {
+        let (_lock, _guard) = HostWaveGuard::set(32);
+        // user_sgpr = 2 (s0=table, s1=zeroed), tgid_x_en = 1 (bit 7) -> s2 is GroupId(0) (uniform SGPR).
+        let rsrc2 = (2 << 1) | (1 << 7);
+        let lowered = lower_cs_rsrc2(true, [64, 1, 1], rsrc2, |code| {
+            push_v_lshlrev_b32_imm(code, 1, 2, 0);
+            let pc_after = push_s_getpc_b64(code, 4);
+            push_s_lshl_b32_imm(code, 6, 2, 2);
+            push_s_add_u32(code, 4, 4, 6);
+            push_s_addc_u32_zero(code, 5, 5);
+            let load_at = push_s_load_dword(code, 7, 4, 0);
+            push_v_mov_from_sgpr(code, 3, 7);
+            push_buffer_store_dword(code, 3, 1, 8);
+            push_s_endpgm(code);
+            append_code_table(code, pc_after, load_at);
+        })
+        .expect("wave-uniform SGPR dynamic code_smem on wave64 [64,1,1] host32 must lower");
+        assert_eq!(
+            lowered.code_table_sources,
+            (false, false),
+            "uniform SGPR dynamic offset needs neither waveReadLaneFirst nor LDS exchange"
         );
     }
 
