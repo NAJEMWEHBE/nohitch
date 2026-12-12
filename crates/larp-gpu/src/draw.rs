@@ -1883,6 +1883,25 @@ pub(crate) fn input_report(frames: f64) {
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// LARP_FRAME_TIMELINE: bytes / copies the heap pass asked whole-refreshed
+/// from unwatched upload copies, and the copies skipped by the one-a-frame gate.
+pub(crate) static HEAP_UNWATCHED_ASKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+fn record_heap_unwatched_skipped(timeline: bool) {
+    if timeline {
+        HEAP_UNWATCHED_ASKED[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn record_heap_unwatched_asked(timeline: bool, only_held: bool, bytes: u64, mark: impl FnOnce()) {
+    if timeline && !only_held {
+        HEAP_UNWATCHED_ASKED[0].fetch_add(bytes, Ordering::Relaxed);
+        HEAP_UNWATCHED_ASKED[1].fetch_add(1, Ordering::Relaxed);
+        mark();
+    }
+}
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -4144,6 +4163,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
+        let timeline = crate::frametime::enabled();
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -4152,11 +4172,17 @@ impl State {
                 // At most one whole refresh of it a frame.
                 const EVERY: u64 = 1;
                 match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
+                    Some(&last) if frame < last + EVERY => {
+                        record_heap_unwatched_skipped(timeline);
+                        continue;
+                    }
                     _ => {
                         whole.insert(key, frame);
                     }
                 }
+                record_heap_unwatched_asked(timeline, shadow.only_held(), to - from, || {
+                    shadow.mark_heap_asked(frame);
+                });
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
@@ -8256,5 +8282,47 @@ mod tests {
         // Clean bind with unchanged pre == post stores and hits on draw 2.
         assert!(cache.try_store(pre, pre, consumed));
         assert!(cache.matches(pre));
+    }
+
+    #[test]
+    fn heap_unwatched_asked_counters_and_disabled_noop() {
+        // When frametime is off: zero mutation and mark callback not invoked.
+        {
+            let _off = crate::frametime::force_enabled_for_test(false);
+            for c in &HEAP_UNWATCHED_ASKED {
+                c.store(0, Ordering::Relaxed);
+            }
+            let timeline = crate::frametime::enabled();
+            assert!(!timeline);
+            let mut marked = 0u64;
+            record_heap_unwatched_skipped(timeline);
+            record_heap_unwatched_asked(timeline, false, 4 << 20, || marked += 1);
+            let snap = HEAP_UNWATCHED_ASKED.each_ref().map(|c| c.load(Ordering::Relaxed));
+            assert_eq!(snap, [0, 0, 0], "counters must stay untouched when frametime is off");
+            assert_eq!(marked, 0, "mark_heap_asked must not run when frametime is off");
+        }
+
+        // When frametime is on: counts upload copies, skips only_held copies, counts 1/frame skips.
+        {
+            let _on = crate::frametime::force_enabled_for_test(true);
+            for c in &HEAP_UNWATCHED_ASKED {
+                c.store(0, Ordering::Relaxed);
+            }
+            let timeline = crate::frametime::enabled();
+            assert!(timeline);
+            let mut marked = 0u64;
+            // Owned (`only_held`) copy: ignored for upload-copy ask accounting.
+            record_heap_unwatched_asked(timeline, true, 8 << 20, || marked += 1);
+            // Two unwatched upload copies: accumulated and marked.
+            record_heap_unwatched_asked(timeline, false, 2 << 20, || marked += 1);
+            record_heap_unwatched_asked(timeline, false, 3 << 20, || marked += 1);
+            // Skipped by the 1/frame gate.
+            record_heap_unwatched_skipped(timeline);
+            record_heap_unwatched_skipped(timeline);
+
+            let snap = HEAP_UNWATCHED_ASKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            assert_eq!(snap, [5 << 20, 2, 2]);
+            assert_eq!(marked, 2);
+        }
     }
 }

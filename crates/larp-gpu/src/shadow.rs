@@ -98,6 +98,9 @@ pub(crate) struct Shadow {
     /// The frame a title buffer's copy was last asked for in (for the
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
+    /// Frame number when [`crate::draw::State::heap_buffers`] last asked to
+    /// whole-refresh this unwatched copy (`NO_HEAP_ASK` if never).
+    heap_asked: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
@@ -183,6 +186,96 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the title wrote, no snapshot, more changed runs than a submission
 /// takes for copies in the card's memory.
 pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// LARP_FRAME_TIMELINE: whole copies of unwatched memory: [bytes, nanos, count,
+/// bytes of copies the heap pass asked this or last frame, their nanos].
+pub(crate) static UNWATCHED_WHOLE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Sentinel for [`Shadow::heap_asked`] when the heap-buffer pass has never
+/// asked for a whole refresh of this copy.
+const NO_HEAP_ASK: u64 = u64::MAX;
+
+#[inline]
+fn is_heap_attributed(heap_asked: u64, current_frame: u64) -> bool {
+    heap_asked != NO_HEAP_ASK && heap_asked.saturating_add(1) >= current_frame
+}
+
+#[inline]
+fn record_unwatched_whole(bytes: u64, ns: u64, heap_asked: u64, current_frame: u64) {
+    UNWATCHED_WHOLE[0].fetch_add(bytes, Ordering::Relaxed);
+    UNWATCHED_WHOLE[1].fetch_add(ns, Ordering::Relaxed);
+    UNWATCHED_WHOLE[2].fetch_add(1, Ordering::Relaxed);
+    if is_heap_attributed(heap_asked, current_frame) {
+        UNWATCHED_WHOLE[3].fetch_add(bytes, Ordering::Relaxed);
+        UNWATCHED_WHOLE[4].fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn record_unwatched_whole_if_enabled(bytes: u64, ns: u64, heap_asked: u64, current_frame: u64) {
+    if crate::frametime::enabled() {
+        record_unwatched_whole(bytes, ns, heap_asked, current_frame);
+    }
+}
+
+/// Atomically transitions `watched` to [`NOT_WATCHED`], returning `true` only
+/// on the first transition (from unknown `0` or watched `1` to `NOT_WATCHED`).
+#[inline]
+fn transition_to_not_watched(watched: &AtomicU8) -> bool {
+    watched
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |prev| {
+            (prev != NOT_WATCHED).then_some(NOT_WATCHED)
+        })
+        .is_ok()
+}
+
+fn mem_type_label(mem_type: u32) -> &'static str {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE};
+    match mem_type {
+        MEM_IMAGE => "MEM_IMAGE",
+        MEM_PRIVATE => "MEM_PRIVATE",
+        MEM_MAPPED => "MEM_MAPPED",
+        _ => "UNKNOWN",
+    }
+}
+
+fn format_fixed_base_match(fixed_base: Option<Option<(usize, usize)>>) -> String {
+    match fixed_base {
+        Some(Some((base, size))) => format!("yes ({base:#x}+{size:#x})"),
+        Some(None) => "no".to_owned(),
+        None => "unknown".to_owned(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn log_unwatched_culprit(start: u64, len: u64) {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain zeroed Windows struct; `VirtualQuery` validates the
+    // address and returns 0 when unqueryable.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let queried = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) } != 0;
+    let fixed_base = crate::regions::fixed_base_reservation_at(start as usize);
+    let mib = len as f64 / 1_048_576.0;
+    let fixed_str = format_fixed_base_match(fixed_base);
+    if queried {
+        let alloc_base = info.AllocationBase as usize;
+        let mem_type = mem_type_label(info.Type);
+        let alloc_protect = info.AllocationProtect;
+        tracing::info!(
+            "frame timeline: unwatched copy start={start:#x} len={len:#x} ({mib:.2} MiB) \
+             alloc_base={alloc_base:#x} type={mem_type} ({:#x}) alloc_protect={alloc_protect:#x} \
+             xmem_fixed_base={fixed_str}",
+            info.Type,
+        );
+    } else {
+        tracing::info!(
+            "frame timeline: unwatched copy start={start:#x} len={len:#x} ({mib:.2} MiB) \
+             virtual_query=failed xmem_fixed_base={fixed_str}",
+        );
+    }
+}
 
 /// The host copies of big title buffers are in the card's own memory
 /// (since one run showed it holds: the BVH skinning list went from 50.5 to
@@ -1620,6 +1713,21 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Records that the heap-buffer pass asked for a whole refresh of this
+    /// unwatched copy on `frame`, so submit-time copy telemetry attributes it.
+    pub(crate) fn mark_heap_asked(&self, frame: u64) {
+        self.heap_asked.store(frame, Ordering::Relaxed);
+    }
+
+    /// Marks this copy as [`NOT_WATCHED`] and, on the first transition when
+    /// `LARP_FRAME_TIMELINE=1`, logs the culprit memory's VirtualQuery
+    /// metadata and whether `xmem` recorded a fixed-base reservation there.
+    fn mark_not_watched(&self) {
+        if transition_to_not_watched(&self.watched) && crate::frametime::enabled() {
+            log_unwatched_culprit(self.start, self.len);
+        }
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
@@ -1792,6 +1900,7 @@ impl Shadow {
             },
             card: None,
             seen: AtomicU64::new(u64::MAX),
+            heap_asked: AtomicU64::new(NO_HEAP_ASK),
             window: false,
             mapped: false,
             owned: false,
@@ -2746,7 +2855,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
-                self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+                self.mark_not_watched();
             }
             // Not watched (or nothing asked): copied whole.
             bytes += group.iter().map(|&(a, b)| self.update_free(a, b)).sum::<usize>();
@@ -2832,7 +2941,7 @@ impl Shadow {
                 }
                 return copied;
             }
-            self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+            self.mark_not_watched();
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
@@ -2842,7 +2951,19 @@ impl Shadow {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::regions::why(from, to, crate::regions::Why::Unwatched);
-        self.copy(from, to);
+        if crate::frametime::enabled() {
+            let t = std::time::Instant::now();
+            self.copy(from, to);
+            let ns = t.elapsed().as_nanos() as u64;
+            record_unwatched_whole(
+                (to - from) as u64,
+                ns,
+                self.heap_asked.load(Ordering::Relaxed),
+                crate::frame::current(),
+            );
+        } else {
+            self.copy(from, to);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -4738,5 +4859,63 @@ mod tests {
 
         assert_eq!(begin_gpu_write(&epoch, false, false, false), GpuWriteKind::Mirrored);
         assert_eq!(epoch.get(), 4, "mirrored shadow write must bump gpu_write_epoch");
+    }
+
+    #[test]
+    fn unwatched_whole_counters_accumulate_and_attribute_heap_pass() {
+        let _on = crate::frametime::force_enabled_for_test(true);
+        for c in &UNWATCHED_WHOLE {
+            c.store(0, Ordering::Relaxed);
+        }
+
+        // 1) Copy asked by heap pass in the current frame (`heap_asked == current_frame`).
+        record_unwatched_whole_if_enabled(1 << 20, 500_000, 10, 10);
+        // 2) Copy asked by heap pass in the previous frame (`heap_asked + 1 == current_frame`).
+        record_unwatched_whole_if_enabled(2 << 20, 1_500_000, 9, 10);
+        // 3) Stale heap ask (`heap_asked + 1 < current_frame`): total only, not heap-attributed.
+        record_unwatched_whole_if_enabled(4 << 20, 2_000_000, 8, 10);
+        // 4) Unrelated copy never asked by heap pass (`NO_HEAP_ASK`), even on frame 0 and frame 1.
+        record_unwatched_whole_if_enabled(512 << 10, 250_000, NO_HEAP_ASK, 0);
+        record_unwatched_whole_if_enabled(512 << 10, 250_000, NO_HEAP_ASK, 1);
+
+        let snap = UNWATCHED_WHOLE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        assert_eq!(snap[0], (1 << 20) + (2 << 20) + (4 << 20) + (1 << 20), "total unwatched bytes");
+        assert_eq!(snap[1], 500_000 + 1_500_000 + 2_000_000 + 500_000, "total unwatched nanos");
+        assert_eq!(snap[2], 5, "total unwatched copy count");
+        assert_eq!(snap[3], (1 << 20) + (2 << 20), "heap-pass attributed bytes");
+        assert_eq!(snap[4], 500_000 + 1_500_000, "heap-pass attributed nanos");
+    }
+
+    #[test]
+    fn unwatched_whole_disabled_does_not_mutate_counters() {
+        let _off = crate::frametime::force_enabled_for_test(false);
+        for c in &UNWATCHED_WHOLE {
+            c.store(0, Ordering::Relaxed);
+        }
+
+        record_unwatched_whole_if_enabled(4 << 20, 1_000_000, 10, 10);
+        record_unwatched_whole_if_enabled(2 << 20, 500_000, NO_HEAP_ASK, 10);
+
+        let snap = UNWATCHED_WHOLE.each_ref().map(|c| c.load(Ordering::Relaxed));
+        assert_eq!(snap, [0, 0, 0, 0, 0], "counters must stay untouched when frametime is off");
+    }
+
+    #[test]
+    fn not_watched_transition_fires_once_per_copy() {
+        // Unknown (0) -> NOT_WATCHED (2) fires once, then never again.
+        let unknown = AtomicU8::new(0);
+        assert!(transition_to_not_watched(&unknown));
+        assert_eq!(unknown.load(Ordering::Relaxed), NOT_WATCHED);
+        assert!(!transition_to_not_watched(&unknown));
+
+        // Watched (1) -> NOT_WATCHED (2) fires once, then never again.
+        let watched = AtomicU8::new(1);
+        assert!(transition_to_not_watched(&watched));
+        assert_eq!(watched.load(Ordering::Relaxed), NOT_WATCHED);
+        assert!(!transition_to_not_watched(&watched));
+
+        // Already NOT_WATCHED (2) never fires.
+        let already = AtomicU8::new(NOT_WATCHED);
+        assert!(!transition_to_not_watched(&already));
     }
 }
