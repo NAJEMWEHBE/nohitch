@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, UserData, Wave64Form};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -359,6 +359,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    let wave64_flags = u32::from(s.wave64_form.as_u8()) | (u32::from(s.wave64_rule_fell_through) << 8);
+    word(&mut out, wave64_flags);
     out
 }
 
@@ -444,6 +446,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let wave64_flags = r.word()?;
+    if wave64_flags & !0x1FF != 0 {
+        return None;
+    }
+    let wave64_form = Wave64Form::from_u8((wave64_flags & 0xFF) as u8)?;
+    let wave64_rule_fell_through = (wave64_flags >> 8) & 1 != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -459,6 +467,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        wave64_form,
+        wave64_rule_fell_through,
     })
 }
 
@@ -488,6 +498,8 @@ pub(crate) mod tests {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            wave64_form: Wave64Form::NotApplicable,
+            wave64_rule_fell_through: false,
         }
     }
 
@@ -551,6 +563,43 @@ pub(crate) mod tests {
     #[test]
     fn the_encoding_round_trips() {
         assert_eq!(decode(&encode(&shader())), Some(shader()));
+    }
+
+    #[test]
+    fn wave64_form_and_rule_fallthrough_round_trip() {
+        let mut s = shader();
+        s.wave64_form = Wave64Form::LocalWavesAnyApprox;
+        s.wave64_rule_fell_through = true;
+        assert_eq!(decode(&encode(&s)), Some(s));
+    }
+
+    #[test]
+    fn decode_rejects_truncated_invalid_form_and_reserved_wave64_flags() {
+        let encoded = encode(&shader());
+        assert!(encoded.len() >= 4);
+
+        // (a) Pre-PR entry layout (4 bytes shorter, missing wave64_flags trailing word).
+        assert_eq!(decode(&encoded[..encoded.len() - 4]), None);
+
+        // (b) Out-of-range wave64 form byte (>= Wave64Form::COUNT).
+        for bad_form in [Wave64Form::COUNT as u8, 255u8] {
+            let mut bytes = encoded.clone();
+            let tail = bytes.len() - 4;
+            bytes[tail..].copy_from_slice(&u32::from(bad_form).to_le_bytes());
+            assert_eq!(decode(&bytes), None, "form byte {bad_form} must be rejected");
+        }
+
+        // (c) Nonzero reserved bits (bits 9..31) in wave64_flags.
+        for bad_flags in [1u32 << 9, 1u32 << 31, (1u32 << 9) | 0x100 | 1] {
+            let mut bytes = encoded.clone();
+            let tail = bytes.len() - 4;
+            bytes[tail..].copy_from_slice(&bad_flags.to_le_bytes());
+            assert_eq!(
+                decode(&bytes),
+                None,
+                "reserved wave64_flags {bad_flags:#x} must be rejected"
+            );
+        }
     }
 
     #[test]
