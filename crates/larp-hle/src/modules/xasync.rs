@@ -515,6 +515,42 @@ struct Call {
     identity: usize,
     done: Mutex<bool>,
     finished: Condvar,
+    /// When it began (a load that lasts too long says the oldest).
+    begun: std::time::Instant,
+}
+
+/// What a load that lasts too long says of async calls
+/// (`larp_gpu::loading`): those begun and not complete, and those
+/// complete whose result the title has not taken. Never waits: a lock held
+/// is said as such (a call whose own lock is held counts as not complete).
+pub(crate) fn waiting_lines() -> Vec<String> {
+    let calls: Vec<Arc<Call>> = match CALLS.try_lock() {
+        Ok(calls) => calls.values().cloned().collect(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().values().cloned().collect(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return vec!["async calls: their lock is held by another thread; not looked at (that would wait)".to_owned()];
+        }
+    };
+    let done = |c: &Call| match c.done.try_lock() {
+        Ok(d) => *d,
+        Err(std::sync::TryLockError::Poisoned(e)) => *e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => false,
+    };
+    vec![calls_line(calls.iter().map(|c| (done(c), c.begun.elapsed())))]
+}
+
+fn calls_line(calls: impl Iterator<Item = (bool, Duration)>) -> String {
+    let (mut pending, mut done, mut oldest) = (0, 0, Duration::ZERO);
+    for (finished, age) in calls {
+        if finished {
+            done += 1;
+        } else {
+            pending += 1;
+            oldest = oldest.max(age);
+        }
+    }
+    let oldest = if pending > 0 { format!(" (oldest {:.1} s)", oldest.as_secs_f64()) } else { String::new() };
+    format!("async calls: {pending} begun and not complete{oldest}; {done} complete, their results not yet taken")
 }
 
 impl Call {
@@ -585,6 +621,7 @@ pub fn XAsyncBegin(
         identity: identity as usize,
         done: Mutex::new(false),
         finished: Condvar::new(),
+        begun: std::time::Instant::now(),
     });
     lock(&CALLS).insert(block as usize, call.clone());
     // A failed begin fails the call, so the completion routine still runs.
@@ -1064,6 +1101,26 @@ static VTABLE: Methods<31> = Methods([
     m_check_thread as *const (),       // 0xe8
     missing::<30> as *const (),        // 0xf0
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A load that lasts too long counts the calls not complete, with the
+    /// oldest's age, apart from those complete and waiting to be taken.
+    #[test]
+    fn calls_not_complete_are_counted_with_the_oldest_age() {
+        let calls = [(false, Duration::from_secs(5)), (true, Duration::from_secs(900)), (false, Duration::from_millis(1500))];
+        assert_eq!(
+            calls_line(calls.into_iter()),
+            "async calls: 2 begun and not complete (oldest 5.0 s); 1 complete, their results not yet taken"
+        );
+        assert_eq!(
+            calls_line(std::iter::empty()),
+            "async calls: 0 begun and not complete; 0 complete, their results not yet taken"
+        );
+    }
+}
 
 #[cfg(test)]
 mod delay_tests {
