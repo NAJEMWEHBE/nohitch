@@ -91,6 +91,8 @@ pub(crate) struct Lowered {
     pub(super) mask_dword_reads: Vec<Value>,
     #[cfg(test)]
     pub(super) mask_learning_retries: usize,
+    #[cfg(test)]
+    pub(super) code_table_sources: super::bitcode::CodeTableSources,
 }
 
 #[cfg(test)]
@@ -4800,6 +4802,8 @@ impl<'a> Lower<'a> {
         };
         #[cfg(test)]
         let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
+        #[cfg(test)]
+        let code_table_sources = self.s.m.code_table_sources();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4834,6 +4838,8 @@ impl<'a> Lower<'a> {
             mask_dword_reads: self.mask_dword_reads,
             #[cfg(test)]
             mask_learning_retries: 0,
+            #[cfg(test)]
+            code_table_sources,
         })
     }
 
@@ -9821,6 +9827,9 @@ impl<'a> Lower<'a> {
     fn code_smem(&mut self, inst: &Inst, a: Address) -> Result<(), Why> {
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
+            base,
+            offset,
+            soffset,
             ..
         } = inst.fields
         else {
@@ -9835,22 +9844,81 @@ impl<'a> Lower<'a> {
             _ => return Err("a scalar load from the code"),
         };
         let c = self.cur;
-        let mut addr = self.s.m.i32(a.offset);
-        if let Some(value) = a.dynamic {
-            let mut d = self.i32_of(value)?;
-            // A term held per lane reached the address through
-            // `v_readfirstlane_b32`: the first lane's.
-            let per_lane = self.def_block.get(&value).is_some_and(|&b| {
-                let writes = |i: &Inst| i.writes.iter().any(|w| w.1 == value && matches!(w.0, Reg::V(_)));
-                self.x.p.blocks[b].insts.iter().any(writes)
-            });
-            if per_lane {
+        let addr = if a.dynamic.is_none() {
+            self.s.m.i32(a.offset)
+        } else {
+            // Evaluate the SMEM instruction's actual scalar address operands rather than
+            // `a.dynamic`, which `resource::track` unwraps through `v_readfirstlane_b32`
+            // (bypassing any LDS halves exchange or EXEC-guarded first-lane read already lowered
+            // for that instruction).
+            let Operand::Scalar { code: base_code, .. } = base else {
+                return Err("a scalar load without a scalar base");
+            };
+            let base_val = inst
+                .read(Reg::S(base_code))
+                .ok_or("a scalar load without a base")?;
+            let soff_val = match soffset {
+                Operand::Scalar { code: sc, .. } if sc != NULL => {
+                    Some((sc, inst.read(Reg::S(sc)).ok_or("a scalar load without an offset")?))
+                }
+                _ => None,
+            };
+            // Lower operands before uniformity rejection so an uncollected tracked lane mask in
+            // `soffset` still triggers `LEARNED_MASK` retry via `mask_dword`.
+            let mut addr = self.i32_of(base_val)?;
+            if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+                let so = self.operand(inst, &soffset)?;
+                addr = self.s.m.bin(c, Bin::Add, addr, so);
+            }
+            if offset != 0 {
+                let off = self.s.m.i32(offset as u32);
+                addr = self.s.m.bin(c, Bin::Add, addr, off);
+            }
+            let val_wave_uniform = |u: &super::uniform::Uniformity, reg_code: u8, v: Value| {
+                let is_exec = reg_code == EXEC || reg_code == EXEC + 1;
+                let is_mask = is_exec
+                    || self.x.st.masks.contains_key(&v)
+                    || self.x.st.highs.contains_key(&v);
+                if is_mask {
+                    let lo = self.x.st.highs.get(&v).copied().unwrap_or(v);
+                    !self.plan.local && self.plan.is_wave_wide(super::uniform::SiteKey::Ballot(lo))
+                } else {
+                    u.use_class(v, self.cur_ir) <= super::uniform::Class::WaveUniform
+                }
+            };
+            let soff_special =
+                matches!(soffset, Operand::Const(k) if crate::resource::inline(k).is_none());
+            let wave_uniform = if soff_special {
+                Some(false)
+            } else {
+                self.uniformity.as_ref().map(|u| {
+                    val_wave_uniform(u, base_code, base_val)
+                        && soff_val.is_none_or(|(sc, sv)| val_wave_uniform(u, sc, sv))
+                })
+            };
+            let split_cs = matches!(self.x.native.io, StageIo::Cs(_)) && self.plan.split_wave();
+            if split_cs {
+                match wave_uniform {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err("a non-uniform constant-table load on a split wave");
+                    }
+                    None => {
+                        return Err(
+                            "a dynamic constant-table load where uniformity cannot be proven",
+                        );
+                    }
+                }
+            } else if wave_uniform != Some(true) {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
-                d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
+                let first = self
+                    .s
+                    .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[addr]);
+                addr = self.helper_reads_own(addr, first);
             }
-            addr = self.s.m.bin(c, Bin::Add, addr, d);
-        }
+            addr
+        };
         for k in 0..count {
             let off = self.s.m.i32(4 * k);
             let at = self.s.m.bin(c, Bin::Add, addr, off);
@@ -23379,6 +23447,1072 @@ mod wave64_barrier_gating_tests {
                 run.result.as_ref().map(|l| l.mask_learning_retries)
             );
             assert_eq!(run.learned.len(), MAX_PLAN_ITERS + 1);
+        });
+    }
+
+    // ---- code_smem dynamic-address uniformity & split-wave tests ----
+
+    fn push_s_lshl_b32(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
+        let w0 = (0x2_u32 << 30)
+            | (0x01e_u32 << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(src1) << 8)
+            | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_addc_u32(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
+        let w0 = (0x2_u32 << 30)
+            | (0x004_u32 << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(src1) << 8)
+            | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_ff1_i32_b64(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x014 << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_load_dword_soff(code: &mut Vec<u8>, sdst: u8, sbase: u8, soffset: u8, offset: u32) -> usize {
+        let pos = code.len();
+        let w0 = (0x3D_u32 << 26) | (u32::from(sdst) << 6) | u32::from(sbase >> 1);
+        let w1 = (u32::from(soffset) << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+        pos
+    }
+
+    fn patch_smem_offset(code: &mut [u8], pos: usize, offset: u32) {
+        let w1 = u32::from_le_bytes(code[pos + 4..pos + 8].try_into().unwrap());
+        let patched = (w1 & !0x001F_FFFF) | (offset & 0x001F_FFFF);
+        code[pos + 4..pos + 8].copy_from_slice(&patched.to_le_bytes());
+    }
+
+    /// Build a compute shader with a 16-dword constant table appended after `s_endpgm`.
+    /// The closure returns `(getpc_next_byte, smem_inst_pos)` so the helper patches the SMEM
+    /// immediate offset to point exactly at the appended table.
+    fn build_cs_code_table(
+        wave64: bool,
+        threads: [u32; 3],
+        lds_granules: u32,
+        extra_root_consts: bool,
+        body: impl FnOnce(&mut Vec<u8>) -> Option<(usize, usize)>,
+    ) -> NativeProgram {
+        let mut code = Vec::new();
+        push_s_mov_lit(&mut code, 1, 0);
+        push_s_load_dwordx8(&mut code, 12, 0, 0);
+        let patch = body(&mut code);
+        push_s_endpgm(&mut code);
+        let table_start = code.len();
+        for k in 0u32..16 {
+            code.extend_from_slice(&(0x1111_0000 + k).to_le_bytes());
+        }
+        if let Some((getpc_next, smem_pos)) = patch {
+            let rel = (table_start - getpc_next) as u32;
+            patch_smem_offset(&mut code, smem_pos, rel);
+        }
+        let mut layout = vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+        let user_sgprs = if extra_root_consts {
+            layout.push(RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 2,
+                user_data: 2,
+                slot: 0,
+            });
+            4u32
+        } else {
+            2u32
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 32,
+            layout,
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (user_sgprs << 1) | (1 << 11) | (lds_granules << 15),
+                threads,
+            }),
+            code,
+        }
+    }
+
+    /// Emit `s_getpc_b64 s[20:21]; s_add_u32 s20, s20, dyn_sgpr; s_addc_u32 s21, s21, 0;
+    /// s_load_dword s22, s[20:21], <table_off>; v_mov_b32 v10, s22; image_store_2d v10, v0, s[12:19]`.
+    fn emit_code_table_load_add(code: &mut Vec<u8>, dyn_sgpr: u8) -> (usize, usize) {
+        let getpc_next = code.len() + 4;
+        push_s_getpc_b64(code, 20);
+        push_s_add_u32(code, 20, 20, dyn_sgpr);
+        push_s_addc_u32(code, 21, 21, 128); // + 0 with carry
+        let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+        push_v_mov_src(code, 10, 22);
+        push_image_store_2d(code, 10, 0, 12);
+        (getpc_next, smem_pos)
+    }
+
+    fn assert_has_dynamic_code_smem(run: &LoweredRun, label: &str) {
+        let found = run
+            .res
+            .scalar
+            .iter()
+            .any(|(_, a)| a.param == CODE && a.dynamic.is_some());
+        assert!(
+            found,
+            "{label}: expected resource tracker to find CODE address with dynamic term; scalar={:?}",
+            run.res.scalar
+        );
+    }
+
+    #[test]
+    fn probe_code_smem_r2_1_readfirstlane_convergent_and_unwrapped_vgprs() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) wave64 [64,1,1] lds=0 host32: v_readfirstlane_b32(v0) + s_lshl_b32(..., 2)
+            // Convergent once_barrier block: ExchangePlan exchanges v_readfirstlane_b32 via LDS.
+            let native_a = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_readfirstlane_b32(code, 4, 0);
+                push_s_lshl_b32(code, 5, 4, 130); // s5 = s4 << 2
+                Some(emit_code_table_load_add(code, 5))
+            });
+            let run_a = lower_once(&native_a);
+            assert_has_dynamic_code_smem(&run_a, "r2_1a");
+            let l_a = run_a
+                .result
+                .expect("r2_1a: convergent v_readfirstlane + s_lshl must lower cleanly via HalvesExchange");
+            assert_eq!(l_a.wave_size, Some(32));
+            let rfl_b = block_of_inst(&run_a.p, "v_readfirstlane_b32");
+            let rfl_i = run_a.p.blocks[rfl_b]
+                .insts
+                .iter()
+                .position(|i| i.name() == "v_readfirstlane_b32")
+                .unwrap();
+            assert_eq!(
+                l_a.plan.mode(SiteKey::ReadFirstLane(rfl_b, rfl_i)),
+                SiteMode::HalvesExchange
+            );
+            assert!(l_a.emitted_sites.contains(&SiteKey::ReadFirstLane(rfl_b, rfl_i)));
+            assert!(l_a.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_a.code_table_sources.from_lds && !l_a.code_table_sources.direct_wave_read_first && !l_a.code_table_sources.direct_thread_id,
+                "r2_1a: code_table index must come through LDS exchange, not raw waveReadLaneFirst/threadId: {:?}",
+                l_a.code_table_sources
+            );
+            validate_dxil(&l_a.dxil);
+
+            // (b) wave64 [64,1,1] lds=0 host32: v_readfirstlane_b32(v0) DIRECTLY into s_add_u32
+            // (resource.rs unwraps v_readfirstlane_b32 -> a.dynamic = Some(v0), an INPUT VGPR!).
+            let native_b = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_readfirstlane_b32(code, 4, 0);
+                Some(emit_code_table_load_add(code, 4))
+            });
+            let run_b = lower_once(&native_b);
+            assert_has_dynamic_code_smem(&run_b, "r2_1b");
+            let l_b = run_b
+                .result
+                .expect("r2_1b: convergent unwrapped input-VGPR must lower cleanly via HalvesExchange");
+            let rfl_b_blk = block_of_inst(&run_b.p, "v_readfirstlane_b32");
+            let rfl_b_idx = run_b.p.blocks[rfl_b_blk]
+                .insts
+                .iter()
+                .position(|i| i.name() == "v_readfirstlane_b32")
+                .unwrap();
+            assert!(l_b.emitted_sites.contains(&SiteKey::ReadFirstLane(rfl_b_blk, rfl_b_idx)));
+            assert!(l_b.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_b.code_table_sources.from_lds
+                    && !l_b.code_table_sources.direct_wave_read_first
+                    && !l_b.code_table_sources.direct_thread_id,
+                "r2_1b: unwrapped input-VGPR code_smem on split wave must NOT bypass LDS exchange! sources={:?}",
+                l_b.code_table_sources
+            );
+            validate_dxil(&l_b.dxil);
+
+            // (c) wave64 [64,1,1] lds=0 host32: inst-defined VGPR v1 = v_add_nc_u32(4, v0) ->
+            // v_readfirstlane_b32(s4, v1) DIRECTLY into s_add_u32 (unwrapped inst-VGPR).
+            let native_c = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_add_nc_u32(code, 1, 132, 0); // v1 = 4 + v0
+                push_v_readfirstlane_b32(code, 4, 1);
+                Some(emit_code_table_load_add(code, 4))
+            });
+            let run_c = lower_once(&native_c);
+            assert_has_dynamic_code_smem(&run_c, "r2_1c");
+            let l_c = run_c
+                .result
+                .expect("r2_1c: convergent unwrapped inst-VGPR must lower cleanly via HalvesExchange");
+            assert!(l_c.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_c.code_table_sources.from_lds
+                    && !l_c.code_table_sources.direct_wave_read_first
+                    && !l_c.code_table_sources.direct_thread_id,
+                "r2_1c: unwrapped inst-VGPR code_smem on split wave must NOT emit raw waveReadLaneFirst! sources={:?}",
+                l_c.code_table_sources
+            );
+            validate_dxil(&l_c.dxil);
+
+            // (d) wave64 [64,1,1] lds=0 host32: VGPR phi v1 after divergent if ->
+            // v_readfirstlane_b32(s4, v1) DIRECTLY into s_add_u32 (unwrapped VGPR phi).
+            let native_d = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 2, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_v_mov_src(code, 1, 128); // v1 = 0
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_v_mov_src(code, 1, 132); // v1 = 4
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_readfirstlane_b32(code, 4, 1);
+                Some(emit_code_table_load_add(code, 4))
+            });
+            let run_d = lower_once(&native_d);
+            assert_has_dynamic_code_smem(&run_d, "r2_1d");
+            let l_d = run_d
+                .result
+                .expect("r2_1d: convergent unwrapped VGPR-phi must lower cleanly via HalvesExchange");
+            assert!(l_d.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_d.code_table_sources.from_lds
+                    && !l_d.code_table_sources.direct_wave_read_first
+                    && !l_d.code_table_sources.direct_thread_id,
+                "r2_1d: unwrapped VGPR-phi code_smem on split wave must NOT bypass LDS exchange! sources={:?}",
+                l_d.code_table_sources
+            );
+            validate_dxil(&l_d.dxil);
+
+            // (e) wave64 [128,1,1] lds=1 host32: unwrapped v_readfirstlane_b32(v0).
+            let native_e = build_cs_code_table(true, [128, 1, 1], 1, false, |code| {
+                push_v_readfirstlane_b32(code, 4, 0);
+                Some(emit_code_table_load_add(code, 4))
+            });
+            let run_e = lower_once(&native_e);
+            assert_has_dynamic_code_smem(&run_e, "r2_1e");
+            let l_e = run_e
+                .result
+                .expect("r2_1e: [128,1,1] lds=1 unwrapped VGPR must lower cleanly via HalvesExchange");
+            assert!(l_e.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_e.code_table_sources.from_lds
+                    && !l_e.code_table_sources.direct_wave_read_first
+                    && !l_e.code_table_sources.direct_thread_id,
+                "r2_1e: [128,1,1] lds=1 unwrapped VGPR code_smem must NOT bypass LDS exchange! sources={:?}",
+                l_e.code_table_sources
+            );
+            validate_dxil(&l_e.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_2_divergent_readfirstlane_s_lshl_must_refuse() {
+        with_host_max_wave(32, || {
+            let native = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccz skip
+                push_v_readfirstlane_b32(code, 4, 0);
+                push_s_lshl_b32(code, 5, 4, 130);
+                let patch = emit_code_table_load_add(code, 5);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+                Some(patch)
+            });
+
+            // Normal mode: divergent v_readfirstlane_b32 refuses.
+            let run_norm = lower_once(&native);
+            assert_has_dynamic_code_smem(&run_norm, "r2_2 normal");
+            assert!(
+                run_norm.result.is_err(),
+                "r2_2 normal: divergent readfirstlane + s_lshl must refuse"
+            );
+
+            // with_local_waves (exact): refuses.
+            let run_local = with_local_waves(|| lower_once(&native));
+            assert!(
+                run_local.result.is_err(),
+                "r2_2 local: divergent readfirstlane + s_lshl under with_local_waves must refuse"
+            );
+
+            // with_local_waves_any: v_readfirstlane_b32 lowers per-half, so code_smem MUST refuse!
+            let run_any = with_local_waves_any(|| lower_once(&native));
+            assert!(
+                run_any.result.is_err(),
+                "r2_2 local_any: divergent readfirstlane + s_lshl under with_local_waves_any must refuse; got Ok(wave_size={:?}, sources={:?})",
+                run_any.result.as_ref().ok().map(|l| l.wave_size),
+                run_any.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_3_divergent_sgpr_phi_must_refuse() {
+        with_host_max_wave(32, || {
+            for (threads, lds) in [([64, 1, 1], 0u32), ([128, 1, 1], 1u32)] {
+                let native = build_cs_code_table(true, threads, lds, false, |code| {
+                    // Divergent SGPR phi s6: 0 vs 4 depending on v0 & 1.
+                    push_v_and_b32(code, 1, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 1);
+                    let to_arm2 = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_s_mov_src(code, 6, 128); // s6 = 0
+                    let to_join = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    let arm2 = code.len();
+                    patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                    push_s_mov_src(code, 6, 132); // s6 = 4
+                    let join = code.len();
+                    patch_s_cbranch(code, to_join, 0x002, join);
+                    Some(emit_code_table_load_add(code, 6))
+                });
+                let run = lower_once(&native);
+                assert_has_dynamic_code_smem(&run, "r2_3");
+                assert!(
+                    run.result.is_err(),
+                    "r2_3 ({threads:?}, lds={lds}): post-if divergent SGPR phi s6 in code_smem must refuse on split wave; got Ok(wave_size={:?}, sources={:?})",
+                    run.result.as_ref().ok().map(|l| l.wave_size),
+                    run.result.as_ref().ok().map(|l| l.code_table_sources),
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_4_scc_cselect_from_non_uniform_must_refuse() {
+        with_host_max_wave(32, || {
+            // (a) s_cselect_b32 from s_cmp_eq_u32(v_readfirstlane_b32(v0), 0) under with_local_waves_any
+            // (half-wave readfirstlane -> PerLane scc -> PerLane cselect).
+            let native_a = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_readfirstlane_b32(code, 4, 0);
+                push_s_cmp_eq_u32(code, 4, 128);
+                push_s_cselect_b32(code, 5, 132, 128); // s5 = scc ? 4 : 0
+                Some(emit_code_table_load_add(code, 5))
+            });
+            let run_any = with_local_waves_any(|| lower_once(&native_a));
+            assert_has_dynamic_code_smem(&run_any, "r2_4a local_any");
+            assert!(
+                run_any.result.is_err(),
+                "r2_4a local_any: s_cselect from half-wave readfirstlane must refuse; got Ok(wave_size={:?}, sources={:?})",
+                run_any.result.as_ref().ok().map(|l| l.wave_size),
+                run_any.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+
+            // Normal mode on native_a: v_readfirstlane_b32 exchanges via HalvesExchange, so s5 IS WaveUniform!
+            let run_norm = lower_once(&native_a);
+            let l_norm = run_norm
+                .result
+                .expect("r2_4a normal: exchanged readfirstlane -> s_cselect is WaveUniform and must lower Ok");
+            assert!(l_norm.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_norm.code_table_sources.from_lds && !l_norm.code_table_sources.direct_wave_read_first,
+                "r2_4a normal: s_cselect must come through LDS exchange: {:?}",
+                l_norm.code_table_sources
+            );
+            validate_dxil(&l_norm.dxil);
+
+            // (b) s_cselect_b32 from s_cmp_eq_u32(divergent SGPR phi s6, 0) in normal mode -> must refuse!
+            let native_b = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 129);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_s_cmp_eq_u32(code, 6, 128);
+                push_s_cselect_b32(code, 5, 132, 128);
+                Some(emit_code_table_load_add(code, 5))
+            });
+            let run_b = lower_once(&native_b);
+            assert_has_dynamic_code_smem(&run_b, "r2_4b");
+            assert!(
+                run_b.result.is_err(),
+                "r2_4b: s_cselect from divergent SGPR phi must refuse; got Ok(wave_size={:?}, sources={:?})",
+                run_b.result.as_ref().ok().map(|l| l.wave_size),
+                run_b.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_5_bcnt1_and_ff1_under_local_waves_must_refuse() {
+        with_host_max_wave(32, || {
+            // (a) s_bcnt1_i32_b64 under with_local_waves
+            let native_bcnt = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 4, crate::ir::EXEC, 106);
+                push_s_bcnt1_i32_b64(code, 6, 4);
+                push_s_lshl_b32(code, 7, 6, 130);
+                Some(emit_code_table_load_add(code, 7))
+            });
+            let run_bcnt_local = with_local_waves(|| lower_once(&native_bcnt));
+            assert_has_dynamic_code_smem(&run_bcnt_local, "r2_5 bcnt1 local");
+            assert!(
+                run_bcnt_local.result.is_err(),
+                "r2_5 bcnt1 under with_local_waves must refuse; got Ok(wave_size={:?}, sources={:?}, barriers={}, ballots={})",
+                run_bcnt_local.result.as_ref().ok().map(|l| l.wave_size),
+                run_bcnt_local.result.as_ref().ok().map(|l| l.code_table_sources),
+                run_bcnt_local.result.as_ref().ok().map(|l| l.calls_to("dx.op.barrier").len()).unwrap_or(0),
+                run_bcnt_local.result.as_ref().ok().map(|l| l.calls_to("dx.op.waveActiveBallot").len()).unwrap_or(0),
+            );
+
+            // Normal mode on native_bcnt: Ballot exchanges via HalvesExchange -> WaveUniform -> Ok!
+            let run_bcnt_norm = lower_once(&native_bcnt);
+            let l_bcnt = run_bcnt_norm
+                .result
+                .expect("r2_5 bcnt1 normal: exchanged Ballot is WaveUniform and must lower Ok");
+            assert!(l_bcnt.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_bcnt.code_table_sources.from_lds && !l_bcnt.code_table_sources.direct_ballot,
+                "r2_5 bcnt1 normal must use LDS exchange: {:?}",
+                l_bcnt.code_table_sources
+            );
+            validate_dxil(&l_bcnt.dxil);
+
+            // (b) s_ff1_i32_b64 under with_local_waves
+            let native_ff1 = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 4, crate::ir::EXEC, 106);
+                push_s_ff1_i32_b64(code, 6, 4);
+                push_s_lshl_b32(code, 7, 6, 130);
+                Some(emit_code_table_load_add(code, 7))
+            });
+            let run_ff1_local = with_local_waves(|| lower_once(&native_ff1));
+            assert_has_dynamic_code_smem(&run_ff1_local, "r2_5 ff1 local");
+            assert!(
+                run_ff1_local.result.is_err(),
+                "r2_5 ff1 under with_local_waves must refuse; got Ok(wave_size={:?}, sources={:?}, barriers={}, ballots={})",
+                run_ff1_local.result.as_ref().ok().map(|l| l.wave_size),
+                run_ff1_local.result.as_ref().ok().map(|l| l.code_table_sources),
+                run_ff1_local.result.as_ref().ok().map(|l| l.calls_to("dx.op.barrier").len()).unwrap_or(0),
+                run_ff1_local.result.as_ref().ok().map(|l| l.calls_to("dx.op.waveActiveBallot").len()).unwrap_or(0),
+            );
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_6_readlane_under_local_waves_any_must_refuse() {
+        with_host_max_wave(32, || {
+            let native = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_readlane_b32(code, 4, 0, 128); // lane 0 of v0
+                push_s_lshl_b32(code, 5, 4, 130);
+                Some(emit_code_table_load_add(code, 5))
+            });
+            let run_any = with_local_waves_any(|| lower_once(&native));
+            assert_has_dynamic_code_smem(&run_any, "r2_6 local_any");
+            assert!(
+                run_any.result.is_err(),
+                "r2_6: v_readlane under with_local_waves_any must refuse; got Ok(wave_size={:?}, sources={:?}, readlane={})",
+                run_any.result.as_ref().ok().map(|l| l.wave_size),
+                run_any.result.as_ref().ok().map(|l| l.code_table_sources),
+                run_any.result.as_ref().ok().map(|l| l.calls_to("dx.op.waveReadLaneAt.i32").len()).unwrap_or(0),
+            );
+
+            // Normal mode: ReadLane exchanges via HalvesExchange -> WaveUniform -> Ok!
+            let run_norm = lower_once(&native);
+            let l_norm = run_norm
+                .result
+                .expect("r2_6 normal: exchanged v_readlane is WaveUniform and must lower Ok");
+            assert!(l_norm.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_norm.code_table_sources.from_lds && !l_norm.code_table_sources.direct_read_lane,
+                "r2_6 normal must use LDS exchange: {:?}",
+                l_norm.code_table_sources
+            );
+            validate_dxil(&l_norm.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_7_vgpr_from_divergent_sgpr_phi() {
+        with_host_max_wave(32, || {
+            // Divergent SGPR phi s6 -> v_mov_b32 v1, s6 -> v_readfirstlane_b32 s7, v1 -> s_lshl -> code_smem
+            let native_lshl = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 2, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 129);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_mov_src(code, 1, 6);
+                push_v_readfirstlane_b32(code, 7, 1);
+                push_s_lshl_b32(code, 8, 7, 130);
+                Some(emit_code_table_load_add(code, 8))
+            });
+            // Normal convergent mode: Uniformity marks s6 PerLane -> v1 PerLane -> v_readfirstlane exchanges!
+            let run_norm = lower_once(&native_lshl);
+            assert_has_dynamic_code_smem(&run_norm, "r2_7 lshl normal");
+            let l_norm = run_norm
+                .result
+                .expect("r2_7 normal: v1 from divergent SGPR phi must exchange via HalvesExchange");
+            assert!(
+                l_norm.calls_to("dx.op.barrier").len() >= 2
+                    && l_norm.code_table_sources.from_lds
+                    && !l_norm.code_table_sources.direct_wave_read_first
+                    && !l_norm.code_table_sources.direct_thread_id,
+                "r2_7 normal: v1 must NOT skip LDS exchange! barriers={}, sources={:?}",
+                l_norm.calls_to("dx.op.barrier").len(),
+                l_norm.code_table_sources
+            );
+            validate_dxil(&l_norm.dxil);
+
+            // Under with_local_waves_any: no exchange -> MUST refuse!
+            let run_any = with_local_waves_any(|| lower_once(&native_lshl));
+            assert!(
+                run_any.result.is_err(),
+                "r2_7 local_any: v1 from divergent SGPR phi must refuse without exchange; got Ok({:?})",
+                run_any.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+
+            // Direct variant (without s_lshl_b32: resource.rs unwraps v_readfirstlane_b32 -> v1 -> s6!)
+            let native_direct = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 2, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 2);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_mov_src(code, 1, 6);
+                push_v_readfirstlane_b32(code, 7, 1);
+                Some(emit_code_table_load_add(code, 7))
+            });
+            let run_direct = lower_once(&native_direct);
+            assert_has_dynamic_code_smem(&run_direct, "r2_7 direct");
+            let l_dir = run_direct
+                .result
+                .expect("r2_7 direct: convergent unwrapped v_mov(s6) must lower cleanly via HalvesExchange");
+            assert!(l_dir.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_dir.code_table_sources.from_lds
+                    && !l_dir.code_table_sources.direct_wave_read_first
+                    && !l_dir.code_table_sources.direct_thread_id,
+                "r2_7 direct: unwrapped v_mov(divergent s6) must NOT skip LDS exchange! sources={:?}",
+                l_dir.code_table_sources
+            );
+            validate_dxil(&l_dir.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_8_uniformity_none_fallback() {
+        with_host_max_wave(32, || {
+            // (a) Irreducible CFG compute shader on wave64 host32 -> analyze_uniformity returns None.
+            // Two-entry loop: entry branches on v0 != 0 into either L1 or L2; L1 <-> L2.
+            let native_irred = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_s_mov_src(code, 6, 128);
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                let to_l2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccnz L2
+                let l1 = code.len();
+                push_s_mov_src(code, 6, 132);
+                push_v_cmp_eq_u32_vcc(code, 129, 0);
+                let l1_to_exit = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccnz exit
+                let l2 = code.len();
+                patch_s_cbranch(code, to_l2, 0x007, l2);
+                push_v_cmp_eq_u32_vcc(code, 130, 0);
+                push_s_cbranch(code, 0x007, l1); // s_cbranch_vccnz L1
+                let exit = code.len();
+                patch_s_cbranch(code, l1_to_exit, 0x007, exit);
+                Some(emit_code_table_load_add(code, 6))
+            });
+            let run_irred = lower_once(&native_irred);
+            assert_has_dynamic_code_smem(&run_irred, "r2_8a irred");
+            assert!(
+                run_irred.result.is_err(),
+                "r2_8a: irreducible CFG (uniformity=None) with dynamic code_smem on split wave must refuse; got Ok({:?})",
+                run_irred.result.as_ref().ok().map(|l| l.code_table_sources),
+            );
+
+            // (b) Pixel shader (HwStage::Ps, wave64=true, uniformity=None, MaskData::Host) on host32:
+            // non-CS stages do not split across exchanging halves and must lower via waveReadLaneFirst
+            // with helper_reads_own.
+            let build_ps_code_table = |body: fn(&mut Vec<u8>) -> (usize, usize)| -> NativeProgram {
+                let mut code = Vec::new();
+                let (getpc_next, smem_pos) = body(&mut code);
+                // exp mrt0 v10, v10, v10, v10 done
+                let exp_w0 = (0x3E_u32 << 26) | (1 << 11) | 0xF;
+                let exp_w1 = 10u32 | (10u32 << 8) | (10u32 << 16) | (10u32 << 24);
+                code.extend_from_slice(&exp_w0.to_le_bytes());
+                code.extend_from_slice(&exp_w1.to_le_bytes());
+                push_s_endpgm(&mut code);
+                let table_start = code.len();
+                for k in 0u32..16 {
+                    code.extend_from_slice(&(0x3f80_0000 + k).to_le_bytes());
+                }
+                patch_smem_offset(&mut code, smem_pos, (table_start - getpc_next) as u32);
+                NativeProgram {
+                    stage: HwStage::Ps,
+                    wave64: true,
+                    vgprs: 16,
+                    layout: Vec::new(),
+                    used: Vec::new(),
+                    io: StageIo::Ps {
+                        inputs: Vec::new(),
+                        input_addr: 1 << 8, // POS_X_FLOAT in v0
+                        db_shader_control: 0,
+                        patches: Vec::new(),
+                    },
+                    code,
+                }
+            };
+            let lower_ps = |native: &NativeProgram| {
+                let p = crate::spill::build(native).expect("PS IR");
+                let st = crate::structure::structure(&p).expect("PS st");
+                let io = crate::io::raise(&p, native).expect("PS io");
+                let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("PS res");
+                let parts = Parts {
+                    native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![super::super::container::SigElement {
+                        name: "SV_Position".into(),
+                        index: 0,
+                        kind: 3,
+                        comp: 9,
+                        interp: 4,
+                        row: Some(0),
+                        col: 0,
+                        cols: 4,
+                        usage: 0,
+                        half: false,
+                    }],
+                    outputs: vec![super::super::container::SigElement {
+                        name: "SV_Target".into(),
+                        index: 0,
+                        kind: 16,
+                        comp: 9,
+                        interp: 0,
+                        row: Some(0),
+                        col: 0,
+                        cols: 4,
+                        usage: 0,
+                        half: false,
+                    }],
+                    prims: Vec::new(),
+                    mesh_stride: 0,
+                };
+                lower(&parts)
+            };
+            let ps_rfl = build_ps_code_table(|code| {
+                push_v_readfirstlane_b32(code, 4, 0);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                push_s_add_u32(code, 20, 20, 4);
+                push_s_addc_u32(code, 21, 21, 128);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                (getpc_next, smem_pos)
+            });
+            let l_ps = lower_ps(&ps_rfl).expect("PS dynamic code_smem must lower Ok");
+            assert!(l_ps.code_table_sources.direct_wave_read_first);
+            validate_dxil(&l_ps.dxil);
+
+            let ps_sphi = build_ps_code_table(|code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                push_s_add_u32(code, 20, 20, 6);
+                push_s_addc_u32(code, 21, 21, 128);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                (getpc_next, smem_pos)
+            });
+            let l_ps_sphi = lower_ps(&ps_sphi).expect("PS divergent SGPR phi code_smem must lower Ok");
+            assert!(l_ps_sphi.code_table_sources.direct_wave_read_first);
+            validate_dxil(&l_ps_sphi.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_9_native_wave64_and_wave32_vgpr_dynamic() {
+        for (wave64, host_wave, threads) in [
+            (true, 64u32, [64u32, 1, 1]),
+            (false, 32u32, [32u32, 1, 1]),
+            (true, 32u32, [32u32, 1, 1]), // wave64 single host wave (one_host_wave)
+        ] {
+            with_host_max_wave(host_wave, || {
+                // (a) input VGPR v0 unwrapped from v_readfirstlane_b32(v0)
+                let native_in = build_cs_code_table(wave64, threads, 0, false, |code| {
+                    push_v_readfirstlane_b32(code, 4, 0);
+                    Some(emit_code_table_load_add(code, 4))
+                });
+                let run_in = lower_once(&native_in);
+                assert_has_dynamic_code_smem(&run_in, "r2_9 input VGPR");
+                let l_in = run_in.result.unwrap_or_else(|e| {
+                    panic!("r2_9 input VGPR (wave64={wave64}, host={host_wave}, threads={threads:?}) must lower Ok: {e}")
+                });
+                assert!(
+                    l_in.code_table_sources.direct_wave_read_first && !l_in.code_table_sources.direct_thread_id,
+                    "r2_9 input VGPR (wave64={wave64}, host={host_wave}, threads={threads:?}): code_table must use waveReadLaneFirst, NOT per-lane threadId! sources={:?}",
+                    l_in.code_table_sources
+                );
+                validate_dxil(&l_in.dxil);
+
+                // (b) VGPR phi v1 unwrapped from v_readfirstlane_b32(v1)
+                let native_phi = build_cs_code_table(wave64, threads, 0, false, |code| {
+                    push_v_and_b32(code, 2, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 2);
+                    let to_arm2 = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_v_mov_src(code, 1, 128);
+                    let to_join = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    let arm2 = code.len();
+                    patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                    push_v_mov_src(code, 1, 132);
+                    let join = code.len();
+                    patch_s_cbranch(code, to_join, 0x002, join);
+                    push_v_readfirstlane_b32(code, 4, 1);
+                    Some(emit_code_table_load_add(code, 4))
+                });
+                let run_phi = lower_once(&native_phi);
+                assert_has_dynamic_code_smem(&run_phi, "r2_9 VGPR phi");
+                let l_phi = run_phi.result.unwrap_or_else(|e| {
+                    panic!("r2_9 VGPR phi (wave64={wave64}, host={host_wave}, threads={threads:?}) must lower Ok: {e}")
+                });
+                assert!(
+                    l_phi.code_table_sources.direct_wave_read_first && !l_phi.code_table_sources.direct_thread_id,
+                    "r2_9 VGPR phi (wave64={wave64}, host={host_wave}, threads={threads:?}): code_table must use waveReadLaneFirst, NOT per-lane phi! sources={:?}",
+                    l_phi.code_table_sources
+                );
+                validate_dxil(&l_phi.dxil);
+
+                // (c) Divergent SGPR phi s6 (no v_readfirstlane_b32) on native wave -> waveReadLaneFirst
+                let native_sphi = build_cs_code_table(wave64, threads, 0, false, |code| {
+                    push_v_and_b32(code, 2, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 2);
+                    let to_arm2 = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_s_mov_src(code, 6, 128);
+                    let to_join = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    let arm2 = code.len();
+                    patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                    push_s_mov_src(code, 6, 132);
+                    let join = code.len();
+                    patch_s_cbranch(code, to_join, 0x002, join);
+                    Some(emit_code_table_load_add(code, 6))
+                });
+                let run_sphi = lower_once(&native_sphi);
+                assert_has_dynamic_code_smem(&run_sphi, "r2_9 divergent SGPR phi");
+                let l_sphi = run_sphi.result.unwrap_or_else(|e| {
+                    panic!("r2_9 divergent SGPR phi (wave64={wave64}, host={host_wave}, threads={threads:?}) must lower Ok: {e}")
+                });
+                assert!(
+                    l_sphi.code_table_sources.direct_wave_read_first && !l_sphi.code_table_sources.direct_thread_id,
+                    "r2_9 divergent SGPR phi must emit waveReadLaneFirst on native wave! sources={:?}",
+                    l_sphi.code_table_sources
+                );
+                validate_dxil(&l_sphi.dxil);
+            });
+        }
+    }
+
+    #[test]
+    fn probe_code_smem_vadd_soffset_scalar_rfl_code_join_and_emit_full() {
+        with_host_max_wave(32, || {
+            // (a) Address computed in VGPR: v_add_nc_u32(s_getpc_lo, v0) -> v_readfirstlane_b32 -> s_load_dword
+            let native_vadd = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 4);
+                push_v_add_nc_u32(code, 1, 4, 0); // v1 = pc_lo + v0
+                push_v_readfirstlane_b32(code, 20, 1); // s20 = firstlane(pc_lo + v0)
+                push_s_mov_src(code, 21, 5); // s21 = pc_hi
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                Some((getpc_next, smem_pos))
+            });
+            let run_vadd = lower_once(&native_vadd);
+            assert_has_dynamic_code_smem(&run_vadd, "vadd+rfl");
+            let l_vadd = run_vadd
+                .result
+                .expect("vadd+rfl convergent must lower cleanly via HalvesExchange");
+            assert!(l_vadd.calls_to("dx.op.barrier").len() >= 2);
+            assert!(
+                l_vadd.code_table_sources.from_lds
+                    && !l_vadd.code_table_sources.direct_wave_read_first
+                    && !l_vadd.code_table_sources.direct_thread_id,
+                "vadd+rfl must go through LDS exchange: {:?}",
+                l_vadd.code_table_sources
+            );
+            validate_dxil(&l_vadd.dxil);
+            assert!(
+                with_local_waves_any(|| lower_once(&native_vadd)).result.is_err(),
+                "vadd+rfl under with_local_waves_any must refuse"
+            );
+
+            // (b) Dynamic soffset: v_readfirstlane_b32, divergent SGPR phi, and tracked lane mask
+            let native_soff_rfl = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_readfirstlane_b32(code, 4, 0);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 4, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                Some((getpc_next, smem_pos))
+            });
+            let l_soff = lower_once(&native_soff_rfl)
+                .result
+                .expect("convergent soffset readfirstlane must lower Ok");
+            assert!(l_soff.calls_to("dx.op.barrier").len() >= 2 && l_soff.code_table_sources.from_lds);
+            validate_dxil(&l_soff.dxil);
+            assert!(
+                with_local_waves_any(|| lower_once(&native_soff_rfl)).result.is_err(),
+                "soffset readfirstlane under with_local_waves_any must refuse"
+            );
+
+            let native_soff_mask = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 4, crate::ir::EXEC, 106);
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 4, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                Some((getpc_next, smem_pos))
+            });
+            let l_mask = lower_once(&native_soff_mask)
+                .result
+                .expect("convergent tracked-mask soffset must exchange via Ballot and lower Ok");
+            assert!(
+                l_mask.calls_to("dx.op.barrier").len() >= 2
+                    && l_mask.code_table_sources.from_lds
+                    && !l_mask.code_table_sources.direct_ballot,
+                "tracked-mask soffset must exchange via LDS: {:?}",
+                l_mask.code_table_sources
+            );
+            validate_dxil(&l_mask.dxil);
+            assert!(
+                with_local_waves_any(|| lower_once(&native_soff_mask)).result.is_err(),
+                "tracked-mask soffset under with_local_waves_any must refuse"
+            );
+
+            // (c) Scalar src0 v_readfirstlane_b32(divergent SGPR phi s6) on split wave -> must refuse!
+            let native_scalar_rfl = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                push_v_readfirstlane_b32_src(code, 7, 6); // scalar src0 s6!
+                Some(emit_code_table_load_add(code, 7))
+            });
+            assert!(
+                lower_once(&native_scalar_rfl).result.is_err(),
+                "scalar-src0 v_readfirstlane_b32(divergent s6) in code_smem on split wave must refuse"
+            );
+
+            // (d) emit_full end-to-end on divergent SGPR phi (must NOT slip through fallback forms!)
+            let native_emit_div = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                push_v_and_b32(code, 1, 129, 0);
+                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                push_s_mov_src(code, 6, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                push_s_mov_src(code, 6, 132);
+                let join = code.len();
+                patch_s_cbranch(code, to_join, 0x002, join);
+                Some(emit_code_table_load_add(code, 6))
+            });
+            assert!(
+                emit_full(&native_emit_div).is_err(),
+                "emit_full must NOT silently lower divergent SGPR phi code_smem via any fallback form"
+            );
+
+            // (e) code_join: two s_getpc_b64 paths joining at a phi (divergent refuses; uniform passes)
+            let build_code_join = |uniform_branch: bool| -> NativeProgram {
+                let mut code = Vec::new();
+                push_s_mov_lit(&mut code, 1, 0);
+                push_s_load_dwordx8(&mut code, 12, 0, 0);
+                if uniform_branch {
+                    push_s_cmp_eq_u32(&mut code, 2, 128); // s2 is root const
+                } else {
+                    push_v_and_b32(&mut code, 1, 129, 0);
+                    push_v_cmp_ne_u32_vcc(&mut code, 128, 1);
+                }
+                let to_arm2 = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let pc1_next = code.len() + 4;
+                push_s_getpc_b64(&mut code, 20);
+                let add1_pos = code.len();
+                push_s_mov_lit(&mut code, 6, 0); // patched to table_start - pc1_next
+                push_s_add_u32(&mut code, 20, 20, 6);
+                push_s_addc_u32(&mut code, 21, 21, 128);
+                let to_join = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes());
+                let arm2 = code.len();
+                patch_s_cbranch(&mut code, to_arm2, if uniform_branch { 0x005 } else { 0x007 }, arm2);
+                let pc2_next = code.len() + 4;
+                push_s_getpc_b64(&mut code, 20);
+                let add2_pos = code.len();
+                push_s_mov_lit(&mut code, 6, 0); // patched to table_start + 4 - pc2_next
+                push_s_add_u32(&mut code, 20, 20, 6);
+                push_s_addc_u32(&mut code, 21, 21, 128);
+                let join = code.len();
+                patch_s_cbranch(&mut code, to_join, 0x002, join);
+                push_s_load_dword_soff(&mut code, 22, 20, 0x7D, 0);
+                push_v_mov_src(&mut code, 10, 22);
+                push_image_store_2d(&mut code, 10, 0, 12);
+                push_s_endpgm(&mut code);
+                let table_start = code.len();
+                for k in 0u32..16 {
+                    code.extend_from_slice(&(0x2222_0000 + k).to_le_bytes());
+                }
+                let off1 = (table_start - pc1_next) as u32;
+                let off2 = (table_start + 4 - pc2_next) as u32;
+                code[add1_pos + 4..add1_pos + 8].copy_from_slice(&off1.to_le_bytes());
+                code[add2_pos + 4..add2_pos + 8].copy_from_slice(&off2.to_le_bytes());
+                NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 32,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 2,
+                            base_register: 2,
+                            user_data: 2,
+                            slot: 0,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 0,
+                        slot: 0,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: (4 << 1) | (1 << 11),
+                        threads: [64, 1, 1],
+                    }),
+                    code,
+                }
+            };
+            let run_cj_div = lower_once(&build_code_join(false));
+            assert_has_dynamic_code_smem(&run_cj_div, "code_join divergent");
+            assert!(
+                run_cj_div.result.is_err(),
+                "divergent code_join phi on split wave must refuse"
+            );
+            let run_cj_uni = lower_once(&build_code_join(true));
+            assert_has_dynamic_code_smem(&run_cj_uni, "code_join uniform");
+            let l_cj_uni = run_cj_uni
+                .result
+                .expect("uniform code_join phi on split wave must lower Ok");
+            assert_eq!(l_cj_uni.calls_to("dx.op.barrier").len(), 0);
+            assert!(!l_cj_uni.code_table_sources.direct_wave_read_first);
+            validate_dxil(&l_cj_uni.dxil);
+        });
+    }
+
+    #[test]
+    fn probe_code_smem_r2_10_clean_uniform_controls() {
+        with_host_max_wave(32, || {
+            // (a) Static offset (a.dynamic == None) on split-wave host32 -> Ok, 0 barriers, 0 waveReadLaneFirst.
+            let native_const = build_cs_code_table(true, [64, 1, 1], 0, false, |code| {
+                let getpc_next = code.len() + 4;
+                push_s_getpc_b64(code, 20);
+                let smem_pos = push_s_load_dword_soff(code, 22, 20, 0x7D, 0);
+                push_v_mov_src(code, 10, 22);
+                push_image_store_2d(code, 10, 0, 12);
+                Some((getpc_next, smem_pos))
+            });
+            let run_const = lower_once(&native_const);
+            let l_const = run_const.result.expect("static code_smem must lower Ok");
+            assert_eq!(l_const.calls_to("dx.op.barrier").len(), 0);
+            assert_eq!(l_const.calls_to("dx.op.waveReadLaneFirst.i32").len(), 0);
+            validate_dxil(&l_const.dxil);
+
+            // (b) Dynamic offset from root constant SGPR s2 (GroupUniform) on split-wave host32 ->
+            // Ok, 0 barriers, 0 waveReadLaneFirst.
+            let native_root = build_cs_code_table(true, [64, 1, 1], 0, true, |code| {
+                push_s_lshl_b32(code, 5, 2, 130); // s5 = root_const_s2 << 2
+                Some(emit_code_table_load_add(code, 5))
+            });
+            let run_root = lower_once(&native_root);
+            assert_has_dynamic_code_smem(&run_root, "r2_10b root const");
+            let l_root = run_root.result.expect("root-const dynamic code_smem must lower Ok");
+            assert_eq!(l_root.calls_to("dx.op.barrier").len(), 0);
+            assert_eq!(l_root.calls_to("dx.op.waveReadLaneFirst.i32").len(), 0);
+            assert!(!l_root.code_table_sources.direct_wave_read_first);
+            assert!(!l_root.code_table_sources.direct_thread_id);
+            validate_dxil(&l_root.dxil);
         });
     }
 }

@@ -55,6 +55,22 @@ enum Const {
     Aggregate(Vec<u32>),
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CodeTableSources {
+    pub geps: usize,
+    /// Code-table index depends on `dx.op.waveReadLaneFirst.*` without passing through an LDS load.
+    pub direct_wave_read_first: bool,
+    /// Code-table index depends on a thread-id intrinsic without passing through `waveReadLaneFirst` or LDS.
+    pub direct_thread_id: bool,
+    /// Code-table index depends on `dx.op.waveActiveBallot` without passing through an LDS load.
+    pub direct_ballot: bool,
+    /// Code-table index depends on `dx.op.waveReadLaneAt.*` without passing through an LDS load.
+    pub direct_read_lane: bool,
+    /// Code-table index passes through a load from LDS (addrspace 3).
+    pub from_lds: bool,
+}
+
 /// Simplified operand view for test assertions on emitted `dx.op.*` calls.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -775,6 +791,110 @@ impl Module {
     #[cfg(test)]
     pub(crate) fn ret_count(&self) -> usize {
         self.blocks.iter().filter(|b| matches!(b.term, Some(Term::Ret))).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_table_sources(&self) -> CodeTableSources {
+        let mut out = CodeTableSources::default();
+        let code_gid = self
+            .globals
+            .iter()
+            .position(|g| g.name == "code")
+            .map(|i| i as u32);
+        let Some(code_gid) = code_gid else {
+            return out;
+        };
+
+        let is_lds_ptr = |v: V| -> bool {
+            let mut cur = v;
+            let mut steps = 0;
+            while steps < 16 {
+                steps += 1;
+                match cur {
+                    V::Global(g) => return self.globals[g as usize].space == 3,
+                    V::Inst(id) => match &self.insts[id as usize].op {
+                        Op::Gep(_, base, _) => cur = *base,
+                        Op::Cast(_, inner) => cur = *inner,
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
+
+        let mut stack = Vec::new();
+        for inst in &self.insts {
+            if let Op::Gep(_, V::Global(gid), idxs) = &inst.op
+                && *gid == code_gid
+            {
+                out.geps += 1;
+                if let Some(&idx) = idxs.last() {
+                    stack.push(idx);
+                }
+            }
+        }
+        let mut visited = std::collections::HashSet::new();
+        while let Some(v) = stack.pop() {
+            let V::Inst(id) = v else { continue };
+            if !visited.insert(id) {
+                continue;
+            }
+            match &self.insts[id as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) => {
+                    stack.push(*a);
+                }
+                Op::Select(c, a, b) => {
+                    stack.push(*c);
+                    stack.push(*a);
+                    stack.push(*b);
+                }
+                Op::Phi(args) => {
+                    for &(a, _) in args {
+                        stack.push(a);
+                    }
+                }
+                Op::Gep(_, base, idxs) => {
+                    stack.push(*base);
+                    for &idx in idxs {
+                        stack.push(idx);
+                    }
+                }
+                Op::Load(ptr) => {
+                    if is_lds_ptr(*ptr) {
+                        out.from_lds = true;
+                    } else {
+                        stack.push(*ptr);
+                    }
+                }
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLaneFirst.") {
+                        out.direct_wave_read_first = true;
+                    } else if name == "dx.op.waveActiveBallot" {
+                        out.direct_ballot = true;
+                    } else if name.starts_with("dx.op.waveReadLaneAt.") {
+                        out.direct_read_lane = true;
+                    } else if name.starts_with("dx.op.threadIdInGroup.")
+                        || name.starts_with("dx.op.flattenedThreadIdInGroup.")
+                        || name.starts_with("dx.op.threadId.")
+                        || name == "dx.op.waveGetLaneIndex"
+                    {
+                        out.direct_thread_id = true;
+                    } else {
+                        for &a in args {
+                            stack.push(a);
+                        }
+                    }
+                }
+                Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {}
+            }
+        }
+        out
     }
 
     pub fn write(&self) -> Vec<u8> {
