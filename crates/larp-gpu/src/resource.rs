@@ -393,6 +393,20 @@ impl Drop for Twin {
     }
 }
 
+#[cfg(test)]
+impl Twin {
+    pub(crate) fn test_colour(colour: std::sync::Arc<HostTexture>) -> std::sync::Arc<Self> {
+        TWINS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::sync::Arc::new(Self {
+            colour,
+            through: None,
+            plane: None,
+            #[cfg(feature = "diagnostics")]
+            asked: Default::default(),
+        })
+    }
+}
+
 /// Colour twins alive, depth textures with unordered access left without
 /// one, and the copies recorded into depth textures and into twins since
 /// the last frame-rate line.

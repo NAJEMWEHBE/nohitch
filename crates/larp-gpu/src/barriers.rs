@@ -388,6 +388,25 @@ const fn twin_copy_direction(from: u32, to: u32) -> Option<bool> {
     }
 }
 
+/// Direction of the depth-texture colour-twin copy for a title texture barrier
+/// transitioning `layout = [from, to]` with `sync = [before, after]`:
+/// - `Some(true)` (`twin_in`, recorded after the barrier): only when `sync[1]`
+///   does not contain `SYNC_SPLIT`, so the depth texture is fully transitioned
+///   (non-split or split end) and not mid-split-barrier;
+/// - `Some(false)` (`twin_out`, recorded before the barrier): only when
+///   `sync[0]` does not contain `SYNC_SPLIT`, so the depth texture is still in
+///   `LAYOUT_COMMON` (non-split or split begin) and not mid-split-barrier;
+/// - `None`: no copy (mid-split half, staying in UAV, crossing `UNDEFINED`, or
+///   unrelated layouts).
+#[inline]
+const fn twin_copy_for_barrier(layout: [u32; 2], sync: [u32; 2]) -> Option<bool> {
+    match twin_copy_direction(layout[0], layout[1]) {
+        Some(true) if sync[1] & SYNC_SPLIT == 0 => Some(true),
+        Some(false) if sync[0] & SYNC_SPLIT == 0 => Some(false),
+        _ => None,
+    }
+}
+
 /// The host layout corresponding to a title texture layout.
 #[inline]
 const fn host_layout(layout: u32, depth_unordered: bool) -> u32 {
@@ -1444,7 +1463,6 @@ impl Read {
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord, compute: bool) {
-        use windows::core::Interface;
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
@@ -1456,6 +1474,21 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
+        self.texture_resolved(r, copy, twin, depth_unordered, compute);
+    }
+
+    /// Host-resolved body of [`Read::texture`], separated so tests can exercise
+    /// texture barrier mapping and depth-twin copy scheduling without touching
+    /// global resource tables.
+    fn texture_resolved(
+        &mut self,
+        r: &TextureRecord,
+        copy: std::sync::Arc<crate::resource::HostTexture>,
+        twin: Option<std::sync::Arc<crate::resource::Twin>>,
+        depth_unordered: bool,
+        compute: bool,
+    ) {
+        use windows::core::Interface;
         let [before, after] = map_texture_sides_for(r.layout, r.access, r.sync, r.flags, depth_unordered, compute);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1470,8 +1503,7 @@ impl Read {
             // barrier, which orders the twin's writes and reads as the
             // entry orders the depth texture's.
             self.take(Global { sync: r.sync, access: r.access });
-            let [from, to] = r.layout;
-            if let Some(into_twin) = twin_copy_direction(from, to) {
+            if let Some(into_twin) = twin_copy_for_barrier(r.layout, r.sync) {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }
@@ -2059,6 +2091,11 @@ pub(crate) fn title_groups_with_promote<'a>(
             && promote()
             && let Some(direct) = get_list()
         {
+            // Note: `self::read` intentionally ran above with `compute = true`
+            // because promotion depends on the decoded `read.textures`/`read.twins`,
+            // and re-running `self::read` would double-count diagnostics stats.
+            // Any read-only 27/25 <-> 6/1 barrier in this promoted batch safely
+            // keeps its conservative `SYNC_COPY` promotion.
             list = direct;
         }
         if !list.is_compute() {
@@ -5774,5 +5811,385 @@ mod tests {
         );
         assert_eq!(bc_same, (LAYOUT_COMPUTE_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING));
         assert_eq!(ac_same, (LAYOUT_COMPUTE_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING));
+    }
+
+    #[test]
+    fn split_barrier_depth_twin_schedules_copy_only_when_not_mid_split() {
+        let Some((device, _adapter_kind)) = test_enhanced_barrier_device() else {
+            eprintln!("skipping split_barrier_depth_twin_schedules_copy_only_when_not_mid_split: no D3D12 device with Enhanced Barriers available");
+            return;
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let depth_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let twin_desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..depth_desc
+        };
+        let mut depth_tex: Option<ID3D12Resource> = None;
+        let mut twin_tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed depth and UAV twin textures on the standalone test device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &depth_desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut depth_tex,
+                )
+                .unwrap();
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &twin_desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    None,
+                    &mut twin_tex,
+                )
+                .unwrap();
+        }
+        let depth_copy = crate::resource::HostTexture::test_with_layout(depth_tex.unwrap(), LAYOUT_COMMON);
+        let twin = crate::resource::Twin::test_colour(crate::resource::HostTexture::test_own(twin_tex.unwrap(), 0x8));
+
+        let run_entry = |layout: [u32; 2], access: [u32; 2], sync: [u32; 2]| -> Vec<bool> {
+            let rec = TextureRecord {
+                sync,
+                access,
+                layout,
+                resource: 0x1000,
+                sub: WHOLE,
+                flags: 0,
+                _pad: 0,
+            };
+            let mut batch = Read::default();
+            batch.texture_resolved(&rec, depth_copy.clone(), Some(twin.clone()), true, false);
+            batch.twins.iter().map(|t| t.0).collect()
+        };
+
+        for uav_layout in [
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+        ] {
+            assert_eq!(
+                run_entry(
+                    [LAYOUT_DEPTH_STENCIL_WRITE, uav_layout],
+                    [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+                    [SYNC_DEPTH_STENCIL, SYNC_SPLIT],
+                ),
+                Vec::<bool>::new(),
+                "uav_layout={uav_layout} enter_begin must not schedule twin_in while depth is mid-split"
+            );
+            assert_eq!(
+                run_entry(
+                    [LAYOUT_DEPTH_STENCIL_WRITE, uav_layout],
+                    [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+                    [SYNC_SPLIT, SYNC_COMPUTE_SHADING],
+                ),
+                vec![true],
+                "uav_layout={uav_layout} enter_end must schedule exactly one twin_in copy"
+            );
+            assert_eq!(
+                run_entry(
+                    [uav_layout, LAYOUT_SHADER_RESOURCE],
+                    [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+                ),
+                vec![false],
+                "uav_layout={uav_layout} leave_begin must schedule exactly one twin_out copy"
+            );
+            assert_eq!(
+                run_entry(
+                    [uav_layout, LAYOUT_SHADER_RESOURCE],
+                    [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+                ),
+                Vec::<bool>::new(),
+                "uav_layout={uav_layout} leave_end must not schedule twin_out while depth is mid-split"
+            );
+
+            // Non-split barriers continue to emit exactly one copy in each direction.
+            assert_eq!(
+                run_entry(
+                    [LAYOUT_DEPTH_STENCIL_WRITE, uav_layout],
+                    [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+                    [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING],
+                ),
+                vec![true],
+                "uav_layout={uav_layout} non-split enter must schedule one twin_in copy"
+            );
+            assert_eq!(
+                run_entry(
+                    [uav_layout, LAYOUT_SHADER_RESOURCE],
+                    [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                ),
+                vec![false],
+                "uav_layout={uav_layout} non-split leave must schedule one twin_out copy"
+            );
+        }
+    }
+
+    #[test]
+    fn warp_depth_twin_split_barrier_sequence_closes_without_debug_errors() {
+        const CHILD_ENV: &str = "LARP_TEST_WARP_SPLIT_TWIN_DEBUG_CHILD";
+        const TEST_NAME: &str = "barriers::tests::warp_depth_twin_split_barrier_sequence_closes_without_debug_errors";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Run in an isolated child process so enabling the D3D12 debug layer
+            // never removes devices created by concurrent unit tests.
+            let exe = std::env::current_exe().expect("current test executable");
+            let output = std::process::Command::new(exe)
+                .args(["--exact", TEST_NAME, "--test-threads=1", "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed"),
+                "isolated child test `{TEST_NAME}` failed (status={}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+            );
+            return;
+        }
+
+        // Enable the D3D12 debug layer before creating the WARP device when available.
+        let mut debug_layer: Option<ID3D12Debug> = None;
+        // SAFETY: isolated child process, before any D3D12 device exists.
+        let debug_enabled = unsafe {
+            if D3D12GetDebugInterface(&mut debug_layer).is_ok()
+                && let Some(layer) = &debug_layer
+            {
+                layer.EnableDebugLayer();
+                true
+            } else {
+                false
+            }
+        };
+
+        let Some((device, adapter_kind)) = test_enhanced_barrier_device() else {
+            eprintln!("skipping {TEST_NAME}: no D3D12 device with Enhanced Barriers available");
+            return;
+        };
+        let info_queue = debug_enabled.then(|| device.cast::<ID3D12InfoQueue>().ok()).flatten();
+
+        let drain_debug_errors = |queue: &Option<ID3D12InfoQueue>| -> Vec<String> {
+            let Some(queue) = queue else {
+                return Vec::new();
+            };
+            let mut errors = Vec::new();
+            // SAFETY: reads each stored D3D12 debug message into a sized buffer, then clears.
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut size = 0usize;
+                    if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u64; size.div_ceil(8)];
+                    let msg_ptr = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if queue.GetMessage(i, Some(msg_ptr), &mut size).is_ok() {
+                        let m = &*msg_ptr;
+                        let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                        let text = String::from_utf8_lossy(text).trim_end_matches('\0').to_owned();
+                        if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                            errors.push(format!("id={} severity={}: {text}", m.ID.0, m.Severity.0));
+                        }
+                    }
+                }
+                queue.ClearStoredMessages();
+            }
+            errors
+        };
+
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let depth_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let twin_desc = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..depth_desc
+        };
+
+        for uav_layout in [
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
+        ] {
+            let _ = drain_debug_errors(&info_queue);
+            let mut depth_tex: Option<ID3D12Resource> = None;
+            let mut twin_tex: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed depth and UAV twin textures on the test device.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &depth_desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut depth_tex,
+                    )
+                    .unwrap();
+                device
+                    .CreateCommittedResource(
+                        &heap_props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &twin_desc,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut twin_tex,
+                    )
+                    .unwrap();
+            }
+            let depth_tex = depth_tex.unwrap();
+            let twin_tex = twin_tex.unwrap();
+            let depth_copy = crate::resource::HostTexture::test_with_layout(depth_tex.clone(), LAYOUT_COMMON);
+            let twin = crate::resource::Twin::test_colour(crate::resource::HostTexture::test_own(twin_tex.clone(), 0x8));
+
+            let (alloc, list, list7): (
+                ID3D12CommandAllocator,
+                ID3D12GraphicsCommandList,
+                ID3D12GraphicsCommandList7,
+            ) = // SAFETY: plain DIRECT allocator and command list.
+            unsafe {
+                let a = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let l: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+                let l7 = l.cast().unwrap();
+                (a, l, l7)
+            };
+
+            let to_dsw = Texture {
+                sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
+                access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+                layout: [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+                resource: depth_tex.as_raw(),
+                sub: WHOLE,
+                flags: 0,
+            };
+            record(&list7, &[], &[to_dsw]);
+
+            let mut twin_in_count = 0usize;
+            let mut twin_out_count = 0usize;
+            let mut record_step = |layout: [u32; 2], access: [u32; 2], sync: [u32; 2]| {
+                let rec = TextureRecord {
+                    sync,
+                    access,
+                    layout,
+                    resource: 0x1000,
+                    sub: WHOLE,
+                    flags: 0,
+                    _pad: 0,
+                };
+                let mut batch = Read::default();
+                batch.texture_resolved(&rec, depth_copy.clone(), Some(twin.clone()), true, false);
+                batch.widen();
+                batch.host_access();
+                for t in &mut batch.textures {
+                    *t = sanitize_texture_for_direct(*t);
+                }
+                batch.dedup();
+                if batch.twins.iter().any(|t| !t.0) {
+                    twin_out_count += batch.twins.iter().filter(|t| !t.0).count();
+                    // SAFETY: mirrors HostList::twin_out copy on an open DIRECT list.
+                    unsafe {
+                        list.ResourceBarrier(&[crate::host::transition(
+                            &twin_tex,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        list.CopyResource(&depth_tex, &twin_tex);
+                        list.ResourceBarrier(&[crate::host::transition(
+                            &twin_tex,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                    }
+                }
+                if !(batch.kept.is_empty() && batch.textures.is_empty()) {
+                    record(&list7, &batch.kept, &batch.textures);
+                }
+                if batch.twins.iter().any(|t| t.0) {
+                    twin_in_count += batch.twins.iter().filter(|t| t.0).count();
+                    // SAFETY: mirrors HostList::twin_in copy on an open DIRECT list.
+                    unsafe {
+                        list.ResourceBarrier(&[crate::host::transition(
+                            &twin_tex,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                        list.CopyResource(&twin_tex, &depth_tex);
+                        list.ResourceBarrier(&[crate::host::transition(
+                            &twin_tex,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                    }
+                }
+            };
+
+            record_step(
+                [LAYOUT_DEPTH_STENCIL_WRITE, uav_layout],
+                [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+                [SYNC_DEPTH_STENCIL, SYNC_SPLIT],
+            );
+            record_step(
+                [LAYOUT_DEPTH_STENCIL_WRITE, uav_layout],
+                [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS],
+                [SYNC_SPLIT, SYNC_COMPUTE_SHADING],
+            );
+            record_step(
+                [uav_layout, LAYOUT_SHADER_RESOURCE],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            );
+            record_step(
+                [uav_layout, LAYOUT_SHADER_RESOURCE],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+            );
+
+            assert_eq!(twin_in_count, 1, "uav_layout={uav_layout} split enter pair must emit exactly one twin_in copy");
+            assert_eq!(twin_out_count, 1, "uav_layout={uav_layout} split leave pair must emit exactly one twin_out copy");
+
+            // SAFETY: closing the test command list.
+            let closed = unsafe { list.Close() };
+            let debug_errors = drain_debug_errors(&info_queue);
+            drop(alloc);
+
+            assert!(
+                closed.is_ok(),
+                "uav_layout={uav_layout} Close() failed on {adapter_kind} (debug_enabled={debug_enabled}): {closed:?}; debug_errors={debug_errors:?}"
+            );
+            assert!(
+                debug_errors.is_empty(),
+                "uav_layout={uav_layout} D3D12 debug layer reported errors on {adapter_kind}:\n{}",
+                debug_errors.join("\n")
+            );
+        }
     }
 }
