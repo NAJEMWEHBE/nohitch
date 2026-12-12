@@ -10,40 +10,44 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(__dirname, 'fps-ab-launch.ps1');
 const IS_WINDOWS = process.platform === 'win32';
 const PS_EXE = 'powershell.exe';
+const PWSH_EXE = 'pwsh.exe';
+
+function hasExecutable(exeName) {
+  if (!IS_WINDOWS) return false;
+  const res = spawnSync(exeName, ['-NoProfile', '-NonInteractive', '-Command', 'Write-Output OK'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    cwd: os.tmpdir(),
+  });
+  return !res.error && res.status === 0;
+}
+
+const HAS_PWSH = hasExecutable(PWSH_EXE);
+const AVAILABLE_SHELLS = IS_WINDOWS
+  ? (HAS_PWSH ? [PS_EXE, PWSH_EXE] : [PS_EXE])
+  : [];
+
+const PRESERVED_ASSET_LARP_VARS = [
+  'LARP_DLSS_PATH',
+  'LARP_FSR_PATH',
+  'LARP_MNK_BINDINGS',
+  'LARP_STREAMLINE_DIR',
+];
 
 const SINGLE_VAR_VARIANTS = {
-  'card-times': { key: 'LARP_CARD_TIMES', baseline: '0', value: '1' },
-  'async-submit': { key: 'LARP_ASYNC_SUBMIT', baseline: '0', value: '1' },
-  'bind-cache': { key: 'LARP_BIND_CACHE', baseline: '0', value: '1' },
-  'heap-inline': { key: 'LARP_HEAP_COPY_QUEUE', baseline: '1', value: '0' },
-  'subrender-5': { key: 'LARP_SUBRENDER_WORKERS', baseline: '8', value: '5' },
-  'cores-shared': { key: 'LARP_CORES', baseline: 'fast', value: 'fast-shared' },
+  'card-times': { key: 'LARP_CARD_TIMES', baseline: null, value: '1' },
+  'async-submit': { key: 'LARP_ASYNC_SUBMIT', baseline: null, value: '1' },
+  'bind-cache': { key: 'LARP_BIND_CACHE', baseline: null, value: '1' },
+  'heap-inline': { key: 'LARP_HEAP_COPY_QUEUE', baseline: null, value: '0' },
+  'subrender-5': { key: 'LARP_SUBRENDER_WORKERS', baseline: null, value: '5' },
+  'cores-shared': { key: 'LARP_CORES', baseline: null, value: 'fast-shared' },
 };
 
-const ALL_RESET_LARP_VARS = [
-  'LARP_ASYNC_COMPUTE',
-  'LARP_ASYNC_SUBMIT',
-  'LARP_BARRIER_COALESCE',
-  'LARP_BIND_CACHE',
-  'LARP_CARD_TIMES',
-  'LARP_COMPUTE_DIRECT',
-  'LARP_COMPUTE_QUEUE',
-  'LARP_CORES',
-  'LARP_DLSSFG_DIAG',
-  'LARP_EDGE_DPI_AWARE',
-  'LARP_EDGE_LINEAR',
-  'LARP_EDGE_SCALING',
-  'LARP_FRAME_TIMELINE',
-  'LARP_HEAP_CHECK',
-  'LARP_HEAP_COPY_QUEUE',
-  'LARP_ONE_QUEUE',
-  'LARP_PIPELINE_WORKERS',
-  'LARP_RESOLUTION_MAX',
-  'LARP_SHADER_REPLACE',
+const UNIMPLEMENTED_VARS = [
   'LARP_SHADOW_DIAG',
-  'LARP_SUBRENDER_WORKERS',
+  'LARP_DLSSFG_DIAG',
   'LARP_TILED_SHADOW_LANE_PAIRS',
-  'LARP_UPSCALER_SCALE',
+  'LARP_LOCKFREE_VIEWS',
 ];
 
 function psQuote(value) {
@@ -53,16 +57,16 @@ function psQuote(value) {
 function buildStubRuntimeExe(targetExePath) {
   const csSource = [
     'using System;',
+    'using System.Collections;',
     'public class StubRuntime {',
     '  public static void Main(string[] args) {',
     '    Console.WriteLine("ARGS=" + string.Join("|", args));',
-    '    string[] keys = new string[] {',
-    '      "LARP_BARRIER_COALESCE", "LARP_ONE_QUEUE", "LARP_UPSCALER_SCALE",',
-    '      "LARP_PIPELINE_WORKERS", "LARP_BIND_CACHE", "LARP_FRAME_TIMELINE"',
-    '    };',
-    '    foreach (string k in keys) {',
-    '      string v = Environment.GetEnvironmentVariable(k);',
-    '      Console.WriteLine(k + "=" + (v == null ? "<unset>" : v));',
+    '    foreach (DictionaryEntry de in Environment.GetEnvironmentVariables()) {',
+    '      string k = Convert.ToString(de.Key);',
+    '      if (k != null && k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)) {',
+    '        string v = de.Value == null ? "" : Convert.ToString(de.Value);',
+    '        Console.WriteLine("CHILD_ENV:" + k + "=" + v);',
+    '      }',
     '    }',
     '  }',
     '}',
@@ -77,7 +81,21 @@ function buildStubRuntimeExe(targetExePath) {
   assert.equal(res.status, 0, `Failed to compile stub runtime exe: ${res.stderr || res.stdout}`);
 }
 
-function runDryRun(extraArgs = []) {
+function parseChildLarpEnv(logText) {
+  const env = Object.create(null);
+  for (const rawLine of logText.split(/\r?\n/)) {
+    if (!rawLine.startsWith('CHILD_ENV:')) continue;
+    const rest = rawLine.slice('CHILD_ENV:'.length);
+    const eq = rest.indexOf('=');
+    if (eq === -1) continue;
+    const key = rest.slice(0, eq);
+    const val = rest.slice(eq + 1);
+    env[key] = val;
+  }
+  return env;
+}
+
+function runDryRun(extraArgs = [], { shellExe = PS_EXE, env = process.env } = {}) {
   const args = [
     '-NoProfile',
     '-NonInteractive',
@@ -94,12 +112,12 @@ function runDryRun(extraArgs = []) {
     '-DryRun',
     ...extraArgs,
   ];
-  const res = spawnSync(PS_EXE, args, { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir() });
+  const res = spawnSync(shellExe, args, { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env });
   if (res.error) throw res.error;
   return { status: res.status, stdout: res.stdout || '', stderr: res.stderr || '' };
 }
 
-test('fps-ab-launch.ps1 follows Windows PowerShell 5.1 discipline and contains no hardcoded personal paths', () => {
+test('fps-ab-launch.ps1 follows Windows PowerShell 5.1 discipline, avoids SetEnvironmentVariable($null), and has no unimplemented vars or personal paths', () => {
   const text = fs.readFileSync(SCRIPT_PATH, 'utf8');
 
   // No script-module cmdlets that break under PS 5.1 launched from PS 7
@@ -119,6 +137,23 @@ test('fps-ab-launch.ps1 follows Windows PowerShell 5.1 discipline and contains n
   assert.ok(!/\?\?=|\?\?/.test(text), 'fps-ab-launch.ps1 uses PS 7 null-coalescing operator');
   assert.ok(!/&&|\|\|/.test(text), 'fps-ab-launch.ps1 uses PS 7 pipeline chain operator');
 
+  // Never pass $null directly to SetEnvironmentVariable (PS 7 coerces $null to "")
+  assert.doesNotMatch(
+    text,
+    /SetEnvironmentVariable\s*\([^)]*\$null/i,
+    'fps-ab-launch.ps1 must use Remove-Item instead of SetEnvironmentVariable($key, $null)'
+  );
+  assert.match(
+    text,
+    /Remove-Item\s+-LiteralPath\s+"Env:\\/i,
+    'fps-ab-launch.ps1 must clear env vars with Remove-Item -LiteralPath "Env:\\..."'
+  );
+
+  // Zero unimplemented LARP_* vars hardcoded in the launcher
+  for (const v of UNIMPLEMENTED_VARS) {
+    assert.doesNotMatch(text, new RegExp(`\\b${v}\\b`, 'i'), `unimplemented var ${v} must not appear in fps-ab-launch.ps1`);
+  }
+
   // All expected variants are defined in the script
   for (const v of ['baseline', ...Object.keys(SINGLE_VAR_VARIANTS), 'custom']) {
     assert.match(text, new RegExp(`'${v}'`), `variant '${v}' missing from fps-ab-launch.ps1`);
@@ -128,41 +163,49 @@ test('fps-ab-launch.ps1 follows Windows PowerShell 5.1 discipline and contains n
   assert.doesNotMatch(text, /[A-Z]:\\Users\\/i);
 });
 
-test('DryRun baseline sets LARP_FRAME_TIMELINE=1, resets every FPS toggle, and produces empty envDiff', { skip: !IS_WINDOWS }, () => {
-  const res = runDryRun(['-Variant', 'baseline']);
-  assert.equal(res.status, 0, res.stderr || res.stdout);
-  const plan = JSON.parse(res.stdout);
+test('DryRun baseline sets ONLY LARP_FRAME_TIMELINE=1, documents preserved asset keys, and produces empty envDiff', { skip: !IS_WINDOWS }, () => {
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+  );
+  for (const shellExe of AVAILABLE_SHELLS) {
+    const res = runDryRun(['-Variant', 'baseline'], { shellExe, env: cleanEnv });
+    assert.equal(res.status, 0, `${shellExe}: ${res.stderr || res.stdout}`);
+    const plan = JSON.parse(res.stdout);
 
-  assert.equal(plan.dryRun, true);
-  assert.equal(plan.variant, 'baseline');
-  assert.deepEqual(plan.arguments, ['run', 'C:\\stub\\title.exe', '--execute']);
-  assert.equal(plan.env.LARP_FRAME_TIMELINE, '1');
-  assert.equal(plan.env.LARP_CARD_TIMES, '0');
-  assert.equal(plan.env.LARP_ASYNC_SUBMIT, '0');
-  assert.equal(plan.env.LARP_BIND_CACHE, '0');
-  assert.equal(plan.env.LARP_HEAP_COPY_QUEUE, '1');
-  assert.equal(plan.env.LARP_SUBRENDER_WORKERS, '8');
-  assert.equal(plan.env.LARP_ASYNC_COMPUTE, '0');
-  assert.equal(plan.env.LARP_CORES, 'fast');
-  for (const key of ALL_RESET_LARP_VARS) {
-    assert.ok(Object.prototype.hasOwnProperty.call(plan.baselineEnv, key), `baselineEnv missing ${key}`);
-    assert.ok(Object.prototype.hasOwnProperty.call(plan.env, key), `env missing ${key}`);
+    assert.equal(plan.dryRun, true);
+    assert.equal(plan.variant, 'baseline');
+    assert.deepEqual(plan.arguments, ['run', 'C:\\stub\\title.exe', '--execute']);
+    assert.deepEqual(plan.baselineEnv, { LARP_FRAME_TIMELINE: '1' });
+    assert.deepEqual(plan.env, { LARP_FRAME_TIMELINE: '1' });
+    assert.deepEqual(plan.envDiff, {});
+    assert.deepEqual(plan.inheritedLarpEnv, {});
+    assert.deepEqual(
+      [...plan.preservedLarpKeys].sort(),
+      [...PRESERVED_ASSET_LARP_VARS].sort()
+    );
   }
-  assert.deepEqual(plan.envDiff, {});
 });
 
-test('every named A/B variant changes EXACTLY ONE env variable from baseline and keeps LARP_FRAME_TIMELINE=1', { skip: !IS_WINDOWS }, () => {
-  const baseRes = runDryRun(['-Variant', 'baseline']);
+test('every named A/B variant sets ONLY LARP_FRAME_TIMELINE=1 plus its single toggle', { skip: !IS_WINDOWS }, () => {
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+  );
+  const baseRes = runDryRun(['-Variant', 'baseline'], { env: cleanEnv });
   assert.equal(baseRes.status, 0, baseRes.stderr);
   const basePlan = JSON.parse(baseRes.stdout);
 
   for (const [variant, expected] of Object.entries(SINGLE_VAR_VARIANTS)) {
-    const res = runDryRun(['-Variant', variant]);
+    const res = runDryRun(['-Variant', variant], { env: cleanEnv });
     assert.equal(res.status, 0, `variant ${variant} failed: ${res.stderr || res.stdout}`);
     const plan = JSON.parse(res.stdout);
 
     assert.equal(plan.variant, variant);
     assert.equal(plan.env.LARP_FRAME_TIMELINE, '1', `${variant} must keep LARP_FRAME_TIMELINE=1`);
+    assert.deepEqual(
+      Object.keys(plan.env).sort(),
+      ['LARP_FRAME_TIMELINE', expected.key].sort(),
+      `${variant} must set only LARP_FRAME_TIMELINE and ${expected.key}`
+    );
 
     const diffKeys = Object.keys(plan.envDiff);
     assert.deepEqual(diffKeys, [expected.key], `${variant} must change exactly one key (${expected.key}), got: ${diffKeys.join(', ')}`);
@@ -198,48 +241,48 @@ test('DryRun supports optional -Resolution, -FrameRate, -EtwSeconds, and -Varian
   assert.ok(Array.isArray(plan.etwCommands) && plan.etwCommands.length >= 2);
 });
 
-test('DryRun resets dirty inherited FPS env vars back to explicit baseline values', { skip: !IS_WINDOWS }, () => {
-  const res = spawnSync(
-    PS_EXE,
-    [
-      '-NoProfile',
-      '-NonInteractive',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      SCRIPT_PATH,
-      '-RuntimeExe',
-      'C:\\stub\\nohitch-runtime.exe',
-      '-TitleExe',
-      'C:\\stub\\title.exe',
-      '-LogDir',
-      'C:\\stub\\logs',
-      '-Variant',
-      'baseline',
-      '-DryRun',
-    ],
-    {
-      encoding: 'utf8',
-      windowsHide: true,
-      cwd: os.tmpdir(),
-      env: {
-        ...process.env,
-        LARP_BIND_CACHE: '1',
-        LARP_ASYNC_SUBMIT: '1',
-        LARP_HEAP_COPY_QUEUE: '0',
-        LARP_CORES: 'free',
-        LARP_SUBRENDER_WORKERS: '5',
-      },
-    }
+test('DryRun snapshots inherited LARP_* vars, clears non-asset toggles, and preserves asset-path vars', { skip: !IS_WINDOWS }, () => {
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
   );
+  const res = runDryRun(['-Variant', 'baseline'], {
+    env: {
+      ...cleanEnv,
+      LARP_BIND_CACHE: '1',
+      LARP_D3D12_GBV: '1',
+      LARP_UPSCALER: 'fsr',
+      LARP_RESOLUTION: '1280x720',
+      LARP_FRAME_RATE: '30',
+      LARP_PERF_OVERLAY: '1',
+      LARP_MNK_BINDINGS: 'C:\\assets\\mnk.json',
+      LARP_STREAMLINE_DIR: 'C:\\assets\\streamline',
+    },
+  });
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const plan = JSON.parse(res.stdout);
-  assert.equal(plan.env.LARP_BIND_CACHE, '0');
-  assert.equal(plan.env.LARP_ASYNC_SUBMIT, '0');
-  assert.equal(plan.env.LARP_HEAP_COPY_QUEUE, '1');
-  assert.equal(plan.env.LARP_CORES, 'fast');
-  assert.equal(plan.env.LARP_SUBRENDER_WORKERS, '8');
+  assert.deepEqual(plan.env, { LARP_FRAME_TIMELINE: '1' });
   assert.deepEqual(plan.envDiff, {});
+  assert.equal(plan.inheritedLarpEnv.LARP_D3D12_GBV, '1');
+  assert.equal(plan.inheritedLarpEnv.LARP_UPSCALER, 'fsr');
+  assert.equal(plan.inheritedLarpEnv.LARP_RESOLUTION, '1280x720');
+  assert.equal(plan.inheritedLarpEnv.LARP_FRAME_RATE, '30');
+  assert.equal(plan.inheritedLarpEnv.LARP_PERF_OVERLAY, '1');
+  assert.equal(plan.inheritedLarpEnv.LARP_MNK_BINDINGS, 'C:\\assets\\mnk.json');
+  assert.deepEqual(plan.preservedLarpEnv, {
+    LARP_MNK_BINDINGS: 'C:\\assets\\mnk.json',
+    LARP_STREAMLINE_DIR: 'C:\\assets\\streamline',
+  });
+  assert.deepEqual(
+    [...plan.clearedLarpEnv].sort(),
+    [
+      'LARP_BIND_CACHE',
+      'LARP_D3D12_GBV',
+      'LARP_FRAME_RATE',
+      'LARP_PERF_OVERLAY',
+      'LARP_RESOLUTION',
+      'LARP_UPSCALER',
+    ]
+  );
 });
 
 test('rejects lockfree-views variant until runtime supports LARP_LOCKFREE_VIEWS', { skip: !IS_WINDOWS }, () => {
@@ -252,7 +295,7 @@ test('rejects lockfree-views variant until runtime supports LARP_LOCKFREE_VIEWS'
 });
 
 test('resolves relative -RuntimeExe, -TitleExe, and -LogDir when Set-Location differs from process CWD', { skip: !IS_WINDOWS }, (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-rel-'));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-rel-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const stubExe = path.join(dir, 'nohitch-runtime.exe');
@@ -281,61 +324,171 @@ test('resolves relative -RuntimeExe, -TitleExe, and -LogDir when Set-Location di
   assert.ok(logName, 'log file not written into resolved .\\logs directory');
 
   const meta = JSON.parse(fs.readFileSync(path.join(logsDir, metaName), 'utf8'));
-  assert.equal(meta.runtimeExe, stubExe);
-  assert.equal(meta.titleExe, titleExe);
-  assert.equal(meta.logDir, logsDir);
+  assert.equal(fs.realpathSync.native(meta.runtimeExe), stubExe);
+  assert.equal(fs.realpathSync.native(meta.titleExe), titleExe);
+  assert.equal(fs.realpathSync.native(meta.logDir), logsDir);
 
   const logText = fs.readFileSync(path.join(logsDir, logName), 'utf8');
-  assert.ok(logText.includes(`ARGS=run|${titleExe}|--execute`), `unexpected runtime args in log:\n${logText}`);
-});
-
-test('clears caller LARP_BARRIER_COALESCE, LARP_ONE_QUEUE, LARP_UPSCALER_SCALE, LARP_PIPELINE_WORKERS for baseline and restores them afterwards', { skip: !IS_WINDOWS }, (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-env-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-
-  const stubExe = path.join(dir, 'nohitch-runtime.exe');
-  const titleExe = path.join(dir, 'title.exe');
-  const logsDir = path.join(dir, 'logs');
-  buildStubRuntimeExe(stubExe);
-  fs.writeFileSync(titleExe, 'stub title', 'utf8');
-
-  const psCmd = [
-    "$env:LARP_BARRIER_COALESCE = '1'",
-    "$env:LARP_ONE_QUEUE = '1'",
-    "$env:LARP_UPSCALER_SCALE = '0.33'",
-    "$env:LARP_PIPELINE_WORKERS = '2'",
-    `& ${psQuote(SCRIPT_PATH)} -RuntimeExe ${psQuote(stubExe)} -TitleExe ${psQuote(titleExe)} -LogDir ${psQuote(logsDir)} -Variant baseline`,
-    'Write-Output ("AFTER_BC=" + [System.Environment]::GetEnvironmentVariable("LARP_BARRIER_COALESCE", "Process"))',
-    'Write-Output ("AFTER_OQ=" + [System.Environment]::GetEnvironmentVariable("LARP_ONE_QUEUE", "Process"))',
-    'Write-Output ("AFTER_US=" + [System.Environment]::GetEnvironmentVariable("LARP_UPSCALER_SCALE", "Process"))',
-    'Write-Output ("AFTER_PW=" + [System.Environment]::GetEnvironmentVariable("LARP_PIPELINE_WORKERS", "Process"))',
-  ].join('; ');
-
-  const res = spawnSync(
-    PS_EXE,
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
-    { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir() }
+  assert.ok(
+    logText.toLowerCase().includes(`args=run|${titleExe.toLowerCase()}|--execute`),
+    `unexpected runtime args in log:\n${logText}`
   );
-  assert.equal(res.status, 0, res.stderr || res.stdout);
-
-  const logName = fs.readdirSync(logsDir).find((f) => f.endsWith('.log'));
-  assert.ok(logName, 'expected log file from baseline launch');
-  const logText = fs.readFileSync(path.join(logsDir, logName), 'utf8');
-
-  assert.match(logText, /^LARP_BARRIER_COALESCE=<unset>\r?$/m);
-  assert.match(logText, /^LARP_ONE_QUEUE=<unset>\r?$/m);
-  assert.match(logText, /^LARP_UPSCALER_SCALE=<unset>\r?$/m);
-  assert.match(logText, /^LARP_PIPELINE_WORKERS=<unset>\r?$/m);
-  assert.match(logText, /^LARP_FRAME_TIMELINE=1\r?$/m);
-
-  assert.match(res.stdout, /^AFTER_BC=1\r?$/m);
-  assert.match(res.stdout, /^AFTER_OQ=1\r?$/m);
-  assert.match(res.stdout, /^AFTER_US=0\.33\r?$/m);
-  assert.match(res.stdout, /^AFTER_PW=2\r?$/m);
 });
 
-test('restores caller env vars even when wpr -cancel throws during finally cleanup', { skip: !IS_WINDOWS }, (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-wpr-'));
+for (const shellExe of [PS_EXE, PWSH_EXE]) {
+  const skipShell = !IS_WINDOWS || (shellExe === PWSH_EXE && !HAS_PWSH);
+  test(
+    `[${shellExe}] strips all non-asset LARP_* vars in baseline child, records inheritedLarpEnv, preserves LARP_MNK_BINDINGS, and truly removes added vars on restore`,
+    { skip: skipShell },
+    (t) => {
+      const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-iso-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+      const stubExe = path.join(dir, 'nohitch-runtime.exe');
+      const titleExe = path.join(dir, 'title.exe');
+      const logsDir = path.join(dir, 'logs');
+      buildStubRuntimeExe(stubExe);
+      fs.writeFileSync(titleExe, 'stub title', 'utf8');
+
+      const dirtyVars = {
+        LARP_D3D12_GBV: '1',
+        LARP_UPSCALER: 'fsr',
+        LARP_RESOLUTION: '1280x720',
+        LARP_FRAME_RATE: '30',
+        LARP_PERF_OVERLAY: '1',
+        LARP_BARRIER_COALESCE: '1',
+        LARP_ONE_QUEUE: '1',
+        LARP_UPSCALER_SCALE: '0.33',
+        LARP_PIPELINE_WORKERS: '2',
+      };
+      const mnkPath = 'C:\\custom\\mnk-bindings.json';
+
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+      );
+
+      const psLines = [
+        'Remove-Item -LiteralPath Env:\\LARP_FRAME_TIMELINE -ErrorAction SilentlyContinue',
+        'Remove-Item -LiteralPath Env:\\LARP_BIND_CACHE -ErrorAction SilentlyContinue',
+        ...Object.entries(dirtyVars).map(([k, v]) => `$env:${k} = ${psQuote(v)}`),
+        `$env:LARP_MNK_BINDINGS = ${psQuote(mnkPath)}`,
+        `& ${psQuote(SCRIPT_PATH)} -RuntimeExe ${psQuote(stubExe)} -TitleExe ${psQuote(titleExe)} -LogDir ${psQuote(logsDir)} -Variant baseline`,
+        'Write-Output ("AFTER_TIMELINE_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_FRAME_TIMELINE))',
+        'Write-Output ("AFTER_BIND_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_BIND_CACHE))',
+        ...Object.keys(dirtyVars).map(
+          (k) => `Write-Output ("AFTER_${k}_EXISTS=" + (Test-Path -LiteralPath Env:\\${k}) + "|VAL=" + [System.Environment]::GetEnvironmentVariable(${psQuote(k)}, "Process"))`
+        ),
+        'Write-Output ("AFTER_MNK_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_MNK_BINDINGS) + "|VAL=" + [System.Environment]::GetEnvironmentVariable("LARP_MNK_BINDINGS", "Process"))',
+      ];
+
+      const res = spawnSync(
+        shellExe,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psLines.join('; ')],
+        { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env: cleanEnv }
+      );
+      assert.equal(res.status, 0, `${shellExe} failed: ${res.stderr || res.stdout}`);
+
+      const files = fs.readdirSync(logsDir);
+      const logName = files.find((f) => f.endsWith('.log'));
+      const metaName = files.find((f) => f.endsWith('.meta.json'));
+      assert.ok(logName, 'expected log file from baseline launch');
+      assert.ok(metaName, 'expected meta.json file from baseline launch');
+
+      const logText = fs.readFileSync(path.join(logsDir, logName), 'utf8');
+      const childEnv = parseChildLarpEnv(logText);
+
+      // Every dirty caller var must be truly ABSENT (not present even as empty string)
+      for (const k of Object.keys(dirtyVars)) {
+        assert.equal(k in childEnv, false, `${shellExe}: ${k} leaked into baseline child env with value ${JSON.stringify(childEnv[k])}`);
+      }
+      // Preserved asset-path var must pass through, and LARP_FRAME_TIMELINE must be 1
+      assert.equal(childEnv.LARP_MNK_BINDINGS, mnkPath);
+      assert.equal(childEnv.LARP_FRAME_TIMELINE, '1');
+      assert.deepEqual(
+        Object.keys(childEnv).sort(),
+        ['LARP_FRAME_TIMELINE', 'LARP_MNK_BINDINGS']
+      );
+
+      // meta.json must record the full inheritedLarpEnv snapshot
+      const meta = JSON.parse(fs.readFileSync(path.join(logsDir, metaName), 'utf8'));
+      for (const [k, v] of Object.entries(dirtyVars)) {
+        assert.equal(meta.inheritedLarpEnv[k], v, `meta.json inheritedLarpEnv missing ${k}`);
+      }
+      assert.equal(meta.inheritedLarpEnv.LARP_MNK_BINDINGS, mnkPath);
+
+      // Added vars that did not exist before must be truly ABSENT (Test-Path === False) after restore
+      assert.match(res.stdout, /^AFTER_TIMELINE_EXISTS=False\r?$/m, `${shellExe}: LARP_FRAME_TIMELINE was not removed after restore:\n${res.stdout}`);
+      assert.match(res.stdout, /^AFTER_BIND_EXISTS=False\r?$/m, `${shellExe}: LARP_BIND_CACHE should stay absent:\n${res.stdout}`);
+
+      // Every snapshotted caller var must be restored cleanly
+      for (const [k, v] of Object.entries(dirtyVars)) {
+        const escapedVal = v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        assert.match(
+          res.stdout,
+          new RegExp(`^AFTER_${k}_EXISTS=True\\|VAL=${escapedVal}\\r?$`, 'm'),
+          `${shellExe}: ${k} was not restored cleanly:\n${res.stdout}`
+        );
+      }
+      assert.match(
+        res.stdout,
+        new RegExp(`^AFTER_MNK_EXISTS=True\\|VAL=${mnkPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\r?$`, 'm'),
+        `${shellExe}: LARP_MNK_BINDINGS was not preserved/restored cleanly:\n${res.stdout}`
+      );
+    }
+  );
+
+  test(
+    `[${shellExe}] applies single variant toggle (bind-cache) in clean room and removes it on exit`,
+    { skip: skipShell },
+    (t) => {
+      const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-var-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+      const stubExe = path.join(dir, 'nohitch-runtime.exe');
+      const titleExe = path.join(dir, 'title.exe');
+      const logsDir = path.join(dir, 'logs');
+      buildStubRuntimeExe(stubExe);
+      fs.writeFileSync(titleExe, 'stub title', 'utf8');
+
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
+      );
+
+      const psLines = [
+        'Remove-Item -LiteralPath Env:\\LARP_FRAME_TIMELINE -ErrorAction SilentlyContinue',
+        'Remove-Item -LiteralPath Env:\\LARP_BIND_CACHE -ErrorAction SilentlyContinue',
+        "$env:LARP_D3D12_GBV = '1'",
+        `& ${psQuote(SCRIPT_PATH)} -RuntimeExe ${psQuote(stubExe)} -TitleExe ${psQuote(titleExe)} -LogDir ${psQuote(logsDir)} -Variant bind-cache`,
+        'Write-Output ("AFTER_TIMELINE_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_FRAME_TIMELINE))',
+        'Write-Output ("AFTER_BIND_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_BIND_CACHE))',
+        'Write-Output ("AFTER_GBV_VAL=" + [System.Environment]::GetEnvironmentVariable("LARP_D3D12_GBV", "Process"))',
+      ];
+
+      const res = spawnSync(
+        shellExe,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psLines.join('; ')],
+        { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env: cleanEnv }
+      );
+      assert.equal(res.status, 0, `${shellExe} failed: ${res.stderr || res.stdout}`);
+
+      const logName = fs.readdirSync(logsDir).find((f) => f.endsWith('.log'));
+      assert.ok(logName, 'expected log file from bind-cache launch');
+      const childEnv = parseChildLarpEnv(fs.readFileSync(path.join(logsDir, logName), 'utf8'));
+
+      assert.equal('LARP_D3D12_GBV' in childEnv, false, `${shellExe}: LARP_D3D12_GBV leaked into bind-cache child`);
+      assert.deepEqual({ ...childEnv }, {
+        LARP_BIND_CACHE: '1',
+        LARP_FRAME_TIMELINE: '1',
+      });
+      assert.match(res.stdout, /^AFTER_TIMELINE_EXISTS=False\r?$/m);
+      assert.match(res.stdout, /^AFTER_BIND_EXISTS=False\r?$/m);
+      assert.match(res.stdout, /^AFTER_GBV_VAL=1\r?$/m);
+    }
+  );
+}
+
+test('restores caller env vars and removes added vars even when wpr -cancel throws during finally cleanup', { skip: !IS_WINDOWS }, (t) => {
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-ab-wpr-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const badRuntime = path.join(dir, 'not-a-valid-exe.exe');
@@ -344,22 +497,31 @@ test('restores caller env vars even when wpr -cancel throws during finally clean
   fs.writeFileSync(badRuntime, 'not a valid win32 PE executable', 'utf8');
   fs.writeFileSync(titleExe, 'stub title', 'utf8');
 
-  const psCmd = [
-    "$env:LARP_BIND_CACHE = '1'",
-    "$env:LARP_BARRIER_COALESCE = '1'",
-    "function global:wpr { param([Parameter(ValueFromRemainingArguments=$true)]$a) if ($a -contains '-start') { $global:LASTEXITCODE = 0; return }; throw 'simulated wpr -cancel error' }",
-    `try { & ${psQuote(SCRIPT_PATH)} -RuntimeExe ${psQuote(badRuntime)} -TitleExe ${psQuote(titleExe)} -LogDir ${psQuote(logsDir)} -Variant baseline -EtwSeconds 5 } catch { Write-Output ('CAUGHT=' + $_.Exception.Message) }`,
-    'Write-Output ("RESTORED_BIND=" + [System.Environment]::GetEnvironmentVariable("LARP_BIND_CACHE", "Process"))',
-    'Write-Output ("RESTORED_BC=" + [System.Environment]::GetEnvironmentVariable("LARP_BARRIER_COALESCE", "Process"))',
-  ].join('; ');
-
-  const res = spawnSync(
-    PS_EXE,
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
-    { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir() }
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !/^LARP_/i.test(k))
   );
-  assert.equal(res.status, 0, res.stderr || res.stdout);
-  assert.match(res.stdout, /^CAUGHT=/m);
-  assert.match(res.stdout, /^RESTORED_BIND=1\r?$/m);
-  assert.match(res.stdout, /^RESTORED_BC=1\r?$/m);
+
+  for (const shellExe of AVAILABLE_SHELLS) {
+    const psCmd = [
+      'Remove-Item -LiteralPath Env:\\LARP_FRAME_TIMELINE -ErrorAction SilentlyContinue',
+      "$env:LARP_BIND_CACHE = '1'",
+      "$env:LARP_D3D12_GBV = '1'",
+      "function global:wpr { param([Parameter(ValueFromRemainingArguments=$true)]$a) if ($a -contains '-start') { $global:LASTEXITCODE = 0; return }; throw 'simulated wpr -cancel error' }",
+      `try { & ${psQuote(SCRIPT_PATH)} -RuntimeExe ${psQuote(badRuntime)} -TitleExe ${psQuote(titleExe)} -LogDir ${psQuote(logsDir)} -Variant baseline -EtwSeconds 5 } catch { Write-Output ('CAUGHT=' + $_.Exception.Message) }`,
+      'Write-Output ("TIMELINE_EXISTS=" + (Test-Path -LiteralPath Env:\\LARP_FRAME_TIMELINE))',
+      'Write-Output ("RESTORED_BIND=" + [System.Environment]::GetEnvironmentVariable("LARP_BIND_CACHE", "Process"))',
+      'Write-Output ("RESTORED_GBV=" + [System.Environment]::GetEnvironmentVariable("LARP_D3D12_GBV", "Process"))',
+    ].join('; ');
+
+    const res = spawnSync(
+      shellExe,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psCmd],
+      { encoding: 'utf8', windowsHide: true, cwd: os.tmpdir(), env: cleanEnv }
+    );
+    assert.equal(res.status, 0, `${shellExe}: ${res.stderr || res.stdout}`);
+    assert.match(res.stdout, /^CAUGHT=/m);
+    assert.match(res.stdout, /^TIMELINE_EXISTS=False\r?$/m, `${shellExe}: LARP_FRAME_TIMELINE leaked after wpr error`);
+    assert.match(res.stdout, /^RESTORED_BIND=1\r?$/m);
+    assert.match(res.stdout, /^RESTORED_GBV=1\r?$/m);
+  }
 });

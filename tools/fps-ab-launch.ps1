@@ -3,12 +3,18 @@
     Single-variable A/B FPS profiling launcher for NoHitch Runtime.
 
 .DESCRIPTION
-    Windows PowerShell 5.1+ compatible launcher that resets every FPS profiling
-    environment toggle to an explicit baseline with LARP_FRAME_TIMELINE=1 enabled,
-    then flips exactly one variable for each named A/B variant.
+    Windows PowerShell 5.1+ and PowerShell 7+ compatible launcher that snapshots
+    every inherited Env:LARP_* variable into meta.json (inheritedLarpEnv), removes
+    every inherited LARP_* variable except an explicit runtime asset-path preserve
+    list (LARP_MNK_BINDINGS, LARP_STREAMLINE_DIR, LARP_DLSS_PATH, LARP_FSR_PATH),
+    then sets ONLY LARP_FRAME_TIMELINE=1 plus optional -Resolution/-FrameRate and
+    the single named A/B variant toggle. On exit, every LARP_* variable added
+    during the run is removed with Remove-Item and all snapshotted caller
+    variables are restored cleanly.
 
-    Use -DryRun to emit the resolved launch plan, effective environment, and
-    single-variable diff as JSON without launching any process or touching disk.
+    Use -DryRun to emit the resolved launch plan, inherited snapshot, effective
+    environment, and single-variable diff as JSON without launching any process
+    or touching disk.
 
 .EXAMPLE
     .\tools\fps-ab-launch.ps1 -RuntimeExe .\nohitch-runtime.exe -TitleExe .\title.exe -LogDir .\logs -Variant bind-cache -DryRun
@@ -68,31 +74,31 @@ $LogDir = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($LogDir)
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
+$PreservedLarpEnvNames = @(
+    'LARP_DLSS_PATH',
+    'LARP_FSR_PATH',
+    'LARP_MNK_BINDINGS',
+    'LARP_STREAMLINE_DIR'
+)
+
+function Set-ProcessEnvVar {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [AllowNull()]
+        [object]$Value
+    )
+    if ($null -eq $Value -or ([string]$Value) -eq '') {
+        Remove-Item -LiteralPath "Env:\$Name" -ErrorAction SilentlyContinue
+    }
+    else {
+        [System.Environment]::SetEnvironmentVariable($Name, [string]$Value, 'Process')
+    }
+}
+
 function Get-BaselineEnv {
     $envMap = [ordered]@{
-        'LARP_ASYNC_COMPUTE'           = '0'
-        'LARP_ASYNC_SUBMIT'            = '0'
-        'LARP_BARRIER_COALESCE'        = $null
-        'LARP_BIND_CACHE'              = '0'
-        'LARP_CARD_TIMES'              = '0'
-        'LARP_COMPUTE_DIRECT'          = $null
-        'LARP_COMPUTE_QUEUE'           = $null
-        'LARP_CORES'                   = 'fast'
-        'LARP_DLSSFG_DIAG'             = $null
-        'LARP_EDGE_DPI_AWARE'          = $null
-        'LARP_EDGE_LINEAR'             = $null
-        'LARP_EDGE_SCALING'            = $null
-        'LARP_FRAME_TIMELINE'          = '1'
-        'LARP_HEAP_CHECK'              = $null
-        'LARP_HEAP_COPY_QUEUE'         = '1'
-        'LARP_ONE_QUEUE'               = $null
-        'LARP_PIPELINE_WORKERS'        = $null
-        'LARP_RESOLUTION_MAX'          = $null
-        'LARP_SHADER_REPLACE'          = $null
-        'LARP_SHADOW_DIAG'             = $null
-        'LARP_SUBRENDER_WORKERS'       = '8'
-        'LARP_TILED_SHADOW_LANE_PAIRS' = $null
-        'LARP_UPSCALER_SCALE'          = $null
+        'LARP_FRAME_TIMELINE' = '1'
     }
     return $envMap
 }
@@ -113,6 +119,33 @@ function Format-CommandArg {
         return '"' + ($Value -replace '"', '\"') + '"'
     }
     return $Value
+}
+
+$inheritedLarpEnv = [ordered]@{}
+$rawLarpEntries = @(Get-ChildItem -Path 'Env:LARP_*' -ErrorAction SilentlyContinue)
+if ($rawLarpEntries.Count -gt 0) {
+    $rawLarpEntries = @($rawLarpEntries | Sort-Object Name)
+}
+foreach ($entry in $rawLarpEntries) {
+    $inheritedLarpEnv[[string]$entry.Name] = [string]$entry.Value
+}
+
+$preservedLarpEnv = [ordered]@{}
+$clearedLarpEnvNames = @()
+foreach ($name in $inheritedLarpEnv.Keys) {
+    $isPreserved = $false
+    foreach ($p in $PreservedLarpEnvNames) {
+        if ($name -ieq $p) {
+            $isPreserved = $true
+            break
+        }
+    }
+    if ($isPreserved) {
+        $preservedLarpEnv[$name] = $inheritedLarpEnv[$name]
+    }
+    else {
+        $clearedLarpEnvNames += $name
+    }
 }
 
 $baselineEnv = Get-BaselineEnv
@@ -189,21 +222,25 @@ $formattedArgs = @($arguments | ForEach-Object { Format-CommandArg -Value $_ })
 $commandLine = (Format-CommandArg -Value $RuntimeExe) + ' ' + ($formattedArgs -join ' ')
 
 $plan = [ordered]@{
-    dryRun       = [bool]$DryRun
-    variant      = $Variant
-    runtimeExe   = $RuntimeExe
-    titleExe     = $TitleExe
-    logDir       = $LogDir
-    logFile      = $logFile
-    metaFile     = $metaFile
-    arguments    = $arguments
-    commandLine  = $commandLine
-    etwSeconds   = $EtwSeconds
-    etwTraceFile = $etwTraceFile
-    etwCommands  = $etwCommands
-    baselineEnv  = $baselineEnv
-    env          = $effectiveEnv
-    envDiff      = $envDiff
+    dryRun            = [bool]$DryRun
+    variant           = $Variant
+    runtimeExe        = $RuntimeExe
+    titleExe          = $TitleExe
+    logDir            = $LogDir
+    logFile           = $logFile
+    metaFile          = $metaFile
+    arguments         = $arguments
+    commandLine       = $commandLine
+    etwSeconds        = $EtwSeconds
+    etwTraceFile      = $etwTraceFile
+    etwCommands       = $etwCommands
+    preservedLarpKeys = @($PreservedLarpEnvNames)
+    inheritedLarpEnv  = $inheritedLarpEnv
+    preservedLarpEnv  = $preservedLarpEnv
+    clearedLarpEnv    = @($clearedLarpEnvNames)
+    baselineEnv       = $baselineEnv
+    env               = $effectiveEnv
+    envDiff           = $envDiff
 }
 
 if ($DryRun) {
@@ -223,16 +260,27 @@ if (-not (Test-Path -LiteralPath $LogDir -PathType Container)) {
 
 [System.IO.File]::WriteAllText($metaFile, (($plan | ConvertTo-Json -Depth 6) + "`n"), $Utf8NoBom)
 
-$savedEnv = @{}
+$savedNonLarpEnv = @{}
 foreach ($key in $effectiveEnv.Keys) {
-    $savedEnv[$key] = [System.Environment]::GetEnvironmentVariable($key, 'Process')
-    $val = $effectiveEnv[$key]
-    $targetVal = if ($null -eq $val) { $null } else { [string]$val }
-    [System.Environment]::SetEnvironmentVariable($key, $targetVal, 'Process')
+    if ($key -notmatch '^LARP_') {
+        if (Test-Path -LiteralPath "Env:\$key") {
+            $savedNonLarpEnv[$key] = (Get-Item -LiteralPath "Env:\$key").Value
+        }
+        else {
+            $savedNonLarpEnv[$key] = $null
+        }
+    }
 }
 
 $wprStarted = $false
 try {
+    foreach ($name in $clearedLarpEnvNames) {
+        Remove-Item -LiteralPath "Env:\$name" -ErrorAction SilentlyContinue
+    }
+    foreach ($key in $effectiveEnv.Keys) {
+        Set-ProcessEnvVar -Name $key -Value $effectiveEnv[$key]
+    }
+
     if ($EtwSeconds -gt 0) {
         $wprCmd = Get-Command 'wpr' -ErrorAction SilentlyContinue
         if (-not $wprCmd) {
@@ -291,7 +339,14 @@ finally {
             $ErrorActionPreference = $prevEap
         }
     }
-    foreach ($key in $savedEnv.Keys) {
-        [System.Environment]::SetEnvironmentVariable($key, $savedEnv[$key], 'Process')
+    $currentLarpEntries = @(Get-ChildItem -Path 'Env:LARP_*' -ErrorAction SilentlyContinue)
+    foreach ($entry in $currentLarpEntries) {
+        Remove-Item -LiteralPath "Env:\$($entry.Name)" -ErrorAction SilentlyContinue
+    }
+    foreach ($key in $inheritedLarpEnv.Keys) {
+        Set-ProcessEnvVar -Name $key -Value $inheritedLarpEnv[$key]
+    }
+    foreach ($key in $savedNonLarpEnv.Keys) {
+        Set-ProcessEnvVar -Name $key -Value $savedNonLarpEnv[$key]
     }
 }
