@@ -27,8 +27,15 @@
 //! persons to whom the Software is furnished to do so, subject to the
 //! following conditions: the above copyright notice and this permission
 //! notice shall be included in all copies or substantial portions of the
-//! Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-//! EXPRESS OR IMPLIED.
+//! Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+//! IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+//! FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+//! AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+//! LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+//! FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+//! DEALINGS IN THE SOFTWARE.
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -274,7 +281,7 @@ impl Layout {
             && matches!(d.block, 1 | 4)
             && d.samples.is_power_of_two()
             && d.samples <= 8
-            && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
+            && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1 && block_log2 != 0))
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
@@ -900,5 +907,35 @@ impl Texture {
             size,
             alignment,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn desc(swizzle: Swizzle, samples: u32) -> Desc {
+        Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples,
+            swizzle,
+        }
+    }
+
+    /// A linear layout's size and addresses leave samples out (addrlib has
+    /// no multisampled linear surface), so one is refused, not undersized.
+    #[test]
+    fn multisampled_linear_layout_is_refused() {
+        assert!(Layout::new(&desc(Swizzle::LINEAR, 1)).is_ok());
+        assert!(Layout::new(&desc(Swizzle::SW_64KB_D, 4)).is_ok());
+        for samples in [2, 4, 8] {
+            assert!(matches!(Layout::new(&desc(Swizzle::LINEAR, samples)), Err(Error::Invalid)), "{samples}");
+        }
     }
 }

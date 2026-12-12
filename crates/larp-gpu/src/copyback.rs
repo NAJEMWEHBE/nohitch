@@ -107,6 +107,9 @@ fn add(i: usize, n: u64) {
 // ----- Read Maps -----
 
 /// The mode of the title's lock this Map of texture `resource` serves, if
+/// `out` is that lock. The title's texture-lock path maps a texture with Map
+/// (sub 0, the subresource's range, out = the lock itself), so `out` is a
+/// title texture-lock record whose +0x30 is the
 /// title's texture, whose +0x20 is this resource, and whose +0x3C is the
 /// mode the caller set (1 read, 2 write, 3 read-write, 4 discard, 5
 /// no-overwrite) [V]. Anything else has no mode here (`None`).
@@ -291,6 +294,7 @@ pub mod check {
         buffers::judge_read(address);
     }
 
+    /// A water region-map CPU sample begins: the views' count
     /// is at query+12, their addresses at +24 and +120, 32 bytes apart;
     /// each a region map's readback buffer (`buffers`).
     pub fn read_views(query: usize) {
@@ -311,6 +315,7 @@ pub mod check {
     /// Which water set a sampler reads.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum WaterSet {
+        /// The shallow-water composite.
         A = 0,
         /// The compressed height fields' ring (`tex_water_set_b_sample_cpu`).
         B = 1,

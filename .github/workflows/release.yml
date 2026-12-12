@@ -25,8 +25,11 @@ on:
 permissions:
   contents: write
 
+# One key per release tag for both triggers (a tag push's ref name is
+# `v<version>`; a manual run's input is checked below to be the exact
+# version), so two runs for one release wait for each other.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
   cancel-in-progress: false
 
 env:
@@ -73,13 +76,18 @@ jobs:
           if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+([\-+][0-9A-Za-z\.-]+)?$') {
             throw "Version '$version' is not MAJOR.MINOR.PATCH[-pre]."
           }
+          # The concurrency group takes a manual run's input as typed.
+          if ($env:GITHUB_EVENT_NAME -ne 'push' -and [string]$raw -cne $version) {
+            throw "Give the version as '$version' (no leading v, no spaces)."
+          }
           $deckToml = Get-Content -LiteralPath app/src-tauri/Cargo.toml -Raw
           if ($deckToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             if ($Matches[1] -ne $version) {
               Write-Host "::warning::Release $version differs from app/src-tauri/Cargo.toml version $($Matches[1])."
             }
           }
-          $prerelease = if ($version.Contains('-')) { 'true' } else { 'false' }
+          # A hyphen after `+` is build metadata (1.1.0+build-7), not a pre-release.
+          $prerelease = if (($version -split '\+', 2)[0].Contains('-')) { 'true' } else { 'false' }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -378,6 +386,26 @@ jobs:
           path: release-upload/
           if-no-files-found: error
           retention-days: 14
+
+      # The action updates the release a tag already has, draft flag too: a
+      # manual draft run must not turn a published release back into a draft.
+      # This endpoint returns published releases only (404 for none or a draft).
+      - name: Refuse a draft over a published release
+        if: github.event_name == 'workflow_dispatch' && inputs.draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          $out = (gh api "repos/$($env:GITHUB_REPOSITORY)/releases/tags/$($env:RELEASE_TAG)" --jq '.draft' 2>&1 | Out-String).Trim()
+          $code = $LASTEXITCODE
+          if ($code -eq 0 -and $out -eq 'false') {
+            throw "Release $($env:RELEASE_TAG) is already published; a draft run would turn it back into a draft. Untick draft, or pick a new version."
+          }
+          if ($code -ne 0 -and $out -notmatch 'HTTP 404') {
+            throw "Could not check release $($env:RELEASE_TAG) (gh exit $code): $out"
+          }
+          Write-Host "No published release for $($env:RELEASE_TAG): the draft goes ahead."
+          exit 0
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

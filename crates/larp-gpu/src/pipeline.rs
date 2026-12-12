@@ -1071,6 +1071,11 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// The pipelines' line of a load that lasts too long (`crate::loading`).
+pub(crate) fn loading_line() -> String {
+    make::loading_line()
+}
+
 /// What the PC can still commit, in bytes (`make::available_commit_bytes`);
 /// `None` when the system does not say.
 pub fn available_commit_bytes() -> Option<u64> {

@@ -1924,6 +1924,7 @@ impl Shadow {
     /// A host typed buffer view begins a whole number of elements into its
     /// buffer (`FirstElement`); the console's begins at any address on 4
     /// bytes. The title's views of 12-byte elements (R32G32B32: the entity
+    /// boxes the shadow tile classifier reads, which the title puts on a
     /// transient page on 16 bytes each frame) are so on an element of the
     /// copy's buffer one time in three, and the other two the view read
     /// nothing. A buffer placed in the same host heap 64 KiB further moves
@@ -4000,6 +4001,8 @@ fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), 
 ///
 /// The title describes the placed views of its vertex and index buffers
 /// with the buffer's count x stride rounded up to 16 B
+/// (in its 16-bit and raw buffer SRV helpers; its buffer resource creation
+/// sizes their API resource so too), while their memory is count x stride, allocated on 16 B, and
 /// such a buffer with no API resource is registered with count x stride
 /// (`crate::bufobj`). The view's elements end inside count x stride; the 4
 /// to 12 bytes past it are the allocation's alignment. Found by the padded

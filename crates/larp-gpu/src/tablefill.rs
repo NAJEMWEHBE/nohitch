@@ -41,6 +41,8 @@ pub(crate) enum Described {
     /// table.
     #[default]
     None,
+    /// The table of a fill, with the layout the fill was given (title
+    /// descriptor-table layout data).
     Transient(u64),
     /// Persistent table `i` of the title's array.
     Persistent(u32),

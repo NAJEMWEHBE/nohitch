@@ -290,7 +290,11 @@ export function TelemetryOscilloscope({
         onClick={handleClick}
       />
       <div className="kd-scope-legend">
-        <div>{t('oscilloscope.legendHint')}</div>
+        <div>
+          {activeSample
+            ? t('oscilloscope.legendHint')
+            : t('oscilloscope.waitingForRuntime')}
+        </div>
         {activeSample && (
           <div className="kd-cursor-chip kd-scope-cursor">
             <span>
@@ -300,13 +304,25 @@ export function TelemetryOscilloscope({
               <bdi dir="ltr">{t('oscilloscope.cursorTotal', { ms: activeSample.frame.frame_time_ms.toFixed(2) })}</bdi>
             </span>
             <span>
-              <bdi dir="ltr">{t('oscilloscope.cursorCpu', { ms: activeSample.frame.cpu_ms.toFixed(1) })}</bdi>
+              <bdi dir="ltr">
+                {activeSample.frame.cpu_ms > 0
+                  ? t('oscilloscope.cursorCpu', { ms: activeSample.frame.cpu_ms.toFixed(1) })
+                  : t('oscilloscope.cursorCpuEmpty')}
+              </bdi>
             </span>
             <span>
-              <bdi dir="ltr">{t('oscilloscope.cursorGpu', { ms: activeSample.frame.gpu_ms.toFixed(1) })}</bdi>
+              <bdi dir="ltr">
+                {activeSample.frame.gpu_ms > 0
+                  ? t('oscilloscope.cursorGpu', { ms: activeSample.frame.gpu_ms.toFixed(1) })
+                  : t('oscilloscope.cursorGpuEmpty')}
+              </bdi>
             </span>
             <span>
-              <bdi dir="ltr">{t('oscilloscope.cursorQueue', { depth: activeSample.frame.shader_queue_depth })}</bdi>
+              <bdi dir="ltr">
+                {t('oscilloscope.cursorQueue', {
+                  depth: activeSample.frame.shader_queue_depth > 0 ? activeSample.frame.shader_queue_depth : '—',
+                })}
+              </bdi>
             </span>
             <span>
               <bdi dir="ltr">

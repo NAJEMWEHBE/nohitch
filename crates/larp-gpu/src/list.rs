@@ -1598,6 +1598,7 @@ fn read_back(
 }
 
 /// The title's copy of a readback item's level, where it states it
+/// (its texture-memory readback copy, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
@@ -1920,6 +1921,12 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     }
 }
 
+/// Whether `n` results of `each` bytes from `offset` end inside a buffer of
+/// `size` bytes (at its end at most).
+fn results_fit(offset: u64, n: u64, each: u64, size: u64) -> bool {
+    n.checked_mul(each).and_then(|bytes| offset.checked_add(bytes)).is_some_and(|end| end <= size)
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Occlusion
 /// counts (0) of an occlusion heap are the answers the host counted
@@ -1947,7 +1954,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !results_fit(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -1967,7 +1974,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !results_fit(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2974,5 +2981,19 @@ mod tests {
         );
         assert_eq!(parts_wait_dup.len(), 1);
         assert_eq!(parts_wait_dup[0].2, vec![0]);
+    }
+
+    #[test]
+    fn query_results_must_end_inside_the_buffer() {
+        assert!(results_fit(0, 2, 8, 16), "ending exactly at the buffer's end");
+        assert!(results_fit(8, 1, 8, 16));
+        assert!(!results_fit(8, 2, 8, 16));
+        assert!(!results_fit(0, 1, 88, 80));
+    }
+
+    #[test]
+    fn a_huge_offset_does_not_wrap_into_the_buffer() {
+        assert!(!results_fit(u64::MAX - 7, 2, 8, 16));
+        assert!(!results_fit(8, u64::MAX / 4, 8, 16));
     }
 }
