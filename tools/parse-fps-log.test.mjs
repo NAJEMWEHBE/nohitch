@@ -10,6 +10,8 @@ import {
   stripAnsi,
   parseFpsLine,
   parseTimelineLine,
+  parseHeapTimelineLine,
+  parseLockfreeStatsLine,
   parseDlssFgLine,
   parsePresentIntervalsLine,
   parseReflexLine,
@@ -307,4 +309,134 @@ test('CLI runs single-log JSON mode and --compare with --md-out end to end', (t)
   assert.match(mdContent, /IMPROVED/);
   assert.match(mdContent, /57\.6/);
   assert.match(mdContent, /44\.0/);
+  // Existing logs without heap-timeline or lockfree-views lines stay clean (no extra rows)
+  assert.doesNotMatch(mdContent, /Heap pass/i);
+  assert.doesNotMatch(mdContent, /Unwatched submit/i);
+  assert.doesNotMatch(mdContent, /Lock-free/i);
+});
+
+test('parseHeapTimelineLine parses PR #78 5-second heap timeline lines including ANSI codes', () => {
+  const line =
+    '\u001b[2m2026-12-12T10:00:15.102Z\u001b[0m \u001b[32m INFO\u001b[0m larp_gpu::host: frame timeline: heap pass 1.00 passes/frame, walk 0.75 ms/frame, 120 views, 14 copies; unwatched whole copies at submit 2.50 ms/frame 5.0 MB/frame (3 copies), heap-pass share 1.50 ms/frame 3.0 MB/frame (asked 4.0 MB over 2 copies, 1 skipped by the 1/frame gate)';
+  const parsed = parseHeapTimelineLine(line);
+  assert.ok(parsed);
+  assert.equal(parsed.passesPerFrame, 1.0);
+  assert.equal(parsed.walkMs, 0.75);
+  assert.equal(parsed.views, 120);
+  assert.equal(parsed.copies, 14);
+  assert.equal(parsed.unwatchedMs, 2.5);
+  assert.equal(parsed.unwatchedMb, 5.0);
+  assert.equal(parsed.unwatchedCopies, 3);
+  assert.equal(parsed.heapShareMs, 1.5);
+  assert.equal(parsed.heapShareMb, 3.0);
+  assert.equal(parsed.askedMb, 4.0);
+  assert.equal(parsed.askedCopies, 2);
+  assert.equal(parsed.skippedByGate, 1);
+  assert.equal(parseHeapTimelineLine('unrelated info line'), null);
+});
+
+test('parseLockfreeStatsLine parses PR #79 5-second lockfree views stats lines including ANSI codes', () => {
+  const line =
+    '\u001b[2m2026-12-12T10:00:15.103Z\u001b[0m \u001b[32m INFO\u001b[0m larp_gpu::host: frame timeline: lockfree views per frame: made fast 2400 hits / 12 misses (99.5% hit); VIEWS cache 8100 hits / 40 misses (99.5% hit)';
+  const parsed = parseLockfreeStatsLine(line);
+  assert.ok(parsed);
+  assert.equal(parsed.madeHits, 2400);
+  assert.equal(parsed.madeMisses, 12);
+  assert.equal(parsed.madeHitPct, 99.5);
+  assert.equal(parsed.viewsHits, 8100);
+  assert.equal(parsed.viewsMisses, 40);
+  assert.equal(parsed.viewsHitPct, 99.5);
+  assert.equal(parseLockfreeStatsLine('unrelated info line'), null);
+});
+
+test('summarizeFpsLog and compareFpsLogs aggregate PR #78/#79 gameplay medians and render Markdown rows only when present in either log', () => {
+  const baseWithHeap = [
+    // Menu window (filtered out by --min-draws 1000)
+    '2026-12-12T10:00:00.100Z  INFO larp_gpu::host: 120.0 fps, 8.3 ms/frame (2.1 ms preparing: copies 0.0 ms 0.0 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 42 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:00:00.102Z  INFO larp_gpu::host: frame timeline: heap pass 0.00 passes/frame, walk 0.01 ms/frame, 2 views, 0 copies; unwatched whole copies at submit 0.00 ms/frame 0.0 MB/frame (0 copies), heap-pass share 0.00 ms/frame 0.0 MB/frame (asked 0.0 MB over 0 copies, 0 skipped by the 1/frame gate)',
+    // Gameplay windows
+    '2026-12-12T10:00:10.100Z  INFO larp_gpu::host: 16.0 fps, 62.5 ms/frame (24.0 ms preparing: copies 0.2 ms 0.4 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8000 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:00:10.102Z  INFO larp_gpu::host: frame timeline: heap pass 1.00 passes/frame, walk 2.20 ms/frame, 180 views, 18 copies; unwatched whole copies at submit 3.00 ms/frame 6.0 MB/frame (4 copies), heap-pass share 1.80 ms/frame 3.6 MB/frame (asked 5.0 MB over 3 copies, 2 skipped by the 1/frame gate)',
+    '2026-12-12T10:00:15.100Z  INFO larp_gpu::host: 17.4 fps, 57.6 ms/frame (23.3 ms preparing: copies 0.1 ms 0.3 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8134 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:00:15.102Z  INFO larp_gpu::host: frame timeline: heap pass 1.00 passes/frame, walk 2.00 ms/frame, 160 views, 16 copies; unwatched whole copies at submit 2.40 ms/frame 4.8 MB/frame (3 copies), heap-pass share 1.40 ms/frame 2.8 MB/frame (asked 4.0 MB over 2 copies, 1 skipped by the 1/frame gate)',
+  ].join('\n');
+
+  const candWithHeapAndLockfree = [
+    // Menu window (filtered out)
+    '2026-12-12T10:05:00.100Z  INFO larp_gpu::host: 120.0 fps, 8.3 ms/frame (2.1 ms preparing: copies 0.0 ms 0.0 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 40 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:05:00.103Z  INFO larp_gpu::host: frame timeline: lockfree views per frame: made fast 5 hits / 5 misses (50.0% hit); VIEWS cache 10 hits / 10 misses (50.0% hit)',
+    // Gameplay windows
+    '2026-12-12T10:05:10.100Z  INFO larp_gpu::host: 22.0 fps, 45.5 ms/frame (17.0 ms preparing: copies 0.1 ms 0.3 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8100 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:05:10.102Z  INFO larp_gpu::host: frame timeline: heap pass 1.00 passes/frame, walk 1.50 ms/frame, 140 views, 12 copies; unwatched whole copies at submit 1.80 ms/frame 3.6 MB/frame (2 copies), heap-pass share 1.00 ms/frame 2.0 MB/frame (asked 3.0 MB over 2 copies, 1 skipped by the 1/frame gate)',
+    '2026-12-12T10:05:10.103Z  INFO larp_gpu::host: frame timeline: lockfree views per frame: made fast 2500 hits / 25 misses (99.0% hit); VIEWS cache 8200 hits / 82 misses (99.0% hit)',
+    '2026-12-12T10:05:15.100Z  INFO larp_gpu::host: 22.7 fps, 44.0 ms/frame (16.5 ms preparing: copies 0.1 ms 0.3 MB; 0.0 ms on the GPU; 0.1 ms copying back 0.0 MB), 8150 draws/frame; dropped per frame: 0',
+    '2026-12-12T10:05:15.102Z  INFO larp_gpu::host: frame timeline: heap pass 1.00 passes/frame, walk 1.30 ms/frame, 120 views, 10 copies; unwatched whole copies at submit 1.40 ms/frame 2.8 MB/frame (2 copies), heap-pass share 0.80 ms/frame 1.6 MB/frame (asked 2.4 MB over 1 copies, 1 skipped by the 1/frame gate)',
+    '2026-12-12T10:05:15.103Z  INFO larp_gpu::host: frame timeline: lockfree views per frame: made fast 2700 hits / 13 misses (99.5% hit); VIEWS cache 8400 hits / 20 misses (99.8% hit)',
+  ].join('\n');
+
+  const base = summarizeFpsLog(parseFpsLog(baseWithHeap), { minDraws: 1000 });
+  const cand = summarizeFpsLog(parseFpsLog(candWithHeapAndLockfree), { minDraws: 1000 });
+
+  assert.ok(base.heapTimeline);
+  assert.equal(base.heapTimeline.count, 2);
+  assert.equal(base.heapTimeline.walkMs, 2.1);
+  assert.equal(base.heapTimeline.unwatchedMs, 2.7);
+  assert.equal(base.heapTimeline.unwatchedMb, 5.4);
+  assert.equal(base.heapTimeline.heapShareMs, 1.6);
+  assert.equal(base.heapTimeline.skippedByGate, 1.5);
+  assert.equal(base.lockfreeViews, null);
+
+  assert.ok(cand.heapTimeline);
+  assert.equal(cand.heapTimeline.count, 2);
+  assert.equal(cand.heapTimeline.walkMs, 1.4);
+  assert.equal(cand.heapTimeline.unwatchedMs, 1.6);
+
+  assert.ok(cand.lockfreeViews);
+  assert.equal(cand.lockfreeViews.count, 2);
+  assert.equal(cand.lockfreeViews.madeHits, 2600);
+  assert.equal(cand.lockfreeViews.madeHitPct, 99.25);
+  assert.equal(cand.lockfreeViews.viewsHits, 8300);
+  assert.equal(cand.lockfreeViews.viewsHitPct, 99.4);
+
+  const summaryText = formatSummaryText(cand);
+  assert.match(summaryText, /Heap pass:/i);
+  assert.match(summaryText, /Lock-free:/i);
+
+  const cmp = compareFpsLogs(base, cand);
+  assert.ok(cmp.heapTimelineDeltas);
+  assert.equal(cmp.heapTimelineDeltas.walkMs.baseline, 2.1);
+  assert.equal(cmp.heapTimelineDeltas.walkMs.candidate, 1.4);
+  assert.ok(cmp.heapTimelineDeltas.walkMs.delta < 0);
+
+  // Present in candidate only -> still included in JSON & Markdown table
+  assert.ok(cmp.lockfreeViewsDeltas);
+  assert.equal(cmp.lockfreeViewsDeltas.madeHitPct.baseline, null);
+  assert.equal(cmp.lockfreeViewsDeltas.madeHitPct.candidate, 99.25);
+  assert.equal(cmp.lockfreeViewsDeltas.viewsHitPct.baseline, null);
+  assert.equal(cmp.lockfreeViewsDeltas.viewsHitPct.candidate, 99.4);
+
+  const md = formatCompareMarkdown(cmp);
+  assert.match(md, /Heap pass walk/);
+  assert.match(md, /Unwatched submit copies/);
+  assert.match(md, /Lock-free made fast hit rate/);
+  assert.match(md, /Lock-free VIEWS cache hit rate/);
+  assert.match(md, /99\.3%/);
+  assert.match(md, /99\.4%/);
+
+  const cmpText = formatCompareText(cmp);
+  assert.match(cmpText, /Heap pass/i);
+  assert.match(cmpText, /Lock-free/i);
+
+  // When absent in both logs, extra rows are omitted cleanly
+  const cleanBase = summarizeFpsLog(parseFpsLog(REALISTIC_BASELINE_LOG));
+  const cleanCand = summarizeFpsLog(parseFpsLog(REALISTIC_CANDIDATE_IMPROVED_LOG));
+  assert.equal(cleanBase.heapTimeline, null);
+  assert.equal(cleanBase.lockfreeViews, null);
+  const cleanCmp = compareFpsLogs(cleanBase, cleanCand);
+  assert.equal(cleanCmp.heapTimelineDeltas, null);
+  assert.equal(cleanCmp.lockfreeViewsDeltas, null);
+  const cleanMd = formatCompareMarkdown(cleanCmp);
+  assert.doesNotMatch(cleanMd, /Heap pass/i);
+  assert.doesNotMatch(cleanMd, /Unwatched submit/i);
+  assert.doesNotMatch(cleanMd, /Lock-free/i);
 });

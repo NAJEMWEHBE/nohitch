@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * parse-fps-log.mjs: parses NoHitch Runtime stderr logs for FPS, frame timeline,
- * DLSS frame generation, present interval gaps, and Reflex sleep telemetry.
+ * heap-pass unwatched copies, lock-free view hit/miss stats, DLSS frame generation,
+ * present interval gaps, and Reflex sleep telemetry.
  *
  * Usage:
  *   node tools/parse-fps-log.mjs <log-file> [--min-draws 1000] [--json] [--md-out <path>]
@@ -43,6 +44,36 @@ const PRESENT_STEP_RE =
 
 const REFLEX_LINE_RE =
   /Reflex since the last line:\s+(\d+)\s+sleeps before a game tick,\s+(\d+(?:\.\d+)?)\s+ms on average,\s+the longest\s+(\d+(?:\.\d+)?)\s+ms/;
+
+const HEAP_TIMELINE_RE =
+  /frame timeline:\s+heap pass\s+(\d+(?:\.\d+)?)\s+passes\/frame,\s+walk\s+(\d+(?:\.\d+)?)\s+ms\/frame,\s+(\d+(?:\.\d+)?)\s+views,\s+(\d+(?:\.\d+)?)\s+copies;\s+unwatched whole copies at submit\s+(\d+(?:\.\d+)?)\s+ms\/frame\s+(\d+(?:\.\d+)?)\s+MB\/frame\s+\((\d+(?:\.\d+)?)\s+copies\),\s+heap-pass share\s+(\d+(?:\.\d+)?)\s+ms\/frame\s+(\d+(?:\.\d+)?)\s+MB\/frame\s+\(asked\s+(\d+(?:\.\d+)?)\s+MB over\s+(\d+(?:\.\d+)?)\s+copies,\s+(\d+(?:\.\d+)?)\s+skipped by the 1\/frame gate\)/;
+
+const LOCKFREE_STATS_RE =
+  /frame timeline:\s+lockfree views per frame:\s+made fast\s+(\d+(?:\.\d+)?)\s+hits\s*\/\s*(\d+(?:\.\d+)?)\s+misses\s+\((\d+(?:\.\d+)?)%\s+hit\);\s+VIEWS cache\s+(\d+(?:\.\d+)?)\s+hits\s*\/\s*(\d+(?:\.\d+)?)\s+misses\s+\((\d+(?:\.\d+)?)%\s+hit\)/;
+
+const HEAP_TIMELINE_FIELDS = [
+  'passesPerFrame',
+  'walkMs',
+  'views',
+  'copies',
+  'unwatchedMs',
+  'unwatchedMb',
+  'unwatchedCopies',
+  'heapShareMs',
+  'heapShareMb',
+  'askedMb',
+  'askedCopies',
+  'skippedByGate',
+];
+
+const LOCKFREE_STATS_FIELDS = [
+  'madeHits',
+  'madeMisses',
+  'madeHitPct',
+  'viewsHits',
+  'viewsMisses',
+  'viewsHitPct',
+];
 
 export function stripAnsi(text) {
   return String(text).replace(ANSI_RE, '');
@@ -222,10 +253,46 @@ export function parseReflexLine(rawLine) {
   };
 }
 
+export function parseHeapTimelineLine(rawLine) {
+  const line = stripAnsi(rawLine);
+  const m = HEAP_TIMELINE_RE.exec(line);
+  if (!m) return null;
+  return {
+    passesPerFrame: Number(m[1]),
+    walkMs: Number(m[2]),
+    views: Number(m[3]),
+    copies: Number(m[4]),
+    unwatchedMs: Number(m[5]),
+    unwatchedMb: Number(m[6]),
+    unwatchedCopies: Number(m[7]),
+    heapShareMs: Number(m[8]),
+    heapShareMb: Number(m[9]),
+    askedMb: Number(m[10]),
+    askedCopies: Number(m[11]),
+    skippedByGate: Number(m[12]),
+  };
+}
+
+export function parseLockfreeStatsLine(rawLine) {
+  const line = stripAnsi(rawLine);
+  const m = LOCKFREE_STATS_RE.exec(line);
+  if (!m) return null;
+  return {
+    madeHits: Number(m[1]),
+    madeMisses: Number(m[2]),
+    madeHitPct: Number(m[3]),
+    viewsHits: Number(m[4]),
+    viewsMisses: Number(m[5]),
+    viewsHitPct: Number(m[6]),
+  };
+}
+
 export function parseFpsLog(text) {
   const lines = String(text || '').split(/\r?\n/);
   const fpsSamples = [];
   const timelineSamples = [];
+  const heapTimelineSamples = [];
+  const lockfreeStatsSamples = [];
   const dlssFgSamples = [];
   const presentIntervals = [];
   const reflexSamples = [];
@@ -246,6 +313,18 @@ export function parseFpsLog(text) {
     const timeline = parseTimelineLine(line);
     if (timeline) {
       timelineSamples.push({ ...timeline, contextDraws: lastDraws, lineNumber: i + 1 });
+      continue;
+    }
+
+    const heapTimeline = parseHeapTimelineLine(line);
+    if (heapTimeline) {
+      heapTimelineSamples.push({ ...heapTimeline, contextDraws: lastDraws, lineNumber: i + 1 });
+      continue;
+    }
+
+    const lockfreeStats = parseLockfreeStatsLine(line);
+    if (lockfreeStats) {
+      lockfreeStatsSamples.push({ ...lockfreeStats, contextDraws: lastDraws, lineNumber: i + 1 });
       continue;
     }
 
@@ -271,6 +350,8 @@ export function parseFpsLog(text) {
     totalLines: lines.length,
     fpsSamples,
     timelineSamples,
+    heapTimelineSamples,
+    lockfreeStatsSamples,
     dlssFgSamples,
     presentIntervals,
     reflexSamples,
@@ -349,6 +430,24 @@ export function summarizeFpsLog(parsed, options = {}) {
     };
   }
 
+  const activeHeapTimeline = filterSecondary(parsed.heapTimelineSamples || []);
+  let heapTimeline = null;
+  if (activeHeapTimeline.length > 0) {
+    heapTimeline = { count: activeHeapTimeline.length };
+    for (const field of HEAP_TIMELINE_FIELDS) {
+      heapTimeline[field] = round(percentile(activeHeapTimeline.map((h) => h[field]), 0.5));
+    }
+  }
+
+  const activeLockfree = filterSecondary(parsed.lockfreeStatsSamples || []);
+  let lockfreeViews = null;
+  if (activeLockfree.length > 0) {
+    lockfreeViews = { count: activeLockfree.length };
+    for (const field of LOCKFREE_STATS_FIELDS) {
+      lockfreeViews[field] = round(percentile(activeLockfree.map((l) => l[field]), 0.5));
+    }
+  }
+
   const usPerDrawValues = gameplay.map((s) => s.usPerDraw).filter((v) => v !== null);
 
   return {
@@ -364,6 +463,8 @@ export function summarizeFpsLog(parsed, options = {}) {
     drawsPerFrame: distStats(gameplay.map((s) => s.drawsPerFrame), false),
     usPerDraw: distStats(usPerDrawValues, false),
     timeline,
+    heapTimeline,
+    lockfreeViews,
     dlssFg,
     presentGaps,
     reflex,
@@ -377,6 +478,19 @@ function metricDelta(baseVal, candVal) {
   const delta = round(candVal - baseVal);
   const deltaPct = baseVal !== 0 ? round(((candVal - baseVal) / baseVal) * 100, 2) : null;
   return { baseline: baseVal, candidate: candVal, delta, deltaPct };
+}
+
+function optionalMetricDelta(baseVal, candVal) {
+  const hasBase = baseVal !== null && baseVal !== undefined;
+  const hasCand = candVal !== null && candVal !== undefined;
+  if (!hasBase && !hasCand) return null;
+  if (hasBase && hasCand) return metricDelta(baseVal, candVal);
+  return {
+    baseline: hasBase ? baseVal : null,
+    candidate: hasCand ? candVal : null,
+    delta: null,
+    deltaPct: null,
+  };
 }
 
 export function compareFpsLogs(baseline, candidate, options = {}) {
@@ -394,6 +508,8 @@ export function compareFpsLogs(baseline, candidate, options = {}) {
       candidate,
       metrics: {},
       timelineDeltas: null,
+      heapTimelineDeltas: null,
+      lockfreeViewsDeltas: null,
     };
   }
 
@@ -428,6 +544,28 @@ export function compareFpsLogs(baseline, candidate, options = {}) {
     }
   }
 
+  let heapTimelineDeltas = null;
+  if (baseline.heapTimeline || candidate.heapTimeline) {
+    heapTimelineDeltas = {};
+    for (const field of HEAP_TIMELINE_FIELDS) {
+      heapTimelineDeltas[field] = optionalMetricDelta(
+        baseline.heapTimeline?.[field],
+        candidate.heapTimeline?.[field]
+      );
+    }
+  }
+
+  let lockfreeViewsDeltas = null;
+  if (baseline.lockfreeViews || candidate.lockfreeViews) {
+    lockfreeViewsDeltas = {};
+    for (const field of LOCKFREE_STATS_FIELDS) {
+      lockfreeViewsDeltas[field] = optionalMetricDelta(
+        baseline.lockfreeViews?.[field],
+        candidate.lockfreeViews?.[field]
+      );
+    }
+  }
+
   const metrics = {
     msPerFrame: metricDelta(baseMs, candMs),
     fps: metricDelta(baseFps, candFps),
@@ -451,6 +589,8 @@ export function compareFpsLogs(baseline, candidate, options = {}) {
     candidate,
     metrics,
     timelineDeltas,
+    heapTimelineDeltas,
+    lockfreeViewsDeltas,
   };
 }
 
@@ -495,6 +635,18 @@ export function formatSummaryText(summary, label = '') {
     );
     lines.push(
       `    record_wall ${fmt(t.record_wall)} ms | serial_wall ${fmt(t.serial_wall)} ms | overlap ${fmt(t.overlap)} ms | cpu_sum ${fmt(t.cpu_sum)} ms`
+    );
+  }
+  if (summary.heapTimeline) {
+    const h = summary.heapTimeline;
+    lines.push(
+      `  Heap pass:  walk ${fmt(h.walkMs, 2)} ms (${fmt(h.passesPerFrame, 2)} passes/f, ${fmt(h.views, 0)} views) | unwatched ${fmt(h.unwatchedMs, 2)} ms ${fmt(h.unwatchedMb, 1)} MB | heap-pass share ${fmt(h.heapShareMs, 2)} ms ${fmt(h.heapShareMb, 1)} MB (${fmt(h.skippedByGate, 0)} skipped)`
+    );
+  }
+  if (summary.lockfreeViews) {
+    const l = summary.lockfreeViews;
+    lines.push(
+      `  Lock-free:  made fast ${fmt(l.madeHits, 0)}/${fmt(l.madeMisses, 0)} (${fmt(l.madeHitPct, 1)}% hit) | VIEWS cache ${fmt(l.viewsHits, 0)}/${fmt(l.viewsMisses, 0)} (${fmt(l.viewsHitPct, 1)}% hit)`
     );
   }
   if (summary.dlssFg) {
@@ -554,6 +706,20 @@ export function formatCompareText(cmp, labels = {}) {
       `  Longest gap:  ${fmt(cmp.metrics.longestGapMs.baseline)} ms -> ${fmt(cmp.metrics.longestGapMs.candidate)} ms (${fmtSigned(cmp.metrics.longestGapMs.delta, 2, ' ms')})`
     );
   }
+  if (cmp.heapTimelineDeltas) {
+    const h = cmp.heapTimelineDeltas;
+    const fmtVal = (v, d, u) => (v === null || v === undefined ? 'n/a' : `${fmt(v, d)}${u}`);
+    lines.push(
+      `  Heap pass:    walk ${fmtVal(h.walkMs?.baseline, 2, ' ms')} -> ${fmtVal(h.walkMs?.candidate, 2, ' ms')} | unwatched ${fmtVal(h.unwatchedMs?.baseline, 2, ' ms')} -> ${fmtVal(h.unwatchedMs?.candidate, 2, ' ms')} (${fmtVal(h.unwatchedMb?.baseline, 1, ' MB')} -> ${fmtVal(h.unwatchedMb?.candidate, 1, ' MB')})`
+    );
+  }
+  if (cmp.lockfreeViewsDeltas) {
+    const l = cmp.lockfreeViewsDeltas;
+    const fmtVal = (v, d, u) => (v === null || v === undefined ? 'n/a' : `${fmt(v, d)}${u}`);
+    lines.push(
+      `  Lock-free:    made fast ${fmtVal(l.madeHitPct?.baseline, 1, '%')} -> ${fmtVal(l.madeHitPct?.candidate, 1, '%')} | VIEWS cache ${fmtVal(l.viewsHitPct?.baseline, 1, '%')} -> ${fmtVal(l.viewsHitPct?.candidate, 1, '%')}`
+    );
+  }
   if (cmp.timelineDeltas) {
     lines.push('  Timeline bucket deltas (median ms):');
     for (const [k, d] of Object.entries(cmp.timelineDeltas)) {
@@ -578,11 +744,16 @@ export function formatCompareMarkdown(cmp, labels = {}) {
   }
   lines.push('| Metric | Baseline | Candidate | Delta |');
   lines.push('| --- | ---: | ---: | ---: |');
+  const fmtVal = (val, digits, unit) =>
+    val === null || val === undefined ? 'n/a' : `${fmt(val, digits)}${unit}`;
   const addRow = (name, metric, digits = 1, unit = '') => {
     if (!metric) return;
-    const pct = metric.deltaPct !== null ? ` (${fmtSigned(metric.deltaPct, 2, '%')})` : '';
+    const deltaStr =
+      metric.delta !== null && metric.delta !== undefined
+        ? `${fmtSigned(metric.delta, digits, unit)}${metric.deltaPct !== null ? ` (${fmtSigned(metric.deltaPct, 2, '%')})` : ''}`
+        : 'n/a';
     lines.push(
-      `| ${name} | ${fmt(metric.baseline, digits)}${unit} | ${fmt(metric.candidate, digits)}${unit} | ${fmtSigned(metric.delta, digits, unit)}${pct} |`
+      `| ${name} | ${fmtVal(metric.baseline, digits, unit)} | ${fmtVal(metric.candidate, digits, unit)} | ${deltaStr} |`
     );
   };
   addRow('Median ms/frame', cmp.metrics.msPerFrame, 1, ' ms');
@@ -594,7 +765,32 @@ export function formatCompareMarkdown(cmp, labels = {}) {
   addRow('Median us/draw', cmp.metrics.usPerDraw, 2, ' us');
   addRow('DLSS-FG shown FPS', cmp.metrics.shownFps, 1, ' fps');
   addRow('Longest present gap', cmp.metrics.longestGapMs, 1, ' ms');
+  if (cmp.heapTimelineDeltas) {
+    addRow('Heap pass walk', cmp.heapTimelineDeltas.walkMs, 2, ' ms');
+    addRow('Unwatched submit copies', cmp.heapTimelineDeltas.unwatchedMs, 2, ' ms');
+    addRow('Unwatched submit volume', cmp.heapTimelineDeltas.unwatchedMb, 1, ' MB');
+    addRow('Heap-pass share', cmp.heapTimelineDeltas.heapShareMs, 2, ' ms');
+    addRow('Heap-pass skipped (1/frame gate)', cmp.heapTimelineDeltas.skippedByGate, 0, '');
+  }
+  if (cmp.lockfreeViewsDeltas) {
+    addRow('Lock-free made fast hit rate', cmp.lockfreeViewsDeltas.madeHitPct, 1, '%');
+    addRow('Lock-free VIEWS cache hit rate', cmp.lockfreeViewsDeltas.viewsHitPct, 1, '%');
+  }
 
+  if (cmp.heapTimelineDeltas) {
+    const h = cmp.heapTimelineDeltas;
+    const fmtVal = (v, d, u) => (v === null || v === undefined ? 'n/a' : `${fmt(v, d)}${u}`);
+    lines.push(
+      `  Heap pass:    walk ${fmtVal(h.walkMs?.baseline, 2, ' ms')} -> ${fmtVal(h.walkMs?.candidate, 2, ' ms')} | unwatched ${fmtVal(h.unwatchedMs?.baseline, 2, ' ms')} -> ${fmtVal(h.unwatchedMs?.candidate, 2, ' ms')} (${fmtVal(h.unwatchedMb?.baseline, 1, ' MB')} -> ${fmtVal(h.unwatchedMb?.candidate, 1, ' MB')})`
+    );
+  }
+  if (cmp.lockfreeViewsDeltas) {
+    const l = cmp.lockfreeViewsDeltas;
+    const fmtVal = (v, d, u) => (v === null || v === undefined ? 'n/a' : `${fmt(v, d)}${u}`);
+    lines.push(
+      `  Lock-free:    made fast ${fmtVal(l.madeHitPct?.baseline, 1, '%')} -> ${fmtVal(l.madeHitPct?.candidate, 1, '%')} | VIEWS cache ${fmtVal(l.viewsHitPct?.baseline, 1, '%')} -> ${fmtVal(l.viewsHitPct?.candidate, 1, '%')}`
+    );
+  }
   if (cmp.timelineDeltas) {
     lines.push('');
     lines.push('### Frame Timeline Bucket Medians');

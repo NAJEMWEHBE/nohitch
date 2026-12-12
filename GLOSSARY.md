@@ -98,6 +98,22 @@ _Avoid_: AA mode, scaler, AI frames
 A structured crash or hang capture triggered when rendering, shader compilation, or presentation stalls past threshold, capturing subsystem state, stack context, and display-surface health.
 _Avoid_: Crash log, hang dump, watchdog text
 
+**Frame Budget**:
+The wall-clock time available per rendered frame to hold the target **Base Rate** (16.67 ms for 60 FPS, 8.33 ms for 120 FPS), split across CPU work, GPU execution, and **Frame Pacing** waits.
+_Avoid_: Frame cap, frametime limit, ms target
+
+**CPU Flamegraph**:
+A symbolicated stack-sampled breakdown of where host CPU time goes during gameplay (captured via Windows ETW / `wpr` + `xperf` against the release `.pdb`), used to rank hot functions before writing code.
+_Avoid_: CPU trace, perf dump, call tree
+
+**Frame Timeline**:
+The **Runtime**'s 5-second per-stage timing report (`LARP_FRAME_TIMELINE=1`) that splits each frame across recording, translation, descriptors, barriers, submission, pacing, waits, heap-pass unwatched copies, and unattributed CPU time.
+_Avoid_: Perf log, frame stats, timing dump
+
+**Single-Variable A/B**:
+A controlled comparison of two gameplay runs on the same **Test Route** where every runtime toggle is reset to baseline and exactly one switch or code change differs, judged against a ±3% noise band.
+_Avoid_: Quick benchmark, multi-flag test, eyeballing FPS
+
 ### Control Deck & Workflow
 
 **Tuning Profile**:
