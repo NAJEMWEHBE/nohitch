@@ -46,12 +46,15 @@ pub(crate) fn all() -> Vec<HleModule> {
     larp_gpu::loading::on_waiting(files::waiting_lines);
     larp_gpu::loading::on_waiting(xasync::waiting_lines);
     larp_gpu::loading::on_waiting(xgamesave::waiting_lines);
-    vec![
+    let mut all = vec![
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
         d3d12x::module(),
-        audio::module(),
+    ];
+    // `acphal.dll`, and `xaudio2_9.dll` only with `LARP_AUDIO_DEVICE`.
+    all.extend(audio::modules());
+    all.extend([
         dsp::module(),
         xg::module(),
         apu::module(),
@@ -64,5 +67,6 @@ pub(crate) fn all() -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
-    ]
+    ]);
+    all
 }

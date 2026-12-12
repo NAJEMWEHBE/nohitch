@@ -26,11 +26,56 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+static REVERB_OFF: AtomicBool = AtomicBool::new(false);
+static REVERB_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+static REVERB_EPOCH: AtomicU64 = AtomicU64::new(0);
+static REVERB_ENV_INIT: Once = Once::new();
+
+/// Enables or bypasses convolution reverb DSP at runtime (used by live
+/// `audio.ini` reload). Turning reverb back on increments the reset epoch so
+/// active streams clear their spectrum history ring before processing again.
+pub(crate) fn set_reverb(enabled: bool) {
+    REVERB_OVERRIDDEN.store(true, Ordering::Release);
+    let was_off = REVERB_OFF.swap(!enabled, Ordering::AcqRel);
+    if was_off && enabled {
+        REVERB_EPOCH.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn init_reverb_from_env() {
+    REVERB_ENV_INIT.call_once(|| {
+        if REVERB_OVERRIDDEN.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(raw) = std::env::var("LARP_AUDIO_REVERB_DSP") else {
+            return;
+        };
+        if raw.trim().is_empty() {
+            return;
+        }
+        match super::audio::parse_reverb_dsp(&raw) {
+            Some(enabled) => {
+                REVERB_OFF.store(!enabled, Ordering::Release);
+                if !enabled {
+                    tracing::info!("audio DSP: convolution reverb bypassed via LARP_AUDIO_REVERB_DSP=off");
+                }
+            }
+            None => {
+                tracing::warn!(
+                    value = %raw,
+                    "audio DSP: ignoring invalid LARP_AUDIO_REVERB_DSP (expected on or off)"
+                );
+            }
+        }
+    });
+}
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -73,6 +118,10 @@ pub struct Stream {
     /// A mono convolution of 1024-frame blocks, computed here ([`conv`]);
     /// `None` for every other stream, whose output is silence.
     conv: Option<conv::Convolver>,
+    /// True after a command was bypassed while reverb DSP was off.
+    bypassed: bool,
+    /// Last reverb reset epoch observed by this stream.
+    reverb_epoch: u64,
 }
 
 /// CPU convolution of mono 1024-frame blocks with a partitioned
@@ -217,6 +266,13 @@ pub mod conv {
             }
             self.pos = (self.pos + 1) % self.partitions;
         }
+
+        /// Clears the spectrum history ring and ring cursor so re-enabling
+        /// reverb after a bypass does not play a stale tail.
+        pub fn reset(&mut self) {
+            self.ring.fill(0.0);
+            self.pos = 0;
+        }
     }
 }
 
@@ -248,6 +304,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     if out.is_null() {
         return E_POINTER;
     }
+    init_reverb_from_env();
     tracing::debug!(
         base_length,
         ir_seconds,
@@ -333,6 +390,8 @@ pub extern "system" fn XDspActivate(
     let new = Box::new(Stream {
         dsp,
         conv,
+        bypassed: false,
+        reverb_epoch: REVERB_EPOCH.load(Ordering::Acquire),
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -375,7 +434,16 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
-        if let (Some(c), false) = (stream.conv.as_mut(), command.input.is_null()) {
+        let reverb_off = REVERB_OFF.load(Ordering::Acquire);
+        if !reverb_off
+            && let (Some(c), false) = (stream.conv.as_mut(), command.input.is_null())
+        {
+            let epoch = REVERB_EPOCH.load(Ordering::Acquire);
+            if stream.bypassed || stream.reverb_epoch != epoch {
+                c.reset();
+                stream.bypassed = false;
+                stream.reverb_epoch = epoch;
+            }
             // SAFETY: the title's input and output buffers each hold one
             // block of the stream (1024 mono frames) and are apart.
             let (input, output) = unsafe {
@@ -386,6 +454,9 @@ pub extern "system" fn XDspSubmitCommand(
             };
             c.process(input, command.gains, output);
         } else {
+            if reverb_off && stream.conv.is_some() {
+                stream.bypassed = true;
+            }
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -419,5 +490,143 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XDspDeactivate),
             hle_export!(XDspSubmitCommand),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static REVERB_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ReverbGuard<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> ReverbGuard<'a> {
+        fn acquire() -> Self {
+            let lock = REVERB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            set_reverb(true);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for ReverbGuard<'_> {
+        fn drop(&mut self) {
+            set_reverb(true);
+        }
+    }
+
+    /// Two-partition impulse response: partition 0 passes input through,
+    /// partition 1 echoes the previous block so any un-cleared ring emits a
+    /// non-zero tail on silence.
+    fn two_partition_ir() -> Vec<f32> {
+        const PART_FLOATS: usize = 2 * conv::BLOCK;
+        let mut ir = vec![0.0f32; 2 * PART_FLOATS];
+        for b in 0..conv::BLOCK {
+            // Real = 1.0, Imag = 0.0 across bins in both partitions.
+            ir[2 * b] = 1.0;
+            ir[PART_FLOATS + 2 * b] = 0.5;
+        }
+        ir
+    }
+
+    #[test]
+    fn reverb_dsp_on_is_bit_identical_off_zero_fills_with_advancing_tickets_and_edge_clears_tail() {
+        let _guard = ReverbGuard::acquire();
+        let ir = two_partition_ir();
+        let mut ref_conv = conv::Convolver::new(&ir).expect("valid IR");
+
+        let mut base = vec![0u8; 0x1_0000];
+        let mut dsp_ptr = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                base.len() as u32,
+                2,
+                4,
+                1,
+                &mut dsp_ptr,
+            ),
+            S_OK
+        );
+
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: conv::BLOCK as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let mut status_ptr: *const Status = std::ptr::null();
+        let mut stream_ptr: *mut Stream = std::ptr::null_mut();
+        assert_eq!(XDspActivate(dsp_ptr, &desc, &mut status_ptr, &mut stream_ptr), S_OK);
+
+        // Block 1 (reverb ON): bit-identical to `conv::Convolver::process`.
+        let mut input = [0.0f32; conv::BLOCK];
+        for (i, sample) in input.iter_mut().enumerate() {
+            *sample = ((i % 32) as f32 - 16.0) / 16.0;
+        }
+        let mut expected = vec![0.0f32; conv::BLOCK];
+        ref_conv.process(&input, [1.0, 1.0], &mut expected);
+
+        let mut output = vec![99.0f32; conv::BLOCK];
+        let mut ticket = 0u32;
+        let cmd = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream_ptr, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 1);
+        assert_eq!(
+            output.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "reverb ON must be bit-identical to Convolver::process"
+        );
+        // Verify our IR actually leaves a non-zero tail on silence if not cleared.
+        let silence = [0.0f32; conv::BLOCK];
+        let mut ref_tail = vec![0.0f32; conv::BLOCK];
+        ref_conv.process(&silence, [1.0, 1.0], &mut ref_tail);
+        assert!(
+            ref_tail.iter().any(|&v| v.abs() > 1e-4),
+            "test IR must produce a measurable reverb tail on block 2"
+        );
+
+        // Block 2 (reverb OFF): output is 1024 zeros, ticket and status advance cleanly.
+        set_reverb(false);
+        output.fill(42.0);
+        assert_eq!(XDspSubmitCommand(stream_ptr, &cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 2);
+        // SAFETY: `status_ptr` is owned by the active stream.
+        let status = unsafe { &*status_ptr };
+        assert_eq!(status.submitted, 2);
+        assert_eq!(status.completed, 2);
+        assert_eq!(status.result, S_OK);
+        assert!(
+            output.iter().all(|&v| v.to_bits() == 0),
+            "reverb OFF must zero-fill all 1024 samples"
+        );
+
+        // Block 3 (OFF -> ON edge with silence): stale tail from block 1 must be cleared.
+        set_reverb(true);
+        output.fill(7.0);
+        let silent_cmd = Command {
+            gains: [1.0, 1.0],
+            input: silence.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(stream_ptr, &silent_cmd, &mut ticket), S_OK);
+        assert_eq!(ticket, 3);
+        assert!(
+            output.iter().all(|&v| v.abs() < 1e-6),
+            "OFF -> ON edge must clear ring & pos so no stale tail plays"
+        );
+
+        assert_eq!(XDspDeactivate(stream_ptr), S_OK);
+        assert_eq!(XDspDisconnect(dsp_ptr), S_OK);
     }
 }
