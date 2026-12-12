@@ -2349,6 +2349,9 @@ struct Picks<S = crate::shadow::Shadow> {
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it, with a cached snapshot reused across unchanged passes.
     spans: SpanBook<std::sync::Arc<S>>,
+    /// The asks of `spans`' last snapshot ([`AskPlan`]): replaced in the
+    /// pass that takes a new one, so it holds no copy the snapshot does not.
+    plan: Option<std::sync::Arc<AskPlan<S>>>,
 }
 
 /// [`Picks::by_watch`].
@@ -2367,6 +2370,7 @@ impl<S> Default for Picks<S> {
             by_watch: Default::default(),
             watch_index: Default::default(),
             spans: Default::default(),
+            plan: None,
         }
     }
 }
@@ -2512,6 +2516,78 @@ impl<S> Picks<S> {
             (Some(a), Some(b)) if (a.1, a.2) != (b.1, b.2) => Some(4),
             _ => None,
         }
+    }
+}
+
+/// What the heap pass asks of a host copy to refresh it that cannot change
+/// while the copy lives: `owned`, `start` and `len` of a
+/// [`crate::shadow::Shadow`] are set before it is shared and never written
+/// after. (Whether its memory is write-watched can, and is asked each pass.)
+trait AskCopy {
+    /// [`crate::shadow::Shadow::only_held`].
+    fn only_held(&self) -> bool;
+    /// [`crate::shadow::Shadow::clamp_refresh_len`].
+    fn clamp_refresh_len(&self, address: u64, len: u64) -> u64;
+}
+
+impl AskCopy for crate::shadow::Shadow {
+    #[inline]
+    fn only_held(&self) -> bool {
+        crate::shadow::Shadow::only_held(self)
+    }
+    #[inline]
+    fn clamp_refresh_len(&self, address: u64, len: u64) -> u64 {
+        crate::shadow::Shadow::clamp_refresh_len(self, address, len)
+    }
+}
+
+/// The heap pass's ask of one copy of a span snapshot ([`SpanBook`]): the
+/// range it covers, its length clamped to the copy, and whether the copy is
+/// only held ([`AskCopy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AskStep {
+    from: u64,
+    len: u64,
+    clamped: u64,
+    only_held: bool,
+}
+
+/// The asks of a span snapshot, made once per snapshot: one [`AskStep`]
+/// per entry, in its order. Holds the snapshot, so it is used again only
+/// for that very snapshot (`Arc::ptr_eq`), never for another of the same
+/// length at the same address.
+struct AskPlan<S> {
+    snapshot: std::sync::Arc<[(std::sync::Arc<S>, u64, u64)]>,
+    steps: Vec<AskStep>,
+}
+
+impl<S: AskCopy> AskPlan<S> {
+    /// The plan of `snapshot`: the one `kept` if made for it, else a new
+    /// one, kept in its place.
+    fn for_snapshot(
+        kept: &mut Option<std::sync::Arc<AskPlan<S>>>,
+        snapshot: &std::sync::Arc<[(std::sync::Arc<S>, u64, u64)]>,
+    ) -> std::sync::Arc<AskPlan<S>> {
+        if let Some(plan) = kept
+            && std::sync::Arc::ptr_eq(&plan.snapshot, snapshot)
+        {
+            return std::sync::Arc::clone(plan);
+        }
+        let steps = snapshot
+            .iter()
+            .map(|(copy, from, to)| AskStep {
+                from: *from,
+                len: to - from,
+                clamped: copy.clamp_refresh_len(*from, to - from),
+                only_held: copy.only_held(),
+            })
+            .collect();
+        let plan = std::sync::Arc::new(AskPlan {
+            snapshot: std::sync::Arc::clone(snapshot),
+            steps,
+        });
+        *kept = Some(std::sync::Arc::clone(&plan));
+        plan
     }
 }
 
@@ -4658,6 +4734,8 @@ impl State {
         // Per host copy, the span its picked views cover ([`SpanBook`]'s cached snapshot).
         let views = picks.spans.views();
         let spans = picks.spans.snapshot();
+        // Its asks, made again only when the snapshot is another one.
+        let plan = AskPlan::for_snapshot(&mut picks.plan, &spans);
         if timeline {
             heap_stat_add(timeline, heap_stat::MIRROR_NS, mirror_ns);
             heap_stat_add(timeline, heap_stat::COPY_NS, copy_ns);
@@ -4695,7 +4773,14 @@ impl State {
                 .map(|_| unreachable!("stored refresh batch is always empty"))
                 .collect();
         batch.reserve(spans.len());
-        for (shadow, from, to) in spans.iter() {
+        for ((shadow, _, _), step) in plan.snapshot.iter().zip(&plan.steps) {
+            let AskStep {
+                from,
+                len,
+                clamped,
+                only_held,
+            } = *step;
+            // Whether the memory is write-watched can change: asked each pass.
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -4711,17 +4796,15 @@ impl State {
                         whole_state.frames.insert(key, frame);
                     }
                 }
-                record_heap_unwatched_asked(timeline, shadow.only_held(), to - from, || {
+                record_heap_unwatched_asked(timeline, only_held, len, || {
                     shadow.mark_heap_asked(frame);
                 });
             }
-            let len = to - from;
             let ask = Ask::sized(Who::HeapViews, len);
-            if shadow.only_held() {
-                shadow.refresh(list, *from, len, ask);
+            if only_held {
+                shadow.refresh(list, from, len, ask);
             } else {
-                let clamped = shadow.clamp_refresh_len(*from, len);
-                batch.push((shadow, *from as usize, clamped as usize, ask));
+                batch.push((shadow, from as usize, clamped as usize, ask));
             }
         }
         list.defer_refresh_many(&batch);
@@ -9194,7 +9277,30 @@ mod tests {
 
     /// A host copy stand-in for the heap pass's [`Picks`] tests.
     #[derive(Debug)]
-    struct FakeCopy;
+    struct FakeCopy {
+        owned: bool,
+        start: u64,
+        len: u64,
+    }
+
+    impl FakeCopy {
+        fn new() -> std::sync::Arc<FakeCopy> {
+            std::sync::Arc::new(FakeCopy {
+                owned: false,
+                start: 0,
+                len: 1 << 20,
+            })
+        }
+    }
+
+    impl AskCopy for FakeCopy {
+        fn only_held(&self) -> bool {
+            self.owned
+        }
+        fn clamp_refresh_len(&self, address: u64, len: u64) -> u64 {
+            len.min(self.start + self.len - address)
+        }
+    }
 
     /// Xorshift, seeded.
     struct PickRng(u64);
@@ -9306,8 +9412,7 @@ mod tests {
 
     #[test]
     fn replace_equals_take_put() {
-        let pool: Vec<std::sync::Arc<FakeCopy>> =
-            (0..4).map(|_| std::sync::Arc::new(FakeCopy)).collect();
+        let pool: Vec<std::sync::Arc<FakeCopy>> = (0..4).map(|_| FakeCopy::new()).collect();
         for seed in 1u64..=200 {
             let mut rng = PickRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let mut reference: Picks<FakeCopy> = Picks::default();
@@ -9393,7 +9498,7 @@ mod tests {
 
     #[test]
     fn replace_unchanged_keeps_snapshot() {
-        let copy = std::sync::Arc::new(FakeCopy);
+        let copy = FakeCopy::new();
         let record = |copy: &std::sync::Arc<FakeCopy>| Picked {
             copy: Some((copy.clone(), 256, 1024)),
             watch: (0, 1 << 16),
@@ -9613,6 +9718,57 @@ mod tests {
         );
         assert_eq!(picks.watch_index.wide, vec![(0, 1 << 20)]);
         assert_eq!(named_both(&mut picks, &[(5, 6)]).0, vec![1_000]);
+    }
+
+    #[test]
+    fn ask_plan_reused_only_for_same_snapshot() {
+        use std::sync::Arc;
+        type Snapshot = Arc<[(Arc<FakeCopy>, u64, u64)]>;
+        let owned = Arc::new(FakeCopy {
+            owned: true,
+            start: 0x1000,
+            len: 0x100,
+        });
+        let mirrored = Arc::new(FakeCopy {
+            owned: false,
+            start: 0x2000,
+            len: 0x100,
+        });
+        let snapshot: Snapshot = vec![(owned, 0x1000, 0x1080), (mirrored, 0x2080, 0x2200)].into();
+        let steps = [
+            AskStep {
+                from: 0x1000,
+                len: 0x80,
+                clamped: 0x80,
+                only_held: true,
+            },
+            AskStep {
+                from: 0x2080,
+                len: 0x180,
+                clamped: 0x80,
+                only_held: false,
+            },
+        ];
+        let mut kept = None;
+        let first = AskPlan::for_snapshot(&mut kept, &snapshot);
+        assert_eq!(first.steps, steps);
+        assert!(Arc::ptr_eq(&first.snapshot, &snapshot));
+
+        // The same snapshot: the same plan.
+        let again = AskPlan::for_snapshot(&mut kept, &Arc::clone(&snapshot));
+        assert!(Arc::ptr_eq(&first, &again));
+
+        // Another snapshot of the same copies, ranges and length: a new plan.
+        let equal: Snapshot = snapshot.to_vec().into();
+        let other = AskPlan::for_snapshot(&mut kept, &equal);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert!(Arc::ptr_eq(&other.snapshot, &equal));
+        assert_eq!(other.steps, steps);
+
+        // And back: the first snapshot is not the kept one any more.
+        let back = AskPlan::for_snapshot(&mut kept, &snapshot);
+        assert!(!Arc::ptr_eq(&back, &first) && !Arc::ptr_eq(&back, &other));
+        assert!(Arc::ptr_eq(&back.snapshot, &snapshot));
     }
 
     #[test]
