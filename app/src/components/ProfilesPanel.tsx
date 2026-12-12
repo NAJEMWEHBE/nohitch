@@ -39,6 +39,7 @@ import {
   parseTargetFps,
   planOverlayKeysEnv,
   planRuntimeEnv,
+  trimOverlayKeys,
   validateOverlayKeys,
   type InputModeValue,
 } from '../contracts/launch';
@@ -294,6 +295,8 @@ export function ProfilesPanel({
   const envPlan = planRuntimeEnv(launchSettings);
   // The field shows what was typed; checks and the preview use what Launch sends (trimmed).
   const overlayKeysValue = overrides['overlay-keys'] ?? '';
+  // Badge and Reset use the same Rust trim as Launch (JS trim drops U+FEFF, keeps U+0085).
+  const overlayKeysTrimmed = trimOverlayKeys(overlayKeysValue);
   const overlayKeysSent = launchSettings.overlayKeys;
   const overlayKeysPlan = planOverlayKeysEnv(overlayKeysSent);
   const overlayKeysError = validateOverlayKeys(overlayKeysSent ?? '');
@@ -990,7 +993,7 @@ export function ProfilesPanel({
                 title={t('settings.item.overlay-keys.name')}
                 description={t('settings.item.overlay-keys.impact')}
                 timing="next-launch"
-                origin={overlayKeysValue.trim() === '' ? 'auto' : 'custom'}
+                origin={overlayKeysTrimmed === '' ? 'auto' : 'custom'}
                 wiringText={t('settings.wired.overlayKeysVar')}
               >
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-end', width: '100%' }}>
@@ -1007,7 +1010,7 @@ export function ProfilesPanel({
                     <button
                       type="button"
                       className="kd-pro-reset-btn"
-                      disabled={overlayKeysValue.trim() === ''}
+                      disabled={overlayKeysTrimmed === ''}
                       onClick={() => setOverride('overlay-keys', '', '')}
                     >
                       {t('settings.resetButton')}

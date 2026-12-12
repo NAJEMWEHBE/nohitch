@@ -49,13 +49,15 @@ interface BackendPattern {
   readonly format: (locale: LocaleCode, match: RegExpMatchArray) => string;
 }
 
+// Free-text captures use `[\s\S]`, never `.`: values, paths and OS errors may hold
+// U+2028/U+2029 (or a newline), which `.` does not match.
 const BACKEND_PATTERNS: readonly BackendPattern[] = [
   {
-    regex: /^Title not found: (.+)$/,
+    regex: /^Title not found: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.titleNotFound', { path: m[1] }),
   },
   {
-    regex: /^(.+) not found next to the Control Deck \((.+)\)\.$/,
+    regex: /^([\s\S]+) not found next to the Control Deck \(([\s\S]+)\)\.$/,
     format: (locale, m) => translate(locale, 'backend.runtimeNotFound', { exeName: m[1], path: m[2] }),
   },
   {
@@ -63,33 +65,33 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
     format: (locale, m) => translate(locale, 'backend.runtimeAlreadyRunning', { pid: m[1] }),
   },
   {
-    regex: /^Present mode (.+) is not one the Deck knows; nothing sent for it\.$/,
+    regex: /^Present mode ([\s\S]+) is not one the Deck knows; nothing sent for it\.$/,
     format: (locale, m) => translate(locale, 'backend.warnUnknownPresentMode', { mode: m[1] }),
   },
   {
-    regex: /^Upscaler mode (.+) is not one the Runtime takes \(native, DLSS or FSR\); LARP_UPSCALER not sent\.$/,
+    regex: /^Upscaler mode ([\s\S]+) is not one the Runtime takes \(native, DLSS or FSR\); LARP_UPSCALER not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnUpscalerInvalid', { mode: m[1] }),
   },
   {
-    regex: /^Upscaler quality (.+) has no Runtime scale; LARP_UPSCALER_SCALE not sent\.$/,
+    regex: /^Upscaler quality ([\s\S]+) has no Runtime scale; LARP_UPSCALER_SCALE not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnUpscalerQualityInvalid', { quality: m[1] }),
   },
   {
-    regex: /^Compile workers (.+): the Runtime takes 1 to (\d+), held to (\d+)\.$/,
+    regex: /^Compile workers ([\s\S]+): the Runtime takes 1 to (\d+), held to (\d+)\.$/,
     format: (locale, m) =>
       translate(locale, 'backend.warnCompileWorkersHeld', { value: m[1], max: m[2], held: m[3] }),
   },
   {
-    regex: /^Compile workers (.+) is not a whole number; LARP_PIPELINE_WORKERS not sent\.$/,
+    regex: /^Compile workers ([\s\S]+) is not a whole number; LARP_PIPELINE_WORKERS not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnCompileWorkersNotWhole', { value: m[1] }),
   },
   {
-    regex: /^Target FPS (.+) is not a whole number from 1 to (\d+); LARP_FRAME_RATE not sent\.$/,
+    regex: /^Target FPS ([\s\S]+) is not a whole number from 1 to (\d+); LARP_FRAME_RATE not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnTargetFpsInvalid', { value: m[1], max: m[2] }),
   },
   {
     regex:
-      /^Sub-render workers (.+): the Runtime takes (\d+) \(the title's own, async compute on\) or (\d+) to (\d+) \(async compute off\); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off \(set LARP_ASYNC_COMPUTE=1 to opt into async compute\)\.$/,
+      /^Sub-render workers ([\s\S]+): the Runtime takes (\d+) \(the title's own, async compute on\) or (\d+) to (\d+) \(async compute off\); LARP_SUBRENDER_WORKERS not sent, so the Runtime defaults to maximum recording threads with async compute off \(set LARP_ASYNC_COMPUTE=1 to opt into async compute\)\.$/,
     format: (locale, m) =>
       translate(locale, 'backend.warnSubrenderWorkersInvalid', {
         value: m[1],
@@ -99,89 +101,89 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
       }),
   },
   {
-    regex: /^Pre-warm mode (.+) is not one the Runtime takes \(smart, full or on_demand\); LARP_PREWARM_MODE not sent\.$/,
+    regex: /^Pre-warm mode ([\s\S]+) is not one the Runtime takes \(smart, full or on_demand\); LARP_PREWARM_MODE not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnPrewarmModeInvalid', { mode: m[1] }),
   },
   {
-    regex: /^Commit reserve (.+) GiB: the Runtime takes 1 to (\d+) GiB, held to (\d+)\.$/,
+    regex: /^Commit reserve ([\s\S]+) GiB: the Runtime takes 1 to (\d+) GiB, held to (\d+)\.$/,
     format: (locale, m) =>
       translate(locale, 'backend.warnCommitReserveHeld', { value: m[1], max: m[2], held: m[3] }),
   },
   {
-    regex: /^Commit reserve (.+) is not a whole number; LARP_COMMIT_RESERVE_GB not sent\.$/,
+    regex: /^Commit reserve ([\s\S]+) is not a whole number; LARP_COMMIT_RESERVE_GB not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnCommitReserveNotWhole', { value: m[1] }),
   },
   {
-    regex: /^FSR Frame Generation supports 2x only \((.+) needs DLSS\); LARP_FRAME_GENERATION held to 2x\.$/,
+    regex: /^FSR Frame Generation supports 2x only \(([\s\S]+) needs DLSS\); LARP_FRAME_GENERATION held to 2x\.$/,
     format: (locale, m) => translate(locale, 'backend.warnFsrFgMultiplierCap', { mult: m[1] }),
   },
   {
-    regex: /^Frame generation multiplier (.+) is not one the Runtime takes \(2x, 3x or 4x\); LARP_FRAME_GENERATION held to 2x\.$/,
+    regex: /^Frame generation multiplier ([\s\S]+) is not one the Runtime takes \(2x, 3x or 4x\); LARP_FRAME_GENERATION held to 2x\.$/,
     format: (locale, m) => translate(locale, 'backend.warnFgMultiplierInvalid', { value: m[1] }),
   },
   {
-    regex: /^Window mode (.+) is not one the Runtime takes \(borderless or windowed\); LARP_BORDERLESS not sent\.$/,
+    regex: /^Window mode ([\s\S]+) is not one the Runtime takes \(borderless or windowed\); LARP_BORDERLESS not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnWindowModeInvalid', { value: m[1] }),
   },
   {
-    regex: /^Output resolution (.+) is not one the Runtime takes \(auto, 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160\); LARP_RESOLUTION not sent\.$/,
+    regex: /^Output resolution ([\s\S]+) is not one the Runtime takes \(auto, 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160\); LARP_RESOLUTION not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnOutputResolutionInvalid', { value: m[1] }),
   },
   {
-    regex: /^DPI awareness (.+) is not one the Runtime takes \(off or on\); LARP_EDGE_DPI_AWARE not sent\.$/,
+    regex: /^DPI awareness ([\s\S]+) is not one the Runtime takes \(off or on\); LARP_EDGE_DPI_AWARE not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnDpiAwareInvalid', { value: m[1] }),
   },
   {
-    regex: /^Edge scaling (.+) is not one the Runtime takes \(stretch or none\); LARP_EDGE_SCALING not sent\.$/,
+    regex: /^Edge scaling ([\s\S]+) is not one the Runtime takes \(stretch or none\); LARP_EDGE_SCALING not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnEdgeScalingInvalid', { value: m[1] }),
   },
   {
-    regex: /^NVIDIA Reflex (.+) is not one the Runtime takes \(off, on or boost\); LARP_REFLEX not sent\.$/,
+    regex: /^NVIDIA Reflex ([\s\S]+) is not one the Runtime takes \(off, on or boost\); LARP_REFLEX not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnReflexInvalid', { value: m[1] }),
   },
   {
-    regex: /^Upscaler sharpening (.+) is not one the Runtime takes \(off or 0\.1 to 1\.0\); LARP_SHARPENING not sent\.$/,
+    regex: /^Upscaler sharpening ([\s\S]+) is not one the Runtime takes \(off or 0\.1 to 1\.0\); LARP_SHARPENING not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnSharpeningInvalid', { value: m[1] }),
   },
   {
-    regex: /^Anisotropic filtering (.+) is not one the Runtime takes \(auto, 4, 8 or 16\); LARP_ANISOTROPY not sent\.$/,
+    regex: /^Anisotropic filtering ([\s\S]+) is not one the Runtime takes \(auto, 4, 8 or 16\); LARP_ANISOTROPY not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnAnisotropyInvalid', { value: m[1] }),
   },
   {
-    regex: /^Sampler mip bias (.+) is not one the Runtime takes \(auto, off, -0\.5, -1\.0 or -1\.5\); LARP_SAMPLER_MIP_BIAS not sent\.$/,
+    regex: /^Sampler mip bias ([\s\S]+) is not one the Runtime takes \(auto, off, -0\.5, -1\.0 or -1\.5\); LARP_SAMPLER_MIP_BIAS not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnMipBiasInvalid', { value: m[1] }),
   },
   {
-    regex: /^Texture detail (.+) is not one the Runtime takes \(full, 0, 1 or 2\); LARP_TEXTURE_DETAIL not sent\.$/,
+    regex: /^Texture detail ([\s\S]+) is not one the Runtime takes \(full, 0, 1 or 2\); LARP_TEXTURE_DETAIL not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnTextureDetailInvalid', { value: m[1] }),
   },
   {
-    regex: /^DLSS preset (.+) is not one the Runtime takes \(auto, E, F, J, K, L or M\); LARP_DLSS_PRESET not sent\.$/,
+    regex: /^DLSS preset ([\s\S]+) is not one the Runtime takes \(auto, E, F, J, K, L or M\); LARP_DLSS_PRESET not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnDlssPresetInvalid', { value: m[1] }),
   },
   {
-    regex: /^VRAM alias sharing (.+) is not one the Runtime takes \(auto, 1 or 0\); LARP_ALIAS_SHARE not sent\.$/,
+    regex: /^VRAM alias sharing ([\s\S]+) is not one the Runtime takes \(auto, 1 or 0\); LARP_ALIAS_SHARE not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnAliasShareInvalid', { value: m[1] }),
   },
   {
-    regex: /^Pipeline cache cap (.+) GiB: the Runtime takes 1 to (\d+) GiB, held to (\d+)\.$/,
+    regex: /^Pipeline cache cap ([\s\S]+) GiB: the Runtime takes 1 to (\d+) GiB, held to (\d+)\.$/,
     format: (locale, m) =>
       translate(locale, 'backend.warnPipelineCacheCapHeld', { value: m[1], max: m[2], held: m[3] }),
   },
   {
-    regex: /^Pipeline cache cap (.+) is not a whole number; LARP_PIPELINE_CACHE_CAP_GB not sent\.$/,
+    regex: /^Pipeline cache cap ([\s\S]+) is not a whole number; LARP_PIPELINE_CACHE_CAP_GB not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnPipelineCacheCapNotWhole', { value: m[1] }),
   },
   {
-    regex: /^DirectStorage cache (.+) is not one the Runtime takes \(auto, 2, 4, 8 or 16\); LARP_DSTORAGE_CACHE_GB not sent\.$/,
+    regex: /^DirectStorage cache ([\s\S]+) is not one the Runtime takes \(auto, 2, 4, 8 or 16\); LARP_DSTORAGE_CACHE_GB not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnDstorageCacheInvalid', { value: m[1] }),
   },
   {
-    regex: /^CPU core placement (.+) is not one the Runtime takes \(fast, fast-shared, title or free\); LARP_CORES not sent\.$/,
+    regex: /^CPU core placement ([\s\S]+) is not one the Runtime takes \(fast, fast-shared, title or free\); LARP_CORES not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnCpuCoresInvalid', { value: m[1] }),
   },
   {
-    regex: /^Stall timeout (.+) is not a whole number from 0 to (\d+); LARP_STALL_S not sent\.$/,
+    regex: /^Stall timeout ([\s\S]+) is not a whole number from 0 to (\d+); LARP_STALL_S not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnStallTimeoutInvalid', { value: m[1], max: m[2] }),
   },
   {
@@ -193,7 +195,7 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
       }),
   },
   {
-    regex: /^(LARP_[A-Z0-9_]+) is already set on this PC, so the Runtime uses that value; the Deck's choice \((.+)\) is not sent\.$/,
+    regex: /^(LARP_[A-Z0-9_]+) is already set on this PC, so the Runtime uses that value; the Deck's choice \(([\s\S]+)\) is not sent\.$/,
     format: (locale, m) => translate(locale, 'backend.warnEnvAlreadySetOnPc', { varName: m[1], value: m[2] }),
   },
   {
@@ -211,64 +213,64 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
     format: (locale, m) => translate(locale, 'backend.hotkeyReserved', { key: m[1] }),
   },
   {
-    regex: /^Cannot find the Control Deck exe: (.+)$/,
+    regex: /^Cannot find the Control Deck exe: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotFindDeckExe', { error: m[1] }),
   },
   {
-    regex: /^Cannot create state folder: (.+)$/,
+    regex: /^Cannot create state folder: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotCreateStateDir', { error: m[1] }),
   },
   {
-    regex: /^Cannot create launch log: (.+)$/,
+    regex: /^Cannot create launch log: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotCreateLaunchLog', { error: m[1] }),
   },
   {
-    regex: /^Cannot open launch log: (.+)$/,
+    regex: /^Cannot open launch log: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotOpenLaunchLog', { error: m[1] }),
   },
   {
-    regex: /^Could not set up Runtime tracking: (.+)$/,
+    regex: /^Could not set up Runtime tracking: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotSetupTracking', { error: m[1] }),
   },
   {
-    regex: /^Could not start the Runtime: (.+)$/,
+    regex: /^Could not start the Runtime: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotStartRuntime', { error: m[1] }),
   },
   {
-    regex: /^Could not track the Runtime process: (.+)$/,
+    regex: /^Could not track the Runtime process: ([\s\S]+)$/,
     format: (locale, m) => translate(locale, 'backend.cannotTrackRuntime', { error: m[1] }),
   },
   {
-    regex: /^Could not open file picker: (.+)$/,
+    regex: /^Could not open file picker: ([\s\S]+)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cannotOpenFilePicker', { error: translateBackendMessage(locale, m[1]) }),
   },
   {
-    regex: /^Could not read Runtime status: (.+)$/,
+    regex: /^Could not read Runtime status: ([\s\S]+)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cannotReadRuntimeStatus', { error: translateBackendMessage(locale, m[1]) }),
   },
   {
-    regex: /^Could not stop Runtime: (.+)$/,
+    regex: /^Could not stop Runtime: ([\s\S]+)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cannotStopRuntime', { error: translateBackendMessage(locale, m[1]) }),
   },
   {
-    regex: /^Cache clear refused: (.+)$/,
+    regex: /^Cache clear refused: ([\s\S]+)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cacheClearRefused', {
         reason: translateBackendMessage(locale, m[1]),
       }),
   },
   {
-    regex: /^(.+) \(the Runtime's data folder, LARP_DATA_DIR\)$/,
+    regex: /^([\s\S]+) \(the Runtime's data folder, LARP_DATA_DIR\)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cacheIsolationRuntimeDataSuffix', {
         reason: translateBackendMessage(locale, m[1]),
       }),
   },
   {
-    regex: /^(.+) \(the Control Deck's state folder\)$/,
+    regex: /^([\s\S]+) \(the Control Deck's state folder\)$/,
     format: (locale, m) =>
       translate(locale, 'backend.cacheIsolationDeckStateSuffix', {
         reason: translateBackendMessage(locale, m[1]),
@@ -276,7 +278,7 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
   },
   {
     regex:
-      /^The shader cache had nothing to clear \((.+?)\)\.(?: (\d+) other files? left alone\.)? Save data was not touched\.$/,
+      /^The shader cache had nothing to clear \(([\s\S]+?)\)\.(?: (\d+) other files? left alone\.)? Save data was not touched\.$/,
     format: (locale, m) => {
       const cacheDir = m[1];
       const skipped = m[2] ? Number(m[2]) : 0;
@@ -293,7 +295,7 @@ const BACKEND_PATTERNS: readonly BackendPattern[] = [
   },
   {
     regex:
-      /^Removed (\d+) shader cache files? \((.+?)\) from (.+?)\.(?: (\d+) other files? left alone\.)? Save data was not touched; the Runtime rebuilds shaders on the next launch\.$/,
+      /^Removed (\d+) shader cache files? \(([\s\S]+?)\) from ([\s\S]+?)\.(?: (\d+) other files? left alone\.)? Save data was not touched; the Runtime rebuilds shaders on the next launch\.$/,
     format: (locale, m) => {
       const removed = Number(m[1]);
       const size = m[2];
