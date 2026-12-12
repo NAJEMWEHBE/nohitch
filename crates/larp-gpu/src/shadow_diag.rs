@@ -10,25 +10,49 @@ use larp_shader::emit::{HostShader, StaticSampler, Wave64Form};
 use windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC;
 
 /// Known tiled-shadow, shadow-tile-classification, shadow-mask denoise, and
-/// shadow-ray compute program hashes referenced by `larp_shader::emit::by_hash`
-/// and `crate::indirect` (sorted for binary search).
+/// shadow-ray compute program hashes referenced by `larp_shader::emit::by_hash`,
+/// `crate::indirect`, and `crate::bvh` (sorted for binary search).
 const TRACKED_SHADOW_HASHES: &[&str] = &[
+    "0873f80dd84a3c5c", // shadow-ray pass 1
+    "0a5ecfee6b79e13b", // hair shadow-mask pass (WaveWide)
+    "0c028454b58543f0", // shadow raster clear
     "0ea6fac38d096770", // shadow-mask denoise
+    "17829ac71aab4e8d", // shadow-ray pass 2
+    "191ecaed66eea3b1", // tiled shadow render, variant 3
+    "1d44a723bdebbf27", // tiled shadow render, variant 8
     "20b78ee12ecdb57d", // tiled shadow (LanePairs)
+    "240cb516c1af0bc3", // tiled shadow render, variant 10
     "2854b7f2e22168ed", // tile classifier 2
+    "2b17036bf3a1d615", // tile-neighbourhood classifier (3x3)
+    "31d703207b51549a", // tiled shadow render, variant 4
+    "32ed072b9f845048", // shadow-ray pass 3
     "374e035a642e7955", // tile classifier 4
+    "466ec41d3f9d24c0", // tiled shadow render, variant 11
     "559d9f0184e15fe3", // shadow rays
+    "56f3bf2d9388e5a7", // tiled shadow render, variant 5
+    "5b2ce592c3a5dd09", // density shadow-map mip pass
     "5d6ccbb896943e8f", // tile classifier 1
     "63381c3250b287fa", // spatial filter 2
+    "65de113e23fa4fdd", // tiled shadow render, variant 12
     "6f47c21364591991", // tile classifier 3
     "7cd148448c6f5f5e", // tile clear 1
+    "804b342cb4b9d1e9", // tiled shadow render, variant 6
     "922e1d0ee1e19a85", // tiled shadow (LanePairs)
+    "a1b20bc47e3c9597", // shadow-ray pass 5
     "aa1b3f9d32f16240", // tile fill 1
+    "ab5455fc6abb804f", // tiled shadow render, variant 2
+    "abd7a22106898c66", // tiled shadow render, variant 7
+    "afeea48bbb9913ad", // shadow-ray pass 6
+    "b4b0427232707598", // tiled shadow render, variant 9
     "be6ce5d849d51127", // tiled shadow (LanePairs)
     "ce79e9eba7ae0348", // tiled shadow (LanePairs)
     "d6328cc01ebc6026", // tile fill 2
     "d650520811a54b13", // tile clear 2
+    "d7db57731ada919b", // tiled shadow render, variant 1
+    "e8c962358d862e3f", // shadow-ray pass 7
     "f133e35efed2a48a", // tiled shadow (LanePairs)
+    "f607780aa8e502d0", // shadow-ray pass 8
+    "f8a6133bfedc5759", // tile-neighbourhood classifier (boundary)
     "fa0bd10a35bfef3c", // tiled shadow (LanePairs)
     "ff6fdf23ce0b9048", // spatial filter 1
 ];
@@ -349,6 +373,47 @@ mod tests {
         assert!(should_log_compute("0000000000000000", Wave64Form::LanePairs, false));
         assert!(should_log_compute("0000000000000000", Wave64Form::Original, true));
         assert!(should_log_compute("be6ce5d849d51127", Wave64Form::Original, false));
+    }
+
+    #[test]
+    fn tiled_shadow_render_clear_classifier_ray_and_mask_passes_are_tracked() {
+        let expected = [
+            // 12 tiled shadow render variants (`by_hash/stripped_gone.rs`)
+            "d7db57731ada919b",
+            "ab5455fc6abb804f",
+            "191ecaed66eea3b1",
+            "31d703207b51549a",
+            "56f3bf2d9388e5a7",
+            "804b342cb4b9d1e9",
+            "abd7a22106898c66",
+            "1d44a723bdebbf27",
+            "b4b0427232707598",
+            "240cb516c1af0bc3",
+            "466ec41d3f9d24c0",
+            "65de113e23fa4fdd",
+            // shadow raster clear & tile-neighbourhood classifiers (`by_hash/stripped_gone.rs`)
+            "0c028454b58543f0",
+            "2b17036bf3a1d615",
+            "f8a6133bfedc5759",
+            // 7 shadow-ray walkers (`bvh.rs`)
+            "0873f80dd84a3c5c",
+            "17829ac71aab4e8d",
+            "32ed072b9f845048",
+            "a1b20bc47e3c9597",
+            "afeea48bbb9913ad",
+            "e8c962358d862e3f",
+            "f607780aa8e502d0",
+            // density shadow-map mip pass & hair shadow-mask pass
+            "5b2ce592c3a5dd09",
+            "0a5ecfee6b79e13b",
+        ];
+        for hash in expected {
+            assert!(is_tracked_shadow_hash(hash), "missing tracked shadow hash {hash}");
+            assert!(
+                should_log_compute(hash, Wave64Form::Original, false),
+                "tracked shadow hash {hash} must log even with Wave64Form::Original"
+            );
+        }
     }
 
     #[test]
