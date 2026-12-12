@@ -85,8 +85,22 @@ fn kind(inst: &Inst) -> Option<Kind> {
     if v.dpp.is_some() || v.sdwa.is_some() {
         return None;
     }
-    // (EXEC as an operand is a lane mask read as a number)
-    if v.src.iter().any(|o| matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1) || *o == Operand::Const(252)) {
+    // (EXEC or special wave-status constants as an operand are lane masks / hardware state)
+    if v.src.iter().any(|o| {
+        matches!(*o, Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1)
+            || matches!(*o, Operand::Const(251..=254))
+    }) {
+        return None;
+    }
+    if matches!(
+        name,
+        "v_movrels_b32"
+            | "v_movreld_b32"
+            | "v_movrelsd_b32"
+            | "v_movrelsd_2_b32"
+            | "v_swaprel_b32"
+            | "v_swap_b32"
+    ) {
         return None;
     }
     if name.starts_with("v_cmp_") {
@@ -124,16 +138,7 @@ fn kind(inst: &Inst) -> Option<Kind> {
 
 /// Whether `name` writes 16 bits of its destination and keeps the rest.
 pub(super) fn partial(name: &str) -> bool {
-    if name.starts_with("v_pk_") || name.starts_with("v_cvt_pk") {
-        return false;
-    }
-    if name.contains("mixlo") || name.contains("mixhi") {
-        return true;
-    }
-    // the first type in the name is the result's (`v_cvt_f32_f16`: 32 bits)
-    name.split('_')
-        .find(|t| t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()) && matches!(&t[..1], "f" | "i" | "u" | "b"))
-        .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
+    super::uniform::partial_write(name)
 }
 
 /// The registers an instruction reads as operands ([`crate::ir::operand_reads`]) and, for
@@ -141,10 +146,13 @@ pub(super) fn partial(name: &str) -> bool {
 /// value is an operand there, which the lowering reads as one.
 pub(super) fn operands(p: &Program, inst: &Inst) -> Vec<Reg> {
     let mut regs = crate::ir::operand_reads(p, inst);
-    let name = inst.name();
-    let accumulates = name.contains("mac_") || name.starts_with("v_dot") && name.contains("c_");
-    if accumulates && let Fields::Valu(v) = &inst.fields && let Some(Operand::Vector { reg, .. }) = v.dst {
-        regs.push(Reg::V(reg));
+    if super::uniform::accumulates_dst(inst.name())
+        && let Fields::Valu(v) = &inst.fields
+        && let Some(Operand::Vector { reg, dwords }) = v.dst
+    {
+        for k in 0..dwords {
+            regs.push(Reg::V(reg + k));
+        }
     }
     regs
 }
@@ -311,9 +319,8 @@ fn implied(
     })
 }
 
-/// The values made of scalars and the first-lane reads they serve. `all`: per block, whether
-/// every lane runs it (`lower::all_lane_blocks`).
-pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
+/// The values made of scalars and the first-lane reads they serve.
+pub(super) fn find(p: &Program, st: &Structured, u: &super::uniform::Uniformity) -> Made {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
@@ -457,7 +464,9 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                     // (every vector instruction reads EXEC; [`kind`] takes none that names it)
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(c) if mask.is_some_and(|m| c == m || c == m + 1) => true,
-                    Reg::S(_) => inst.read(reg).is_none_or(|x| !is_mask(x)),
+                    Reg::S(_) => inst.read(reg).is_none_or(|x| {
+                        !is_mask(x) && u.use_class(x, b) <= super::uniform::Class::WaveUniform
+                    }),
                     Reg::V(_) => held(&facts, b, inst.read(reg).and_then(|x| tags.get(&x).copied())),
                     _ => false,
                 });
@@ -503,7 +512,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             }
             // and there is one
             if let Some(g) = guard {
-                let some_lane = all.get(b).copied().unwrap_or(false)
+                let some_lane = u.once_barrier(b)
                     && st.wide.iter().any(|&q| {
                         let LaneExit::Branch { when, taken, not_taken } = st.exits[q] else {
                             return false;

@@ -96,7 +96,6 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
-mod alike;
 mod bitcode;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
@@ -835,7 +834,7 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(native, p, &st, &io, res, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
