@@ -10,6 +10,7 @@ import {
   type WarningCode,
 } from '../contracts/telemetry';
 import { NOT_WIRED_LABEL } from '../contracts/launch';
+import type { StallFeedRead, TelemetryFeedRead } from '../contracts/runtimeFeed';
 import { defaultTranslate, type TranslateFn } from '../i18n/formatters';
 import type { HostProbeReport } from './tauriBridge';
 
@@ -32,6 +33,268 @@ export interface TelemetrySimulatorState {
   pendingSleepFrames: number;
   lastStallCategory: string | null;
   lastStallFrameIndex: number;
+}
+
+/** Empty honest starting state for Tauri desktop (0 frames, 0 stalls, no invented data). */
+export function createEmptyTelemetryState(): TelemetrySimulatorState {
+  return {
+    samples: [],
+    historyMs: [],
+    stalls: [],
+    frameIndex: 0,
+    shadersCompiled: 0,
+    qpcUs: 0,
+    pendingBurstFrames: 0,
+    pendingCommitSpikeFrames: 0,
+    pendingStallMs: null,
+    pendingSleepFrames: 0,
+    lastStallCategory: null,
+    lastStallFrameIndex: 0,
+  };
+}
+
+/** Dev-only simulated inject/fault controls are NEVER allowed inside Tauri desktop or production builds. */
+export function allowSimulatedControls(isDesktop: boolean, isDev: boolean): boolean {
+  return isDev && !isDesktop;
+}
+
+/** Honest top-bar connection badge based on real Tauri desktop vs browser preview and runtime state. */
+export function describeConnectionBadge(
+  input: {
+    isDesktop: boolean;
+    liveRuntimeConnected: boolean;
+    runtimeRunning: boolean;
+    launchState: 'standby' | 'launching' | 'hidden-gaming';
+  },
+  t: TranslateFn = defaultTranslate
+): string {
+  if (!input.isDesktop) return t('topbar.badgeBrowserPreview');
+  if (input.liveRuntimeConnected) return t('topbar.badgeLiveRuntime');
+  if (input.launchState === 'launching') return t('topbar.badgeLaunching');
+  if (input.runtimeRunning) return t('topbar.badgeWaitingFrames');
+  return t('topbar.badgeDesktopIdle');
+}
+
+/** Whether the desktop live telemetry poller should stay active (keeps capturing during hidden-gaming!). */
+export function shouldPollLiveTelemetry(input: {
+  isDesktop: boolean;
+  manualPaused: boolean;
+  hiddenPaused: boolean;
+  launchState: 'standby' | 'launching' | 'hidden-gaming';
+  runtimeRunning: boolean;
+}): boolean {
+  if (!input.isDesktop || input.manualPaused) return false;
+  if (input.runtimeRunning || input.launchState === 'hidden-gaming') return true;
+  return !input.hiddenPaused;
+}
+
+export type TelemetrySessionMode = 'empty' | 'live' | 'last-run' | 'simulated';
+
+export interface LivePollCursor {
+  wasLive: boolean;
+  hadLiveFrame: boolean;
+  awaitingFreshLaunch: boolean;
+  lastFrameIndex: number;
+  lastPid: number;
+  lastTimestampUs: number;
+}
+
+export function createInitialLiveCursor(): LivePollCursor {
+  return {
+    wasLive: false,
+    hadLiveFrame: false,
+    awaitingFreshLaunch: false,
+    lastFrameIndex: -1,
+    lastPid: -1,
+    lastTimestampUs: -1,
+  };
+}
+
+export interface LaunchTelemetryResetCallbacks {
+  setSimState: (state: TelemetrySimulatorState) => void;
+  setCursor: (cursor: LivePollCursor) => void;
+  clearSelectedStall: () => void;
+  clearSelectedFrameIndex?: () => void;
+  setLiveConnected?: (connected: boolean) => void;
+  setSessionMode?: (mode: TelemetrySessionMode) => void;
+  clearLastRunAt?: () => void;
+  clearHeroAvgMs?: () => void;
+}
+
+/**
+ * Resets live telemetry state, cursor, and UI selection immediately when the Control Deck
+ * starts a fresh Runtime launch, so an earlier run's frames/stalls can never merge into it.
+ */
+export function resetLiveTelemetryForLaunch(
+  callbacks: LaunchTelemetryResetCallbacks
+): { state: TelemetrySimulatorState; cursor: LivePollCursor } {
+  const state = createEmptyTelemetryState();
+  const cursor: LivePollCursor = { ...createInitialLiveCursor(), awaitingFreshLaunch: true };
+  callbacks.setSimState(state);
+  callbacks.setCursor(cursor);
+  callbacks.clearSelectedStall();
+  callbacks.clearSelectedFrameIndex?.();
+  callbacks.setLiveConnected?.(false);
+  callbacks.setSessionMode?.('empty');
+  callbacks.clearLastRunAt?.();
+  callbacks.clearHeroAvgMs?.();
+  return { state, cursor };
+}
+
+export interface LivePollResult {
+  connected: boolean;
+  sessionMode: TelemetrySessionMode;
+  cursor: LivePollCursor;
+  changed: boolean;
+  lastRunAgeMs: number | null;
+  resetSelectedStall: boolean;
+}
+
+/**
+ * Applies one desktop IPC poll result to `state` without ever seeding fake simulated frames.
+ * - Live fresh frames append cleanly; initial connect, startup idle-last -> live transition,
+ *   frame/timestamp regression, or PID change resets the buffer cleanly.
+ * - Stale/idle disconnect preserves the real session's frames, stalls, and `lastPid` and marks `last-run`.
+ * - A stale `telemetry.v1.json` read on startup populates `last-run` cleanly (`hadLiveFrame: false`) with its age.
+ */
+export function applyLiveTelemetryPoll(
+  state: TelemetrySimulatorState,
+  telemetry: TelemetryFeedRead,
+  stall: StallFeedRead,
+  cursor: LivePollCursor
+): LivePollResult {
+  let { wasLive, hadLiveFrame, awaitingFreshLaunch, lastFrameIndex, lastPid, lastTimestampUs } = cursor;
+  let changed = false;
+  let resetSelectedStall = false;
+
+  if (telemetry.status === 'live' && telemetry.frame) {
+    const liveFrame = telemetry.frame;
+    const frameRegressed = lastFrameIndex >= 0 && liveFrame.frame_index < lastFrameIndex;
+    const timestampRegressed = lastTimestampUs >= 0 && liveFrame.timestamp_qpc_us < lastTimestampUs;
+    const pidChanged = liveFrame.pid > 0 && lastPid > 0 && liveFrame.pid !== lastPid;
+    const shouldReset =
+      !hadLiveFrame || state.samples.length === 0 || frameRegressed || timestampRegressed || pidChanged;
+
+    if (shouldReset) {
+      lastPid = liveFrame.pid;
+      lastFrameIndex = -1;
+      lastTimestampUs = -1;
+      state.samples = [];
+      state.historyMs = [];
+      state.stalls = [];
+      resetSelectedStall = true;
+      changed = true;
+    } else {
+      // Same run continues (or resumed after a >5 s quiet gap): keep samples & stalls.
+      if (liveFrame.pid > 0 && lastPid <= 0) {
+        lastPid = liveFrame.pid;
+      }
+      if (!wasLive) {
+        changed = true;
+      }
+    }
+    wasLive = true;
+    hadLiveFrame = true;
+    awaitingFreshLaunch = false;
+    if (liveFrame.frame_index > lastFrameIndex) {
+      lastFrameIndex = liveFrame.frame_index;
+      lastTimestampUs = liveFrame.timestamp_qpc_us;
+      state.historyMs.push(liveFrame.frame_time_ms);
+      if (state.historyMs.length > 1000) state.historyMs.shift();
+      state.samples = [
+        ...state.samples,
+        { frame: liveFrame, stallFlag: null, shaderEvent: liveFrame.shader_queue_depth > 0 },
+      ].slice(-600);
+      changed = true;
+    }
+    const stallPidMatches =
+      stall.runtimePid == null || liveFrame.pid === 0 || stall.runtimePid === liveFrame.pid;
+    if (
+      stall.status === 'live' &&
+      stall.stall &&
+      stallPidMatches &&
+      !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)
+    ) {
+      state.stalls = [stall.stall, ...state.stalls].slice(0, 24);
+      changed = true;
+    }
+    return {
+      connected: true,
+      sessionMode: 'live',
+      cursor: { wasLive, hadLiveFrame, awaitingFreshLaunch, lastFrameIndex, lastPid, lastTimestampUs },
+      changed,
+      lastRunAgeMs: null,
+      resetSelectedStall,
+    };
+  }
+
+  // Not live: NEVER reseed fake simulator frames and NEVER overwrite `lastPid` with 0.
+  if (wasLive) {
+    wasLive = false;
+    const stallPidMatches =
+      stall.runtimePid == null || lastPid <= 0 || stall.runtimePid === lastPid;
+    if (
+      stall.status === 'live' &&
+      stall.stall &&
+      stallPidMatches &&
+      !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)
+    ) {
+      state.stalls = [stall.stall, ...state.stalls].slice(0, 24);
+    }
+    changed = true;
+    return {
+      connected: false,
+      sessionMode: state.samples.length > 0 ? 'last-run' : 'empty',
+      cursor: { wasLive, hadLiveFrame, awaitingFreshLaunch, lastFrameIndex, lastPid, lastTimestampUs },
+      changed,
+      lastRunAgeMs: telemetry.ageMs,
+      resetSelectedStall: false,
+    };
+  }
+
+  // Startup / idle with an existing last-run telemetry.v1.json on disk: load once as last-run (idle).
+  // Keep `hadLiveFrame: false` so the first real live frame ALWAYS wipes this startup snapshot.
+  // Never re-load a pre-launch idle-last file while `awaitingFreshLaunch` is true.
+  if (
+    !awaitingFreshLaunch &&
+    telemetry.status === 'idle-last' &&
+    telemetry.frame &&
+    state.samples.length === 0
+  ) {
+    const lastFrame = telemetry.frame;
+    lastFrameIndex = lastFrame.frame_index;
+    lastTimestampUs = lastFrame.timestamp_qpc_us;
+    if (lastFrame.pid > 0) lastPid = lastFrame.pid;
+    state.historyMs = [lastFrame.frame_time_ms];
+    state.samples = [{ frame: lastFrame, stallFlag: null, shaderEvent: lastFrame.shader_queue_depth > 0 }];
+    if (stall.stall && !state.stalls.some((s) => s.incident_id === stall.stall!.incident_id)) {
+      state.stalls = [stall.stall];
+    }
+    return {
+      connected: false,
+      sessionMode: 'last-run',
+      cursor: {
+        wasLive: false,
+        hadLiveFrame: false,
+        awaitingFreshLaunch: false,
+        lastFrameIndex,
+        lastPid,
+        lastTimestampUs,
+      },
+      changed: true,
+      lastRunAgeMs: telemetry.ageMs,
+      resetSelectedStall: false,
+    };
+  }
+
+  return {
+    connected: false,
+    sessionMode: state.samples.length > 0 ? 'last-run' : 'empty',
+    cursor: { wasLive: false, hadLiveFrame, awaitingFreshLaunch, lastFrameIndex, lastPid, lastTimestampUs },
+    changed: false,
+    lastRunAgeMs: awaitingFreshLaunch ? null : telemetry.ageMs,
+    resetSelectedStall: false,
+  };
 }
 
 interface SeedTracker {
@@ -307,27 +570,70 @@ function stepTelemetrySimulatorInternal(
   return entry;
 }
 
+export interface PreflightShaderBreakdown {
+  verified: number;
+  guarded: number;
+  standard: number;
+}
+
+export interface PreflightEvalOptions {
+  isDesktop?: boolean;
+  probePending?: boolean;
+  probeError?: string | null;
+  shaderBreakdown?: PreflightShaderBreakdown;
+  t?: TranslateFn;
+  tBackend?: (raw: string) => string;
+}
+
+type PreflightHostProbe = Partial<HostProbeReport> &
+  Pick<
+    HostProbeReport,
+    'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
+  >;
+
+function isKnownHardwareVendor(v: string | undefined): v is HardwareVendor {
+  return v === 'nvidia-rtx' || v === 'amd-rdna' || v === 'intel-arc';
+}
+
 export function evaluatePreflightChecks(
   shaderCount: number,
   precisionFaults: number,
   profile: TuningProfile,
   vendor: HardwareVendor = 'nvidia-rtx',
   simulateFault = false,
-  hostProbe:
-    | (Pick<
-        HostProbeReport,
-        'os' | 'arch' | 'cpu_logical_cores' | 'state_dir_writable' | 'cache_save_isolated' | 'cache_save_isolation_reason'
-      > &
-        Partial<Pick<HostProbeReport, 'install_dir' | 'install_dir_safe' | 'install_dir_warning'>>)
-    | null = null,
-  t: TranslateFn = defaultTranslate,
-  tBackend: (raw: string) => string = (raw) => raw
+  hostProbe: PreflightHostProbe | null = null,
+  optionsOrT: PreflightEvalOptions | TranslateFn = {},
+  tBackendArg?: (raw: string) => string
 ): { verdict: 'READY' | 'CHECK' | 'BLOCKED'; checks: PreflightCheck[] } {
+  const options: PreflightEvalOptions = typeof optionsOrT === 'function' ? {} : optionsOrT;
+  const t: TranslateFn =
+    typeof optionsOrT === 'function' ? optionsOrT : (options.t ?? defaultTranslate);
+  const tBackend: (raw: string) => string =
+    typeof optionsOrT === 'function'
+      ? (tBackendArg ?? ((raw) => raw))
+      : (options.tBackend ?? tBackendArg ?? ((raw) => raw));
+  const isDesktop = options.isDesktop ?? false;
+  const probePending = Boolean(isDesktop && options.probePending && !hostProbe && !options.probeError);
+  const probeError = isDesktop && options.probeError ? options.probeError : null;
+
+  const dxgiValid = Boolean(
+    hostProbe &&
+      hostProbe.probe_mode === 'real_dxgi' &&
+      hostProbe.adapter_name &&
+      hostProbe.adapter_name.trim() !== '' &&
+      hostProbe.adapter_name !== 'Unknown GPU Adapter'
+  );
+  const dxgiFallback = Boolean(hostProbe && !dxgiValid && hostProbe.probe_mode !== undefined);
+
+  // Use the real probed GPU vendor when DXGI succeeded, rather than only the UI vendor toggle default.
+  const effectiveVendor: HardwareVendor =
+    dxgiValid && isKnownHardwareVendor(hostProbe?.vendor_profile) ? hostProbe.vendor_profile : vendor;
+
   const upscalerInvalidForVendor =
-    vendor !== 'nvidia-rtx' &&
+    effectiveVendor !== 'nvidia-rtx' &&
     (profile.upscalerMode === 'dlss_sr' || profile.upscalerMode === 'dlss_rr');
   const frameGenInvalidForVendor =
-    vendor !== 'nvidia-rtx' && profile.presentMode === 'frame_gen_dlss_g';
+    effectiveVendor !== 'nvidia-rtx' && profile.presentMode === 'frame_gen_dlss_g';
   const vendorMismatch = upscalerInvalidForVendor || frameGenInvalidForVendor;
   // The Deck offers these, but the Runtime has no support for them yet, so nothing is sent.
   const unsentUpscaler =
@@ -336,26 +642,177 @@ export function evaluatePreflightChecks(
       : profile.upscalerMode === 'dlss_rr'
         ? 'DLSS Ray Reconstruction'
         : null;
+
+  // Missing optional runtime DLLs (Streamline for DLSS FG, FSR via LARP_FSR_PATH).
+  // DLSS Super Resolution uses the system NVIDIA driver's NGX core (_nvngx.dll) automatically.
+  const missingStreamline =
+    !vendorMismatch &&
+    profile.presentMode === 'frame_gen_dlss_g' &&
+    hostProbe?.streamline_dlls_present === false;
+  const missingFsrDll =
+    !vendorMismatch &&
+    profile.upscalerMode === 'fsr' &&
+    hostProbe?.fsr_dll_present === false;
+
   const preciseFault = precisionFaults > 0 || simulateFault;
   const notWiredLabel = t('launch.notWiredLabel') || NOT_WIRED_LABEL;
+
+  // Host OS & GPU Probe row
+  let hostStatus: PreflightCheck['status'] = 'pass';
+  let hostDetail: string;
+  let hostAction: string | undefined;
+  let hostActionKind: PreflightCheck['actionKind'];
+
+  if (probeError) {
+    hostStatus = 'blocked';
+    hostDetail = t('preflight.check.hostProbe.detailFailed', { error: tBackend(probeError) });
+    hostAction = t('preflight.check.hostProbe.actionRetry');
+    hostActionKind = 'rerun-probe';
+  } else if (probePending) {
+    hostStatus = 'check';
+    hostDetail = t('preflight.check.hostProbe.detailPending');
+    hostAction = t('preflight.check.hostProbe.actionRetry');
+    hostActionKind = 'rerun-probe';
+  } else if (hostProbe) {
+    const vramStr =
+      typeof hostProbe.dedicated_vram_mb === 'number' && hostProbe.dedicated_vram_mb > 0
+        ? t('preflight.check.hostProbe.vramKnown', { gib: (hostProbe.dedicated_vram_mb / 1024).toFixed(1) })
+        : t('preflight.check.hostProbe.vramUnknown');
+    const dxrStr = hostProbe.dxr_tier
+      ? t('preflight.check.hostProbe.dxrKnown', { tier: hostProbe.dxr_tier })
+      : t('preflight.check.hostProbe.dxrUnknown');
+    const gpuSummary = dxgiValid
+      ? t('preflight.check.hostProbe.gpuValid', {
+          adapter: hostProbe.adapter_name ?? '',
+          vram: vramStr,
+          dxr: dxrStr,
+        })
+      : t('preflight.check.hostProbe.gpuFallback', { mode: hostProbe.probe_mode ?? 'fallback' });
+    const folderSummary = hostProbe.state_dir_writable
+      ? t('preflight.check.hostProbe.folderWritable')
+      : t('preflight.check.hostProbe.folderNotWritable');
+
+    if (!hostProbe.state_dir_writable) {
+      hostStatus = 'blocked';
+      hostAction = t('preflight.check.hostProbe.actionRetry');
+      hostActionKind = 'rerun-probe';
+    } else if (dxgiFallback) {
+      hostStatus = 'check';
+      hostAction = t('preflight.check.hostProbe.actionRetry');
+      hostActionKind = 'rerun-probe';
+    }
+    hostDetail = t('preflight.check.hostProbe.detailMeasured', {
+      os: hostProbe.os,
+      arch: hostProbe.arch,
+      cores: hostProbe.cpu_logical_cores,
+      gpu: gpuSummary,
+      folder: folderSummary,
+    });
+  } else if (isDesktop) {
+    hostStatus = 'check';
+    hostDetail = t('preflight.check.hostProbe.detailIncomplete');
+    hostAction = t('preflight.check.hostProbe.actionRun');
+    hostActionKind = 'rerun-probe';
+  } else {
+    hostDetail = t('preflight.check.hostProbe.detailPreviewDxgi');
+  }
+
+  // Shader Precision Guards row
+  const breakdown = options.shaderBreakdown;
+  const manifestSummary = breakdown
+    ? t('preflight.check.shaderPrecision.manifestBreakdown', {
+        count: shaderCount,
+        verified: breakdown.verified,
+        guarded: breakdown.guarded,
+        standard: breakdown.standard,
+      })
+    : t('preflight.check.shaderPrecision.manifestSimple', { count: shaderCount });
+  const shaderDetailBase =
+    hostProbe && typeof hostProbe.shader_replace_dir_count === 'number'
+      ? hostProbe.shader_replace_dir_count > 0
+        ? t('preflight.check.shaderPrecision.detailBundledWithInstallDir', {
+            manifest: manifestSummary,
+            installNote: t('preflight.check.shaderPrecision.installDirFound', {
+              count: hostProbe.shader_replace_dir_count,
+            }),
+          })
+        : hostProbe.runtime_exe_found
+          ? t('preflight.check.shaderPrecision.detailBundledWithInstallDir', {
+              manifest: manifestSummary,
+              installNote: t('preflight.check.shaderPrecision.installDirEmpty'),
+            })
+          : t('preflight.check.shaderPrecision.detailBundled', { manifest: manifestSummary })
+      : t('preflight.check.shaderPrecision.detailBundled', { manifest: manifestSummary });
+
+  // GPU Vendor & Upscaler/FG Match row
+  let vendorStatus: PreflightCheck['status'] = 'pass';
+  let vendorDetail: string;
+  let vendorAction: string | undefined;
+  let vendorActionKind: PreflightCheck['actionKind'];
+
+  if (frameGenInvalidForVendor) {
+    vendorStatus = 'blocked';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailFgInvalid', { vendor: effectiveVendor });
+    vendorAction = t('preflight.check.vendorUpscaler.actionMismatch');
+    vendorActionKind = 'open-settings';
+  } else if (upscalerInvalidForVendor) {
+    vendorStatus = 'blocked';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailUpscalerInvalid', {
+      upscalerMode: profile.upscalerMode,
+      vendor: effectiveVendor,
+    });
+    vendorAction = t('preflight.check.vendorUpscaler.actionMismatch');
+    vendorActionKind = 'open-settings';
+  } else if (unsentUpscaler) {
+    vendorStatus = 'check';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailUnsent', { upscaler: unsentUpscaler });
+    vendorAction =
+      effectiveVendor === 'nvidia-rtx'
+        ? t('preflight.check.vendorUpscaler.actionUnsentNvidia')
+        : t('preflight.check.vendorUpscaler.actionUnsentOther');
+    vendorActionKind = 'open-settings';
+  } else if (missingStreamline) {
+    vendorStatus = 'check';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailMissingStreamline');
+    vendorAction = t('preflight.check.vendorUpscaler.actionReviewSettings');
+    vendorActionKind = 'open-settings';
+  } else if (missingFsrDll) {
+    vendorStatus = 'check';
+    vendorDetail = t('preflight.check.vendorUpscaler.detailMissingFsr');
+    vendorAction = t('preflight.check.vendorUpscaler.actionReviewSettings');
+    vendorActionKind = 'open-settings';
+  } else {
+    const vendorSource = dxgiValid
+      ? t('preflight.check.vendorUpscaler.probedVendor', { vendor: effectiveVendor })
+      : effectiveVendor;
+    if (profile.upscalerMode === 'dlss_sr') {
+      vendorDetail = t(
+        hostProbe?.dlss_dll_present
+          ? 'preflight.check.vendorUpscaler.detailMatchDlssOverride'
+          : 'preflight.check.vendorUpscaler.detailMatchDlssNgx',
+        {
+          upscalerMode: profile.upscalerMode,
+          presentMode: profile.presentMode,
+          vendor: vendorSource,
+        }
+      );
+    } else {
+      vendorDetail = t('preflight.check.vendorUpscaler.detailMatch', {
+        upscalerMode: profile.upscalerMode,
+        presentMode: profile.presentMode,
+        vendor: vendorSource,
+      });
+    }
+  }
 
   const checks: PreflightCheck[] = [
     {
       id: 'd3d12-agility',
       label: t('preflight.check.hostProbe.label'),
-      status: hostProbe && !hostProbe.state_dir_writable ? 'blocked' : 'pass',
-      detail: hostProbe
-        ? t(
-            hostProbe.state_dir_writable
-              ? 'preflight.check.hostProbe.detailWritable'
-              : 'preflight.check.hostProbe.detailNotWritable',
-            { os: hostProbe.os, arch: hostProbe.arch, cores: hostProbe.cpu_logical_cores }
-          )
-        : t('preflight.check.hostProbe.detailPreview'),
-      action:
-        hostProbe && !hostProbe.state_dir_writable
-          ? t('preflight.check.hostProbe.action')
-          : undefined,
+      status: hostStatus,
+      detail: hostDetail,
+      action: hostAction,
+      actionKind: hostActionKind,
     },
     {
       id: 'install-folder',
@@ -389,47 +846,30 @@ export function evaluatePreflightChecks(
       status: preciseFault ? 'blocked' : 'pass',
       detail: preciseFault
         ? t('preflight.check.shaderPrecision.detailFault')
-        : `${t('preflight.check.shaderPrecision.detailPass', { count: shaderCount })}${
+        : `${shaderDetailBase}${
             profile.precisionGuardStrict
               ? ''
               : t('preflight.check.shaderPrecision.detailNotWiredSuffix', { notWiredLabel })
           }`,
-      action: preciseFault ? t('preflight.check.shaderPrecision.action') : undefined,
+      action: preciseFault ? t('preflight.check.shaderPrecision.actionOpenInspector') : undefined,
+      actionKind: preciseFault ? 'open-shaders' : undefined,
     },
     {
       id: 'vendor-upscaler',
       label:
-        vendor === 'nvidia-rtx'
+        effectiveVendor === 'nvidia-rtx'
           ? t('preflight.check.vendorUpscaler.labelNvidia')
           : t('preflight.check.vendorUpscaler.labelOther'),
-      status: vendorMismatch ? 'blocked' : unsentUpscaler ? 'check' : 'pass',
-      detail: frameGenInvalidForVendor
-        ? t('preflight.check.vendorUpscaler.detailFgInvalid', { vendor })
-        : upscalerInvalidForVendor
-          ? t('preflight.check.vendorUpscaler.detailUpscalerInvalid', {
-              upscalerMode: profile.upscalerMode,
-              vendor,
-            })
-          : unsentUpscaler
-            ? t('preflight.check.vendorUpscaler.detailUnsent', { upscaler: unsentUpscaler })
-            : t('preflight.check.vendorUpscaler.detailMatch', {
-                upscalerMode: profile.upscalerMode,
-                presentMode: profile.presentMode,
-                vendor,
-              }),
-      action: vendorMismatch
-        ? t('preflight.check.vendorUpscaler.actionMismatch')
-        : unsentUpscaler
-          ? vendor === 'nvidia-rtx'
-            ? t('preflight.check.vendorUpscaler.actionUnsentNvidia')
-            : t('preflight.check.vendorUpscaler.actionUnsentOther')
-          : undefined,
+      status: vendorStatus,
+      detail: vendorDetail,
+      action: vendorAction,
+      actionKind: vendorActionKind,
     },
     {
       id: 'commit-headroom',
       label: t('preflight.check.commitHeadroom.label'),
       status: 'pass',
-      detail: t('preflight.check.commitHeadroom.detail', {
+      detail: t('preflight.check.commitHeadroom.detailConfigured', {
         reserveGb: profile.commitReserveGb,
         compileWorkers: profile.compileWorkersCap,
       }),
@@ -440,11 +880,10 @@ export function evaluatePreflightChecks(
       label: t('preflight.check.flipIsolation.label'),
       status: profile.telemetryPauseWhenHidden ? 'pass' : 'check',
       detail: profile.telemetryPauseWhenHidden
-        ? t('preflight.check.flipIsolation.detailPaused')
-        : t('preflight.check.flipIsolation.detailActive'),
-      action: !profile.telemetryPauseWhenHidden
-        ? t('preflight.check.flipIsolation.action')
-        : undefined,
+        ? t('preflight.check.flipIsolation.detailConfiguredPaused')
+        : t('preflight.check.flipIsolation.detailConfiguredActive'),
+      action: !profile.telemetryPauseWhenHidden ? t('preflight.check.flipIsolation.actionOpenSettings') : undefined,
+      actionKind: !profile.telemetryPauseWhenHidden ? 'open-settings' : undefined,
     },
     {
       id: 'clean-paths',
@@ -459,10 +898,15 @@ export function evaluatePreflightChecks(
               })
             : t('preflight.check.cleanPaths.detailOverlap')
         : t('preflight.check.cleanPaths.detailPreview'),
-      action:
+      advice:
         hostProbe && !hostProbe.cache_save_isolated
           ? t('preflight.check.cleanPaths.action')
           : undefined,
+      action:
+        hostProbe && !hostProbe.cache_save_isolated
+          ? t('preflight.check.cleanPaths.actionRecheck')
+          : undefined,
+      actionKind: hostProbe && !hostProbe.cache_save_isolated ? 'rerun-probe' : undefined,
     },
   ];
 

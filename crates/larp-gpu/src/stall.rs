@@ -55,6 +55,9 @@ pub(crate) enum Doing {
     /// wait: a submission's preparing stood here for up to 2 s with
     /// nothing noted before.
     TextureDrain,
+    /// In a synchronous file read (`ReadFile` of the system layer;
+    /// argument: the bytes asked for).
+    FileRead,
     /// Waiting for the async submit worker (`larp-submit`) to drain or make
     /// room for another submission (argument: pending ops or weight).
     SubmitWait,
@@ -62,7 +65,7 @@ pub(crate) enum Doing {
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 14] = [
+        const ALL: [Doing; 15] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -76,6 +79,7 @@ impl Doing {
             Doing::PipelineWait,
             Doing::PipelineMake,
             Doing::TextureDrain,
+            Doing::FileRead,
             Doing::SubmitWait,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
@@ -202,6 +206,7 @@ fn zone(what: Doing) -> larp_tracy::Zone {
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::TextureDrain => at!("textures: read and detiled for a submission"),
+        Doing::FileRead => at!("file: a synchronous read"),
         Doing::SubmitWait => at!("wait: the async submit worker"),
     })
 }
@@ -231,6 +236,16 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
     Noted { before: Some(before), zone }
+}
+
+/// What [`reading_file`] returns: the note stands until it is dropped.
+pub struct FileRead(#[allow(dead_code)] Noted);
+
+/// Notes that this thread is in a synchronous file read of `len` bytes
+/// until what this returns is dropped: the stall report and a load that
+/// lasts too long ([`crate::loading`]) say it with its age.
+pub fn reading_file(len: u64) -> FileRead {
+    FileRead(doing(Doing::FileRead, len))
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -291,6 +306,7 @@ pub(crate) fn start() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                crate::loading::tick();
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
@@ -448,10 +464,23 @@ mod tests {
             Doing::PipelineWait,
             Doing::PipelineMake,
             Doing::TextureDrain,
+            Doing::FileRead,
             Doing::SubmitWait,
         ] {
             assert_eq!(Doing::from(what as u32), what);
         }
+    }
+
+    /// A file read's note stands while the read lasts, with its size.
+    #[test]
+    fn a_file_read_is_noted_while_it_lasts() {
+        let slot = slot().expect("a slot for the test thread");
+        {
+            let _reading = reading_file(4096);
+            assert_eq!(Doing::from(slot.what.load(Relaxed)), Doing::FileRead);
+            assert_eq!(slot.arg.load(Relaxed), 4096);
+        }
+        assert_ne!(Doing::from(slot.what.load(Relaxed)), Doing::FileRead);
     }
 
     /// The drain's note is said while it lasts and put back after.

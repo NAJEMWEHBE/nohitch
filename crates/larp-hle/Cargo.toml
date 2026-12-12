@@ -38,6 +38,10 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# Synthetic XMA packets for the audio module's tests.
+larp-formats = { workspace = true, features = ["test-support"] }
+
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]

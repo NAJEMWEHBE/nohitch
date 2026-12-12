@@ -322,6 +322,12 @@ impl Piece {
     }
 }
 
+/// The bytes a buffer of `size` bytes takes in a heap (whole steps); `None`
+/// where that is more than one may take.
+fn placed_len(size: u64) -> Option<u64> {
+    size.max(1).checked_next_multiple_of(STEP).filter(|&len| len <= MOST)
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
@@ -335,10 +341,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
-        return None;
-    }
+    let len = placed_len(size)?;
     let (heap, number, at) = take(device, kind, len)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -458,4 +461,24 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOST, STEP, placed_len};
+
+    #[test]
+    fn a_size_rounds_up_to_whole_steps() {
+        assert_eq!(placed_len(0), Some(STEP));
+        assert_eq!(placed_len(1), Some(STEP));
+        assert_eq!(placed_len(STEP + 1), Some(2 * STEP));
+        assert_eq!(placed_len(MOST), Some(MOST));
+        assert_eq!(placed_len(MOST + 1), None);
+    }
+
+    #[test]
+    fn a_size_whose_rounding_overflows_is_refused_not_wrapped() {
+        assert_eq!(placed_len(u64::MAX), None);
+        assert_eq!(placed_len(u64::MAX - STEP + 2), None);
+    }
 }

@@ -40,10 +40,52 @@ struct Queue {
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 
+/// A fence a held entry names, with a reference of its own while the entry
+/// is held: the title may let go of the fence before the queue reaches it.
+struct FenceRef(usize);
+
+impl FenceRef {
+    fn new(fence: This) -> FenceRef {
+        crate::object::add_ref(fence);
+        FenceRef(fence as usize)
+    }
+
+    #[cfg(test)]
+    fn dummy_for_test() -> FenceRef {
+        FenceRef(0)
+    }
+
+    fn this(&self) -> This {
+        self.0 as This
+    }
+}
+
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if self.0 == 0 {
+            return;
+        }
+        // SAFETY: a fence of ours, alive through the reference taken in
+        // `new`; its release is slot 2 of its table.
+        unsafe {
+            let table = *(self.0 as *const *const *const ());
+            let release: extern "system" fn(This) -> u32 = std::mem::transmute(*table.add(2));
+            release(self.this());
+        }
+    }
+}
+
+impl std::fmt::LowerHex for FenceRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value.
+    Wait(FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -61,7 +103,7 @@ enum Held {
         Option<crate::host::SubmitTicket>,
     ),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses). A queue is taken off
@@ -658,8 +700,8 @@ fn release_held_with(
             loop {
                 let met = match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::value(fence.this()) < *value =>
                     {
                         break;
                     }
@@ -741,8 +783,8 @@ fn release_held_with(
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if !crate::host::late_signal(fence.0, value) {
+                            crate::fence::set(fence.this(), value);
                         }
                     }
                 }
@@ -787,19 +829,19 @@ fn held_report_with_worker(worker: Option<&SubmitWorker<SubmitOp>>) -> Vec<Strin
         };
         let stands = match held.first() {
             None => "nothing".to_string(),
-            Some(&Held::Wait(fence, value)) => {
-                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence as This))
+            Some(Held::Wait(fence, value)) => {
+                format!("a wait for the fence {fence:#x} to reach {value} (now {})", crate::fence::value(fence.this()))
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
-            Some(&Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
+            Some(Held::Signal(fence, value)) => format!("a signal of the fence {fence:#x} to {value}"),
         };
         let count = |f: fn(&Held) -> bool| held.iter().filter(|h| f(h)).count();
         let signals: Vec<String> = held
             .iter()
             .filter_map(|h| match h {
-                &Held::Signal(fence, value) => {
-                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence as This)))
+                Held::Signal(fence, value) => {
+                    Some(format!("{fence:#x} to {value} (now {})", crate::fence::value(fence.this())))
                 }
                 _ => None,
             })
@@ -914,9 +956,15 @@ extern "system" fn release(this: This) -> u32 {
         // taking `RELEASING` or freeing the `Queue` (no locks held here).
         drain_submit_worker();
         let one = releasing(Releaser::Queue);
+        // Dropping `Queue.held` below may drop the last `FenceRef` on a held
+        // fence while `RELEASING` is held; prevent `fence::release`'s
+        // `drain_submit_worker()` from AB-BA deadlocking against `larp-submit`
+        // (no queued `SubmitOp` can still reference a fence whose refs hit 0
+        // because queued `Signal`/`Wait` ops hold their own `FenceRef`).
+        let in_release = InReleaseHeldGuard::enter();
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
-        (one, waiting)
+        (one, waiting, in_release)
     })
 }
 
@@ -1035,7 +1083,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     {
         worker.enqueue(SubmitOp::Signal {
             queue: this as usize,
-            fence: fence as usize,
+            fence: FenceRef::new(fence),
             value,
         });
         return S_OK;
@@ -1045,7 +1093,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 
 fn execute_signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
@@ -1074,7 +1122,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         if let Some(worker) = active_submit_worker() {
             worker.enqueue(SubmitOp::Wait {
                 queue: this as usize,
-                fence: fence as usize,
+                fence: FenceRef::new(fence),
                 value,
             });
             return S_OK;
@@ -1100,7 +1148,7 @@ fn execute_wait_now(this: This, fence: This, value: u64) {
         let mut held = lock(&queue(this).held);
         let behind = !held.is_empty() || now < value;
         if behind {
-            held.push(Held::Wait(fence as usize, value));
+            held.push(Held::Wait(FenceRef::new(fence), value));
         }
         behind
     };
@@ -1452,10 +1500,21 @@ thread_local! {
     /// calls (for example when the worker invokes `settle_now`) return
     /// immediately instead of deadlocking.
     static IN_SUBMIT_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// True while this thread holds [`RELEASING`] inside [`release_held`]:
-    /// draining the submit worker while holding `RELEASING` would AB-BA
-    /// deadlock because `larp-submit` calls `release_held`.
+    /// True while this thread holds [`RELEASING`] inside [`release_held`] or
+    /// [`release`]: draining the submit worker while holding `RELEASING` would
+    /// AB-BA deadlock because `larp-submit` calls `release_held`.
     static IN_RELEASE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True on the host relay lander thread (`host::relay_worker`): draining
+    /// `larp-submit` from the relay thread (for example when a landed
+    /// `Late::Signal` drops the last reference to a fence) would AB-BA
+    /// deadlock when `larp-submit` is waiting inside `Host::settle`.
+    static IN_RELAY_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as `host::relay_worker` so `drain_submit_worker`
+/// never blocks it on `larp-submit`.
+pub(crate) fn mark_relay_worker() {
+    IN_RELAY_WORKER.with(|flag| flag.set(true));
 }
 
 struct InSubmitWorkerGuard {
@@ -1878,6 +1937,7 @@ impl<Op: Send + 'static> SubmitWorker<Op> {
     fn drain(&self) {
         if IN_SUBMIT_WORKER.with(std::cell::Cell::get)
             || IN_RELEASE_HELD.with(std::cell::Cell::get)
+            || IN_RELAY_WORKER.with(std::cell::Cell::get)
         {
             return;
         }
@@ -1962,20 +2022,22 @@ enum SubmitOp {
     },
     Signal {
         queue: usize,
-        fence: usize,
+        fence: FenceRef,
         value: u64,
     },
     Wait {
         queue: usize,
-        fence: usize,
+        fence: FenceRef,
         value: u64,
     },
 }
 
 // SAFETY: `parts` holds detached host lists and draw states exclusively owned
 // after `crate::list::detach_parts` (same free-threaded invariant as
-// `list::Idle` and `host::Line`); `queue` and `fence` addresses remain live
-// until `drain_submit_worker()` completes in `queue::release` and `fence::release`.
+// `list::Idle` and `host::Line`); `queue` addresses remain live until
+// `drain_submit_worker()` completes in `queue::release`, and queued `Signal`
+// and `Wait` ops keep their fence alive via [`FenceRef`] until executed or
+// dropped.
 unsafe impl Send for SubmitOp {}
 
 static SUBMIT_WORKER: std::sync::OnceLock<Option<SubmitWorker<SubmitOp>>> =
@@ -2068,14 +2130,14 @@ fn run_submit_op(op: SubmitOp) {
             fence,
             value,
         } => {
-            let _ = execute_signal_now(q as This, fence as This, value);
+            let _ = execute_signal_now(q as This, fence.this(), value);
         }
         SubmitOp::Wait {
             queue: q,
             fence,
             value,
         } => {
-            execute_wait_now(q as This, fence as This, value);
+            execute_wait_now(q as This, fence.this(), value);
         }
     }
 }
@@ -2279,13 +2341,16 @@ mod tests {
             timer_step: Duration::from_micros(100),
         };
         let t0 = Instant::now();
-        let outcome = wait_until(cfg, Some(Duration::from_millis(3)), || false);
+        // 50 ms against 80 us of spinning and yielding: a thread put off for
+        // the whole timeout inside those tiers (a loaded machine) would
+        // return with no sleep; at 3 ms that happened.
+        let outcome = wait_until(cfg, Some(Duration::from_millis(50)), || false);
         let elapsed = t0.elapsed();
 
         assert!(!outcome.ready);
         assert!(outcome.sleeps >= 1, "long wait should enter high-res timer tier: {outcome:?}");
         assert!(
-            elapsed >= Duration::from_millis(2),
+            elapsed >= Duration::from_millis(45),
             "timeout returned too early: {elapsed:?}"
         );
         assert!(
@@ -2677,7 +2742,7 @@ mod tests {
         .expect("worker should spawn");
 
         // Block worker on gate op so the following Execute stays queued before STARTED advances.
-        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: FenceRef::dummy_for_test(), value: 0 });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !entered_gate.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "worker did not enter gate");
@@ -2717,7 +2782,7 @@ mod tests {
         assert_eq!(in_flight, sub + 1);
         entered_gate.store(false, Ordering::Release);
         release_gate.store(false, Ordering::Release);
-        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: FenceRef::dummy_for_test(), value: 0 });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !entered_gate.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "worker did not re-enter gate");
@@ -2819,7 +2884,7 @@ mod tests {
         })
         .expect("worker should spawn");
 
-        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: FenceRef::dummy_for_test(), value: 0 });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !entered_gate.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "worker did not enter gate");
@@ -3650,14 +3715,14 @@ mod tests {
             .expect("worker should spawn"),
         );
 
-        worker.enqueue(SubmitOp::Signal { queue: 0, fence: 0, value: 0 });
+        worker.enqueue(SubmitOp::Signal { queue: 0, fence: FenceRef::dummy_for_test(), value: 0 });
         let deadline = Instant::now() + Duration::from_secs(2);
         while !entered.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "worker did not enter signal op");
             std::thread::sleep(Duration::from_millis(1));
         }
-        worker.enqueue(SubmitOp::Wait { queue: 0, fence: 0, value: 1 });
-        worker.enqueue(SubmitOp::Wait { queue: 0, fence: 0, value: 2 });
+        worker.enqueue(SubmitOp::Wait { queue: 0, fence: FenceRef::dummy_for_test(), value: 1 });
+        worker.enqueue(SubmitOp::Wait { queue: 0, fence: FenceRef::dummy_for_test(), value: 2 });
 
         let report = held_report_with_worker(Some(&worker));
 
@@ -4285,5 +4350,175 @@ mod tests {
             0,
             "cancelling remaining held parts must settle resting pieces without stranding"
         );
+    }
+
+    /// A fence's release through its table (slot 2): its references left.
+    fn release_fence(f: This) -> u32 {
+        // SAFETY: a live fence of ours.
+        unsafe {
+            let vtbl = *(f as *const *const *const ());
+            let rel: extern "system" fn(This) -> u32 = std::mem::transmute(*vtbl.add(2));
+            rel(f)
+        }
+    }
+
+    #[test]
+    fn a_held_wait_or_signal_keeps_its_fence_alive() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut gate: This = std::ptr::null_mut();
+        let mut out: This = std::ptr::null_mut();
+        for f in [&mut gate, &mut out] {
+            assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], f), S_OK);
+        }
+        assert_eq!(wait(q, gate, 1), S_OK);
+        assert_eq!(signal(q, out, 5), S_OK);
+        // The title lets go of the signalled fence while the queue holds its
+        // signal: the held signal keeps it. (The test keeps one more, so the
+        // fence is read below while alive.)
+        assert_eq!(crate::object::add_ref(out), 3);
+        assert_eq!(release_fence(out), 2, "a held signal does not keep its fence");
+        assert_eq!(crate::fence::signal(gate, 1), S_OK);
+        assert_eq!(crate::fence::value(out), 5);
+        // Delivered: the held entries' references are let go.
+        assert_eq!(release_fence(out), 0);
+        assert_eq!(release_fence(gate), 0);
+        // A queue freed while it holds a wait lets go of the wait's fence.
+        let mut late: This = std::ptr::null_mut();
+        assert_eq!(crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut late), S_OK);
+        assert_eq!(wait(q, late, 1), S_OK);
+        assert_eq!(release(q), 0);
+        assert_eq!(release_fence(late), 0);
+    }
+
+    #[test]
+    fn probe_43_async_submit_op_keeps_fence_alive_and_reports_held_entries() {
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 1 };
+        let mut q: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut gate: This = std::ptr::null_mut();
+        let mut out: This = std::ptr::null_mut();
+        let mut title_dropped: This = std::ptr::null_mut();
+        for f in [&mut gate, &mut out, &mut title_dropped] {
+            assert_eq!(
+                crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], f),
+                S_OK
+            );
+        }
+
+        let entered_gate = Arc::new(AtomicBool::new(false));
+        let release_gate = Arc::new(AtomicBool::new(false));
+        let entered_c = entered_gate.clone();
+        let release_c = release_gate.clone();
+
+        let worker = SubmitWorker::spawn("probe-43-fence-ref", || {}, move |op: SubmitOp| {
+            if matches!(&op, SubmitOp::Signal { queue: 0, .. }) {
+                entered_c.store(true, Ordering::Release);
+                while !release_c.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return;
+            }
+            run_submit_op(op);
+        })
+        .expect("worker should spawn");
+
+        // Block the worker so queued Wait and Signal ops stay pending while the title releases fences.
+        worker.enqueue(SubmitOp::Signal {
+            queue: 0,
+            fence: FenceRef::dummy_for_test(),
+            value: 0,
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !entered_gate.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "worker did not enter gate");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        worker.enqueue(SubmitOp::Wait {
+            queue: q as usize,
+            fence: FenceRef::new(gate),
+            value: 1,
+        });
+        worker.enqueue(SubmitOp::Signal {
+            queue: q as usize,
+            fence: FenceRef::new(out),
+            value: 5,
+        });
+        worker.enqueue(SubmitOp::Signal {
+            queue: q as usize,
+            fence: FenceRef::new(title_dropped),
+            value: 9,
+        });
+
+        // Queued SubmitOp::Wait and SubmitOp::Signal must hold their own COM references
+        // so releasing the title's reference while queued does not free the fence.
+        assert_eq!(crate::object::add_ref(out), 3);
+        assert_eq!(release_fence(out), 2, "queued SubmitOp::Signal must keep its fence alive");
+        assert_eq!(
+            release_fence(title_dropped),
+            1,
+            "releasing title's last ref while SubmitOp::Signal is queued must leave worker's FenceRef"
+        );
+
+        release_gate.store(true, Ordering::Release);
+        worker.drain();
+
+        // After the worker runs Wait/Signal, q holds Held::Wait(gate, 1) and Held::Signal(out/title_dropped).
+        // Verify held_report_with_worker formats FenceRef-backed entries cleanly alongside worker depth.
+        let report = held_report_with_worker(Some(&worker));
+        assert!(
+            report.iter().any(|l| l.contains("stands at a wait for the fence") && l.contains("2 signals")),
+            "expected held_report to format FenceRef wait and signals; got {report:?}"
+        );
+
+        // Also check held_report when a queue stands directly at Held::Signal and 4-field Held::Run.
+        let mut q_sig: This = std::ptr::null_mut();
+        assert_eq!(create(std::ptr::null_mut(), &desc, &QUEUE_IIDS[0], &mut q_sig), S_OK);
+        {
+            let mut held = lock(&queue(q_sig).held);
+            held.push(Held::Signal(FenceRef::new(out), 7));
+        }
+        lock(&WAITING).push(q_sig as usize);
+        let report_sig = held_report_with_worker(None);
+        assert!(
+            report_sig.iter().any(|l| l.contains("stands at a signal of the fence") && l.contains("to 7")),
+            "expected held_report to format leading Held::Signal(FenceRef); got {report_sig:?}"
+        );
+        {
+            let mut held = lock(&queue(q_sig).held);
+            held.clear();
+            held.push(Held::Run(Vec::new(), vec![0], [0; 2], None));
+        }
+        let report_run = held_report_with_worker(None);
+        assert!(
+            report_run.iter().any(|l| l.contains("stands at a submission of 1 lists")),
+            "expected held_report to format leading 4-field Held::Run; got {report_run:?}"
+        );
+        assert_eq!(release(q_sig), 0);
+
+        // Delivering gate = 1 sets both held signals and releases their FenceRefs cleanly.
+        assert_eq!(crate::fence::signal(gate, 1), S_OK);
+        assert_eq!(crate::fence::value(out), 5);
+        assert_eq!(release_fence(out), 0);
+        assert_eq!(release_fence(gate), 0);
+
+        // Releasing a queue holding the last reference to a wait fence drops it cleanly.
+        let mut last_ref: This = std::ptr::null_mut();
+        assert_eq!(
+            crate::fence::create(std::ptr::null_mut(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut last_ref),
+            S_OK
+        );
+        assert_eq!(wait(q, last_ref, 1), S_OK);
+        assert_eq!(release_fence(last_ref), 1, "Held::Wait must keep last_ref alive");
+        assert_eq!(release(q), 0);
     }
 }

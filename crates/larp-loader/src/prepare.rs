@@ -147,8 +147,11 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            // A page and offset past 4 GiB name no RVA of the image.
+            if e >> 12 == DIR64
+                && let Some(target) = page.checked_add(u32::from(e & 0xFFF))
+            {
+                out.push((entry, target));
             }
         }
         at += block;
@@ -171,4 +174,69 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_pe::SectionInfo;
+
+    /// Headers with a base-relocation directory at RVA 0x1000, which one
+    /// section maps from file offset 0x200; `blocks` follow there.
+    fn image(blocks: &[(u32, &[u16])]) -> (Vec<u8>, ImageInfo) {
+        let mut bytes = vec![0u8; 0x400];
+        bytes[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        let opt = 0x40 + 4 + 20;
+        bytes[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let mut at = 0x200;
+        for (page, entries) in blocks {
+            let size = 8 + 2 * entries.len() as u32;
+            bytes[at..at + 4].copy_from_slice(&page.to_le_bytes());
+            bytes[at + 4..at + 8].copy_from_slice(&size.to_le_bytes());
+            for (i, e) in entries.iter().enumerate() {
+                bytes[at + 8 + 2 * i..at + 10 + 2 * i].copy_from_slice(&e.to_le_bytes());
+            }
+            at += size as usize;
+        }
+        let dir = opt + 112 + 5 * 8;
+        bytes[dir..dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[dir + 4..dir + 8].copy_from_slice(&((at - 0x200) as u32).to_le_bytes());
+        let info = ImageInfo {
+            machine: 0x8664,
+            characteristics: 0,
+            timestamp: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            image_base: 0x1_4000_0000,
+            size_of_image: 0x3000,
+            entry_rva: 0,
+            stack_reserve: 0,
+            stack_commit: 0,
+            sections: vec![SectionInfo {
+                name: ".reloc".into(),
+                rva: 0x1000,
+                virtual_size: 0x200,
+                file_offset: 0x200,
+                file_size: 0x200,
+                characteristics: 0,
+            }],
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
+            exports: Vec::new(),
+            tls: None,
+            has_relocations: true,
+            has_exception_table: false,
+            has_load_config: false,
+            codeview: None,
+        };
+        (bytes, info)
+    }
+
+    /// An entry whose page and offset add up past 4 GiB names no RVA: it is
+    /// skipped, not wrapped (nor a panic); the others are kept.
+    #[test]
+    fn relocation_targets_past_4_gib_are_skipped() {
+        let (bytes, info) = image(&[(0x2000, &[0xA018, 0]), (0xFFFF_F800, &[0xAFFF, 0xA010])]);
+        assert_eq!(dir64_relocations(&bytes, &info), [(0x208, 0x2018), (0x216, 0xFFFF_F810)]);
+    }
 }

@@ -174,7 +174,7 @@
 //! counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
-//! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
+//! texture's (one whose place constructor is replaced
 //! whole in the front end), from its place to its release. Its bytes come
 //! with its resource's physical chunk, read into the arena before the place,
 //! so the handle is handed out with them ([`hand_out_loaded`]): they are
@@ -313,8 +313,8 @@ pub struct Range {
     /// A whole range whose bytes are the image of the description shifted
     /// to start at `first` (width and height halved `first` times, `first`
     /// levels fewer), not a prefix of the full description's image: the
-    /// title's cube view of a whole range (`desc_rewrite_texture_srv_mip_range`
-    /// 0x144ECC6C6), whose faces lie one such image apart.
+    /// title's cube view of a whole range (its mip-range SRV rewrite),
+    /// whose faces lie one such image apart.
     pub shifted: bool,
     /// What names its content but the first level ([`Name`]); none where
     /// the front end found no file record for the texinfo.
@@ -675,8 +675,12 @@ fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
     slot.record = None;
-    slot.generation = slot.generation.wrapping_add(1).max(1);
-    m.free.push_back(index);
+    // A generation past the last would name old handles again: the slot is
+    // retired instead (it keeps the last generation and is never handed out).
+    if let Some(next) = slot.generation.checked_add(1) {
+        slot.generation = next;
+        m.free.push_back(index);
+    }
     crate::texevents::handle_released(handle);
 }
 
@@ -807,9 +811,8 @@ pub fn issued(handle: u64) {
     });
 }
 
-/// Whether a read into the handle is still to land (the title's question
-/// before it releases or drops: `tex_mip_release_ready_q`,
-/// `tex_mip_drop_ready_q` are true when this is false).
+/// Whether a read into the handle is still to land (the title's readiness
+/// check before it releases or drops a mip is true when this is false).
 pub fn reads_pending(handle: u64) -> bool {
     with_mips(|m| match mip_record(m, handle) {
         Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1164,9 +1167,8 @@ unsafe fn piece_hash(data: *const u8, f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, ro
 }
 
 /// The console layout of the description `key` shifted to start at level
-/// `first`, as the title shifts it (`desc_rewrite_texture_srv_mip_range`
-/// 0x144ECC6C6: the width and the height shifted right by `first`, `first`
-/// levels fewer).
+/// `first`, as the title's mip-range SRV rewrite shifts it (the width and
+/// the height shifted right by `first`, `first` levels fewer).
 fn shifted_layout(key: &[u32; 14], first: u32) -> Option<larp_formats::texture::Layout> {
     let mut k = *key;
     let width = ((u64::from(k[5]) << 32) | u64::from(k[4])) >> (first & 0x3F);
@@ -1778,7 +1780,7 @@ fn compare(check: &Check, handle: u64, hashes: &[((u32, u32), u64)]) {
 // ---------------------------------------------------------------------------
 // Loaded handles.
 
-/// A loaded texture at its place (`tex_init_loaded_q`, replaced whole in
+/// A loaded texture at its place (its place constructor is replaced whole in
 /// the front end): what [`hand_out_loaded`] takes.
 #[derive(Clone, Copy, Debug)]
 pub struct Loaded {
@@ -1993,12 +1995,10 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         let texinfo = r.range.texinfo;
         // The description's layout word (11) names how the memory at the
         // address is tiled. The title leaves it 0 where the place named
-        // one, in the place's own tracked path (`tex_create_d3d_resource`,
-        // its description made with no swizzle allowed, 0x14193E066) and in
-        // the promotion of a placed texture
-        // (`tex_ensure_d3d_resource_at_address` 0x1456F7FC0): the object is
-        // of the same texels, which the handle's texture holds detiled, so
-        // a 0 there is the handle's own.
+        // one, in the place's own tracked path (its resource description made
+        // with no swizzle allowed) and in the promotion of a placed texture:
+        // the object is of the same texels, which the handle's texture holds
+        // detiled, so a 0 there is the handle's own.
         let mut asked = crate::resource::placed_desc_key(words);
         if asked[11] == 0 {
             asked[11] = r.key[11];
@@ -2690,5 +2690,27 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_whose_generation_would_wrap_is_never_handed_out_again() {
+        let mut m = Mips::default();
+        m.slots.push(Slot { generation: u16::MAX, record: None });
+        free(&mut m, handle_of(0, u16::MAX));
+        assert!(m.free.is_empty(), "slot 0 back in the free list: its next generation would name old handles again");
+    }
+
+    #[test]
+    fn a_freed_slot_is_reused_with_a_new_generation() {
+        let mut m = Mips::default();
+        m.slots.push(Slot { generation: 7, record: None });
+        free(&mut m, handle_of(0, 7));
+        assert_eq!(m.free.iter().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(m.slots[0].generation, 8);
     }
 }

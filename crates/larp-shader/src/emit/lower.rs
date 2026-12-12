@@ -1525,7 +1525,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             // The multiply and the add above in one instruction: a prefix times a plain size,
             // onto the reserved base or not. The compiler makes it where every lane takes the
             // same number of slots (the first lane reserves count * size, each lane takes
-            // base + prefix * size; CS_ScanMip0-3 at 0x6b4 / 0x61c).
+            // base + prefix * size; the four mip-scan passes at 0x6b4 / 0x61c).
             ("v_mad_u32_u24", [Wave::Prefix, Wave::Plain, c] | [Wave::Plain, Wave::Prefix, c]) if !wild(*c) => {
                 if *c == Wave::Base { Wave::Base } else { Wave::Prefix }
             }
@@ -1662,7 +1662,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
                     // A guarded write leaves the old value in the lanes outside EXEC: mixed,
                     // but plain to what reads it under the same guard (`own`). The compiler
                     // reuses a register that held a prefix for the record the lanes store
-                    // (CS_TemporalResolve2_Opaque_FrameStatistics at 0x2098: v4, the count
+                    // (a temporal-resolve pass with frame statistics at 0x2098: v4, the count
                     // below from 0x2060, becomes a copy of the record under the guard of the
                     // store at 0x20a4).
                     if let Some(g) = guard
@@ -2188,7 +2188,7 @@ thread_local! {
 
 /// Runs `f` with eight-dword descriptor loads no instruction uses taken for 2D images
 /// whose size the program reads (Trexies/VIwork c62ce6f6, 5b18c7ed: the title's
-/// PS_PuddleDetect programs). Only for programs refused otherwise: a refused load is
+/// puddle pixel shaders). Only for programs refused otherwise: a refused load is
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
@@ -2640,7 +2640,7 @@ impl<'a> Lower<'a> {
                         // pass a different number of times ([`own_loop_tests`]) – a thread
                         // that left early would wait at the barrier behind the loop while the
                         // others wait at this one, and from there on the group's barriers are
-                        // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
+                        // no longer the same ones for all (the ray-tile sort, a1bf269d5b19f025:
                         // its four loops over a thread's share of the tile list, `ds_add_u32`
                         // and `ds_add_rtn_u32` in them; on an RTX 5090 tiles drop out of the
                         // list whenever the host waves of the group go around a different
@@ -2835,7 +2835,7 @@ impl<'a> Lower<'a> {
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // the other half of its dst, a deferred textured pixel shader): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
                 // first half only the second half reads is gone before lowering.
                 for (_, i) in &x.io.interps {
@@ -6699,7 +6699,7 @@ impl<'a> Lower<'a> {
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
         // A read is a load every lane that gets here makes, whose result a lane outside EXEC
         // drops (`write`): such a lane's address register holds whatever it last got (a
-        // texel's float bits in CS_ScanMip0 at 0x424), and the load would follow it out of
+        // texel's float bits in the first mip-scan pass at 0x424), and the load would follow it out of
         // the group's memory. A console wave run as two host waves has its skips left out so
         // that every lane walks to the barriers, which puts many lanes there outside EXEC:
         // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
@@ -7942,8 +7942,7 @@ impl<'a> Lower<'a> {
         // raw bytes, as a table's SRV is below. Read as a constant buffer
         // (the host's validation: "Descriptor Type in Heap: SRV, Register
         // Type: CBV", heap index 17) the loads gave nothing:
-        // the title's meshlet culling (BatchCullMeshlets,
-        // BatchCullPreSkinnedMeshlets, BatchCullBatchCSMeshlets) reads its
+        // the title's meshlet culling (three programs) reads its
         // batch records, mesh headers and instance transforms this way, so
         // it passed no meshlet and every indirect mesh draw ran empty.
         // The host's table of strides by heap slot tells a buffer view
@@ -14158,7 +14157,7 @@ impl<'a> Lower<'a> {
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight).
+        // (a textured pixel shader).
         // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
         // 1,024, 4,096 and 65,536: the opening cutscene then lost the card

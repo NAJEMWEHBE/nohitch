@@ -207,9 +207,18 @@ fn cached(
         made: std::sync::Mutex::new(None),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert_parts(&converter, &key_parts, container)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert_parts(&converter, &key_parts, container) {
+            Ok(path) => path,
+            Err(e) => {
+                // A translation made but not written (a full disk, a folder
+                // that cannot be written) is still the shader.
+                let made = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some(shader) = made else { return Err(format!("{e:#}")) };
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(error = %format!("{e:#}"), "shader cache: translated, the entry not written");
+                return Ok(shader);
+            }
+        };
         // A miss: the translation just made and written, as it is.
         if let Some(shader) = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take() {
             MISSES.fetch_add(1, Ordering::Relaxed);
@@ -512,6 +521,18 @@ pub(crate) mod tests {
         assert_eq!(got, shader());
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_eq!(DISK_READS.get(), reads + 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cache_that_cannot_be_written_still_gives_the_translation() {
+        let (cache, dir) = cache();
+        // Every entry's folder name is taken by a file: no entry can be written.
+        for i in 0..=255u8 {
+            std::fs::write(dir.join(format!("{i:02x}")), b"").unwrap();
+        }
+        let got = cached(&cache, "test.dxil", &[9; 32], false, false, &[0; 32], b"container", |_: &[u8]| Ok(shader()));
+        assert_eq!(got, Ok(shader()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

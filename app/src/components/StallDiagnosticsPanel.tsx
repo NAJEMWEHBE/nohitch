@@ -1,4 +1,5 @@
 import type { StallDiagnostic } from '../contracts/telemetry';
+import { formatCpuGpuSplit } from '../contracts/runtimeFeed';
 import { useI18n } from '../i18n/context';
 import { STALL_CATEGORY_KEYS, formatCommit, localizeStall } from '../i18n/formatters';
 
@@ -6,7 +7,7 @@ interface StallDiagnosticsPanelProps {
   stalls: StallDiagnostic[];
   selectedStall: StallDiagnostic | null;
   onSelectStall: (stall: StallDiagnostic) => void;
-  onInjectStall: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
+  onInjectStall?: (kind: 'gpu' | 'shader' | 'commit' | 'sleep') => void;
 }
 
 export function StallDiagnosticsPanel({
@@ -24,25 +25,27 @@ export function StallDiagnosticsPanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
-      <div className="kd-panel">
-        <div className="kd-panel-head">
-          <h2 className="kd-panel-title">{t('stalls.injectTitle')}</h2>
-          <div className="kd-row-actions">
-            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('gpu')}>
-              {t('stalls.injectGpu')}
-            </button>
-            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('shader')}>
-              {t('stalls.injectShader')}
-            </button>
-            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('commit')}>
-              {t('stalls.injectCommit')}
-            </button>
-            <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('sleep')}>
-              {t('stalls.injectSleep')}
-            </button>
+      {onInjectStall ? (
+        <div className="kd-panel">
+          <div className="kd-panel-head">
+            <h2 className="kd-panel-title">{t('stalls.injectTitle')}</h2>
+            <div className="kd-row-actions">
+              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('gpu')}>
+                {t('stalls.injectGpu')}
+              </button>
+              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('shader')}>
+                {t('stalls.injectShader')}
+              </button>
+              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('commit')}>
+                {t('stalls.injectCommit')}
+              </button>
+              <button type="button" className="kd-key is-muted" onClick={() => onInjectStall('sleep')}>
+                {t('stalls.injectSleep')}
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      ) : null}
 
       <div className="kd-bay">
         <div className="kd-panel">
@@ -82,7 +85,9 @@ export function StallDiagnosticsPanel({
                   <div className="kd-label">{t('stalls.cpuGpuSplit')}</div>
                   <div style={{ fontWeight: 700, fontSize: 18, marginTop: 4, fontVariantNumeric: 'tabular-nums' }}>
                     <bdi dir="ltr">
-                      {active.cpu_ms} {t('deck.unitMs')} / {active.gpu_ms} {t('deck.unitMs')}
+                      {active.cpu_ms > 0 || active.gpu_ms > 0
+                        ? `${active.cpu_ms} ${t('deck.unitMs')} / ${active.gpu_ms} ${t('deck.unitMs')}`
+                        : formatCpuGpuSplit(active.cpu_ms, active.gpu_ms)}
                     </bdi>
                   </div>
                 </div>

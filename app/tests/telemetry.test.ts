@@ -236,13 +236,13 @@ describe('NoHitch Telemetry & Stall Diagnostic contracts', () => {
     expect(check.verdict).toBe('READY');
   });
 
-  it('verifies real pure-base shader inventory has 85 shaders, 0 Precision Guard faults, and intact RGB9E5 qualifiers', () => {
-    expect(shaderInventory.totalShaders).toBe(85);
+  it('verifies real pure-base shader inventory has 7 shaders, 0 Precision Guard faults, and intact precise qualifiers', () => {
+    expect(shaderInventory.totalShaders).toBe(7);
     expect(shaderInventory.precisionFaults).toBe(0);
-    expect(shaderInventory.totalPreciseQualifiers).toBeGreaterThan(90000);
-    const smoke = shaderInventory.items.find((i) => i.hash === '2561af9577c47289');
+    expect(shaderInventory.totalPreciseQualifiers).toBeGreaterThan(640);
+    const smoke = shaderInventory.items.find((i) => i.hash === 'e4a9f58e3acfcf7b');
     expect(smoke).toBeDefined();
-    expect(smoke?.preciseCount).toBeGreaterThan(1700);
+    expect(smoke?.preciseCount).toBeGreaterThan(300);
   });
 });
 

@@ -413,6 +413,18 @@ fn held_at_menu((pad, keys): (PadState, Vec<KeyState>)) -> (PadState, Vec<KeySta
     if larp_gpu::pipeline::holding_input() { (PadState::default(), Vec::new()) } else { (pad, keys) }
 }
 
+/// The keyboard's and mouse's pad, or nothing while the input is held.
+/// Sprint is not wanted while held, so moving after the hold starts its
+/// click afresh.
+fn unless_held(typed: PadState, holding: bool, sprint: &mut mnk::Sprint) -> PadState {
+    if holding {
+        *sprint = mnk::Sprint::default();
+        PadState::default()
+    } else {
+        typed
+    }
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -866,6 +878,9 @@ impl State {
         } else {
             mnk::sample(&keys)
         };
+        // The hold at the title's menu (`held_at_menu`) holds the mouse too:
+        // `mnk` reads its buttons and look itself, not from `keys`.
+        let mnk_pad = mnk_pad.map(|p| unless_held(p, larp_gpu::pipeline::holding_input(), &mut mnk::lock_sprint()));
         let (final_pad, final_keys) =
             apply_kbm_gate(mode, pad, keys, mnk_pad, HOST_PAD_USED.load(Ordering::Relaxed));
         self.update(devices, PAD, Some(Value::Pad(final_pad)), now, &mut events);
@@ -1696,6 +1711,20 @@ mod host {
         }
     }
 
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn held_input_clears_the_typed_pad() {
+        // `RT = Mouse1` held while pipelines are made.
+        let typed = PadState { right_trigger: 1.0, buttons: 0x10, ..Default::default() };
+        let sprint = &mut mnk::Sprint::default();
+        assert_eq!(unless_held(typed, true, sprint), PadState::default());
+        assert_eq!(unless_held(typed, false, sprint), typed);
+    }
 }
 
 /// Applies the pad half of the Input Mode gate before physical host pad slots are merged.
