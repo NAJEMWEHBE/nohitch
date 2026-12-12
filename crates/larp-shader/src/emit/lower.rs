@@ -10554,13 +10554,14 @@ impl<'a> Lower<'a> {
                 // - When one host wave holds the whole console wave (LanePairs, a
                 //   64-lane host, or a wave32 program), `waveAnyTrue(guard)` computes
                 //   "some console lane is active" exactly (under LanePairs, `pair_lanes`
-                //   combines both pair halves before `waveAnyTrue`).
+                //   combines both pair halves before `waveAnyTrue`). Behind a stripped
+                //   skip (`gone`), `self.guard()` already includes `stays` (which implies
+                //   `live`), so `waveAnyTrue(guard)` already suppresses dead waves.
                 // - When a wave64 console wave is split across 32-lane host halves
-                //   without LanePairs, keep the per-lane `guard` (no regression on
-                //   dead waves behind stripped skips/early-outs when `gone_on` is off
-                //   or on 128-thread non-wavewise groups).
-                // - Where `gone` info exists (`Gone { live, ended: false, .. }`), AND
-                //   `live` in as well.
+                //   without LanePairs, keep the per-lane `guard` directly (same bytes as
+                //   `dev/fps`, no regression on dead waves behind stripped skips/early-outs
+                //   when `gone_on` is off or on 128-thread non-wavewise groups, and
+                //   `guard` already includes `stays` when `gone_on` is on).
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
@@ -10586,19 +10587,12 @@ impl<'a> Lower<'a> {
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 let whole_wave = self.exchange.is_none() && self.halves.is_none();
-                let base = match guard {
+                let write_guard = match guard {
                     Some(g) if whole_wave => {
                         let i1t = self.s.t.i1;
                         Some(self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[g]))
                     }
                     other => other,
-                };
-                let write_guard = match (base, self.gone(self.cur_ir)?) {
-                    (Some(b), Some(Gone { live, ended: false, .. })) => {
-                        Some(self.s.m.bin(c, Bin::And, b, live))
-                    }
-                    (None, Some(Gone { live, ended: false, .. })) => Some(live),
-                    (b, _) => b,
                 };
                 self.write_i(inst, r, write_guard)
             }

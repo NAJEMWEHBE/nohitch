@@ -902,66 +902,103 @@ fn lane_pairs_v_writelane_masks_lane_index_mod_wave_size() {
     }
 }
 
+/// Helper: wave64 shader with `s_and_saveexec_b64` + `s_cbranch_execz` around
+/// `v_writelane_b32 v10, s8, 5`. When `extra_non_wavewise_barrier` is set, adds a
+/// conditional scalar branch around `s_barrier` + LDS write so the region has a
+/// non-steady meeting and `gone` falls back to group-wide liveness on 128 threads.
+fn writelane_skip_shader(threads: [u32; 3], extra_non_wavewise_barrier: bool) -> NativeProgram {
+    let mut native = build_wave64_compute(threads, |code| {
+        push_s_mov_lit(code, 8, 0xCAFE_BABE);
+        push_vop2(code, 0x01a, 3, 128 + 4, 1); // v3 = v1 << 4
+        push_vop2(code, 0x01c, 5, 256, 3); // v5 = v0 | v3
+        push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+        push_v_mov_lit(code, 11, 0);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        // Active lanes: even lanes (v0 & 1 == 0)
+        push_vop2(code, 0x01b, 4, 128 + 1, 0);
+        push_vopc(code, 0x0c2, 128, 4);
+        push_sop1(code, 0x024, 4, crate::ir::VCC); // s_and_saveexec_b64 s[4:5], vcc
+        let branch_at = code.len();
+        push_sopp(code, 8, 0); // s_cbranch_execz +delta
+        let after_branch = code.len();
+        if extra_non_wavewise_barrier {
+            // Conditional scalar branch around s_barrier + LDS write so the region has a
+            // non-steady meeting and `gone` falls back to group-wide liveness on 128 threads.
+            push_sop2(code, 0x000, 12, 0, 128 + 1); // s_add_u32 s12, s0, 1 (sets scc)
+            let sb_at = code.len();
+            push_sopp(code, 4, 0); // s_cbranch_scc0 +delta
+            let sb_after = code.len();
+            push_v_mov_lit(code, 6, 0);
+            push_ds_write_b32(code, 6, 10, 0);
+            push_sopp(code, 0x00a, 0); // s_barrier
+            let sb_target = code.len();
+            let sb_delta = ((sb_target - sb_after) / 4) as i16;
+            let sb_patched = (0x17F_u32 << 23) | (4 << 16) | u32::from(sb_delta as u16);
+            code[sb_at..sb_at + 4].copy_from_slice(&sb_patched.to_le_bytes());
+        }
+        push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
+        let skip_target = code.len();
+        let delta = ((skip_target - after_branch) / 4) as i16;
+        let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+        code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+        push_sop1(code, 0x004, crate::ir::EXEC, 4); // s_mov_b64 exec, s[4:5]
+        // Jump to a separate epilogue block so the skip target has Exit::Jump (`ended == false`).
+        push_sopp(code, 2, 0); // s_branch +0 (next block)
+        push_image_store_2d(code, 10, 0, 20);
+    });
+    if extra_non_wavewise_barrier {
+        native.layout.push(RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 1,
+        });
+        if let StageIo::Cs(ref mut cs) = native.io {
+            // Reserve 1 LDS block (512 bytes) in rsrc2 bits [23:15]
+            cs.rsrc2 |= 1 << 15;
+        }
+    }
+    native
+}
+
+#[test]
+fn split_halves_writelane_stripped_skips_gone_on_byte_identical_to_dev_fps() {
+    let _guard = HostWaveGuard::set(32);
+
+    // Baseline BLAKE3 digests computed on dev/fps (824db8a) for split-halves
+    // without_skips with gone_on = true. Because `self.guard()` already includes
+    // `stays` (which implies `live` in `gone_site`), emitting an extra `and i1 ..., live`
+    // is redundant and must not alter DXIL bytes outside LanePairs.
+    const DEV_FPS_SPLIT_64_GONE_ON: &str =
+        "95a7017120dc9f3190d280f69ff715df19f205b4973fb538a1675b2cb47f390d";
+    const DEV_FPS_SPLIT_128_NON_WAVEWISE_GONE_ON: &str =
+        "d1315f8ff9438413d35c05616d103b33933c06abffe2c5ff17a8a3d3e054910a";
+
+    let s64 = writelane_skip_shader([16, 4, 1], false);
+    let l64 = lower_stripped(&s64, false, true, false).expect("skip [16,4,1] gone_on=true must lower");
+    assert_eq!(l64.wave_size, Some(32));
+    let h64 = blake3::hash(&l64.dxil).to_hex().to_string();
+    assert_eq!(
+        h64, DEV_FPS_SPLIT_64_GONE_ON,
+        "split-halves [16,4,1] without_skips gone_on=true v_writelane_b32 must emit byte-identical DXIL to dev/fps (824db8a)"
+    );
+
+    let s128 = writelane_skip_shader([16, 8, 1], true);
+    let l128 = lower_stripped(&s128, false, true, false).expect("skip [16,8,1] gone_on=true must lower");
+    assert_eq!(l128.wave_size, Some(32));
+    let h128 = blake3::hash(&l128.dxil).to_hex().to_string();
+    assert_eq!(
+        h128, DEV_FPS_SPLIT_128_NON_WAVEWISE_GONE_ON,
+        "split-halves [16,8,1] non-wavewise without_skips gone_on=true v_writelane_b32 must emit byte-identical DXIL to dev/fps (824db8a)"
+    );
+}
+
 #[test]
 fn writelane_stripped_skips_and_early_outs_guard_correctly() {
-    // Helper: wave64 shader with s_and_saveexec_b64 + s_cbranch_execz around v_writelane_b32 v10, s8, 5.
-    let skip_shader = |threads: [u32; 3], extra_non_wavewise_barrier: bool| {
-        let mut native = build_wave64_compute(threads, |code| {
-            push_s_mov_lit(code, 8, 0xCAFE_BABE);
-            push_vop2(code, 0x01a, 3, 128 + 4, 1); // v3 = v1 << 4
-            push_vop2(code, 0x01c, 5, 256, 3); // v5 = v0 | v3
-            push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
-            push_v_mov_lit(code, 11, 0);
-            push_v_mov_lit(code, 12, 0);
-            push_v_mov_lit(code, 13, 0);
-            // Active lanes: even lanes (v0 & 1 == 0)
-            push_vop2(code, 0x01b, 4, 128 + 1, 0);
-            push_vopc(code, 0x0c2, 128, 4);
-            push_sop1(code, 0x024, 4, crate::ir::VCC); // s_and_saveexec_b64 s[4:5], vcc
-            let branch_at = code.len();
-            push_sopp(code, 8, 0); // s_cbranch_execz +delta
-            let after_branch = code.len();
-            if extra_non_wavewise_barrier {
-                // Conditional scalar branch around s_barrier + LDS write so the region has a
-                // non-steady meeting and `gone` falls back to group-wide liveness on 128 threads.
-                push_sop2(code, 0x000, 12, 0, 128 + 1); // s_add_u32 s12, s0, 1 (sets scc)
-                let sb_at = code.len();
-                push_sopp(code, 4, 0); // s_cbranch_scc0 +delta
-                let sb_after = code.len();
-                push_v_mov_lit(code, 6, 0);
-                push_ds_write_b32(code, 6, 10, 0);
-                push_sopp(code, 0x00a, 0); // s_barrier
-                let sb_target = code.len();
-                let sb_delta = ((sb_target - sb_after) / 4) as i16;
-                let sb_patched = (0x17F_u32 << 23) | (4 << 16) | u32::from(sb_delta as u16);
-                code[sb_at..sb_at + 4].copy_from_slice(&sb_patched.to_le_bytes());
-            }
-            push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
-            let skip_target = code.len();
-            let delta = ((skip_target - after_branch) / 4) as i16;
-            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
-            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
-            push_sop1(code, 0x004, crate::ir::EXEC, 4); // s_mov_b64 exec, s[4:5]
-            // Jump to a separate epilogue block so the skip target has Exit::Jump (`ended == false`).
-            push_sopp(code, 2, 0); // s_branch +0 (next block)
-            push_image_store_2d(code, 10, 0, 20);
-        });
-        if extra_non_wavewise_barrier {
-            native.layout.push(RootParam {
-                root: RootType::Constants,
-                table_offset_dwords: 0,
-                sgprs: 1,
-                base_register: 0,
-                user_data: 0,
-                slot: 1,
-            });
-            if let StageIo::Cs(ref mut cs) = native.io {
-                // Reserve 1 LDS block (512 bytes) in rsrc2 bits [23:15]
-                cs.rsrc2 |= 1 << 15;
-            }
-        }
-        native
-    };
+    let skip_shader = writelane_skip_shader;
 
     // Helper: wave64 shader with an early-out (s_and_saveexec_b64 + s_cbranch_execz -> s_endpgm).
     let early_out_shader = |threads: [u32; 3]| {
@@ -1008,7 +1045,7 @@ fn writelane_stripped_skips_and_early_outs_guard_correctly() {
         assert_eq!(
             l_skip_on.module.writelane_guard_summary(0xCAFE_BABE),
             Some((true, false, true)),
-            "[16,4,1] split-halves without_skips (gone_on=true) must keep per-lane guard ANDed with gone live"
+            "[16,4,1] split-halves without_skips (gone_on=true) must keep per-lane select guard (guard already includes stays)"
         );
 
         // [16, 4, 1] without_early_outs with gone_on = false and gone_on = true.
@@ -1406,11 +1443,12 @@ fn pixel_shader_quad_dpp_bound_ctrl0_checks_source_exec() {
 fn interpreter_sext_and_wave_read_at_activity() {
     use super::super::bitcode::{Attr, Bin, Cast, Module, Term, pred};
 
-    // (a) Verify Cast::SExt sign-extends narrow integers (i1 -> i32, i8 -> i32).
+    // (a) Verify Cast::SExt sign-extends narrow integers (i1 -> i32, i8 -> i32, i8 -> i16).
     let mut m = Module::default();
     let b0 = m.new_block();
     let i1t = m.int(1);
     let i8t = m.int(8);
+    let i16t = m.int(16);
     let i32t = m.int(32);
     let void = m.void();
     let lane_fn_ty = m.func_ty(i32t, vec![i32t]);
@@ -1425,18 +1463,21 @@ fn interpreter_sext_and_wave_read_at_activity() {
     let sext_i1 = m.cast(b0, Cast::SExt, is_odd, i32t);
     let k_neg = m.int_const(i8t, -128);
     let sext_i8 = m.cast(b0, Cast::SExt, k_neg, i32t);
+    let sext_i8_to_i16 = m.cast(b0, Cast::SExt, k_neg, i16t);
+    let sext_i16_zext = m.cast(b0, Cast::ZExt, sext_i8_to_i16, i32t);
     let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i8t]);
     m.ptr(store_ty);
     let store_fn = m.function("dx.op.textureStore.i32", store_ty, Some(Attr::NoUnwind), false);
     let k67 = m.i32(67);
     let kmask = m.i8(15);
-    m.call(b0, store_fn, vec![k67, k0, lane, k0, k0, sext_i1, sext_i8, k0, k0, kmask]);
+    m.call(b0, store_fn, vec![k67, k0, lane, k0, k0, sext_i1, sext_i8, sext_i16_zext, k0, kmask]);
     m.terminate(b0, Term::Ret);
     let _ = i1t;
     let stores = m.eval_wave32_texture_stores().expect("SExt eval must succeed");
     assert_eq!(stores[&(0, 0)][0], 0, "sext i1 0 -> i32 must be 0");
     assert_eq!(stores[&(1, 0)][0], 0xFFFF_FFFF, "sext i1 1 -> i32 must be -1");
     assert_eq!(stores[&(0, 0)][1], 0xFFFF_FF80, "sext i8 -128 -> i32 must be 0xFFFF_FF80");
+    assert_eq!(stores[&(0, 0)][2], 0x0000_FF80, "sext i8 -128 -> i16 must mask to 0xFF80");
 
     // (b) Verify WAVE_READ_AT rejects reading from an inactive host lane.
     let mut bad = Module::default();
@@ -1468,6 +1509,30 @@ fn interpreter_sext_and_wave_read_at_activity() {
         .expect_err("WAVE_READ_AT from inactive host lane must return Err");
     assert!(
         err.contains("inactive host lane"),
+        "unexpected error message: {err}"
+    );
+
+    // (c) Verify WAVE_READ_AT rejects out-of-range host lane >= 32 instead of masking.
+    let mut oob = Module::default();
+    let entry = oob.new_block();
+    let i32t = oob.int(32);
+    let lane_fn_ty = oob.func_ty(i32t, vec![i32t]);
+    oob.ptr(lane_fn_ty);
+    let lane_fn = oob.function("dx.op.waveGetLaneIndex", lane_fn_ty, Some(Attr::ReadOnly), false);
+    let read_fn_ty = oob.func_ty(i32t, vec![i32t, i32t, i32t]);
+    oob.ptr(read_fn_ty);
+    let read_fn = oob.function("dx.op.waveReadLaneAt.i32", read_fn_ty, Some(Attr::NoUnwind), false);
+    let k111 = oob.i32(111);
+    let k117 = oob.i32(117);
+    let k32 = oob.i32(32);
+    let lane = oob.call(entry, lane_fn, vec![k111]);
+    oob.call(entry, read_fn, vec![k117, lane, k32]);
+    oob.terminate(entry, Term::Ret);
+    let err = oob
+        .eval_wave32_texture_stores()
+        .expect_err("WAVE_READ_AT lane >= 32 must return Err");
+    assert!(
+        err.contains("out-of-range host lane"),
         "unexpected error message: {err}"
     );
 }
