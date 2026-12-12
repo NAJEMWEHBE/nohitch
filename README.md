@@ -24,7 +24,7 @@
 
 ## What is NoHitch?
 
-**NoHitch** is an independent, clean-room open-source Windows compatibility **Runtime** (Rust + D3D12 / DXIL SM 6.6 / DXR) and a desktop **Control Deck** (Tauri v2 + React). It aims to reduce shader stutter, frame-pacing drift and memory spikes. It has not been tested with a game yet.
+**NoHitch** is an independent, clean-room open-source Windows compatibility **Runtime** (Rust + D3D12 / DXIL SM 6.6 / DXR) and a desktop **Control Deck** (Tauri v2 + React). It aims to reduce shader stutter, frame-pacing drift and memory spikes. It has had one short play-test with a game, on a development build: [first play-test, 12 Dec 2026](docs/PLAYTEST-2026-12-12.md).
 
 > **Clean-Room & Legal Notice:** Forked cleanly from the original upstream `cnf src_3 (67a25de)` base (descended from [VIctory](https://github.com/Marvisak/VIctory), GPL-3.0-or-later) and completely independent of downstream forks. **This repository contains no game files, encryption keys, DRM handling, decryption code, or copyrighted assets.** You must provide your own legal title copy.
 
@@ -59,7 +59,9 @@ Skip compiling — grab the prebuilt **[NoHitch v1.1.0 Release](https://github.c
 
 ## What Is Measured
 
-No performance numbers are published here. Earlier versions of this README listed timings and sizes taken on v1.0.0; they were not re-measured and no log of them is kept in the repo, so they were removed.
+**First play-test (12 Dec 2026, development build `824db8a`, not the v1.1.0 download):** one PC with an NVIDIA RTX 40-series card, DLSS and DLSS frame generation 2x at 2560x1440. The game took input 13 s after start on a second launch (134 s on the first launch of the build). In the world it made a median of 17 to 20 frames per second, shown as 21 to 44 with frame generation, with no errors or crashes. Known problems: blocky sunlight shadows, frame generation dropping out during play, and a freeze of a few seconds when entering the world. Details and sources: [docs/PLAYTEST-2026-12-12.md](docs/PLAYTEST-2026-12-12.md).
+
+Earlier versions of this README listed timings and sizes taken on v1.0.0; they were not re-measured and no log of them is kept in the repo, so they were removed.
 
 What CI runs on every push (see `.github/workflows/ci.yml`):
 
@@ -67,7 +69,7 @@ What CI runs on every push (see `.github/workflows/ci.yml`):
 - `cargo check` and `cargo test` for the Runtime workspace.
 - `cargo clippy -- -D warnings` and `cargo test` for the Control Deck backend. Only the Control Deck runs clippy with `-D warnings`.
 
-> **Not measured yet:** no game has been run through NoHitch in this repository, so there are no in-game frame times or FPS. AMD Radeon and Intel Arc layouts pass static checks only and are untested on hardware. Hardware reports are welcome via the [Hardware Report form](.github/ISSUE_TEMPLATE/hardware_report.yml).
+> **Not measured yet:** the public v1.1.0 download has not been played; only the short play-test above has in-game numbers. AMD Radeon and Intel Arc layouts pass static checks only and are untested on hardware. Hardware reports are welcome via the [Hardware Report form](.github/ISSUE_TEMPLATE/hardware_report.yml).
 
 ---
 
