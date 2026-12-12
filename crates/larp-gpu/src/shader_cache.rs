@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, UserData, Wave64Form};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -359,6 +359,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    let wave64_flags = u32::from(s.wave64_form.as_u8()) | (u32::from(s.wave64_rule_fell_through) << 8);
+    word(&mut out, wave64_flags);
     out
 }
 
@@ -444,6 +446,9 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let wave64_flags = r.word()?;
+    let wave64_form = Wave64Form::from_u8((wave64_flags & 0xFF) as u8)?;
+    let wave64_rule_fell_through = (wave64_flags >> 8) & 1 != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -459,6 +464,8 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        wave64_form,
+        wave64_rule_fell_through,
     })
 }
 
@@ -488,6 +495,8 @@ pub(crate) mod tests {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            wave64_form: Wave64Form::NotApplicable,
+            wave64_rule_fell_through: false,
         }
     }
 
@@ -551,6 +560,14 @@ pub(crate) mod tests {
     #[test]
     fn the_encoding_round_trips() {
         assert_eq!(decode(&encode(&shader())), Some(shader()));
+    }
+
+    #[test]
+    fn wave64_form_and_rule_fallthrough_round_trip() {
+        let mut s = shader();
+        s.wave64_form = Wave64Form::LocalWavesAnyApprox;
+        s.wave64_rule_fell_through = true;
+        assert_eq!(decode(&encode(&s)), Some(s));
     }
 
     #[test]

@@ -627,6 +627,8 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        wave64_form: super::Wave64Form::NotApplicable,
+        wave64_rule_fell_through: false,
     }
 }
 
