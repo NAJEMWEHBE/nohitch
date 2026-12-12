@@ -136,7 +136,20 @@ function Resolve-ExistingDirectory {
 
 function Get-LowerSha256 {
     param([string]$FilePath)
-    return (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($FilePath)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($bytes)).Replace('-', '').ToLowerInvariant()
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha.Dispose()
+    }
 }
 
 function Get-HygieneRules {
@@ -221,6 +234,31 @@ function Assert-NoBinaryPathLeaks {
     }
 }
 
+# Lists the files under $Root (Get-ChildItem -Recurse -File, as before) with
+# their paths relative to it, in forward slashes. Get-ChildItem gives long
+# names even when $Root is given by its short (8.3) name, such as a CI
+# runner's temp folder, so cutting its paths at the length of $Root left part
+# of a folder name in every path. The cut is made at the root's long form
+# (GetFullPath expands short names), or at $Root as given; a path under
+# neither stops the run instead of shipping a wrong name.
+function Get-FilesUnder {
+    param([string]$Root)
+    $prefixes = @([System.IO.Path]::GetFullPath($Root), $Root) | ForEach-Object { $_.TrimEnd('\', '/') + '\' }
+    Get-ChildItem -LiteralPath $Root -Recurse -File | ForEach-Object {
+        $full = $_.FullName
+        $prefix = $prefixes | Where-Object { $full.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if (-not $prefix) {
+            throw "Cannot place $full under $Root"
+        }
+        [pscustomobject]@{
+            FullName  = $full
+            Name      = $_.Name
+            Extension = $_.Extension
+            RelPath   = $full.Substring($prefix.Length).Replace('\', '/')
+        }
+    }
+}
+
 function New-DeterministicZip {
     param(
         [string]$SourceDir,
@@ -230,12 +268,11 @@ function New-DeterministicZip {
     if (Test-Path -LiteralPath $DestinationZip) {
         Remove-Item -LiteralPath $DestinationZip -Force
     }
-    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).ProviderPath.TrimEnd('\', '/')
-    $entries = @(Get-ChildItem -LiteralPath $sourceFull -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
+    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
+    $entries = @(Get-FilesUnder -Root $sourceFull | ForEach-Object {
         [pscustomobject]@{
             FullName  = $_.FullName
-            EntryName = "$RootFolderName/$rel"
+            EntryName = "$RootFolderName/$($_.RelPath)"
         }
     })
     [System.Array]::Sort($entries, [System.Comparison[object]]{
@@ -333,7 +370,8 @@ if ($BuildNsis) {
         throw "No *-setup.exe installer artifact found in: $($existingNsisDirs -join ', ')"
     }
 
-    $versionPattern = '(?<![0-9A-Za-z\.])' + [regex]::Escape($Version) + '(?![0-9A-Za-z\.])'
+    # The whole version field: '-' or '+' after it would mean a pre-release or build of it.
+    $versionPattern = '(?<![0-9A-Za-z\.])' + [regex]::Escape($Version) + '(?![0-9A-Za-z\.+-])'
     $matchedInstallers = @($allInstallers | Where-Object {
         ($_.Name -match $versionPattern) -and ($_.LastWriteTime -ge $buildStart)
     } | Sort-Object -Property LastWriteTimeUtc -Descending)
@@ -442,12 +480,11 @@ try {
     $excludedExts = @('.pdb', '.tmp', '.log', '.ilk', '.exp', '.lib')
     $excludedNames = @('.DS_Store', 'Thumbs.db')
 
-    $shaderFiles = @(Get-ChildItem -LiteralPath $resolvedShaders -Recurse -File | Sort-Object -Property FullName)
+    $shaderFiles = @(Get-FilesUnder -Root $resolvedShaders | Sort-Object -Property FullName)
     foreach ($sf in $shaderFiles) {
         if ($excludedExts -contains $sf.Extension.ToLowerInvariant()) { continue }
         if ($excludedNames -contains $sf.Name) { continue }
-        $relShader = $sf.FullName.Substring($resolvedShaders.TrimEnd('\', '/').Length).TrimStart('\', '/')
-        $destShader = Join-Path $stagedShadersDir $relShader
+        $destShader = Join-Path $stagedShadersDir ($sf.RelPath.Replace('/', '\'))
         $destParent = Split-Path -Path $destShader -Parent
         if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
             [void](New-Item -ItemType Directory -Path $destParent -Force)
@@ -476,11 +513,10 @@ try {
     }
 
     # --- 5. Generate internal SHA256SUMS.txt (ordinal-sorted relative forward-slash paths) ---
-    $stageEntries = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File | ForEach-Object {
-        $relPath = $_.FullName.Substring($stageDir.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/')
+    $stageEntries = @(Get-FilesUnder -Root $stageDir | ForEach-Object {
         [pscustomobject]@{
             FullName = $_.FullName
-            RelPath  = $relPath
+            RelPath  = $_.RelPath
         }
     })
     [System.Array]::Sort($stageEntries, [System.Comparison[object]]{

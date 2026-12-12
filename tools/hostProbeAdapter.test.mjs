@@ -287,3 +287,18 @@ test('12. arePathsIsolated handles Windows casing, slashes, nesting, and sibling
     true,
   );
 });
+
+test('12b. UNC paths: both slash forms are one folder, and .. never climbs above \\\\server\\share', () => {
+  // Same folder written two ways: not isolated.
+  assert.equal(arePathsIsolated('\\\\nas\\games\\saves', '//NAS/games/saves'), false);
+  assert.equal(arePathsIsolated('//nas/games/saves', '\\\\nas\\games\\saves\\cache'), false);
+  // .. at the share root stays at the root (Windows keeps \\server\share).
+  assert.equal(arePathsIsolated('\\\\nas\\games\\..\\saves', '\\\\nas\\games\\saves'), false);
+  assert.equal(arePathsIsolated('\\\\nas\\games\\child\\..\\saves', '\\\\nas\\games\\saves'), false);
+  // Different shares and sibling folders stay isolated.
+  assert.equal(arePathsIsolated('\\\\nas\\games\\saves', '\\\\nas\\other\\saves'), true);
+  assert.equal(arePathsIsolated('\\\\nas\\games\\save', '//nas/games/saves'), true);
+  // Drive and POSIX roots have the same floor.
+  assert.equal(arePathsIsolated('C:\\..\\saves', 'C:\\saves'), false);
+  assert.equal(arePathsIsolated('/../srv/saves', '/srv/saves'), false);
+});

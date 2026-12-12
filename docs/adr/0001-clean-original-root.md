@@ -1,6 +1,6 @@
 # 0001. Fork Cleanly From the Pure Original Upstream Base (`cnf src_3 / 67a25de`)
 
-We initialized NoHitch's repository directly from the pure original open-source runtime commit (`cnf src_3 / 67a25de`, GPL-3.0-or-later) as a fresh root commit with zero Vodka commit history, branding, or launcher code, because inheriting Vodka's 133-commit history would lock us into its ad-hoc launcher architecture, unbenchmarked patches, and maintenance debt.
+We initialized NoHitch's repository directly from the pure original open-source runtime commit (`cnf src_3 / 67a25de`, GPL-3.0-or-later) as a fresh root commit with zero Vodka commit history, branding, or launcher code, because inheriting Vodka's commit history (quoted as 133 commits; not measured: no count command or compared revisions are recorded) would lock us into its ad-hoc launcher architecture, unbenchmarked patches, and maintenance debt.
 
 ## Considered Options
 
@@ -11,4 +11,4 @@ We initialized NoHitch's repository directly from the pure original open-source 
 ## Consequences
 
 - Every improvement above the pure original base must earn its way into NoHitch via a reproducing test, real measurement, and independent code review (see ADR 0002).
-- NoHitch stays GPL-3.0-or-later and retains full upstream attribution to VIctory, XCL, and Darner in `README.md` and `LICENSE`.
+- NoHitch stays GPL-3.0-or-later and retains full upstream attribution to VIctory, XCL, and Darner in `README.md` (Credits); `LICENSE` holds the GPL-3.0 text.

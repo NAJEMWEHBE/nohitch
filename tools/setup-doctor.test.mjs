@@ -14,6 +14,8 @@ import {
   parseDriverDate,
   compareVersions,
   selectPrimaryGpu,
+  createWindowsProbes,
+  parseCliArgs,
 } from './setup-doctor.mjs';
 
 const GIB = 1024 ** 3;
@@ -69,6 +71,21 @@ function getCheck(report, id) {
   const found = report.checks.find((c) => c.id === id);
   assert.ok(found, `Expected check "${id}" in report`);
   return found;
+}
+
+// The report contract on any host: seven checks, each with a known status, the
+// overall status is the worst one, and the exit code matches it.
+function assertReportContract(report) {
+  assert.equal(report.checks.length, 7);
+  const known = new Set(Object.values(STATUS));
+  for (const c of report.checks) assert.ok(known.has(c.status), `${c.id} has status ${c.status}`);
+  const worst = report.checks.some((c) => c.status === STATUS.BLOCKED)
+    ? STATUS.BLOCKED
+    : report.checks.some((c) => c.status === STATUS.FIX_NEEDED)
+      ? STATUS.FIX_NEEDED
+      : STATUS.PASS;
+  assert.equal(report.status, worst);
+  assert.equal(report.exitCode, EXIT_CODE[worst]);
 }
 
 function countSentences(text) {
@@ -390,11 +407,12 @@ test('11. Real Windows self-check runs cleanly on the host with zero mocked prob
       dlssGRequested: false,
     });
 
-    assert.equal(report.checks.length, 7);
-    assert.equal(getCheck(report, 'vcpp-redist').status, STATUS.PASS);
-    assert.equal(getCheck(report, 'dx12-runtime').status, STATUS.PASS);
-    assert.equal(getCheck(report, 'hook-overlay-conflicts').status, STATUS.PASS);
-    assert.equal(getCheck(report, 'cache-save-safety').status, STATUS.PASS);
+    // A real PC may have a real setup problem (low commit, an overlay running, a
+    // slow probe), so this test checks the report's contract, not a healthy host.
+    // The fixed verdicts live in the injected-probe tests above.
+    assertReportContract(report);
+    // A fresh empty work folder has no hook DLLs; overlay processes may still run.
+    assert.deepEqual(getCheck(report, 'hook-overlay-conflicts').details.hookFilesFound, []);
 
     const gpuCheck = getCheck(report, 'gpu-driver');
     const isCiBasicAdapter = Boolean(
@@ -404,14 +422,6 @@ test('11. Real Windows self-check runs cleanly on the host with zero mocked prob
       // Headless CI VMs have no physical GPU; Setup Doctor must honestly report BLOCKED.
       assert.equal(gpuCheck.status, STATUS.BLOCKED);
       assert.equal(report.exitCode, 2);
-    } else {
-      assert.equal(getCheck(report, 'pagefile-commit').status, STATUS.PASS);
-      assert.equal(gpuCheck.status, STATUS.PASS);
-      assert.ok(gpuCheck.details.primaryAdapter, 'Expected real hardware GPU adapter');
-      assert.equal(gpuCheck.details.primaryAdapter.isBasic, false);
-      assert.equal(gpuCheck.details.primaryAdapter.status, 'OK');
-      assert.equal(report.status, STATUS.PASS);
-      assert.equal(report.exitCode, 0);
     }
 
     // Verify cache probe cleaned up its temporary file.
@@ -437,7 +447,7 @@ test('12. CLI --json returns valid JSON and expected host status on real check',
 
     const payload = JSON.parse(res.stdout);
     assert.equal(payload.tool, 'nohitch-setup-doctor');
-    assert.equal(payload.checks.length, 7);
+    assertReportContract(payload);
     assert.equal(res.status, payload.exitCode, `stderr: ${res.stderr}`);
 
     const gpuCheck = payload.checks.find((c) => c.id === 'gpu-driver');
@@ -447,10 +457,6 @@ test('12. CLI --json returns valid JSON and expected host status on real check',
     if (isCiBasicAdapter) {
       assert.equal(payload.status, STATUS.BLOCKED);
       assert.equal(res.status, 2);
-    } else {
-      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
-      assert.equal(payload.status, STATUS.PASS);
-      assert.equal(payload.exitCode, 0);
     }
   } finally {
     fs.rmSync(tmpWork, { recursive: true, force: true });
@@ -475,22 +481,14 @@ test('13. CLI --json flags hook-overlay-conflicts (FIX NEEDED) when ReShade DLL 
     );
 
     const payload = JSON.parse(res.stdout);
-    assert.equal(
-      payload.checks.find((c) => c.id === 'hook-overlay-conflicts').status,
-      STATUS.FIX_NEEDED,
-    );
-    const gpuCheck = payload.checks.find((c) => c.id === 'gpu-driver');
-    const isCiBasicAdapter = Boolean(
-      process.env.CI && (!gpuCheck.details.primaryAdapter || gpuCheck.details.primaryAdapter.isBasic),
-    );
-    if (isCiBasicAdapter) {
-      assert.equal(res.status, 2, `stderr: ${res.stderr}`);
-      assert.equal(payload.status, STATUS.BLOCKED);
-    } else {
-      assert.equal(res.status, 1, `stderr: ${res.stderr}`);
-      assert.equal(payload.status, STATUS.FIX_NEEDED);
-      assert.equal(payload.exitCode, 1);
-    }
+    const hookCheck = payload.checks.find((c) => c.id === 'hook-overlay-conflicts');
+    assert.equal(hookCheck.status, STATUS.FIX_NEEDED);
+    assert.deepEqual(hookCheck.details.hookFilesFound.map((h) => h.file), ['ReShade64.dll']);
+    // The planted DLL can never leave the report at PASS; other host checks may
+    // make it worse (BLOCKED), which is the host's business, not this test's.
+    assertReportContract(payload);
+    assert.notEqual(payload.status, STATUS.PASS);
+    assert.equal(res.status, payload.exitCode, `stderr: ${res.stderr}`);
     assert.equal(fs.existsSync(reshadePath), true);
   } finally {
     fs.rmSync(tmpWork, { recursive: true, force: true });
@@ -604,4 +602,160 @@ test('17. Real disk probe of a cache dir that does not exist yet creates nothing
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('18. A failed Windows probe is reported as unverified, not as no GPU or no overlays', () => {
+  // null from a probe means "the probe failed"; [] means "it ran and found none".
+  const failed = runSetupDoctor(
+    makeHealthyOptions({
+      probes: makeHealthyProbes({ getGpuAdapters: () => null, getRunningProcesses: () => null }),
+    }),
+  );
+  const gpu = getCheck(failed, 'gpu-driver');
+  assert.equal(gpu.status, STATUS.FIX_NEEDED);
+  assert.match(gpu.summary, /could not read/i);
+  assert.match(gpu.fix, /run Setup Doctor again/i);
+  assert.doesNotMatch(gpu.fix, /install/i);
+  const overlay = getCheck(failed, 'hook-overlay-conflicts');
+  assert.equal(overlay.status, STATUS.FIX_NEEDED);
+  assert.match(overlay.summary, /could not read/i);
+
+  const empty = runSetupDoctor(
+    makeHealthyOptions({
+      probes: makeHealthyProbes({ getGpuAdapters: () => [], getRunningProcesses: () => [] }),
+    }),
+  );
+  assert.equal(getCheck(empty, 'gpu-driver').status, STATUS.BLOCKED);
+  assert.equal(getCheck(empty, 'hook-overlay-conflicts').status, STATUS.PASS);
+
+  // The real Windows probes keep the failure instead of turning it into an empty list.
+  const probes = createWindowsProbes({
+    platform: 'win32',
+    runBatch: () => {
+      throw new Error('timed out');
+    },
+  });
+  assert.equal(probes.getGpuAdapters(), null);
+  assert.equal(probes.getRunningProcesses(), null);
+  assert.equal(probes.getMemoryCommit().commitLimitBytes, null);
+
+  // Empty PowerShell output returns null from runBatch; that is also a failed probe, not [].
+  const nullProbes = createWindowsProbes({
+    platform: 'win32',
+    runBatch: () => null,
+  });
+  assert.equal(nullProbes.getGpuAdapters(), null);
+  assert.equal(nullProbes.getRunningProcesses(), null);
+  assert.equal(nullProbes.getMemoryCommit().commitLimitBytes, null);
+});
+
+test('19. Commit thresholds compare raw bytes, not the rounded figure shown', () => {
+  const at = (limitGiB, freeGiB = 10) =>
+    getCheck(
+      runSetupDoctor(
+        makeHealthyOptions({
+          probes: makeHealthyProbes({
+            getMemoryCommit: () => ({
+              totalRamBytes: 16 * GIB,
+              commitLimitBytes: limitGiB * GIB,
+              freeCommitBytes: freeGiB * GIB,
+              pagefileBytes: Math.max(0, limitGiB - 16) * GIB,
+            }),
+          }),
+        }),
+      ),
+      'pagefile-commit',
+    );
+  // 15.96875 GiB shows as 16 but is under the 16 GiB hard minimum.
+  assert.equal(at(15.96875).status, STATUS.BLOCKED);
+  assert.equal(at(15.96875).details.commitLimitGiB, 16);
+  assert.equal(at(16).status, STATUS.FIX_NEEDED);
+  // 23.96875 GiB is under the 24 GiB recommendation; 3.96875 GiB free is under 4.
+  assert.equal(at(23.96875).status, STATUS.FIX_NEEDED);
+  assert.equal(at(32, 3.96875).status, STATUS.FIX_NEEDED);
+  assert.equal(at(32, 4).status, STATUS.PASS);
+});
+
+test('20. OBS advice is to close OBS, because the check sees the process, not its capture mode', () => {
+  const fixFor = (procs) =>
+    getCheck(
+      runSetupDoctor(makeHealthyOptions({ probes: makeHealthyProbes({ getRunningProcesses: () => procs }) })),
+      'hook-overlay-conflicts',
+    ).fix;
+  for (const procs of [
+    [{ name: 'obs64', version: '30.2.0' }],
+    [
+      { name: 'RTSS', version: '7.3.3.28046' },
+      { name: 'obs64', version: '30.2.0' },
+    ],
+  ]) {
+    const fix = fixFor(procs);
+    assert.match(fix, /close OBS/i);
+    assert.doesNotMatch(fix, /Capture/i);
+    assert.equal(countSentences(fix), 1);
+  }
+});
+
+test('21. The cache check claims nothing about the save folder, and unmeasured free space is not "available"', () => {
+  const check = (freeBytes) =>
+    getCheck(
+      runSetupDoctor(
+        makeHealthyOptions({
+          probes: makeHealthyProbes({
+            checkFolderSafety: (p) => ({ path: p, writable: true, freeBytes, error: null }),
+          }),
+        }),
+      ),
+      'cache-save-safety',
+    );
+  const ok = check(80 * GIB);
+  assert.equal(ok.status, STATUS.PASS);
+  assert.doesNotMatch(ok.name, /save/i);
+  assert.doesNotMatch(ok.summary, /and save folder|save folder is (writable|isolated)/i);
+  assert.match(ok.summary, /save folder is not checked/i);
+
+  const unknown = check(null);
+  assert.equal(unknown.status, STATUS.FIX_NEEDED);
+  assert.match(unknown.summary, /free space could not be measured/i);
+  assert.doesNotMatch(unknown.summary, /available/i);
+  assert.match(unknown.fix, /free space/i);
+  assert.equal(unknown.details.writable, true);
+});
+
+test('22. No cache override and no Runtime default is a configuration error, not a temp-folder probe', () => {
+  const seen = [];
+  const probes = makeHealthyProbes({
+    checkFolderSafety: (p) => {
+      seen.push(p);
+      return { path: p, writable: true, freeBytes: 80 * GIB, error: null };
+    },
+  });
+  const report = runSetupDoctor(makeHealthyOptions({ cacheDir: undefined, probes, env: {} }));
+  const check = getCheck(report, 'cache-save-safety');
+  assert.deepEqual(seen, []);
+  assert.equal(check.status, STATUS.BLOCKED);
+  assert.match(check.summary, /cannot find its shader cache/i);
+  assert.match(check.fix, /LARP_CACHE_DIR/);
+  assert.equal(check.details.cacheDir, null);
+});
+
+test('23. --cache-dir, --work-dir and --system32 need a value that is not another option', () => {
+  for (const argv of [
+    ['--cache-dir'],
+    ['--cache-dir', '--json'],
+    ['--work-dir', '--json'],
+    ['--system32', '--dlss-g'],
+  ]) {
+    assert.throws(() => parseCliArgs(argv), /Missing value for/, argv.join(' '));
+  }
+  assert.equal(parseCliArgs(['--cache-dir', 'D:\\Cache']).cacheDir, 'D:\\Cache');
+
+  const res = spawnSync(process.execPath, [SCRIPT_PATH, '--cache-dir', '--json'], {
+    windowsHide: true,
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  assert.equal(res.status, 3);
+  assert.equal(res.stdout, '');
+  assert.match(res.stderr, /Missing value for --cache-dir/);
 });

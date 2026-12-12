@@ -19,14 +19,14 @@ NoHitch has not been tested with a game yet. AMD Radeon and Intel Arc pass stati
 | Setting | NVIDIA RTX 20–50 | AMD Radeon RX 6000–9000 | Intel Arc A / B |
 |---|---|---|---|
 | Runtime upscaler | DLSS or FSR | FSR | FSR, or the title's own (no XeSS) |
-| Frame generation | DLSS frame gen (RTX 40 and 50) or FSR frame gen | FSR frame gen | FSR frame gen |
+| Frame generation | DLSS frame gen (RTX 40 and 50); FSR frame gen **Not wired yet** | FSR frame gen **Not wired yet** | FSR frame gen **Not wired yet** |
 | Latency | NVIDIA Reflex (NVIDIA cards only) | — | — |
 | Descriptor heap capacity | 1M descriptors | 2M descriptors | 2M descriptors |
 | Host descriptor window | `[606783, 1000000)` | `[606783, 1000000)` | `[606783, 1000000)` |
 
-The Runtime's upscaler setting offers `off`, `dlss` and `fsr`. FSR frame generation works on any card; only DLSS frame generation needs an NVIDIA RTX 40 or 50 card.
+The Runtime's upscaler setting offers `off`, `dlss` and `fsr` (`crates/larp-game/src/settings.rs`). The Runtime also takes FSR frame generation (`LARP_FRAME_GENERATOR=fsr`), but the Control Deck only ever sends `dlss` for it (`app/src/contracts/launch.ts`), so FSR frame generation is **Not wired yet** from the Deck. FSR frame generation has not been measured on any card. DLSS frame generation needs an NVIDIA RTX 40 or 50 card.
 
-**RTX 20 and 30:** DLSS upscaling and Reflex are available; DLSS Frame Gen requires RTX 40 or newer. FSR frame generation works.
+**RTX 20 and 30:** DLSS upscaling and Reflex are available; DLSS Frame Gen requires RTX 40 or newer. FSR frame generation: **Not wired yet** in the Deck.
 
 **One host window for everyone.** Every vendor keeps host-visible descriptors in the
 same range, `[606783, 1000000)` (with `606782` as the title null slot), so the 7
@@ -34,8 +34,8 @@ replacement shaders use the same slot numbers on every vendor. On AMD and Intel 
 passes static checks; it is untested on that hardware.
 
 **DLSS on AMD and Intel.** DLSS and DLSS Frame Gen run only on NVIDIA RTX hardware. On
-AMD and Intel use FSR upscaling and FSR frame generation (on Intel, or the title's own
-upscaler). In the Control Deck, picking AMD or Intel switches DLSS to FSR, which the
+AMD and Intel use FSR upscaling (on Intel, or the title's own upscaler); FSR frame
+generation is **Not wired yet** in the Deck. In the Control Deck, picking AMD or Intel switches DLSS to FSR, which the
 Runtime takes (`LARP_UPSCALER=fsr`). XeSS is listed with no Runtime support yet and is
 not sent.
 
@@ -124,7 +124,7 @@ Without HAGS, DLSS Frame Gen is not available.
 | `DXGI_ERROR_DEVICE_HUNG` or `DEVICE_REMOVED` | GPU overclock, unstable driver, or VRAM pressure | Remove GPU overclock and clean-install the latest driver. |
 | Crash or pagefile warning on a 16 GB PC during the first compile pass | System commit headroom exhausted | Set `LARP_PIPELINE_WORKERS=2` and set Windows pagefile to System Managed. |
 | Crash or black screen with an overlay open | Third-party overlay hook conflict | Disable extra recording/chat/FPS overlays, then re-enable one by one. |
-| No DLSS on AMD or Intel | DLSS needs an NVIDIA RTX card | Use FSR upscaling and FSR frame generation (Intel: or the title's own upscaler; there is no XeSS). |
+| No DLSS on AMD or Intel | DLSS needs an NVIDIA RTX card | Use FSR upscaling (Intel: or the title's own upscaler; there is no XeSS). FSR frame generation is **Not wired yet** in the Deck. |
 | DLSS Frame Gen unavailable on RTX 40/50 | HAGS may be off | Enable HAGS (section 4) and restart Windows. |
 | Hitch every ~17 s on a TV | Forced 60 Hz on a 59.94 Hz display | Use the display's native 59.94 Hz mode. |
 | Hitches when spinning the camera on 8 GB VRAM | VRAM budget saturated | Drop textures one step. |

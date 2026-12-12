@@ -42,6 +42,27 @@ export function resolveStateDir(env = process.env) {
   return lad ? path.join(lad, 'NoHitch') : null;
 }
 
+/** The variable that moves the data folder, which holds the saves (config.rs). */
+export const DATA_DIR_VAR = 'LARP_DATA_DIR';
+
+function isSet(value) {
+  return typeof value === 'string';
+}
+
+/**
+ * config.rs `default_dir(name)`: %LOCALAPPDATA%\larp\<name>, else
+ * $XDG_CACHE_HOME/larp/<name>, else $HOME/.cache/larp/<name>, else null. Like
+ * `std::env::var_os`, a variable that is set but empty still counts as set, so
+ * the Runtime then uses a relative larp\<name>; this returns the same path.
+ */
+function runtimeDefaultDir(env, name) {
+  let base = null;
+  if (isSet(env.LOCALAPPDATA)) base = env.LOCALAPPDATA;
+  else if (isSet(env.XDG_CACHE_HOME)) base = env.XDG_CACHE_HOME;
+  else if (isSet(env.HOME)) base = path.join(env.HOME, '.cache');
+  return base === null ? null : path.join(base, 'larp', name);
+}
+
 /**
  * The Runtime's shader cache root: LARP_CACHE_DIR when set and not empty,
  * else %LOCALAPPDATA%\larp\cache (elsewhere $XDG_CACHE_HOME/larp/cache or
@@ -50,13 +71,18 @@ export function resolveStateDir(env = process.env) {
  * @returns {string|null}
  */
 export function resolveCacheDir(env = process.env) {
-  const explicit = nonEmpty(env[CACHE_DIR_VAR]);
-  if (explicit) return explicit;
-  const base =
-    nonEmpty(env.LOCALAPPDATA) ??
-    nonEmpty(env.XDG_CACHE_HOME) ??
-    (nonEmpty(env.HOME) ? path.join(env.HOME, '.cache') : null);
-  return base ? path.join(base, 'larp', 'cache') : null;
+  return nonEmpty(env[CACHE_DIR_VAR]) ?? runtimeDefaultDir(env, 'cache');
+}
+
+/**
+ * The Runtime's data root, where each title's saves are kept
+ * (`<data>\<title id>\storage`, apps/larp/src/run.rs): LARP_DATA_DIR when set
+ * and not empty, else %LOCALAPPDATA%\larp\data (same fallbacks), else null.
+ * @param {Record<string, string|undefined>} [env]
+ * @returns {string|null}
+ */
+export function resolveDataDir(env = process.env) {
+  return nonEmpty(env[DATA_DIR_VAR]) ?? runtimeDefaultDir(env, 'data');
 }
 
 /**
