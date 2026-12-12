@@ -1534,6 +1534,17 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
 }
 
+/// Key identifying the descriptor record at `handle`: `generation << 32 | i`
+/// when the record carries [`VIEW_TAG`], or `0` when `handle == 0` or the
+/// record does not hold a view of ours (matching [`host::HostHeap::make_from`]).
+pub(crate) fn record_key(handle: u64) -> u64 {
+    if handle == 0 {
+        return 0;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     lockrank::lock(&WAITING, lockrank::WAITING, "WAITING").remove(&resource);
