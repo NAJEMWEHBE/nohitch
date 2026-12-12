@@ -578,7 +578,11 @@ fn emit_forms(
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
-        // host thread ([`lane_pairs`]).
+        // host thread ([`lane_pairs`]). Refuses LDS, body barriers, non-multiple-of-64 or
+        // empty groups, outer and nested per-lane loops, per-lane returns, multi-entry or
+        // multi-join per-lane regions, wave ops inside per-lane regions, unsupported wave or
+        // thread ops/reductions, non-extract ballot uses, and ill-formed SSA (falling through
+        // to the rest of the ladder on refusal).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
@@ -635,24 +639,6 @@ fn emit_forms(
                 }
             }
         }
-        // Try exact lane pairs once, only before accepting an approximate half-wave
-        // form or after `widen` fails (when constant-edge threading will not handle
-        // `original`), so every shader that already gets an exact form emits
-        // identical bytes. `lane_pairs` refuses LDS, body barriers, non-multiple-of-64
-        // groups, per-lane loops/returns, and unsupported ops, and self-checks SSA.
-        let mut tried_lane_pairs = by_hash::rule(c) == Some(by_hash::Rule::LanePairs);
-        let mut try_lane_pairs = || -> Option<HostShader> {
-            if tried_lane_pairs {
-                return None;
-            }
-            tried_lane_pairs = true;
-            let paired = lane_pairs(c, native, p);
-            if done(&paired) {
-                paired.ok().map(|(shader, _)| shader)
-            } else {
-                None
-            }
-        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -693,11 +679,6 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
-                    if !exact
-                        && let Some(shader) = try_lane_pairs()
-                    {
-                        return Ok(shader);
-                    }
                     return local.map(|(shader, _)| shader);
                 }
             }
@@ -707,11 +688,6 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        if !exact
-                            && let Some(shader) = try_lane_pairs()
-                        {
-                            return Ok(shader);
-                        }
                         return local.map(|(shader, _)| shader);
                     }
                 }
@@ -723,18 +699,12 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        if let Some(shader) = try_lane_pairs() {
-                            return Ok(shader);
-                        }
                         return local.map(|(shader, _)| shader);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
-                if let Some(shader) = try_lane_pairs() {
-                    return Ok(shader);
-                }
                 return local.map(|(shader, _)| shader);
             }
         }
@@ -760,12 +730,6 @@ fn emit_forms(
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
-        }
-        if (!matches!(&original, Err(ShaderError::Unsupported { .. }))
-            || threading::constant_edges(p, st).is_empty())
-            && let Some(shader) = try_lane_pairs()
-        {
-            return Ok(shader);
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
@@ -1339,7 +1303,7 @@ mod signature_tests {
     }
 
     #[test]
-    fn unlisted_16x16_wave64_with_divergent_ballot_uses_exact_lane_pairs() {
+    fn unlisted_16x16_wave64_with_divergent_ballot_uses_approximate_local_waves() {
         let native = build_divergent_ballot_cs([16, 16, 1], false);
         let container = Container {
             digest: [0; 16],
@@ -1357,7 +1321,7 @@ mod signature_tests {
             let shader = emit(&container, &native, &p, &st, &io, &res)
                 .expect("16x16 Wave64 shader must translate on 32-lane host");
             let (paired, paired_wave) = lane_pairs(&container, &native, &p)
-                .expect("lane_pairs must succeed for this 16x16 Wave64 shader");
+                .expect("lane_pairs must still succeed when called directly");
             assert_eq!(paired_wave, Some(32));
             let (local_approx, local_wave) =
                 lower::with_local_waves(|| emit_program(&container, &native, &p, &st, &io, &res))
@@ -1371,8 +1335,8 @@ mod signature_tests {
             "lane_pairs and approximate local_waves must emit distinct DXIL"
         );
         assert_eq!(
-            shader.dxil, paired.dxil,
-            "unlisted 16x16 Wave64 shader with divergent ballot must use exact LanePairs instead of approximate half-waves"
+            shader.dxil, local_approx.dxil,
+            "unlisted 16x16 Wave64 shader must keep approximate half-wave fallback (LanePairs is allowlist-only)"
         );
         lower::shadow_lowering_tests::validate_dxil_container(&shader.dxil);
     }

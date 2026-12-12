@@ -859,6 +859,15 @@ impl Module {
                             eval(m, *f, ballot_lo, wave_base, host_lane)
                         }
                     }
+                    Op::Phi(inc) => {
+                        let mut iter = inc.iter();
+                        let first = eval(m, iter.next()?.0, ballot_lo, wave_base, host_lane)?;
+                        if iter.all(|&(x, _)| eval(m, x, ballot_lo, wave_base, host_lane) == Some(first)) {
+                            Some(first)
+                        } else {
+                            None
+                        }
+                    }
                     Op::Extract(V::Inst(src), idx) => {
                         if let Op::Call(f, _) = &m.insts[*src as usize].op
                             && m.funcs[*f as usize].name == "dx.op.waveActiveBallot"
