@@ -23,7 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
+mod host_audio;
 mod telemetry;
+
+pub(super) fn parse_reverb_dsp(value: &str) -> Option<bool> {
+    host_audio::parse_reverb(value)
+}
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -947,12 +952,16 @@ impl Xma {
     /// `busy` is the caller's list, kept between calls for its memory.
     /// Returns how many contexts are enabled.
     fn pump(&self, busy: &mut Vec<u32>) -> u32 {
+        self.pump_with_mode(busy, host_audio::audio_mode())
+    }
+
+    fn pump_with_mode(&self, busy: &mut Vec<u32>, mode: host_audio::AudioMode) -> u32 {
         let start = Instant::now();
         busy.clear();
         busy.extend(0..self.slots.len() as u32);
         let mut active = 0;
         let mut first = true;
-        // Each round keeps the contexts it wrote a block for.
+        // Each round keeps the contexts it wrote a block for (or decoded ahead in low_latency mode).
         while !busy.is_empty() {
             busy.retain(|&index| {
                 let Some(context) = self.context(index) else {
@@ -964,7 +973,7 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                step(index, context, voice, slot)
+                step_with_mode(index, context, voice, slot, mode)
             });
             first = false;
         }
@@ -982,10 +991,21 @@ impl Xma {
     }
 }
 
+/// Target decoded-ahead PCM buffer in `low_latency` mode when a context's
+/// output ring is already full.
+const DECODE_AHEAD_SAMPLES: usize = 8 * SAMPLES_PER_BLOCK;
+
 /// Decodes and writes one output block of an enabled context whose ring
 /// has room; false when it wrote none (the ring full, the input used up,
-/// or nothing decoded this time).
-fn step(index: u32, context: Context, voice: &mut Voice, slot: &Slot) -> bool {
+/// or nothing decoded this time). In `low_latency` mode, a full ring
+/// decodes ahead one frame per round-robin turn up to [`DECODE_AHEAD_SAMPLES`].
+fn step_with_mode(
+    index: u32,
+    context: Context,
+    voice: &mut Voice,
+    slot: &Slot,
+    mode: host_audio::AudioMode,
+) -> bool {
     let ring = &slot.ring;
     let size = context.field(0, 22, 5);
     if size == 0 {
@@ -1016,7 +1036,21 @@ fn step(index: u32, context: Context, voice: &mut Voice, slot: &Slot) -> bool {
     // Full. Only the decoder clears "writable", so room seen here without the ring's lock is
     // still there when the block is written.
     if context.field(1, 31, 1) == 0 {
-        return false;
+        if mode != host_audio::AudioMode::LowLatency
+            || voice.ended
+            || voice.pcm.len() >= DECODE_AHEAD_SAMPLES
+            || context.field(0, 20, 2) == 0
+        {
+            return false;
+        }
+        let progressed = decode(context, voice);
+        let has_more_pcm = !voice.pcm.is_empty()
+            || (voice.overlap.is_none() && voice.decoder.is_some() && !voice.ended);
+        slot.pcm_buffered.store(has_more_pcm, Ordering::Release);
+        return progressed
+            && !voice.ended
+            && voice.pcm.len() < DECODE_AHEAD_SAMPLES
+            && context.field(0, 20, 2) != 0;
     }
     // One decode step can leave less than a block (a switch of input buffer, a start skip
     // of whole subframes), so it is repeated until a block is there or the stream ends; a
@@ -1316,13 +1350,19 @@ impl Drop for AudioPriority {
 /// decoder fills the rings the title's mixer reads; at normal priority it
 /// waited behind the title's pipeline builds and texture work.
 fn raise_priority() -> AudioPriority {
-    raise_priority_for("Pro Audio")
+    raise_priority_with_mode("Pro Audio", host_audio::audio_mode())
 }
 
+#[cfg(test)]
 fn raise_priority_for(task_name: &str) -> AudioPriority {
+    raise_priority_with_mode(task_name, host_audio::AudioMode::Safe)
+}
+
+fn raise_priority_with_mode(task_name: &str, mode: host_audio::AudioMode) -> AudioPriority {
     use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::{
-        AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        AVRT_PRIORITY_CRITICAL, AvSetMmThreadCharacteristicsW, AvSetMmThreadPriority,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
     let task: Vec<u16> = task_name.encode_utf16().chain([0]).collect();
     let mut task_index = 0u32;
@@ -1330,6 +1370,18 @@ fn raise_priority_for(task_name: &str) -> AudioPriority {
     // handle is reverted when `AudioPriority` drops.
     let joined = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut task_index) };
     if !joined.is_null() {
+        if mode == host_audio::AudioMode::LowLatency {
+            // SAFETY: `joined` is a valid MMCSS handle acquired on this thread.
+            let ok = unsafe { AvSetMmThreadPriority(joined, AVRT_PRIORITY_CRITICAL) };
+            if ok == 0 {
+                // SAFETY: plain error query.
+                let error = unsafe { GetLastError() };
+                tracing::debug!(
+                    error,
+                    "XMA decoder: AvSetMmThreadPriority(CRITICAL) refused; keeping Pro Audio default"
+                );
+            }
+        }
         return AudioPriority {
             raised: Raised::ProAudio { task_index },
             mmcss: joined,
@@ -1352,6 +1404,7 @@ fn raise_priority_for(task_name: &str) -> AudioPriority {
 
 /// The audio summary line, said once as the title ends (`lifecycle`).
 pub fn exit_summary() {
+    host_audio::shutdown();
     let xma = xma();
     telemetry::summary(xma.slots.iter().enumerate().map(|(i, s)| (i as u32, &s.counts)));
 }
@@ -1598,25 +1651,47 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(acp)) };
+    host_audio::ensure_started();
     S_OK
 }
 
-pub(crate) fn module() -> HleModule {
+const AUDIO_DLLS_DEFAULT: &[&str] = &["acphal.dll"];
+const AUDIO_DLLS_WITH_XAUDIO2: &[&str] = &["acphal.dll", "xaudio2_9.dll"];
+
+fn module_with_device(hook_xaudio2: bool) -> HleModule {
+    let mut exports = vec![
+        hle_export!(AcpHalAllocateShapeContexts),
+        hle_export!(AcpHalReleaseShapeContexts),
+        hle_export!(AcpHalCreate),
+        hle_export!(ApuAlloc),
+        hle_export!(ApuCreateHeap),
+        hle_export!(ApuFree),
+        hle_export!(ApuIsVirtualAddressValid),
+        hle_export!(ApuMapApuAddress),
+        hle_export!(ApuMapVirtualAddress),
+    ];
+    let dlls = if hook_xaudio2 {
+        exports.push(crate::HleExport {
+            name: "XAudio2Create",
+            address: host_audio::XAudio2Create as *const () as usize,
+        });
+        exports.push(crate::HleExport {
+            name: "#1",
+            address: host_audio::XAudio2Create as *const () as usize,
+        });
+        AUDIO_DLLS_WITH_XAUDIO2
+    } else {
+        AUDIO_DLLS_DEFAULT
+    };
     HleModule {
         name: "audio",
-        dlls: &["acphal.dll"],
-        exports: vec![
-            hle_export!(AcpHalAllocateShapeContexts),
-            hle_export!(AcpHalReleaseShapeContexts),
-            hle_export!(AcpHalCreate),
-            hle_export!(ApuAlloc),
-            hle_export!(ApuCreateHeap),
-            hle_export!(ApuFree),
-            hle_export!(ApuIsVirtualAddressValid),
-            hle_export!(ApuMapApuAddress),
-            hle_export!(ApuMapVirtualAddress),
-        ],
+        dlls,
+        exports,
     }
+}
+
+pub(crate) fn module() -> HleModule {
+    module_with_device(host_audio::device_env_active())
 }
 
 #[cfg(test)]
@@ -2211,5 +2286,116 @@ mod tests {
         let (contexts, _input, _ring) = filled_ring();
         assert!(telemetry::DECODE.blocks_so_far() >= before + 4, "four blocks filled the ring");
         contexts.xma.disable(0);
+    }
+
+    /// When `LARP_AUDIO_DEVICE` is unset, `audio::module()` must not register
+    /// `xaudio2_9.dll` or any `XAudio2Create` / `#1` export.
+    #[test]
+    fn audio_module_has_no_xaudio2_export_when_device_env_unset() {
+        let default_mod = module_with_device(false);
+        assert_eq!(default_mod.dlls, &["acphal.dll"]);
+        assert!(!default_mod.serves("xaudio2_9.dll"));
+        assert_eq!(default_mod.exports.len(), 9);
+        assert!(
+            default_mod
+                .exports
+                .iter()
+                .all(|e| e.name != "XAudio2Create" && e.name != "#1")
+        );
+
+        if std::env::var_os(host_audio::ENV_DEVICE).is_none_or(|v| v.is_empty()) {
+            let live_mod = module();
+            assert_eq!(live_mod.dlls, &["acphal.dll"]);
+            assert!(!live_mod.serves("xaudio2_9.dll"));
+            assert_eq!(live_mod.exports.len(), 9);
+        }
+
+        let hooked_mod = module_with_device(true);
+        assert!(hooked_mod.serves("xaudio2_9.dll"));
+        assert!(hooked_mod.exports.iter().any(|e| e.name == "XAudio2Create"));
+        assert!(hooked_mod.exports.iter().any(|e| e.name == "#1"));
+    }
+
+    /// `safe` mode leaves `voice.pcm` empty after filling the ring (baseline),
+    /// while `low_latency` mode decodes ahead at least 8 blocks (`DECODE_AHEAD_SAMPLES`)
+    /// so a full 4-block ring refill completes with zero additional decodes.
+    #[test]
+    fn decode_ahead_buffers_eight_blocks_in_low_latency_mode_and_refills_without_decode() {
+        const FRAMES: usize = 6;
+        let packets = xma::synth::packets(FRAMES, 61);
+        let expected = decode_all(&packets);
+        let input_safe = Memory::new(FRAMES * xma::PACKET_BYTES, 2048);
+        input_safe.write(0, &packets);
+        let ring_safe = Memory::new(4 * BLOCK_BYTES, 256);
+        let overlap_safe = Memory::new(256, 16);
+        let mut ctx_safe = Contexts::new(1);
+        ctx_safe.start_with_ring(0, &input_safe, FRAMES as u32, &ring_safe, Some(&overlap_safe), 4);
+        ctx_safe.xma.pump_with_mode(&mut Vec::new(), host_audio::AudioMode::Safe);
+        {
+            let voice = lock(&ctx_safe.xma.slots[0].voice);
+            let voice = voice.as_ref().expect("enabled");
+            assert!(voice.pcm.is_empty(), "safe mode must not decode ahead past a full ring");
+            assert_eq!(voice.trace.frames, 1);
+        }
+        ctx_safe.xma.disable(0);
+
+        // Now run the exact same stream in `low_latency` mode.
+        let input_ll = Memory::new(FRAMES * xma::PACKET_BYTES, 2048);
+        input_ll.write(0, &packets);
+        let ring_ll = Memory::new(4 * BLOCK_BYTES, 256);
+        let overlap_ll = Memory::new(256, 16);
+        let mut ctx_ll = Contexts::new(1);
+        ctx_ll.start_with_ring(0, &input_ll, FRAMES as u32, &ring_ll, Some(&overlap_ll), 4);
+        ctx_ll.xma.pump_with_mode(&mut Vec::new(), host_audio::AudioMode::LowLatency);
+
+        let frames_after_initial = {
+            let voice = lock(&ctx_ll.xma.slots[0].voice);
+            let voice = voice.as_ref().expect("enabled");
+            assert!(
+                voice.pcm.len() >= DECODE_AHEAD_SAMPLES,
+                "low_latency mode must buffer >= 8 blocks ahead, got {} samples",
+                voice.pcm.len()
+            );
+            assert!(
+                ctx_ll.xma.slots[0].pcm_buffered.load(Ordering::Acquire),
+                "slot.pcm_buffered must stay accurate when decoded ahead"
+            );
+            voice.trace.frames
+        };
+
+        // Title consumes all 4 ring blocks; refilling all 4 blocks must perform ZERO decodes.
+        let first_block_samples: Vec<i16> = ring_ll
+            .bytes(4 * BLOCK_BYTES)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(first_block_samples, expected[..512]);
+
+        ctx_ll.xma.advance_read(0, 4);
+        let context = ctx_ll.xma.context(0).expect("context 0");
+        let slot = &ctx_ll.xma.slots[0];
+        {
+            let mut voice = lock(&slot.voice);
+            let voice = voice.as_mut().expect("enabled");
+            for _ in 0..4 {
+                assert!(step_with_mode(0, context, voice, slot, host_audio::AudioMode::LowLatency));
+            }
+            assert_eq!(
+                voice.trace.frames, frames_after_initial,
+                "refilling all 4 ring blocks must drain decoded-ahead PCM without decoding"
+            );
+            assert_eq!(ctx_ll.words[1] >> 31, 0, "ring is full again after 4 block refills");
+        }
+        let second_block_samples: Vec<i16> = ring_ll
+            .bytes(4 * BLOCK_BYTES)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
+            .collect();
+        assert_eq!(second_block_samples, expected[512..1024]);
+        ctx_ll.xma.disable(0);
     }
 }
