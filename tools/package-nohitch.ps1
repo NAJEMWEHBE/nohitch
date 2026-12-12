@@ -234,24 +234,27 @@ function Assert-NoBinaryPathLeaks {
     }
 }
 
-# Lists the files under $Root with their paths relative to it (forward slashes).
-# The relative path comes from one .NET listing that keeps $Root's text as given,
-# so a folder given by its short (8.3) name, such as a CI runner's temp folder, cannot
-# shift it: Get-ChildItem returns long names, and cutting those at the length of
-# the short root left part of a folder name in every path. Hidden and system
-# files are left out, as Get-ChildItem without -Force leaves them out.
+# Lists the files under $Root (Get-ChildItem -Recurse -File, as before) with
+# their paths relative to it, in forward slashes. Get-ChildItem gives long
+# names even when $Root is given by its short (8.3) name, such as a CI
+# runner's temp folder, so cutting its paths at the length of $Root left part
+# of a folder name in every path. The cut is made at the root's long form
+# (GetFullPath expands short names), or at $Root as given; a path under
+# neither stops the run instead of shipping a wrong name.
 function Get-FilesUnder {
     param([string]$Root)
-    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
-    $skip = [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
-    foreach ($path in [System.IO.Directory]::EnumerateFiles($rootFull, '*', [System.IO.SearchOption]::AllDirectories)) {
-        $info = New-Object System.IO.FileInfo($path)
-        if ($info.Attributes -band $skip) { continue }
+    $prefixes = @([System.IO.Path]::GetFullPath($Root), $Root) | ForEach-Object { $_.TrimEnd('\', '/') + '\' }
+    Get-ChildItem -LiteralPath $Root -Recurse -File | ForEach-Object {
+        $full = $_.FullName
+        $prefix = $prefixes | Where-Object { $full.StartsWith($_, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if (-not $prefix) {
+            throw "Cannot place $full under $Root"
+        }
         [pscustomobject]@{
-            FullName  = $path
-            Name      = $info.Name
-            Extension = $info.Extension
-            RelPath   = $path.Substring($rootFull.Length).TrimStart('\', '/').Replace('\', '/')
+            FullName  = $full
+            Name      = $_.Name
+            Extension = $_.Extension
+            RelPath   = $full.Substring($prefix.Length).Replace('\', '/')
         }
     }
 }
