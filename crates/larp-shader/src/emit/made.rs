@@ -320,7 +320,12 @@ fn implied(
 }
 
 /// The values made of scalars and the first-lane reads they serve.
-pub(super) fn find(p: &Program, st: &Structured, u: &super::uniform::Uniformity) -> Made {
+pub(super) fn find(
+    p: &Program,
+    st: &Structured,
+    u: &super::uniform::Uniformity,
+    plan: &super::uniform::ExchangePlan,
+) -> Made {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; p.blocks.len()];
     for (n, &b) in order.iter().enumerate() {
@@ -529,7 +534,7 @@ pub(super) fn find(p: &Program, st: &Structured, u: &super::uniform::Uniformity)
                         // in one, or failing in one)
                         let s = if any { taken } else { not_taken };
                         taken != not_taken
-                            && u.wave_wide_at(q, super::uniform::ExchangeKind::WideBranch)
+                            && plan.is_wave_wide(super::uniform::SiteKey::WideBranch(q))
                             && p.blocks[s].preds.as_slice() == [q]
                             && dominates(s, b)
                             && implies(&[(when, any), (st.reach[b], true)], b, g)

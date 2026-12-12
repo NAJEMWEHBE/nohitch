@@ -83,6 +83,10 @@ pub(crate) struct Lowered {
     pub sample_cmp_extracts: Vec<u32>,
     #[cfg(test)]
     pub cmp_mip0_shortcuts: CmpMip0Shortcuts,
+    #[cfg(test)]
+    pub(super) plan: super::uniform::ExchangePlan,
+    #[cfg(test)]
+    pub(super) emitted_sites: Vec<super::uniform::SiteKey>,
 }
 
 #[cfg(test)]
@@ -468,6 +472,11 @@ struct Lower<'a> {
     local_any: bool,
     /// Shared 3-level uniformity and convergence analysis ([`super::uniform::Uniformity`]).
     uniformity: Option<super::uniform::Uniformity>,
+    /// Explicit wave-exchange plan driving both analysis and lowering ([`super::uniform::ExchangePlan`]).
+    plan: super::uniform::ExchangePlan,
+    /// Test hook recording every site where lowering emitted an exchange or `split_lds` barrier.
+    #[cfg(test)]
+    emitted_sites: Vec<super::uniform::SiteKey>,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -721,7 +730,7 @@ pub(super) const EXCHANGE_TGSM: Why = "a wave exchange that exceeds group memory
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
-/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
+/// Per IR block: every lane of the wave that started the program runs it â€“ no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
@@ -992,16 +1001,196 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
 /// 32 KiB DXIL TGSM cap in dwords.
 const MAX_LDS_DWORDS: u32 = 8192;
 
+/// Hard cap on inflationary fixed-point iterations for [`resolve_exchange_plan`].
+const MAX_PLAN_ITERS: usize = 32;
+
 /// Whether `i` is a `v_readlane_b32` with a vector `src0` (the only form that crosses lanes
 /// or exchanges halves; scalar/const `src0` keeps its source class per ISA and `Uniformity`).
 fn is_vector_readlane(i: &Inst) -> bool {
     i.name() == "v_readlane_b32"
         && matches!(
             &i.fields,
-            Fields::Valu(v)
-                if super::uniform::ExchangeSrc::of(v.src.first())
-                    == super::uniform::ExchangeSrc::Vector
+            Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Vector { .. }))
         )
+}
+
+/// Visits the low dword `lo` (`st.masks.contains_key(&lo)`) of every tracked lane mask read
+/// as data by instruction `i`.
+///
+/// Covers:
+/// - SOP sources that are not mask writes;
+/// - VALU data sources including `v_cndmask_b32` / `*_co_ci_*` `src[0..2]` (never `src[2]`
+///   predicate / carry-in);
+/// - every dword `code..code+dwords`, covering `st.highs`;
+/// - SMEM / Buffer / Image / Flat scalar data sources.
+fn collect_inst_mask_data_reads(st: &Structured, i: &Inst, mut visit: impl FnMut(Value)) {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let mut check_op = |op: &Operand| {
+        if let Operand::Scalar { code, dwords } = *op
+            && code != NULL
+        {
+            for k in 0..dwords {
+                if let Some(v) = i.read(Reg::S(code.wrapping_add(k))) {
+                    let lo = st.highs.get(&v).copied().unwrap_or(v);
+                    if st.masks.contains_key(&lo) {
+                        visit(lo);
+                    }
+                }
+            }
+        }
+    };
+    match &i.fields {
+        // A mask operation (its result a tracked mask) is no data use.
+        Fields::Sop { .. }
+            if i.writes
+                .iter()
+                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) => {}
+        Fields::Sop { src, .. } => {
+            for op in src {
+                check_op(op);
+            }
+        }
+        Fields::Valu(v) => {
+            let data_srcs = if i.name() == "v_cndmask_b32" || i.name().contains("_co_ci_") {
+                &v.src[..v.src.len().min(2)]
+            } else {
+                &v.src[..]
+            };
+            for op in data_srcs {
+                check_op(op);
+            }
+        }
+        Fields::Smem { data, base, soffset, .. } => {
+            check_op(base);
+            check_op(soffset);
+            if let Some(op) = data {
+                check_op(op);
+            }
+        }
+        Fields::Buffer { rsrc, soffset, .. } => {
+            check_op(rsrc);
+            check_op(soffset);
+        }
+        Fields::Image { rsrc, sampler, .. } => {
+            check_op(rsrc);
+            if let Some(op) = sampler {
+                check_op(op);
+            }
+        }
+        Fields::Flat { saddr, .. } => {
+            if let Some(op) = saddr {
+                check_op(op);
+            }
+        }
+        Fields::Sopp { .. } | Fields::Vintrp { .. } | Fields::Ds { .. } | Fields::Exp { .. } => {}
+    }
+}
+
+/// Whether instruction `i` reads any tracked lane mask dword as data.
+pub(super) fn inst_reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
+    let mut found = false;
+    collect_inst_mask_data_reads(st, i, |_| {
+        found = true;
+    });
+    found
+}
+
+/// Low dwords `lo` (`st.masks.contains_key(&lo)`) of all tracked lane masks read as integer
+/// data across reachable blocks of `p` (instructions and non-mask phis).
+fn mask_data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut out = HashSet::new();
+    for &b in &order {
+        let block = &p.blocks[b];
+        for phi in &block.phis {
+            if phi.reg == Reg::Scc
+                || matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                || st.masks.contains_key(&phi.value)
+                || st.highs.contains_key(&phi.value)
+            {
+                continue;
+            }
+            for &arg in &phi.args {
+                let lo = st.highs.get(&arg).copied().unwrap_or(arg);
+                if st.masks.contains_key(&lo) {
+                    out.insert(lo);
+                }
+            }
+        }
+        for inst in &block.insts {
+            collect_inst_mask_data_reads(st, inst, |lo| {
+                out.insert(lo);
+            });
+        }
+    }
+    out
+}
+
+/// Mask-SOP `scc` values in `st.scc_some` that flow into `Reg::Scc` phis in reachable blocks.
+fn scc_phi_reads(p: &Program, st: &Structured) -> HashSet<Value> {
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut out = HashSet::new();
+    for &b in &order {
+        for phi in &p.blocks[b].phis {
+            if phi.reg != Reg::Scc {
+                continue;
+            }
+            for &arg in &phi.args {
+                if st.scc_some.contains_key(&arg) {
+                    out.insert(arg);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `v_readlane_b32`'s lane operand (`v.src[1]`) is `<= WaveUniform` under `u` and
+/// `plan`, matching [`super::uniform::Uniformity`]'s `readlane_lane_class`.
+fn readlane_lane_uniform(
+    u: &super::uniform::Uniformity,
+    plan: &super::uniform::ExchangePlan,
+    st: &Structured,
+    inst: &Inst,
+    v: &crate::gfx10::Valu,
+    b: usize,
+    def_block: &HashMap<Value, usize>,
+) -> bool {
+    if v.dpp.is_some() || v.sdwa.is_some() {
+        return false;
+    }
+    let has_special_or_exec = v.src.iter().any(|op| match *op {
+        Operand::Const(c) => crate::resource::inline(c).is_none(),
+        Operand::Scalar { code, dwords } if code != NULL => (0..dwords).any(|k| {
+            let c = code.wrapping_add(k);
+            c == EXEC || c == EXEC + 1
+        }),
+        _ => false,
+    });
+    if has_special_or_exec {
+        return false;
+    }
+    match v.src.get(1) {
+        Some(&Operand::Scalar { code: NULL, .. } | &Operand::Literal(_)) => true,
+        Some(&Operand::Const(c)) => crate::resource::inline(c).is_some(),
+        Some(&Operand::Scalar { code, dwords }) => (0..dwords).all(|k| {
+            inst.read(Reg::S(code.wrapping_add(k))).is_some_and(|val| {
+                let lo = st.highs.get(&val).copied().unwrap_or(val);
+                if st.masks.contains_key(&lo) {
+                    plan.is_wave_wide(super::uniform::SiteKey::Ballot(lo))
+                        && (def_block.get(&lo).copied() == Some(b)
+                            || u.use_class(lo, b) <= super::uniform::Class::WaveUniform)
+                } else {
+                    u.use_class(val, b) <= super::uniform::Class::WaveUniform
+                }
+            })
+        }),
+        Some(&Operand::Vector { reg, dwords }) => (0..dwords).all(|k| {
+            inst.read(Reg::V(reg.wrapping_add(k)))
+                .is_some_and(|val| u.use_class(val, b) <= super::uniform::Class::WaveUniform)
+        }),
+        _ => false,
+    }
 }
 
 /// Extra TGSM dwords required on a 32-lane host for a wave64 compute program (`halves` counter,
@@ -1041,7 +1230,7 @@ fn analyze_uniformity(
     res: &crate::resource::Resources,
     own_bits: Option<&super::own_bits::OwnBits>,
     local: bool,
-    exchange_storage: bool,
+    plan: &super::uniform::ExchangePlan,
 ) -> Option<super::uniform::Uniformity> {
     let (threads, group) = match native.io {
         StageIo::Cs(cs) => (Some(cs.threads), cs.threads.iter().product::<u32>()),
@@ -1055,9 +1244,785 @@ fn analyze_uniformity(
         res: Some(res),
         own_bits,
         local,
-        exchange_storage,
     };
-    super::uniform::Uniformity::analyze(p, st, group, &ctx)
+    super::uniform::Uniformity::analyze(p, st, group, &ctx, plan)
+}
+
+/// Converged plan, final [`super::uniform::Uniformity`], and LDS barrier metadata produced by
+/// [`resolve_exchange_plan`].
+struct ResolvedPlan {
+    plan: super::uniform::ExchangePlan,
+    uniformity: Option<super::uniform::Uniformity>,
+    lds_meet: Option<Vec<Meetings>>,
+    lds_left: LdsLeft,
+    pre_own_bits: Option<super::own_bits::OwnBits>,
+    lds_needs: Vec<usize>,
+}
+
+/// Single step of [`resolve_exchange_plan`]'s inflationary fixed point.
+struct PlanStep {
+    plan: super::uniform::ExchangePlan,
+    lds_meet: Option<Vec<Meetings>>,
+    crosses_firstlane: bool,
+    lds_blocked_crosses: bool,
+    lds_blocked_no_crosses: bool,
+}
+
+/// Error payload from [`resolve_exchange_plan_inner`], boxed to keep `Result` small.
+struct PlanError {
+    stop: Stop,
+    phase1_u: Option<super::uniform::Uniformity>,
+    lds_needs: Vec<usize>,
+}
+
+/// Computes the explicit [`super::uniform::ExchangePlan`] and converged
+/// [`super::uniform::Uniformity`] for `p` via the inflationary fixed point of
+/// `docs/specs/uniformity-exchange-plan.md` Sec. 5.
+///
+/// On `Err(err)`, `err.phase1_u` is the phase-1 `Uniformity` (if compute
+/// analysis ran) for callers such as [`branches_around_of`], and `err.lds_needs` lists any
+/// non-`once_barrier` LDS blocks that blocked the form.
+#[allow(clippy::too_many_arguments)]
+fn resolve_exchange_plan_inner(
+    p: &Program,
+    st: &Structured,
+    io: &Io,
+    native: &NativeProgram,
+    res: &crate::resource::Resources,
+    has_left: bool,
+    local: bool,
+    approx_local: bool,
+) -> Result<ResolvedPlan, Box<PlanError>> {
+    use super::uniform::{Class, ExchangePlan, SiteKey, SiteMode};
+
+    let console_wave = if native.wave64 { 64 } else { 32 };
+    let host_wave = if host_uses_wave32() { 32 } else { 64 };
+
+    let cs = match native.io {
+        StageIo::Cs(cs) => cs,
+        StageIo::Ms(ref ms) => {
+            let mut plan = ExchangePlan::empty(console_wave, host_wave, ms.threads, false);
+            plan.lds_dwords = ms.lds_bytes.div_ceil(4);
+            let uniformity = if has_left {
+                analyze_uniformity(p, st, io, native, res, None, false, &plan)
+            } else {
+                None
+            };
+            return Ok(ResolvedPlan {
+                plan,
+                uniformity,
+                lds_meet: None,
+                lds_left: LdsLeft::default(),
+                pre_own_bits: None,
+                lds_needs: Vec::new(),
+            });
+        }
+        _ => {
+            return Ok(ResolvedPlan {
+                plan: ExchangePlan::empty(console_wave, host_wave, 0, false),
+                uniformity: None,
+                lds_meet: None,
+                lds_left: LdsLeft::default(),
+                pre_own_bits: None,
+                lds_needs: Vec::new(),
+            });
+        }
+    };
+
+    let group = cs.threads.iter().product::<u32>();
+    let mut base_lds_dwords = cs.lds_bytes() / 4;
+    let own_barriers_cap = super::by_hash::current_lowering().own_barriers;
+    if let Some(own) = own_barriers_cap {
+        base_lds_dwords = base_lds_dwords.min(own);
+    }
+    let own_barriers = own_barriers_cap.is_some() && local;
+    let one_wave = group <= console_wave;
+    let one_host_wave = group > 0 && group <= host_wave;
+    let split_wave = console_wave > host_wave && !one_host_wave;
+
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut reached = vec![false; p.blocks.len()];
+    for &b in &order {
+        reached[b] = true;
+    }
+    let def_block: HashMap<Value, usize> = p
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+        })
+        .collect();
+    let sections: Vec<HashMap<usize, super::wave::Section>> = (0..p.blocks.len())
+        .map(|b| {
+            if reached[b] {
+                super::wave::sections(p, b)
+            } else {
+                HashMap::new()
+            }
+        })
+        .collect();
+
+    let lds_op = |i: &Inst| {
+        matches!(i.fields, Fields::Ds { .. })
+            && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
+    };
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let mask_reads = mask_data_reads(p, st);
+    let scc_phi_vals = scc_phi_reads(p, st);
+
+    let core_console_lanes = insts().any(|i| {
+        let n = i.name();
+        implicit_derivatives(n)
+            || n.starts_with("ds_swizzle")
+            || n.contains("permute")
+            || n.starts_with("v_mbcnt")
+            || is_vector_readlane(i)
+            || n == "v_writelane_b32"
+            || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
+    }) || !mask_reads.is_empty()
+        || lane_constant_masks(st)
+        || !scc_phi_vals.is_empty()
+        || !st.wide.is_empty();
+    let core_crosses = insts().any(|i| {
+        let n = i.name();
+        n.starts_with("v_mbcnt")
+            || is_vector_readlane(i)
+            || n == "v_writelane_b32"
+            || n.starts_with("ds_permute")
+    }) || !mask_reads.is_empty()
+        || lane_constant_masks(st)
+        || !scc_phi_vals.is_empty()
+        || !st.wide.is_empty();
+    let raw_firstlane = |i: &Inst| {
+        i.name() == "v_readfirstlane_b32"
+            && !i
+                .writes
+                .first()
+                .is_some_and(|w| res.waterfall.reads.contains(&w.1))
+            && matches!(
+                &i.fields,
+                Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Vector { .. }))
+            )
+    };
+    let has_raw_firstlane = console_wave == 64 && insts().any(raw_firstlane);
+    let want_wave32_exchange = console_wave == 64 && host_wave == 32 && !local;
+    let pre_own_bits = (want_wave32_exchange && group > 32).then(|| super::own_bits::find(p, st));
+
+    // Phase 1: analyse with P_0 = ExchangePlan::empty(..).
+    let mut plan = ExchangePlan::empty(console_wave, host_wave, group, local);
+    plan.lds_dwords = base_lds_dwords;
+    let Some(u0) = analyze_uniformity(p, st, io, native, res, pre_own_bits.as_ref(), local, &plan)
+    else {
+        // Irreducible CFG or indirect exit: preserve conservative fallback.
+        let crosses_firstlane = has_raw_firstlane && group > 32 && !approx_local;
+        let console_lanes = core_console_lanes || crosses_firstlane;
+        let crosses = core_crosses || crosses_firstlane;
+        let mut wave = console_wave;
+        let mut lds_dwords = base_lds_dwords;
+        let mut halves_slot = None;
+        let mut gone_slot = None;
+        if console_wave == 64
+            && host_wave == 32
+            && (console_lanes || one_wave && lds_dwords > 0)
+        {
+            if !crosses && (lds_dwords == 0 || group <= 32) {
+                wave = 32;
+            } else if crosses_firstlane {
+                return Err(Box::new(PlanError {
+                    stop: unsupported(0, "a first-lane read where uniformity cannot be proven"),
+                    phase1_u: None,
+                    lds_needs: Vec::new(),
+                }));
+            }
+        }
+        if wave == 32 && native.wave64 {
+            if lds_dwords >= MAX_LDS_DWORDS {
+                return Err(Box::new(PlanError {
+                    stop: unsupported(0, EXCHANGE_TGSM),
+                    phase1_u: None,
+                    lds_needs: Vec::new(),
+                }));
+            }
+            halves_slot = Some(lds_dwords);
+            lds_dwords += 1;
+        }
+        if group > 32 && crate::ir::gone_on() && has_left {
+            gone_slot = Some(lds_dwords);
+            lds_dwords += group.div_ceil(32);
+        }
+        plan.console_lanes = console_lanes;
+        plan.halves_slot = halves_slot;
+        plan.gone_slot = gone_slot;
+        plan.lds_dwords = lds_dwords;
+        if console_lanes || one_wave && lds_dwords > 0 {
+            plan.wave_size = Some(wave);
+        }
+        return Ok(ResolvedPlan {
+            plan,
+            uniformity: None,
+            lds_meet: None,
+            lds_left: LdsLeft::default(),
+            pre_own_bits,
+            lds_needs: Vec::new(),
+        });
+    };
+
+    let check_lds = |u: &super::uniform::Uniformity| -> (bool, Option<Vec<Meetings>>) {
+        let split = base_lds_dwords > 0 && !one_host_wave && group > 0;
+        if !split || own_barriers {
+            return (true, None);
+        }
+        let within = p.blocks.iter().enumerate().all(|(b, blk)| {
+            !reached[b] || blk.insts.iter().all(|inst| !lds_op(inst) || u.once_barrier(b))
+        });
+        if within {
+            return (true, None);
+        }
+        let once: Vec<bool> = (0..p.blocks.len()).map(|b| u.once_barrier(b)).collect();
+        let lane = half_lane(p, native);
+        match lds_meetings(p, st, &once, lane) {
+            Some(meet) => (true, Some(meet)),
+            None => (false, None),
+        }
+    };
+
+    let tgsm_fits_exch = own_barriers
+        || base_lds_dwords.saturating_add(exchange_tgsm_dwords(p, group, has_left, true))
+            <= MAX_LDS_DWORDS;
+    let tgsm_fits_split = own_barriers
+        || base_lds_dwords.saturating_add(exchange_tgsm_dwords(p, group, has_left, false))
+            <= MAX_LDS_DWORDS;
+
+    let build_plan_step = |u: &super::uniform::Uniformity,
+                           prev_plan: &ExchangePlan,
+                           latched_sites: &HashMap<SiteKey, SiteMode>,
+                           latched_split_lds: bool,
+                           latched_crosses_firstlane: bool|
+     -> Result<PlanStep, Stop> {
+        let cur_crosses_firstlane = has_raw_firstlane
+            && !(host_wave == 32 && one_host_wave)
+            && order.iter().any(|&b| {
+                p.blocks[b].insts.iter().any(|inst| {
+                    if !raw_firstlane(inst) {
+                        return false;
+                    }
+                    let Fields::Valu(v) = &inst.fields else {
+                        return false;
+                    };
+                    let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+                        return false;
+                    };
+                    inst.read(Reg::V(reg)).is_some_and(|val| {
+                        !pre_own_bits
+                            .as_ref()
+                            .is_some_and(|ob| ob.alike.contains(&val))
+                            && u.use_class(val, b) == Class::PerLane
+                    })
+                })
+            });
+        let mut crosses_firstlane = latched_crosses_firstlane || cur_crosses_firstlane;
+        let mut console_lanes = core_console_lanes || crosses_firstlane;
+        let mut crosses = core_crosses || crosses_firstlane;
+
+        let mut wave = console_wave;
+        let mut lds_dwords = base_lds_dwords;
+        let mut split_lds = latched_split_lds;
+        let mut exchange_slot = None;
+        let mut batch_slots = None;
+        let mut halves_slot = None;
+        let mut gone_slot = None;
+        let mut lds_meet: Option<Vec<Meetings>> = None;
+        let mut lds_blocked_crosses = false;
+        let mut lds_blocked_no_crosses = false;
+
+        if console_wave == 64
+            && host_wave == 32
+            && (console_lanes || one_wave && base_lds_dwords > 0)
+        {
+            if !crosses && (base_lds_dwords == 0 || one_host_wave) {
+                wave = 32;
+            } else {
+                if crosses && !own_barriers && !tgsm_fits_exch {
+                    if approx_local && crosses_firstlane && !core_crosses {
+                        crosses_firstlane = false;
+                    } else {
+                        return Err(unsupported(0, EXCHANGE_TGSM));
+                    }
+                } else if !crosses
+                    && base_lds_dwords > 0
+                    && !one_host_wave
+                    && !own_barriers
+                    && !tgsm_fits_split
+                {
+                    return Err(unsupported(0, EXCHANGE_TGSM));
+                }
+
+                console_lanes = core_console_lanes || crosses_firstlane;
+                crosses = core_crosses || crosses_firstlane;
+                if console_lanes || one_wave && base_lds_dwords > 0 {
+                    if !crosses && (base_lds_dwords == 0 || one_host_wave) {
+                        wave = 32;
+                    } else {
+                        let (lds_ok, pending_meet) = check_lds(u);
+                        if lds_ok || own_barriers {
+                            lds_meet = pending_meet;
+                            wave = 32;
+                            split_lds =
+                                split_lds || (base_lds_dwords > 0 && !one_host_wave && !own_barriers);
+                            if crosses {
+                                exchange_slot = Some(lds_dwords);
+                                if !own_barriers && !one_host_wave {
+                                    lds_dwords += 2 * group.div_ceil(64);
+                                }
+                                if super::by_hash::current_lowering().batch && !one_host_wave {
+                                    let most = p
+                                        .blocks
+                                        .iter()
+                                        .map(|blk| {
+                                            blk.insts
+                                                .iter()
+                                                .filter(|i| is_vector_readlane(i))
+                                                .count()
+                                        })
+                                        .max()
+                                        .unwrap_or(0) as u32;
+                                    if most > 1 {
+                                        if !local {
+                                            batch_slots = Some((lds_dwords, most));
+                                        }
+                                        lds_dwords += most * group.div_ceil(64);
+                                    }
+                                }
+                            }
+                        } else if approx_local
+                            && crosses_firstlane
+                            && !core_console_lanes
+                            && !(one_wave && base_lds_dwords > 0)
+                        {
+                            crosses_firstlane = false;
+                            console_lanes = false;
+                        } else if crosses {
+                            lds_blocked_crosses = true;
+                        } else {
+                            lds_blocked_no_crosses = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if wave == 32 && native.wave64 {
+            if one_host_wave {
+                // One 32-lane host wave holds the entire group (`1 <= group <= 32`, base 0):
+                // no LDS `wave_base` counter or prologue barrier is needed.
+            } else if lds_dwords >= MAX_LDS_DWORDS {
+                return Err(unsupported(0, EXCHANGE_TGSM));
+            } else {
+                halves_slot = Some(lds_dwords);
+                lds_dwords += 1;
+            }
+        }
+        let multi_half = !one_host_wave && group > 0;
+        if multi_half && crate::ir::gone_on() && has_left {
+            gone_slot = Some(lds_dwords);
+            lds_dwords += group.div_ceil(32);
+        }
+        let wave_size = if console_lanes || one_wave && lds_dwords > 0 {
+            Some(wave)
+        } else {
+            None
+        };
+
+        // P_{k+1} = P_k âˆª new_admissible(u_k)
+        let mut sites = latched_sites.clone();
+        if !local {
+            if !split_wave {
+                let m = SiteMode::OneHostWave;
+                for &b in &order {
+                    for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                        if raw_firstlane(inst) {
+                            let Fields::Valu(v) = &inst.fields else { continue };
+                            let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+                                continue;
+                            };
+                            if inst.read(Reg::V(reg)).is_some_and(|val| {
+                                !pre_own_bits
+                                    .as_ref()
+                                    .is_some_and(|ob| ob.alike.contains(&val))
+                            }) {
+                                sites.entry(SiteKey::ReadFirstLane(b, i)).or_insert(m);
+                            }
+                        } else if is_vector_readlane(inst)
+                            && let Fields::Valu(v) = &inst.fields
+                            && readlane_lane_uniform(u, prev_plan, st, inst, v, b, &def_block)
+                        {
+                            sites.entry(SiteKey::ReadLane(b, i)).or_insert(m);
+                        }
+                    }
+                    for sec in sections[b].values() {
+                        for (&w, shape) in &sec.shapes {
+                            let Some(&def_b) = def_block.get(&w) else { continue };
+                            match shape {
+                                super::wave::Shape::Active(super::wave::Op::AddH, ..) => {
+                                    if console_wave == 64
+                                        && group > 0
+                                        && group.is_multiple_of(64)
+                                        && u.once_wave(def_b)
+                                    {
+                                        sites.entry(SiteKey::HalfSum(w)).or_insert(m);
+                                    }
+                                }
+                                super::wave::Shape::Active(..)
+                                | super::wave::Shape::ActiveF64(..) => {
+                                    sites.entry(SiteKey::WaveReduction(w)).or_insert(m);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !one_host_wave
+                        && st.wide.contains(&b)
+                        && st.wave_any.get(b).copied().flatten().is_some()
+                        && matches!(
+                            st.exits[b],
+                            LaneExit::Branch { taken, not_taken, .. } if taken != not_taken
+                        )
+                    {
+                        sites.entry(SiteKey::WideBranch(b)).or_insert(m);
+                    }
+                    if u.once_barrier(b) && p.blocks[b].insts.iter().any(lds_op) {
+                        sites.entry(SiteKey::DsReadBlock(b)).or_insert(m);
+                    }
+                }
+                for &lo in &mask_reads {
+                    sites.entry(SiteKey::Ballot(lo)).or_insert(m);
+                }
+                for &w in &scc_phi_vals {
+                    if def_block.contains_key(&w) {
+                        sites.entry(SiteKey::SccWaveTest(w)).or_insert(m);
+                    }
+                }
+            } else if group > 0 {
+                let m = SiteMode::HalvesExchange;
+                let can_exchange = exchange_slot.is_some() || lds_blocked_crosses;
+                if can_exchange {
+                    for &b in &order {
+                        if u.once_barrier(b) {
+                            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                                if raw_firstlane(inst) {
+                                    let Fields::Valu(v) = &inst.fields else { continue };
+                                    let Some(&Operand::Vector { reg, .. }) = v.src.first() else {
+                                        continue;
+                                    };
+                                    let key = SiteKey::ReadFirstLane(b, i);
+                                    if sites.contains_key(&key)
+                                        || inst.read(Reg::V(reg)).is_some_and(|val| {
+                                            !pre_own_bits
+                                                .as_ref()
+                                                .is_some_and(|ob| ob.alike.contains(&val))
+                                                && u.use_class(val, b) == Class::PerLane
+                                        })
+                                    {
+                                        sites.entry(key).or_insert(m);
+                                    }
+                                } else if is_vector_readlane(inst)
+                                    && let Fields::Valu(v) = &inst.fields
+                                    && readlane_lane_uniform(
+                                        u, prev_plan, st, inst, v, b, &def_block,
+                                    )
+                                {
+                                    sites.entry(SiteKey::ReadLane(b, i)).or_insert(m);
+                                }
+                            }
+                            if st.wide.contains(&b)
+                                && st.wave_any.get(b).copied().flatten().is_some()
+                                && matches!(
+                                    st.exits[b],
+                                    LaneExit::Branch { taken, not_taken, .. } if taken != not_taken
+                                )
+                            {
+                                sites.entry(SiteKey::WideBranch(b)).or_insert(m);
+                            }
+                        }
+                        for sec in sections[b].values() {
+                            for (&w, shape) in &sec.shapes {
+                                let Some(&def_b) = def_block.get(&w) else { continue };
+                                if !u.once_barrier(def_b) {
+                                    continue;
+                                }
+                                match shape {
+                                    super::wave::Shape::Active(super::wave::Op::AddH, ..) => {
+                                        if console_wave == 64 && group.is_multiple_of(64) {
+                                            sites.entry(SiteKey::HalfSum(w)).or_insert(m);
+                                        }
+                                    }
+                                    super::wave::Shape::Active(..)
+                                    | super::wave::Shape::ActiveF64(..) => {
+                                        sites.entry(SiteKey::WaveReduction(w)).or_insert(m);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    // A widened loop (`st.wide` on a loop's own backedge/exit) cannot become
+                    // `once_wave` until its own `WideBranch` site is in the plan. On a single
+                    // console wave (`group <= console_wave`), compute the maximal self-consistent
+                    // subset `w_cand` of remaining valid `WideBranch` sites where every site in
+                    // `w_cand` satisfies `once_barrier` once `w_cand` is admitted.
+                    if group <= console_wave {
+                        let mut w_cand: Vec<usize> = order
+                            .iter()
+                            .copied()
+                            .filter(|&b| {
+                                !sites.contains_key(&SiteKey::WideBranch(b))
+                                    && st.wide.contains(&b)
+                                    && st.wave_any.get(b).copied().flatten().is_some()
+                                    && matches!(
+                                        st.exits[b],
+                                        LaneExit::Branch { taken, not_taken, .. } if taken != not_taken
+                                    )
+                            })
+                            .collect();
+                        while !w_cand.is_empty() {
+                            let mut trial_sites = sites.clone();
+                            for &b in &w_cand {
+                                trial_sites.insert(SiteKey::WideBranch(b), m);
+                            }
+                            let mut trial_plan = prev_plan.clone();
+                            trial_plan.sites = trial_sites;
+                            let Some(u_trial) = analyze_uniformity(
+                                p,
+                                st,
+                                io,
+                                native,
+                                res,
+                                pre_own_bits.as_ref(),
+                                local,
+                                &trial_plan,
+                            ) else {
+                                w_cand.clear();
+                                break;
+                            };
+                            let next_cand: Vec<usize> = w_cand
+                                .iter()
+                                .copied()
+                                .filter(|&b| u_trial.once_barrier(b))
+                                .collect();
+                            if next_cand.len() == w_cand.len() {
+                                for b in next_cand {
+                                    sites.insert(SiteKey::WideBranch(b), m);
+                                }
+                                break;
+                            }
+                            w_cand = next_cand;
+                        }
+                    }
+                    for &lo in &mask_reads {
+                        let def_b = def_block.get(&lo).copied().unwrap_or(0);
+                        if u.once_barrier(def_b) {
+                            sites.entry(SiteKey::Ballot(lo)).or_insert(m);
+                        }
+                    }
+                    for &w in &scc_phi_vals {
+                        if let Some(&def_b) = def_block.get(&w)
+                            && u.once_barrier(def_b)
+                        {
+                            sites.entry(SiteKey::SccWaveTest(w)).or_insert(m);
+                        }
+                    }
+                }
+                if split_lds {
+                    for &b in &order {
+                        if u.once_barrier(b)
+                            && (p.blocks[b].insts.iter().any(lds_op)
+                                || lds_meet.as_ref().is_some_and(|mt| mt[b].start || mt[b].exit))
+                        {
+                            sites.entry(SiteKey::DsReadBlock(b)).or_insert(m);
+                        }
+                    }
+                }
+            }
+        }
+
+        let next_plan = ExchangePlan {
+            console_wave,
+            host_wave,
+            group,
+            local,
+            wave_size,
+            console_lanes,
+            split_lds,
+            exchange_slot,
+            halves_slot,
+            batch_slots,
+            gone_slot,
+            lds_dwords,
+            sites,
+        };
+        Ok(PlanStep {
+            plan: next_plan,
+            lds_meet,
+            crosses_firstlane,
+            lds_blocked_crosses,
+            lds_blocked_no_crosses,
+        })
+    };
+
+    // Keep phase-1 analysis available for error fallback in `branches_around_of`.
+    let mut phase1_u: Option<super::uniform::Uniformity> = None;
+    let mut u = u0;
+    let mut latched_sites: HashMap<SiteKey, SiteMode> = HashMap::new();
+    let mut latched_split_lds = false;
+    let mut latched_crosses_firstlane = false;
+
+    for _iter in 0..MAX_PLAN_ITERS {
+        let step = match build_plan_step(
+            &u,
+            &plan,
+            &latched_sites,
+            latched_split_lds,
+            latched_crosses_firstlane,
+        ) {
+            Ok(step) => step,
+            Err(stop) => {
+                let fallback = phase1_u.or(Some(u));
+                return Err(Box::new(PlanError {
+                    stop,
+                    phase1_u: fallback,
+                    lds_needs: Vec::new(),
+                }));
+            }
+        };
+
+        let sites_same = step.plan.sites == latched_sites;
+        let split_same = step.plan.split_lds == latched_split_lds;
+
+        if sites_same && split_same {
+            let mut final_plan = step.plan;
+            if step.lds_blocked_crosses {
+                let lds_needs: Vec<usize> = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|&(b, blk)| {
+                        reached[b] && !u.once_barrier(b) && blk.insts.iter().any(lds_op)
+                    })
+                    .map(|(b, _)| b)
+                    .collect();
+                let why = if step.crosses_firstlane {
+                    "a first-lane read with LDS where not every lane runs"
+                } else {
+                    "group memory where not every lane runs"
+                };
+                let fallback = phase1_u.or(Some(u));
+                return Err(Box::new(PlanError {
+                    stop: unsupported(0, why),
+                    phase1_u: fallback,
+                    lds_needs,
+                }));
+            }
+            let lds_needs = if step.lds_blocked_no_crosses {
+                final_plan.sites.clear();
+                p.blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|&(b, blk)| {
+                        reached[b] && !u.once_barrier(b) && blk.insts.iter().any(lds_op)
+                    })
+                    .map(|(b, _)| b)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if let Err(why) = final_plan.verify_against(&u) {
+                let fallback = phase1_u.or(Some(u));
+                return Err(Box::new(PlanError {
+                    stop: unsupported(0, why),
+                    phase1_u: fallback,
+                    lds_needs: Vec::new(),
+                }));
+            }
+            let lds_left = if final_plan.split_lds {
+                let once: Vec<bool> = (0..p.blocks.len()).map(|b| u.once_barrier(b)).collect();
+                lds_left_out(p, st, &once, step.lds_meet.as_deref())
+            } else {
+                LdsLeft::default()
+            };
+            return Ok(ResolvedPlan {
+                plan: final_plan,
+                uniformity: Some(u),
+                lds_meet: step.lds_meet,
+                lds_left,
+                pre_own_bits,
+                lds_needs,
+            });
+        }
+
+        // Strict inflation: advance P_k -> P_{k+1} and re-analyse.
+        latched_sites = step.plan.sites.clone();
+        latched_split_lds = step.plan.split_lds;
+        latched_crosses_firstlane = step.crosses_firstlane;
+        plan = step.plan;
+        if phase1_u.is_none() {
+            phase1_u = Some(u);
+        }
+        let Some(u_next) =
+            analyze_uniformity(p, st, io, native, res, pre_own_bits.as_ref(), local, &plan)
+        else {
+            return Err(Box::new(PlanError {
+                stop: unsupported(0, "uniformity analysis failed during exchange planning"),
+                phase1_u,
+                lds_needs: Vec::new(),
+            }));
+        };
+        if let Err(why) = plan.verify_against(&u_next) {
+            return Err(Box::new(PlanError {
+                stop: unsupported(0, why),
+                phase1_u,
+                lds_needs: Vec::new(),
+            }));
+        }
+        u = u_next;
+    }
+
+    Err(Box::new(PlanError {
+        stop: unsupported(0, "exchange plan did not converge"),
+        phase1_u: phase1_u.or(Some(u)),
+        lds_needs: Vec::new(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_exchange_plan(
+    p: &Program,
+    st: &Structured,
+    io: &Io,
+    native: &NativeProgram,
+    res: &crate::resource::Resources,
+    has_left: bool,
+    local: bool,
+    approx_local: bool,
+) -> Result<ResolvedPlan, Stop> {
+    match resolve_exchange_plan_inner(p, st, io, native, res, has_left, local, approx_local) {
+        Ok(resolved) => {
+            for &b in &resolved.lds_needs {
+                need(b);
+            }
+            Ok(resolved)
+        }
+        Err(err) => {
+            for b in err.lds_needs {
+                need(b);
+            }
+            Err(err.stop)
+        }
+    }
 }
 
 /// Per-lane branches (by block) whose regions or divergent loops hold a block of `needs`
@@ -1071,35 +2036,14 @@ pub(super) fn branches_around_of(
     res: &crate::resource::Resources,
     needs: &[usize],
 ) -> Option<Vec<usize>> {
-    let (group, lds_dwords) = match native.io {
-        StageIo::Cs(cs) => {
-            let mut lds = cs.lds_bytes() / 4;
-            if let Some(own) = super::by_hash::current_lowering().own_barriers {
-                lds = lds.min(own);
-            }
-            (cs.threads.iter().product::<u32>(), lds)
-        }
-        StageIo::Ms(ref ms) => (ms.threads, ms.lds_bytes.div_ceil(4)),
-        _ => return None,
-    };
-    let own_barriers = super::by_hash::current_lowering().own_barriers.is_some() && LOCAL_WAVES.get();
     let has_left = !crate::ir::left(p).is_empty();
-    let tgsm_fits = own_barriers
-        || lds_dwords.saturating_add(exchange_tgsm_dwords(p, group, has_left, true))
-            <= MAX_LDS_DWORDS;
-    let exchange_storage =
-        native.wave64 && host_uses_wave32() && !LOCAL_WAVES.get() && tgsm_fits;
-    let own_bits = (exchange_storage && group > 32).then(|| super::own_bits::find(p, st));
-    let u = analyze_uniformity(
-        p,
-        st,
-        io,
-        native,
-        res,
-        own_bits.as_ref(),
-        LOCAL_WAVES.get(),
-        exchange_storage,
-    )?;
+    let local = LOCAL_WAVES.get();
+    let approx_local = local && LOCAL_ANY.get();
+    let u = match resolve_exchange_plan_inner(p, st, io, native, res, has_left, local, approx_local)
+    {
+        Ok(resolved) => resolved.uniformity?,
+        Err(err) => err.phase1_u?,
+    };
     u.branches_around(st, needs)
 }
 
@@ -2064,7 +3008,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -2278,31 +3222,6 @@ pub fn host_uses_wave32() -> bool {
         return lanes == 32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
-}
-
-pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
-    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let ops: Vec<&Operand> = match &i.fields {
-        // A mask operation (its result a mask) is no data use.
-        Fields::Sop { .. }
-            if i.writes
-                .iter()
-                .any(|&(r, w)| matches!(r, Reg::S(_)) && is_mask(w)) =>
-        {
-            return false;
-        }
-        Fields::Sop { src, .. } => src.iter().collect(),
-        Fields::Valu(v)
-            if !matches!(i.name(), "v_cndmask_b32") && !i.name().contains("_co_ci_") =>
-        {
-            v.src.iter().collect()
-        }
-        _ => return false,
-    };
-    ops.into_iter().any(|op| match *op {
-        Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
-        _ => false,
-    })
 }
 
 /// The parameters packing 16-bit rows two per dword and where each lays
@@ -2541,395 +3460,42 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
-        let mut console_lanes = false;
-        // LDS accesses get a group barrier each (a console wave split in two host waves)
-        let mut split_lds = false;
-        // with `split_lds`, LDS accesses in lane branches: where the host waves meet around those
-        // branches (`lds_meetings`)
-        let mut lds_meet: Option<Vec<Meetings>> = None;
-        // with `split_lds`, the meetings left out (`lds_left_out`)
-        let mut lds_left = LdsLeft::default();
-        // a console wave64 program in two host waves of 32 (`exchange`)
-        let mut exchange: Option<u32> = None;
-        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
-        // shared 3-level uniformity and convergence analysis
-        let mut uniformity: Option<super::uniform::Uniformity> = None;
-        let mut pre_own_bits: Option<super::own_bits::OwnBits> = None;
-        let mut batch_slots: Option<(u32, u32)> = None;
-        let mut gone_slot: Option<u32> = None;
         let has_left = !crate::ir::left(p).is_empty();
+        let local_waves = LOCAL_WAVES.get();
+        let approx_local = local_waves && LOCAL_ANY.get();
+        let ResolvedPlan {
+            plan,
+            uniformity,
+            lds_meet,
+            lds_left,
+            pre_own_bits,
+            ..
+        } = resolve_exchange_plan(
+            p,
+            x.st,
+            x.io,
+            x.native,
+            x.res,
+            has_left,
+            local_waves,
+            approx_local,
+        )?;
+        let console_lanes = plan.console_lanes;
+        let split_lds = plan.split_lds;
+        let exchange = plan.exchange_slot;
+        let halves = plan.halves_slot;
+        let batch_slots = plan.batch_slots;
+        let gone_slot = plan.gone_slot;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
-            // by hash: the LDS the program's own arrays take, short of what the console allocates
-            let own_barriers_cap = super::by_hash::current_lowering().own_barriers;
-            if let Some(own) = own_barriers_cap {
-                s.lds_dwords = s.lds_dwords.min(own);
-            }
-            // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
-            let own_barriers = own_barriers_cap.is_some() && LOCAL_WAVES.get();
-            let mut wave = if x.native.wave64 { 64 } else { 32 };
-            let group = cs.threads.iter().product::<u32>();
-            let one_wave = group <= wave;
-            let approx_local = LOCAL_WAVES.get() && LOCAL_ANY.get();
-            let lds_op = |i: &Inst| {
-                matches!(i.fields, Fields::Ds { .. })
-                    && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
-            };
-            let has_scc_some_phi = p.blocks.iter().any(|b| {
-                b.phis.iter().any(|phi| {
-                    phi.reg == Reg::Scc && phi.args.iter().any(|a| x.st.scc_some.contains_key(a))
-                })
-            });
-            // Core cross-lane operations (excluding `v_readfirstlane_b32`).
-            let core_console_lanes = insts().any(|i| {
-                let n = i.name();
-                implicit_derivatives(n)
-                    || n.starts_with("ds_swizzle")
-                    || n.contains("permute")
-                    || n.starts_with("v_mbcnt")
-                    || is_vector_readlane(i)
-                    || n == "v_writelane_b32"
-                    || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
-                    || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
-                || has_scc_some_phi
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
-            let core_crosses = insts().any(|i| {
-                let n = i.name();
-                n.starts_with("v_mbcnt")
-                    || is_vector_readlane(i)
-                    || n == "v_writelane_b32"
-                    || n.starts_with("ds_permute")
-                    || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
-                || has_scc_some_phi
-                || !x.st.wide.is_empty();
-            let raw_firstlane = |i: &Inst| {
-                i.name() == "v_readfirstlane_b32"
-                    && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
-                    && matches!(
-                        &i.fields,
-                        Fields::Valu(v)
-                            if super::uniform::ExchangeSrc::of(v.src.first())
-                                == super::uniform::ExchangeSrc::Vector
-                    )
-            };
-            let has_raw_firstlane = wave == 64 && insts().any(raw_firstlane);
-            let may_cross = core_crosses || has_raw_firstlane;
-            let want_wave32_exchange = wave == 64 && host_uses_wave32() && !LOCAL_WAVES.get();
-            // Decide TGSM budget BEFORE running `Uniformity::analyze`, and pass the result as
-            // `Context::exchange_storage` so analysis and lowering share one exchange model.
-            let tgsm_fits = own_barriers
-                || s.lds_dwords
-                    .saturating_add(exchange_tgsm_dwords(p, group, has_left, may_cross))
-                    <= MAX_LDS_DWORDS;
-            let tgsm_fits_split = own_barriers
-                || s.lds_dwords
-                    .saturating_add(exchange_tgsm_dwords(p, group, has_left, false))
-                    <= MAX_LDS_DWORDS;
-            if want_wave32_exchange && group > 32 {
-                pre_own_bits = Some(super::own_bits::find(p, x.st));
-            }
-            let mut exchange_storage = want_wave32_exchange && tgsm_fits;
-            if wave == 64 || has_left {
-                uniformity = analyze_uniformity(
-                    p,
-                    x.st,
-                    x.io,
-                    x.native,
-                    x.res,
-                    pre_own_bits.as_ref(),
-                    LOCAL_WAVES.get(),
-                    exchange_storage,
-                );
-            }
-            let check_lds = |u: &super::uniform::Uniformity| -> (bool, Option<Vec<Meetings>>) {
-                let split = s.lds_dwords > 0 && !u.one_host_wave() && group > 0;
-                if !split || own_barriers {
-                    return (true, None);
-                }
-                let within = p.blocks.iter().enumerate().all(|(b, blk)| {
-                    blk.insts.iter().all(|inst| !lds_op(inst) || u.once_barrier(b))
-                });
-                if within {
-                    return (true, None);
-                }
-                let once: Vec<bool> = (0..p.blocks.len()).map(|b| u.once_barrier(b)).collect();
-                let lane = half_lane(p, x.native);
-                match lds_meetings(p, x.st, &once, lane) {
-                    Some(meet) => (true, Some(meet)),
-                    None => (false, None),
-                }
-            };
-            let (mut lds_ok, mut pending_meet) = uniformity
-                .as_ref()
-                .map_or((true, None), check_lds);
-            // If `!lds_ok` prevents wave32 LDS barrier placement, lowering cannot provide exchange
-            // storage: re-run analysis with `exchange_storage = false` so `Uniformity` never
-            // assumes an exchange or barrier-synced `ds_read` lowering cannot build.
-            if exchange_storage && !lds_ok {
-                exchange_storage = false;
-                pending_meet = None;
-                uniformity = analyze_uniformity(
-                    p,
-                    x.st,
-                    x.io,
-                    x.native,
-                    x.res,
-                    pre_own_bits.as_ref(),
-                    LOCAL_WAVES.get(),
-                    false,
-                );
-            }
-            let per_lane_firstlane = |u: &super::uniform::Uniformity| -> bool {
-                !u.one_host_wave()
-                    && p.blocks.iter().enumerate().any(|(b, blk)| {
-                        blk.insts.iter().any(|i| {
-                            if !raw_firstlane(i) {
-                                return false;
-                            }
-                            let Fields::Valu(v) = &i.fields else { unreachable!() };
-                            let Some(&Operand::Vector { reg, .. }) = v.src.first() else { unreachable!() };
-                            i.read(Reg::V(reg)).is_some_and(|val| {
-                                !pre_own_bits.as_ref().is_some_and(|ob| ob.alike.contains(&val))
-                                    && u.use_class(val, b) == super::uniform::Class::PerLane
-                            })
-                        })
-                    })
-            };
-            let mut crosses_firstlane = if has_raw_firstlane {
-                match &uniformity {
-                    Some(u) => per_lane_firstlane(u),
-                    None => group > 32 && !approx_local,
-                }
-            } else {
-                false
-            };
-            // Code reading other lanes needs the console's wave size and
-            // lane order; so do lane masks read as numbers, and LDS shared
-            // within one wave, where the console compiler leaves out barriers.
-            console_lanes = core_console_lanes || crosses_firstlane;
-            // In a multi-wave (`!one_wave`) LDS shader with no `console_lanes`, lowering does not
-            // enter the wave32 split/exchange path (so `split_lds` stays false). Check whether
-            // `v_readfirstlane` uniformity depended on `exchange_storage` (e.g. a barrier-synced
-            // `ds_read`): if so, enable `ds_read_sync` so `split_lds` runs; otherwise keep the
-            // `exchange_storage = false` analysis to match `split_lds = false`.
-            let mut ds_read_sync = false;
-            if exchange_storage
-                && s.lds_dwords > 0
-                && !one_wave
-                && !console_lanes
-                && (has_raw_firstlane || has_left)
-                && let Some(u_no_exch) = analyze_uniformity(
-                    p,
-                    x.st,
-                    x.io,
-                    x.native,
-                    x.res,
-                    pre_own_bits.as_ref(),
-                    LOCAL_WAVES.get(),
-                    false,
-                )
-            {
-                if has_raw_firstlane && per_lane_firstlane(&u_no_exch) {
-                    ds_read_sync = true;
-                    console_lanes = true;
-                } else {
-                    exchange_storage = false;
-                    uniformity = Some(u_no_exch);
-                }
-            }
-            // A host whose waves are at most 32 lanes refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
-            // exactly in waves of 32: the thread relabelling makes each host wave one half of a
-            // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
-            // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, per-lane `v_readfirstlane`, `ds_permute`, masks as
-            // numbers or lane-constant masks), nor when LDS may be shared within the console wave
-            // without barriers (a group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
-                let mut crosses = core_crosses || crosses_firstlane;
-                if let Some(u) = &uniformity {
-                    let one_host = u.one_host_wave();
-                    if !crosses && (s.lds_dwords == 0 || one_host) {
-                        wave = 32;
-                    } else {
-                        // 32-lane host TGSM budget check: never overflow DXIL's 32 KiB limit (8192
-                        // dwords). When an exchange or `split_lds` counter cannot fit, refuse this
-                        // form so `emit_forms` falls through cleanly.
-                        if crosses && !own_barriers && !tgsm_fits {
-                            if approx_local && crosses_firstlane && !core_crosses {
-                                crosses_firstlane = false;
-                            } else {
-                                return Err(unsupported(0, EXCHANGE_TGSM));
-                            }
-                        } else if !crosses
-                            && s.lds_dwords > 0
-                            && !one_host
-                            && !own_barriers
-                            && !tgsm_fits_split
-                        {
-                            return Err(unsupported(0, EXCHANGE_TGSM));
-                        }
-                        // If `crosses` ended up false (only `split_lds` needed, no exchange slots)
-                        // and `exchange_storage` was disabled only because `exch_dw` didn't fit,
-                        // re-analyze with `exchange_storage = true` so `u.exchange_at(_, DsRead)`
-                        // matches `split_lds`.
-                        if !crosses
-                            && s.lds_dwords > 0
-                            && !one_host
-                            && !own_barriers
-                            && !exchange_storage
-                            && tgsm_fits_split
-                            && want_wave32_exchange
-                            && let Some(u_split) = analyze_uniformity(
-                                p,
-                                x.st,
-                                x.io,
-                                x.native,
-                                x.res,
-                                pre_own_bits.as_ref(),
-                                LOCAL_WAVES.get(),
-                                true,
-                            )
-                        {
-                            let (ok2, meet2) = check_lds(&u_split);
-                            if ok2 {
-                                lds_ok = true;
-                                pending_meet = meet2;
-                                uniformity = Some(u_split);
-                            }
-                        }
-                        let u = uniformity.as_ref().expect("uniformity present");
-                        // When `crosses_firstlane` needs an exchange that `!lds_ok` prevents,
-                        // record the non-once LDS blocks and refuse this form so `emit_forms`
-                        // tries exact stripped/widened rungs.
-                        if crosses_firstlane && !(lds_ok || own_barriers) {
-                            if approx_local && !core_console_lanes && !(one_wave && s.lds_dwords > 0)
-                            {
-                                crosses_firstlane = false;
-                            } else {
-                                for (b, blk) in p.blocks.iter().enumerate() {
-                                    if !u.once_barrier(b) && blk.insts.iter().any(lds_op) {
-                                        need(b);
-                                    }
-                                }
-                                return Err(unsupported(
-                                    0,
-                                    "a first-lane read with LDS where not every lane runs",
-                                ));
-                            }
-                        }
-                        console_lanes = core_console_lanes || crosses_firstlane || ds_read_sync;
-                        crosses = core_crosses || crosses_firstlane;
-                        if console_lanes || one_wave && s.lds_dwords > 0 {
-                            if !crosses && (s.lds_dwords == 0 || u.one_host_wave()) {
-                                wave = 32;
-                            } else {
-                                if let Some(meet) = pending_meet {
-                                    lds_meet = Some(meet);
-                                }
-                                if !lds_ok && !own_barriers {
-                                    // (the blocks whose LDS accesses not every lane runs once:
-                                    // with the branches around them taken wave-wide they get
-                                    // their barriers)
-                                    for (b, blk) in p.blocks.iter().enumerate() {
-                                        if !u.once_barrier(b) && blk.insts.iter().any(lds_op) {
-                                            need(b);
-                                        }
-                                    }
-                                }
-                                if lds_ok || own_barriers {
-                                    wave = 32;
-                                    split_lds =
-                                        s.lds_dwords > 0 && !u.one_host_wave() && !own_barriers;
-                                    if split_lds {
-                                        let once: Vec<bool> = (0..p.blocks.len())
-                                            .map(|b| u.once_barrier(b))
-                                            .collect();
-                                        lds_left =
-                                            lds_left_out(p, x.st, &once, lds_meet.as_deref());
-                                    }
-                                    if crosses {
-                                        // lanes 32..63 are the other host wave: masks, lane reads
-                                        // and lane numbers go through two exchange dwords past the
-                                        // program's LDS (none for host waves on their own or a
-                                        // one-host-wave group, which exchange nothing)
-                                        exchange = Some(s.lds_dwords);
-                                        if !own_barriers && !u.one_host_wave() {
-                                            s.lds_dwords += 2 * group.div_ceil(64);
-                                        }
-                                        // by hash: a dword for each lane read of the block that
-                                        // has the most, per console wave
-                                        if super::by_hash::current_lowering().batch
-                                            && !u.one_host_wave()
-                                        {
-                                            let most = p
-                                                .blocks
-                                                .iter()
-                                                .map(|blk| {
-                                                    blk.insts
-                                                        .iter()
-                                                        .filter(|i| is_vector_readlane(i))
-                                                        .count()
-                                                })
-                                                .max()
-                                                .unwrap_or(0)
-                                                as u32;
-                                            if most > 1 {
-                                                batch_slots = Some((s.lds_dwords, most));
-                                                s.lds_dwords += most * group.div_ceil(64);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if !crosses && (s.lds_dwords == 0 || group <= 32) {
-                    wave = 32;
-                } else if crosses_firstlane {
-                    return Err(unsupported(0, "a first-lane read where uniformity cannot be proven"));
-                }
-            }
-            if wave == 32 && x.native.wave64 {
-                if uniformity.as_ref().is_some_and(|u| u.one_host_wave()) {
-                    // One 32-lane host wave holds the entire group (`1 <= group <= 32`, base 0):
-                    // no LDS `wave_base` counter or prologue barrier is needed.
-                } else if s.lds_dwords >= MAX_LDS_DWORDS {
-                    return Err(unsupported(0, EXCHANGE_TGSM));
-                } else {
-                    // console threads go to host waves in the order the waves take them (`wave_base`)
-                    halves = Some(s.lds_dwords);
-                    s.lds_dwords += 1;
-                }
-            }
-            // a stripped form: one dword per host wave of a group, for the waves to say
-            // together whether a lane is left at a branch the form left out (`gone`)
-            let multi_half = match &uniformity {
-                Some(u) => !u.one_host_wave() && group > 0,
-                None => group > 32,
-            };
-            if multi_half && crate::ir::gone_on() && has_left {
-                gone_slot = Some(s.lds_dwords);
-                s.lds_dwords += group.div_ceil(32);
-            }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
-            }
+            s.lds_dwords = plan.lds_dwords;
+            s.wave_size = plan.wave_size;
         }
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
-            if has_left {
-                uniformity = analyze_uniformity(p, x.st, x.io, x.native, x.res, None, false, false);
-            }
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4);
+            s.lds_dwords = plan.lds_dwords;
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -2970,15 +3536,15 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let multi_half = !uniformity.as_ref().is_some_and(|u| u.one_host_wave());
+        let multi_half = !plan.one_host_wave();
         let own_bits: super::own_bits::OwnBits = match (exchange, pre_own_bits) {
-            (Some(_), Some(ob)) if multi_half && !LOCAL_WAVES.get() => ob,
-            (Some(_), None) if multi_half && !LOCAL_WAVES.get() => super::own_bits::find(p, x.st),
+            (Some(_), Some(ob)) if multi_half && !local_waves => ob,
+            (Some(_), None) if multi_half && !local_waves => super::own_bits::find(p, x.st),
             _ => Default::default(),
         };
         let made_of = match (exchange, &uniformity) {
             (Some(_), Some(u))
-                if !u.one_host_wave() && CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() =>
+                if !plan.one_host_wave() && CONSOLE_BRANCHES.get() && !local_waves =>
             {
                 scalar_made(p, x.st, u)
             }
@@ -2987,8 +3553,8 @@ impl<'a> Lower<'a> {
         // a console wave in two host waves that exchange: the first-lane reads that need no
         // exchange ([`with_made`])
         let scalars = match (exchange, &uniformity) {
-            (Some(_), Some(u)) if !u.one_host_wave() && !LOCAL_WAVES.get() && MADE.get() => {
-                super::made::find(p, x.st, u)
+            (Some(_), Some(u)) if !plan.one_host_wave() && !local_waves && MADE.get() => {
+                super::made::find(p, x.st, u, &plan)
             }
             _ => Default::default(),
         };
@@ -3059,11 +3625,14 @@ impl<'a> Lower<'a> {
             lds_left,
             lds_counts: [0; 2],
             cmp_mip0_shortcuts: CmpMip0Shortcuts::default(),
-            local: exchange.is_some() && LOCAL_WAVES.get(),
+            local: exchange.is_some() && local_waves,
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniformity,
-            batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
+            plan,
+            #[cfg(test)]
+            emitted_sites: Vec::new(),
+            batch_slots,
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
@@ -3351,6 +3920,22 @@ impl<'a> Lower<'a> {
         }
     }
 
+    #[cfg(test)]
+    fn record_emitted_site(&mut self, key: super::uniform::SiteKey) {
+        assert_eq!(
+            self.plan.mode(key),
+            super::uniform::SiteMode::HalvesExchange,
+            "lowering emitted exchange/split_lds barrier for {key:?}, but plan mode is {:?} (local={}, split_lds={})",
+            self.plan.mode(key),
+            self.local,
+            self.plan.split_lds,
+        );
+        self.emitted_sites.push(key);
+    }
+
+    #[cfg(not(test))]
+    fn record_emitted_site(&mut self, _key: super::uniform::SiteKey) {}
+
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
     fn section_inst(&mut self, b: usize, i: usize, start: usize) {
@@ -3360,7 +3945,7 @@ impl<'a> Lower<'a> {
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(w, sh, own)) {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -3379,14 +3964,14 @@ impl<'a> Lower<'a> {
     /// `own`: a wave OR that only steers a loop over each lane's own bits
     /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
     /// this host wave's.
-    fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
+    fn shape(&mut self, out: Value, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
             Shape::K(k) => return Ok(self.s.m.i32(k)),
             Shape::Value(v) => return self.i32_of(v),
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
             Shape::ActiveF64(lo, hi, mask, high) => {
-                return self.active_f64_sum(lo, hi, mask, high);
+                return self.active_f64_sum(out, lo, hi, mask, high);
             }
             Shape::Masked(src, mask, ident) => {
                 let c = self.cur;
@@ -3434,7 +4019,7 @@ impl<'a> Lower<'a> {
         if op == Op::AddH {
             return match prefix {
                 Some(_) => Err("a wave prefix of an operation other than a sum"),
-                None => self.half_sum(x),
+                None => self.half_sum(out, x),
             };
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
@@ -3491,93 +4076,96 @@ impl<'a> Lower<'a> {
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
         let r = if self.exchange.is_some() {
-            match self
-                .uniformity
-                .as_ref()
-                .map(|u| u.exchange_mode(self.cur_ir, super::uniform::ExchangeKind::WaveReduction))
-            {
-                Some(super::uniform::ExchangeMode::OneHostWave) => {
-                    // a group of 32 threads or fewer, which one host wave holds whole
-                    // (combining with the 0 a missing half "gives" broke AND, MIN and signed MAX)
+            let bits = |l: &mut Self, v: V| if float { l.as_int(v) } else { v };
+            let back = |l: &mut Self, v: V| if float { l.as_float(v) } else { v };
+            if prefix.is_some() {
+                if self.plan.one_host_wave() || self.local {
                     r
+                } else if self.plan.split_wave()
+                    && self.uniformity.as_ref().is_some_and(|u| u.once_barrier(self.cur_ir))
+                {
+                    // the upper half adds the lower half's total to its prefix
+                    let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
+                    let total = self.s.op(
+                        c,
+                        &format!("waveActiveOp.{sfx}"),
+                        Attr::NoUnwind,
+                        ty,
+                        119,
+                        &[arg, k0, ku],
+                    );
+                    let tb = bits(self, total);
+                    let c = self.cur;
+                    let (lo, _) = self.exchange_halves(c, tb);
+                    let lo = back(self, lo);
+                    let cl = self.console_lane();
+                    let k32 = self.s.m.i32(32);
+                    let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
+                    let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
+                    let add = self.s.m.select(c, upper, lo, zero);
+                    self.s.m.bin(c, Bin::Add, r, add)
+                } else {
+                    need(self.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
                 }
-                Some(super::uniform::ExchangeMode::HalvesExchange) => {
-                    let bits = |l: &mut Self, v: V| if float { l.as_int(v) } else { v };
-                    let back = |l: &mut Self, v: V| if float { l.as_float(v) } else { v };
-                    match prefix {
-                        Some(_) => {
-                            // the upper half adds the lower half's total to its prefix
-                            let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
-                            let total = self.s.op(
-                                c,
-                                &format!("waveActiveOp.{sfx}"),
-                                Attr::NoUnwind,
-                                ty,
-                                119,
-                                &[arg, k0, ku],
-                            );
-                            let tb = bits(self, total);
-                            let c = self.cur;
-                            let (lo, _) = self.exchange_halves(c, tb);
-                            let lo = back(self, lo);
-                            let cl = self.console_lane();
-                            let k32 = self.s.m.i32(32);
-                            let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
-                            let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
-                            let add = self.s.m.select(c, upper, lo, zero);
-                            self.s.m.bin(c, Bin::Add, r, add)
-                        }
-                        None => {
-                            let rb = bits(self, r);
-                            let c = self.cur;
-                            let (lo, hi) = self.exchange_halves(c, rb);
-                            let (lo, hi) = (back(self, lo), back(self, hi));
-                            match op {
-                                Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
-                                Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
-                                Op::And => self.s.m.bin(c, Bin::And, lo, hi),
-                                Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
-                                _ => {
-                                    // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
-                                    let code = match op {
-                                        Op::MaxF => 35,
-                                        Op::MinF => 36,
-                                        Op::MinU => 40,
-                                        Op::MaxU => 39,
-                                        Op::MinI => 38,
-                                        _ => 37,
-                                    };
-                                    self.s.op(
-                                        c,
-                                        &format!("binary.{sfx}"),
-                                        Attr::ReadNone,
-                                        ty,
-                                        code,
-                                        &[lo, hi],
-                                    )
-                                }
+            } else {
+                let key = super::uniform::SiteKey::WaveReduction(out);
+                match self.plan.mode(key) {
+                    super::uniform::SiteMode::OneHostWave => {
+                        // a group of 32 threads or fewer, which one host wave holds whole
+                        // (combining with the 0 a missing half "gives" broke AND, MIN and signed MAX)
+                        r
+                    }
+                    super::uniform::SiteMode::HalvesExchange => {
+                        self.record_emitted_site(key);
+                        let rb = bits(self, r);
+                        let c = self.cur;
+                        let (lo, hi) = self.exchange_halves(c, rb);
+                        let (lo, hi) = (back(self, lo), back(self, hi));
+                        match op {
+                            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+                            Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
+                            Op::And => self.s.m.bin(c, Bin::And, lo, hi),
+                            Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
+                            _ => {
+                                // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                                let code = match op {
+                                    Op::MaxF => 35,
+                                    Op::MinF => 36,
+                                    Op::MinU => 40,
+                                    Op::MaxU => 39,
+                                    Op::MinI => 38,
+                                    _ => 37,
+                                };
+                                self.s.op(
+                                    c,
+                                    &format!("binary.{sfx}"),
+                                    Attr::ReadNone,
+                                    ty,
+                                    code,
+                                    &[lo, hi],
+                                )
                             }
                         }
                     }
-                }
-                Some(super::uniform::ExchangeMode::None) | None => {
-                    if self.local {
-                        // this host wave's own result (and prefix): each wave on its own
-                        r
-                    } else if own
-                        && prefix.is_none()
-                        && op == Op::Or
-                        && !self
-                            .uniformity
-                            .as_ref()
-                            .is_some_and(|u| u.once_barrier(self.cur_ir))
-                    {
-                        // each thread walks the bits of this value and works only at its own,
-                        // which the host wave's OR holds: the same run as with the console wave's OR
-                        r
-                    } else {
-                        need(self.cur_ir);
-                        return Err("a wave reduction where not every lane runs");
+                    super::uniform::SiteMode::None => {
+                        if self.local {
+                            // this host wave's own result (and prefix): each wave on its own
+                            r
+                        } else if own
+                            && op == Op::Or
+                            && !self
+                                .uniformity
+                                .as_ref()
+                                .is_some_and(|u| u.once_barrier(self.cur_ir))
+                        {
+                            // each thread walks the bits of this value and works only at its own,
+                            // which the host wave's OR holds: the same run as with the console wave's OR
+                            r
+                        } else {
+                            need(self.cur_ir);
+                            return Err("a wave reduction where not every lane runs");
+                        }
                     }
                 }
             }
@@ -3591,6 +4179,7 @@ impl<'a> Lower<'a> {
     /// returning the low (`!high`) or high (`high`) 32-bit word.
     fn active_f64_sum(
         &mut self,
+        out: Value,
         lo: Value,
         hi: Value,
         mask: Value,
@@ -3632,13 +4221,11 @@ impl<'a> Lower<'a> {
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
         if self.exchange.is_some() {
-            match self
-                .uniformity
-                .as_ref()
-                .map(|u| u.exchange_mode(self.cur_ir, super::uniform::ExchangeKind::WaveReduction))
-            {
-                Some(super::uniform::ExchangeMode::OneHostWave) => {}
-                Some(super::uniform::ExchangeMode::HalvesExchange) => {
+            let key = super::uniform::SiteKey::WaveReduction(out);
+            match self.plan.mode(key) {
+                super::uniform::SiteMode::OneHostWave => {}
+                super::uniform::SiteMode::HalvesExchange => {
+                    self.record_emitted_site(key);
                     let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
                     let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
                     let c = self.cur;
@@ -3655,7 +4242,7 @@ impl<'a> Lower<'a> {
                     r_lo = self.s.m.extract(c, split, 0);
                     r_hi = self.s.m.extract(c, split, 1);
                 }
-                Some(super::uniform::ExchangeMode::None) | None => {
+                super::uniform::SiteMode::None => {
                     if self.local {
                         if !self.local_any {
                             return Err("a wave reduction in a half-wave");
@@ -3697,7 +4284,7 @@ impl<'a> Lower<'a> {
     /// That needs every lane of a full wave there to be read: refused where not every lane
     /// runs, in a thread group that does not fill its waves, and for each half-wave on its
     /// own (half a sum is no sum).
-    fn half_sum(&mut self, x: V) -> Result<V, Why> {
+    fn half_sum(&mut self, out: Value, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
         let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
@@ -3708,17 +4295,17 @@ impl<'a> Lower<'a> {
         }
         // two host waves of 32 that exchange, or one host wave of 64 lanes
         let halves = if self.exchange.is_some() {
-            match self
-                .uniformity
-                .as_ref()
-                .map(|u| u.exchange_mode(self.cur_ir, super::uniform::ExchangeKind::HalfSum))
-            {
-                Some(super::uniform::ExchangeMode::HalvesExchange) => true,
-                Some(super::uniform::ExchangeMode::None) => {
+            let key = super::uniform::SiteKey::HalfSum(out);
+            match self.plan.mode(key) {
+                super::uniform::SiteMode::HalvesExchange => {
+                    self.record_emitted_site(key);
+                    true
+                }
+                super::uniform::SiteMode::None => {
                     need(self.cur_ir);
                     return Err(WHERE);
                 }
-                Some(super::uniform::ExchangeMode::OneHostWave) | None => {
+                super::uniform::SiteMode::OneHostWave => {
                     return Err("a wave sum of 16-bit floats on these waves");
                 }
             }
@@ -3943,6 +4530,10 @@ impl<'a> Lower<'a> {
             sample_cmp_extracts,
             #[cfg(test)]
             cmp_mip0_shortcuts,
+            #[cfg(test)]
+            plan: self.plan,
+            #[cfg(test)]
+            emitted_sites: self.emitted_sites,
         })
     }
 
@@ -4826,11 +5417,11 @@ impl<'a> Lower<'a> {
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
         let def_b = made.unwrap_or(0);
+        let key = super::uniform::SiteKey::Ballot(lo);
         let whole = self.exchange.is_some()
             && !self.local
-            && self.uniformity.as_ref().is_some_and(|u| {
-                u.once_barrier(def_b) && u.wave_wide_at(def_b, super::uniform::ExchangeKind::Ballot)
-            });
+            && self.uniformity.as_ref().is_some_and(|u| u.once_barrier(def_b))
+            && self.plan.is_wave_wide(key);
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(def_b);
@@ -4861,19 +5452,16 @@ impl<'a> Lower<'a> {
                 let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
-                    match self
-                        .uniformity
-                        .as_ref()
-                        .map(|u| u.exchange_mode(def_b, super::uniform::ExchangeKind::Ballot))
-                    {
-                        Some(super::uniform::ExchangeMode::OneHostWave) => {
+                    match self.plan.mode(key) {
+                        super::uniform::SiteMode::OneHostWave => {
                             let z = self.s.m.i32(0);
                             xy = (xy.0, z);
                         }
-                        Some(super::uniform::ExchangeMode::HalvesExchange) => {
+                        super::uniform::SiteMode::HalvesExchange => {
+                            self.record_emitted_site(key);
                             xy = self.exchange_halves(at, xy.0);
                         }
-                        Some(super::uniform::ExchangeMode::None) | None => {
+                        super::uniform::SiteMode::None => {
                             if self.local {
                                 if !self.local_ok && !self.local_any {
                                     return Err("a lane mask read as data in a half-wave");
@@ -5277,7 +5865,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
+    /// different constant than 2Ï€ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -5295,7 +5883,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 Ã— 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -5309,12 +5897,12 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+    /// `0 Ã— anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
     /// and `b` as [`Self::fsrc`] reads them.
     ///
     /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
-    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
+    /// every value: the legacy rule gives +0 where `x == 0` holds (Â±0, and a denormal
+    /// where the host's compare flushes it), and there `x Ã— x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
@@ -5531,7 +6119,7 @@ impl<'a> Lower<'a> {
             let z = self.s.m.i32(0);
             return (mine, z);
         };
-        if self.uniformity.as_ref().is_some_and(|u| u.one_host_wave()) {
+        if self.plan.one_host_wave() {
             let z = self.s.m.i32(0);
             return (mine, z);
         }
@@ -5614,14 +6202,13 @@ impl<'a> Lower<'a> {
         if self.exchange.is_none() {
             return Ok(some);
         }
-        match self
-            .uniformity
-            .as_ref()
-            .map(|u| u.exchange_mode(def_b, super::uniform::ExchangeKind::SccWaveTest))
-        {
-            Some(super::uniform::ExchangeMode::OneHostWave) => return Ok(some),
-            Some(super::uniform::ExchangeMode::HalvesExchange) => {}
-            Some(super::uniform::ExchangeMode::None) | None => {
+        let key = super::uniform::SiteKey::SccWaveTest(scc);
+        match self.plan.mode(key) {
+            super::uniform::SiteMode::OneHostWave => return Ok(some),
+            super::uniform::SiteMode::HalvesExchange => {
+                self.record_emitted_site(key);
+            }
+            super::uniform::SiteMode::None => {
                 need(def_b);
                 return Err("a lane mask exchanged where not every lane runs");
             }
@@ -5650,17 +6237,15 @@ impl<'a> Lower<'a> {
         if self.exchange.is_none() {
             return Err(WHY);
         }
-        match self
-            .uniformity
-            .as_ref()
-            .map(|u| u.exchange_mode(b, super::uniform::ExchangeKind::WideBranch))
-        {
-            Some(super::uniform::ExchangeMode::HalvesExchange) => {}
-            Some(super::uniform::ExchangeMode::OneHostWave | super::uniform::ExchangeMode::None)
-            | None => {
-                // `WideBranch` returns `None` on one-host-wave groups (`group <= 32`) as well as
-                // non-`once_barrier` blocks; only request widening when `group > 32` and `!local`.
-                if !self.local && !self.uniformity.as_ref().is_some_and(|u| u.one_host_wave()) {
+        let key = super::uniform::SiteKey::WideBranch(b);
+        match self.plan.mode(key) {
+            super::uniform::SiteMode::HalvesExchange => {
+                self.record_emitted_site(key);
+            }
+            super::uniform::SiteMode::OneHostWave | super::uniform::SiteMode::None => {
+                // `WideBranch` is absent on one-host-wave groups (`group <= host_wave`) as well as
+                // non-`once_barrier` blocks; only request widening when `!one_host_wave()` and `!local`.
+                if !self.local && !self.plan.one_host_wave() {
                     need(b);
                 }
                 return Err(WHY);
@@ -5811,15 +6396,16 @@ impl<'a> Lower<'a> {
         // test: no end there.)
         let whole = self.uniformity.as_ref().is_some_and(|u| u.once_barrier(site));
         let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let console_wave = self.plan.console_wave;
         // In a multi-wave group, an early-out whose region holds a group meeting (`ask`) must
         // not emit a per-console-wave `Term::Ret` (live waves would wait on the group barrier
-        // while the empty console wave returned). Clearing `ends` lets a steady, 64-aligned
+        // while the empty console wave returned). Clearing `ends` lets a steady, console-wave-aligned
         // site walk the region inertly via `wavewise` and reach every steady barrier; unsteady
-        // or non-64-aligned sites are refused in `settle_left`.
+        // or non-aligned sites are refused in `settle_left`.
         let ends = self.left[k].ends
             && whole
             && !self.s.pixel
-            && !(group > 64 && self.ask.contains(&site))
+            && !(group > console_wave && self.ask.contains(&site))
             && matches!(self.s.m.term(at), Some(Term::Br(_)));
         if self.ask.contains(&site)
             && let Some(slot) = self.gone_slot
@@ -5828,10 +6414,12 @@ impl<'a> Lower<'a> {
                 need(site);
                 return Err("a branch left out before a meeting where not every lane runs");
             }
-            // Each console wave answers for itself (its two host waves' dwords) where the
-            // region's meetings are on every way through it ([`Self::settle_left`]).
-            // Single-wave groups (group <= 64) OR their own host waves together.
-            let console = group > 64 && group.is_multiple_of(64) && self.wavewise.contains(&site);
+            // Each console wave answers for itself where the region's meetings are on every way
+            // through it ([`Self::settle_left`]).
+            // Single-wave groups (group <= console_wave) OR their own host waves together.
+            let console = group > console_wave
+                && group.is_multiple_of(console_wave)
+                && self.wavewise.contains(&site);
             let own = match self.gone_own {
                 Some(v) => v,
                 None => {
@@ -5854,14 +6442,20 @@ impl<'a> Lower<'a> {
             self.group_sync(at);
             let mut all = self.s.m.i32(0);
             if console {
-                // (the console wave's host waves are 2c and 2c + 1)
-                let base = self.s.m.i32(slot);
-                let wave = self.s.m.bin(at, Bin::Sub, own, base);
-                let one = self.s.m.i32(1);
-                let other = self.s.m.bin(at, Bin::Xor, wave, one);
-                let other = self.s.m.bin(at, Bin::Add, base, other);
-                for k in [own, other] {
-                    let ptr = self.s.m.element(at, lds, k);
+                if console_wave > self.plan.host_wave {
+                    // (the console wave's host waves are 2c and 2c + 1)
+                    let base = self.s.m.i32(slot);
+                    let wave = self.s.m.bin(at, Bin::Sub, own, base);
+                    let one = self.s.m.i32(1);
+                    let other = self.s.m.bin(at, Bin::Xor, wave, one);
+                    let other = self.s.m.bin(at, Bin::Add, base, other);
+                    for k in [own, other] {
+                        let ptr = self.s.m.element(at, lds, k);
+                        let x = self.s.m.load(at, ptr);
+                        all = self.s.m.bin(at, Bin::Or, all, x);
+                    }
+                } else {
+                    let ptr = self.s.m.element(at, lds, own);
                     let x = self.s.m.load(at, ptr);
                     all = self.s.m.bin(at, Bin::Or, all, x);
                 }
@@ -6032,11 +6626,13 @@ impl<'a> Lower<'a> {
             return Err(Stop::Ask(more, held, Vec::new()));
         }
         // In a multi-wave group, every site that asks the group must be reached by every
-        // console wave (not behind a wave-divergent branch), and must be steady on a 64-aligned
-        // group so each console wave answers for itself (`wavewise`) rather than ORing across
-        // waves (early-outs clear `ends` in `gone_site` and walk steady regions inertly).
+        // console wave (not behind a wave-divergent branch), and must be steady on a
+        // console-wave-aligned group so each console wave answers for itself (`wavewise`)
+        // rather than ORing across waves (early-outs clear `ends` in `gone_site` and walk
+        // steady regions inertly).
         let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
-        if group > 64 {
+        let console_wave = self.plan.console_wave;
+        if group > console_wave {
             for (k, site) in self.left.iter().enumerate() {
                 if !self.ask.contains(&site.block) {
                     continue;
@@ -6049,7 +6645,7 @@ impl<'a> Lower<'a> {
                         "a branch left out before a meeting where not every wave runs",
                     ));
                 }
-                if !group.is_multiple_of(64) || !self.steady(k, &[]) {
+                if !group.is_multiple_of(console_wave) || !self.steady(k, &[]) {
                     return Err(unsupported(
                         offset(site.block),
                         "a branch left out before an unsteady group meeting in a multi-wave group",
@@ -6064,8 +6660,8 @@ impl<'a> Lower<'a> {
         let own: Vec<usize> = (0..self.left.len())
             .filter(|&k| {
                 let site = self.left[k].block;
-                group > 64
-                    && group.is_multiple_of(64)
+                group > console_wave
+                    && group.is_multiple_of(console_wave)
                     && self.gone.contains_key(&k)
                     && self.ask.contains(&site)
                     && !self.wavewise.contains(&site)
@@ -6805,7 +7401,10 @@ impl<'a> Lower<'a> {
                 break;
             }
             let in_section = self.sections.get(&b).is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end));
-            if !is_vector_readlane(q) || in_section {
+            if !is_vector_readlane(q)
+                || in_section
+                || !self.plan.is_halves_exchange(super::uniform::SiteKey::ReadLane(b, j))
+            {
                 continue;
             }
             // (a value written between here and the read does not stand yet)
@@ -7044,7 +7643,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (×64 for st64).
+        // offsets by the element size (Ã—64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -7263,7 +7862,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as ±0 first (MODE is not modelled).
+    // flushing them they would order as Â±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -7387,13 +7986,11 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let lds_sync_block = self.uniformity.as_ref().is_some_and(|u| {
-            if self.local {
-                u.once_barrier(b)
-            } else {
-                u.exchange_at(b, super::uniform::ExchangeKind::DsRead)
-            }
-        });
+        let lds_sync_block = if self.local {
+            self.plan.split_lds && self.uniformity.as_ref().is_some_and(|u| u.once_barrier(b))
+        } else {
+            self.plan.is_halves_exchange(super::uniform::SiteKey::DsReadBlock(b))
+        };
         let mut lds_barrier = self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
@@ -7408,6 +8005,9 @@ impl<'a> Lower<'a> {
             self.close_span();
         }
         if lds_barrier {
+            if !self.local {
+                self.record_emitted_site(super::uniform::SiteKey::DsReadBlock(b));
+            }
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
@@ -7574,6 +8174,9 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        if !self.local {
+            self.record_emitted_site(super::uniform::SiteKey::DsReadBlock(self.cur_ir));
+        }
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -10743,10 +11346,8 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
-                let src_kind = super::uniform::ExchangeSrc::of(v.src.first());
-                if src_kind != super::uniform::ExchangeSrc::Vector {
-                    // Per ISA and Uniformity::exchange_mode(ReadLane(Scalar | Const)) == None,
-                    // non-vector src0 never crosses lanes or exchanges halves.
+                if !matches!(v.src.first(), Some(Operand::Vector { .. })) {
+                    // Non-vector src0 never crosses lanes or exchanges halves.
                     return int(self, a);
                 }
                 // A computed lane in a pixel or vertex program is a host lane
@@ -10757,47 +11358,16 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 if let Some(slot) = self.exchange {
-                    match self.uniformity.as_ref().map(|u| {
-                        u.exchange_mode(
-                            self.cur_ir,
-                            super::uniform::ExchangeKind::ReadLane(src_kind),
-                        )
-                    }) {
-                        Some(super::uniform::ExchangeMode::OneHostWave) => {
+                    let key = super::uniform::SiteKey::ReadLane(self.cur_ir, self.cur_inst);
+                    match self.plan.mode(key) {
+                        super::uniform::SiteMode::OneHostWave => {
                             // a group of 32 or fewer: the lane is in this host wave
                             let r = self.read_lane(a, lane);
                             return int(self, r);
                         }
-                        Some(super::uniform::ExchangeMode::HalvesExchange) => {
+                        super::uniform::SiteMode::HalvesExchange => {
                             // the lane that holds it may be in the other host wave: through LDS
-                            let lane_uniform = match v.src.get(1) {
-                                Some(&Operand::Scalar { code: NULL, .. } | &Operand::Literal(_)) => {
-                                    true
-                                }
-                                Some(&Operand::Const(c)) => crate::resource::inline(c).is_some(),
-                                Some(&Operand::Scalar { code, .. })
-                                    if code != EXEC && code != EXEC + 1 =>
-                                {
-                                    inst.read(Reg::S(code)).is_some_and(|x| {
-                                        self.uniformity.as_ref().is_some_and(|u| {
-                                            u.use_class(x, self.cur_ir)
-                                                <= super::uniform::Class::WaveUniform
-                                        })
-                                    })
-                                }
-                                Some(&Operand::Vector { reg, .. }) => {
-                                    inst.read(Reg::V(reg)).is_some_and(|x| {
-                                        self.uniformity.as_ref().is_some_and(|u| {
-                                            u.use_class(x, self.cur_ir)
-                                                <= super::uniform::Class::WaveUniform
-                                        })
-                                    })
-                                }
-                                _ => false,
-                            };
-                            if !lane_uniform {
-                                return Err("a lane read at a per-lane index");
-                            }
+                            self.record_emitted_site(key);
                             if self.batch_slots.is_some() {
                                 let r = self.lane_reads(inst, a, lane);
                                 return int(self, r);
@@ -10817,7 +11387,7 @@ impl<'a> Lower<'a> {
                             self.group_sync(c2);
                             return int(self, r);
                         }
-                        Some(super::uniform::ExchangeMode::None) | None => {
+                        super::uniform::SiteMode::None => {
                             if self.local && self.local_any {
                                 // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                                 let k31 = self.s.m.i32(31);
@@ -10827,6 +11397,9 @@ impl<'a> Lower<'a> {
                             }
                             if self.local {
                                 return Err("a lane read in a half-wave");
+                            }
+                            if self.uniformity.as_ref().is_some_and(|u| u.once_barrier(self.cur_ir)) {
+                                return Err("a lane read at a per-lane index");
                             }
                             need(self.cur_ir);
                             return Err("a lane read where not every lane runs");
@@ -10910,9 +11483,7 @@ impl<'a> Lower<'a> {
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
-                let src_kind = super::uniform::ExchangeSrc::of(v.src.first());
-                let kind = super::uniform::ExchangeKind::ReadFirstLane(src_kind);
-                // Non-vector src0 never exchanges (Uniformity::exchange_mode == None).
+                // Non-vector src0 never exchanges.
                 let alike = match v.src.first() {
                     Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| {
                         self.uniformity.as_ref().is_some_and(|u| {
@@ -10923,7 +11494,7 @@ impl<'a> Lower<'a> {
                 };
                 let halves = self.exchange.is_some()
                     && !self.local
-                    && !self.uniformity.as_ref().is_some_and(|u| u.one_host_wave());
+                    && !self.plan.one_host_wave();
                 if alike && halves && super::by_hash::current_lowering().alike {
                     // Every lane of the console wave holds the same there, inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
@@ -10935,12 +11506,14 @@ impl<'a> Lower<'a> {
                     && host_uses_wave32()
                     && matches!(self.x.native.io, StageIo::Cs(_));
                 let r = if !alike && wave64_on_32 {
-                    match self.uniformity.as_ref().map(|u| u.exchange_mode(self.cur_ir, kind)) {
-                        Some(super::uniform::ExchangeMode::OneHostWave) => mine,
-                        Some(super::uniform::ExchangeMode::HalvesExchange) => {
+                    let key = super::uniform::SiteKey::ReadFirstLane(self.cur_ir, self.cur_inst);
+                    match self.plan.mode(key) {
+                        super::uniform::SiteMode::OneHostWave => mine,
+                        super::uniform::SiteMode::HalvesExchange => {
                             if self.exchange.is_none() {
                                 return Err(EXCHANGE_TGSM);
                             }
+                            self.record_emitted_site(key);
                             let c = self.cur;
                             if guard.is_none()
                                 && super::shader_opt() & super::bitcode::opt::FIRST != 0
@@ -10965,11 +11538,13 @@ impl<'a> Lower<'a> {
                                 self.s.m.select(c, in_lo, lo, hi)
                             }
                         }
-                        Some(super::uniform::ExchangeMode::None) => {
+                        super::uniform::SiteMode::None => {
                             if self.local_any {
                                 mine
                             } else if self.local {
                                 return Err("a first-lane read in a half-wave");
+                            } else if self.uniformity.is_none() {
+                                return Err("a first-lane read where uniformity cannot be proven");
                             } else if self
                                 .uniformity
                                 .as_ref()
@@ -10979,15 +11554,6 @@ impl<'a> Lower<'a> {
                                 return Err("a first-lane read where not every lane runs");
                             } else {
                                 return Err(EXCHANGE_TGSM);
-                            }
-                        }
-                        None => {
-                            if self.local_any {
-                                mine
-                            } else if self.local {
-                                return Err("a first-lane read in a half-wave");
-                            } else {
-                                return Err("a first-lane read where uniformity cannot be proven");
                             }
                         }
                     }
@@ -13534,7 +14100,7 @@ impl<'a> Lower<'a> {
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // operand adds 8 Ã— the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -16822,8 +17388,20 @@ mod wave64_barrier_gating_tests {
                 push_image_store_2d(code, 10, 0, 12);
             });
             let run_dot = lower_once(&native_dot4c);
-            let u_dot = analyze_uniformity(&run_dot.p, &run_dot.st, &run_dot.io, &native_dot4c, &run_dot.res, None, false, true)
-                .expect("Uniformity");
+            let u_dot = resolve_exchange_plan(
+                &run_dot.p,
+                &run_dot.st,
+                &run_dot.io,
+                &native_dot4c,
+                &run_dot.res,
+                false,
+                false,
+                false,
+            )
+            .ok()
+            .expect("resolve plan")
+            .uniformity
+            .expect("Uniformity");
             let dot_b = block_of_inst(&run_dot.p, "v_dot4c_i32_i8");
             let v6 = run_dot.p.blocks[dot_b]
                 .insts
@@ -17111,9 +17689,9 @@ mod wave64_barrier_gating_tests {
                     res: Some(&run.res),
                     own_bits: None,
                     local: false,
-                    exchange_storage: false,
                 };
-                let u = super::super::uniform::Uniformity::analyze(&run.p, &run.st, 64, &ctx)
+                let plan = super::super::uniform::ExchangePlan::empty(64, 32, 64, false);
+                let u = super::super::uniform::Uniformity::analyze(&run.p, &run.st, 64, &ctx, &plan)
                     .expect("Uniformity::analyze");
                 let rfl_b = block_of_inst(&run.p, "v_readfirstlane_b32");
                 let v4 = run.p.blocks[rfl_b]
@@ -18210,16 +18788,35 @@ mod wave64_barrier_gating_tests {
         code.extend_from_slice(&w1.to_le_bytes());
     }
 
+    fn push_s_bcnt1_i32_b32(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x00F << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_or_saveexec_b32(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x03D << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn build_cs_wave(
+        wave64: bool,
+        threads: [u32; 3],
+        lds_granules: u32,
+        body: impl FnOnce(&mut Vec<u8>),
+    ) -> NativeProgram {
+        let mut native = build_cs(threads, lds_granules, body);
+        native.wave64 = wave64;
+        native
+    }
+
     #[test]
     fn lowering_matches_exchange_capability_matrix() {
-        use super::super::uniform::{Class, Context, ExchangeKind, ExchangeMode, ExchangeSrc, Uniformity};
+        use super::super::uniform::{Class, SiteKey, SiteMode};
 
-        // Mirrors `emit::uniform::tests::exchange_capability_matrix` across:
-        //   site kind x (group: 32/64/96/128/256) x (once_barrier: false/true)
-        //             x (local: false/true) x (storage: false/true)
-        // Verifies that actual lowering behavior (exchange barriers emitted or omitted,
-        // or refusal when analysis reports no exchange) matches `Uniformity::exchange_at` /
-        // `exchange_mode` for every cell.
+        // Plan-vs-analysis and emitted-vs-planned parity across:
+        //   8 site kinds (ReadFirstLane, ReadLane, Ballot, SccWaveTest, WaveReduction, HalfSum,
+        //   WideBranch, DsReadBlock) x group {32, 64, 96, 128, 256} x once_barrier {false, true}
+        //   x local {false, true} x storage {false, true} x p.wave64 {false, true}.
         let groups = [32u32, 64, 96, 128, 256];
         let bools = [false, true];
 
@@ -18257,11 +18854,18 @@ mod wave64_barrier_gating_tests {
             }
         };
 
+        let site_of_inst = |p: &Program, name: &str| -> (usize, usize) {
+            for (b, blk) in p.blocks.iter().enumerate() {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    if inst.name() == name {
+                        return (b, i);
+                    }
+                }
+            }
+            panic!("instruction {name} not found");
+        };
+
         with_host_max_wave(32, || {
-            // Helper to run Lower under the matrix cell's (local, storage) settings.
-            // For `storage == false`: cap LDS to 8190 dwords (fits `halves` (+1) on group=32
-            // OneHostWave, overflows 8192 with 2-half exchange (+2+1) on group>=64), or 8192
-            // dwords for DsRead (overflows `halves` (+1) on group>=64).
             let run_cell = |native: &NativeProgram,
                             st_override: Option<&Structured>,
                             local: bool,
@@ -18273,6 +18877,7 @@ mod wave64_barrier_gating_tests {
                 Structured,
                 Io,
                 crate::resource::Resources,
+                Result<ResolvedPlan, Box<PlanError>>,
                 Result<Lowered, ShaderError>,
             ) {
                 let lds_cap = (!storage && !local).then_some(ds_cap);
@@ -18292,6 +18897,17 @@ mod wave64_barrier_gating_tests {
                 let io = crate::io::raise(&p, native).expect("io raise");
                 let res = crate::resource::track(&p, &native.layout, native.stage, Some(st))
                     .expect("track");
+                let has_left = !crate::ir::left(&p).is_empty();
+                let resolved = resolve_exchange_plan_inner(
+                    &p,
+                    st,
+                    &io,
+                    native,
+                    &res,
+                    has_left,
+                    local,
+                    local && local_any,
+                );
                 let do_lower = || {
                     take_needs();
                     lower(&Parts {
@@ -18314,164 +18930,224 @@ mod wave64_barrier_gating_tests {
                     do_lower()
                 };
                 let st_out = st.clone();
-                (p, st_out, io, res, result)
+                (p, st_out, io, res, resolved, result)
             };
 
-            // 1. ReadFirstLane(Vector / Scalar / Const) & ReadLane(Vector / Scalar / Const)
-            for &kind in &[
-                ExchangeKind::ReadFirstLane(ExchangeSrc::Vector),
-                ExchangeKind::ReadFirstLane(ExchangeSrc::Scalar),
-                ExchangeKind::ReadFirstLane(ExchangeSrc::Const),
-                ExchangeKind::ReadLane(ExchangeSrc::Vector),
-                ExchangeKind::ReadLane(ExchangeSrc::Scalar),
-                ExchangeKind::ReadLane(ExchangeSrc::Const),
+            let assert_plan_and_emitted = |tag: &str,
+                                           resolved: &Result<ResolvedPlan, Box<PlanError>>,
+                                           result: &Result<Lowered, ShaderError>| {
+                if let Ok(rp) = resolved
+                    && let Some(u) = &rp.uniformity
+                {
+                    assert!(
+                        rp.plan.verify_against(u).is_ok(),
+                        "{tag}: plan.verify_against failed: {:?}",
+                        rp.plan.verify_against(u)
+                    );
+                }
+                if let Ok(l) = result {
+                    for &emitted in &l.emitted_sites {
+                        assert_eq!(
+                            l.plan.mode(emitted),
+                            SiteMode::HalvesExchange,
+                            "{tag}: emitted {emitted:?} not HalvesExchange in plan"
+                        );
+                    }
+                    if let Ok(rp) = resolved {
+                        assert_eq!(l.plan, rp.plan, "{tag}: Lowered plan differs from resolved plan");
+                    }
+                }
+            };
+
+            // 1 & 2. ReadFirstLane(Vector / Scalar / Const) & ReadLane(Vector / Scalar / Const)
+            #[derive(Clone, Copy, Debug)]
+            enum LaneOp {
+                RflVec,
+                RflScalar,
+                RflConst,
+                RlVec,
+                RlScalar,
+                RlConst,
+            }
+            for &op in &[
+                LaneOp::RflVec,
+                LaneOp::RflScalar,
+                LaneOp::RflConst,
+                LaneOp::RlVec,
+                LaneOp::RlScalar,
+                LaneOp::RlConst,
             ] {
+                for &wave64 in &bools {
+                    for &group in &groups {
+                        for &want_once in &bools {
+                            for &storage in &bools {
+                                let lds_granules = if storage { 0 } else { 64 };
+                                let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                    emit_per_lane_s6(code);
+                                    push_v_add_nc_u32(code, 5, 129, 0); // v5 = v0 + 1 (PerLane)
+                                    push_s_mov_lit(code, 10, 0);
+                                    let skip = begin_div_guard(code, want_once);
+                                    match op {
+                                        LaneOp::RflVec => push_v_readfirstlane_b32_src(code, 10, 256),
+                                        LaneOp::RflScalar => push_v_readfirstlane_b32_src(code, 10, 6),
+                                        LaneOp::RflConst => push_v_readfirstlane_b32_src(code, 10, 170),
+                                        LaneOp::RlVec => push_v_readlane_b32_src(code, 10, 256 + 5, 128),
+                                        LaneOp::RlScalar => push_v_readlane_b32_src(code, 10, 6, 128),
+                                        LaneOp::RlConst => push_v_readlane_b32_src(code, 10, 170, 128),
+                                    }
+                                    end_div_guard(code, skip);
+                                    push_v_mov_src(code, 10, 10);
+                                    push_image_store_2d(code, 10, 0, 12);
+                                });
+                                for &local in &bools {
+                                    let (p, _st, _io, _res, resolved, result) =
+                                        run_cell(&native, None, local, true, storage, 8190);
+                                    let tag = format!(
+                                        "{op:?} wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
+                                    );
+                                    assert_plan_and_emitted(&tag, &resolved, &result);
+                                    let op_name = match op {
+                                        LaneOp::RflVec | LaneOp::RflScalar | LaneOp::RflConst => {
+                                            "v_readfirstlane_b32"
+                                        }
+                                        LaneOp::RlVec | LaneOp::RlScalar | LaneOp::RlConst => {
+                                            "v_readlane_b32"
+                                        }
+                                    };
+                                    let (site_b, site_i) = site_of_inst(&p, op_name);
+                                    let key = match op {
+                                        LaneOp::RflVec | LaneOp::RflScalar | LaneOp::RflConst => {
+                                            SiteKey::ReadFirstLane(site_b, site_i)
+                                        }
+                                        LaneOp::RlVec | LaneOp::RlScalar | LaneOp::RlConst => {
+                                            SiteKey::ReadLane(site_b, site_i)
+                                        }
+                                    };
+                                    let is_vec = matches!(op, LaneOp::RflVec | LaneOp::RlVec);
+                                    match &resolved {
+                                        Ok(rp) => {
+                                            let u = rp.uniformity.as_ref().expect("u");
+                                            assert_eq!(u.once_barrier(site_b), want_once, "{tag}");
+                                            let mode = rp.plan.mode(key);
+                                            if !is_vec {
+                                                assert_eq!(mode, SiteMode::None, "{tag}");
+                                                if wave64 && group == 64 && !storage && local {
+                                                    assert!(result.is_err(), "{tag}");
+                                                } else {
+                                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                                    assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                    assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                                    validate_dxil(&l.dxil);
+                                                }
+                                            } else if !wave64 || group <= 32 {
+                                                assert_eq!(
+                                                    mode,
+                                                    if local { SiteMode::None } else { SiteMode::OneHostWave },
+                                                    "{tag}"
+                                                );
+                                                let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                                assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                                validate_dxil(&l.dxil);
+                                            } else if local {
+                                                assert_eq!(mode, SiteMode::None, "{tag}");
+                                                if let Ok(l) = &result {
+                                                    assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                    assert!(l.calls_to("dx.op.barrier").len() <= 1, "{tag}");
+                                                }
+                                                let (_, _, _, _, _, exact_res) =
+                                                    run_cell(&native, None, true, false, storage, 8190);
+                                                assert!(exact_res.is_err(), "{tag}: exact local must refuse");
+                                            } else if want_once && storage {
+                                                assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                                let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                                assert!(l.emitted_sites.contains(&key), "{tag}");
+                                                assert_eq!(l.wave_size, Some(32), "{tag}");
+                                                assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                                validate_dxil(&l.dxil);
+                                            } else {
+                                                assert_eq!(mode, SiteMode::None, "{tag}");
+                                                assert!(result.is_err(), "{tag}");
+                                            }
+                                        }
+                                        Err(_) => {
+                                            // TGSM refusal when storage == false on split_wave.
+                                            assert!(result.is_err(), "{tag}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Ballot (s_and_b64 + s_bcnt1_i32_b64 for wave64; s_and_b32 + s_bcnt1_i32_b32 for wave32)
+            for &wave64 in &bools {
                 for &group in &groups {
                     for &want_once in &bools {
                         for &storage in &bools {
                             let lds_granules = if storage { 0 } else { 64 };
-                            let native = build_cs([group, 1, 1], lds_granules, |code| {
-                                emit_per_lane_s6(code);
-                                push_v_add_nc_u32(code, 5, 129, 0); // v5 = v0 + 1 (PerLane)
-                                push_s_mov_lit(code, 10, 0);
+                            let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                push_s_mov_lit(code, 22, 0);
                                 let skip = begin_div_guard(code, want_once);
-                                match kind {
-                                    ExchangeKind::ReadFirstLane(ExchangeSrc::Vector) => {
-                                        push_v_readfirstlane_b32_src(code, 10, 256);
-                                    }
-                                    ExchangeKind::ReadFirstLane(ExchangeSrc::Scalar) => {
-                                        push_v_readfirstlane_b32_src(code, 10, 6);
-                                    }
-                                    ExchangeKind::ReadFirstLane(ExchangeSrc::Const) => {
-                                        push_v_readfirstlane_b32_src(code, 10, 170); // 42
-                                    }
-                                    ExchangeKind::ReadLane(ExchangeSrc::Vector) => {
-                                        push_v_readlane_b32_src(code, 10, 256 + 5, 128);
-                                    }
-                                    ExchangeKind::ReadLane(ExchangeSrc::Scalar) => {
-                                        push_v_readlane_b32_src(code, 10, 6, 128);
-                                    }
-                                    ExchangeKind::ReadLane(ExchangeSrc::Const) => {
-                                        push_v_readlane_b32_src(code, 10, 170, 128);
-                                    }
-                                    _ => unreachable!(),
+                                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                                if wave64 {
+                                    push_s_and_b64(code, 20, crate::ir::EXEC, 106);
+                                    push_s_bcnt1_i32_b64(code, 22, 20);
+                                } else {
+                                    push_s_and_b32(code, 20, crate::ir::EXEC, 106);
+                                    push_s_bcnt1_i32_b32(code, 22, 20);
                                 }
                                 end_div_guard(code, skip);
-                                push_v_mov_src(code, 10, 10);
+                                push_v_mov_src(code, 10, 22);
                                 push_image_store_2d(code, 10, 0, 12);
                             });
-
                             for &local in &bools {
-                                let (p, st, io, res, result) =
+                                let (p, _st, _io, _res, resolved, result) =
                                     run_cell(&native, None, local, true, storage, 8190);
-                                let op_name = match kind {
-                                    ExchangeKind::ReadFirstLane(_) => "v_readfirstlane_b32",
-                                    ExchangeKind::ReadLane(_) => "v_readlane_b32",
-                                    _ => unreachable!(),
-                                };
-                                let site_b = block_of_inst(&p, op_name);
-                                let ctx = Context {
-                                    io: Some(&io),
-                                    threads: Some([group, 1, 1]),
-                                    native: Some(&native),
-                                    res: Some(&res),
-                                    own_bits: None,
-                                    local,
-                                    exchange_storage: storage && !local,
-                                };
-                                let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                                assert_eq!(u.once_barrier(site_b), want_once);
-                                let mode = u.exchange_mode(site_b, kind);
-                                let exch = u.exchange_at(site_b, kind);
                                 let tag = format!(
-                                    "{kind:?} group={group} once={want_once} local={local} storage={storage}"
+                                    "Ballot wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
                                 );
-                                match (kind, mode, local) {
-                                    (
-                                        ExchangeKind::ReadFirstLane(
-                                            ExchangeSrc::Scalar | ExchangeSrc::Const,
-                                        )
-                                        | ExchangeKind::ReadLane(
-                                            ExchangeSrc::Scalar | ExchangeSrc::Const,
-                                        ),
-                                        ExchangeMode::None,
-                                        _,
-                                    ) => {
-                                        assert!(!exch, "{tag}");
-                                        // On group=64 with full 32 KiB LDS (local=true, uncapped
-                                        // 8192 dwords), `one_wave && s.lds_dwords > 0` cannot fit
-                                        // the 1-dword `halves` counter and cleanly refuses.
-                                        if group == 64 && !storage && local {
-                                            assert!(
-                                                matches!(
-                                                    &result,
-                                                    Err(ShaderError::Unsupported { what, .. })
-                                                        if *what == EXCHANGE_TGSM
-                                                ),
-                                                "{tag}: expected EXCHANGE_TGSM for 8192-dword one_wave LDS"
+                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                let bcnt_name = if wave64 { "s_bcnt1_i32_b64" } else { "s_bcnt1_i32_b32" };
+                                let (site_b, site_i) = site_of_inst(&p, bcnt_name);
+                                let lo = p.blocks[site_b].insts[site_i]
+                                    .read(Reg::S(20))
+                                    .expect("ballot lo");
+                                let key = SiteKey::Ballot(lo);
+                                match &resolved {
+                                    Ok(rp) => {
+                                        let mode = rp.plan.mode(key);
+                                        if !wave64 || group <= 32 {
+                                            assert_eq!(
+                                                mode,
+                                                if local { SiteMode::None } else { SiteMode::OneHostWave },
+                                                "{tag}"
                                             );
-                                        } else {
                                             let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.is_empty(), "{tag}");
                                             assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
                                             validate_dxil(&l.dxil);
+                                        } else if local {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            if let Ok(l) = &result {
+                                                assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                assert!(l.calls_to("dx.op.barrier").len() <= 1, "{tag}");
+                                            }
+                                        } else if want_once && storage {
+                                            assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.contains(&key), "{tag}");
+                                            assert_eq!(l.wave_size, Some(32), "{tag}");
+                                            assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(result.is_err(), "{tag}");
                                         }
                                     }
-                                    (_, ExchangeMode::HalvesExchange, false) => {
-                                        assert!(exch, "{tag}");
-                                        let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                        assert_eq!(l.wave_size, Some(32), "{tag}");
-                                        assert!(
-                                            l.calls_to("dx.op.barrier").len() >= 3,
-                                            "{tag}: expected wave_base + halves exchange barriers, got {}",
-                                            l.calls_to("dx.op.barrier").len()
-                                        );
-                                        validate_dxil(&l.dxil);
-                                    }
-                                    (_, ExchangeMode::OneHostWave, false) => {
-                                        assert!(!exch, "{tag}");
-                                        let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                        assert_eq!(
-                                            l.calls_to("dx.op.barrier").len(),
-                                            0,
-                                            "{tag}: OneHostWave must emit zero barriers"
-                                        );
-                                        validate_dxil(&l.dxil);
-                                    }
-                                    (_, ExchangeMode::None, false) => {
-                                        assert!(!exch, "{tag}");
-                                        assert!(
-                                            result.is_err(),
-                                            "{tag}: exchange_mode=None (!local) must refuse; got {:?}",
-                                            result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
-                                        );
-                                    }
-                                    (_, ExchangeMode::None, true) => {
-                                        assert!(!exch, "{tag}");
-                                        // Under approx local waves: zero exchange barriers (at most wave_base if storage fits).
-                                        if let Ok(l) = result {
-                                            assert!(
-                                                l.calls_to("dx.op.barrier").len() <= 1,
-                                                "{tag}: local mode must emit no exchange barriers, got {}",
-                                                l.calls_to("dx.op.barrier").len()
-                                            );
-                                        }
-                                        // Under exact local waves on group >= 64: Vector ops must refuse.
-                                        if group >= 64
-                                            && matches!(
-                                                kind,
-                                                ExchangeKind::ReadFirstLane(ExchangeSrc::Vector)
-                                                    | ExchangeKind::ReadLane(ExchangeSrc::Vector)
-                                            )
-                                        {
-                                            let (_, _, _, _, exact_res) =
-                                                run_cell(&native, None, true, false, storage, 8190);
-                                            assert!(
-                                                exact_res.is_err(),
-                                                "{tag}: exact local waves must refuse Vector op"
-                                            );
-                                        }
-                                    }
-                                    _ => panic!("unexpected state {tag}: mode={mode:?}"),
+                                    Err(_) => assert!(result.is_err(), "{tag}"),
                                 }
                             }
                         }
@@ -18479,592 +19155,433 @@ mod wave64_barrier_gating_tests {
                 }
             }
 
-            // 2. Ballot (s_and_b64 + s_bcnt1_i32_b64)
-            for &group in &groups {
-                for &want_once in &bools {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 0 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            push_s_mov_lit(code, 22, 0);
-                            let skip = begin_div_guard(code, want_once);
-                            push_v_cmp_ne_u32_vcc(code, 128, 0);
-                            push_s_and_b64(code, 20, crate::ir::EXEC, 106); // s[20:21] = exec & vcc
-                            push_s_bcnt1_i32_b64(code, 22, 20);
-                            end_div_guard(code, skip);
-                            push_v_mov_src(code, 10, 22);
-                            push_image_store_2d(code, 10, 0, 12);
-                        });
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, None, local, true, storage, 8190);
-                            let site_b = block_of_inst(&p, "s_bcnt1_i32_b64");
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let kind = ExchangeKind::Ballot;
-                            let mode = u.exchange_mode(site_b, kind);
-                            let exch = u.exchange_at(site_b, kind);
-                            let tag = format!(
-                                "Ballot group={group} once={want_once} local={local} storage={storage}"
-                            );
-                            match (mode, local) {
-                                (ExchangeMode::HalvesExchange, false) => {
-                                    assert!(exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.wave_size, Some(32), "{tag}");
-                                    assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::OneHostWave, false) => {
-                                    assert!(!exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::None, false) => {
-                                    assert!(!exch, "{tag}");
-                                    assert!(result.is_err(), "{tag}");
-                                }
-                                (ExchangeMode::None, true) => {
-                                    assert!(!exch, "{tag}");
-                                    if let Ok(l) = result {
-                                        assert!(l.calls_to("dx.op.barrier").len() <= 1, "{tag}");
-                                    }
-                                }
-                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. SccWaveTest (st.scc_some joined in a Reg::Scc phi behind a GroupUniform scalar branch)
-            for &group in &groups {
-                for &want_once in &bools {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 0 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            push_s_mov_lit(code, 22, 0);
-                            let skip = begin_div_guard(code, want_once);
-                            // Uniform scalar branch on user_data SGPR s0 == 0
-                            push_s_cmp_eq_u32(code, 0, 128);
-                            let to_else = code.len();
-                            code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 else
-                            push_v_cmp_ne_u32_vcc(code, 128, 0);
-                            push_s_and_b64(code, 20, crate::ir::EXEC, 106); // writes st.scc_some!
-                            let to_join = code.len();
-                            code.extend_from_slice(&0u32.to_le_bytes());
-                            let else_blk = code.len();
-                            patch_s_cbranch(code, to_else, 0x004, else_blk);
-                            push_s_cmp_eq_u32(code, 0, 129); // scalar SCC
-                            let join = code.len();
-                            patch_s_cbranch(code, to_join, 0x002, join);
-                            push_s_cselect_b32(code, 22, 129, 128); // reads Scc phi -> calls scc_some!
-                            end_div_guard(code, skip);
-                            push_v_mov_src(code, 10, 22);
-                            push_image_store_2d(code, 10, 0, 12);
-                        });
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, None, local, true, storage, 8190);
-                            let site_b = block_of_inst(&p, "s_and_b64");
-                            assert!(!st.scc_some.is_empty(), "SccWaveTest must populate st.scc_some");
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let kind = ExchangeKind::SccWaveTest;
-                            let mode = u.exchange_mode(site_b, kind);
-                            let exch = u.exchange_at(site_b, kind);
-                            let tag = format!(
-                                "SccWaveTest group={group} once={want_once} local={local} storage={storage}"
-                            );
-                            match (mode, local) {
-                                (ExchangeMode::HalvesExchange, false) => {
-                                    assert!(exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.wave_size, Some(32), "{tag}");
-                                    assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::OneHostWave, false) => {
-                                    assert!(!exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::None, _) => {
-                                    assert!(!exch, "{tag}");
-                                    assert!(result.is_err(), "{tag}");
-                                }
-                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3b. Non-scc_some SOP writing EXEC/EXEC+1 (SCC not in st.scc_some)
-            for variant in ["s_add_u32", "s_and_b32", "s_lshl_b64"] {
+            // 4. SccWaveTest (st.scc_some joined in a Reg::Scc phi behind a GroupUniform scalar branch)
+            for &wave64 in &bools {
                 for &group in &groups {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 0 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            emit_per_lane_s6(code);
-                            push_s_mov_src(code, 7, 128);
-                            push_v_mov_src(code, 10, 128);
-                            match variant {
-                                "s_add_u32" => push_s_add_u32(code, crate::ir::EXEC + 1, 6, 129),
-                                "s_and_b32" => push_s_and_b32(code, crate::ir::EXEC + 1, 6, 129),
-                                "s_lshl_b64" => push_s_lshl_b64(code, crate::ir::EXEC, 6, 129),
-                                _ => unreachable!(),
-                            }
-                            push_s_mov_b64(code, crate::ir::EXEC, 193);
-                            let to_skip = code.len();
-                            code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
-                            push_v_readfirstlane_b32(code, 8, 0);
-                            push_v_mov_src(code, 10, 8);
-                            let skip = code.len();
-                            patch_s_cbranch(code, to_skip, 0x004, skip);
-                            push_image_store_2d(code, 10, 0, 12);
-                        });
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, None, local, true, storage, 8190);
-                            let sop_b = block_of_inst(&p, variant);
-                            let scc = p.blocks[sop_b]
-                                .insts
-                                .iter()
-                                .find(|i| i.name() == variant)
-                                .unwrap()
-                                .write(Reg::Scc)
-                                .expect("SOP writes SCC");
-                            let body_b = block_of_inst(&p, "v_readfirstlane_b32");
-                            assert!(!st.scc_some.contains_key(&scc), "{variant} must not be in st.scc_some");
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let tag = format!(
-                                "NonSccSome({variant}) group={group} local={local} storage={storage}"
-                            );
-                            assert_eq!(u.use_class(scc, sop_b), Class::PerLane, "{tag}");
-                            assert!(!u.once_barrier(body_b), "{tag}");
-                            assert!(
-                                result.is_err(),
-                                "{tag}: non-scc_some EXEC/EXEC+1 SOP must refuse; got {:?}",
-                                result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
-                            );
-                        }
-                    }
-                }
-            }
-
-            // 4. WaveReduction (real whole-wave section lowered by active_sum)
-            for &group in &groups {
-                for &want_once in &bools {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 0 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            push_v_mov_src(code, 8, 128);
-                            let skip = begin_div_guard(code, want_once);
-                            push_s_or_saveexec_b64(code, 4, 193); // -1
-                            push_v_cndmask_b32_vop3(code, 2, 128, 256, 4); // s[4:5] ? v0 : 0
-                            push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x161); // xor 1
-                            push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x162); // xor 2
-                            push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x164); // xor 4
-                            push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x168); // xor 8
-                            push_v_permlanex16_b32(code, 3, 2, 128, 128); // other row lane 0
-                            push_v_add_nc_u32(code, 2, 256 + 3, 2);
-                            push_v_readlane_b32_src(code, 6, 256 + 2, 128); // lane 0
-                            push_v_readlane_b32_src(code, 7, 256 + 2, 160); // lane 32
-                            push_v_mov_src(code, 3, 6);
-                            push_v_add_nc_u32(code, 8, 7, 3); // v8 = sum(0..31) + sum(32..63)
-                            push_s_mov_b64(code, crate::ir::EXEC, 4);
-                            end_div_guard(code, skip);
-                            push_image_store_2d(code, 8, 0, 12);
-                        });
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, None, local, true, storage, 8190);
-                            let site_b = block_of_inst(&p, "s_or_saveexec_b64");
-                            let secs = super::super::wave::sections(&p, site_b);
-                            assert!(
-                                secs.values().any(|s| s
-                                    .shapes
-                                    .values()
-                                    .any(|sh| matches!(sh, super::super::wave::Shape::Active(..)))),
-                                "WaveReduction shader must produce Shape::Active"
-                            );
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let kind = ExchangeKind::WaveReduction;
-                            let mode = u.exchange_mode(site_b, kind);
-                            let exch = u.exchange_at(site_b, kind);
-                            let tag = format!(
-                                "WaveReduction group={group} once={want_once} local={local} storage={storage}"
-                            );
-                            match (mode, local) {
-                                (ExchangeMode::HalvesExchange, false) => {
-                                    assert!(exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.wave_size, Some(32), "{tag}");
-                                    assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
-                                    validate_dxil(&l.dxil);
+                    for &want_once in &bools {
+                        for &storage in &bools {
+                            let lds_granules = if storage { 0 } else { 64 };
+                            let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                push_s_mov_lit(code, 22, 0);
+                                let skip = begin_div_guard(code, want_once);
+                                push_s_cmp_eq_u32(code, 0, 128);
+                                let to_else = code.len();
+                                code.extend_from_slice(&0u32.to_le_bytes());
+                                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                                if wave64 {
+                                    push_s_and_b64(code, 20, crate::ir::EXEC, 106);
+                                } else {
+                                    push_s_and_b32(code, 20, crate::ir::EXEC, 106);
                                 }
-                                (ExchangeMode::OneHostWave, false) => {
-                                    assert!(!exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::None, false) => {
-                                    assert!(!exch, "{tag}");
-                                    assert!(result.is_err(), "{tag}");
-                                }
-                                (ExchangeMode::None, true) => {
-                                    assert!(!exch, "{tag}");
-                                    if let Ok(l) = result {
-                                        assert!(l.calls_to("dx.op.barrier").len() <= 1, "{tag}");
+                                let to_join = code.len();
+                                code.extend_from_slice(&0u32.to_le_bytes());
+                                let else_blk = code.len();
+                                patch_s_cbranch(code, to_else, 0x004, else_blk);
+                                push_s_cmp_eq_u32(code, 0, 129);
+                                let join = code.len();
+                                patch_s_cbranch(code, to_join, 0x002, join);
+                                push_s_cselect_b32(code, 22, 129, 128);
+                                end_div_guard(code, skip);
+                                push_v_mov_src(code, 10, 22);
+                                push_image_store_2d(code, 10, 0, 12);
+                            });
+                            for &local in &bools {
+                                let (p, st, _io, _res, resolved, result) =
+                                    run_cell(&native, None, local, true, storage, 8190);
+                                let tag = format!(
+                                    "SccWaveTest wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
+                                );
+                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                let and_name = if wave64 { "s_and_b64" } else { "s_and_b32" };
+                                let (site_b, site_i) = site_of_inst(&p, and_name);
+                                let scc_w = p.blocks[site_b].insts[site_i]
+                                    .write(Reg::Scc)
+                                    .expect("scc write");
+                                assert!(st.scc_some.contains_key(&scc_w), "{tag}");
+                                let key = SiteKey::SccWaveTest(scc_w);
+                                match &resolved {
+                                    Ok(rp) => {
+                                        let mode = rp.plan.mode(key);
+                                        if !wave64 || group <= 32 {
+                                            assert_eq!(
+                                                mode,
+                                                if local { SiteMode::None } else { SiteMode::OneHostWave },
+                                                "{tag}"
+                                            );
+                                            if !local || !wave64 {
+                                                let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                                assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                                validate_dxil(&l.dxil);
+                                            }
+                                        } else if local {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(result.is_err(), "{tag}");
+                                        } else if want_once && storage {
+                                            assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.contains(&key), "{tag}");
+                                            assert_eq!(l.wave_size, Some(32), "{tag}");
+                                            assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(result.is_err(), "{tag}");
+                                        }
                                     }
+                                    Err(_) => assert!(result.is_err(), "{tag}"),
                                 }
-                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
                             }
                         }
                     }
                 }
             }
 
-            // 4b. HalfSum (Shape::Active(Op::AddH) lowered by half_sum; requires group % 64 == 0)
-            for &group in &groups {
-                for &want_once in &bools {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 0 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            push_v_mov_src(code, 8, 128);
-                            let skip = begin_div_guard(code, want_once);
-                            push_s_or_saveexec_b64(code, 4, 193); // -1
-                            push_v_cndmask_b32_vop3(code, 2, 128, 256, 4); // s[4:5] ? v0 : 0
-                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x161); // xor 1
-                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x162); // xor 2
-                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x164); // xor 4
-                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x168); // xor 8
-                            push_v_permlanex16_b32(code, 3, 2, 128, 128);
-                            push_v_add_f16(code, 2, 256 + 3, 2);
-                            push_v_readlane_b32_src(code, 6, 256 + 2, 128); // lane 0
-                            push_v_readlane_b32_src(code, 7, 256 + 2, 160); // lane 32
-                            push_v_mov_src(code, 3, 7);
-                            push_v_add_f16(code, 8, 6, 3); // full 64-lane AddH sum in v8
-                            push_s_mov_b64(code, crate::ir::EXEC, 4);
-                            end_div_guard(code, skip);
-                            push_image_store_2d(code, 8, 0, 12);
-                        });
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, None, local, true, storage, 8190);
-                            let site_b = block_of_inst(&p, "s_or_saveexec_b64");
-                            let secs = super::super::wave::sections(&p, site_b);
-                            assert!(
-                                secs.values().any(|s| s.shapes.values().any(|sh| matches!(
-                                    sh,
-                                    super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..)
-                                ))),
-                                "HalfSum shader must produce Shape::Active(Op::AddH)"
-                            );
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let kind = ExchangeKind::HalfSum;
-                            let mode = u.exchange_mode(site_b, kind);
-                            let exch = u.exchange_at(site_b, kind);
-                            let tag = format!(
-                                "HalfSum group={group} once={want_once} local={local} storage={storage}"
-                            );
-                            if !group.is_multiple_of(64) {
-                                assert_eq!(mode, ExchangeMode::None, "{tag}");
-                            }
-                            match (mode, local) {
-                                (ExchangeMode::HalvesExchange, false) => {
-                                    assert!(exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.wave_size, Some(32), "{tag}");
-                                    assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
-                                    validate_dxil(&l.dxil);
+            // 5. WaveReduction (whole-wave section Shape::Active)
+            for &wave64 in &bools {
+                for &group in &groups {
+                    for &want_once in &bools {
+                        for &storage in &bools {
+                            let lds_granules = if storage { 0 } else { 64 };
+                            let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                push_v_mov_src(code, 8, 128);
+                                let skip = begin_div_guard(code, want_once);
+                                if wave64 {
+                                    push_s_or_saveexec_b64(code, 4, 193);
+                                    push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x161);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x162);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x164);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x168);
+                                    push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                                    push_v_add_nc_u32(code, 2, 256 + 3, 2);
+                                    push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+                                    push_v_readlane_b32_src(code, 7, 256 + 2, 160);
+                                    push_v_mov_src(code, 3, 6);
+                                    push_v_add_nc_u32(code, 8, 7, 3);
+                                    push_s_mov_b64(code, crate::ir::EXEC, 4);
+                                } else {
+                                    push_s_or_saveexec_b32(code, 4, 193);
+                                    push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x161);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x162);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x164);
+                                    push_v_add_nc_u32_dpp16(code, 2, 2, 2, 0x168);
+                                    push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                                    push_v_add_nc_u32(code, 8, 256 + 3, 2);
+                                    push_s_mov_src(code, crate::ir::EXEC, 4);
                                 }
-                                (ExchangeMode::None, _) => {
-                                    assert!(!exch, "{tag}");
-                                    assert!(
-                                        result.is_err(),
-                                        "{tag}: HalfSum exchange_mode=None must refuse; got {:?}",
-                                        result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
-                                    );
+                                end_div_guard(code, skip);
+                                push_image_store_2d(code, 8, 0, 12);
+                            });
+                            for &local in &bools {
+                                let (p, _st, _io, _res, resolved, result) =
+                                    run_cell(&native, None, local, true, storage, 8190);
+                                let tag = format!(
+                                    "WaveReduction wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
+                                );
+                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                let save_name = if wave64 {
+                                    "s_or_saveexec_b64"
+                                } else {
+                                    "s_or_saveexec_b32"
+                                };
+                                let (site_b, _) = site_of_inst(&p, save_name);
+                                let secs = super::super::wave::sections(&p, site_b);
+                                let out_w = secs
+                                    .values()
+                                    .flat_map(|s| s.shapes.iter())
+                                    .find_map(|(&w, sh)| {
+                                        matches!(sh, super::super::wave::Shape::Active(..)).then_some(w)
+                                    })
+                                    .expect("Shape::Active output");
+                                let key = SiteKey::WaveReduction(out_w);
+                                match &resolved {
+                                    Ok(rp) => {
+                                        let mode = rp.plan.mode(key);
+                                        if !wave64 || group <= 32 {
+                                            assert_eq!(
+                                                mode,
+                                                if local { SiteMode::None } else { SiteMode::OneHostWave },
+                                                "{tag}"
+                                            );
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.is_empty(), "{tag}");
+                                            assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else if local {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            if let Ok(l) = &result {
+                                                assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                assert!(l.calls_to("dx.op.barrier").len() <= 1, "{tag}");
+                                            }
+                                        } else if want_once && storage {
+                                            assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.contains(&key), "{tag}");
+                                            assert_eq!(l.wave_size, Some(32), "{tag}");
+                                            assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(result.is_err(), "{tag}");
+                                        }
+                                    }
+                                    Err(_) => assert!(result.is_err(), "{tag}"),
                                 }
-                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. WideBranch (structure_wide on a PerLane branch)
-            for &group in &groups {
-                for &want_once in &bools {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 0 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            push_v_mov_src(code, 3, 128);
-                            let skip = begin_div_guard(code, want_once);
-                            push_v_and_b32(code, 1, 129, 0);
-                            push_v_cmp_ne_u32_vcc(code, 128, 1);
-                            let to_arm2 = code.len();
-                            code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccnz arm2
-                            push_v_mov_src(code, 3, 129);
-                            let to_join = code.len();
-                            code.extend_from_slice(&0u32.to_le_bytes());
-                            let arm2 = code.len();
-                            patch_s_cbranch(code, to_arm2, 0x007, arm2);
-                            push_v_mov_src(code, 3, 135);
-                            let join = code.len();
-                            patch_s_cbranch(code, to_join, 0x002, join);
-                            end_div_guard(code, skip);
-                            push_image_store_2d(code, 3, 0, 12);
-                        });
-                        let p0 = crate::spill::build(&native).expect("ir build");
-                        let wide_d = p0
-                            .blocks
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, b)| b.insts.iter().any(|i| i.name() == "v_cmp_ne_u32"))
-                            .map(|(idx, _)| idx)
-                            .next_back()
-                            .expect("wide_d");
-                        let wide: HashSet<usize> = [wide_d].into_iter().collect();
-                        let st_wide =
-                            crate::structure::structure_wide(&p0, &wide).expect("structure_wide");
-                        assert!(st_wide.wide.contains(&wide_d));
-
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, Some(&st_wide), local, true, storage, 8190);
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let kind = ExchangeKind::WideBranch;
-                            let mode = u.exchange_mode(wide_d, kind);
-                            let exch = u.exchange_at(wide_d, kind);
-                            let tag = format!(
-                                "WideBranch group={group} once={want_once} local={local} storage={storage}"
-                            );
-                            if group <= 32 {
-                                assert_eq!(mode, ExchangeMode::None, "{tag}");
-                            }
-                            match (mode, local) {
-                                (ExchangeMode::HalvesExchange, false) => {
-                                    assert!(exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.wave_size, Some(32), "{tag}");
-                                    assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::None, _) => {
-                                    assert!(!exch, "{tag}");
-                                    assert!(result.is_err(), "{tag}");
-                                }
-                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
                             }
                         }
                     }
                 }
             }
 
-            // 5b. WideBranch on a scalar branch without wave_any (st.wave_any[d] == None)
-            for &group in &groups {
-                for &storage in &bools {
-                    let lds_granules = if storage { 0 } else { 64 };
-                    let native = build_cs([group, 1, 1], lds_granules, |code| {
-                        emit_per_lane_s6(code);
-                        push_v_mov_src(code, 3, 128);
-                        push_s_cmp_eq_u32(code, 6, 129);
-                        let to_skip = code.len();
-                        code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
-                        push_v_readfirstlane_b32(code, 8, 0);
-                        push_v_mov_src(code, 3, 8);
-                        let skip = code.len();
-                        patch_s_cbranch(code, to_skip, 0x004, skip);
-                        push_image_store_2d(code, 3, 0, 12);
-                    });
-                    let p0 = crate::spill::build(&native).expect("ir build");
-                    let cmp_b = block_of_inst(&p0, "s_cmp_eq_u32");
-                    let wide: HashSet<usize> = [cmp_b].into_iter().collect();
-                    let st_wide =
-                        crate::structure::structure_wide(&p0, &wide).expect("structure_wide");
-                    assert!(st_wide.wide.contains(&cmp_b));
-                    assert!(
-                        st_wide.wave_any[cmp_b].is_none(),
-                        "scalar s_cbranch_scc0 must have wave_any == None"
-                    );
-                    let body_b = block_of_inst(&p0, "v_readfirstlane_b32");
-
-                    for &local in &bools {
-                        let (p, st, io, res, result) =
-                            run_cell(&native, Some(&st_wide), local, true, storage, 8190);
-                        let ctx = Context {
-                            io: Some(&io),
-                            threads: Some([group, 1, 1]),
-                            native: Some(&native),
-                            res: Some(&res),
-                            own_bits: None,
-                            local,
-                            exchange_storage: storage && !local,
-                        };
-                        let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                        let tag = format!(
-                            "WideBranch(scalar no wave_any) group={group} local={local} storage={storage}"
-                        );
-                        assert!(!u.once_barrier(body_b), "{tag}");
-                        assert!(
-                            result.is_err(),
-                            "{tag}: scalar wide branch without wave_any must refuse; got {:?}",
-                            result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
-                        );
+            // 6. HalfSum (Shape::Active(Op::AddH) â€” requires wave64 && group % 64 == 0)
+            for &wave64 in &bools {
+                for &group in &groups {
+                    for &want_once in &bools {
+                        for &storage in &bools {
+                            let lds_granules = if storage { 0 } else { 64 };
+                            let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                push_v_mov_src(code, 8, 128);
+                                let skip = begin_div_guard(code, want_once);
+                                if wave64 {
+                                    push_s_or_saveexec_b64(code, 4, 193);
+                                    push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x161);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x162);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x164);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x168);
+                                    push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                                    push_v_add_f16(code, 2, 256 + 3, 2);
+                                    push_v_readlane_b32_src(code, 6, 256 + 2, 128);
+                                    push_v_readlane_b32_src(code, 7, 256 + 2, 160);
+                                    push_v_mov_src(code, 3, 7);
+                                    push_v_add_f16(code, 8, 6, 3);
+                                    push_s_mov_b64(code, crate::ir::EXEC, 4);
+                                } else {
+                                    push_s_or_saveexec_b32(code, 4, 193);
+                                    push_v_cndmask_b32_vop3(code, 2, 128, 256, 4);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x161);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x162);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x164);
+                                    push_v_add_f16_dpp16(code, 2, 2, 2, 0x168);
+                                    push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                                    push_v_add_f16(code, 8, 256 + 3, 2);
+                                    push_s_mov_src(code, crate::ir::EXEC, 4);
+                                }
+                                end_div_guard(code, skip);
+                                push_image_store_2d(code, 8, 0, 12);
+                            });
+                            for &local in &bools {
+                                let (p, _st, _io, _res, resolved, result) =
+                                    run_cell(&native, None, local, true, storage, 8190);
+                                let tag = format!(
+                                    "HalfSum wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
+                                );
+                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                let save_name = if wave64 {
+                                    "s_or_saveexec_b64"
+                                } else {
+                                    "s_or_saveexec_b32"
+                                };
+                                let (site_b, _) = site_of_inst(&p, save_name);
+                                let secs = super::super::wave::sections(&p, site_b);
+                                let out_w = secs
+                                    .values()
+                                    .flat_map(|s| s.shapes.iter())
+                                    .find_map(|(&w, sh)| {
+                                        matches!(
+                                            sh,
+                                            super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..)
+                                        )
+                                        .then_some(w)
+                                    })
+                                    .expect("Shape::Active(AddH) output");
+                                let key = SiteKey::HalfSum(out_w);
+                                match &resolved {
+                                    Ok(rp) => {
+                                        let mode = rp.plan.mode(key);
+                                        if wave64 && group.is_multiple_of(64) && want_once && storage && !local {
+                                            assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.contains(&key), "{tag}");
+                                            assert_eq!(l.wave_size, Some(32), "{tag}");
+                                            assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(
+                                                result.is_err(),
+                                                "{tag}: HalfSum without HalvesExchange must refuse; got {:?}",
+                                                result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                                            );
+                                        }
+                                    }
+                                    Err(_) => assert!(result.is_err(), "{tag}"),
+                                }
+                            }
+                        }
                     }
                 }
             }
 
-            // 6. DsRead after LDS write (split_lds barriers)
-            for &group in &groups {
-                for &want_once in &bools {
-                    for &storage in &bools {
-                        let lds_granules = if storage { 1 } else { 64 };
-                        let native = build_cs([group, 1, 1], lds_granules, |code| {
-                            push_v_lshlrev_b32(code, 4, 130, 0); // v4 = v0 << 2
-                            push_v_mov_src(code, 2, 128); // v2 = 0 (uniform LDS addr)
-                            push_v_mov_src(code, 7, 128);
-                            let skip = begin_div_guard(code, want_once);
-                            push_ds_write_b32(code, 4, 0);
-                            push_ds_read_b32(code, 7, 2);
-                            push_v_readfirstlane_b32_src(code, 6, 256 + 7); // depends on DsRead uniformity!
-                            push_v_mov_src(code, 7, 6);
-                            end_div_guard(code, skip);
-                            push_image_store_2d(code, 7, 0, 12);
-                        });
-                        for &local in &bools {
-                            let (p, st, io, res, result) =
-                                run_cell(&native, None, local, true, storage, 8192);
-                            let site_b = block_of_inst(&p, "ds_read_b32");
-                            let ctx = Context {
-                                io: Some(&io),
-                                threads: Some([group, 1, 1]),
-                                native: Some(&native),
-                                res: Some(&res),
-                                own_bits: None,
-                                local,
-                                exchange_storage: storage && !local,
-                            };
-                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
-                            let kind = ExchangeKind::DsRead;
-                            let mode = u.exchange_mode(site_b, kind);
-                            let exch = u.exchange_at(site_b, kind);
-                            let tag = format!(
-                                "DsRead group={group} once={want_once} local={local} storage={storage}"
-                            );
-                            match (mode, local) {
-                                (ExchangeMode::HalvesExchange, false) => {
-                                    assert!(exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.wave_size, Some(32), "{tag}");
-                                    // split_lds barriers before ds_write and ds_read (no rfl exchange)
-                                    assert!(l.calls_to("dx.op.barrier").len() >= 2, "{tag}");
-                                    assert!(l.lds_meetings[0] >= 2, "{tag}: {:?}", l.lds_meetings);
-                                    // Verify v7 was proven uniform by DsRead sync (no extra rfl exchange)
-                                    assert!(
-                                        u.use_class(
-                                            p.blocks[site_b]
+            // 7. WideBranch (structure_wide on a PerLane branch)
+            for &wave64 in &bools {
+                for &group in &groups {
+                    for &want_once in &bools {
+                        for &storage in &bools {
+                            let lds_granules = if storage { 0 } else { 64 };
+                            let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                push_v_mov_src(code, 3, 128);
+                                let skip = begin_div_guard(code, want_once);
+                                push_v_and_b32(code, 1, 129, 0);
+                                push_v_cmp_ne_u32_vcc(code, 128, 1);
+                                let to_arm2 = code.len();
+                                code.extend_from_slice(&0u32.to_le_bytes());
+                                push_v_mov_src(code, 3, 129);
+                                let to_join = code.len();
+                                code.extend_from_slice(&0u32.to_le_bytes());
+                                let arm2 = code.len();
+                                patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                                push_v_mov_src(code, 3, 135);
+                                let join = code.len();
+                                patch_s_cbranch(code, to_join, 0x002, join);
+                                end_div_guard(code, skip);
+                                push_image_store_2d(code, 3, 0, 12);
+                            });
+                            let p0 = crate::spill::build(&native).expect("ir build");
+                            let wide_d = p0
+                                .blocks
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, b)| b.insts.iter().any(|i| i.name() == "v_cmp_ne_u32"))
+                                .map(|(idx, _)| idx)
+                                .next_back()
+                                .expect("wide_d");
+                            let wide: HashSet<usize> = [wide_d].into_iter().collect();
+                            let st_wide =
+                                crate::structure::structure_wide(&p0, &wide).expect("structure_wide");
+                            assert!(st_wide.wide.contains(&wide_d));
+                            let key = SiteKey::WideBranch(wide_d);
+
+                            for &local in &bools {
+                                let (_p, _st, _io, _res, resolved, result) =
+                                    run_cell(&native, Some(&st_wide), local, true, storage, 8190);
+                                let tag = format!(
+                                    "WideBranch wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
+                                );
+                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                match &resolved {
+                                    Ok(rp) => {
+                                        let mode = rp.plan.mode(key);
+                                        if group <= 32 {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            if wave64 {
+                                                assert!(result.is_err(), "{tag}");
+                                            } else {
+                                                let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                                assert!(l.emitted_sites.is_empty(), "{tag}");
+                                                assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                                validate_dxil(&l.dxil);
+                                            }
+                                        } else if !wave64 {
+                                            assert_eq!(
+                                                mode,
+                                                if local { SiteMode::None } else { SiteMode::OneHostWave },
+                                                "{tag}"
+                                            );
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.is_empty(), "{tag}");
+                                            assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else if want_once && storage && !local {
+                                            assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.contains(&key), "{tag}");
+                                            assert_eq!(l.wave_size, Some(32), "{tag}");
+                                            assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(result.is_err(), "{tag}");
+                                        }
+                                    }
+                                    Err(_) => assert!(result.is_err(), "{tag}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 8. DsReadBlock (ds_write + ds_read + v_readfirstlane)
+            for &wave64 in &bools {
+                for &group in &groups {
+                    for &want_once in &bools {
+                        for &storage in &bools {
+                            let lds_granules = if storage { 1 } else { 64 };
+                            let native = build_cs_wave(wave64, [group, 1, 1], lds_granules, |code| {
+                                push_v_lshlrev_b32(code, 4, 130, 0);
+                                push_v_mov_src(code, 2, 128);
+                                push_v_mov_src(code, 7, 128);
+                                let skip = begin_div_guard(code, want_once);
+                                push_ds_write_b32(code, 4, 0);
+                                push_ds_read_b32(code, 7, 2);
+                                push_v_readfirstlane_b32_src(code, 6, 256 + 7);
+                                push_v_mov_src(code, 7, 6);
+                                end_div_guard(code, skip);
+                                push_image_store_2d(code, 7, 0, 12);
+                            });
+                            for &local in &bools {
+                                let (p, _st, _io, _res, resolved, result) =
+                                    run_cell(&native, None, local, true, storage, 8192);
+                                let tag = format!(
+                                    "DsReadBlock wave64={wave64} group={group} once={want_once} local={local} storage={storage}"
+                                );
+                                assert_plan_and_emitted(&tag, &resolved, &result);
+                                let (site_b, _) = site_of_inst(&p, "ds_read_b32");
+                                let key = SiteKey::DsReadBlock(site_b);
+                                match &resolved {
+                                    Ok(rp) => {
+                                        let u = rp.uniformity.as_ref().expect("u");
+                                        let mode = rp.plan.mode(key);
+                                        if !wave64 || group <= 32 {
+                                            let exp = if !local && want_once {
+                                                SiteMode::OneHostWave
+                                            } else {
+                                                SiteMode::None
+                                            };
+                                            assert_eq!(mode, exp, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.is_empty(), "{tag}");
+                                            assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else if !local && want_once && storage {
+                                            assert_eq!(mode, SiteMode::HalvesExchange, "{tag}");
+                                            assert!(rp.plan.split_lds, "{tag}");
+                                            let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                            assert!(l.emitted_sites.contains(&key), "{tag}");
+                                            assert_eq!(l.wave_size, Some(32), "{tag}");
+                                            assert!(l.calls_to("dx.op.barrier").len() >= 2, "{tag}");
+                                            assert!(l.lds_meetings[0] >= 2, "{tag}: {:?}", l.lds_meetings);
+                                            let v7 = p.blocks[site_b]
                                                 .insts
                                                 .iter()
                                                 .find(|i| i.name() == "ds_read_b32")
                                                 .unwrap()
                                                 .write(Reg::V(7))
-                                                .unwrap(),
-                                            site_b
-                                        ) <= Class::WaveUniform,
-                                        "{tag}"
-                                    );
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::OneHostWave, false) => {
-                                    assert!(!exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                    assert_eq!(l.lds_meetings, [0, 0], "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::None, false) => {
-                                    assert!(!exch, "{tag}");
-                                    if group <= 32 {
-                                        // One-host-wave divergent DsRead: no split_lds barrier.
-                                        let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                        assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                        validate_dxil(&l.dxil);
-                                    } else {
-                                        // group >= 64 with !storage or !once_barrier: must refuse
-                                        // (EXCHANGE_TGSM or needs_every_lane), never emit un-synced split_lds!
-                                        assert!(
-                                            result.is_err(),
-                                            "{tag}: expected refusal when DsRead exchange_mode=None on group={group}; got {:?}",
-                                            result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
-                                        );
+                                                .unwrap();
+                                            assert!(u.use_class(v7, site_b) <= Class::WaveUniform, "{tag}");
+                                            validate_dxil(&l.dxil);
+                                        } else if local {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                        } else {
+                                            assert_eq!(mode, SiteMode::None, "{tag}");
+                                            assert!(result.is_err(), "{tag}");
+                                        }
                                     }
+                                    Err(_) => assert!(result.is_err(), "{tag}"),
                                 }
-                                (ExchangeMode::None, true) => {
-                                    assert!(!exch, "{tag}");
-                                    // Under approx local waves: either refused or lowered without halves exchange.
-                                    if let Ok(l) = result && group <= 32 {
-                                        assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
-                                    }
-                                }
-                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
                             }
                         }
                     }
