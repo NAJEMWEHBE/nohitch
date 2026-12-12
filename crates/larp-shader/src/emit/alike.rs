@@ -78,13 +78,31 @@ impl Alike {
         }
     }
 
+    /// Divergent loop-test blocks: branches at which lanes may part (`!self.together[d]`)
+    /// that are reached again from themselves and rejoin, so lanes pass through `d` a
+    /// different number of times.
+    pub(super) fn own_loop_tests(&self, st: &Structured) -> Vec<bool> {
+        super::lower::loop_test_blocks(
+            st,
+            self.regions
+                .iter()
+                .filter(|(d, _)| !self.together[*d])
+                .map(|(d, r)| (*d, r.as_slice())),
+        )
+    }
+
     /// The branches (by block) at which lanes may part whose regions hold a block of `needs`,
     /// or `None` if one of them is not a branch on a lane mask (the wave's decision is then
     /// not one the halves can vote on).
     pub(super) fn branches_around(&self, st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+        let tests = self.own_loop_tests(st);
         let mut out = Vec::new();
         for (d, region) in &self.regions {
-            if !self.together[*d] && needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
+            if !self.together[*d]
+                && needs
+                    .iter()
+                    .any(|&b| region.get(b).copied().unwrap_or(false) || b == *d && tests[*d])
+            {
                 // A branch on a scalar the lanes do not hold alike is not one the halves can
                 // vote on. It may only be so because the wave does not stand together where
                 // the scalar is made (a wave OR that steers the loop the branch closes): the

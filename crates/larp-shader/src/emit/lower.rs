@@ -857,6 +857,15 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
 /// through it a different number of times, and all of them run on behind the loop. None with
 /// an indirect exit.
 pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
+    let regions = lane_regions(st)?;
+    Some(loop_test_blocks(st, regions.iter().map(|(d, r)| (*d, r.as_slice()))))
+}
+
+/// [`own_loop_tests`] over a caller-supplied list of divergent branch regions.
+pub(super) fn loop_test_blocks<'a>(
+    st: &Structured,
+    regions: impl IntoIterator<Item = (usize, &'a [bool])>,
+) -> Vec<bool> {
     let n = st.exits.len();
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
@@ -866,14 +875,14 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
         }
     };
     let mut tests = vec![false; n];
-    for (d, region) in lane_regions(st)? {
+    for (d, region) in regions {
         // what the branch leads to: its region, and the blocks the region ends at
         let next: Vec<usize> = (0..n).filter(|&b| b == d || region[b]).flat_map(succ).collect();
         let again = region[d] || next.contains(&d);
         let rejoin = next.iter().any(|&b| b != d && !region[b]);
         tests[d] = again && rejoin;
     }
-    Some(tests)
+    tests
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -1022,9 +1031,11 @@ pub(super) fn scalar_escapes(p: &Program, st: &Structured) -> Option<Vec<(usize,
 /// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
 /// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
 pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
+    let regions = lane_regions(st)?;
+    let tests = loop_test_blocks(st, regions.iter().map(|(d, r)| (*d, r.as_slice())));
     let mut out = Vec::new();
-    for (d, region) in lane_regions(st)? {
-        if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
+    for (d, region) in regions {
+        if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false) || b == d && tests[d]) {
             st.wave_any.get(d).copied().flatten()?;
             out.push(d);
         }
@@ -2569,6 +2580,58 @@ impl<'a> Lower<'a> {
             }
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
+            // A `v_readfirstlane_b32` of a non-uniform, non-waterfall VGPR reads the
+            // console wave's first active lane across 32-lane halves (unlike scalar-derived
+            // VGPRs that the compiler moves back to SGPRs with the same value in every lane).
+            let raw_firstlane = |i: &Inst| {
+                i.name() == "v_readfirstlane_b32"
+                    && !i.writes.first().is_some_and(|w| x.res.waterfall.reads.contains(&w.1))
+                    && matches!(&i.fields, Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Vector { .. })))
+            };
+            let mut pre_every: Option<Option<Vec<bool>>> = None;
+            let mut pre_once: Option<Option<Vec<bool>>> = None;
+            let crosses_firstlane = if insts().any(raw_firstlane) {
+                if super::by_hash::current_lowering().alike {
+                    alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
+                }
+                let every = match &alike {
+                    Some(a) => Some(a.all.clone()),
+                    None => all_lane_blocks(x.st),
+                };
+                let once = every.as_ref().map(|all| {
+                    let tests = match &alike {
+                        Some(a) => a.own_loop_tests(x.st),
+                        None => own_loop_tests(x.st).unwrap_or_default(),
+                    };
+                    all.iter()
+                        .enumerate()
+                        .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
+                        .collect::<Vec<bool>>()
+                });
+                let uniform_check = if alike.is_none() {
+                    Some(lane_uniform(p, x.st, once.as_deref().unwrap_or(&[])))
+                } else {
+                    None
+                };
+                let crosses = p.blocks.iter().enumerate().any(|(b, blk)| {
+                    blk.insts.iter().any(|i| {
+                        if !raw_firstlane(i) {
+                            return false;
+                        }
+                        let Fields::Valu(v) = &i.fields else { unreachable!() };
+                        let Some(&Operand::Vector { reg, .. }) = v.src.first() else { unreachable!() };
+                        !i.read(Reg::V(reg)).is_some_and(|val| match &alike {
+                            Some(al) => al.holds(val, b),
+                            None => uniform_check.as_ref().is_some_and(|u| u.contains(&val)),
+                        })
+                    })
+                });
+                pre_every = Some(every);
+                pre_once = Some(once);
+                crosses
+            } else {
+                false
+            };
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2581,7 +2644,8 @@ impl<'a> Lower<'a> {
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || lane_constant_masks(x.st)
+            }) || crosses_firstlane
+                || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
                 || !x.st.wide.is_empty();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
@@ -2593,9 +2657,9 @@ impl<'a> Lower<'a> {
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
             // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
-            // group over 32 threads with LDS): those still need 64-lane waves.
+            // `v_readlane`, `v_writelane`, non-uniform `v_readfirstlane`, `ds_permute`, masks as
+            // numbers or lane-constant masks), nor when LDS may be shared within the console wave
+            // without barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_uses_wave32() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
                     let n = i.name();
@@ -2603,7 +2667,8 @@ impl<'a> Lower<'a> {
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
                         || reads_mask_as_data(x.st, i)
-                }) || lane_constant_masks(x.st)
+                }) || crosses_firstlane
+                    || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
@@ -2618,12 +2683,15 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if super::by_hash::current_lowering().alike {
+                    if alike.is_none() && super::by_hash::current_lowering().alike {
                         alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
                     }
-                    let every = match &alike {
-                        Some(a) => Some(a.all.clone()),
-                        None => all_lane_blocks(x.st),
+                    let every = match pre_every {
+                        Some(e) => e,
+                        None => match &alike {
+                            Some(a) => Some(a.all.clone()),
+                            None => all_lane_blocks(x.st),
+                        },
                     };
                     if let Some(all) = every {
                         let within = |blocks: &[bool]| {
@@ -2634,7 +2702,6 @@ impl<'a> Lower<'a> {
                             })
                         };
                         let split = s.lds_dwords > 0 && group > 32;
-                        let mut lds_ok = !split || within(&all);
                         // A barrier is passed by every thread of the group, each time: not so
                         // in the test of a loop each lane leaves on its own, which the lanes
                         // pass a different number of times ([`own_loop_tests`]) – a thread
@@ -2644,34 +2711,36 @@ impl<'a> Lower<'a> {
                         // its four loops over a thread's share of the tile list, `ds_add_u32`
                         // and `ds_add_rtn_u32` in them; on an RTX 5090 tiles drop out of the
                         // list whenever the host waves of the group go around a different
-                        // number of times). For the accesses' barriers such a block counts
-                        // with those only some lanes run: the waves meet before the loop and
-                        // behind it ([`lds_meetings`]), as the console has no barrier in the
-                        // loop either. Where that cannot keep the order (a read and a write
-                        // in the loop) the accesses keep their barriers as before.
-                        let tests = own_loop_tests(x.st).unwrap_or_default();
-                        let once: Vec<bool> = all
-                            .iter()
-                            .enumerate()
-                            .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
-                            .collect();
-                        if split && !own_barriers && !within(&once) {
+                        // number of times). Both LDS barriers and cross-half exchanges require
+                        // `once`, so neither puts a group barrier inside a divergent per-lane
+                        // loop test block (for `by_hash::ALIKE`, only loops whose test is not
+                        // wave-uniform count as divergent).
+                        let once: Vec<bool> = match pre_once.flatten() {
+                            Some(o) => o,
+                            None => {
+                                let tests = match &alike {
+                                    Some(a) => a.own_loop_tests(x.st),
+                                    None => own_loop_tests(x.st).unwrap_or_default(),
+                                };
+                                all.iter()
+                                    .enumerate()
+                                    .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
+                                    .collect()
+                            }
+                        };
+                        let mut lds_ok = !split || within(&once);
+                        if split && !own_barriers && !lds_ok {
                             let lane = half_lane(p, x.native);
                             if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
-                                lds_meet = Some((once, meet));
-                                lds_ok = true;
-                            } else if !lds_ok
-                                && let Some(meet) = lds_meetings(p, x.st, &all, lane)
-                            {
-                                lds_meet = Some((all.clone(), meet));
+                                lds_meet = Some((once.clone(), meet));
                                 lds_ok = true;
                             }
                         }
                         if !lds_ok && !own_barriers {
-                            // (the blocks whose LDS accesses not every lane runs: with the
+                            // (the blocks whose LDS accesses not every lane runs once: with the
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
-                                if !all.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
+                                if !once.get(b).copied().unwrap_or(false) && blk.insts.iter().any(lds) {
                                     need(b);
                                 }
                             }
@@ -2685,7 +2754,7 @@ impl<'a> Lower<'a> {
                                 // lane leaves on its own)
                                 let (blocks, meet) = match &lds_meet {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
-                                    None => (&all[..], None),
+                                    None => (&once[..], None),
                                 };
                                 lds_left = lds_left_out(p, x.st, blocks, meet);
                             }
@@ -2693,7 +2762,7 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
-                                exchange = Some((s.lds_dwords, group <= 32, all));
+                                exchange = Some((s.lds_dwords, group <= 32, once));
                                 if !own_barriers {
                                     s.lds_dwords += 2 * group.div_ceil(64);
                                 }
@@ -15294,5 +15363,588 @@ mod tests {
         // A documented limit: each constant's bit 15 is not read.
         let chosen = Source::Phi { block: 0, args: vec![immediate(true), immediate(true)] };
         assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &chosen), Ok(false));
+    }
+}
+
+#[cfg(test)]
+mod wave64_barrier_gating_tests {
+    use super::*;
+    use crate::dxbc::Container;
+    use crate::native::{ComputeIo, RootParam};
+    use std::sync::Mutex;
+
+    static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+        let _guard = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore(prev);
+        f()
+    }
+
+    fn empty_dxbc() -> Vec<u8> {
+        let mut out = Vec::with_capacity(32);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]); // digest
+        out.extend_from_slice(&1u16.to_le_bytes()); // major
+        out.extend_from_slice(&0u16.to_le_bytes()); // minor
+        out.extend_from_slice(&32u32.to_le_bytes()); // total size
+        out.extend_from_slice(&0u32.to_le_bytes()); // part count
+        out
+    }
+
+    fn push_s_mov_lit(code: &mut Vec<u8>, sdst: u8, lit: u32) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x003 << 8) | 0xFF;
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&lit.to_le_bytes());
+    }
+
+    fn push_s_add_u32(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
+        let w0 = (0x2_u32 << 30) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_cmp_lt_u32(code: &mut Vec<u8>, src0: u8, src1: u8) {
+        let w0 = (0x17E_u32 << 23) | (0x00a << 16) | (u32::from(src1) << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_bcnt1_i32_b64(code: &mut Vec<u8>, sdst: u8, src0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x010 << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_load_dwordx8(code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32) {
+        let w0 = (0x3D_u32 << 26) | (0x003 << 18) | (u32::from(sdst) << 6) | u32::from(sbase >> 1);
+        let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_s_cbranch(code: &mut Vec<u8>, op: u32, target_byte: usize) {
+        let next = code.len() + 4;
+        let rel = ((target_byte as isize - next as isize) / 4) as i16;
+        let w0 = (0x17F_u32 << 23) | (op << 16) | u32::from(rel as u16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_endpgm(code: &mut Vec<u8>) {
+        let w0 = (0x17F_u32 << 23) | (1 << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_mov_src(code: &mut Vec<u8>, vdst: u8, src0: u32) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | (src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_rcp_f32(code: &mut Vec<u8>, vdst: u8, src0: u32) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x02a << 9) | (src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_readfirstlane_b32(code: &mut Vec<u8>, sdst: u8, vsrc: u8) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(sdst) << 17) | (0x002 << 9) | (256 + u32::from(vsrc));
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_add_nc_u32(code: &mut Vec<u8>, vdst: u8, src0: u32, vsrc1: u8) {
+        let w0 = (0x025_u32 << 25)
+            | (u32::from(vdst) << 17)
+            | (u32::from(vsrc1) << 9)
+            | (src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_lshlrev_b32(code: &mut Vec<u8>, vdst: u8, src0: u32, vsrc1: u8) {
+        let w0 = (0x01a_u32 << 25)
+            | (u32::from(vdst) << 17)
+            | (u32::from(vsrc1) << 9)
+            | (src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_cmp_lt_u32_vcc(code: &mut Vec<u8>, src0: u32, vsrc1: u8) {
+        let w0 = (0x3E_u32 << 25)
+            | (0x0c1 << 17)
+            | (u32::from(vsrc1) << 9)
+            | (src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_cmp_eq_u32_vop3(code: &mut Vec<u8>, sdst: u8, src0: u32, src1: u32) {
+        let w0 = (0x35_u32 << 26) | (0x0c2 << 16) | u32::from(sdst);
+        let w1 = (src0 & 0x1FF) | ((src1 & 0x1FF) << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_v_readlane_b32(code: &mut Vec<u8>, sdst: u8, vsrc: u8, lane_src: u32) {
+        let w0 = (0x35_u32 << 26) | (0x360 << 16) | u32::from(sdst);
+        let w1 = (256 + u32::from(vsrc)) | ((lane_src & 0x1FF) << 9);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_ds_write_b32(code: &mut Vec<u8>, vaddr: u8, vdata: u8) {
+        let w0 = (0x36_u32 << 26) | (0x00d << 18);
+        let w1 = u32::from(vaddr) | (u32::from(vdata) << 8);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_ds_read_b32(code: &mut Vec<u8>, vdst: u8, vaddr: u8) {
+        let w0 = (0x36_u32 << 26) | (0x036 << 18);
+        let w1 = u32::from(vaddr) | (u32::from(vdst) << 24);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_ds_swizzle_b32(code: &mut Vec<u8>, vdst: u8, vaddr: u8, offset: u16) {
+        let w0 = (0x36_u32 << 26) | (0x035 << 18) | u32::from(offset);
+        let w1 = u32::from(vaddr) | (u32::from(vdst) << 24);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn push_image_store_2d(code: &mut Vec<u8>, vdata: u8, vaddr: u8, srsrc: u8) {
+        // Populate all 4 channels (image_store requires dmask=0xF) and store to 2D UAV.
+        push_v_mov_src(code, vdata + 1, 256 + u32::from(vdata));
+        push_v_mov_src(code, vdata + 2, 256 + u32::from(vdata));
+        push_v_mov_src(code, vdata + 3, 256 + u32::from(vdata));
+        let w0 = (0x3C_u32 << 26) | (0x008 << 18) | (0xF << 8) | (1 << 3);
+        let w1 = u32::from(vaddr) | (u32::from(vdata) << 8) | (u32::from(srsrc >> 2) << 16);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
+    fn build_cs(
+        threads: [u32; 3],
+        lds_granules: u32,
+        body: impl FnOnce(&mut Vec<u8>),
+    ) -> NativeProgram {
+        let mut code = Vec::new();
+        // s0 = UAV descriptor table address, s1 = 0 -> load 2D UAV descriptor into s[12:19].
+        push_s_mov_lit(&mut code, 1, 0);
+        push_s_load_dwordx8(&mut code, 12, 0, 0);
+        body(&mut code);
+        push_s_endpgm(&mut code);
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                // 2 user SGPRs (s0 UAV table, s1 high), 2 thread-id VGPRs (v0, v1), optional LDS.
+                rsrc2: (2 << 1) | (1 << 11) | (lds_granules << 15),
+                threads,
+            }),
+            code,
+        }
+    }
+
+    fn lower_once(native: &NativeProgram) -> (crate::ir::Program, Structured, Result<Lowered, ShaderError>, Vec<usize>) {
+        let p = crate::spill::build(native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        take_needs();
+        let r = lower(&parts);
+        let needs = take_needs();
+        (p, st, r, needs)
+    }
+
+    fn emit_full(native: &NativeProgram) -> Result<super::super::HostShader, ShaderError> {
+        let bytes = empty_dxbc();
+        let c = Container::parse(&bytes).expect("empty container");
+        let p = crate::spill::build(native)?;
+        let st = crate::structure::structure(&p)?;
+        let io = crate::io::raise(&p, native)?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let shader = super::super::emit(&c, native, &p, &st, &io, &res)?;
+        validate_dxil(&shader.dxil);
+        Ok(shader)
+    }
+
+    fn validate_dxil(dxil: &[u8]) {
+        let loaded = match crate::emit::validator::Validator::default_path() {
+            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
+            None => crate::emit::validator::Validator::load(None),
+        };
+        if let Ok(mut v) = loaded {
+            let mut container = dxil.to_vec();
+            v.validate(&mut container)
+                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+        }
+    }
+
+    #[test]
+    fn exchange_in_divergent_loop_header_refuses_in_loop_barrier_and_widens() {
+        with_host_max_wave(32, || {
+            // Single-block divergent per-lane loop (each lane iterates v0 + 1 times)
+            // containing v_readlane_b32 in the loop test block.
+            let native_readlane = build_cs([8, 8, 1], 0, |code| {
+                push_v_mov_src(code, 2, 128); // v2 = 0 (counter)
+                push_v_add_nc_u32(code, 3, 129, 0); // v3 = v0 + 1 (per-lane limit)
+                let loop_start = code.len();
+                push_v_readlane_b32(code, 6, 2, 128); // s6 = readlane(v2, 0)
+                push_v_add_nc_u32(code, 2, 129, 2); // v2 += 1
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3); // vcc = (v2 < v3)
+                push_s_cbranch(code, 0x007, loop_start); // s_cbranch_vccnz loop_start
+                push_v_mov_src(code, 10, 6); // v10 = s6
+                push_image_store_2d(code, 10, 0, 12);
+            });
+
+            let (_p, st, r, needs) = lower_once(&native_readlane);
+            let tests = own_loop_tests(&st).expect("own_loop_tests");
+            let loop_block = tests.iter().position(|&t| t).expect("expected divergent loop test block");
+
+            let summary = r.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()));
+            assert!(
+                matches!(&r, Err(ShaderError::Unsupported { what, .. }) if needs_every_lane(what)),
+                "divergent loop header must not accept cross-half exchange barrier; got {summary:?}"
+            );
+            assert!(
+                needs.contains(&loop_block),
+                "need() must record divergent loop header {loop_block}; got {needs:?}"
+            );
+            assert_eq!(
+                branches_around(&st, &needs),
+                Some(vec![loop_block]),
+                "branches_around must widen the divergent loop branch {loop_block}"
+            );
+
+            // Widening `loop_block` (as `widen()` does via `branches_around`) lets the
+            // 1-wave (8x8) shader lower cleanly with wave-synchronized loop iterations.
+            let st_wide = crate::structure::structure_wide(&_p, &HashSet::from([loop_block]))
+                .expect("structure_wide");
+            let io_w = crate::io::raise(&_p, &native_readlane).expect("io");
+            let res_w = crate::resource::track(&_p, &native_readlane.layout, native_readlane.stage, Some(&st_wide))
+                .expect("res");
+            let wide_parts = Parts {
+                native: &native_readlane,
+                p: &_p,
+                st: &st_wide,
+                io: &io_w,
+                res: &res_w,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let wide_lowered = lower(&wide_parts).expect("widened 8x8 loop must lower cleanly");
+            assert_eq!(wide_lowered.wave_size, Some(32));
+            validate_dxil(&wide_lowered.dxil);
+
+            // End-to-end emit for 8x8 and 16x16 both succeed without in-loop barriers.
+            emit_full(&native_readlane).expect("8x8 shader must lower cleanly");
+
+            // Same pattern with mask_dword (s_bcnt1_i32_b64) in the divergent loop header.
+            let native_mask = build_cs([8, 8, 1], 0, |code| {
+                push_v_mov_src(code, 2, 128); // v2 = 0
+                push_v_add_nc_u32(code, 3, 129, 0); // v3 = v0 + 1
+                let loop_start = code.len();
+                push_v_cmp_eq_u32_vop3(code, 4, 256 + 2, 128); // s[4:5] = (v2 == 0)
+                push_s_bcnt1_i32_b64(code, 6, 4); // s6 = popcnt(s[4:5])
+                push_v_add_nc_u32(code, 2, 129, 2); // v2 += 1
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3); // vcc = (v2 < v3)
+                push_s_cbranch(code, 0x007, loop_start);
+                push_v_mov_src(code, 10, 6);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let (_p2, st2, r2, needs2) = lower_once(&native_mask);
+            let loop_block2 = own_loop_tests(&st2)
+                .expect("own_loop_tests")
+                .iter()
+                .position(|&t| t)
+                .expect("loop block");
+            let summary2 = r2.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()));
+            assert!(
+                matches!(&r2, Err(ShaderError::Unsupported { what, .. }) if needs_every_lane(what)),
+                "mask_dword in divergent loop header must not emit in-loop barrier; got {summary2:?}"
+            );
+            assert!(needs2.contains(&loop_block2));
+
+            // Multi-wave (16x16) group cannot widen, so emit falls back to local waves
+            // with only the single entry wave_base barrier (zero in-loop barriers).
+            let mut native_256 = native_readlane.clone();
+            if let StageIo::Cs(cs) = &mut native_256.io {
+                cs.threads = [16, 16, 1];
+            }
+            let emitted_256 = emit_full(&native_256).expect("16x16 shader must fall back cleanly");
+            let (_, _, r_local, _) = with_local_waves_any(|| lower_once(&native_256));
+            let local_256 = r_local.expect("local_waves_any 16x16");
+            assert_eq!(local_256.calls_to("dx.op.barrier").len(), 1);
+            assert_eq!(emitted_256.dxil, local_256.dxil);
+        });
+    }
+
+    #[test]
+    fn lds_read_and_write_in_divergent_loop_header_refuses_in_loop_barrier_and_widens() {
+        with_host_max_wave(32, || {
+            let native = build_cs([8, 8, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0); // v4 = v0 << 2 (LDS byte offset)
+                push_v_mov_src(code, 2, 128); // v2 = 0
+                push_v_add_nc_u32(code, 3, 129, 0); // v3 = v0 + 1 (per-lane limit)
+                let loop_start = code.len();
+                push_ds_write_b32(code, 4, 2); // LDS write in loop header
+                push_ds_read_b32(code, 5, 4); // LDS read in loop header
+                push_v_add_nc_u32(code, 2, 129, 2); // v2 += 1
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3); // vcc = (v2 < v3)
+                push_s_cbranch(code, 0x007, loop_start);
+                push_image_store_2d(code, 5, 0, 12);
+            });
+
+            let (_p, st, r, needs) = lower_once(&native);
+            let loop_block = own_loop_tests(&st)
+                .expect("own_loop_tests")
+                .iter()
+                .position(|&t| t)
+                .expect("expected divergent loop test block");
+
+            let lowered = r.expect("pass 1 lowers at wave 64 when lds_ok is false");
+            assert_eq!(
+                lowered.wave_size,
+                Some(64),
+                "divergent loop header with LDS read+write must not keep split_lds barrier at wave 32"
+            );
+            assert!(
+                needs.contains(&loop_block),
+                "need() must record divergent loop header {loop_block}; got {needs:?}"
+            );
+            assert_eq!(branches_around(&st, &needs), Some(vec![loop_block]));
+
+            // End-to-end emit widens the loop so both host waves meet in lockstep.
+            emit_full(&native).expect("8x8 LDS loop shader must widen and validate");
+
+            // Two-block divergent while-loop: header L writes LDS and branches to body B
+            // (which reads LDS and jumps back to L) or exits. Previously fell back to
+            // `lds_meetings(&all)` and put barriers inside L.
+            let native_two_block = build_cs([8, 8, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0); // v4 = v0 << 2
+                push_v_mov_src(code, 2, 128); // v2 = 0
+                push_v_mov_src(code, 5, 128); // v5 = 0
+                push_v_add_nc_u32(code, 3, 129, 0); // v3 = v0 + 1
+                let head = code.len();
+                push_ds_write_b32(code, 4, 2); // LDS write in loop header L
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3); // vcc = (v2 < v3)
+                let branch_exit_pos = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // placeholder for s_cbranch_vccz exit
+                // Body B:
+                push_ds_read_b32(code, 5, 4); // LDS read in body B
+                push_v_add_nc_u32(code, 2, 129, 2);
+                push_s_cbranch(code, 0x002, head); // s_branch head
+                let exit_pos = code.len();
+                let rel = ((exit_pos as isize - (branch_exit_pos + 4) as isize) / 4) as i16;
+                let w0 = (0x17F_u32 << 23) | (0x006 << 16) | u32::from(rel as u16); // s_cbranch_vccz
+                code[branch_exit_pos..branch_exit_pos + 4].copy_from_slice(&w0.to_le_bytes());
+                push_image_store_2d(code, 5, 0, 12);
+            });
+            let (_p2, st2, r2, needs2) = lower_once(&native_two_block);
+            let head_block = own_loop_tests(&st2)
+                .expect("own_loop_tests")
+                .iter()
+                .position(|&t| t)
+                .expect("expected while-loop header");
+            let lowered2 = r2.expect("two-block pass 1 lowers at wave 64");
+            assert_eq!(lowered2.wave_size, Some(64));
+            assert!(needs2.contains(&head_block));
+            assert_eq!(branches_around(&st2, &needs2), Some(vec![head_block]));
+            emit_full(&native_two_block).expect("two-block 8x8 LDS loop must widen and validate");
+
+            // Write-only divergent loop still succeeds directly via `lds_meetings(&once)`
+            // with meetings placed outside the loop (zero barriers inside the loop).
+            let native_write_only = build_cs([8, 8, 1], 1, |code| {
+                push_v_lshlrev_b32(code, 4, 130, 0);
+                push_v_mov_src(code, 2, 128);
+                push_v_add_nc_u32(code, 3, 129, 0);
+                let loop_start = code.len();
+                push_ds_write_b32(code, 4, 2);
+                push_v_add_nc_u32(code, 2, 129, 2);
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3);
+                push_s_cbranch(code, 0x007, loop_start);
+                push_ds_read_b32(code, 5, 4);
+                push_image_store_2d(code, 5, 0, 12);
+            });
+            let (_p3, _st3, r3, needs3) = lower_once(&native_write_only);
+            let lowered3 = r3.expect("write-only divergent loop must still lower directly");
+            assert_eq!(lowered3.wave_size, Some(32));
+            assert!(needs3.is_empty());
+            validate_dxil(&lowered3.dxil);
+        });
+    }
+
+    #[test]
+    fn scalar_uniform_loop_and_alike_vgpr_loop_keep_direct_exchange() {
+        with_host_max_wave(32, || {
+            // Scalar-condition loop (s_cmp_lt_u32 / s_cbranch_scc1): uniform across all lanes.
+            let native_scalar = build_cs([8, 8, 1], 0, |code| {
+                push_s_mov_lit(code, 4, 0); // s4 = 0
+                let loop_start = code.len();
+                push_v_readlane_b32(code, 6, 0, 128); // s6 = readlane(v0, 0)
+                push_s_add_u32(code, 4, 4, 129); // s4 += 1
+                push_s_cmp_lt_u32(code, 4, 132); // scc = (s4 < 4)
+                push_s_cbranch(code, 0x005, loop_start); // s_cbranch_scc1 loop_start
+                push_v_mov_src(code, 10, 6);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let (_p, _st, r, needs) = lower_once(&native_scalar);
+            let lowered = r.expect("scalar-condition loop must lower directly");
+            assert_eq!(lowered.wave_size, Some(32));
+            assert!(needs.is_empty());
+            // 1 entry wave_base barrier + 2 exchange barriers for v_readlane_b32.
+            assert_eq!(lowered.calls_to("dx.op.barrier").len(), 3);
+            validate_dxil(&lowered.dxil);
+
+            // Wave-uniform VGPR loop counter under by_hash::ALIKE: alike.together[L] == true.
+            let native_alike = build_cs([64, 1, 1], 0, |code| {
+                push_v_mov_src(code, 2, 128); // v2 = 0 (uniform across all lanes)
+                push_v_mov_src(code, 3, 132); // v3 = 4 (uniform across all lanes)
+                let loop_start = code.len();
+                push_v_readlane_b32(code, 6, 0, 128);
+                push_v_add_nc_u32(code, 2, 129, 2); // v2 += 1 (still uniform)
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3); // vcc = (v2 < 4)
+                push_s_cbranch(code, 0x007, loop_start);
+                push_v_mov_src(code, 10, 6);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let _lowering = super::super::by_hash::enter_lowering(super::super::by_hash::Lowering {
+                alike: true,
+                ..Default::default()
+            });
+            let (_p2, _st2, r2, needs2) = lower_once(&native_alike);
+            let lowered2 = r2.expect("by_hash::ALIKE uniform VGPR loop must keep direct exchange");
+            assert_eq!(lowered2.wave_size, Some(32));
+            assert!(needs2.is_empty());
+            assert_eq!(lowered2.calls_to("dx.op.barrier").len(), 3);
+            validate_dxil(&lowered2.dxil);
+        });
+    }
+
+    #[test]
+    fn readfirstlane_of_per_lane_vgpr_enables_console_lanes_and_exchange() {
+        // Wave64 shader whose ONLY cross-lane op is v_readfirstlane_b32 of per-lane v0.
+        let native_only = build_cs([8, 8, 1], 0, |code| {
+            push_v_readfirstlane_b32(code, 6, 0); // s6 = firstlane(v0)
+            push_v_mov_src(code, 10, 6);
+            push_image_store_2d(code, 10, 0, 12);
+        });
+
+        // On a 32-lane host: must detect console_lanes + crosses and exchange across halves.
+        with_host_max_wave(32, || {
+            let (_p, _st, r, _needs) = lower_once(&native_only);
+            let lowered = r.expect("wave64 readfirstlane-only shader must lower");
+            assert_eq!(lowered.wave_size, Some(32));
+            // 1 entry wave_base barrier + 2 exchange_halves barriers.
+            assert_eq!(
+                lowered.calls_to("dx.op.barrier").len(),
+                3,
+                "expected wave_base + exchange_halves barriers for cross-half readfirstlane"
+            );
+            validate_dxil(&lowered.dxil);
+        });
+
+        // On a 64-lane host: must declare WaveSize(64) so Wave32-defaulting hosts keep wave64.
+        with_host_max_wave(64, || {
+            let (_p, _st, r, _needs) = lower_once(&native_only);
+            let lowered = r.expect("wave64 readfirstlane-only shader on 64-lane host must lower");
+            assert_eq!(lowered.wave_size, Some(64));
+            validate_dxil(&lowered.dxil);
+        });
+
+        // Paired only with an intra-half op (ds_swizzle_b32): console_lanes was already true,
+        // crosses must also be true so exchange_halves runs.
+        let native_with_swizzle = build_cs([8, 8, 1], 0, |code| {
+            push_ds_swizzle_b32(code, 4, 0, 0x801B); // quad swizzle (intra-half only)
+            push_v_readfirstlane_b32(code, 6, 4); // cross-half first-lane read
+            push_v_mov_src(code, 10, 6);
+            push_image_store_2d(code, 10, 0, 12);
+        });
+        with_host_max_wave(32, || {
+            let (_p, _st, r, _needs) = lower_once(&native_with_swizzle);
+            let lowered = r.expect("swizzle + readfirstlane shader must lower");
+            assert_eq!(lowered.wave_size, Some(32));
+            assert_eq!(
+                lowered.calls_to("dx.op.barrier").len(),
+                3,
+                "swizzle + per-lane readfirstlane must enable exchange_halves"
+            );
+            validate_dxil(&lowered.dxil);
+        });
+    }
+
+    #[test]
+    fn readfirstlane_of_uniform_vgpr_stays_plain_without_exchange() {
+        with_host_max_wave(32, || {
+            // Compiler-emitted float math on a scalar via VGPR + v_readfirstlane_b32:
+            // v5 is lane_uniform, so console_lanes and crosses must remain false.
+            let native = build_cs([16, 16, 1], 0, |code| {
+                push_s_mov_lit(code, 4, 2.0f32.to_bits());
+                push_v_rcp_f32(code, 5, 4); // v5 = rcp(s4), lane_uniform
+                push_v_readfirstlane_b32(code, 6, 5); // uniform readfirstlane
+                push_v_mov_src(code, 10, 6);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let (_p, _st, r, _needs) = lower_once(&native);
+            let lowered = r.expect("uniform readfirstlane shader must lower");
+            assert_eq!(lowered.wave_size, None);
+            assert_eq!(lowered.calls_to("dx.op.barrier").len(), 0);
+            validate_dxil(&lowered.dxil);
+
+            // Per-lane v_readfirstlane_b32 inside a divergent loop header must NOT emit
+            // in-loop exchange barriers (Claim 2 + Claim 4 composition).
+            let native_in_loop = build_cs([8, 8, 1], 0, |code| {
+                push_v_mov_src(code, 2, 128);
+                push_v_add_nc_u32(code, 3, 129, 0);
+                let loop_start = code.len();
+                push_v_readfirstlane_b32(code, 6, 2); // non-uniform loop counter
+                push_v_add_nc_u32(code, 2, 129, 2);
+                push_v_cmp_lt_u32_vcc(code, 256 + 2, 3);
+                push_s_cbranch(code, 0x007, loop_start);
+                push_v_mov_src(code, 10, 6);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let (_p2, _st2, r2, _needs2) = lower_once(&native_in_loop);
+            let lowered2 = r2.expect("readfirstlane in divergent loop header must lower");
+            assert_eq!(lowered2.wave_size, Some(32));
+            // Only the entry wave_base barrier (1), NOT 3 (no exchange_halves barriers inside loop).
+            assert_eq!(lowered2.calls_to("dx.op.barrier").len(), 1);
+            validate_dxil(&lowered2.dxil);
+        });
     }
 }
