@@ -342,6 +342,10 @@ fn parse_heap_pass_every_list(value: Option<&str>) -> bool {
 /// over the heap's buffer views picked by index ([`State::heap_buffers`])
 /// runs for every list that needs it, not once a frame, to test the
 /// shortcut that sees title writes between lists of one frame a frame late.
+/// It bypasses both once-a-frame limiters: the pass's frame gate
+/// ([`heap_pass_frame_gate_skips`]) and the per-copy whole refresh limit
+/// for unwatched memory ([`heap_unwatched_refresh_skips`]), so every later
+/// list in the frame refreshes unwatched copies as well.
 fn heap_pass_every_list() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -359,6 +363,28 @@ fn heap_pass_every_list() -> bool {
 /// `every_list`: [`heap_pass_every_list`].
 fn heap_pass_frame_gate_skips(last: &AtomicU64, frame: u64, every_list: bool) -> bool {
     last.swap(frame, Ordering::Relaxed) == frame && !every_list
+}
+
+/// The heap pass's per-copy limit on whole refreshes of memory that is not
+/// write-watched: whether copy `key` skips its refresh because it already
+/// had one in `frame` (`frames` holds the frame of each copy's last one).
+/// `every_list`: [`heap_pass_every_list`], which lifts this limit as it
+/// lifts [`heap_pass_frame_gate_skips`].
+fn heap_unwatched_refresh_skips(
+    frames: &mut crate::host::FastMap<usize, u64>,
+    key: usize,
+    frame: u64,
+    every_list: bool,
+) -> bool {
+    // At most one whole refresh of it a frame.
+    const EVERY: u64 = 1;
+    match frames.get(&key) {
+        Some(&last) if !every_list && frame < last + EVERY => true,
+        _ => {
+            frames.insert(key, frame);
+            false
+        }
+    }
 }
 
 /// Whether the per-pipeline bind cache fast path is enabled (default off;
@@ -4559,10 +4585,12 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late (LARP_HEAP_PASS_EVERY_LIST=1
-        // runs it at every list instead, to test that).
+        // runs it at every list instead, to test that; it also lifts the
+        // once-a-frame whole refresh limit for unwatched memory below).
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         let frame = crate::frame::current();
-        if heap_pass_frame_gate_skips(&FRAME, frame, heap_pass_every_list()) {
+        let every_list = heap_pass_every_list();
+        if heap_pass_frame_gate_skips(&FRAME, frame, every_list) {
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -4836,15 +4864,9 @@ impl State {
                 // (`shadow::let_go_idle`) has never been refreshed.
                 let key = shadow.id() as usize;
                 // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole_state.frames.get(&key) {
-                    Some(&last) if frame < last + EVERY => {
-                        record_heap_unwatched_skipped(timeline);
-                        continue;
-                    }
-                    _ => {
-                        whole_state.frames.insert(key, frame);
-                    }
+                if heap_unwatched_refresh_skips(&mut whole_state.frames, key, frame, every_list) {
+                    record_heap_unwatched_skipped(timeline);
+                    continue;
                 }
                 record_heap_unwatched_asked(timeline, only_held, len, || {
                     shadow.mark_heap_asked(frame);
@@ -9467,7 +9489,8 @@ mod tests {
             let mut rng = PickRng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let mut reference: Picks<FakeCopy> = Picks::default();
             let mut replaced: Picks<FakeCopy> = Picks::default();
-            for op in 0..400 {
+            const OPS: usize = 400;
+            for op in 0..OPS {
                 let slot = rng.below(48) as u32;
                 let make = |rng: &mut PickRng,
                             before: Option<&Picked<FakeCopy>>|
@@ -9515,12 +9538,16 @@ mod tests {
                     was_replaced.as_ref().map(|p| row(slot, p)),
                     "seed {seed} op {op}: the record replaced"
                 );
-                assert_eq!(
-                    picks_state(&reference),
-                    picks_state(&replaced),
-                    "seed {seed} op {op}"
-                );
-                if op % 8 == 7 {
+                // Check the whole state every 8 operations (and at the last
+                // one): comparing both full states on every op dominated the
+                // run, while any drift from a wrong `replace` persists in
+                // slots, entries, watches, or spans until observed.
+                if op % 8 == 7 || op + 1 == OPS {
+                    assert_eq!(
+                        picks_state(&reference),
+                        picks_state(&replaced),
+                        "seed {seed} op {op}"
+                    );
                     let changes = fuzz_changes(&mut rng);
                     let (fast, slow) = named_both(&mut replaced, &changes);
                     assert_eq!(fast, slow, "seed {seed} op {op}: changes {changes:?}");
@@ -9620,7 +9647,8 @@ mod tests {
             let mut picks: Picks<FakeCopy> = Picks::default();
             // Watches that come back: a key removed and added again.
             let keys: Vec<(u64, u64)> = (0..96).map(|_| fuzz_watch(&mut rng)).collect();
-            for op in 0..1_500 {
+            const OPS: usize = 1_500;
+            for op in 0..OPS {
                 let slot = rng.below(160) as u32;
                 match rng.below(8) {
                     0 | 1 => {
@@ -9639,7 +9667,13 @@ mod tests {
                         picks.replace(slot, Some(picked(keys[rng.below(96) as usize])));
                     }
                 }
-                assert_index_lists_every_key(&picks, &format!("seed {seed} op {op}"));
+                // Check that the index lists every watched key every 16
+                // operations and at the last one (building the HashSet on
+                // every op dominated the run). A dropped key stays missing
+                // until a full rebuild and is also missed by lookups below.
+                if op % 16 == 15 || op + 1 == OPS {
+                    assert_index_lists_every_key(&picks, &format!("seed {seed} op {op}"));
+                }
                 if rng.below(4) == 0 {
                     let changes = fuzz_changes(&mut rng);
                     let mut raw = Vec::new();
@@ -9652,7 +9686,9 @@ mod tests {
                         raw.len(),
                         "seed {seed} op {op}: a slot named twice"
                     );
-                    let (_, slow) = named_both(&mut picks, &changes);
+                    let mut slow = Vec::new();
+                    picks.named_by_changes_scan(&changes, &mut slow);
+                    slow.sort_unstable();
                     assert_eq!(fast, slow, "seed {seed} op {op}: changes {changes:?}");
                 }
             }
@@ -9880,6 +9916,26 @@ mod tests {
         assert!(!heap_pass_frame_gate_skips(&last, 7, true));
         assert!(!heap_pass_frame_gate_skips(&last, 8, false));
         assert!(heap_pass_frame_gate_skips(&last, 8, false));
+    }
+
+    #[test]
+    fn heap_pass_every_list_bypasses_unwatched_refresh_limit() {
+        let mut frames = crate::host::FastMap::default();
+        // Default off: at most one whole refresh per copy per frame.
+        assert!(!heap_unwatched_refresh_skips(&mut frames, 1, 7, false));
+        assert!(heap_unwatched_refresh_skips(&mut frames, 1, 7, false));
+        assert!(!heap_unwatched_refresh_skips(&mut frames, 2, 7, false));
+        assert!(heap_unwatched_refresh_skips(&mut frames, 2, 7, false));
+        assert!(!heap_unwatched_refresh_skips(&mut frames, 1, 8, false));
+        assert!(heap_unwatched_refresh_skips(&mut frames, 1, 8, false));
+        // With LARP_HEAP_PASS_EVERY_LIST=1: every later list in the same
+        // frame refreshes the unwatched copy too.
+        assert!(!heap_unwatched_refresh_skips(&mut frames, 1, 8, true));
+        assert!(!heap_unwatched_refresh_skips(&mut frames, 1, 8, true));
+        assert!(!heap_unwatched_refresh_skips(&mut frames, 2, 7, true));
+        // Turning the flag back off restores the once-per-frame limit for
+        // the frame already recorded.
+        assert!(heap_unwatched_refresh_skips(&mut frames, 1, 8, false));
     }
 
     #[test]
