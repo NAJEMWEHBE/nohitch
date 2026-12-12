@@ -44,6 +44,15 @@ fn validate_dxil(dxil: &[u8]) {
     }
 }
 
+fn push_sop2(code: &mut Vec<u8>, op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) {
+    let w0 = (2u32 << 30)
+        | (u32::from(op & 0x7F) << 23)
+        | (u32::from(sdst) << 16)
+        | (u32::from(ssrc1) << 8)
+        | u32::from(ssrc0);
+    code.extend_from_slice(&w0.to_le_bytes());
+}
+
 fn push_sop1(code: &mut Vec<u8>, op: u8, sdst: u8, src0: u8) {
     let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (u32::from(op) << 8) | u32::from(src0);
     code.extend_from_slice(&w0.to_le_bytes());
@@ -86,6 +95,40 @@ fn push_v_mov_lit(code: &mut Vec<u8>, vdst: u8, lit: u32) {
     let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFF;
     code.extend_from_slice(&w0.to_le_bytes());
     code.extend_from_slice(&lit.to_le_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_vop2_dpp16(
+    code: &mut Vec<u8>,
+    op: u8,
+    vdst: u8,
+    vsrc0: u8,
+    vsrc1: u8,
+    ctrl: u16,
+    row_mask: u8,
+    bank_mask: u8,
+    bound_ctrl: bool,
+    fi: bool,
+) {
+    let w0 = (u32::from(op & 0x3F) << 25)
+        | (u32::from(vdst) << 17)
+        | (u32::from(vsrc1) << 9)
+        | 0xFA;
+    let w1 = (u32::from(row_mask & 0xF) << 28)
+        | (u32::from(bank_mask & 0xF) << 24)
+        | (u32::from(bound_ctrl) << 19)
+        | (u32::from(fi) << 18)
+        | (u32::from(ctrl & 0x1FF) << 8)
+        | u32::from(vsrc0);
+    code.extend_from_slice(&w0.to_le_bytes());
+    code.extend_from_slice(&w1.to_le_bytes());
+}
+
+fn push_ds_write_b32(code: &mut Vec<u8>, vaddr: u8, vdata0: u8, offset: u16) {
+    let w0 = (0x36_u32 << 26) | (0x00D << 18) | u32::from(offset);
+    let w1 = u32::from(vaddr) | (u32::from(vdata0) << 8);
+    code.extend_from_slice(&w0.to_le_bytes());
+    code.extend_from_slice(&w1.to_le_bytes());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -273,9 +316,9 @@ fn push_divergent_test_body(
 }
 
 /// Evaluates both the pre-optimisation and post-optimisation paired wave32 modules, verifying
-/// that `bitcode::opt` preserves the exact 64-lane results, and returns the 64 lane outputs
-/// `lane -> v10_u32`.
-fn eval_64_lanes(lowered: &Lowered) -> [u32; 64] {
+/// that `bitcode::opt` preserves the exact 64-lane results, and returns all 4 channels per lane
+/// `lane -> [v10, v11, v12, v13]`.
+fn eval_64_lanes_rgba(lowered: &Lowered) -> [[u32; 4]; 64] {
     let pre = lowered
         .module
         .eval_wave32_texture_stores()
@@ -287,15 +330,23 @@ fn eval_64_lanes(lowered: &Lowered) -> [u32; 64] {
         .expect("post-opt paired module evaluation failed");
     assert_eq!(pre, post, "bitcode::opt changed 64-lane execution output");
 
-    let mut out = [0u32; 64];
+    let mut out = [[0u32; 4]; 64];
     for lane in 0..64u32 {
         let key = (lane & 15, lane >> 4);
         let pixel = post
             .get(&key)
             .unwrap_or_else(|| panic!("missing textureStore for console lane {lane} at {key:?}"));
-        out[lane as usize] = pixel[0];
+        out[lane as usize] = *pixel;
     }
     out
+}
+
+/// Evaluates both the pre-optimisation and post-optimisation paired wave32 modules, verifying
+/// that `bitcode::opt` preserves the exact 64-lane results, and returns the 64 lane outputs
+/// `lane -> v10_u32`.
+fn eval_64_lanes(lowered: &Lowered) -> [u32; 64] {
+    let rgba = eval_64_lanes_rgba(lowered);
+    std::array::from_fn(|i| rgba[i][0])
 }
 
 #[test]
@@ -449,6 +500,26 @@ fn lane_pairs_dpp_bound_ctrl_and_fi_honour_source_exec() {
         );
     }
 
+    // DPP8 fi:1 reading odd partner -> fetches inactive lane's VGPR.
+    let dpp8_fi1_native = build_wave64_compute([16, 16, 1], |code| {
+        push_divergent_test_body(code, false, |code| {
+            push_v_mov_dpp8(code, 10, 2, sel_xor1, true);
+        });
+    });
+    let dpp8_fi1_lowered = lower_as_lane_pairs(&dpp8_fi1_native).expect("DPP8 fi:1 must lower");
+    let dpp8_fi1_out = eval_64_lanes(&dpp8_fi1_lowered);
+    for lane in 0..64u32 {
+        let expected = if lane & 1 == 0 {
+            0x100 + (lane ^ 1)
+        } else {
+            0xDEAD_0000 + lane
+        };
+        assert_eq!(
+            dpp8_fi1_out[lane as usize], expected,
+            "DPP8 fi:1 lane {lane}: fetch-inactive must read inactive source VGPR"
+        );
+    }
+
     // DPP16 row_shr:1 (ctrl=0x111) bound_ctrl:0 fi:0 with lanes (lane & 3) < 2 active:
     // - pos==0 (lanes 0,16,32,48): out-of-bounds -> keeps vdst
     // - lane%4==0 (pos>0, e.g. 4,8,12): src=lane-1 is inactive -> keeps vdst
@@ -585,6 +656,72 @@ fn lane_pairs_permlane16_and_permlanex16_honour_source_exec() {
             "v_permlane16 fi:1 lane {lane}: fetch-inactive must read inactive source VGPR"
         );
     }
+
+    // Active source with v_permlanex16_b32 fi:0 bound_ctrl:0 -> reads active cross-row partner (lane ^ 16) ^ 1.
+    let x16_active_native = build_wave64_compute([16, 16, 1], |code| {
+        push_s_mov_lit(code, 6, sel_lo);
+        push_s_mov_lit(code, 7, sel_hi);
+        push_divergent_test_body(code, true, |code| {
+            push_vop3(code, 0x378, 0, 10, 256 + 2, 6, 7);
+        });
+    });
+    let x16_active_lowered = lower_as_lane_pairs(&x16_active_native).expect("v_permlanex16 active source must lower");
+    let x16_active_out = eval_64_lanes(&x16_active_lowered);
+    for lane in 0..64u32 {
+        let expected = if (lane & 3) < 2 {
+            0x100 + (lane ^ 17)
+        } else {
+            0xDEAD_0000 + lane
+        };
+        assert_eq!(
+            x16_active_out[lane as usize], expected,
+            "v_permlanex16 active source lane {lane}"
+        );
+    }
+
+    // v_permlanex16_b32 fi:0 bound_ctrl:1 (opsel=2) -> inactive cross-row source yields 0.
+    let x16_bc1_native = build_wave64_compute([16, 16, 1], |code| {
+        push_s_mov_lit(code, 6, sel_lo);
+        push_s_mov_lit(code, 7, sel_hi);
+        push_divergent_test_body(code, false, |code| {
+            push_vop3(code, 0x378, 2, 10, 256 + 2, 6, 7);
+        });
+    });
+    let x16_bc1_lowered = lower_as_lane_pairs(&x16_bc1_native).expect("v_permlanex16 bound_ctrl:1 must lower");
+    let x16_bc1_out = eval_64_lanes(&x16_bc1_lowered);
+    for lane in 0..64u32 {
+        let expected = if lane & 1 == 0 {
+            0
+        } else {
+            0xDEAD_0000 + lane
+        };
+        assert_eq!(
+            x16_bc1_out[lane as usize], expected,
+            "v_permlanex16 fi:0 bound_ctrl:1 lane {lane}: inactive source must yield 0"
+        );
+    }
+
+    // v_permlanex16_b32 fi:1 bound_ctrl:0 (opsel=1) -> fetches inactive cross-row source VGPR.
+    let x16_fi1_native = build_wave64_compute([16, 16, 1], |code| {
+        push_s_mov_lit(code, 6, sel_lo);
+        push_s_mov_lit(code, 7, sel_hi);
+        push_divergent_test_body(code, false, |code| {
+            push_vop3(code, 0x378, 1, 10, 256 + 2, 6, 7);
+        });
+    });
+    let x16_fi1_lowered = lower_as_lane_pairs(&x16_fi1_native).expect("v_permlanex16 fi:1 must lower");
+    let x16_fi1_out = eval_64_lanes(&x16_fi1_lowered);
+    for lane in 0..64u32 {
+        let expected = if lane & 1 == 0 {
+            0x100 + (lane ^ 17)
+        } else {
+            0xDEAD_0000 + lane
+        };
+        assert_eq!(
+            x16_fi1_out[lane as usize], expected,
+            "v_permlanex16 fi:1 lane {lane}: fetch-inactive must read inactive source VGPR"
+        );
+    }
 }
 
 #[test]
@@ -617,6 +754,722 @@ fn lane_pairs_v_writelane_into_inactive_lane_is_kept() {
             out[lane as usize], expected
         );
     }
+}
+
+/// Lowers a shader via `ir::without_skips` or `ir::without_early_outs` with the requested `gone_on`
+/// setting, optionally under `LanePairs`.
+fn lower_stripped(
+    native: &NativeProgram,
+    early_out: bool,
+    gone_on: bool,
+    lane_pairs: bool,
+) -> Result<Lowered, ShaderError> {
+    crate::ir::with_gone(gone_on, || {
+        let p0 = crate::spill::build(native)?;
+        let p = if early_out {
+            crate::ir::without_early_outs(&p0).expect("without_early_outs should strip the branch")
+        } else {
+            crate::ir::without_skips(&p0, false).expect("without_skips should strip the branch")
+        };
+        let st = if lane_pairs {
+            let per_lane = crate::structure::structure(&p)?;
+            let wide: HashSet<usize> = (0..p.blocks.len())
+                .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+                .collect();
+            crate::structure::structure_wide(&p, &wide)?
+        } else {
+            crate::structure::structure(&p)?
+        };
+        let io = crate::io::raise(&p, native)?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let parts = Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = if lane_pairs {
+            with_lane_pairs(|| lower(&parts))?
+        } else {
+            lower(&parts)?
+        };
+        validate_dxil(&lowered.dxil);
+        Ok(lowered)
+    })
+}
+
+#[test]
+fn lane_pairs_v_writelane_masks_lane_index_mod_wave_size() {
+    let _guard = HostWaveGuard::set(32);
+
+    // (a) Constant scalar lane index s9 = 69 -> 69 % 64 = 5.
+    let const_native = build_wave64_compute([16, 16, 1], |code| {
+        push_s_mov_lit(code, 8, 0xCAFE_BABE);
+        push_s_mov_lit(code, 9, 69);
+        push_divergent_test_body(code, false, |code| {
+            // v_writelane_b32 v10, s8, s9
+            push_vop3(code, 0x361, 0, 10, 8, 9, 0);
+        });
+    });
+    let const_lowered = lower_as_lane_pairs(&const_native).expect("v_writelane const s9=69 must lower");
+    let const_out = eval_64_lanes(&const_lowered);
+    for lane in 0..64u32 {
+        let expected = if lane == 5 {
+            0xCAFE_BABE
+        } else {
+            0xDEAD_0000 + lane
+        };
+        assert_eq!(
+            const_out[lane as usize], expected,
+            "v_writelane_b32 const s9=69 lane {lane}: got {:#x}, expected {:#x}",
+            const_out[lane as usize], expected
+        );
+    }
+
+    // (b) Dynamic (non-constant) scalar lane index s9 = 64 + 5 = 69 -> 69 & 63 = 5.
+    let dyn_native = build_wave64_compute([16, 16, 1], |code| {
+        push_s_mov_lit(code, 8, 0xCAFE_BABE);
+        push_s_mov_lit(code, 9, 64);
+        push_sop2(code, 0x000, 9, 9, 128 + 5); // s_add_u32 s9, s9, 5
+        push_divergent_test_body(code, false, |code| {
+            push_vop3(code, 0x361, 0, 10, 8, 9, 0);
+        });
+    });
+    let dyn_lowered = lower_as_lane_pairs(&dyn_native).expect("v_writelane dynamic s9=69 must lower");
+    let dyn_out = eval_64_lanes(&dyn_lowered);
+    for lane in 0..64u32 {
+        let expected = if lane == 5 {
+            0xCAFE_BABE
+        } else {
+            0xDEAD_0000 + lane
+        };
+        assert_eq!(
+            dyn_out[lane as usize], expected,
+            "v_writelane_b32 dynamic s9=69 lane {lane}: got {:#x}, expected {:#x}",
+            dyn_out[lane as usize], expected
+        );
+    }
+
+    // (c) Wave32 (wave64=false): s9 = 37 -> 37 & 31 = 5.
+    let mut w32 = build_wave64_compute([8, 4, 1], |code| {
+        push_s_mov_lit(code, 8, 0xCAFE_BABE);
+        push_s_mov_lit(code, 9, 32);
+        push_sop2(code, 0x000, 9, 9, 128 + 5); // s_add_u32 s9, 32, 5 (= 37)
+        push_vop2(code, 0x01a, 3, 128 + 3, 1); // v3 = v1 << 3
+        push_vop2(code, 0x01c, 5, 256, 3); // v5 = v0 | v3 = lane 0..31
+        push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+        push_v_mov_lit(code, 11, 0);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        push_vop3(code, 0x361, 0, 10, 8, 9, 0); // v_writelane_b32 v10, s8, s9
+        push_image_store_2d(code, 10, 0, 20);
+    });
+    w32.wave64 = false;
+    let p = crate::spill::build(&w32).expect("w32 spill");
+    let st = crate::structure::structure(&p).expect("w32 structure");
+    let io = crate::io::raise(&p, &w32).expect("w32 io");
+    let res = crate::resource::track(&p, &w32.layout, w32.stage, Some(&st)).expect("w32 res");
+    let parts = Parts {
+        native: &w32,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    };
+    let w32_lowered = lower(&parts).expect("w32 v_writelane s9=37 must lower");
+    validate_dxil(&w32_lowered.dxil);
+    let stores = w32_lowered
+        .module
+        .eval_wave32_texture_stores()
+        .expect("w32 eval must succeed");
+    for lane in 0..32u32 {
+        let key = (lane & 7, lane >> 3);
+        let expected = if lane == 5 { 0xCAFE_BABE } else { 0xDEAD_0000 + lane };
+        assert_eq!(
+            stores[&key][0], expected,
+            "wave32 v_writelane_b32 s9=37 lane {lane}: got {:#x}, expected {:#x}",
+            stores[&key][0], expected
+        );
+    }
+}
+
+#[test]
+fn writelane_stripped_skips_and_early_outs_guard_correctly() {
+    // Helper: wave64 shader with s_and_saveexec_b64 + s_cbranch_execz around v_writelane_b32 v10, s8, 5.
+    let skip_shader = |threads: [u32; 3], extra_non_wavewise_barrier: bool| {
+        let mut native = build_wave64_compute(threads, |code| {
+            push_s_mov_lit(code, 8, 0xCAFE_BABE);
+            push_vop2(code, 0x01a, 3, 128 + 4, 1); // v3 = v1 << 4
+            push_vop2(code, 0x01c, 5, 256, 3); // v5 = v0 | v3
+            push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            // Active lanes: even lanes (v0 & 1 == 0)
+            push_vop2(code, 0x01b, 4, 128 + 1, 0);
+            push_vopc(code, 0x0c2, 128, 4);
+            push_sop1(code, 0x024, 4, crate::ir::VCC); // s_and_saveexec_b64 s[4:5], vcc
+            let branch_at = code.len();
+            push_sopp(code, 8, 0); // s_cbranch_execz +delta
+            let after_branch = code.len();
+            if extra_non_wavewise_barrier {
+                // Conditional scalar branch around s_barrier + LDS write so the region has a
+                // non-steady meeting and `gone` falls back to group-wide liveness on 128 threads.
+                push_sop2(code, 0x000, 12, 0, 128 + 1); // s_add_u32 s12, s0, 1 (sets scc)
+                let sb_at = code.len();
+                push_sopp(code, 4, 0); // s_cbranch_scc0 +delta
+                let sb_after = code.len();
+                push_v_mov_lit(code, 6, 0);
+                push_ds_write_b32(code, 6, 10, 0);
+                push_sopp(code, 0x00a, 0); // s_barrier
+                let sb_target = code.len();
+                let sb_delta = ((sb_target - sb_after) / 4) as i16;
+                let sb_patched = (0x17F_u32 << 23) | (4 << 16) | u32::from(sb_delta as u16);
+                code[sb_at..sb_at + 4].copy_from_slice(&sb_patched.to_le_bytes());
+            }
+            push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
+            let skip_target = code.len();
+            let delta = ((skip_target - after_branch) / 4) as i16;
+            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+            push_sop1(code, 0x004, crate::ir::EXEC, 4); // s_mov_b64 exec, s[4:5]
+            // Jump to a separate epilogue block so the skip target has Exit::Jump (`ended == false`).
+            push_sopp(code, 2, 0); // s_branch +0 (next block)
+            push_image_store_2d(code, 10, 0, 20);
+        });
+        if extra_non_wavewise_barrier {
+            native.layout.push(RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 1,
+            });
+            if let StageIo::Cs(ref mut cs) = native.io {
+                // Reserve 1 LDS block (512 bytes) in rsrc2 bits [23:15]
+                cs.rsrc2 |= 1 << 15;
+            }
+        }
+        native
+    };
+
+    // Helper: wave64 shader with an early-out (s_and_saveexec_b64 + s_cbranch_execz -> s_endpgm).
+    let early_out_shader = |threads: [u32; 3]| {
+        build_wave64_compute(threads, |code| {
+            push_s_mov_lit(code, 8, 0xCAFE_BABE);
+            push_vop2(code, 0x01a, 3, 128 + 4, 1);
+            push_vop2(code, 0x01c, 5, 256, 3);
+            push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_vop2(code, 0x01b, 4, 128 + 1, 0);
+            push_vopc(code, 0x0c2, 128, 4);
+            push_sop1(code, 0x024, 4, crate::ir::VCC);
+            let branch_at = code.len();
+            push_sopp(code, 8, 0); // s_cbranch_execz endpgm
+            let after_branch = code.len();
+            push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
+            push_image_store_2d(code, 10, 0, 20);
+            let end_target = code.len();
+            let delta = ((end_target - after_branch) / 4) as i16;
+            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+        })
+    };
+
+    // 1. 32-lane host (split halves without LanePairs): keep dev/fps per-lane guard (no regression).
+    {
+        let _guard = HostWaveGuard::set(32);
+
+        // Reviewer's probe: [16, 4, 1] without_skips with gone_on = false.
+        let s64 = skip_shader([16, 4, 1], false);
+        let l_skip_off = lower_stripped(&s64, false, false, false).expect("skip gone_on=false must lower");
+        assert_eq!(l_skip_off.wave_size, Some(32));
+        assert_eq!(
+            l_skip_off.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, false, true)),
+            "[16,4,1] split-halves without_skips (gone_on=false) must keep per-lane select guard"
+        );
+
+        // [16, 4, 1] without_skips with gone_on = true.
+        let l_skip_on = lower_stripped(&s64, false, true, false).expect("skip gone_on=true must lower");
+        assert_eq!(l_skip_on.wave_size, Some(32));
+        assert_eq!(
+            l_skip_on.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, false, true)),
+            "[16,4,1] split-halves without_skips (gone_on=true) must keep per-lane guard ANDed with gone live"
+        );
+
+        // [16, 4, 1] without_early_outs with gone_on = false and gone_on = true.
+        let eo64 = early_out_shader([16, 4, 1]);
+        let l_eo_off = lower_stripped(&eo64, true, false, false).expect("early_out gone_on=false must lower");
+        assert_eq!(l_eo_off.wave_size, Some(32));
+        assert_eq!(
+            l_eo_off.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, false, true)),
+            "[16,4,1] split-halves without_early_outs (gone_on=false) must keep per-lane select guard"
+        );
+        let l_eo_on = lower_stripped(&eo64, true, true, false).expect("early_out gone_on=true must lower");
+        assert_eq!(l_eo_on.wave_size, Some(32));
+        assert_eq!(
+            l_eo_on.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, false, true)),
+            "[16,4,1] split-halves without_early_outs (gone_on=true) must keep per-lane select guard"
+        );
+
+        // 128-thread [16, 8, 1] non-wavewise group with gone_on = false and gone_on = true.
+        let s128 = skip_shader([16, 8, 1], true);
+        let l128_off = lower_stripped(&s128, false, false, false).expect("128-thread gone_on=false must lower");
+        assert_eq!(l128_off.wave_size, Some(32));
+        assert_eq!(
+            l128_off.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, false, true)),
+            "128-thread non-wavewise (gone_on=false) must keep per-lane select guard"
+        );
+        let l128_on = lower_stripped(&s128, false, true, false).expect("128-thread gone_on=true must lower");
+        assert_eq!(l128_on.wave_size, Some(32));
+        assert_eq!(
+            l128_on.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, false, true)),
+            "128-thread non-wavewise (gone_on=true) must keep per-lane guard (group-wide live alone would leak dead wave writes)"
+        );
+
+        // 2. LanePairs (one host wave holds all 64 console lanes via pairs): exact waveAnyTrue over both halves.
+        // (a) Dead wave (all 64 lanes inactive behind stripped skip): MUST NOT write lane 5!
+        let dead_wave = build_wave64_compute([16, 4, 1], |code| {
+            push_s_mov_lit(code, 8, 0xCAFE_BABE);
+            push_vop2(code, 0x01a, 3, 128 + 4, 1);
+            push_vop2(code, 0x01c, 5, 256, 3);
+            push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            // Condition false for all 64 lanes: 0 > v5 (unsigned, always false since v5 >= 0).
+            push_vopc(code, 0x0c4, 128, 5); // v_cmp_gt_u32 vcc, 0, v5
+            push_sop1(code, 0x024, 4, crate::ir::VCC);
+            let branch_at = code.len();
+            push_sopp(code, 8, 0); // s_cbranch_execz +delta (stripped by without_skips)
+            let after_branch = code.len();
+            push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
+            let skip_target = code.len();
+            let delta = ((skip_target - after_branch) / 4) as i16;
+            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+            push_sop1(code, 0x004, crate::ir::EXEC, 4);
+            push_image_store_2d(code, 10, 0, 20);
+        });
+        let dead_lp = lower_stripped(&dead_wave, false, false, true).expect("LanePairs dead-wave stripped skip must lower");
+        assert_eq!(dead_lp.wave_size, Some(32));
+        assert_eq!(
+            dead_lp.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, true, false)),
+            "LanePairs v_writelane_b32 must guard with exact waveAnyTrue over both halves"
+        );
+        let dead_out = eval_64_lanes(&dead_lp);
+        for lane in 0..64u32 {
+            assert_eq!(
+                dead_out[lane as usize],
+                0xDEAD_0000 + lane,
+                "LanePairs dead wave (EXEC==0) must NOT write lane {lane}"
+            );
+        }
+
+        // (b) Only upper-half lane 40 active (lanes 0..31 all inactive): MUST still write inactive lower-half lane 5!
+        let upper_only = build_wave64_compute([16, 4, 1], |code| {
+            push_s_mov_lit(code, 8, 0xCAFE_BABE);
+            push_vop2(code, 0x01a, 3, 128 + 4, 1);
+            push_vop2(code, 0x01c, 5, 256, 3);
+            push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_vopc(code, 0x0c2, 128 + 40, 5); // v_cmp_eq_u32 vcc, 40, v5 (only lane 40 active)
+            push_sop1(code, 0x024, 4, crate::ir::VCC);
+            let branch_at = code.len();
+            push_sopp(code, 8, 0);
+            let after_branch = code.len();
+            push_vop3(code, 0x361, 0, 10, 8, 128 + 5, 0); // v_writelane_b32 v10, s8, 5
+            let skip_target = code.len();
+            let delta = ((skip_target - after_branch) / 4) as i16;
+            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+            push_sop1(code, 0x004, crate::ir::EXEC, 4);
+            push_image_store_2d(code, 10, 0, 20);
+        });
+        let upper_lp = lower_stripped(&upper_only, false, false, true).expect("LanePairs upper-half-only active must lower");
+        let upper_out = eval_64_lanes(&upper_lp);
+        for lane in 0..64u32 {
+            let expected = if lane == 5 { 0xCAFE_BABE } else { 0xDEAD_0000 + lane };
+            assert_eq!(
+                upper_out[lane as usize], expected,
+                "LanePairs upper-half-only active lane {lane}: got {:#x}, expected {:#x}",
+                upper_out[lane as usize], expected
+            );
+        }
+
+        // (c) Only lower-half lane 0 active (lanes 32..63 all inactive): MUST still write inactive upper-half lane 37!
+        let lower_only = build_wave64_compute([16, 4, 1], |code| {
+            push_s_mov_lit(code, 8, 0xCAFE_BABE);
+            push_vop2(code, 0x01a, 3, 128 + 4, 1);
+            push_vop2(code, 0x01c, 5, 256, 3);
+            push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_vopc(code, 0x0c2, 128, 5); // v_cmp_eq_u32 vcc, 0, v5 (only lane 0 active)
+            push_sop1(code, 0x024, 4, crate::ir::VCC);
+            let branch_at = code.len();
+            push_sopp(code, 8, 0);
+            let after_branch = code.len();
+            push_vop3(code, 0x361, 0, 10, 8, 128 + 37, 0); // v_writelane_b32 v10, s8, 37
+            let skip_target = code.len();
+            let delta = ((skip_target - after_branch) / 4) as i16;
+            let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+            code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+            push_sop1(code, 0x004, crate::ir::EXEC, 4);
+            push_image_store_2d(code, 10, 0, 20);
+        });
+        let lower_lp = lower_stripped(&lower_only, false, false, true).expect("LanePairs lower-half-only active must lower");
+        let lower_out = eval_64_lanes(&lower_lp);
+        for lane in 0..64u32 {
+            let expected = if lane == 37 { 0xCAFE_BABE } else { 0xDEAD_0000 + lane };
+            assert_eq!(
+                lower_out[lane as usize], expected,
+                "LanePairs lower-half-only active lane {lane}: got {:#x}, expected {:#x}",
+                lower_out[lane as usize], expected
+            );
+        }
+    }
+
+    // 3. 64-lane host (one 64-lane host wave holds the whole console wave): exact waveAnyTrue over guard.
+    {
+        let _guard = HostWaveGuard::set(64);
+        let s64 = skip_shader([16, 4, 1], false);
+        let l_w64_skip = lower_stripped(&s64, false, false, false).expect("w64 host skip must lower");
+        assert_eq!(l_w64_skip.wave_size, Some(64));
+        assert_eq!(
+            l_w64_skip.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, true, false)),
+            "64-lane host without_skips (gone_on=false) must guard v_writelane_b32 with exact waveAnyTrue"
+        );
+        let eo64 = early_out_shader([16, 4, 1]);
+        let l_w64_eo = lower_stripped(&eo64, true, false, false).expect("w64 host early_out must lower");
+        assert_eq!(l_w64_eo.wave_size, Some(64));
+        assert_eq!(
+            l_w64_eo.module.writelane_guard_summary(0xCAFE_BABE),
+            Some((true, true, false)),
+            "64-lane host without_early_outs (gone_on=false) must guard v_writelane_b32 with exact waveAnyTrue"
+        );
+    }
+}
+
+#[test]
+fn lane_pairs_dpp_carry_out_honours_dpp_enable_and_source_exec() {
+    let _guard = HostWaveGuard::set(32);
+
+    // (a) Guarded v_add_co_ci_u32 DPP quad_perm [1,0,3,2] bound_ctrl:0 fi:0 from inactive source:
+    // Odd (inactive) lanes hold v2 = 0xFFFF_FFFF; v6 = 1; carry-in = 0.
+    // Inactive source must suppress BOTH the v10 write AND the VCC carry-out (stored into v11).
+    let inactive_native = build_wave64_compute([16, 16, 1], |code| {
+        push_vop2(code, 0x01a, 3, 128 + 4, 1);
+        push_vop2(code, 0x01c, 5, 256, 3);
+        push_v_mov_lit(code, 2, 0xFFFF_FFFF);
+        push_v_mov_lit(code, 6, 1);
+        push_v_mov_lit(code, 7, 1);
+        push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+        push_v_mov_lit(code, 11, 0);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        // Active lanes: even lanes (v0 & 1 == 0)
+        push_vop2(code, 0x01b, 4, 128 + 1, 0);
+        push_vopc(code, 0x0c2, 128, 4);
+        push_sop1(code, 0x024, 4, crate::ir::VCC);
+        let branch_at = code.len();
+        push_sopp(code, 8, 0);
+        let after_branch = code.len();
+        // Clear carry-in (tracked lane mask): v_cmp_gt_u32 vcc, 0, v5 (0 > v5 is always false)
+        push_vopc(code, 0x0c4, 128, 5);
+        // v_add_co_ci_u32 v10, vcc, v2, v6, vcc quad_perm:[1,0,3,2] bound_ctrl:0 fi:0
+        push_vop2_dpp16(code, 0x028, 10, 2, 6, 0xB1, 0xF, 0xF, false, false);
+        // Capture carry-out bit inside the branch: v_cndmask_b32 v11, 0, v7(=1), vcc
+        push_vop2(code, 0x001, 11, 128, 7);
+        let skip_target = code.len();
+        let delta = ((skip_target - after_branch) / 4) as i16;
+        let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+        code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+        push_sop1(code, 0x004, crate::ir::EXEC, 4);
+        push_image_store_2d(code, 10, 0, 20);
+    });
+    let inactive_lowered = lower_as_lane_pairs(&inactive_native).expect("guarded DPP carry-out inactive must lower");
+    let inactive_rgba = eval_64_lanes_rgba(&inactive_lowered);
+    for lane in 0..64u32 {
+        assert_eq!(
+            inactive_rgba[lane as usize][0],
+            0xDEAD_0000 + lane,
+            "DPP carry-out inactive source lane {lane}: vdst must be preserved"
+        );
+        assert_eq!(
+            inactive_rgba[lane as usize][1], 0,
+            "DPP carry-out inactive source lane {lane}: VCC carry-out must be 0"
+        );
+    }
+
+    // (b) Guarded v_add_co_ci_u32 DPP quad_perm [1,0,3,2] bound_ctrl:0 fi:0 with active partner:
+    // Lanes (lane & 3) < 2 active: v2(0xFFFF_FFFF) + v6(1) wraps to 0 with carry-out = 1.
+    let active_native = build_wave64_compute([16, 16, 1], |code| {
+        push_vop2(code, 0x01a, 3, 128 + 4, 1);
+        push_vop2(code, 0x01c, 5, 256, 3);
+        push_v_mov_lit(code, 2, 0xFFFF_FFFF);
+        push_v_mov_lit(code, 6, 1);
+        push_v_mov_lit(code, 7, 1);
+        push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+        push_v_mov_lit(code, 11, 0);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        push_vop2(code, 0x01b, 4, 128 + 3, 0);
+        push_vopc(code, 0x0c4, 128 + 2, 4);
+        push_sop1(code, 0x024, 4, crate::ir::VCC);
+        let branch_at = code.len();
+        push_sopp(code, 8, 0);
+        let after_branch = code.len();
+        push_vopc(code, 0x0c4, 128, 5);
+        push_vop2_dpp16(code, 0x028, 10, 2, 6, 0xB1, 0xF, 0xF, false, false);
+        push_vop2(code, 0x001, 11, 128, 7);
+        let skip_target = code.len();
+        let delta = ((skip_target - after_branch) / 4) as i16;
+        let patched = (0x17F_u32 << 23) | (8 << 16) | u32::from(delta as u16);
+        code[branch_at..branch_at + 4].copy_from_slice(&patched.to_le_bytes());
+        push_sop1(code, 0x004, crate::ir::EXEC, 4);
+        push_image_store_2d(code, 10, 0, 20);
+    });
+    let active_lowered = lower_as_lane_pairs(&active_native).expect("guarded DPP carry-out active must lower");
+    let active_rgba = eval_64_lanes_rgba(&active_lowered);
+    for lane in 0..64u32 {
+        let on = (lane & 3) < 2;
+        assert_eq!(
+            active_rgba[lane as usize][0],
+            if on { 0 } else { 0xDEAD_0000 + lane },
+            "DPP carry-out active source lane {lane}: vdst"
+        );
+        assert_eq!(
+            active_rgba[lane as usize][1],
+            u32::from(on),
+            "DPP carry-out active source lane {lane}: VCC carry-out"
+        );
+    }
+
+    // (c) Unguarded v_add_co_ci_u32 DPP row_shr:1 bound_ctrl:0:
+    // Out-of-bounds lanes (lane % 16 == 0) must keep vdst AND have VCC carry-out = 0;
+    // in-bounds lanes add 0xFFFF_FFFF + 1 = 0 with VCC carry-out = 1.
+    let oob_native = build_wave64_compute([16, 16, 1], |code| {
+        push_vop2(code, 0x01a, 3, 128 + 4, 1);
+        push_vop2(code, 0x01c, 5, 256, 3);
+        push_v_mov_lit(code, 2, 0xFFFF_FFFF);
+        push_v_mov_lit(code, 6, 1);
+        push_v_mov_lit(code, 7, 1);
+        push_vop2_lit(code, 0x025, 10, 0xDEAD_0000, 5);
+        push_v_mov_lit(code, 11, 0xBAD0_0000);
+        push_v_mov_lit(code, 12, 0);
+        push_v_mov_lit(code, 13, 0);
+        push_vopc(code, 0x0c4, 128, 5);
+        push_vop2_dpp16(code, 0x028, 10, 2, 6, 0x111, 0xF, 0xF, false, false);
+        push_vop2(code, 0x001, 11, 128, 7);
+        push_image_store_2d(code, 10, 0, 20);
+    });
+    let oob_lowered = lower_as_lane_pairs(&oob_native).expect("unguarded DPP row_shr:1 carry-out must lower");
+    let oob_rgba = eval_64_lanes_rgba(&oob_lowered);
+    for lane in 0..64u32 {
+        let in_bounds = (lane & 15) != 0;
+        assert_eq!(
+            oob_rgba[lane as usize][0],
+            if in_bounds { 0 } else { 0xDEAD_0000 + lane },
+            "unguarded DPP row_shr:1 bound_ctrl:0 lane {lane}: vdst"
+        );
+        assert_eq!(
+            oob_rgba[lane as usize][1],
+            u32::from(in_bounds),
+            "unguarded DPP row_shr:1 bound_ctrl:0 lane {lane}: VCC carry-out"
+        );
+    }
+}
+
+#[test]
+fn pixel_shader_quad_dpp_bound_ctrl0_checks_source_exec() {
+    let _guard = HostWaveGuard::set(32);
+
+    let build_ps = |bank_mask: u8| {
+        let mut code = Vec::new();
+        // v0 is SV_Position.x (from input_addr bit 8).
+        push_v_mov_lit(&mut code, 2, 0x1234_5678);
+        push_v_mov_lit(&mut code, 10, 0xDEAD_BEEF);
+        push_v_mov_lit(&mut code, 11, 0);
+        push_v_mov_lit(&mut code, 12, 0);
+        push_v_mov_lit(&mut code, 13, 0);
+        // Divergent EXEC predication (branchless s_and_saveexec_b64 without s_cbranch_execz,
+        // so all lanes remain in the block with a per-lane EXEC guard).
+        push_vopc(&mut code, 0x0c5, 128, 0); // v_cmp_ne_u32 vcc, 0, v0
+        push_sop1(&mut code, 0x024, 4, crate::ir::VCC); // s_and_saveexec_b64 s[4:5], vcc
+        // DPP16 quad_perm:[1,0,3,2] bound_ctrl:0 fi:0
+        push_v_mov_dpp16(&mut code, 10, 2, 0xB1, 0xF, bank_mask, false, false);
+        push_sop1(&mut code, 0x004, crate::ir::EXEC, 4);
+        // exp mrt0 v10, v11, v12, v13 done
+        let w0 = (0x3E_u32 << 26) | (1 << 11) | 0xF;
+        let w1 = 10u32 | (11u32 << 8) | (12u32 << 16) | (13u32 << 24);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+        push_sopp(&mut code, 1, 0);
+
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: true,
+            vgprs: 16,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 8,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code,
+        };
+        let p = crate::spill::build(&native).expect("ps spill::build");
+        let st = crate::structure::structure(&p).expect("ps structure");
+        let io = crate::io::raise(&p, &native).expect("ps io::raise");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("ps resource::track");
+        let inputs = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs,
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let lowered = lower(&parts).expect("ps quad DPP bound_ctrl:0 must lower");
+        validate_dxil(&lowered.dxil);
+        lowered
+    };
+
+    // Fast path: row_mask=0xF, bank_mask=0xF.
+    let ps_full = build_ps(0xF);
+    assert!(
+        ps_full.module.has_quad_exec_select(),
+        "pixel-shader quad DPP bound_ctrl:0 (full mask) must check source EXEC via quadOp/quadReadLaneAt"
+    );
+    // Masked path: row_mask=0xF, bank_mask=0x3.
+    let ps_masked = build_ps(0x3);
+    assert!(
+        ps_masked.module.has_quad_exec_select(),
+        "pixel-shader quad DPP bound_ctrl:0 (partial bank_mask) must check source EXEC via quadOp/quadReadLaneAt"
+    );
+}
+
+#[test]
+fn interpreter_sext_and_wave_read_at_activity() {
+    use super::super::bitcode::{Attr, Bin, Cast, Module, Term, pred};
+
+    // (a) Verify Cast::SExt sign-extends narrow integers (i1 -> i32, i8 -> i32).
+    let mut m = Module::default();
+    let b0 = m.new_block();
+    let i1t = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let void = m.void();
+    let lane_fn_ty = m.func_ty(i32t, vec![i32t]);
+    m.ptr(lane_fn_ty);
+    let lane_fn = m.function("dx.op.waveGetLaneIndex", lane_fn_ty, Some(Attr::ReadOnly), false);
+    let k111 = m.i32(111);
+    let lane = m.call(b0, lane_fn, vec![k111]);
+    let k1 = m.i32(1);
+    let odd_bits = m.bin(b0, Bin::And, lane, k1);
+    let k0 = m.i32(0);
+    let is_odd = m.cmp(b0, pred::NE, odd_bits, k0);
+    let sext_i1 = m.cast(b0, Cast::SExt, is_odd, i32t);
+    let k_neg = m.int_const(i8t, -128);
+    let sext_i8 = m.cast(b0, Cast::SExt, k_neg, i32t);
+    let store_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i8t]);
+    m.ptr(store_ty);
+    let store_fn = m.function("dx.op.textureStore.i32", store_ty, Some(Attr::NoUnwind), false);
+    let k67 = m.i32(67);
+    let kmask = m.i8(15);
+    m.call(b0, store_fn, vec![k67, k0, lane, k0, k0, sext_i1, sext_i8, k0, k0, kmask]);
+    m.terminate(b0, Term::Ret);
+    let _ = i1t;
+    let stores = m.eval_wave32_texture_stores().expect("SExt eval must succeed");
+    assert_eq!(stores[&(0, 0)][0], 0, "sext i1 0 -> i32 must be 0");
+    assert_eq!(stores[&(1, 0)][0], 0xFFFF_FFFF, "sext i1 1 -> i32 must be -1");
+    assert_eq!(stores[&(0, 0)][1], 0xFFFF_FF80, "sext i8 -128 -> i32 must be 0xFFFF_FF80");
+
+    // (b) Verify WAVE_READ_AT rejects reading from an inactive host lane.
+    let mut bad = Module::default();
+    let entry = bad.new_block();
+    let then_b = bad.new_block();
+    let join_b = bad.new_block();
+    let i32t = bad.int(32);
+    let lane_fn_ty = bad.func_ty(i32t, vec![i32t]);
+    bad.ptr(lane_fn_ty);
+    let lane_fn = bad.function("dx.op.waveGetLaneIndex", lane_fn_ty, Some(Attr::ReadOnly), false);
+    let read_fn_ty = bad.func_ty(i32t, vec![i32t, i32t, i32t]);
+    bad.ptr(read_fn_ty);
+    let read_fn = bad.function("dx.op.waveReadLaneAt.i32", read_fn_ty, Some(Attr::NoUnwind), false);
+    let k111 = bad.i32(111);
+    let k117 = bad.i32(117);
+    let k1 = bad.i32(1);
+    let k0 = bad.i32(0);
+    let lane = bad.call(entry, lane_fn, vec![k111]);
+    let bit0 = bad.bin(entry, Bin::And, lane, k1);
+    let is_even = bad.cmp(entry, pred::EQ, bit0, k0);
+    bad.terminate(entry, Term::CondBr(is_even, then_b, join_b));
+    // Inside then_b only even lanes are active; reading odd lane (lane ^ 1) must error.
+    let partner = bad.bin(then_b, Bin::Xor, lane, k1);
+    bad.call(then_b, read_fn, vec![k117, lane, partner]);
+    bad.terminate(then_b, Term::Br(join_b));
+    bad.terminate(join_b, Term::Ret);
+    let err = bad
+        .eval_wave32_texture_stores()
+        .expect_err("WAVE_READ_AT from inactive host lane must return Err");
+    assert!(
+        err.contains("inactive host lane"),
+        "unexpected error message: {err}"
+    );
 }
 
 /// Builds the same synthetic shadow shaders exercised by `shadow_lowering_tests` at the given

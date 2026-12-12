@@ -10546,10 +10546,21 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_writelane_b32" => {
-                // The lane given takes the scalar; the others keep their value.
-                // `v_writelane_b32` ignores EXEC on GFX10, so a lane outside EXEC
-                // still receives the write unless the whole wave skipped the block
-                // behind a stripped branch.
+                // The lane given (S1[5:0] in wave64, S1[4:0] in wave32) takes the
+                // scalar; the others keep their value.
+                // `v_writelane_b32` ignores per-lane EXEC on GFX10, but still only
+                // executes if the console wave reaches it (some lane of the console
+                // wave is active at this point):
+                // - When one host wave holds the whole console wave (LanePairs, a
+                //   64-lane host, or a wave32 program), `waveAnyTrue(guard)` computes
+                //   "some console lane is active" exactly (under LanePairs, `pair_lanes`
+                //   combines both pair halves before `waveAnyTrue`).
+                // - When a wave64 console wave is split across 32-lane host halves
+                //   without LanePairs, keep the per-lane `guard` (no regression on
+                //   dead waves behind stripped skips/early-outs when `gone_on` is off
+                //   or on 128-thread non-wavewise groups).
+                // - Where `gone` info exists (`Gone { live, ended: false, .. }`), AND
+                //   `live` in as well.
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
@@ -10562,12 +10573,32 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
+                let lane_mask = if self.x.native.wave64 { 63 } else { 31 };
+                let lane = match self.s.m.int_value(lane) {
+                    Some(k) if (k as u32) & lane_mask == k as u32 => lane,
+                    Some(k) => self.s.m.i32((k as u32) & lane_mask),
+                    None => {
+                        let m = self.s.m.i32(lane_mask);
+                        self.s.m.bin(c, Bin::And, lane, m)
+                    }
+                };
                 let me = self.console_lane();
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
-                let write_guard = match self.gone(self.cur_ir)? {
-                    Some(Gone { live, ended: false, .. }) => Some(live),
-                    _ => None,
+                let whole_wave = self.exchange.is_none() && self.halves.is_none();
+                let base = match guard {
+                    Some(g) if whole_wave => {
+                        let i1t = self.s.t.i1;
+                        Some(self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[g]))
+                    }
+                    other => other,
+                };
+                let write_guard = match (base, self.gone(self.cur_ir)?) {
+                    (Some(b), Some(Gone { live, ended: false, .. })) => {
+                        Some(self.s.m.bin(c, Bin::And, b, live))
+                    }
+                    (None, Some(Gone { live, ended: false, .. })) => Some(live),
+                    (b, _) => b,
                 };
                 self.write_i(inst, r, write_guard)
             }

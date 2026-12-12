@@ -984,15 +984,35 @@ impl Module {
                     }
                     Op::Cast(cast, x) => {
                         let vx = read_v(*x, &vals)?;
-                        let dst_i1 = self.types[inst.ty.0 as usize] == TypeDef::Int(1);
+                        let src_bits = match self.types[self.type_of(*x).0 as usize] {
+                            TypeDef::Int(b) => b,
+                            _ => 32,
+                        };
+                        let dst_bits = match self.types[inst.ty.0 as usize] {
+                            TypeDef::Int(b) => b,
+                            _ => 32,
+                        };
                         for lane in 0..32usize {
                             if (active >> lane) & 1 == 0 {
                                 continue;
                             }
                             out[lane] = match cast {
                                 super::Cast::ZExt | super::Cast::Bitcast => vx[lane],
-                                super::Cast::Trunc => if dst_i1 { vx[lane] & 1 } else { vx[lane] },
-                                super::Cast::SExt => vx[lane],
+                                super::Cast::Trunc => {
+                                    if dst_bits > 0 && dst_bits < 32 {
+                                        vx[lane] & ((1u32 << dst_bits) - 1)
+                                    } else {
+                                        vx[lane]
+                                    }
+                                }
+                                super::Cast::SExt => {
+                                    if src_bits > 0 && src_bits < 32 {
+                                        let shift = 32 - src_bits;
+                                        (((vx[lane] << shift) as i32) >> shift) as u32
+                                    } else {
+                                        vx[lane]
+                                    }
+                                }
                                 _ => return Err(format!("unsupported cast {cast:?}")),
                             };
                         }
@@ -1046,6 +1066,11 @@ impl Module {
                                         continue;
                                     }
                                     let src = (vl[lane] & 31) as usize;
+                                    if (active >> src) & 1 == 0 {
+                                        return Err(format!(
+                                            "WAVE_READ_AT from inactive host lane {src} by lane {lane} (active={active:#010x})"
+                                        ));
+                                    }
                                     out[lane] = vx[src];
                                 }
                             }
@@ -1155,5 +1180,112 @@ impl Module {
             }
         }
         Ok(stores)
+    }
+
+    /// Inspects the outer write guard around a `v_writelane_b32` writing `written_const`.
+    /// Returns `(has_outer_select, has_direct_wave_any, has_unreduced_lane_dep)`.
+    pub(crate) fn writelane_guard_summary(&self, written_const: u32) -> Option<(bool, bool, bool)> {
+        let want = i64::from(written_const as i32);
+        let inner_id = (0..self.insts.len() as u32).find(|&id| {
+            matches!(self.insts[id as usize].op, Op::Select(V::Inst(c), t, _)
+                if self.int_value(t) == Some(want)
+                    && matches!(self.insts[c as usize].op, Op::Cmp(pred::EQ, ..)))
+        })?;
+        let outer = (0..self.insts.len() as u32).find_map(|id| match self.insts[id as usize].op {
+            Op::Select(cond, t, _) if t == V::Inst(inner_id) => Some(cond),
+            _ => None,
+        });
+        let Some(cond) = outer else {
+            return Some((false, false, false));
+        };
+        // Check if `cond` directly contains a `WAVE_ANY` (top-level or direct AND operand).
+        let mut direct_wave_any = false;
+        let mut and_work = vec![cond];
+        while let Some(v) = and_work.pop() {
+            let V::Inst(id) = v else { continue };
+            if self.dx_code(id) == Some(WAVE_ANY) {
+                direct_wave_any = true;
+            } else if let Op::Bin(Bin::And, a, b) = self.insts[id as usize].op {
+                and_work.push(a);
+                and_work.push(b);
+            }
+        }
+        // Check if `cond` depends on any lane/thread id without crossing a wave reduction or LDS load.
+        let mut unreduced_lane_dep = false;
+        let mut seen = HashSet::new();
+        let mut work = vec![cond];
+        while let Some(v) = work.pop() {
+            let V::Inst(id) = v else { continue };
+            if !seen.insert(id) {
+                continue;
+            }
+            if matches!(
+                self.dx_code(id),
+                Some(WAVE_ANY | WAVE_ALL | WAVE_BALLOT | WAVE_ACTIVE_OP | WAVE_ACTIVE_BIT | WAVE_READ_FIRST)
+            ) || matches!(self.insts[id as usize].op, Op::Load(_))
+            {
+                continue;
+            }
+            if matches!(
+                self.dx_code(id),
+                Some(WAVE_LANE_INDEX | FLAT_THREAD_ID | THREAD_ID_IN_GROUP | THREAD_ID)
+            ) {
+                unreduced_lane_dep = true;
+                break;
+            }
+            for_each_operand(&self.insts[id as usize].op, |op| work.push(op));
+        }
+        Some((true, direct_wave_any, unreduced_lane_dep))
+    }
+
+    /// Returns whether the module contains a `Select` whose condition depends on a `QUAD_OP` or
+    /// `QUAD_READ_AT` over a `ZExt` of an `i1` guard (pixel-shader DPP `bound_ctrl:0` EXEC check).
+    pub(crate) fn has_quad_exec_select(&self) -> bool {
+        let is_quad_exec_cmp = |id: u32| -> bool {
+            let Op::Cmp(pred::NE, a, b) = self.insts[id as usize].op else {
+                return false;
+            };
+            let src = if self.int_value(b) == Some(0) {
+                a
+            } else if self.int_value(a) == Some(0) {
+                b
+            } else {
+                return false;
+            };
+            let V::Inst(q) = src else { return false };
+            if !matches!(self.dx_code(q), Some(QUAD_OP | QUAD_READ_AT)) {
+                return false;
+            }
+            let Op::Call(_, args) = &self.insts[q as usize].op else {
+                return false;
+            };
+            matches!(
+                args.get(1),
+                Some(&V::Inst(z)) if matches!(self.insts[z as usize].op, Op::Cast(super::Cast::ZExt, g)
+                    if self.types[self.type_of(g).0 as usize] == TypeDef::Int(1))
+            )
+        };
+        let depends_on_quad_exec = |root: V| -> bool {
+            let mut work = vec![root];
+            let mut seen = HashSet::new();
+            while let Some(v) = work.pop() {
+                let V::Inst(id) = v else { continue };
+                if !seen.insert(id) {
+                    continue;
+                }
+                if is_quad_exec_cmp(id) {
+                    return true;
+                }
+                if let Op::Bin(Bin::And, a, b) = self.insts[id as usize].op {
+                    work.push(a);
+                    work.push(b);
+                }
+            }
+            false
+        };
+        self.insts.iter().any(|inst| match inst.op {
+            Op::Select(cond, _, _) => depends_on_quad_exec(cond),
+            _ => false,
+        })
     }
 }
