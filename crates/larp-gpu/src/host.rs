@@ -18528,6 +18528,452 @@ mod per_draw_tests {
         );
     }
 
+    /// The spans of a `FastMap` of AskOnce spans, sorted by copy.
+    fn sorted_spans(spans: &FastMap<usize, (usize, usize)>) -> Vec<(usize, (usize, usize))> {
+        let mut spans: Vec<_> = spans.iter().map(|(&copy, &span)| (copy, span)).collect();
+        spans.sort_unstable();
+        spans
+    }
+
+    /// AskOnce against spans worked out by hand, not by `ask_once_spans`
+    /// itself: per watched copy, from the lowest address a `Refresh` step or
+    /// a shared batch's ask refreshes to the highest `address + len`; an
+    /// unwatched copy and an `Exact` step ask nothing; a span already in the
+    /// map (an earlier list of the submission) widens.
+    #[test]
+    fn ask_once_spans_match_hand_worked_spans() {
+        let copy = |id, unwatched| FakeCopy {
+            id,
+            unwatched,
+            tag: 0,
+        };
+        let (a, b, c, u) = (
+            copy(0x1000, false),
+            copy(0x2000, false),
+            copy(0x3000, false),
+            copy(0x4000, true),
+        );
+        let ask = Ask::sized(crate::askwhy::Who::HeapViews, 0);
+        let first = [
+            // a: [0x100, 0x140) and [0x200, 0x210).
+            FakeStep::Refresh(a, 0x100, 0x40),
+            FakeStep::Refresh(a, 0x200, 0x10),
+            // Not asked for: past every span of a.
+            FakeStep::Exact(a, 0x1000, 0x10),
+            // b: [0x80, 0xa0) twice; a: [0x40, 0x48); u: unwatched.
+            FakeStep::Shared(
+                vec![
+                    (b, 0x80, 0x20, ask),
+                    (u, 0, 0x1000, ask),
+                    (a, 0x40, 0x8, ask),
+                    (b, 0x80, 0x20, ask),
+                ]
+                .into(),
+            ),
+            FakeStep::Copy,
+            FakeStep::Refresh(u, 0x5000, 0x100),
+            FakeStep::Host,
+            // b: [0x300, 0x330).
+            FakeStep::Refresh(b, 0x300, 0x30),
+            FakeStep::Run,
+            // c: one range only, [0x700, 0x800).
+            FakeStep::Refresh(c, 0x700, 0x100),
+        ];
+        let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+        ask_once_spans(&first, &mut spans);
+        assert_eq!(
+            sorted_spans(&spans),
+            vec![
+                (0x1000, (0x40, 0x210)),
+                (0x2000, (0x80, 0x330)),
+                (0x3000, (0x700, 0x800)),
+            ]
+        );
+        // A second list of the submission, batches only: a widens below
+        // ([0x10, 0x18)), b above ([0x320, 0x360)); u still asks nothing,
+        // nor does c's `Exact`.
+        let second = [
+            FakeStep::Shared(
+                vec![
+                    (a, 0x10, 0x8, ask),
+                    (b, 0x320, 0x40, ask),
+                    (u, 0x9000, 0x10, ask),
+                ]
+                .into(),
+            ),
+            FakeStep::Exact(c, 0, 0x2000),
+        ];
+        ask_once_spans(&second, &mut spans);
+        assert_eq!(
+            sorted_spans(&spans),
+            vec![
+                (0x1000, (0x10, 0x210)),
+                (0x2000, (0x80, 0x360)),
+                (0x3000, (0x700, 0x800)),
+            ]
+        );
+        // Unwatched copies alone: nothing to ask.
+        let mut none: FastMap<usize, (usize, usize)> = FastMap::default();
+        ask_once_spans(
+            &[
+                FakeStep::Refresh(u, 0, 64),
+                FakeStep::Shared(vec![(u, 64, 64, ask)].into()),
+            ],
+            &mut none,
+        );
+        assert!(none.is_empty(), "unwatched spans: {none:?}");
+    }
+
+    /// One call of the real `HostList` recorders, for
+    /// [`real_lists_refresh_shared_equals_refresh_many`]: copies by index.
+    enum RealCall {
+        /// `defer_copy`: a title copy, a boundary.
+        Copy,
+        /// `defer`: work that may write title memory, a boundary.
+        Run,
+        /// `defer_host`: not a boundary.
+        Host,
+        /// `defer_gpu_write`: not a boundary.
+        GpuWrite(usize, usize, usize),
+        /// `defer_refresh`.
+        Refresh(usize, usize, usize),
+        /// `defer_exact`.
+        Exact(usize, usize, usize),
+        /// `defer_refresh_many` one way, `defer_refresh_shared` the other.
+        Batch(SharedRefreshes),
+    }
+
+    fn real_ask(len: usize) -> Ask {
+        Ask::sized(crate::askwhy::Who::HeapViews, len as u64)
+    }
+
+    /// A real step, comparable: kind, key (a host copy's pointer, a copy's
+    /// destination, a batch's length), address, bytes.
+    fn real_step(step: &Step) -> (&'static str, usize, usize, usize) {
+        let key = |copy: &std::sync::Arc<crate::shadow::Shadow>| std::sync::Arc::as_ptr(copy) as usize;
+        match step {
+            Step::Copy(dst, src, len, _) => ("copy", *dst, *src, *len),
+            Step::Fill(dst, src, len, _) => ("fill", *dst, *src, *len),
+            Step::Run(_) => ("run", 0, 0, 0),
+            Step::Host(_) => ("host", 0, 0, 0),
+            Step::HostRead(address, len, _) => ("host_read", 0, *address, *len),
+            Step::GpuWrite(copy, address, len) => ("gpu_write", key(copy), *address, *len),
+            Step::Refresh(copy, address, len, _) => ("refresh", key(copy), *address, *len),
+            Step::Exact(copy, address, len, _) => ("exact", key(copy), *address, *len),
+            Step::RefreshShared(asks) => ("shared", asks.len(), 0, 0),
+        }
+    }
+
+    /// Records `calls` into `list` through the real recorders; a batch with
+    /// `defer_refresh_shared` if `shared`, else with `defer_refresh_many`.
+    fn record_real(
+        list: &HostList,
+        copies: &[std::sync::Arc<crate::shadow::Shadow>],
+        calls: &[RealCall],
+        shared: bool,
+        title: &mut [u8; 128],
+    ) {
+        for call in calls {
+            match call {
+                RealCall::Copy => {
+                    let (dst, src) = title.split_at_mut(64);
+                    list.defer_copy(dst.as_mut_ptr(), src.as_ptr(), 64, StepFrom::CopyRegion);
+                }
+                RealCall::Run => list.defer(|| {}),
+                RealCall::Host => list.defer_host(|| {}),
+                &RealCall::GpuWrite(i, address, len) => list.defer_gpu_write(&copies[i], address, len),
+                &RealCall::Refresh(i, address, len) => {
+                    list.defer_refresh(&copies[i], address, len, real_ask(len));
+                }
+                &RealCall::Exact(i, address, len) => {
+                    list.defer_exact(&copies[i], address, len, real_ask(len));
+                }
+                RealCall::Batch(asks) if shared => list.defer_refresh_shared(asks.clone()),
+                RealCall::Batch(asks) => {
+                    let asks: Vec<_> = asks
+                        .iter()
+                        .map(|(copy, address, len, ask)| (copy, *address, *len, *ask))
+                        .collect();
+                    list.defer_refresh_many(&asks);
+                }
+            }
+        }
+    }
+
+    /// The real glue of the shared refreshes (`HostList::defer_refresh_shared`,
+    /// `Step::view`, `Deferred::expand_shared`), not a copy of the recorder:
+    /// two real lists record the same calls through the real `HostList`
+    /// API, one with `defer_refresh_many`, one with `defer_refresh_shared`,
+    /// with title copies, work and other steps before, between and after
+    /// the batches. Expanded, the shared list holds the very steps and
+    /// `refreshed` set of the other. The host copies are real
+    /// (`Shadow::pieces`, unwatched: no watched copy can be made without
+    /// the host), so AskOnce over real steps is checked only to skip them.
+    #[test]
+    fn real_lists_refresh_shared_equals_refresh_many() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+
+        // A real list needs a D3D12 device: none here, nothing to check.
+        let Some((device, _alloc, _list)) = HostList::test_direct_list() else {
+            return;
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 1 << 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain default buffer creation on the test device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .unwrap();
+        }
+        let buffer = buffer.unwrap();
+        let copies: Vec<std::sync::Arc<crate::shadow::Shadow>> = (0..4u64)
+            .map(|i| {
+                std::sync::Arc::new(crate::shadow::Shadow::pieces(
+                    buffer.clone(),
+                    (i + 1) << 16,
+                    1 << 16,
+                ))
+            })
+            .collect();
+        let key = |i: usize| std::sync::Arc::as_ptr(&copies[i]) as usize;
+        let batch = |asks: &[(usize, usize, usize)]| -> SharedRefreshes {
+            asks.iter()
+                .map(|&(i, address, len)| (copies[i].clone(), address, len, real_ask(len)))
+                .collect()
+        };
+        let mut title = [0u8; 128];
+        let (copy_dst, copy_src) = (title.as_ptr() as usize, title.as_ptr() as usize + 64);
+
+        // Records `calls` both ways on two fresh lists and checks them:
+        // the expanded steps of the shared list as recorded with
+        // `defer_refresh_many`. Gives the expanded steps.
+        let mut check = |name: &str, calls: &[RealCall]| -> Vec<(&'static str, usize, usize, usize)> {
+            let (Some((_many_alloc, many)), Some((_shared_alloc, shared))) = (
+                HostList::test_direct_list_on(&device),
+                HostList::test_direct_list_on(&device),
+            ) else {
+                panic!("{name}: two lists on the test device");
+            };
+            record_real(&many, &copies, calls, false, &mut title);
+            record_real(&shared, &copies, calls, true, &mut title);
+            let batches = calls
+                .iter()
+                .filter(|c| matches!(c, RealCall::Batch(asks) if !asks.is_empty()))
+                .count();
+            {
+                let recorded = shared.deferred();
+                assert_eq!(
+                    recorded
+                        .copies
+                        .iter()
+                        .filter(|s| matches!(s, Step::RefreshShared(_)))
+                        .count(),
+                    batches,
+                    "{name}: one shared step per batch"
+                );
+                assert_eq!(recorded.shared_refreshes, batches > 0, "{name}: batch to expand");
+                // AskOnce reads the batches in place (unexpanded): these
+                // copies are unwatched, so nothing is asked either way.
+                for steps in [&recorded.copies, &many.deferred().copies] {
+                    let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+                    ask_once_spans(steps, &mut spans);
+                    assert!(spans.is_empty(), "{name}: unwatched copies asked for: {spans:?}");
+                }
+            }
+            // The submission's start (`Host::submit`) on both lists: only the
+            // shared one has anything to expand.
+            many.deferred().expand_shared();
+            shared.deferred().expand_shared();
+            let (many, shared) = (many.deferred(), shared.deferred());
+            let expected: Vec<_> = many.copies.iter().map(real_step).collect();
+            let expanded: Vec<_> = shared.copies.iter().map(real_step).collect();
+            assert_eq!(expanded, expected, "{name}: expanded steps");
+            assert_eq!(shared.refreshed, many.refreshed, "{name}: refreshed set");
+            assert!(!shared.shared_refreshes, "{name}: expanded once");
+            assert!(
+                !expanded.iter().any(|s| s.0 == "shared"),
+                "{name}: no batch left"
+            );
+            expected
+        };
+
+        let b1 = batch(&[(0, 0, 64), (1, 64, 64), (0, 0, 64)]);
+        // A batch alone: the list's first and last step.
+        assert_eq!(
+            check("batch alone", &[RealCall::Batch(b1.clone())]),
+            vec![("refresh", key(0), 0, 64), ("refresh", key(1), 64, 64)]
+        );
+        // Around the batch boundaries, worked out by hand: a single refresh
+        // before the batch takes its key; one after it of a batch's key is
+        // dropped; a copy or work empties the set, `defer_host` does not.
+        assert_eq!(
+            check(
+                "around boundaries",
+                &[
+                    RealCall::Refresh(1, 64, 64),
+                    RealCall::Batch(b1.clone()),
+                    RealCall::Refresh(0, 0, 64),
+                    RealCall::Host,
+                    RealCall::Copy,
+                    RealCall::Batch(b1.clone()),
+                    RealCall::Refresh(1, 64, 64),
+                    RealCall::Run,
+                    RealCall::Batch(b1.clone()),
+                    RealCall::Refresh(0, 0, 64),
+                ]
+            ),
+            vec![
+                ("refresh", key(1), 64, 64),
+                ("refresh", key(0), 0, 64),
+                ("host", 0, 0, 0),
+                ("copy", copy_dst, copy_src, 64),
+                ("refresh", key(0), 0, 64),
+                ("refresh", key(1), 64, 64),
+                ("run", 0, 0, 0),
+                ("refresh", key(0), 0, 64),
+                ("refresh", key(1), 64, 64),
+            ]
+        );
+        // Steps before the boundary before the first batch stay as they
+        // are; an exact refresh is apart from a plain one of the same
+        // range; a shader write is no boundary.
+        assert_eq!(
+            check(
+                "exact and prefix",
+                &[
+                    RealCall::Refresh(2, 128, 64),
+                    RealCall::Refresh(2, 128, 64),
+                    RealCall::Exact(0, 0, 64),
+                    RealCall::Copy,
+                    RealCall::Exact(0, 0, 64),
+                    RealCall::GpuWrite(3, 0, 32),
+                    RealCall::Batch(b1.clone()),
+                    RealCall::Exact(0, 0, 64),
+                    RealCall::Batch(batch(&[(2, 128, 64), (1, 64, 64)])),
+                    RealCall::Copy,
+                ]
+            ),
+            vec![
+                ("refresh", key(2), 128, 64),
+                ("exact", key(0), 0, 64),
+                ("copy", copy_dst, copy_src, 64),
+                ("exact", key(0), 0, 64),
+                ("gpu_write", key(3), 0, 32),
+                ("refresh", key(0), 0, 64),
+                ("refresh", key(1), 64, 64),
+                ("refresh", key(2), 128, 64),
+                ("copy", copy_dst, copy_src, 64),
+            ]
+        );
+        // An empty batch records nothing either way.
+        assert_eq!(
+            check(
+                "empty batch",
+                &[RealCall::Copy, RealCall::Batch(batch(&[])), RealCall::Refresh(3, 0, 64)]
+            ),
+            vec![("copy", copy_dst, copy_src, 64), ("refresh", key(3), 0, 64)]
+        );
+
+        // Seeded mixes (xorshift64*): few copies and ranges, so duplicates
+        // in and across batches, and a batch shared by the calls of a seed.
+        struct Rng(u64);
+        impl Rng {
+            fn below(&mut self, n: u64) -> usize {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n) as usize
+            }
+            fn ask(&mut self) -> (usize, usize, usize) {
+                (self.below(4), 64 * self.below(4), 64 * (1 + self.below(2)))
+            }
+        }
+        let (mut batches, mut kinds) = (0usize, [0usize; 2]);
+        for seed in 1..=150u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let common_asks: Vec<_> = (0..1 + rng.below(6)).map(|_| rng.ask()).collect();
+            let common = batch(&common_asks);
+            let mut calls = Vec::new();
+            for _ in 0..rng.below(24) {
+                let (i, address, len) = rng.ask();
+                calls.push(match rng.below(20) {
+                    0 | 1 => RealCall::Copy,
+                    2 => RealCall::Run,
+                    3 => RealCall::Host,
+                    4 => RealCall::GpuWrite(i, address, len),
+                    5..=8 => RealCall::Refresh(i, address, len),
+                    9 | 10 => RealCall::Exact(i, address, len),
+                    11..=14 => RealCall::Batch(common.clone()),
+                    _ => {
+                        let asks: Vec<_> = (0..rng.below(6)).map(|_| rng.ask()).collect();
+                        RealCall::Batch(batch(&asks))
+                    }
+                });
+            }
+            batches += calls
+                .iter()
+                .filter(|c| matches!(c, RealCall::Batch(_)))
+                .count();
+            for step in check(&format!("seed {seed}"), &calls) {
+                kinds[usize::from(step.0 == "refresh")] += 1;
+            }
+        }
+        // The mixes did hold batches, refreshes and other steps.
+        assert!(batches > 300, "batches recorded: {batches}");
+        assert!(kinds[0] > 0 && kinds[1] > 0, "other and refresh steps: {kinds:?}");
+
+        // Diagnostics: the repeat check's question expands the batches
+        // first, and so answers as for `defer_refresh_many`.
+        #[cfg(feature = "diagnostics")]
+        {
+            let (Some((_many_alloc, many)), Some((_shared_alloc, shared))) = (
+                HostList::test_direct_list_on(&device),
+                HostList::test_direct_list_on(&device),
+            ) else {
+                panic!("two lists on the test device");
+            };
+            let calls = [
+                RealCall::Refresh(3, 0, 64),
+                RealCall::Batch(b1.clone()),
+                RealCall::Copy,
+                RealCall::Batch(batch(&[(2, 128, 64)])),
+            ];
+            record_real(&many, &copies, &calls, false, &mut title);
+            record_real(&shared, &copies, &calls, true, &mut title);
+            for (i, address, len) in [(0, 0, 64), (1, 64, 64), (2, 128, 64), (3, 0, 64)] {
+                assert_eq!(
+                    shared.refresh_asked(&copies[i], address, len),
+                    many.refresh_asked(&copies[i], address, len),
+                    "refresh asked: copy {i}, {address:#x}+{len}"
+                );
+            }
+            assert!(shared.refresh_asked(&copies[2], 128, 64));
+            assert!(!shared.refresh_asked(&copies[0], 0, 64));
+        }
+    }
+
     #[test]
     fn format_submit_phase_line_exact_fields_and_zero_frames_safe() {
         use crate::submitphase::{Drainer, Snapshot, SubPhase};
