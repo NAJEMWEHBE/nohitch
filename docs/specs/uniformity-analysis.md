@@ -75,6 +75,8 @@ Every `Fields` variant accepted by `ir::build` / `ir::effects` (`crates/larp-sha
 
 ### 2.1 Single Exchange-Capability Model (`exchange_mode`, `exchange_at`, `wave_wide_at`)
 
+> Superseded by [`uniformity-exchange-plan.md`](uniformity-exchange-plan.md): lowering builds an explicit `ExchangePlan` and the analysis reads it instead of predicting lowering. The text below describes the model being replaced.
+
 On a 32-lane host, a console wave64 runs as two 32-lane host halves unless the entire thread group fits in one host wave. Every `PerLane -> WaveUniform` upgrade (and every barrier-synchronized LDS read) goes through one explicit, documented capability check on `Uniformity` rather than re-deriving partial conditions per site:
 
 - **`Context::exchange_storage: bool`** (conservative default `false`): whether lowering has reserved LDS exchange storage (fits within the 32 KiB / 8192-dword TGSM cap and `lds_ok` permits exchanging halves), decided before analysis and passed in `Context`.

@@ -1,0 +1,161 @@
+# Plan-Driven Wave Exchanges (`ExchangePlan`)
+
+Status: design, replaces the exchange-capability model of `uniformity-analysis.md` Sec. 2.1 (`exchange_mode`, `exchange_at`, `wave_wide_at`, `Context::exchange_storage`). Line numbers refer to `dev/uniformity-barrier-gating` at `cd53988`.
+
+## Why
+
+On a 32-lane host a console wave64 runs as two 32-lane halves. Wave-wide results (`v_readfirstlane`, `v_readlane`, ballots read as data, `scc` of a wave-wide test, wave reductions including the 16-bit half sum, wave-wide branches, `ds_read` after LDS writes) are exchanged between the halves through LDS plus a group barrier. A barrier must never sit where only some lanes or waves reach it.
+
+Two approaches failed review twice each:
+
+1. Ad-hoc sites in `uniform.rs` that assumed an exchange.
+2. One predicate model meant to mirror lowering. Round 3 found 4 mismatches (`SccWaveTest` without `scc_some`; `WideBranch` without `wave_any`; `WideBranch` at group <= 32; `HalfSum` on group % 64 != 0). Round 4 found 3 more: `DsRead` assumed an exchange for group > 64 when lowering never enters `split_lds`; `Ballot` assumed an exchange for `v_cndmask_b32` / `*_co_ci_*` data operands and `code+1` (`st.highs`) reads where lowering's `reads_mask_as_data` is false; `once_barrier` hardcoded `group > 64` and ignored `p.wave64 == false`.
+
+A predicate that predicts lowering keeps diverging, because lowering's set-up decisions (`console_lanes`, `crosses`, `one_wave`, `reads_mask_as_data`, `split_lds`, wave size, TGSM budget, `lds_ok`, `p.wave64`, `st.highs`) are computed elsewhere. So the analysis must never predict: lowering builds an explicit plan and the analysis reads it.
+
+## 1. Model
+
+Wave geometry, from `p.wave64`, `group` and the host wave size:
+
+- `console_wave = if p.wave64 { 64 } else { 32 }`; `group == 0` means unknown.
+- `single_console_wave = group > 0 && group <= console_wave`.
+- `once_barrier(b) = if single_console_wave { once_wave(b) } else { once_group(b) }`. A wave32 program with group 64 has two console waves, so it needs `once_group`. Unknown group uses `once_group`.
+- `one_host_wave = group > 0 && group <= host_wave`.
+- `split_wave = console_wave > host_wave && !one_host_wave`.
+
+Plan entries map a `SiteKey` to a `SiteMode`:
+
+- `SiteMode`: `None` (absent: no wave-wide guarantee), `OneHostWave` (one host wave holds the console wave, no LDS exchange), `HalvesExchange` (the two halves exchange and synchronise through LDS plus a group barrier).
+- `SiteKey`:
+  - `ReadFirstLane(block, inst)`: `v_readfirstlane_b32`.
+  - `ReadLane(block, inst)`: `v_readlane_b32`.
+  - `Ballot(Value)`: low dword `lo` of a tracked mask read as data (`mask_dword`).
+  - `SccWaveTest(Value)`: mask-SOP `scc` in `st.scc_some`.
+  - `WaveReduction(Value)`: whole-wave section output (`Shape::Active` with op != `AddH`, `ActiveF64`).
+  - `HalfSum(Value)`: whole-wave 16-bit float sum output (`Shape::Active(Op::AddH)`).
+  - `WideBranch(block)`: `st.wide` branch with `st.wave_any[b].is_some()`.
+  - `DsReadBlock(block)`: block where `ds_read*` sees barrier-synchronised LDS across the console wave.
+
+Reductions are keyed by output value, not instruction, because one section instruction can write several outputs (`ActiveF64` lo and hi).
+
+Analysis contract:
+
+- `Uniformity::analyze(p, st, group, ctx, plan)` checks only `plan.is_wave_wide(key)` at each transfer rule. It has no per-kind lowering predicates, no storage flag and no source-kind rules.
+- Lowering emits `exchange_halves` or `split_lds` barriers only for sites whose mode is `HalvesExchange` (or `plan.split_lds && once_barrier(b)` for local-mode LDS barriers). A needed site that is absent refuses the form (`Err`), so `emit_forms` falls through.
+
+## 2. Types (in `uniform.rs`)
+
+```rust
+pub(super) enum SiteKey {
+    ReadFirstLane(usize, usize),
+    ReadLane(usize, usize),
+    Ballot(Value),
+    SccWaveTest(Value),
+    WaveReduction(Value),
+    HalfSum(Value),
+    WideBranch(usize),
+    DsReadBlock(usize),
+}
+
+pub(super) enum SiteMode { None, OneHostWave, HalvesExchange }
+
+pub(super) struct ExchangePlan {
+    pub console_wave: u32,       // 64 if p.wave64 else 32
+    pub host_wave: u32,          // 32 if host_uses_wave32() else 64
+    pub group: u32,
+    pub local: bool,
+    pub wave_size: Option<u32>,  // final wave size
+    pub console_lanes: bool,
+    pub split_lds: bool,
+    pub exchange_slot: Option<u32>,
+    pub halves_slot: Option<u32>,
+    pub batch_slots: Option<(u32, u32)>,
+    pub gone_slot: Option<u32>,
+    pub lds_dwords: u32,
+    pub sites: HashMap<SiteKey, SiteMode>, // absent => None
+}
+```
+
+Helpers: `empty(..)`, `mode(key)`, `is_wave_wide(key)`, `is_halves_exchange(key)`, `single_console_wave()`, `one_host_wave()`, `split_wave()`, `verify_against(&Uniformity) -> Result<(), Why>`.
+
+## 3. Analysis API and transfer rules
+
+`Uniformity::analyze(p, st, group, ctx, plan: &ExchangePlan) -> Option<Self>`; `Context::exchange_storage` is removed. `Uniformity` stores `console_wave` (asserted equal to `plan.console_wave`).
+
+- `v_readfirstlane_b32`: if `c_src <= WaveUniform` then `c_src`; else if `plan.is_wave_wide(ReadFirstLane(b, i))` then `WaveUniform`; else `c_src`.
+- `v_readlane_b32`: if `c_lane == PerLane` then `PerLane`; else if `c_src <= WaveUniform` then `c_src.max(c_lane)`; else if `plan.is_wave_wide(ReadLane(b, i))` then `WaveUniform`; else `PerLane`.
+- `mask_data_class`: `WaveUniform` if `plan.is_wave_wide(Ballot(lo))` else `PerLane`, then `.max(temporal_div(lo, at))`.
+- `Fields::Sop` `scc`: `WaveUniform` if `plan.is_wave_wide(SccWaveTest(w))` else `PerLane`.
+- Sections: `Shape::Active(AddH)` reads `HalfSum(w)`; other `Shape::Active` and `ActiveF64` read `WaveReduction(w)`; `Shape::Prefix` stays `PerLane`.
+- `branch_div`: clamp to `bool_class(when, d).min(WaveUniform)` only if `plan.is_wave_wide(WideBranch(d))`.
+- `ds_read*`: `PerLane` unless `plan.is_wave_wide(DsReadBlock(b))`.
+
+## 4. Plan construction in lowering
+
+One module-level function `resolve_exchange_plan(p, st, io, native, res, has_left, local, approx_local)` returns the plan, the final `Uniformity`, LDS meetings, the left-out LDS info and own-barrier bits. Both `Lower::new` (~2562-2924) and `branches_around_of` (~1066-1104) call it.
+
+| Current site (`cd53988`) | Moves to |
+|---|---|
+| `lds_dwords` / `own_barriers` (~2564-2571), `wave` / `one_wave` (~2572-2574) | Computed once before the loop; set `console_wave`, `host_wave`, `split_wave`. |
+| `reads_mask_as_data` (~2283-2306), `has_scc_some_phi` (~2580-2584), `core_console_lanes` (~2586-2599), `core_crosses` (~2600-2609), `raw_firstlane` (~2610-2620) | One `mask_data_reads(p, st) -> HashSet<Value>` (SOP sources that are not mask writes; VALU data sources including `v_cndmask_b32` / `*_co_ci_*` `src[0..2]`, not `src[2]` predicate / carry-in; every dword `code..code+dwords`, covering `st.highs`; SMEM / Buffer / Image / Flat scalar data sources; non-mask phis) plus `scc_phi_vals`. It drives both `core_crosses` and the `Ballot` / `SccWaveTest` candidates. |
+| `pre_own_bits` (~2633-2635), `check_lds` (~2649-2666), `per_lane_firstlane` (~2687-2710) | Evaluated each iteration against `u_k`. |
+| Ad-hoc retries: `!lds_ok` (~2673-2686), `ds_read_sync` (~2720-2744), `tgsm_fits_split` (~2778-2806) | Deleted; replaced by the loop below, with `split_lds` latched once admitted. |
+| Wave32 split / TGSM / slot layout (~2754-2923, `exchange_tgsm_dwords` ~1009-1032) | Computed in `build_plan_step`; refuses with `EXCHANGE_TGSM`, or `need(b)` plus `Err`, at once if TGSM or `!lds_ok` blocks the form. |
+| `branches_around_of` (~1066-1104) | Calls `resolve_exchange_plan` (phase-1 result if it errors); duplicated `tgsm_fits` / `exchange_storage` removed. |
+| Emit-time `exchange_mode` / `exchange_at` / `wave_wide_at` sites (~3497, 3638, 3714, 4832, 4867, 5620, 5656, 7390-7396, 10761, 10938) and `made.rs` ~532 | Read `self.plan.mode(SiteKey::..)`. `Lower::inst` uses `self.plan.split_lds && once_barrier(b)`; `DsReadBlock(b)` is inserted only when `!local`. |
+| `gone_site` (~5822, 5834), `settle_left` (~6039, 6052, 6067) | Hardcoded 64 replaced by `plan.console_wave`. |
+
+## 5. Fixed point
+
+1. Phase 1: analyse with `P_0 = ExchangePlan::empty(..)`: no `HalvesExchange` sites, `split_lds = false`.
+2. Plan step: lowering computes `P_{k+1}` from `u_k` and `P_k` with its own set-up logic, refusing at once if TGSM or LDS barriers cannot be satisfied. `P_{k+1} = P_k ∪ new_admissible(u_k)`: admitted sites and `split_lds` are latched, never revoked. A site in block `b` is admitted only if `u_k.once_barrier(b)` already holds, i.e. without relying on its own exchange.
+3. Phase 2 and later: `u_{k+1} = analyze(.., &P_{k+1})`, then `P_{k+1}.verify_against(&u_{k+1})`: every `HalvesExchange` site still has `once_barrier`; `HalfSum` only for `p.wave64 && group % 64 == 0`; `ReadLane` lane class <= `WaveUniform`; `WideBranch` not on one host wave. Stop when `P_{k+1} == P_k`; hard cap `MAX_PLAN_ITERS = 32`, else refuse.
+
+Order: `P_a ⊑ P_b` iff every site of `P_a` is in `P_b` with a mode other than `None`, and `P_a.split_lds` implies `P_b.split_lds`.
+
+- Lemma 1 (monotone in the plan): if `P_a ⊑ P_b`, analysing with `P_b` gives pointwise lower or equal `val_class`, `branch_div`, `loop_exit_div`, and pointwise greater or equal `once_wave`, `once_group`, `once_barrier`. Each `is_wave_wide` check only lowers a site's output, and every transfer rule is monotone (`uniformity-analysis.md` Sec. 4.2).
+- Lemma 2 (no oscillation, no TGSM growth): as `u_k` only gets more uniform, the set of per-lane first-lane reads only shrinks, so `crosses` and extra exchange dwords never grow after `k = 0`. Latching prevents the loop where `split_lds` makes a `ds_read -> v_readfirstlane` chain uniform, which would drop `crosses_firstlane` and turn `split_lds` off again. Keeping an admitted `ReadFirstLane` is sound: the analysis checks `c_src <= WaveUniform` first and lowering skips the exchange when the value is alike.
+- Termination: each non-final step strictly grows `P_k.sites` or flips `split_lds` to true, within the finite set of candidate sites, so at most `|U| + 1` steps (1-2 in practice).
+
+## 6. Deleted
+
+- `uniform.rs`: `Context::exchange_storage`, `ExchangeSrc`, `ExchangeKind`, `ExchangeMode`, `Uniformity::{exchange_mode, exchange_at, wave_wide_at, one_host_wave}`, `reads_mask_as_data_local` (~1658-1669), the duplicate mask-as-data SOP branch (~1831-1837).
+- `lower.rs`: `reads_mask_as_data` (~2283-2306), the three ad-hoc retry blocks, the duplicated `tgsm_fits` / `exchange_storage` in `branches_around_of`.
+
+## 7. Why each past mismatch cannot recur
+
+| Mismatch | Under the plan |
+|---|---|
+| `SccWaveTest` without `scc_some` | Only `scc` in `st.scc_some` used by `scc` phis can enter the plan. |
+| `WideBranch` without `wave_any` | Only `d` in `st.wide` with `wave_any[d]` set and distinct targets can enter. |
+| `WideBranch` at group <= 32 | `build_plan_step` omits it on one host wave; `wave_wide` reads the plan. |
+| `HalfSum` on group % 64 != 0 | Inserted only for `p.wave64 && group > 0 && group % 64 == 0`; `half_sum` reads the plan. |
+| `DsRead` for group > 64 without `split_lds` | `DsReadBlock` is inserted only when `plan.split_lds` is on (or `!split_wave`). |
+| `Ballot` on `v_cndmask` / `*_co_ci_*` data and `code+1` | One `mask_data_reads` feeds both `core_crosses` and `Ballot(lo)`; `mask_dword` and `mask_data_class` both read the plan. |
+| `once_barrier` ignoring `p.wave64 == false` | Uses `console_wave`. |
+| `ReadLane(Scalar)` over-conservative | No source-kind rule; lowering decides membership. |
+
+## 8. Byte identity with `dev/fps` 824db8a
+
+- `e8_shadow_lowering_dxil_blake3_matches_dev_fps_824db8a`: no exchanges or LDS; the empty plan changes nothing.
+- `exact_wave32_corpus_digests_match_dev_fps_824db8a` (12 digests): `high1a/b/c` stay off the split path (phase 1 proves the values group-uniform); `high1d` refuses with `EXCHANGE_TGSM` and falls through as today; the others keep the LDS slot order (program, exchange, batch, halves, gone), the wave-size condition, one-host-wave skipping the halves slot, and the alike fast path for `v_readfirstlane_b32`.
+
+## 9. Tests
+
+1. Plan and analysis units (`uniform.rs`): the empty plan gives no wave-wide upgrades under `split_wave`; adding one key upgrades only that site; `once_barrier` with `p.wave64 == false` (group 32 once_wave, 64 once_group, 0 once_group); monotonicity over `P_a ⊑ P_b`; `verify_against` rejects inconsistent plans.
+2. Parity (`lower.rs`): a test hook records every site where lowering emits an exchange or `split_lds` barrier and asserts it is a `HalvesExchange` site of the plan; rewrite `lowering_matches_exchange_capability_matrix` for plan-vs-analysis and emitted-vs-planned parity across all 8 kinds x group {32, 64, 96, 128, 256} x once_barrier x local x storage x `p.wave64`.
+3. One regression per mismatch above, plus: `v_readlane_b32` with a per-lane SGPR source; a multi-iteration chain (`v_readfirstlane` -> branch -> `v_readlane` -> branch -> `v_readlane`, converges in 3 steps); `ds_read -> v_readfirstlane` converging without oscillation. Both digest tests stay green.
+
+## 10. Migration
+
+On #74 (`dev/uniformity-analysis`):
+1. This spec.
+2. Drive `Uniformity::analyze` from `ExchangePlan`; fix wave32 `once_barrier`.
+3. Tests for the plan, monotonicity and wave32 `once_barrier`.
+
+On #75 (`dev/uniformity-barrier-gating`, after merging #74):
+4. `mask_data_reads` and the fixed-point plan builder in `lower.rs`.
+5. Switch every lowering exchange site and `made.rs` to the plan.
+6. Emitted-vs-planned parity checks and the round-4 regressions.
+
+Risks: `mask_data_reads` over-triggering `core_crosses` on `dev/fps` shaders (exclude predicate / carry-in `src[2]` and mask-writing SOPs; check all digests in step 4); tight TGSM at 8191 dwords with `ds_read -> v_readfirstlane` (falls through safely); local mode with `split_lds` (keep `plan.split_lds` separate from `DsReadBlock`, which is omitted under local).
