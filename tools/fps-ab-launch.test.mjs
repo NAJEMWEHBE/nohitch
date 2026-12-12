@@ -650,6 +650,7 @@ for (const shellExe of [PS_EXE, PWSH_EXE]) {
 
       const meta = JSON.parse(fs.readFileSync(path.join(logsDir, metaName), 'utf8'));
       assert.equal(meta.etwCaptured, false, `${shellExe}: meta.json must record etwCaptured: false`);
+      assert.equal(meta.etwTraceFile, null, `${shellExe}: meta.json must clear etwTraceFile when capture fails`);
       assert.ok(
         typeof meta.etwError === 'string' && meta.etwError.length > 0,
         `${shellExe}: meta.json must record a non-empty etwError`

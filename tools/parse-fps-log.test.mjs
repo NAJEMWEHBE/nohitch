@@ -423,6 +423,20 @@ test('summarizeFpsLog and compareFpsLogs aggregate PR #78/#79 gameplay medians a
   assert.match(md, /99\.3%/);
   assert.match(md, /99\.4%/);
 
+  // Every row inside the Markdown comparison table must be a valid pipe-delimited row
+  // (no stray plain-text summary lines leaking into GFM tables).
+  const mdLines = md.trimEnd().split('\n');
+  const tableStart = mdLines.indexOf('| Metric | Baseline | Candidate | Delta |');
+  assert.ok(tableStart >= 0, 'expected Markdown comparison table header');
+  for (let i = tableStart; i < mdLines.length; i += 1) {
+    const line = mdLines[i];
+    if (line === '') break;
+    assert.ok(
+      line.startsWith('| ') && line.endsWith(' |'),
+      `unexpected non-table row inside Markdown table: ${JSON.stringify(line)}`
+    );
+  }
+
   const cmpText = formatCompareText(cmp);
   assert.match(cmpText, /Heap pass/i);
   assert.match(cmpText, /Lock-free/i);

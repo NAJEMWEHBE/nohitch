@@ -776,21 +776,6 @@ export function formatCompareMarkdown(cmp, labels = {}) {
     addRow('Lock-free made fast hit rate', cmp.lockfreeViewsDeltas.madeHitPct, 1, '%');
     addRow('Lock-free VIEWS cache hit rate', cmp.lockfreeViewsDeltas.viewsHitPct, 1, '%');
   }
-
-  if (cmp.heapTimelineDeltas) {
-    const h = cmp.heapTimelineDeltas;
-    const fmtVal = (v, d, u) => (v === null || v === undefined ? 'n/a' : `${fmt(v, d)}${u}`);
-    lines.push(
-      `  Heap pass:    walk ${fmtVal(h.walkMs?.baseline, 2, ' ms')} -> ${fmtVal(h.walkMs?.candidate, 2, ' ms')} | unwatched ${fmtVal(h.unwatchedMs?.baseline, 2, ' ms')} -> ${fmtVal(h.unwatchedMs?.candidate, 2, ' ms')} (${fmtVal(h.unwatchedMb?.baseline, 1, ' MB')} -> ${fmtVal(h.unwatchedMb?.candidate, 1, ' MB')})`
-    );
-  }
-  if (cmp.lockfreeViewsDeltas) {
-    const l = cmp.lockfreeViewsDeltas;
-    const fmtVal = (v, d, u) => (v === null || v === undefined ? 'n/a' : `${fmt(v, d)}${u}`);
-    lines.push(
-      `  Lock-free:    made fast ${fmtVal(l.madeHitPct?.baseline, 1, '%')} -> ${fmtVal(l.madeHitPct?.candidate, 1, '%')} | VIEWS cache ${fmtVal(l.viewsHitPct?.baseline, 1, '%')} -> ${fmtVal(l.viewsHitPct?.candidate, 1, '%')}`
-    );
-  }
   if (cmp.timelineDeltas) {
     lines.push('');
     lines.push('### Frame Timeline Bucket Medians');

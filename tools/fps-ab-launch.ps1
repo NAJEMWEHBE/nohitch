@@ -352,6 +352,7 @@ try {
             $etwError = ($reasons -join '; ')
             $etwCaptured = $false
             $etwStopExitCode = if ($stopExitCode -ne 0) { $stopExitCode } else { 1 }
+            $plan['etwTraceFile'] = $null
 
             $prevCancelEap = $ErrorActionPreference
             try {

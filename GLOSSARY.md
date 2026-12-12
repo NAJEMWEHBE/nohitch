@@ -99,8 +99,8 @@ A structured crash or hang capture triggered when rendering, shader compilation,
 _Avoid_: Crash log, hang dump, watchdog text
 
 **Frame Budget**:
-The wall-clock time available per rendered frame to hold the target **Base Rate** (16.67 ms for 60 FPS, 8.33 ms for 120 FPS), split across CPU work, GPU execution, and **Frame Pacing** waits.
-_Avoid_: Frame cap, frametime limit, ms target
+The wall-clock time available per rendered frame to hold the target **Base Rate** (16.67 ms at a **Base Rate** of 60), split across CPU work, GPU execution, and **Frame Pacing** waits.
+_Avoid_: Frametime limit, ms target, frame time ceiling
 
 **CPU Flamegraph**:
 A symbolicated stack-sampled breakdown of where host CPU time goes during gameplay (captured via Windows ETW / `wpr` + `xperf` against the release `.pdb`), used to rank hot functions before writing code.
