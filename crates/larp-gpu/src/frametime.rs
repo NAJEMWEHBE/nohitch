@@ -1864,6 +1864,10 @@ mod tests {
         }
     }
 
+    fn qpc_ticks_to_ms(ticks: u64) -> f64 {
+        ticks as f64 * 1_000.0 / crate::frame::qpc_frequency().max(1) as f64
+    }
+
     fn spin_us(us: u64) {
         let freq = crate::frame::qpc_frequency();
         let target_ticks = (us as u128 * freq as u128 / 1_000_000) as u64;
@@ -2158,42 +2162,72 @@ mod tests {
         let _on = ForceEnabled::set(true);
 
         let start = capture_raw(qpc_now(), 0);
-        let (tx, rx) = std::sync::mpsc::channel::<u64>();
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, u64, u64)>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
 
         // Thread A opens a list, stays alive (does NOT exit yet!), sends token to Thread B.
         let opener = std::thread::spawn(move || {
+            let open_before = qpc_now();
             let tok = list_opened();
+            let open_after = qpc_now();
             assert_ne!(tok, NO_OPEN_TOKEN);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            tx.send(tok).unwrap();
+            tx.send((tok, open_before, open_after)).unwrap();
             // Stay alive throughout the idle period to prove Thread A is no longer stuck active!
             done_rx.recv().unwrap();
         });
 
         // Thread B closes the list that Thread A opened.
-        let tok = rx.recv().unwrap();
-        std::thread::spawn(move || {
+        let (tok, open_before, open_after) = rx.recv().unwrap();
+        let (close_before, close_after) = std::thread::spawn(move || {
+            let close_before = qpc_now();
             list_closed(tok);
+            let close_after = qpc_now();
+            (close_before, close_after)
         })
         .join()
         .unwrap();
 
-        // Idle period of ~25 ms while Thread A is still alive: must appear in `unknown`.
-        let idle_t0 = qpc_now();
+        // Snapshot right after cross-thread close: the entire following idle window
+        // while Thread A is still alive must be 100% `unknown` with 0 ms recording.
+        let after_close = capture_raw(qpc_now(), 0);
         std::thread::sleep(std::time::Duration::from_millis(25));
-        let actual_idle_ms = crate::frame::qpc_to_ns(qpc_now().saturating_sub(idle_t0)) as f64 / 1e6;
-
         let end = capture_raw(qpc_now(), 1);
         done_tx.send(()).unwrap();
         opener.join().unwrap();
 
+        let idle = diff_snapshots(&after_close, &end).expect("non-empty post-close idle window");
+        assert_sums_within_1pct(&idle);
+        assert!(idle.frame_ms > 10.0, "post-close idle window too short: {:.2} ms", idle.frame_ms);
+        assert!(
+            (idle.buckets_ms[Bucket::Unknown as usize] - idle.frame_ms).abs() < 0.05 && idle.record_wall_ms < 0.05,
+            "cross-thread close leaked active span into post-close idle window: idle_frame={:.2} ms, record_wall={:.2} ms, buckets={:?}",
+            idle.frame_ms,
+            idle.record_wall_ms,
+            idle.buckets_ms
+        );
+
         let b = diff_snapshots(&start, &end).expect("non-empty window");
         assert_sums_within_1pct(&b);
+        let wall_ticks = end.at_qpc.saturating_sub(start.at_qpc);
+        let min_open_ticks = close_before.saturating_sub(open_after);
+        let max_open_ticks = close_after.saturating_sub(open_before);
+        let min_open_ms = qpc_ticks_to_ms(min_open_ticks);
+        let max_open_ms = qpc_ticks_to_ms(max_open_ticks);
+        let min_unk_ms = qpc_ticks_to_ms(wall_ticks.saturating_sub(max_open_ticks));
+        let max_unk_ms = qpc_ticks_to_ms(wall_ticks.saturating_sub(min_open_ticks));
+        assert!(min_open_ms > 0.0, "expected positive open-list span, got {min_open_ms:.2} ms");
+        assert!(
+            b.record_wall_ms >= min_open_ms - 0.5 && b.record_wall_ms <= max_open_ms + 0.5,
+            "open-list record_wall out of bracketed span: record_wall={:.2} ms, expected [{min_open_ms:.2}, {max_open_ms:.2}] ms, buckets={:?}",
+            b.record_wall_ms,
+            b.buckets_ms
+        );
         let unk = b.buckets_ms[Bucket::Unknown as usize];
         assert!(
-            (unk - actual_idle_ms).abs() < actual_idle_ms * 0.35 + 3.0 && unk > 12.0,
-            "cross-thread close leaked active span: unknown={unk:.2} ms, actual_idle={actual_idle_ms:.2} ms, buckets={:?}",
+            unk >= min_unk_ms - 0.5 && unk <= max_unk_ms + 0.5 && unk >= idle.frame_ms - 0.5,
+            "cross-thread close leaked active span: unknown={unk:.2} ms, expected [{min_unk_ms:.2}, {max_unk_ms:.2}] ms (idle_window={:.2} ms), buckets={:?}",
+            idle.frame_ms,
             b.buckets_ms
         );
     }
@@ -2207,82 +2241,192 @@ mod tests {
         let _on = ForceEnabled::set(true);
 
         let start = capture_raw(qpc_now(), 0);
-        let leaked_token = std::thread::spawn(|| {
+        let (leaked_token, open_before, open_after, before_exit) = std::thread::spawn(|| {
+            let open_before = qpc_now();
             let tok = list_opened();
+            let open_after = qpc_now();
             assert_ne!(tok, NO_OPEN_TOKEN);
             std::thread::sleep(std::time::Duration::from_millis(5));
-            tok // exits WITHOUT calling list_closed(tok)!
+            let before_exit = qpc_now();
+            (tok, open_before, open_after, before_exit) // exits WITHOUT calling list_closed(tok)!
         })
         .join()
         .unwrap();
+        let after_exit = qpc_now();
 
-        // Idle tail ~25 ms after thread exit: must appear in `unknown`.
-        let idle_t0 = qpc_now();
+        // Snapshot right after thread exit: the entire following idle tail must be
+        // 100% `unknown` with 0 ms recording.
+        let post_exit = capture_raw(qpc_now(), 0);
         std::thread::sleep(std::time::Duration::from_millis(25));
-        let actual_idle_ms = crate::frame::qpc_to_ns(qpc_now().saturating_sub(idle_t0)) as f64 / 1e6;
-
         let end = capture_raw(qpc_now(), 1);
         // Closing the stale token later from another thread must be a harmless no-op.
         list_closed(leaked_token);
 
+        let idle = diff_snapshots(&post_exit, &end).expect("non-empty post-exit idle window");
+        assert_sums_within_1pct(&idle);
+        assert!(idle.frame_ms > 10.0, "post-exit idle window too short: {:.2} ms", idle.frame_ms);
+        assert!(
+            (idle.buckets_ms[Bucket::Unknown as usize] - idle.frame_ms).abs() < 0.05 && idle.record_wall_ms < 0.05,
+            "exited thread leaked open list into post-exit idle window: idle_frame={:.2} ms, record_wall={:.2} ms, buckets={:?}",
+            idle.frame_ms,
+            idle.record_wall_ms,
+            idle.buckets_ms
+        );
+
         let b = diff_snapshots(&start, &end).expect("non-empty window");
         assert_sums_within_1pct(&b);
+        let wall_ticks = end.at_qpc.saturating_sub(start.at_qpc);
+        let min_open_ticks = before_exit.saturating_sub(open_after);
+        let max_open_ticks = after_exit.saturating_sub(open_before);
+        let min_open_ms = qpc_ticks_to_ms(min_open_ticks);
+        let max_open_ms = qpc_ticks_to_ms(max_open_ticks);
+        let min_unk_ms = qpc_ticks_to_ms(wall_ticks.saturating_sub(max_open_ticks));
+        let max_unk_ms = qpc_ticks_to_ms(wall_ticks.saturating_sub(min_open_ticks));
+        assert!(min_open_ms > 0.0, "expected positive open-list span before exit, got {min_open_ms:.2} ms");
+        assert!(
+            b.record_wall_ms >= min_open_ms - 0.5 && b.record_wall_ms <= max_open_ms + 0.5,
+            "thread-exit open-list record_wall out of bracketed span: record_wall={:.2} ms, expected [{min_open_ms:.2}, {max_open_ms:.2}] ms, buckets={:?}",
+            b.record_wall_ms,
+            b.buckets_ms
+        );
         let unk = b.buckets_ms[Bucket::Unknown as usize];
         assert!(
-            (unk - actual_idle_ms).abs() < actual_idle_ms * 0.35 + 3.0 && unk > 12.0,
-            "exited thread leaked open list: unknown={unk:.2} ms, actual_idle={actual_idle_ms:.2} ms, buckets={:?}",
+            unk >= min_unk_ms - 0.5 && unk <= max_unk_ms + 0.5 && unk >= idle.frame_ms - 0.5,
+            "exited thread leaked open list: unknown={unk:.2} ms, expected [{min_unk_ms:.2}, {max_unk_ms:.2}] ms (idle_window={:.2} ms), buckets={:?}",
+            idle.frame_ms,
             b.buckets_ms
         );
     }
 
-    /// Finding 2 probe test: 400 draws × 50 µs (20 ms) interleaved with 7
-    /// setters/root-setters per draw in BOTH call orderings (setters-before-draw
-    /// AND draw-before-setters) must report translation ≈ 20 ms for both, never
-    /// aliasing to 0.0 ms or 8x over-extrapolation.
+    /// Finding 2 probe test: 7 × `DRAW_SAMPLE_STRIDE` draws × 50 µs interleaved
+    /// with 7 setters/root-setters per draw in BOTH call orderings
+    /// (setters-before-draw AND draw-before-setters) must report translation
+    /// within the exact per-stride-block QPC bracket for both, never aliasing
+    /// to 0.0 ms or 8x over-extrapolation.
     #[test]
     fn separate_jittered_samplers_avoid_aliasing_for_both_call_orderings() {
         let _serial = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _on = ForceEnabled::set(true);
 
+        const STRIDE: usize = DRAW_SAMPLE_STRIDE as usize;
+        const DRAWS: usize = 7 * STRIDE;
+
         for setters_first in [true, false] {
-            let b = std::thread::spawn(move || {
-                let start = capture_raw(qpc_now(), 0);
-                let tok = list_opened();
-                for _ in 0..400 {
-                    if setters_first {
+            let (b, min_open_ticks, draw_min_ticks, draw_max_ticks, setter_max_ticks, desc_max_ticks) =
+                std::thread::spawn(move || {
+                    let start = capture_raw(qpc_now(), 0);
+                    let tok = list_opened();
+                    let open_after = qpc_now();
+
+                    let mut draw_block_min = u64::MAX;
+                    let mut draw_block_max = 0u64;
+                    let mut draw_min_sum = 0u64;
+                    let mut draw_max_sum = 0u64;
+
+                    let mut setter_idx = 0usize;
+                    let mut setter_block_max = 0u64;
+                    let mut setter_max_sum = 0u64;
+
+                    let mut desc_idx = 0usize;
+                    let mut desc_block_max = 0u64;
+                    let mut desc_max_sum = 0u64;
+
+                    let mut record_setters_and_descs = || {
                         for _ in 0..3 {
+                            let s0 = qpc_now();
                             let _s = enter_translation_sampled();
+                            drop(_s);
+                            let s1 = qpc_now();
+                            setter_block_max = setter_block_max.max(s1.saturating_sub(s0));
+                            setter_idx += 1;
+                            if setter_idx.is_multiple_of(STRIDE) {
+                                setter_max_sum = setter_max_sum.saturating_add(setter_block_max);
+                                setter_block_max = 0;
+                            }
                         }
                         for _ in 0..4 {
+                            let d0 = qpc_now();
                             let _d = enter_descriptors();
+                            drop(_d);
+                            let d1 = qpc_now();
+                            desc_block_max = desc_block_max.max(d1.saturating_sub(d0));
+                            desc_idx += 1;
+                            if desc_idx.is_multiple_of(STRIDE) {
+                                desc_max_sum = desc_max_sum.saturating_add(desc_block_max);
+                                desc_block_max = 0;
+                            }
                         }
-                        let _draw = enter_draw();
-                        spin_us(50);
-                    } else {
-                        {
+                    };
+
+                    for i in 0..DRAWS {
+                        if setters_first {
+                            record_setters_and_descs();
+                        }
+                        let t0 = qpc_now();
+                        let (t1, t2) = {
                             let _draw = enter_draw();
+                            let t1 = qpc_now();
                             spin_us(50);
+                            let t2 = qpc_now();
+                            (t1, t2)
+                        };
+                        let t3 = qpc_now();
+                        draw_block_min = draw_block_min.min(t2.saturating_sub(t1));
+                        draw_block_max = draw_block_max.max(t3.saturating_sub(t0));
+                        if (i + 1).is_multiple_of(STRIDE) {
+                            draw_min_sum = draw_min_sum.saturating_add(draw_block_min);
+                            draw_max_sum = draw_max_sum.saturating_add(draw_block_max);
+                            draw_block_min = u64::MAX;
+                            draw_block_max = 0;
                         }
-                        for _ in 0..3 {
-                            let _s = enter_translation_sampled();
-                        }
-                        for _ in 0..4 {
-                            let _d = enter_descriptors();
+                        if !setters_first {
+                            record_setters_and_descs();
                         }
                     }
-                }
-                list_closed(tok);
-                let end = capture_raw(qpc_now(), 1);
-                diff_snapshots(&start, &end).expect("non-empty window")
-            })
-            .join()
-            .unwrap();
+
+                    let close_before = qpc_now();
+                    list_closed(tok);
+                    let end = capture_raw(qpc_now(), 1);
+                    let stride = u64::from(DRAW_SAMPLE_STRIDE);
+                    (
+                        diff_snapshots(&start, &end).expect("non-empty window"),
+                        close_before.saturating_sub(open_after),
+                        draw_min_sum.saturating_mul(stride),
+                        draw_max_sum.saturating_mul(stride),
+                        setter_max_sum.saturating_mul(stride),
+                        desc_max_sum.saturating_mul(stride),
+                    )
+                })
+                .join()
+                .unwrap();
 
             assert_sums_within_1pct(&b);
+            let draw_min_ms = qpc_ticks_to_ms(draw_min_ticks);
+            assert!(draw_min_ms >= 15.0, "expected >= 15 ms draw work floor, got {draw_min_ms:.2} ms");
+            let clamped_min_ticks = if draw_min_ticks + desc_max_ticks > 0 {
+                ((u128::from(min_open_ticks) * u128::from(draw_min_ticks))
+                    / u128::from(draw_min_ticks + desc_max_ticks)) as u64
+            } else {
+                0
+            };
+            let min_trans_ms = qpc_ticks_to_ms(draw_min_ticks.min(clamped_min_ticks));
+            let max_trans_ms = qpc_ticks_to_ms(draw_max_ticks.saturating_add(setter_max_ticks)).min(b.record_wall_ms);
+            let max_over_extrap_ms = qpc_ticks_to_ms(
+                draw_max_ticks
+                    .saturating_add(setter_max_ticks)
+                    .saturating_add(desc_max_ticks)
+                    .saturating_sub(min_open_ticks),
+            );
             let trans = b.buckets_ms[Bucket::Translation as usize];
             assert!(
-                (14.0..=28.0).contains(&trans),
-                "aliasing detected (setters_first={setters_first}): expected translation ~20 ms, got {trans:.2} ms (buckets={:?})",
+                trans >= min_trans_ms - 0.5 && trans <= max_trans_ms + 0.5,
+                "aliasing detected (setters_first={setters_first}): translation={trans:.2} ms, expected [{min_trans_ms:.2}, {max_trans_ms:.2}] ms (buckets={:?})",
+                b.buckets_ms
+            );
+            assert!(
+                b.over_extrapolated_ms <= max_over_extrap_ms + 0.5,
+                "over-extrapolation aliasing detected (setters_first={setters_first}): over_extrapolated={:.2} ms > max {max_over_extrap_ms:.2} ms (buckets={:?})",
+                b.over_extrapolated_ms,
                 b.buckets_ms
             );
         }
