@@ -336,15 +336,17 @@ pub(crate) fn fill(modes: &[Mode], room: u32) -> (usize, bool) {
     (written, written == modes.len())
 }
 
-/// The modes of the host's display: the first output of the first adapter
-/// that has one attached to the desktop, in a common 8-bit format. Empty
-/// where there is none or DXGI says nothing.
+/// The modes of the host's display: the output chosen by `LARP_MONITOR`, or
+/// the first output of the first adapter that has one attached to the desktop,
+/// in a common 8-bit format. Empty where there is none or DXGI says nothing.
 fn host_modes() -> Vec<Mode> {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_MODE_DESC};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ENUM_MODES, IDXGIFactory1};
+    let target_index = chosen_output().map(|(idx, _)| idx);
     // SAFETY: plain DXGI queries into buffers of ours.
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return Vec::new() };
+        let mut attached_index = 0usize;
         let mut a = 0;
         while let Ok(adapter) = factory.EnumAdapters1(a) {
             a += 1;
@@ -352,6 +354,13 @@ fn host_modes() -> Vec<Mode> {
             while let Ok(output) = adapter.EnumOutputs(o) {
                 o += 1;
                 if !output.GetDesc().is_ok_and(|d| d.AttachedToDesktop.as_bool()) {
+                    continue;
+                }
+                let this_index = attached_index;
+                attached_index += 1;
+                if let Some(want) = target_index
+                    && this_index != want
+                {
                     continue;
                 }
                 let mut n = 0u32;
@@ -433,6 +442,238 @@ pub fn pick_sync_interval(host_hz: f64, guest_hz: f64, tearing: bool) -> u32 {
     } else {
         1
     }
+}
+
+/// Display sync policy from `LARP_VSYNC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VsyncMode {
+    /// Default: frame-clock paced interval 0 with tearing when supported.
+    Auto,
+    /// Explicit immediate present (interval 0, tearing when supported).
+    Off,
+    /// Wait for every vblank (interval 1, no tearing) when no frame generator overrides it.
+    On,
+    /// Wait for every second vblank (interval 2, no tearing) when no frame generator overrides it.
+    Half,
+}
+
+/// Parses `LARP_VSYNC` (`auto` | `off` | `on` | `half`). Unset, empty, or
+/// unknown values fall back to [`VsyncMode::Auto`] (logging once on an unknown
+/// non-empty value).
+pub fn parse_vsync(raw: Option<&str>) -> VsyncMode {
+    let Some(t) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return VsyncMode::Auto;
+    };
+    if t.eq_ignore_ascii_case("auto") {
+        VsyncMode::Auto
+    } else if t.eq_ignore_ascii_case("off") {
+        VsyncMode::Off
+    } else if t.eq_ignore_ascii_case("on") {
+        VsyncMode::On
+    } else if t.eq_ignore_ascii_case("half") {
+        VsyncMode::Half
+    } else {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(value = t, "display: unknown LARP_VSYNC value (expected auto, off, on, or half); using auto");
+        }
+        VsyncMode::Auto
+    }
+}
+
+/// Resolved `LARP_VSYNC` mode for this run, read once at start.
+pub(crate) fn vsync_mode() -> VsyncMode {
+    static MODE: std::sync::OnceLock<VsyncMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_VSYNC").ok();
+        let mode = parse_vsync(raw.as_deref());
+        if mode != VsyncMode::Auto {
+            tracing::info!(vsync = ?mode, "display: LARP_VSYNC configured");
+        }
+        mode
+    })
+}
+
+/// Active frame generator affecting how `Present` is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratorKind {
+    None,
+    Fsr,
+    Dlss,
+}
+
+/// Current frame generator state derived from [`crate::dlssfg::running`].
+pub(crate) fn active_generator() -> GeneratorKind {
+    match crate::dlssfg::running() {
+        Some(crate::dlssfg::Generator::Fsr) => GeneratorKind::Fsr,
+        Some(crate::dlssfg::Generator::Dlss) => GeneratorKind::Dlss,
+        None => GeneratorKind::None,
+    }
+}
+
+/// Exact DXGI `Present` parameters chosen for a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentPlan {
+    pub interval: u32,
+    pub allow_tearing: bool,
+}
+
+/// Pure DXGI `Present` planner combining `LARP_VSYNC`, host tearing support,
+/// and the active frame generator.
+///
+/// Invariant: `allow_tearing` is never `true` when `interval > 0`.
+pub fn present_plan(vsync: VsyncMode, tearing_supported: bool, generator: GeneratorKind) -> PresentPlan {
+    let plan = match (vsync, generator) {
+        (VsyncMode::Auto | VsyncMode::Off, _) => PresentPlan {
+            interval: 0,
+            allow_tearing: tearing_supported,
+        },
+        (VsyncMode::On, GeneratorKind::None) => PresentPlan {
+            interval: 1,
+            allow_tearing: false,
+        },
+        (VsyncMode::Half, GeneratorKind::None) => PresentPlan {
+            interval: 2,
+            allow_tearing: false,
+        },
+        (VsyncMode::On | VsyncMode::Half, GeneratorKind::Fsr) => PresentPlan {
+            interval: 0,
+            allow_tearing: false,
+        },
+        (VsyncMode::On | VsyncMode::Half, GeneratorKind::Dlss) => PresentPlan {
+            interval: 0,
+            allow_tearing: tearing_supported,
+        },
+    };
+    debug_assert!(!(plan.interval > 0 && plan.allow_tearing));
+    plan
+}
+
+/// Whether `LARP_VSYNC=half` yields a half refresh rate noticeably below the
+/// title's frame-rate target (allowing a 0.5% NTSC timing margin).
+pub(crate) fn half_vsync_below_cap(host_hz: f64, guest_hz: f64) -> bool {
+    host_hz.is_finite()
+        && guest_hz.is_finite()
+        && host_hz > 0.0
+        && guest_hz > 0.0
+        && (host_hz * 0.5) < guest_hz * 0.995
+}
+
+/// A desktop-attached host display output enumerated through DXGI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputInfo {
+    pub name: String,
+    pub rect: (i32, i32, i32, i32),
+    pub primary: bool,
+}
+
+/// Enumerates desktop-attached DXGI outputs in the same adapter/output order
+/// as [`host_modes`], fetching each monitor's desktop rectangle via
+/// `GetMonitorInfoW`.
+pub fn host_outputs() -> Vec<OutputInfo> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+    let mut out = Vec::new();
+    // SAFETY: plain DXGI and GDI queries into buffers we own.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return out;
+        };
+        let mut a = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(a) {
+            a += 1;
+            let mut o = 0;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                o += 1;
+                let Ok(desc) = output.GetDesc() else {
+                    continue;
+                };
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let end = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
+                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let (rect, primary) = if GetMonitorInfoW(desc.Monitor, &mut mi).as_bool() {
+                    let r = mi.rcMonitor;
+                    ((r.left, r.top, r.right, r.bottom), (mi.dwFlags & MONITORINFOF_PRIMARY) != 0)
+                } else {
+                    let r = desc.DesktopCoordinates;
+                    ((r.left, r.top, r.right, r.bottom), r.left == 0 && r.top == 0)
+                };
+                out.push(OutputInfo { name, rect, primary });
+            }
+        }
+    }
+    out
+}
+
+/// Resolves `LARP_MONITOR` (`text`) against desktop-attached `outputs` by
+/// 0-based integer index or case-insensitive device name (e.g. `\\.\DISPLAY2`).
+/// Unset/empty returns `None`; out-of-range or unknown logs a warning and
+/// returns `None`.
+pub fn pick_output(text: Option<&str>, outputs: &[OutputInfo]) -> Option<usize> {
+    let t = text.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(idx) = t.parse::<usize>() {
+        if idx < outputs.len() {
+            return Some(idx);
+        }
+        tracing::warn!(
+            value = t,
+            available = outputs.len(),
+            "display: LARP_MONITOR index out of range; using default monitor"
+        );
+        return None;
+    }
+    if let Some(idx) = outputs.iter().position(|o| o.name.eq_ignore_ascii_case(t)) {
+        return Some(idx);
+    }
+    tracing::warn!(
+        value = t,
+        available = outputs.len(),
+        "display: LARP_MONITOR did not match any desktop-attached output; using default monitor"
+    );
+    None
+}
+
+/// Top-left `(x, y)` to center a window of size `(w, h)` on monitor rectangle
+/// `(left, top, right, bottom)`, clamping to `(left, top)` when the window is
+/// larger than the monitor so its title bar stays visible.
+pub fn center_rect_on(rect: (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let dx = (right.saturating_sub(left).saturating_sub(w) / 2).max(0);
+    let dy = (bottom.saturating_sub(top).saturating_sub(h) / 2).max(0);
+    (left.saturating_add(dx), top.saturating_add(dy))
+}
+
+/// The desktop-attached output chosen by `LARP_MONITOR` (index and info),
+/// resolved once at start; `None` when unset or invalid.
+pub(crate) fn chosen_output() -> Option<(usize, OutputInfo)> {
+    static CHOSEN: std::sync::OnceLock<Option<(usize, OutputInfo)>> = std::sync::OnceLock::new();
+    CHOSEN
+        .get_or_init(|| {
+            let raw = std::env::var("LARP_MONITOR").ok();
+            let raw_str = raw.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+            let outputs = host_outputs();
+            let idx = pick_output(Some(raw_str), &outputs)?;
+            let info = outputs[idx].clone();
+            tracing::info!(
+                monitor = idx,
+                device = info.name.as_str(),
+                left = info.rect.0,
+                top = info.rect.1,
+                width = info.rect.2 - info.rect.0,
+                height = info.rect.3 - info.rect.1,
+                primary = info.primary,
+                "display: LARP_MONITOR selected output"
+            );
+            Some((idx, info))
+        })
+        .clone()
 }
 
 /// The console's mode list: the host display's modes ([`reported_modes`];
@@ -631,5 +872,109 @@ mod tests {
         assert_eq!(pick_sync_interval(f64::NAN, 60.0, false), 1);
         assert_eq!(pick_sync_interval(144.0, 0.0, false), 1);
         assert_eq!(pick_sync_interval(f64::INFINITY, 60.0, false), 1);
+    }
+
+    #[test]
+    fn parse_vsync_handles_all_modes_and_falls_back_to_auto() {
+        assert_eq!(parse_vsync(None), VsyncMode::Auto);
+        assert_eq!(parse_vsync(Some("")), VsyncMode::Auto);
+        assert_eq!(parse_vsync(Some("   ")), VsyncMode::Auto);
+        assert_eq!(parse_vsync(Some("auto")), VsyncMode::Auto);
+        assert_eq!(parse_vsync(Some("AUTO")), VsyncMode::Auto);
+        assert_eq!(parse_vsync(Some(" off ")), VsyncMode::Off);
+        assert_eq!(parse_vsync(Some("OFF")), VsyncMode::Off);
+        assert_eq!(parse_vsync(Some("on")), VsyncMode::On);
+        assert_eq!(parse_vsync(Some("ON")), VsyncMode::On);
+        assert_eq!(parse_vsync(Some("half")), VsyncMode::Half);
+        assert_eq!(parse_vsync(Some("HALF")), VsyncMode::Half);
+        assert_eq!(parse_vsync(Some("unknown")), VsyncMode::Auto);
+        assert_eq!(parse_vsync(Some("2")), VsyncMode::Auto);
+    }
+
+    #[test]
+    fn present_plan_covers_full_matrix_and_tearing_invariant() {
+        let modes = [VsyncMode::Auto, VsyncMode::Off, VsyncMode::On, VsyncMode::Half];
+        let tearings = [false, true];
+        let generators = [GeneratorKind::None, GeneratorKind::Fsr, GeneratorKind::Dlss];
+
+        for vsync in modes {
+            for tearing in tearings {
+                for generator in generators {
+                    let plan = present_plan(vsync, tearing, generator);
+                    assert!(
+                        !(plan.interval > 0 && plan.allow_tearing),
+                        "DXGI invariant violated for ({vsync:?}, {tearing}, {generator:?}): {plan:?}"
+                    );
+                    let expected = match (vsync, generator) {
+                        (VsyncMode::Auto | VsyncMode::Off, _) => PresentPlan { interval: 0, allow_tearing: tearing },
+                        (VsyncMode::On, GeneratorKind::None) => PresentPlan { interval: 1, allow_tearing: false },
+                        (VsyncMode::Half, GeneratorKind::None) => PresentPlan { interval: 2, allow_tearing: false },
+                        (VsyncMode::On | VsyncMode::Half, GeneratorKind::Fsr) => {
+                            PresentPlan { interval: 0, allow_tearing: false }
+                        }
+                        (VsyncMode::On | VsyncMode::Half, GeneratorKind::Dlss) => {
+                            PresentPlan { interval: 0, allow_tearing: tearing }
+                        }
+                    };
+                    assert_eq!(plan, expected, "({vsync:?}, {tearing}, {generator:?})");
+                }
+            }
+        }
+
+        // Unset LARP_VSYNC must match today's exact (0, tearing_supported) pair.
+        let default_mode = parse_vsync(None);
+        for tearing in tearings {
+            for generator in generators {
+                assert_eq!(
+                    present_plan(default_mode, tearing, generator),
+                    PresentPlan { interval: 0, allow_tearing: tearing }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn half_vsync_warns_only_when_half_refresh_is_below_title_cap() {
+        assert!(half_vsync_below_cap(60.0, 60.0));
+        assert!(half_vsync_below_cap(75.0, 60.0));
+        assert!(!half_vsync_below_cap(120.0, 60.0));
+        assert!(!half_vsync_below_cap(119.88, 60.0));
+        assert!(!half_vsync_below_cap(144.0, 60.0));
+        assert!(!half_vsync_below_cap(59.94, 30.0));
+        assert!(!half_vsync_below_cap(0.0, 60.0));
+        assert!(!half_vsync_below_cap(f64::NAN, 60.0));
+    }
+
+    #[test]
+    fn pick_output_matches_index_and_case_insensitive_device_name() {
+        let outputs = [
+            OutputInfo { name: r"\\.\DISPLAY1".to_owned(), rect: (0, 0, 2560, 1440), primary: true },
+            OutputInfo { name: r"\\.\DISPLAY2".to_owned(), rect: (2560, 0, 4480, 1080), primary: false },
+        ];
+        assert_eq!(pick_output(None, &outputs), None);
+        assert_eq!(pick_output(Some(""), &outputs), None);
+        assert_eq!(pick_output(Some("   "), &outputs), None);
+        assert_eq!(pick_output(Some("0"), &outputs), Some(0));
+        assert_eq!(pick_output(Some("1"), &outputs), Some(1));
+        assert_eq!(pick_output(Some(" 1 "), &outputs), Some(1));
+        assert_eq!(pick_output(Some(r"\\.\DISPLAY1"), &outputs), Some(0));
+        assert_eq!(pick_output(Some(r"\\.\display2"), &outputs), Some(1));
+        assert_eq!(pick_output(Some(r"  \\.\Display2  "), &outputs), Some(1));
+        assert_eq!(pick_output(Some("2"), &outputs), None);
+        assert_eq!(pick_output(Some("99"), &outputs), None);
+        assert_eq!(pick_output(Some("-1"), &outputs), None);
+        assert_eq!(pick_output(Some("garbage"), &outputs), None);
+        assert_eq!(pick_output(Some(r"\\.\DISPLAY9"), &outputs), None);
+        assert_eq!(pick_output(Some("0"), &[]), None);
+        assert_eq!(pick_output(Some(r"\\.\DISPLAY1"), &[]), None);
+    }
+
+    #[test]
+    fn center_rect_on_centers_and_clamps_oversized_window_to_monitor_origin() {
+        assert_eq!(center_rect_on((0, 0, 1920, 1080), 1280, 720), (320, 180));
+        assert_eq!(center_rect_on((1920, 0, 4480, 1440), 1920, 1080), (2240, 180));
+        assert_eq!(center_rect_on((-1920, 0, 0, 1080), 1280, 720), (-1600, 180));
+        assert_eq!(center_rect_on((1920, 0, 3840, 1080), 1920, 1080), (1920, 0));
+        assert_eq!(center_rect_on((1920, 0, 3840, 1080), 3840, 2160), (1920, 0));
     }
 }

@@ -13927,11 +13927,6 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
-}
-
 /// Whether presents may tear ([`TEARING`]).
 pub(crate) fn tearing() -> bool {
     TEARING.load(Ordering::Relaxed)
@@ -14109,10 +14104,21 @@ pub(crate) fn probe_occluded(swap_chain: &IDXGISwapChain3) {
     }
 }
 
-/// Presents `swap_chain`'s current buffer at interval 0, as the gate
-/// allows ([`present_gate`], the window checked first): a real present, a
-/// test while the window is occluded ([`probe_occluded`]), or none once the
-/// window is gone or the device lost. True if a real present was made.
+/// Converts a [`crate::dxgi::PresentPlan`] into DXGI present flags, enforcing
+/// that `DXGI_PRESENT_ALLOW_TEARING` is never set when `interval > 0`.
+fn plan_present_flags(plan: crate::dxgi::PresentPlan) -> DXGI_PRESENT {
+    if plan.interval == 0 && plan.allow_tearing {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
+}
+
+/// Presents `swap_chain`'s current buffer using the [`crate::dxgi::present_plan`]
+/// for `LARP_VSYNC`, as the gate allows ([`present_gate`], the window checked
+/// first): a real present, a test while the window is occluded
+/// ([`probe_occluded`]), or none once the window is gone or the device lost.
+/// True if a real present was made.
 pub(crate) fn present_now(swap_chain: &IDXGISwapChain3) -> bool {
     match present_gate() {
         PresentGate::Skip => false,
@@ -14121,9 +14127,24 @@ pub(crate) fn present_now(swap_chain: &IDXGISwapChain3) -> bool {
             false
         }
         PresentGate::Present => {
+            let vsync = crate::dxgi::vsync_mode();
+            let generator = crate::dxgi::active_generator();
+            if matches!(vsync, crate::dxgi::VsyncMode::On | crate::dxgi::VsyncMode::Half)
+                && generator == crate::dxgi::GeneratorKind::Dlss
+            {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        vsync = ?vsync,
+                        "display: LARP_VSYNC deferred to Streamline while DLSS frame generation is active"
+                    );
+                }
+            }
+            let plan = crate::dxgi::present_plan(vsync, TEARING.load(Ordering::Relaxed), generator);
+            debug_assert!(!(plan.interval > 0 && plan.allow_tearing));
             // SAFETY: the caller's swap chain, whose current buffer a list on
             // the queue writes.
-            presented(unsafe { swap_chain.Present(0, present_flags()) });
+            presented(unsafe { swap_chain.Present(plan.interval, plan_present_flags(plan)) });
             true
         }
     }
@@ -15055,11 +15076,26 @@ impl Host {
             // presents stay at interval 0, paced by the frame clock.
             let host_hz = crate::dxgi::host_refresh_hz();
             let guest_hz = 1e6 / crate::frame::interval_us().max(1) as f64;
+            let vsync = crate::dxgi::vsync_mode();
+            if vsync == crate::dxgi::VsyncMode::Half && crate::dxgi::half_vsync_below_cap(host_hz, guest_hz) {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        host_hz = format_args!("{host_hz:.3}"),
+                        half_hz = format_args!("{:.3}", host_hz * 0.5),
+                        title_hz = format_args!("{guest_hz:.3}"),
+                        "display: LARP_VSYNC=half ({:.1} Hz) is below the title's frame-rate target ({:.1} Hz)",
+                        host_hz * 0.5,
+                        guest_hz
+                    );
+                }
+            }
             tracing::info!(
                 host_hz = format_args!("{host_hz:.3}"),
                 title_hz = format_args!("{guest_hz:.3}"),
+                vsync = ?vsync,
                 sync_interval = crate::dxgi::pick_sync_interval(host_hz, guest_hz, TEARING.load(Ordering::Relaxed)),
-                "display: the sync interval the rates call for (presents at 0, paced by the frame clock)"
+                "display: the sync interval the rates call for (presents follow LARP_VSYNC)"
             );
             let buffers = swap_chain_buffer_count(crate::streamline::active());
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -15912,6 +15948,13 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         switch_borderless(HWND(hwnd));
         return true;
     }
+    if let Some(&center) = CENTER_MESSAGE.get()
+        && center != 0
+        && message == center
+    {
+        center_on_pending_monitor(HWND(hwnd));
+        return true;
+    }
     if !enter || lparam & ALT == 0 {
         return false;
     }
@@ -15950,33 +15993,92 @@ fn borderless_message() -> u32 {
     *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("NoHitch.BorderlessAtStart")) })
 }
 
+/// Target monitor rectangle for the first initial borderless switch when
+/// `LARP_MONITOR` is set; consumed once so subsequent Alt+Enter toggles follow
+/// the window's current monitor.
+static INITIAL_BORDERLESS_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+
+/// Target monitor rectangle for centering a windowed start when `LARP_MONITOR`
+/// is set.
+static PENDING_CENTER_RECT: Mutex<Option<(i32, i32, i32, i32)>> = Mutex::new(None);
+static CENTER_MESSAGE: OnceLock<u32> = OnceLock::new();
+
+fn center_window_message() -> u32 {
+    // SAFETY: a constant, NUL-terminated name.
+    *CENTER_MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("NoHitch.CenterOnMonitor")) })
+}
+
+fn post_center_on_monitor(hwnd: HWND, rect: (i32, i32, i32, i32)) {
+    *PENDING_CENTER_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(rect);
+    let message = center_window_message();
+    // SAFETY: a window of this process; posting only queues the message.
+    if message == 0 || unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_err() {
+        tracing::warn!("window: could not ask it to center on the chosen monitor");
+    }
+}
+
+fn center_on_pending_monitor(hwnd: HWND) {
+    let Some(rect) = PENDING_CENTER_RECT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let mut wr = RECT::default();
+    // SAFETY: our caller's window on its own thread.
+    unsafe {
+        if GetWindowRect(hwnd, &mut wr).is_err() {
+            return;
+        }
+        let (x, y) = crate::dxgi::center_rect_on(rect, wr.right - wr.left, wr.bottom - wr.top);
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    }
+}
+
 /// Asks `hwnd` once, as the swap chain is made for it, to become borderless
-/// over its monitor ([`borderless_at_start`]). Posted, not done here: this is
+/// over its monitor ([`borderless_at_start`]), or to center on the monitor
+/// selected by `LARP_MONITOR` when windowed. Posted, not done here: this is
 /// not the window's thread, and moving the window sends it messages its
 /// thread must answer while it may be waiting on this one. The window's
 /// procedure ([`alt_enter`]) then switches it as Alt+Enter does.
 fn start_borderless(hwnd: HWND, picture: (u32, u32)) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref()) || ASKED.swap(true, Ordering::Relaxed) {
+    if ASKED.swap(true, Ordering::Relaxed) {
         return;
     }
-    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: reads only; neither call sends the window a message.
-    let known = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool();
-    let m = monitor.rcMonitor;
-    let screen = (m.right - m.left, m.bottom - m.top);
+    let chosen = crate::dxgi::chosen_output();
+    if !borderless_at_start(std::env::var_os("LARP_BORDERLESS").as_deref()) {
+        if let Some((_, info)) = chosen {
+            post_center_on_monitor(hwnd, info.rect);
+        }
+        return;
+    }
+    let (known, screen) = if let Some((_, ref info)) = chosen {
+        let s = (info.rect.2 - info.rect.0, info.rect.3 - info.rect.1);
+        (s.0 > 0 && s.1 > 0, s)
+    } else {
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: reads only; neither call sends the window a message.
+        let known = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool();
+        let m = monitor.rcMonitor;
+        (known, (m.right - m.left, m.bottom - m.top))
+    };
     if !known || !same_shape(picture, screen) {
         tracing::info!(
             picture = format_args!("{}x{}", picture.0, picture.1),
             monitor = format_args!("{}x{}", screen.0, screen.1),
             "window: stays a window, the monitor's shape is not the picture's (borderless would stretch it); Alt+Enter still covers it"
         );
+        if let Some((_, info)) = chosen {
+            post_center_on_monitor(hwnd, info.rect);
+        }
         return;
+    }
+    if let Some((_, info)) = chosen {
+        *INITIAL_BORDERLESS_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(info.rect);
     }
     let message = borderless_message();
     // SAFETY: a window of this process; posting only queues the message.
     if message == 0 || unsafe { PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)) }.is_err() {
+        INITIAL_BORDERLESS_RECT.lock().unwrap_or_else(|e| e.into_inner()).take();
         tracing::warn!("window: could not ask it to cover its monitor; Alt+Enter still does");
         return;
     }
@@ -15996,8 +16098,9 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
-/// Makes `hwnd` a borderless window over the monitor it is on, or, if it
-/// is one, puts back its frame, place and size. On the window's thread.
+/// Makes `hwnd` a borderless window over the monitor it is on (or the initial
+/// `LARP_MONITOR` rect on the first start-borderless switch), or, if it is
+/// one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
@@ -16021,21 +16124,28 @@ fn switch_borderless(hwnd: HWND) {
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
+        let initial_rect = INITIAL_BORDERLESS_RECT.lock().unwrap_or_else(|e| e.into_inner()).take();
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        if GetWindowPlacement(hwnd, &mut placement).is_err() {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
         }
+        let m = if let Some((left, top, right, bottom)) = initial_rect {
+            RECT { left, top, right, bottom }
+        } else {
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+                tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+                return;
+            }
+            monitor.rcMonitor
+        };
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -16057,8 +16167,20 @@ fn switch_borderless(hwnd: HWND) {
     }
 }
 
+/// Initial `(x, y)` for the fallback window: the chosen monitor's origin when
+/// visible and `LARP_MONITOR` resolved, otherwise `CW_USEDEFAULT`.
+fn fallback_window_origin(visible: bool, chosen: Option<&crate::dxgi::OutputInfo>) -> (i32, i32) {
+    if visible && let Some(info) = chosen {
+        (info.rect.0, info.rect.1)
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    }
+}
+
 fn make_window(width: u32, height: u32, visible: bool) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
+    let chosen = visible.then(crate::dxgi::chosen_output).flatten();
+    let (x, y) = fallback_window_origin(visible, chosen.as_ref().map(|(_, info)| info));
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -16083,8 +16205,8 @@ fn make_window(width: u32, height: u32, visible: bool) -> windows::core::Result<
             CLASS,
             w!("larp"),
             if visible { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_OVERLAPPEDWINDOW },
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             rect.right - rect.left,
             rect.bottom - rect.top,
             None,
@@ -16702,6 +16824,46 @@ mod present_tests {
         assert!(!same_shape((2560, 1440), (3440, 1440)), "21:9");
         assert!(!same_shape((1920, 1080), (1920, 1200)), "16:10");
         assert!(!same_shape((2560, 1440), (0, 0)));
+    }
+
+    #[test]
+    fn vsync_plan_flags_enforce_no_tearing_when_interval_nonzero() {
+        for vsync in [
+            crate::dxgi::VsyncMode::Auto,
+            crate::dxgi::VsyncMode::Off,
+            crate::dxgi::VsyncMode::On,
+            crate::dxgi::VsyncMode::Half,
+        ] {
+            for tearing in [false, true] {
+                for gen_kind in [
+                    crate::dxgi::GeneratorKind::None,
+                    crate::dxgi::GeneratorKind::Fsr,
+                    crate::dxgi::GeneratorKind::Dlss,
+                ] {
+                    let plan = crate::dxgi::present_plan(vsync, tearing, gen_kind);
+                    let flags = plan_present_flags(plan);
+                    if plan.interval > 0 {
+                        assert_eq!(flags, DXGI_PRESENT(0));
+                    } else if plan.allow_tearing {
+                        assert_eq!(flags, DXGI_PRESENT_ALLOW_TEARING);
+                    } else {
+                        assert_eq!(flags, DXGI_PRESENT(0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_origin_for_fallback_window_uses_chosen_monitor_when_visible() {
+        let info = crate::dxgi::OutputInfo {
+            name: r"\\.\DISPLAY2".to_owned(),
+            rect: (1920, -100, 3840, 980),
+            primary: false,
+        };
+        assert_eq!(fallback_window_origin(true, Some(&info)), (1920, -100));
+        assert_eq!(fallback_window_origin(false, Some(&info)), (CW_USEDEFAULT, CW_USEDEFAULT));
+        assert_eq!(fallback_window_origin(true, None), (CW_USEDEFAULT, CW_USEDEFAULT));
     }
 
     #[test]

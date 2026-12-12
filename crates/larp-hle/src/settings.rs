@@ -30,7 +30,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use larp_game::settings::{
+    BLOCK_SIZE, Kind, LAUNCH_SEEDS, SETTINGS, Setting, Target, When, seed_choice, size, size_of,
+};
 
 pub use menu::{
     BACK, CONFIRM, CONTROLS_SHORTCUT, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
@@ -383,6 +385,35 @@ pub fn load(path: PathBuf) {
                 e.line,
                 e.value,
                 e.key,
+                file::values(o.def)
+            ),
+        }
+    }
+    for &(key, env_name) in &LAUNCH_SEEDS {
+        let Ok(raw) = std::env::var(env_name) else {
+            continue;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            continue;
+        };
+        match seed_choice(o.def, &raw) {
+            Some(choice) => {
+                o.wanted = Some(choice);
+                tracing::info!(
+                    key,
+                    env = env_name,
+                    value = o.def.choices[choice].text,
+                    "settings: {}={} ({}) seeded at launch",
+                    key,
+                    o.def.choices[choice].text,
+                    env_name
+                );
+            }
+            None => tracing::warn!(
+                "settings: {env_name}={raw} is not a value of {key} ({}), ignored",
                 file::values(o.def)
             ),
         }
@@ -942,5 +973,216 @@ mod tests {
         larp_gpu::overlay::hide();
         clear_menu_for_test();
         assert!(!menu::is_open());
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for &(key, val) in pairs {
+                saved.push((key, std::env::var_os(key)));
+                // SAFETY: tests using EnvGuard hold `crate::mouselook::TEST_LOCK`.
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, prev) in self.saved.drain(..).rev() {
+                // SAFETY: tests using EnvGuard hold `crate::mouselook::TEST_LOCK`.
+                unsafe {
+                    match prev {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    fn temp_ini(tag: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "larp_settings_{tag}_{}_{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, content).expect("write temp ini");
+        path
+    }
+
+    fn tap(button: u32) {
+        let _ = menu::input(button, true);
+        let _ = menu::input(0, false);
+    }
+
+    #[test]
+    fn launch_seeds_override_ini_in_memory_without_rewriting_file() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let initial = "[picture]\nmotion_blur = on\ngamma = 10\n";
+        let path = temp_ini("seed_override", initial);
+        let _env = EnvGuard::set(&[
+            ("LARP_MOTION_BLUR", Some("off")),
+            ("LARP_GAMMA", Some("22")),
+        ]);
+
+        load(path.clone());
+
+        // File on disk must stay untouched.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        {
+            let guard = state();
+            let s = guard.as_ref().expect("state loaded");
+            let mb = s.opts.iter().find(|o| o.def.key == "motion_blur").unwrap();
+            assert_eq!(mb.wanted, Some(0));
+            assert_eq!(mb.running, Some(0));
+            assert!(mb.env.is_none());
+            assert_eq!(mb.written(), Some(0.0));
+
+            let gamma = s.opts.iter().find(|o| o.def.key == "gamma").unwrap();
+            assert_eq!(gamma.wanted, Some(22));
+            assert_eq!(gamma.running, Some(22));
+            assert!(gamma.env.is_none());
+            assert_eq!(gamma.written(), Some(22.0));
+        }
+
+        let _ = std::fs::remove_file(&path);
+        clear_menu_for_test();
+    }
+
+    #[test]
+    fn invalid_launch_seeds_are_ignored_and_keep_ini_values() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let initial = "[picture]\nmotion_blur = on\ngamma = 12\n";
+        let path = temp_ini("seed_invalid", initial);
+        let _env = EnvGuard::set(&[
+            ("LARP_MOTION_BLUR", Some("junk")),
+            ("LARP_GAMMA", Some("31")),
+        ]);
+
+        load(path.clone());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        {
+            let guard = state();
+            let s = guard.as_ref().expect("state loaded");
+            let mb = s.opts.iter().find(|o| o.def.key == "motion_blur").unwrap();
+            assert_eq!(mb.wanted, Some(1));
+            assert_eq!(mb.running, Some(1));
+            let gamma = s.opts.iter().find(|o| o.def.key == "gamma").unwrap();
+            assert_eq!(gamma.wanted, Some(12));
+            assert_eq!(gamma.running, Some(12));
+        }
+
+        let _ = std::fs::remove_file(&path);
+        clear_menu_for_test();
+    }
+
+    #[test]
+    fn f10_change_after_launch_seed_writes_file_and_queues_live() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let initial = "[picture]\nmotion_blur = on\ngamma = 10\n";
+        let path = temp_ini("seed_f10", initial);
+        let _env = EnvGuard::set(&[
+            ("LARP_MOTION_BLUR", Some("off")),
+            ("LARP_GAMMA", Some("20")),
+        ]);
+
+        QUEUED.store(false, Ordering::Release);
+        load(path.clone());
+
+        // Simulate hooked settings manager so changes queue live.
+        let (mb_row, gamma_row) = {
+            let mut guard = state();
+            let s = guard.as_mut().expect("state loaded");
+            s.live = true;
+            let picture_keys: Vec<&str> = s
+                .opts
+                .iter()
+                .filter(|o| o.def.page == larp_game::settings::Page::Picture && !o.def.at_launch())
+                .map(|o| o.def.key)
+                .collect();
+            (
+                picture_keys.iter().position(|&k| k == "motion_blur").unwrap(),
+                picture_keys.iter().position(|&k| k == "gamma").unwrap(),
+            )
+        };
+
+        // Open F10 menu, navigate to motion_blur, confirm to edit, step right (off -> on), confirm.
+        tap(TOGGLE);
+        assert!(menu::is_open());
+        for _ in 0..mb_row {
+            tap(DOWN);
+        }
+        tap(CONFIRM);
+        tap(RIGHT);
+        tap(CONFIRM);
+
+        // Navigate from motion_blur to gamma, edit, step right (20 -> 21), confirm.
+        for _ in mb_row..gamma_row {
+            tap(DOWN);
+        }
+        tap(CONFIRM);
+        tap(RIGHT);
+        tap(CONFIRM);
+
+        assert!(QUEUED.load(Ordering::Acquire), "live F10 change must set QUEUED");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("motion_blur = on"), "saved ini: {saved}");
+        assert!(saved.contains("gamma = 21"), "saved ini: {saved}");
+
+        {
+            let guard = state();
+            let s = guard.as_ref().expect("state loaded");
+            let mb = s.opts.iter().find(|o| o.def.key == "motion_blur").unwrap();
+            assert_eq!(mb.wanted, Some(1));
+            assert_eq!(mb.queued, Some(Some(1)));
+            let gamma = s.opts.iter().find(|o| o.def.key == "gamma").unwrap();
+            assert_eq!(gamma.wanted, Some(21));
+            assert_eq!(gamma.queued, Some(Some(21)));
+        }
+
+        QUEUED.store(false, Ordering::Release);
+        larp_gpu::overlay::hide();
+        let _ = std::fs::remove_file(&path);
+        clear_menu_for_test();
+    }
+
+    #[test]
+    fn unset_launch_seeds_keep_existing_ini_and_default_behavior() {
+        let _guard = crate::mouselook::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let initial = "[picture]\nmotion_blur = off\n";
+        let path = temp_ini("seed_unset", initial);
+        let _env = EnvGuard::set(&[("LARP_MOTION_BLUR", None), ("LARP_GAMMA", None)]);
+
+        load(path.clone());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        {
+            let guard = state();
+            let s = guard.as_ref().expect("state loaded");
+            let mb = s.opts.iter().find(|o| o.def.key == "motion_blur").unwrap();
+            assert_eq!(mb.wanted, Some(0));
+            assert_eq!(mb.running, Some(0));
+            let gamma = s.opts.iter().find(|o| o.def.key == "gamma").unwrap();
+            assert_eq!(gamma.wanted, None);
+            assert_eq!(gamma.running, None);
+        }
+
+        let _ = std::fs::remove_file(&path);
+        clear_menu_for_test();
     }
 }

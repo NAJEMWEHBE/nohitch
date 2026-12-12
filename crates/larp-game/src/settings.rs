@@ -583,3 +583,126 @@ pub const EDGE_SWITCHES: [(&str, &str); 3] = [
          Windows does not stretch the window by the monitor's scale setting.",
     ),
 ];
+
+/// Live-editable block-field settings that accept an optional launch-time seed
+/// environment variable (`(setting_key, env_var)`). Unlike `Setting::env`,
+/// these seed the initial value at launch without rewriting `settings.ini` or
+/// locking the F10 menu.
+pub const LAUNCH_SEEDS: [(&str, &str); 2] = [
+    ("motion_blur", "LARP_MOTION_BLUR"),
+    ("gamma", "LARP_GAMMA"),
+];
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Every launch seed must name a live-editable block-field setting in
+/// [`SETTINGS`] with `env: None` (so F10 stays unlocked) and not launch-only.
+const _: () = {
+    let mut s = 0;
+    while s < LAUNCH_SEEDS.len() {
+        let key = LAUNCH_SEEDS[s].0;
+        let mut found = false;
+        let mut i = 0;
+        while i < SETTINGS.len() {
+            if str_eq(SETTINGS[i].key, key) {
+                assert!(SETTINGS[i].target.in_block());
+                assert!(SETTINGS[i].env.is_none());
+                assert!(!SETTINGS[i].at_launch());
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        assert!(found);
+        s += 1;
+    }
+};
+
+/// Resolves a launch-seed environment string against `setting.choices`
+/// (case-insensitive), plus `0`/`1`/`false`/`true` for binary `off`/`on`
+/// toggles.
+pub fn seed_choice(setting: &Setting, text: &str) -> Option<usize> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(idx) = setting
+        .choices
+        .iter()
+        .position(|c| c.text.eq_ignore_ascii_case(t))
+    {
+        return Some(idx);
+    }
+    let is_binary_toggle = setting.choices.len() == 2
+        && setting.choices[0].text.eq_ignore_ascii_case("off")
+        && setting.choices[1].text.eq_ignore_ascii_case("on");
+    if is_binary_toggle {
+        if t == "0" || t.eq_ignore_ascii_case("false") {
+            return Some(0);
+        }
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return Some(1);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).expect("setting in SETTINGS")
+    }
+
+    #[test]
+    fn launch_seeds_keep_f10_live_editable() {
+        assert_eq!(
+            LAUNCH_SEEDS,
+            [("motion_blur", "LARP_MOTION_BLUR"), ("gamma", "LARP_GAMMA")]
+        );
+        for &(key, _) in &LAUNCH_SEEDS {
+            let def = find(key);
+            assert!(def.target.in_block(), "{key} must target a block field");
+            assert!(def.env.is_none(), "{key} must keep env: None so F10 stays live-editable");
+            assert!(!def.at_launch(), "{key} must not be launch-only");
+        }
+    }
+
+    #[test]
+    fn seed_choice_parses_motion_blur_and_gamma() {
+        let mb = find("motion_blur");
+        for off in ["off", "OFF", " Off ", "0", "false", "FALSE", " False "] {
+            assert_eq!(seed_choice(mb, off), Some(0), "motion_blur {off:?}");
+        }
+        for on in ["on", "ON", " On ", "1", "true", "TRUE", " True "] {
+            assert_eq!(seed_choice(mb, on), Some(1), "motion_blur {on:?}");
+        }
+        for bad in ["", "   ", "2", "-1", "yes", "no", "junk"] {
+            assert_eq!(seed_choice(mb, bad), None, "motion_blur {bad:?}");
+        }
+
+        let gamma = find("gamma");
+        assert_eq!(seed_choice(gamma, "0"), Some(0));
+        assert_eq!(seed_choice(gamma, "1"), Some(1));
+        assert_eq!(seed_choice(gamma, "15"), Some(15));
+        assert_eq!(seed_choice(gamma, " 15 "), Some(15));
+        assert_eq!(seed_choice(gamma, "30"), Some(30));
+        for bad in ["", "   ", "31", "-1", "15.5", "true", "false", "junk"] {
+            assert_eq!(seed_choice(gamma, bad), None, "gamma {bad:?}");
+        }
+    }
+}
