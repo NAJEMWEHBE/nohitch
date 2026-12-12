@@ -93,8 +93,10 @@ fn includes_slots_header(text: &str) -> bool {
 
 #[test]
 fn no_magic_slot_literals() {
+    // No replacement ships today: the folder keeps only its README, and every source added
+    // later is checked here.
+    assert!(replace_dir().join("README.md").is_file(), "shaders/replace keeps its README");
     let files = sources();
-    assert!(files.len() > 1, "no replacement sources found");
     let mut found = Vec::new();
     for path in &files {
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -118,6 +120,32 @@ fn every_replacement_includes_the_slots_header() {
             path.display()
         );
     }
+}
+
+#[test]
+fn the_build_leaves_the_output_folder_with_one_container_per_source() {
+    // The layer refuses to start without `shader-replace`: the build makes it even with no
+    // sources (empty, as NoHitch ships today), and leaves no container whose source is gone.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let target_dir = option_env!("CARGO_TARGET_DIR").map(std::ffi::OsStr::new);
+    let out = crate::replace_out::shader_replace_out(&repo, target_dir);
+    assert!(out.is_dir(), "{} not made by the build", out.display());
+    let sources: Vec<String> = sources()
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "hlsl"))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+        .collect();
+    let mut made: Vec<String> = std::fs::read_dir(&out)
+        .unwrap_or_else(|e| panic!("{}: {e}", out.display()))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "dxil"))
+        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
+        .collect();
+    made.sort();
+    let mut want = sources;
+    want.sort();
+    assert_eq!(made, want, "the compiled containers in {} are not one per source", out.display());
 }
 
 #[test]

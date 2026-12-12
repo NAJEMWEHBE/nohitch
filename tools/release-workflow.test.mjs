@@ -30,7 +30,7 @@ function stepScript(name) {
   return body.map((l) => l.slice(strip)).join('\n');
 }
 
-function runStep(name, env, extraPath) {
+function runStep(name, env, extraPath, cwd = REPO) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-step-'));
   const output = path.join(dir, 'output.txt');
   fs.writeFileSync(output, '');
@@ -38,7 +38,7 @@ function runStep(name, env, extraPath) {
   fs.writeFileSync(script, `$ErrorActionPreference = 'stop'\n${stepScript(name)}\nif ((Test-Path -LiteralPath variable:\\LASTEXITCODE)) { exit $LASTEXITCODE }\n`);
   const PATH = extraPath ? `${extraPath}${path.delimiter}${process.env.PATH}` : process.env.PATH;
   const r = spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', script], {
-    cwd: REPO,
+    cwd,
     encoding: 'utf8',
     env: { ...process.env, PATH, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: 'owner/repo', ...env },
   });
@@ -103,5 +103,54 @@ test('a manual draft run refuses a version that already has a published release'
     const r = runStep(step, { RELEASE_TAG: 'v1.2.0', GH_TOKEN: 'unused' }, dir);
     fs.rmSync(dir, { recursive: true, force: true });
     assert.equal(r.status === 0, passes, `gh "${out}" exit ${code}: ${r.text}`);
+  }
+});
+
+test('the build-output check takes an empty shader-replace folder and refuses a missing one', windowsOnly, () => {
+  // No replacement shaders ship today: the build leaves target/shader-replace empty, and the
+  // Runtime refuses to start without that folder, so only its absence stops a release.
+  const step = 'Check build outputs';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-outputs-'));
+  try {
+    for (const exe of ['target/release/larp.exe', 'app/src-tauri/target/release/nohitch-control-deck.exe']) {
+      fs.mkdirSync(path.dirname(path.join(dir, exe)), { recursive: true });
+      fs.writeFileSync(path.join(dir, exe), 'MZ');
+    }
+
+    const missing = runStep(step, {}, undefined, dir);
+    assert.notEqual(missing.status, 0, `no shader-replace folder accepted: ${missing.text}`);
+    assert.match(missing.text, /target\/shader-replace/);
+
+    fs.mkdirSync(path.join(dir, 'target', 'shader-replace'));
+    const empty = runStep(step, {}, undefined, dir);
+    assert.equal(empty.status, 0, empty.text);
+    assert.match(empty.text, /Compiled shader replacements: 0/);
+    assert.match(empty.text, /no replacement shaders ship/i);
+
+    fs.writeFileSync(path.join(dir, 'target', 'shader-replace', '0123456789abcdef.compute.dxil'), 'DXBC');
+    const one = runStep(step, {}, undefined, dir);
+    assert.equal(one.status, 0, one.text);
+    assert.match(one.text, /Compiled shader replacements: 1/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the release notes describe the shader-replace folder as it ships, empty today', windowsOnly, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-notes-'));
+  try {
+    const up = path.join(dir, 'release-upload');
+    fs.mkdirSync(up);
+    fs.writeFileSync(path.join(up, 'NoHitch-1.2.0-win64.sha256.txt'), `${'0'.repeat(64)}  NoHitch-1.2.0-win64.zip\n`);
+    fs.writeFileSync(path.join(up, 'nohitch-runtime.exe'), 'MZ');
+    const r = runStep('Write release notes', { RELEASE_VERSION: '1.2.0', REPO: 'owner/repo', RUNNER_TEMP: dir }, undefined, dir);
+    assert.equal(r.status, 0, r.text);
+    const notes = fs.readFileSync(path.join(dir, 'release-notes.md'), 'utf8');
+    const row = notes.split('\n').find((l) => l.startsWith('| `NoHitch-1.2.0-win64.zip`'));
+    assert.ok(row, notes);
+    assert.match(row, /an empty `shader-replace\\` folder \(no replacement shaders ship; every program runs as translated\)/);
+    assert.doesNotMatch(notes, /\.dxil/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

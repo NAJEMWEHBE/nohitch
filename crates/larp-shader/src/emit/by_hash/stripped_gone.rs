@@ -6,17 +6,15 @@
     // console takes when no lane of the wave is left, in front of scalar code. The console then
     // runs none of it; the stripped form, which needs every lane at the group barriers of its
     // exchanges, walked it with the wave's scalars as they were: scalar loads at offsets taken from
-    // registers or from loaded records the console never reads (a tree-culling pass: 0x58 loads the
-    // group's record offset into s88 before the test at 0x78-0x7c, and behind it 0x84.. loads at
-    // s88 + 52 and + 40 and 0x124-0x128 picks a descriptor by a loaded index), and loops on those
-    // values to the translation's limit of 4,096 iterations a loop
-    // (the vector-form decal tile reduction: the loop 0x14d8-0x1680, left only by the tests
-    // at 0x1624 / 0x1644 behind its body). The offsets are the first branch each program has left
-    // out. The tiled transmission pass (not its first): the skip at 0x2da8, taken when no lane of the march is
-    // the tile's max lane, in front of the `v_readfirstlane_b32` at 0x2e1c / 0x2e20 and the loop
-    // 0x2e60-0x2eb4, whose exit test at 0x2e8c lies behind the `s_cbranch_execz` at 0x2e6c; a
-    // wave with no lane that walked it could go round to the limit and leave the program before
-    // its stores at 0x3814-0x382c.
+    // registers or from loaded records the console never reads (a tree-culling pass loads the
+    // group's record offset before its early-out test, and behind the test loads from that
+    // record and picks a descriptor by a loaded index), and loops on those values to the
+    // translation's limit of 4,096 iterations a loop (the vector-form decal tile reduction: a
+    // loop left only by tests behind its body). The tiled transmission pass (not its first
+    // branch): the skip taken when no lane of the march is the tile's max lane, in front of
+    // first-lane reads and a loop whose exit test lies behind an `s_cbranch_execz`; a wave with
+    // no lane that walked it could go round to the limit and leave the program before its
+    // stores.
     0xe75ab410050ae3e0, // a vegetation particle spawn (without skips; 4 branches left out)
     0x5c6224a6bc3a4066, // a transmission depth-tile pass (first mip) (without early-outs; 3 branches left out)
     0x9bdd33d77fb8ca0f, // a transmission depth-tile pass (later mips) (without early-outs; 3 branches left out)

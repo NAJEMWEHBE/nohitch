@@ -250,7 +250,7 @@ export const en = {
   'preflight.check.cleanPaths.detailOverlapWithReason':
     'Shader cache and save folders are not safely apart, so the cache will not be cleared ({reason}).',
   'preflight.check.cleanPaths.detailPreview':
-    'Derived cache separated from persistent saves and outside source tree.',
+    'Not checked: run Preflight in the desktop app to check that the shader cache and save folders are apart.',
   'preflight.check.cleanPaths.action': 'Keep the shader cache and save folders apart',
 
   // ── Tuning Profiles & Core Dials ────────────────────────────────────────
@@ -292,9 +292,9 @@ export const en = {
   'profiles.coreDialsTitle': 'Core Runtime & Pacing dials',
   'profiles.reversibleLabel': 'Every change is reversible',
   'profiles.wiredSummaryBanner':
-    'Sent to the Runtime at launch: upscaler (Native, DLSS SR or FSR), DLSS or FSR Frame Gen, target FPS, sub-render workers, commit reserve and the compile-worker cap. No Runtime support yet: DLSS RR, XeSS, the other present modes, Precision Guard and VRAM shield (saved, not sent).',
+    "Sent to the Runtime at launch: upscaler (off for the title's own, DLSS SR or FSR), DLSS or FSR Frame Gen, target FPS, sub-render workers, commit reserve and the compile-worker cap. No Runtime support yet: DLSS RR, XeSS, the other present modes, Precision Guard and VRAM shield (saved, not sent).",
   'profiles.upscalerModeLabel': 'Upscaler Mode',
-  'profiles.upscaler.native': 'Native',
+  'profiles.upscaler.native': "Off (title's own upscaler)",
   'profiles.upscaler.dlss_sr': 'DLSS SR',
   'profiles.upscaler.dlss_rr': 'DLSS RR (no Runtime support yet)',
   'profiles.upscaler.fsr': 'FSR',
@@ -524,7 +524,7 @@ export const en = {
   'autoDetect.descriptorHeap.standard1M': 'standard-1M',
   'autoDetect.descriptorHeap.unified2M': 'unified-2M',
   'autoDetect.reason.upscalerFallback':
-    'Upscaler: Native (off), because GPU detection failed ({failure}), so no vendor upscaler is used on hardware we cannot confirm.',
+    "Upscaler: Off (the title's own), because GPU detection failed ({failure}), so no vendor upscaler is used on hardware we cannot confirm.",
   'autoDetect.reason.upscalerDlssWithoutFiles':
     "Upscaler: FSR, because {gpu} ({arch}) can run DLSS Super Resolution but NVIDIA's DLSS files are not on this PC yet (getting NVIDIA's files switches it to DLSS), and FSR runs on any modern GPU.",
   'autoDetect.reason.upscalerRtxUnknown':
@@ -538,7 +538,7 @@ export const en = {
   'autoDetect.reason.upscalerAmd':
     "Upscaler: FSR, because it is AMD's own upscaler and {gpu} ({arch}) is an AMD card.",
   'autoDetect.reason.qualityNative':
-    'Upscaler quality: {quality} (renders at {scale}% scale), because no upscaler is used.',
+    "Upscaler quality: {quality} (not sent), because the title's own upscaler is used and sets its own render size.",
   'autoDetect.reason.qualityBiasShifted':
     'Upscaler quality: {quality} (renders at {scale}% scale{kept}), because you asked for {bias}, one step {step} than the {baseQuality} mode picked for {vram} ({minVram} GB or more gets Quality).',
   'autoDetect.reason.qualityKeptAa': ', with the upscaler kept on for anti-aliasing',
@@ -553,8 +553,10 @@ export const en = {
   'autoDetect.reason.fgOnFsr':
     'Frame generation: FSR Frame Generation {multiplier}x on, because {notDlssWhy}, and the display leaves room for {targetFps} FPS before generation (at least {minBase} is needed).',
   'autoDetect.reason.fgOff': 'Frame generation: off, because {why}; {presentText}.',
-  'autoDetect.reason.fgPresentVrr': 'frames are presented with VRR and tearing allowed',
-  'autoDetect.reason.fgPresentVsync': 'frames are locked to vsync',
+  'autoDetect.reason.fgPresentVrr':
+    'the VRR tearing choice is not sent to the Runtime, which has no setting for it yet',
+  'autoDetect.reason.fgPresentVsync':
+    'the vsync choice is not sent to the Runtime, which has no setting for it yet',
   'autoDetect.reason.fgWhyFallback': 'the GPU is not confirmed',
   'autoDetect.reason.fgWhyNative': 'no upscaler is used and the Runtime generates frames only with one',
   'autoDetect.reason.fgNotDlssFiles':
@@ -771,6 +773,7 @@ export const en = {
   'oscilloscope.axisCpuGpu': 'CPU / GPU split',
   'oscilloscope.axisShaderQueue': 'Shader compile queue',
   'oscilloscope.axisCommitBudget': 'Commit Budget %',
+  'oscilloscope.axisCommitBudgetNoCap': 'Commit Budget % (cap not reported)',
   'oscilloscope.legendHint':
     'Click any red stall block in the top flag rail to lock the shared cursor and inspect its Stall Diagnostic.',
   'oscilloscope.cursorFrame': 'Frame #{frame}',

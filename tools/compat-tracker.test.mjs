@@ -146,7 +146,87 @@ test('renderCompatibilityMarkdown is deterministic and includes honest verificat
   assert.ok(md1.includes('Status Legend'));
   assert.ok(md1.includes('pending-hardware'));
   assert.ok(md1.includes('hardware_report.yml'));
-  assert.ok(md1.includes('0 titles tested'));
+  assert.ok(md1.includes('0 registry entries'));
+});
+
+test('the registry count says registry entries, since one title on two tiers or an Untested row is still one entry each', () => {
+  const data = cloneData(loadLiveData());
+  data.entries.push(
+    makeSampleEntry({ titleId: 'CLEAN-01', status: 'Playable' }),
+    makeSampleEntry({ titleId: 'CLEAN-01', status: 'Playable', hardwareTier: 'intel-arc-a-b' }),
+    makeSampleEntry({ titleId: 'CLEAN-02', status: 'Untested' }),
+  );
+  assert.equal(validateCompatibilityData(data, { includeHostIdentity: false }).ok, true);
+  const md = renderCompatibilityMarkdown(data);
+  assert.ok(md.includes('**3 registry entries**'), md.split('\n').find((l) => l.includes('Registry')));
+  assert.equal(md.includes('titles tested'), false);
+});
+
+test('an empty pending-hardware list does not claim physical validation', () => {
+  const data = cloneData(loadLiveData());
+  for (const row of data.hardwareMatrix) row.physicalSilicon = 'verified-unit-stress';
+  const md = renderCompatibilityMarkdown(data);
+  assert.equal(md.includes('physical silicon validation'), false);
+  assert.ok(md.includes('no tiers are marked `pending-hardware`'));
+});
+
+test('a leak inside a JSON key or a rejected value never reaches the error text unmasked', () => {
+  const token = 'ghp_' + 'AbCdEf1234567890GhIjKlMnOpQrStUvWxYz';
+  const dirty = cloneData(loadLiveData());
+  dirty.entries.push({ ...makeSampleEntry(), [`note_${token}`]: 'x' });
+  dirty.hardwareMatrix[0].physicalSilicon = `bad ${token}`;
+  const result = validateCompatibilityData(dirty, { includeHostIdentity: false });
+  assert.equal(result.ok, false);
+  assert.ok(result.errors.some((e) => /Privacy violation \(secret-token\)/.test(e)), result.errors.join('\n'));
+  for (const e of result.errors) assert.equal(e.includes(token), false, e);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-compat-leak-'));
+  try {
+    const file = path.join(dir, 'compatibility.json');
+    fs.writeFileSync(file, JSON.stringify(dirty));
+    for (const extra of [[], ['--json']]) {
+      const r = spawnSync(process.execPath, [CLI_PATH, 'validate', '--file', file, ...extra], { encoding: 'utf8' });
+      assert.notEqual(r.status, 0);
+      assert.equal(`${r.stdout}${r.stderr}`.includes(token), false, extra.join(' '));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stats.schema masks tokens in string schemas and sanitizes non-string object schemas across validate and render --json', () => {
+  const token = 'ghp_' + 'AbCdEf1234567890GhIjKlMnOpQrStUvWxYz';
+  const strDirty = cloneData(loadLiveData());
+  strDirty.schema = `bad_${token}`;
+
+  const objDirty = cloneData(loadLiveData());
+  objDirty.schema = { [`key_${token}`]: `val_${token}` };
+
+  for (const dirty of [strDirty, objDirty]) {
+    const summary = summarizeCompatibilityData(dirty, { includeHostIdentity: false });
+    assert.equal(JSON.stringify(summary).includes(token), false, JSON.stringify(summary));
+
+    const result = validateCompatibilityData(dirty, { includeHostIdentity: false });
+    assert.equal(result.ok, false);
+    assert.equal(JSON.stringify(result).includes(token), false, JSON.stringify(result));
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-compat-schema-leak-'));
+    try {
+      const file = path.join(dir, 'compatibility.json');
+      fs.writeFileSync(file, JSON.stringify(dirty));
+      for (const cmd of ['validate', 'render']) {
+        const r = spawnSync(process.execPath, [CLI_PATH, cmd, '--file', file, '--json'], { encoding: 'utf8' });
+        assert.notEqual(r.status, 0, cmd);
+        assert.equal(`${r.stdout}${r.stderr}`.includes(token), false, `${cmd} --json leaked schema token`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // Valid SCHEMA_ID stays intact.
+  const validSummary = summarizeCompatibilityData(loadLiveData(), { includeHostIdentity: false });
+  assert.equal(validSummary.schema, SCHEMA_ID);
 });
 
 test('renderCompatibilityMarkdown renders populated entries cleanly and updates summary counts', () => {

@@ -1079,7 +1079,7 @@ extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HR
 }
 extern "system" fn heap_release(this: This) -> u32 {
     object::release_boxed_held::<Heap, _>(this, || {
-        crate::queue::drain_submit_worker();
+        crate::queue::drain_submit_worker_for(crate::queue::Drainer::HeapRelease);
     })
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
@@ -3279,7 +3279,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 }
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed_held::<Resource, _>(this, || {
-        crate::queue::drain_submit_worker();
+        crate::queue::drain_submit_worker_for(crate::queue::Drainer::ResourceRelease);
     })
 }
 /// Memory is always mapped (subresources are not told apart yet); a null

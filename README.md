@@ -24,7 +24,7 @@
 
 ## What is NoHitch?
 
-**NoHitch** is an independent, clean-room open-source Windows compatibility **Runtime** (Rust + D3D12 / DXIL SM 6.6 / DXR) and a desktop **Control Deck** (Tauri v2 + React). It aims to reduce shader stutter, frame-pacing drift and memory spikes. It has not been tested with a game yet.
+**NoHitch** is an independent, clean-room open-source Windows compatibility **Runtime** (Rust + D3D12 / DXIL SM 6.6 / DXR) and a desktop **Control Deck** (Tauri v2 + React). It aims to reduce shader stutter, frame-pacing drift and memory spikes. It has had one short play-test with a game, on a development build: [first play-test, 12 Dec 2026](docs/PLAYTEST-2026-12-12.md).
 
 > **Clean-Room & Legal Notice:** Forked cleanly from the original upstream `cnf src_3 (67a25de)` base (descended from [VIctory](https://github.com/Marvisak/VIctory), GPL-3.0-or-later) and completely independent of downstream forks. **This repository contains no game files, encryption keys, DRM handling, decryption code, or copyrighted assets.** You must provide your own legal title copy.
 
@@ -104,19 +104,21 @@ When DLSS or FSR renders below output resolution, the Runtime applies the recomm
 
 | Area | What NoHitch Does | Status |
 | :--- | :--- | :--- |
-| **Cross-Vendor Descriptor Heap** | `1M` (NVIDIA) and `2M` (AMD / Intel) heap layouts sharing one host window. The 7 replacement shaders take their descriptor slot numbers from named macros in `nohitch_slots.hlsli` (generated at build time) instead of hardcoded numbers. | AMD and Intel layouts pass static checks; untested on that hardware. |
+| **Cross-Vendor Descriptor Heap** | `1M` (NVIDIA) and `2M` (AMD / Intel) heap layouts sharing one host window. No replacement shaders ship today: every title program runs as the translator gives it. A future hand-written replacement takes its descriptor slot numbers from named macros in `nohitch_slots.hlsli` (generated at build time), never hardcoded numbers. | AMD and Intel layouts pass static checks; untested on that hardware. |
 | **Frame Pacing** | Frame interval on a fixed microsecond grid; display modes read from DXGI with their rational refresh (`60000/1001` stays 59.94 Hz); dead-window check and occluded-window backoff. | Aims to avoid repeated frames and to stop a minimized window from spinning the GPU. Not tested on a TV. |
 | **PSO Compile Gate** | Concurrent pipeline compiles are limited to one slot per 512 MiB of free Windows commit above a configurable reserve (`LARP_COMMIT_RESERVE_GB`, default 2 GiB). `LARP_PIPELINE_WORKERS` caps the worker count. | Aims to keep low-RAM PCs from running out of commit during shader compiles. The Runtime does not detect installed RAM; Auto-Detect recommends a reserve from host RAM. |
 | **VRAM Placement Cap** | Title copies are placed only while card memory in use stays under four fifths of the budget. With frame generation on and a budget under 10 GiB, a further 512 MiB is kept free. | No reserve on larger cards or with frame generation off. The four fifths and the 512 MiB are set in code (`crates/larp-gpu/src/cardmem.rs`, `placement_cap`); neither limit is measured. |
 | **Runtime Building Blocks** | Built and unit-tested but **not used by the Runtime yet**: lock-free `SlotTable`, 64-shard `ShardedViews`, and the `CleanOnly` 64 KiB sparse UMA page manager (with its 6 GiB commit-reserve helper). Also in the code: `StagingPool` + AVL index (DirectStorage) and `HeapPin` audio guards. | The prototypes have no callers outside their tests. |
-| **Pit-Wall Control Deck** | Tauri v2 desktop app. It starts the Runtime on a title `.exe` you pick, shows the Runtime's telemetry and stall files while it runs (demo graphs when no Runtime is attached), pauses its graphs while hidden or while the Runtime runs, and clears its own shader cache folder (`%LOCALAPPDATA%\NoHitch\shader-cache`), refusing paths that overlap the save folder. **Auto-Detect** reads the PC's GPU, video and system memory, CPU and display and proposes a setup, one reasoned row per setting; Apply changes only the ticked rows, plus any value the detected card cannot run (shown locked, with its reason). Your settings are saved between sessions. | Up to nine settings are sent at launch (compile workers, commit reserve, pipeline pre-warm mode, target FPS, upscaler; upscaler quality and DLSS or FSR frame generation only with DLSS or FSR on; sub-render workers; DRED only when Always On); the rest are marked **Not wired yet**. Auto-Detect's picks are rules of thumb tagged Certain or Estimate, not measured in a game. The cache button does not clear the Runtime's own cache (`%LOCALAPPDATA%\larp\cache\shaders`). |
+| **Pit-Wall Control Deck** | Tauri v2 desktop app. It starts the Runtime on a title `.exe` you pick, shows the Runtime's telemetry and stall files while it runs (demo graphs when no Runtime is attached), pauses its graphs while hidden or while the Runtime runs, and clears the Runtime's shader cache (`%LOCALAPPDATA%\larp\cache\shaders`), refusing while the Runtime runs or when the folder overlaps the save, data or Deck state folder. **Auto-Detect** reads the PC's GPU, video and system memory, CPU and display and proposes a setup, one reasoned row per setting; Apply changes only the ticked rows, plus any value the detected card cannot run (shown locked, with its reason). Your settings are saved between sessions. | Up to nine settings are sent at launch (compile workers, commit reserve, pipeline pre-warm mode, target FPS, upscaler; upscaler quality and DLSS or FSR frame generation only with DLSS or FSR on; sub-render workers; DRED only when Always On); the rest are marked **Not wired yet**. Auto-Detect's picks are rules of thumb tagged Certain or Estimate, not measured in a game. |
 | **CLI Tools (GitHub clone only)** | `Setup Doctor` (VC++ runtime, DirectX 12, pagefile and commit, overlays, HAGS, cache/save folders), `Profile CLI`, `Shader Precision Guard`, `Diagnostic Bundle` (scrubbed), and the hardware picker on the project page. | `profile-cli apply` writes `profiles/active.json` in the state folder. The Runtime never reads that file. |
 
 ---
 
 ## What Is Measured
 
-No performance numbers are published here. Earlier versions of this README listed timings and sizes taken on v1.0.0; they were not re-measured and no log of them is kept in the repo, so they were removed.
+**First play-test (12 Dec 2026, development build `824db8a`, not the v1.1.0 download):** one PC with an NVIDIA RTX 40-series card, DLSS and DLSS frame generation 2x at 2560x1440. The game took input 13 s after start on a second launch (134 s on the first launch of the build). In the world it made a median of 17 to 20 frames per second, shown as 21 to 44 with frame generation, with no errors or crashes. Known problems: blocky sunlight shadows, frame generation dropping out during play, and a freeze of a few seconds when entering the world. Details and sources: [docs/PLAYTEST-2026-12-12.md](docs/PLAYTEST-2026-12-12.md).
+
+Earlier versions of this README listed timings and sizes taken on v1.0.0; they were not re-measured and no log of them is kept in the repo, so they were removed.
 
 What CI runs on every push (see `.github/workflows/ci.yml`):
 
@@ -124,7 +126,7 @@ What CI runs on every push (see `.github/workflows/ci.yml`):
 - `cargo check` and `cargo test` for the Runtime workspace.
 - `cargo clippy -- -D warnings` and `cargo test` for the Control Deck backend. Only the Control Deck runs clippy with `-D warnings`.
 
-> **Not measured yet:** no game has been run through NoHitch in this repository, so there are no in-game frame times or FPS. AMD Radeon and Intel Arc layouts pass static checks only and are untested on hardware. Hardware reports are welcome via the [Hardware Report form](.github/ISSUE_TEMPLATE/hardware_report.yml).
+> **Not measured yet:** the public v1.1.0 download has not been played; only the short play-test above has in-game numbers. AMD Radeon and Intel Arc layouts pass static checks only and are untested on hardware. Hardware reports are welcome via the [Hardware Report form](.github/ISSUE_TEMPLATE/hardware_report.yml).
 
 ---
 
@@ -187,7 +189,7 @@ For full walkthroughs, see the **[Easy Install & Play Guide](docs/EASY-INSTALL-A
 | Path | Purpose |
 | :--- | :--- |
 | `crates/*` & `apps/larp` | Core Rust D3D12 / DXIL / DXR / HLE compatibility runtime (`larp.exe`) |
-| `shaders/replace/` | HLSL SM 6.6 replacement shaders; `nohitch_slots.hlsli` is generated at build time by `apps/larp/build.rs` |
+| `shaders/replace/` | Folder and rules for hand-written HLSL SM 6.6 replacement shaders (none ship today; see its `README.md`); `nohitch_slots.hlsli` is generated at build time by `apps/larp/build.rs` |
 | `app/` | Pit-Wall desktop Control Deck (React 19 + TypeScript + Tauri v2 backend) |
 | `site/index.html` | Project page with the hardware picker |
 | `tools/` & `scripts/` | `setup-doctor`, `profile-cli`, `diag-bundle`, `shader-audit`, `cross-vendor-audit`, `compat-tracker`, `privacy-check`, `package-nohitch.ps1`, `Verify-NoHitchRelease.ps1` |

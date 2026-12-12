@@ -803,3 +803,66 @@ test("CLI profiles support prewarm_mode (smart/full/on_demand, default smart) an
   assert.equal(clamped16.profile.settings.commit_reserve_gb, 6);
   assert.equal(validateProfile(clamped16.profile).valid, true);
 });
+
+test("Deck schema: apply rejects an unsupported schema tag instead of stripping it, and keeps the v1 tag", () => {
+  const stateDir = makeTempDir();
+  try {
+    assert.throws(
+      () => applyProfileAtomic(stateDir, { schema: "nohitch.tuning_profile.v999", ...DECK_FIXTURE }),
+      /schema/
+    );
+    assert.equal(fs.existsSync(path.join(stateDir, "profiles", "active.json")), false, "nothing written");
+    assert.throws(() => toDeckProfile({ schema: "nohitch.tuning_profile.v999", ...DECK_FIXTURE }), /schema/);
+
+    const ok = applyProfileAtomic(stateDir, { schema: "nohitch.tuning_profile.v1", ...DECK_FIXTURE });
+    assert.deepEqual(ok.applied, { ...DECK_FIXTURE });
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("apply and revert keep an unknown stored value such as [] and finish without an object diff", () => {
+  const stateDir = makeTempDir();
+  try {
+    const profilesDir = path.join(stateDir, "profiles");
+    fs.mkdirSync(profilesDir, { recursive: true });
+    fs.writeFileSync(path.join(profilesDir, "active.json"), "[]\n");
+
+    const applied = applyProfileAtomic(stateDir, DECK_FIXTURE);
+    assert.deepEqual(applied.previous, []);
+    assert.deepEqual(applied.diff, []);
+    assert.deepEqual(readJson(path.join(profilesDir, "previous.json")), []);
+    assert.deepEqual(readJson(path.join(profilesDir, "active.json")), { ...DECK_FIXTURE });
+
+    // Revert from an unknown active value back to a valid previous profile.
+    fs.writeFileSync(path.join(profilesDir, "previous.json"), JSON.stringify(DECK_FIXTURE));
+    fs.writeFileSync(path.join(profilesDir, "active.json"), "[]\n");
+    const reverted = revertProfileAtomic(stateDir);
+    assert.deepEqual(reverted.revertedFrom, []);
+    assert.deepEqual(reverted.diff, []);
+    assert.deepEqual(readJson(path.join(profilesDir, "active.json")), { ...DECK_FIXTURE });
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI: an option after --state-dir (or any value flag) is a missing value, not a folder named --json", async () => {
+  const { parseCliArgs } = await import("./profile-cli.mjs");
+  assert.throws(() => parseCliArgs(["apply", "amd-radeon-rdna", "--state-dir", "--json"]), /Missing value for --state-dir/);
+  assert.throws(() => parseCliArgs(["apply", "amd-radeon-rdna", "--vendor", "--json"]), /Missing value for --vendor/);
+  assert.equal(parseCliArgs(["apply", "x", "--state-dir=--odd"]).flags.stateDir, "--odd");
+  assert.equal(parseCliArgs(["apply", "x", "--state-dir", "D:\\state"]).flags.stateDir, "D:\\state");
+
+  const cwd = makeTempDir();
+  try {
+    const run = spawnSync(process.execPath, [CLI_PATH, "apply", "amd-radeon-rdna", "--state-dir", "--json"], {
+      encoding: "utf8",
+      cwd,
+    });
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /Missing value for --state-dir/);
+    assert.deepEqual(fs.readdirSync(cwd), [], "no --json folder written");
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});

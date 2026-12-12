@@ -68,6 +68,9 @@ struct VirtualEntry {
 struct VirtualReservation {
     size: usize,
     generation: u64,
+    /// `true` when reserved via `XMemVirtualAlloc` with a non-null fixed base
+    /// (`!constrained`), which currently skips `MEM_WRITE_WATCH`.
+    fixed_base: bool,
 }
 
 #[derive(Default)]
@@ -334,10 +337,20 @@ impl VirtualState {
         true
     }
 
+    /// Returns the `(base, size)` of the live fixed-base (`!constrained`)
+    /// reservation containing `addr`, if any.
+    fn fixed_base_reservation_at(&self, addr: usize) -> Option<(usize, usize)> {
+        self.reservations
+            .range(..=addr)
+            .next_back()
+            .filter(|&(&base, res)| res.fixed_base && addr < base.saturating_add(res.size))
+            .map(|(&base, res)| (base, res.size))
+    }
+
     /// Records a brand-new `MEM_RESERVE` over `[start, end)`. Because the host
     /// only succeeds a `MEM_RESERVE` on `MEM_FREE` pages, any stale prior
     /// reservations or committed entries overlapping `[start, end)` are cleared.
-    fn record_reserve(&mut self, start: usize, end: usize, generation: u64) {
+    fn record_reserve(&mut self, start: usize, end: usize, generation: u64, fixed_base: bool) {
         if end <= start {
             return;
         }
@@ -357,6 +370,7 @@ impl VirtualState {
             VirtualReservation {
                 size: end - start,
                 generation,
+                fixed_base,
             },
         );
     }
@@ -693,7 +707,7 @@ pub extern "system" fn XMemVirtualAlloc(
                 let mut state = VIRTUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
                 let generation = state.next_generation();
                 if is_reserve {
-                    state.record_reserve(at_addr, res_end, generation);
+                    state.record_reserve(at_addr, res_end, generation, !constrained);
                 }
                 if is_commit {
                     state.record_commit(at_addr, commit_end, gpu_optimal, generation);
@@ -718,7 +732,7 @@ pub extern "system" fn XMemVirtualAlloc(
                 }
                 let generation = state.next_generation();
                 if is_reserve {
-                    state.record_reserve(at_addr, res_end, generation);
+                    state.record_reserve(at_addr, res_end, generation, !constrained);
                 }
                 if is_commit {
                     state.record_commit(at_addr, commit_end, gpu_optimal, generation);
@@ -2277,8 +2291,31 @@ pub fn sparse_uma_commit_budget_tiles(available_ram_bytes: u64) -> u32 {
     u32::try_from(tiles).unwrap_or(u32::MAX)
 }
 
+/// Returns the `(base, size)` of the live fixed-base (`!constrained`)
+/// `XMemVirtualAlloc` reservation containing `addr`, if any.
+pub fn fixed_base_reservation_at(addr: usize) -> Option<(usize, usize)> {
+    VIRTUAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .fixed_base_reservation_at(addr)
+}
+
+/// Returns all live fixed-base (`!constrained`) `XMemVirtualAlloc`
+/// reservations as `(base, size)` pairs in ascending address order.
+pub fn fixed_base_reservations() -> Vec<(usize, usize)> {
+    VIRTUAL_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reservations
+        .iter()
+        .filter(|(_, res)| res.fixed_base)
+        .map(|(&base, res)| (base, res.size))
+        .collect()
+}
+
 pub(crate) fn module() -> HleModule {
     larp_gpu::regions::mapped_pages_from(mapped_pages);
+    larp_gpu::regions::fixed_base_reservation_from(fixed_base_reservation_at);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
@@ -4147,6 +4184,107 @@ mod tests {
             q4_delta > 0 && l4_delta == 0,
             "stats walk must query OS unlocked (queries={q4_delta}, while_locked={l4_delta})"
         );
+    }
+
+    #[test]
+    fn fixed_base_reservation_tracking_hit_miss_and_free_cleanup() {
+        let _mem_guard = TEST_MEM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        // 1) Constrained (null-base) reservation must NOT be tracked as fixed-base.
+        let constrained = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * MIB,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!constrained.is_null());
+        let c_addr = constrained as usize;
+        assert_eq!(
+            fixed_base_reservation_at(c_addr),
+            None,
+            "null-base constrained reservation must not appear as fixed-base"
+        );
+
+        // 2) Fixed-base (`!constrained`) reservation must be recorded and hit across its range.
+        let mut fixed = std::ptr::null_mut();
+        for _ in 0..8 {
+            // SAFETY: probe free VA slot and release it immediately.
+            let probe = unsafe { VirtualAlloc(std::ptr::null(), 4 * MIB, MEM_RESERVE, PAGE_NOACCESS) };
+            assert!(!probe.is_null());
+            // SAFETY: releasing our probe reservation.
+            unsafe { assert_ne!(VirtualFree(probe, 0, MEM_RELEASE), 0) };
+
+            fixed = XMemVirtualAlloc(
+                probe,
+                4 * MIB,
+                MEM_RESERVE | MEM_COMMIT,
+                GRAPHICS,
+                PAGE_READWRITE,
+            );
+            if !fixed.is_null() {
+                break;
+            }
+        }
+        assert!(!fixed.is_null(), "failed to reserve at a probed fixed address");
+        let f_addr = fixed as usize;
+        let expected = Some((f_addr, 4 * MIB));
+
+        assert_eq!(fixed_base_reservation_at(f_addr), expected, "hit at reservation base");
+        assert_eq!(fixed_base_reservation_at(f_addr + 2 * MIB), expected, "hit inside reservation");
+        assert_eq!(
+            fixed_base_reservation_at(f_addr + 4 * MIB - 1),
+            expected,
+            "hit at last byte of reservation"
+        );
+        assert_eq!(
+            fixed_base_reservation_at(f_addr.saturating_sub(1)),
+            None,
+            "miss immediately below reservation"
+        );
+        assert_eq!(
+            fixed_base_reservation_at(f_addr + 4 * MIB),
+            None,
+            "miss at reservation end (exclusive)"
+        );
+        assert!(
+            fixed_base_reservations().contains(&(f_addr, 4 * MIB)),
+            "fixed_base_reservations() must list the live fixed-base reservation"
+        );
+
+        // 3) Partial MEM_DECOMMIT keeps the fixed-base reservation alive.
+        assert_ne!(
+            crate::modules::kernel::VirtualFree(fixed, MIB, MEM_DECOMMIT),
+            0
+        );
+        assert_eq!(
+            fixed_base_reservation_at(f_addr),
+            expected,
+            "MEM_DECOMMIT must not drop the fixed-base reservation"
+        );
+
+        // 4) MEM_RELEASE cleanly removes the fixed-base reservation.
+        assert_ne!(
+            crate::modules::kernel::VirtualFree(fixed, 0, MEM_RELEASE),
+            0
+        );
+        assert_eq!(
+            fixed_base_reservation_at(f_addr),
+            None,
+            "MEM_RELEASE must remove the fixed-base reservation"
+        );
+        assert!(
+            !fixed_base_reservations().iter().any(|&(b, _)| b == f_addr),
+            "fixed_base_reservations() must not retain released reservation"
+        );
+
+        // Clean up the constrained reservation as well.
+        assert_ne!(
+            crate::modules::kernel::VirtualFree(constrained, 0, MEM_RELEASE),
+            0
+        );
+        *VIRTUAL_COMMIT_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

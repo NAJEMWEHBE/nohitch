@@ -12,7 +12,9 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
 pub mod layout;
+pub(crate) mod lockrank;
 pub mod sharded_views;
+pub(crate) mod slot_keys;
 pub mod slot_table;
 pub(crate) mod stage;
 
@@ -100,7 +102,7 @@ impl Heap {
         {
             return None;
         }
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = lockrank::lock(&self.pending, lockrank::PENDING, "Heap::pending");
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
         self.host
@@ -196,7 +198,7 @@ fn mirror(handle: u64, by: host::By) {
         }
         return;
     }
-    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = lockrank::lock(&heap.pending, lockrank::PENDING, "Heap::pending");
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
@@ -548,6 +550,219 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
+/// Whether the lock-free draw hit path (`LARP_LOCKFREE_VIEWS=1`) is enabled.
+/// Strictly off by default; read once from the environment.
+static LOCKFREE_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[inline]
+pub(crate) fn lockfree_views() -> bool {
+    *LOCKFREE_VIEWS.get_or_init(|| {
+        std::env::var("LARP_LOCKFREE_VIEWS").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
+
+/// Paged lock-free mirror of live table entry generations (`Views::list[i].1`).
+/// Written under [`VIEWS`]' lock on every entry creation (push or reuse) and
+/// cleared to `0` on [`forget`] before [`ENDED_COUNT`] is incremented, so
+/// flag-on readers can validate table entries without locking [`VIEWS`].
+const GEN_PAGE_SHIFT: u32 = 16;
+const GEN_PAGE_SIZE: usize = 1 << GEN_PAGE_SHIFT;
+const GEN_PAGES: usize = 1024;
+static GENS: [std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>; GEN_PAGES] =
+    [const { std::sync::OnceLock::new() }; GEN_PAGES];
+
+#[inline]
+fn gen_store(i: u32, generation: u32) {
+    // Skip page allocation and atomic mirror writes when the feature flag is off
+    // (tests still populate GENS so mode-forced unit tests exercise the fast path).
+    if !cfg!(test) && !lockfree_views() {
+        return;
+    }
+    let idx = i as usize;
+    let page_idx = idx >> GEN_PAGE_SHIFT;
+    if let Some(slot) = GENS.get(page_idx) {
+        let page = slot.get_or_init(|| {
+            (0..GEN_PAGE_SIZE)
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        page[idx & (GEN_PAGE_SIZE - 1)].store(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[inline]
+fn gen_load(i: u32) -> u32 {
+    let idx = i as usize;
+    let page_idx = idx >> GEN_PAGE_SHIFT;
+    let Some(page) = GENS.get(page_idx).and_then(|p| p.get()) else {
+        return 0;
+    };
+    page[idx & (GEN_PAGE_SIZE - 1)].load(std::sync::atomic::Ordering::Acquire)
+}
+
+const VIEW_CACHE_SIZE: usize = 1024;
+const WORDS_CACHE_SIZE: usize = 1024;
+
+thread_local! {
+    /// Direct-mapped per-thread cache of `(entry, generation, View)` for
+    /// lock-free [`view_at`] hits (`LARP_LOCKFREE_VIEWS=1`). Allocated lazily
+    /// only when the flag is on.
+    static VIEW_CACHE: std::cell::RefCell<Vec<Option<(u32, u32, View)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Direct-mapped per-thread cache of `(View, entry, generation)` for
+    /// lock-free repeated [`words_for`] lookups (`LARP_LOCKFREE_VIEWS=1`).
+    static WORDS_CACHE: std::cell::RefCell<Vec<Option<(View, u32, u32)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Global lock-free hit/miss counters flushed every [`COUNTER_FLUSH`] events
+/// per thread so recording threads never share a cache line:
+/// `[made_hits, made_misses, views_cache_hits, views_cache_misses]`.
+const COUNTER_FLUSH: u64 = 4096;
+static LOCKFREE_STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+struct ThreadLockfreeStats {
+    counts: [std::cell::Cell<u64>; 4],
+    pending: std::cell::Cell<u64>,
+}
+
+impl ThreadLockfreeStats {
+    const fn new() -> Self {
+        Self {
+            counts: [const { std::cell::Cell::new(0) }; 4],
+            pending: std::cell::Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn bump(&self, idx: usize) {
+        self.counts[idx].set(self.counts[idx].get() + 1);
+        let p = self.pending.get() + 1;
+        if p >= COUNTER_FLUSH {
+            self.flush();
+        } else {
+            self.pending.set(p);
+        }
+    }
+
+    #[cold]
+    fn flush(&self) {
+        for (cell, total) in self.counts.iter().zip(&LOCKFREE_STATS) {
+            let n = cell.replace(0);
+            if n != 0 {
+                total.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.pending.set(0);
+    }
+}
+
+impl Drop for ThreadLockfreeStats {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static THREAD_LOCKFREE_STATS: ThreadLockfreeStats = const { ThreadLockfreeStats::new() };
+}
+
+#[inline]
+pub(super) fn record_fast_made(hit: bool) {
+    let idx = usize::from(!hit);
+    let _ = THREAD_LOCKFREE_STATS.try_with(|s| s.bump(idx));
+}
+
+#[inline]
+fn record_views_cache(hit: bool) {
+    let idx = 2 + usize::from(!hit);
+    let _ = THREAD_LOCKFREE_STATS.try_with(|s| s.bump(idx));
+}
+
+/// Formats per-frame lock-free hit/miss stats for the 5-second timeline log
+/// when `LARP_LOCKFREE_VIEWS=1` is active; returns `None` when disabled or
+/// `frames <= 0.0`.
+pub(crate) fn lockfree_stats_line(frames: f64) -> Option<String> {
+    if !lockfree_views() || frames <= 0.0 {
+        return None;
+    }
+    let _ = THREAD_LOCKFREE_STATS.try_with(ThreadLockfreeStats::flush);
+    let [made_hits, made_misses, views_hits, views_misses] = LOCKFREE_STATS
+        .each_ref()
+        .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    let made_total = made_hits + made_misses;
+    let views_total = views_hits + views_misses;
+    let made_pct = if made_total > 0.0 { made_hits * 100.0 / made_total } else { 0.0 };
+    let views_pct = if views_total > 0.0 { views_hits * 100.0 / views_total } else { 0.0 };
+    Some(format!(
+        "frame timeline: lockfree views per frame: made fast {:.0} hits / {:.0} misses ({:.1}% hit); \
+         VIEWS cache {:.0} hits / {:.0} misses ({:.1}% hit)",
+        made_hits / frames,
+        made_misses / frames,
+        made_pct,
+        views_hits / frames,
+        views_misses / frames,
+        views_pct,
+    ))
+}
+
+fn view_hash(view: &View) -> usize {
+    let mut h: u64 = 0x517C_C1B7_2722_0A95;
+    let mix = |h: &mut u64, v: u64| {
+        *h = (*h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        *h ^= *h >> 29;
+    };
+    match view {
+        View::Constant(addr, size) => {
+            mix(&mut h, 1);
+            mix(&mut h, *addr);
+            mix(&mut h, u64::from(*size));
+        }
+        View::Shader(r, desc) => {
+            mix(&mut h, 2);
+            mix(&mut h, *r as u64);
+            if let Some(d) = desc {
+                mix(&mut h, 1);
+                for &w in d {
+                    mix(&mut h, u64::from(w));
+                }
+            }
+        }
+        View::Unordered(r, c, desc) => {
+            mix(&mut h, 3);
+            mix(&mut h, *r as u64);
+            mix(&mut h, *c as u64);
+            if let Some(d) = desc {
+                mix(&mut h, 1);
+                for &w in d {
+                    mix(&mut h, u64::from(w));
+                }
+            }
+        }
+        View::Sampler(words) => {
+            mix(&mut h, 4);
+            for &w in words {
+                mix(&mut h, u64::from(w));
+            }
+        }
+        View::ConsoleSampler(words) => {
+            mix(&mut h, 5);
+            for &w in words {
+                mix(&mut h, u64::from(w));
+            }
+        }
+        View::Placed(u, res, desc) => {
+            mix(&mut h, 6 + u64::from(*u));
+            for &w in res.iter().chain(desc) {
+                mix(&mut h, u64::from(w));
+            }
+        }
+    }
+    h as usize
+}
+
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
 /// what the other 62 bits are: 0, entry `i` of the table at that
@@ -675,7 +890,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS").shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -800,11 +1015,14 @@ impl Views {
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
+                        gen_store(i, self.list[i as usize].1);
                         i
                     }
                     None => {
                         self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
+                        let i = self.list.len() as u32 - 1;
+                        gen_store(i, 1);
+                        i
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
@@ -821,6 +1039,10 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
+    words_for_mode(view, lockfree_views())
+}
+
+fn words_for_mode(view: View, lockfree: bool) -> [u32; 2] {
     match &view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
@@ -846,7 +1068,34 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    if lockfree {
+        let slot = view_hash(&view) & (WORDS_CACHE_SIZE - 1);
+        let hit = WORDS_CACHE.with_borrow(|cache| {
+            if let Some(Some((cached, i, g))) = cache.get(slot)
+                && *cached == view
+                && *g != 0
+                && (*i as usize) < GEN_PAGES * GEN_PAGE_SIZE
+                && gen_load(*i) == *g
+            {
+                return Some([*i, *g]);
+            }
+            None
+        });
+        if let Some(words) = hit {
+            return words;
+        }
+        let words = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS").entry(view.clone());
+        if words[1] >> KIND_SHIFT == 0 && (words[0] as usize) < GEN_PAGES * GEN_PAGE_SIZE {
+            WORDS_CACHE.with_borrow_mut(|cache| {
+                if cache.is_empty() {
+                    cache.resize(WORDS_CACHE_SIZE, None);
+                }
+                cache[slot] = Some((view, words[0], words[1]));
+            });
+        }
+        return words;
+    }
+    lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS").entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -860,7 +1109,7 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let views = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -950,7 +1199,9 @@ pub(crate) fn stated_late(resource: usize) {
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
 pub(crate) fn waits(resource: usize) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get(&resource).is_some_and(|slots| !slots.is_empty())
+    lockrank::lock(&WAITING, lockrank::WAITING, "WAITING")
+        .get(&resource)
+        .is_some_and(|slots| !slots.is_empty())
 }
 
 /// Diagnostics, since the start: what the title's statements made.
@@ -1003,7 +1254,7 @@ fn wait_for(resource: usize, handle: u64) {
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
     let many = {
-        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waiting = lockrank::lock(&WAITING, lockrank::WAITING, "WAITING");
         let slots = waiting.entry(resource).or_default();
         if !slots.contains(&handle) {
             slots.push(handle);
@@ -1032,10 +1283,7 @@ pub(crate) fn make_waiting() {
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
-        let handles = WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&resource);
+        let handles = lockrank::lock(&WAITING, lockrank::WAITING, "WAITING").remove(&resource);
         for handle in handles.into_iter().flatten() {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
@@ -1268,7 +1516,7 @@ pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let log = lockrank::lock(&ENDED, lockrank::ENDED, "ENDED");
     if log.front().is_none_or(|e| e.0 > after + 1) {
         return None;
     }
@@ -1288,17 +1536,14 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    lockrank::lock(&WAITING, lockrank::WAITING, "WAITING").remove(&resource);
+    let mut views = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
-    let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ended = lockrank::lock(&ENDED, lockrank::ENDED, "ENDED");
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1309,6 +1554,9 @@ pub(crate) fn forget(resource: usize) {
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        // Clear the lock-free generation mirror BEFORE `ENDED_COUNT` advances
+        // so readers synchronizing via `ended_count()` never see the old gen.
+        gen_store(i, 0);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1323,14 +1571,65 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+/// Locked table lookup for entry `i` at `generation` (kind 0).
+fn table_view_locked(i: u32, generation: u32) -> Option<View> {
+    let views = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
+    let (view, current) = views.list.get(i as usize)?;
+    (*current == generation).then(|| view.clone())
+}
+
+/// Lock-free table lookup for entry `i` at `generation` (kind 0): validates
+/// against [`GENS`] first, checks thread-local [`VIEW_CACHE`], and falls back
+/// to [`table_view_locked`] only on a cache miss.
+fn table_view_fast(i: u32, generation: u32) -> Option<View> {
+    if generation == 0 {
+        return None;
+    }
+    if (i as usize) >= GEN_PAGES * GEN_PAGE_SIZE {
+        return table_view_locked(i, generation);
+    }
+    if gen_load(i) != generation {
+        return None;
+    }
+    let slot = (i as usize) & (VIEW_CACHE_SIZE - 1);
+    let cached = VIEW_CACHE.with_borrow(|cache| {
+        if let Some(Some((ci, cg, view))) = cache.get(slot)
+            && *ci == i
+            && *cg == generation
+        {
+            return Some(view.clone());
+        }
+        None
+    });
+    if let Some(view) = cached {
+        record_views_cache(true);
+        return Some(view);
+    }
+    record_views_cache(false);
+    let view = table_view_locked(i, generation)?;
+    VIEW_CACHE.with_borrow_mut(|cache| {
+        if cache.is_empty() {
+            cache.resize(VIEW_CACHE_SIZE, None);
+        }
+        cache[slot] = Some((i, generation, view.clone()));
+    });
+    Some(view)
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
+    view_at_mode(i, generation, lockfree_views())
+}
+
+fn view_at_mode(i: u32, generation: u32, lockfree: bool) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            if lockfree {
+                table_view_fast(i, generation)
+            } else {
+                table_view_locked(i, generation)
+            }
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -1546,7 +1845,7 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
             None => f(),
         };
     }
-    let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = lockrank::lock(&heap.pending, lockrank::PENDING, "Heap::pending");
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
@@ -1749,7 +2048,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 }
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed_held::<Heap, _>(this, || {
-        crate::queue::drain_submit_worker();
+        crate::queue::drain_submit_worker_for(crate::queue::Drainer::DescHeapRelease);
     })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -1857,5 +2156,329 @@ mod record_tests {
         assert!(view_of(&[0, 0, 1, 0, 0, 0, 0, 0]).is_none());
         let slot = Slot([0x1234, 0, 1, 0, 0, 0, 0, 0]);
         assert_eq!(view(std::ptr::from_ref(&slot) as u64).is_none(), view_of(&slot.0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod lockfree_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Serializes tests that exercise the global `VIEWS` / `ENDED` tables so
+    /// parallel test threads do not perturb each other's free list or log.
+    static VIEWS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+    }
+
+    /// T6: fast `view_at` hides a forgotten entry even when cached in TLS, and
+    /// returns the new view when the slot is reused at `g + 1`.
+    #[test]
+    fn views_fast_view_at_hides_forgotten_entry() {
+        let _serial = VIEWS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let r1: usize = 0x7006_0000_0001;
+        let r2: usize = 0x7006_0000_0002;
+        let v1 = View::Shader(r1, Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        let v2 = View::Shader(r2, Some([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]));
+
+        let [i, g] = words_for_mode(v1.clone(), true);
+        assert_eq!(g >> KIND_SHIFT, 0);
+        // Populate thread-local VIEW_CACHE with (i, g) -> v1.
+        assert_eq!(view_at_mode(i, g, true), Some(v1.clone()));
+        // Second call hits thread-local VIEW_CACHE.
+        assert_eq!(view_at_mode(i, g, true), Some(v1));
+
+        // Forget r1: fast view_at must immediately hide (i, g) despite cache.
+        forget(r1);
+        assert_eq!(view_at_mode(i, g, true), None);
+
+        // Reuse entry i for v2 at g + 1: must return v2 even after caching (i, g).
+        let [i2, g2] = words_for_mode(v2.clone(), true);
+        assert_eq!(i2, i, "freed entry must be reused from free stack");
+        assert_eq!(g2, ((g + 1) & GENERATIONS).max(1));
+        assert_eq!(view_at_mode(i2, g2, true), Some(v2));
+        // Old generation must still be None.
+        assert_eq!(view_at_mode(i, g, true), None);
+
+        forget(r2);
+    }
+
+    /// T7: 4 writer threads loop entry/forget over 64 fake resources while 4
+    /// reader threads check that any entry reported in `ended_in(after, e)`
+    /// (after its creation watermark) returns `None` from fast `view_at`.
+    #[test]
+    fn views_ended_count_orders_fast_reads_8_threads() {
+        let _serial = VIEWS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const RESOURCES: usize = 64;
+        const R_BASE: usize = 0x7007_0000_0000;
+        #[cfg(debug_assertions)]
+        const ITERS_PER_WRITER: usize = 12_000;
+        #[cfg(not(debug_assertions))]
+        const ITERS_PER_WRITER: usize = 250_000;
+
+        // Per-resource published snapshot: (seq_after_create, packed (g << 32) | i)
+        // Guarded by a tiny spin/mutex? Use a single AtomicU64 for packed and a
+        // separate AtomicU64 for watermark, or a small Mutex per resource slot so
+        // readers see an atomic pair (seq_after_create, i, g) without tearing.
+        let published: Arc<[Mutex<(u64, u32, u32)>]> =
+            (0..RESOURCES).map(|_| Mutex::new((0, 0, 0))).collect::<Vec<_>>().into();
+        let done = Arc::new(AtomicBool::new(false));
+        let warm_hits = Arc::new(AtomicU64::new(0));
+        let verified = Arc::new(AtomicU64::new(0));
+
+        std::thread::scope(|s| {
+            let mut writers = Vec::new();
+            for tid in 0..4usize {
+                let published = Arc::clone(&published);
+                writers.push(s.spawn(move || {
+                    // Keep 15 of the thread's 16 resources live while turning
+                    // over one slot per iteration so readers actively warm
+                    // VIEW_CACHE on live entries right before forget().
+                    for k_off in 0..16usize {
+                        let k = tid * 16 + k_off;
+                        let r = R_BASE + k;
+                        let desc = [0, k as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+                        let [i, g] = words_for_mode(View::Shader(r, Some(desc)), true);
+                        let seq_after_create = ended_count();
+                        *published[k].lock().unwrap_or_else(|e| e.into_inner()) =
+                            (seq_after_create, i, g);
+                    }
+                    for iter in 1..=ITERS_PER_WRITER {
+                        let k = tid * 16 + (iter % 16);
+                        let r = R_BASE + k;
+                        forget(r);
+                        let desc = [iter as u32, k as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+                        let [i, g] = words_for_mode(View::Shader(r, Some(desc)), true);
+                        let seq_after_create = ended_count();
+                        *published[k].lock().unwrap_or_else(|e| e.into_inner()) =
+                            (seq_after_create, i, g);
+                    }
+                }));
+            }
+
+            let mut readers = Vec::new();
+            for tid in 0..4u64 {
+                let published = Arc::clone(&published);
+                let done = Arc::clone(&done);
+                let warm_hits = Arc::clone(&warm_hits);
+                let verified = Arc::clone(&verified);
+                readers.push(s.spawn(move || {
+                    let mut rng = Rng::new(0x7007_1000 + tid);
+                    let mut local_warm = 0u64;
+                    let mut local_verified = 0u64;
+                    let mut checks = 0usize;
+                    while !done.load(Ordering::Relaxed) || checks < 1_000 {
+                        let k = (rng.next() as usize) % RESOURCES;
+                        let (seq_after_create, i, g) =
+                            *published[k].lock().unwrap_or_else(|e| e.into_inner());
+                        if g != 0 {
+                            // Warm thread-local VIEW_CACHE when live.
+                            if view_at_mode(i, g, true).is_some() {
+                                local_warm += 1;
+                            }
+                            let e = ended_count();
+                            if e > seq_after_create
+                                && let Some(ended) = ended_in(seq_after_create, e)
+                                && ended.contains(&i)
+                            {
+                                assert_eq!(
+                                    view_at_mode(i, g, true),
+                                    None,
+                                    "entry {i} gen {g} appeared in ended_in({seq_after_create}, {e}) \
+                                     yet fast view_at still returned Some"
+                                );
+                                local_verified += 1;
+                            }
+                        }
+                        checks += 1;
+                    }
+                    warm_hits.fetch_add(local_warm, Ordering::Relaxed);
+                    verified.fetch_add(local_verified, Ordering::Relaxed);
+                }));
+            }
+
+            for w in writers {
+                w.join().expect("writer thread panicked");
+            }
+            done.store(true, Ordering::Relaxed);
+            for r in readers {
+                r.join().expect("reader thread panicked");
+            }
+        });
+
+        for k in 0..RESOURCES {
+            forget(R_BASE + k);
+        }
+        assert!(
+            warm_hits.load(Ordering::Relaxed) > 0,
+            "readers must warm VIEW_CACHE on live entries during T7"
+        );
+        assert!(
+            verified.load(Ordering::Relaxed) > 0,
+            "readers must verify ended_count ordering at least once"
+        );
+    }
+
+    /// T8: 10,000 random op sequences (`entry`, `forget`, `view_at`, `words_for`)
+    /// comparing the lock-free fast path against the plain locked path.
+    #[test]
+    fn views_fast_equals_locked_model() {
+        let _serial = VIEWS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const RESOURCES: usize = 64;
+        const R_BASE: usize = 0x7008_0000_0000;
+        let mut rng = Rng::new(0x7008_DEAD_BEEF);
+        let mut history: Vec<(u32, u32)> = Vec::with_capacity(1024);
+
+        for step in 0..10_000u64 {
+            match rng.next() % 10 {
+                // Create / lookup via words_for (fast vs locked must match)
+                0..=4 => {
+                    let kind = rng.next() % 5;
+                    let view = match kind {
+                        0 => {
+                            let r = R_BASE + (rng.next() as usize % RESOURCES);
+                            let tag = (rng.next() % 8) as u32;
+                            View::Shader(r, Some([tag, 4, 0, 0, 0, 0, 0, 0, 0, 0]))
+                        }
+                        1 => {
+                            let r = R_BASE + (rng.next() as usize % RESOURCES);
+                            let c = if rng.next().is_multiple_of(3) {
+                                R_BASE + (rng.next() as usize % RESOURCES)
+                            } else {
+                                0
+                            };
+                            View::Unordered(r, c, Some([(rng.next() % 4) as u32; 10]))
+                        }
+                        2 => View::Sampler([(rng.next() % 6) as u32; 13]),
+                        3 => View::Constant(0x1000 + (rng.next() % 32) * 256, 256),
+                        _ => View::ConsoleSampler([(rng.next() % 4) as u32; 27]),
+                    };
+                    let (w_fast, w_locked) = if step.is_multiple_of(2) {
+                        let a = words_for_mode(view.clone(), true);
+                        let b = words_for_mode(view.clone(), false);
+                        (a, b)
+                    } else {
+                        let b = words_for_mode(view.clone(), false);
+                        let a = words_for_mode(view.clone(), true);
+                        (a, b)
+                    };
+                    assert_eq!(w_fast, w_locked, "words_for mismatch at step {step}");
+                    assert_eq!(
+                        view_at_mode(w_fast[0], w_fast[1], true),
+                        view_at_mode(w_locked[0], w_locked[1], false),
+                        "immediate view_at mismatch at step {step}"
+                    );
+                    if history.len() < 1024 {
+                        history.push((w_fast[0], w_fast[1]));
+                    } else {
+                        let pos = (rng.next() as usize) % history.len();
+                        history[pos] = (w_fast[0], w_fast[1]);
+                    }
+                }
+                // Query view_at on live or stale records
+                5..=7 => {
+                    if !history.is_empty() {
+                        let (i, g) = history[(rng.next() as usize) % history.len()];
+                        let fast = view_at_mode(i, g, true);
+                        let locked = view_at_mode(i, g, false);
+                        assert_eq!(
+                            fast, locked,
+                            "view_at({i}, {g:#x}) mismatch at step {step}"
+                        );
+                    }
+                    // Also check generation 0 and out-of-bounds.
+                    assert_eq!(view_at_mode(0, 0, true), view_at_mode(0, 0, false));
+                    assert_eq!(
+                        view_at_mode(9_999_999, 1, true),
+                        view_at_mode(9_999_999, 1, false)
+                    );
+                }
+                // Forget a resource
+                _ => {
+                    let r = R_BASE + (rng.next() as usize % RESOURCES);
+                    forget(r);
+                }
+            }
+        }
+
+        for k in 0..RESOURCES {
+            forget(R_BASE + k);
+        }
+    }
+
+    /// T9: valid ascending lock order succeeds; in debug builds, inversions
+    /// (`VIEWS -> made`, `ENDED -> VIEWS`, `kept -> made`) panic.
+    #[test]
+    fn lock_rank_order_holds() {
+        let sk = slot_keys::SlotKeys::new(8, true);
+        let dummy_pending = Mutex::new(());
+        let dummy_buffers = Mutex::new(());
+        let dummy_changed = Mutex::new(());
+        let dummy_kept = Mutex::new(());
+        let dummy_next = Mutex::new(());
+        let dummy_retired = Mutex::new(());
+
+        // Strict ascending order across every rank must succeed.
+        {
+            let _p = lockrank::lock(&dummy_pending, lockrank::PENDING, "Heap::pending");
+            let _m = sk.lock();
+            let _w = lockrank::lock(&WAITING, lockrank::WAITING, "WAITING");
+            let _v = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
+            let _e = lockrank::lock(&ENDED, lockrank::ENDED, "ENDED");
+            let _b = lockrank::lock(&dummy_buffers, lockrank::BUFFERS, "HostHeap::buffers");
+            let _c = lockrank::lock(&dummy_changed, lockrank::CHANGED, "HostHeap::changed");
+            let _k = lockrank::lock(&dummy_kept, lockrank::KEPT, "HostHeap::kept");
+            let _n = lockrank::lock(&dummy_next, lockrank::NEXT, "HostHeap::next");
+            let _r = lockrank::lock(&dummy_retired, lockrank::RETIRED, "RETIRED");
+        }
+
+        // Hand-over-hand drop (release lower rank before acquiring higher rank).
+        {
+            let p = lockrank::lock(&dummy_pending, lockrank::PENDING, "Heap::pending");
+            let m = sk.lock();
+            drop(p);
+            let _v = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
+            drop(m);
+        }
+
+        // Debug-only inversion checks: ENDED -> VIEWS and kept -> made must panic.
+        #[cfg(debug_assertions)]
+        {
+            let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _e = lockrank::lock(&ENDED, lockrank::ENDED, "ENDED");
+                let _v = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
+            }));
+            assert!(r1.is_err(), "ENDED -> VIEWS inversion must panic in debug");
+
+            let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _k = lockrank::lock(&dummy_kept, lockrank::KEPT, "HostHeap::kept");
+                let _m = sk.lock();
+            }));
+            assert!(r2.is_err(), "kept -> made inversion must panic in debug");
+        }
+    }
+
+    /// T9 (dedicated should_panic): taking `VIEWS` then `made` must panic in
+    /// debug builds.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lock rank inversion")]
+    fn lock_rank_inversion_views_then_made_panics() {
+        let sk = slot_keys::SlotKeys::new(8, true);
+        let _v = lockrank::lock(&VIEWS, lockrank::VIEWS, "VIEWS");
+        let _m = sk.lock();
     }
 }

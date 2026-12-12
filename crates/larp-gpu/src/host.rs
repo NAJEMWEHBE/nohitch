@@ -1366,7 +1366,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
     let mut drop_now = None;
     {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::descriptor::lockrank::lock(
+            &RETIRED,
+            crate::descriptor::lockrank::RETIRED,
+            "RETIRED",
+        );
         if stamp <= lifetime_finished() {
             drop_now = Some(object);
         } else {
@@ -1384,7 +1388,11 @@ fn bury_finished() {
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = crate::descriptor::lockrank::lock(
+            &RETIRED,
+            crate::descriptor::lockrank::RETIRED,
+            "RETIRED",
+        );
         if retired.is_empty() {
             return;
         }
@@ -6092,7 +6100,7 @@ pub(crate) fn settle_now(why: usize) {
     }
     // Drain any queued async submissions before locking `host.submitted` so
     // `larp-submit` finishes its pending ops without deadlocking on `submitted`.
-    crate::queue::drain_submit_worker();
+    crate::queue::drain_submit_worker_for(crate::queue::Drainer::Settle);
     settle_in_air(why);
 }
 
@@ -6101,7 +6109,7 @@ pub(crate) fn settle_now(why: usize) {
 /// `release_held`) before invoking the synchronous submit body so callers
 /// (`rt.rs`, `passrec.rs`, `capture.rs`) stay ordered behind `larp-submit`.
 pub(crate) fn execute_sync_with<R>(runs: &[&HostList], submit: impl FnOnce(&[&HostList]) -> R) -> R {
-    crate::queue::drain_submit_worker();
+    crate::queue::drain_submit_worker_for(crate::queue::Drainer::Sync);
     submit(runs)
 }
 
@@ -6149,6 +6157,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
+    crate::submitphase::mark_background_submitter();
     background_frame_thread();
     loop {
         {
@@ -6357,10 +6366,11 @@ fn relay_hand_back(back: &[Declared]) {
 }
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
-/// per frame since the last one.
-fn late_line(frames: f64) {
+/// per frame since the last one. Returns the raw `RELEASE_WAITED` microseconds
+/// swapped for this interval so callers do not double-swap the counter.
+fn late_line(frames: f64) -> Option<[u64; 5]> {
     if !late() {
-        return;
+        return None;
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::debug!(
@@ -6386,10 +6396,11 @@ fn late_line(frames: f64) {
         s[13],
         s[14],
     );
+    let raw_release = crate::queue::release_waited();
     {
         let most = LAND_STATS[0].swap(0, Ordering::Relaxed);
         let longest = LAND_STATS[1].swap(0, Ordering::Relaxed) as f64 / 1000.0;
-        let r = crate::queue::release_waited().map(|us| us as f64 / 1000.0 / frames);
+        let r = raw_release.map(|us| us as f64 / 1000.0 / frames);
         tracing::debug!(
             "landed lists: at most {most} waiting at once for their reset, {longest:.2} ms the longest from a landing to its reset; \
              waiting to look at what queues hold, per frame: the title's queue calls {:.2} ms, its presents {:.2}, \
@@ -6629,6 +6640,7 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    Some(raw_release)
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
@@ -9924,7 +9936,8 @@ impl Host {
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted =
+            crate::submitphase::lock_phase(&self.submitted, crate::submitphase::SubPhase::LockWait);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -10033,7 +10046,9 @@ impl Host {
         let copy_queue_forced = heap_copy_queue_forced();
         let compute_ever_used = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0;
         let object_route = route_object_send(copy_queue_forced, queue, late, compute_ever_used);
+        crate::submitzones::to(crate::submitzones::Place::ObjectSend);
         let pending_objects = self.object_send(this_submission, object_route, queue);
+        crate::submitzones::to(crate::submitzones::Place::Begin);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -10213,6 +10228,7 @@ impl Host {
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
+        crate::submitphase::enter_phase(crate::submitphase::SubPhase::CardSettle);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -10230,6 +10246,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission);
+        crate::submitphase::enter_phase(crate::submitphase::SubPhase::BufObjScan);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -10271,6 +10288,7 @@ impl Host {
         }
         // The fed heap's copies (`crate::heapfeed`), whichever threads
         // queued them: coalesced and packed into minimal contiguous copies.
+        crate::submitzones::to(crate::submitzones::Place::HeapFeed);
         if crate::heapfeed::queued() {
             let inline = (copy_route != BufferCopyRoute::CopyQueue).then_some(&mut inline_copies);
             crate::heapfeed::send(self, this_submission, inline);
@@ -10278,7 +10296,9 @@ impl Host {
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
+        crate::submitphase::enter_phase(crate::submitphase::SubPhase::Sparse);
         crate::sparse::send(self);
+        crate::submitphase::enter_phase(crate::submitphase::SubPhase::SendPlan);
         let has_card_copies = CARD_COPIES.with(|c| !c.borrow().is_empty());
         let send_plan = plan_submit_sends(SubmitSendPlanInput {
             copy_route,
@@ -10359,6 +10379,7 @@ impl Host {
             }
         }
         let prepared = std::time::Instant::now();
+        crate::submitphase::enter_phase(crate::submitphase::SubPhase::Touches);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -14177,6 +14198,8 @@ fn heavy_work(frames: f64, drain: [u64; 3], stood: [u64; 4]) -> String {
 struct Meter {
     since: std::time::Instant,
     frames: u32,
+    submit_phase_frames: u64,
+    release_waited_5s: [u64; 5],
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -14196,11 +14219,18 @@ struct Meter {
 
 impl Meter {
     fn new() -> Self {
+        if crate::frametime::enabled() {
+            // Discard pre-swap-chain loading submissions so the first 5 s window
+            // divides only post-swap-chain submission time by post-swap-chain frames.
+            let _ = crate::submitphase::swap_snapshot();
+        }
         let now = std::time::Instant::now();
         Meter {
             live: crate::livetelemetry::Producer::take(),
             since: now,
             frames: 0,
+            submit_phase_frames: 0,
+            release_waited_5s: [0; 5],
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
@@ -14264,6 +14294,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.submit_phase_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -14359,7 +14390,13 @@ impl Meter {
                 r[7],
             );
         }
-        late_line(frames);
+        let release_waited_1s = late_line(frames);
+        if crate::frametime::enabled() {
+            let rw = release_waited_1s.unwrap_or_else(crate::queue::release_waited);
+            for (acc, v) in self.release_waited_5s.iter_mut().zip(rw) {
+                *acc = acc.saturating_add(v);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -14433,6 +14470,15 @@ impl Meter {
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        // Unwatched whole copies and heap-pass asks over the same `frames` window
+        // when `LARP_FRAME_TIMELINE=1`.
+        let heap_timeline = if crate::frametime::enabled() {
+            let unwatched_whole = crate::shadow::UNWATCHED_WHOLE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            let heap_unwatched_asked = crate::draw::HEAP_UNWATCHED_ASKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+            Some((unwatched_whole, heap_unwatched_asked))
+        } else {
+            None
+        };
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -14555,6 +14601,35 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::frametime::report_5s();
+            let phase_frames = std::mem::take(&mut self.submit_phase_frames) as f64;
+            if crate::frametime::enabled() {
+                let snap = crate::submitphase::swap_snapshot();
+                let release_us = std::mem::take(&mut self.release_waited_5s);
+                tracing::info!(
+                    "{}",
+                    format_submit_phase_line(phase_frames, &snap, release_us)
+                );
+            }
+            if let Some((unwatched_whole, heap_unwatched_asked)) = heap_timeline {
+                tracing::info!(
+                    "{}",
+                    format_heap_timeline_line(
+                        frames,
+                        picked,
+                        picked_ms,
+                        picked_views,
+                        picked_copies,
+                        unwatched_whole,
+                        heap_unwatched_asked,
+                    )
+                );
+            }
+            if crate::frametime::enabled()
+                && crate::descriptor::lockfree_views()
+                && let Some(line) = crate::descriptor::lockfree_stats_line(frames)
+            {
+                tracing::info!("{line}");
+            }
             crate::cardzones::report();
             crate::sampler::log_comparison_samplers_if_changed();
             crate::shadow_diag::log_summary_if_changed();
@@ -15960,6 +16035,100 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+}
+
+/// Formats the `LARP_FRAME_TIMELINE=1` info line summarizing the heap-buffer
+/// pass and submit-time unwatched whole copies. Safe against `frames <= 0.0`
+/// (produces zeros rather than NaN/Inf).
+fn format_heap_timeline_line(
+    frames: f64,
+    picked: f64,
+    picked_ms: f64,
+    picked_views: f64,
+    picked_copies: f64,
+    unwatched_whole: [u64; 5],
+    heap_unwatched_asked: [u64; 3],
+) -> String {
+    let denom = if frames > 0.0 && frames.is_finite() { frames } else { 0.0 };
+    let per_frame = |v: u64| if denom > 0.0 { v as f64 / denom } else { 0.0 };
+    let safe = |v: f64| if denom > 0.0 && v.is_finite() { v } else { 0.0 };
+    let u = unwatched_whole.map(per_frame);
+    let a = heap_unwatched_asked.map(per_frame);
+    let picked = safe(picked);
+    let picked_ms = safe(picked_ms);
+    let picked_views = safe(picked_views);
+    let picked_copies = safe(picked_copies);
+    format!(
+        "frame timeline: heap pass {picked:.2} passes/frame, walk {picked_ms:.2} ms/frame, {picked_views:.0} views, \
+         {picked_copies:.0} copies; unwatched whole copies at submit {:.2} ms/frame {:.1} MB/frame ({:.0} copies), \
+         heap-pass share {:.2} ms/frame {:.1} MB/frame (asked {:.1} MB over {:.0} copies, {:.0} skipped by the 1/frame gate)",
+        u[1] / 1e6,
+        u[0] / 1_048_576.0,
+        u[2],
+        u[4] / 1e6,
+        u[3] / 1_048_576.0,
+        a[0] / 1_048_576.0,
+        a[1],
+        a[2],
+    )
+}
+
+/// Formats the `LARP_FRAME_TIMELINE=1` info line summarizing `Host::submit`
+/// sub-phases, lock/backpressure waits, and async-worker drain waits. Safe
+/// against `frames <= 0.0` or non-finite inputs (produces zeros rather than
+/// NaN/Inf).
+fn format_submit_phase_line(
+    frames: f64,
+    snap: &crate::submitphase::Snapshot,
+    release_waited_us: [u64; 5],
+) -> String {
+    use crate::submitphase::{Drainer, SubPhase};
+    let denom = if frames > 0.0 && frames.is_finite() { frames } else { 0.0 };
+    let ns_ms = |ns: u64| if denom > 0.0 { ns as f64 / 1e6 / denom } else { 0.0 };
+    let us_ms = |us: u64| if denom > 0.0 { us as f64 / 1e3 / denom } else { 0.0 };
+    let fmt_class = |cls: usize| {
+        let p = &snap.phases_ns[cls];
+        format!(
+            "lock_wait={:.2} write_watch={:.2} shadow_refresh={:.2} snapshots={:.2} heapfeed={:.2} \
+             pieces={:.2} textures={:.2} small={:.2} send_plan={:.2} cmd_execute={:.2} other={:.2}",
+            ns_ms(p[SubPhase::LockWait as usize]),
+            ns_ms(p[SubPhase::WriteWatch as usize]),
+            ns_ms(p[SubPhase::ShadowRefresh as usize]),
+            ns_ms(p[SubPhase::Snapshots as usize]),
+            ns_ms(p[SubPhase::HeapFeed as usize]),
+            ns_ms(p[SubPhase::PiecesSend as usize]),
+            ns_ms(p[SubPhase::TextureSend as usize]),
+            ns_ms(p[SubPhase::SmallSend as usize]),
+            ns_ms(p[SubPhase::SendPlan as usize]),
+            ns_ms(p[SubPhase::CmdExecute as usize]),
+            ns_ms(snap.other_ns(cls)),
+        )
+    };
+    let r = release_waited_us.map(us_ms);
+    let d = snap.drain_wait_ns.map(ns_ms);
+    format!(
+        "submit phases (ms/frame): title[{}] worker[{}] | \
+         waits: releasing=[q={:.2} p={:.2} f={:.2} h={:.2} w={:.2}] held={:.2} backpressure={:.2} | \
+         drain=[present={:.2} res={:.2} heap={:.2} descheap={:.2} fence={:.2} queue={:.2} settle={:.2} sync={:.2} other={:.2}]",
+        fmt_class(0),
+        fmt_class(1),
+        r[0],
+        r[1],
+        r[2],
+        r[3],
+        r[4],
+        ns_ms(snap.held_wait_ns),
+        ns_ms(snap.backpressure_ns),
+        d[Drainer::Present as usize],
+        d[Drainer::ResourceRelease as usize],
+        d[Drainer::HeapRelease as usize],
+        d[Drainer::DescHeapRelease as usize],
+        d[Drainer::FenceRelease as usize],
+        d[Drainer::QueueRelease as usize],
+        d[Drainer::Settle as usize],
+        d[Drainer::Sync as usize],
+        d[Drainer::Other as usize],
+    )
 }
 
 #[cfg(test)]
@@ -17426,5 +17595,136 @@ mod per_draw_tests {
         );
         // SAFETY: open command list created for this test.
         assert!(unsafe { list.list.Close() }.is_ok());
+    }
+
+    #[test]
+    fn format_heap_timeline_line_exact_fields_and_zero_frames_safe() {
+        let mib = 1_048_576u64;
+        // 10 frames:
+        // unwatched_whole: 50 MiB total (5.0 MB/f), 25 ms total (2.50 ms/f), 30 copies (3/f),
+        //                  heap-pass share 30 MiB (3.0 MB/f), 15 ms (1.50 ms/f)
+        // heap_unwatched_asked: 40 MiB asked (4.0 MB/f), 20 copies (2/f), 10 skipped (1/f)
+        let line = format_heap_timeline_line(
+            10.0,
+            1.0,
+            0.75,
+            120.0,
+            14.0,
+            [50 * mib, 25_000_000, 30, 30 * mib, 15_000_000],
+            [40 * mib, 20, 10],
+        );
+        assert_eq!(
+            line,
+            "frame timeline: heap pass 1.00 passes/frame, walk 0.75 ms/frame, 120 views, \
+             14 copies; unwatched whole copies at submit 2.50 ms/frame 5.0 MB/frame (3 copies), \
+             heap-pass share 1.50 ms/frame 3.0 MB/frame (asked 4.0 MB over 2 copies, 1 skipped by the 1/frame gate)"
+        );
+
+        // Zero, negative, and NaN frames must never produce NaN or Inf.
+        for bad_frames in [0.0, -5.0, f64::NAN] {
+            let zero_line = format_heap_timeline_line(
+                bad_frames,
+                f64::NAN,
+                f64::INFINITY,
+                10.0,
+                5.0,
+                [10 * mib, 5_000_000, 4, 2 * mib, 1_000_000],
+                [8 * mib, 3, 1],
+            );
+            assert!(!zero_line.contains("NaN"), "unexpected NaN in {zero_line}");
+            assert!(!zero_line.contains("inf"), "unexpected inf in {zero_line}");
+            assert_eq!(
+                zero_line,
+                "frame timeline: heap pass 0.00 passes/frame, walk 0.00 ms/frame, 0 views, \
+                 0 copies; unwatched whole copies at submit 0.00 ms/frame 0.0 MB/frame (0 copies), \
+                 heap-pass share 0.00 ms/frame 0.0 MB/frame (asked 0.0 MB over 0 copies, 0 skipped by the 1/frame gate)"
+            );
+        }
+    }
+
+    #[test]
+    fn format_submit_phase_line_exact_fields_and_zero_frames_safe() {
+        use crate::submitphase::{Drainer, Snapshot, SubPhase};
+
+        let mut snap = Snapshot::default();
+        // 10 frames: 1_000_000 ns = 0.10 ms/frame.
+        let ms_per_frame = |ms: u64| ms * 10 * 1_000_000;
+        let hundredths_per_frame = |hundredths: u64| hundredths * 10 * 10_000;
+
+        // Title thread (class 0)
+        snap.phases_ns[0][SubPhase::LockWait as usize] = hundredths_per_frame(11);
+        snap.phases_ns[0][SubPhase::WriteWatch as usize] = hundredths_per_frame(22);
+        snap.phases_ns[0][SubPhase::ShadowRefresh as usize] = hundredths_per_frame(33);
+        snap.phases_ns[0][SubPhase::Snapshots as usize] = hundredths_per_frame(44);
+        snap.phases_ns[0][SubPhase::HeapFeed as usize] = hundredths_per_frame(55);
+        snap.phases_ns[0][SubPhase::PiecesSend as usize] = hundredths_per_frame(66);
+        snap.phases_ns[0][SubPhase::TextureSend as usize] = hundredths_per_frame(77);
+        snap.phases_ns[0][SubPhase::SmallSend as usize] = hundredths_per_frame(88);
+        snap.phases_ns[0][SubPhase::SendPlan as usize] = hundredths_per_frame(99);
+        snap.phases_ns[0][SubPhase::CmdExecute as usize] = ms_per_frame(1) + hundredths_per_frame(10);
+        // "other" on title = Plan + Blocked + Preludes = 0.05 + 0.07 + 0.08 = 0.20 ms/frame
+        snap.phases_ns[0][SubPhase::Plan as usize] = hundredths_per_frame(5);
+        snap.phases_ns[0][SubPhase::Blocked as usize] = hundredths_per_frame(7);
+        snap.phases_ns[0][SubPhase::Preludes as usize] = hundredths_per_frame(8);
+
+        // Worker thread (class 1)
+        snap.phases_ns[1][SubPhase::LockWait as usize] = hundredths_per_frame(1);
+        snap.phases_ns[1][SubPhase::WriteWatch as usize] = hundredths_per_frame(2);
+        snap.phases_ns[1][SubPhase::ShadowRefresh as usize] = hundredths_per_frame(3);
+        snap.phases_ns[1][SubPhase::Snapshots as usize] = hundredths_per_frame(4);
+        snap.phases_ns[1][SubPhase::HeapFeed as usize] = hundredths_per_frame(5);
+        snap.phases_ns[1][SubPhase::PiecesSend as usize] = hundredths_per_frame(6);
+        snap.phases_ns[1][SubPhase::TextureSend as usize] = hundredths_per_frame(7);
+        snap.phases_ns[1][SubPhase::SmallSend as usize] = hundredths_per_frame(8);
+        snap.phases_ns[1][SubPhase::SendPlan as usize] = hundredths_per_frame(9);
+        snap.phases_ns[1][SubPhase::CmdExecute as usize] = hundredths_per_frame(10);
+        // "other" on worker = ObjectSend + Sparse + Join + MostWait = 0.03 + 0.04 + 0.05 + 0.06 = 0.18
+        snap.phases_ns[1][SubPhase::ObjectSend as usize] = hundredths_per_frame(3);
+        snap.phases_ns[1][SubPhase::Sparse as usize] = hundredths_per_frame(4);
+        snap.phases_ns[1][SubPhase::Join as usize] = hundredths_per_frame(5);
+        snap.phases_ns[1][SubPhase::MostWait as usize] = hundredths_per_frame(6);
+
+        snap.held_wait_ns = hundredths_per_frame(31);
+        snap.backpressure_ns = hundredths_per_frame(42);
+        snap.drain_wait_ns[Drainer::Present as usize] = hundredths_per_frame(12);
+        snap.drain_wait_ns[Drainer::ResourceRelease as usize] = hundredths_per_frame(23);
+        snap.drain_wait_ns[Drainer::HeapRelease as usize] = hundredths_per_frame(34);
+        snap.drain_wait_ns[Drainer::DescHeapRelease as usize] = hundredths_per_frame(45);
+        snap.drain_wait_ns[Drainer::FenceRelease as usize] = hundredths_per_frame(56);
+        snap.drain_wait_ns[Drainer::QueueRelease as usize] = hundredths_per_frame(67);
+        snap.drain_wait_ns[Drainer::Settle as usize] = hundredths_per_frame(78);
+        snap.drain_wait_ns[Drainer::Sync as usize] = hundredths_per_frame(89);
+        snap.drain_wait_ns[Drainer::Other as usize] = hundredths_per_frame(90);
+
+        // release_waited_us is in microseconds (10 frames => 10_000 us = 1.00 ms/frame).
+        let release_us = [1_500, 2_500, 3_500, 4_500, 5_500];
+
+        let line = format_submit_phase_line(10.0, &snap, release_us);
+        assert_eq!(
+            line,
+            "submit phases (ms/frame): \
+             title[lock_wait=0.11 write_watch=0.22 shadow_refresh=0.33 snapshots=0.44 heapfeed=0.55 \
+             pieces=0.66 textures=0.77 small=0.88 send_plan=0.99 cmd_execute=1.10 other=0.20] \
+             worker[lock_wait=0.01 write_watch=0.02 shadow_refresh=0.03 snapshots=0.04 heapfeed=0.05 \
+             pieces=0.06 textures=0.07 small=0.08 send_plan=0.09 cmd_execute=0.10 other=0.18] | \
+             waits: releasing=[q=0.15 p=0.25 f=0.35 h=0.45 w=0.55] held=0.31 backpressure=0.42 | \
+             drain=[present=0.12 res=0.23 heap=0.34 descheap=0.45 fence=0.56 queue=0.67 settle=0.78 sync=0.89 other=0.90]"
+        );
+
+        for bad_frames in [0.0, -1.0, f64::NAN] {
+            let zero_line = format_submit_phase_line(bad_frames, &snap, release_us);
+            assert!(!zero_line.contains("NaN"), "unexpected NaN in {zero_line}");
+            assert!(!zero_line.contains("inf"), "unexpected inf in {zero_line}");
+            assert_eq!(
+                zero_line,
+                "submit phases (ms/frame): \
+                 title[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=0.00 \
+                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00] \
+                 worker[lock_wait=0.00 write_watch=0.00 shadow_refresh=0.00 snapshots=0.00 heapfeed=0.00 \
+                 pieces=0.00 textures=0.00 small=0.00 send_plan=0.00 cmd_execute=0.00 other=0.00] | \
+                 waits: releasing=[q=0.00 p=0.00 f=0.00 h=0.00 w=0.00] held=0.00 backpressure=0.00 | \
+                 drain=[present=0.00 res=0.00 heap=0.00 descheap=0.00 fence=0.00 queue=0.00 settle=0.00 sync=0.00 other=0.00]"
+            );
+        }
     }
 }

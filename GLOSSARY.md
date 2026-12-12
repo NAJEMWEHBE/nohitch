@@ -45,7 +45,7 @@ An append-only shard file paired with an in-memory index that stores compiled **
 _Avoid_: Blob folder, PSO dump, pipeline archive
 
 **Shader Replacement**:
-A hand-authored or repaired HLSL program compiled to DXIL that substitutes for a specific **Shader Translation** by hash without altering its **Binding Interface** (except declared **Ray Structure Views**).
+A hand-authored or repaired HLSL program compiled to DXIL that substitutes for a specific **Shader Translation** by hash without altering its **Binding Interface** (except declared **Ray Structure Views**). None ships today: every program runs as its **Shader Translation**.
 _Avoid_: Shader mod, override, patch shader
 
 **Binding Interface**:
@@ -97,6 +97,22 @@ _Avoid_: AA mode, scaler, AI frames
 **Stall Diagnostic**:
 A structured crash or hang capture triggered when rendering, shader compilation, or presentation stalls past threshold, capturing subsystem state, stack context, and display-surface health.
 _Avoid_: Crash log, hang dump, watchdog text
+
+**Frame Budget**:
+The wall-clock time available per rendered frame to hold the target **Base Rate** (16.67 ms at a **Base Rate** of 60), split across CPU work, GPU execution, and **Frame Pacing** waits.
+_Avoid_: Frametime limit, ms target, frame time ceiling
+
+**CPU Flamegraph**:
+A symbolicated stack-sampled breakdown of where host CPU time goes during gameplay (captured via Windows ETW / `wpr` + `xperf` against the release `.pdb`), used to rank hot functions before writing code.
+_Avoid_: CPU trace, perf dump, call tree
+
+**Frame Timeline**:
+The **Runtime**'s 5-second per-stage timing report (`LARP_FRAME_TIMELINE=1`) that splits each frame across recording, translation, descriptors, barriers, submission, pacing, waits, heap-pass unwatched copies, and unattributed CPU time.
+_Avoid_: Perf log, frame stats, timing dump
+
+**Single-Variable A/B**:
+A controlled comparison of two gameplay runs on the same **Test Route** where every runtime toggle is reset to baseline and exactly one switch or code change differs, judged against a ±3% noise band.
+_Avoid_: Quick benchmark, multi-flag test, eyeballing FPS
 
 ### Control Deck & Workflow
 
