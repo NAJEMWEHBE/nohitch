@@ -2547,6 +2547,16 @@ impl ValueWait {
             _ => true,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_ge(address: u64, reference: u64) -> Self {
+        Self {
+            address,
+            comparison: 7,
+            reference,
+            wide: true,
+        }
+    }
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {

@@ -1513,3 +1513,28 @@ pub(crate) fn report(frames: f64) {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_push_resting_unit() -> usize {
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    let stamp = crate::host::submissions().0;
+    s.resting.push_back((stamp, Rest::Units(u32::MAX, 0, 1, None)));
+    s.resting.len()
+}
+
+#[cfg(test)]
+pub(crate) fn test_settle_resting_len() -> usize {
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.settle();
+    s.resting.len()
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_resting() {
+    let mut g = state();
+    if let Some(s) = g.as_mut() {
+        s.resting.clear();
+    }
+}
