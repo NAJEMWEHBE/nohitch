@@ -159,6 +159,9 @@ test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the 
       { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
     );
     assert.equal(inspected.status, 0, inspected.stderr);
+    // A PowerShell error that does not stop the script still exits 0, so an
+    // empty report must show what PowerShell said instead of a bare JSON error.
+    assert.ok(inspected.stdout.trim(), `ZIP inspection printed nothing.\nstderr:\n${inspected.stderr}`);
     const parsed = JSON.parse(inspected.stdout.trim());
     assert.ok(
       parsed.entries.includes('NoHitch-0.2.0-win64/third-party/D3D12MemoryAllocator/LICENSE.txt'),
