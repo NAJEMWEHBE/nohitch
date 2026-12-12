@@ -124,6 +124,8 @@ pub use lower::{
     CmpMip0Shortcuts, cmp_mip0_shortcut_counts, host_uses_wave32, set_host_max_wave,
     take_cmp_mip0_shortcut_summary_once,
 };
+#[cfg(test)]
+pub(crate) use lower::HostWaveGuard;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
@@ -1166,26 +1168,6 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 mod signature_tests {
     use super::*;
 
-    static HOST_WAVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct HostWaveGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl HostWaveGuard {
-        fn set(lanes: u32) -> Self {
-            let lock = HOST_WAVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            set_host_max_wave(lanes);
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for HostWaveGuard {
-        fn drop(&mut self) {
-            set_host_max_wave(0);
-        }
-    }
-
     fn empty_dxbc() -> Vec<u8> {
         let mut raw = Vec::with_capacity(0x20);
         raw.extend_from_slice(b"DXBC");
@@ -1434,16 +1416,14 @@ mod signature_tests {
         let io = io::raise(&p, &native).expect("io");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
 
-        let unset = {
-            let _sw = by_hash::TiledShadowSwitchGuard::set(None);
-            emit(&c, &native, &p, &st, &io, &res).expect("emit with switch unset")
-        };
-        let off = {
-            let _sw = by_hash::TiledShadowSwitchGuard::set(Some("0"));
-            emit(&c, &native, &p, &st, &io, &res).expect("emit with switch=0")
-        };
+        let on = by_hash::with_tiled_shadow_lane_pairs(true, || {
+            emit(&c, &native, &p, &st, &io, &res).expect("emit with switch on")
+        });
+        let off = by_hash::with_tiled_shadow_lane_pairs(false, || {
+            emit(&c, &native, &p, &st, &io, &res).expect("emit with switch off")
+        });
         assert_eq!(
-            unset.dxil, off.dxil,
+            on.dxil, off.dxil,
             "shaders outside the twelve tiled shadow variants must emit identical DXIL bytes"
         );
     }

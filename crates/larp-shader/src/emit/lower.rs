@@ -2086,6 +2086,40 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+static HOST_WAVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct HostWaveReset(u32);
+
+#[cfg(test)]
+impl Drop for HostWaveReset {
+    fn drop(&mut self) {
+        HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Serializes tests that mutate [`HOST_MAX_WAVE`] and restores the previous value before
+/// releasing the lock on drop.
+#[cfg(test)]
+pub(crate) struct HostWaveGuard {
+    // Field drop order is declaration order: restore `HOST_MAX_WAVE` before unlocking.
+    _reset: HostWaveReset,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl HostWaveGuard {
+    pub(crate) fn set(lanes: u32) -> Self {
+        let lock = HOST_WAVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            _reset: HostWaveReset(prev),
+            _lock: lock,
+        }
+    }
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -15294,5 +15328,24 @@ mod tests {
         // A documented limit: each constant's bit 15 is not read.
         let chosen = Source::Phi { block: 0, args: vec![immediate(true), immediate(true)] };
         assert_eq!(texel_coordinates(TWO_D, SAMPLE_LEVEL, false, &chosen), Ok(false));
+    }
+}
+
+#[cfg(test)]
+mod host_wave_guard_tests {
+    use super::*;
+
+    #[test]
+    fn host_wave_guard_restores_previous_value() {
+        let _outer = HostWaveGuard::set(64);
+        assert_eq!(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed), 64);
+        assert!(!host_uses_wave32());
+        {
+            let _inner = HostWaveReset(HOST_MAX_WAVE.swap(32, std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed), 32);
+            assert!(host_uses_wave32());
+        }
+        assert_eq!(HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed), 64);
+        assert!(!host_uses_wave32());
     }
 }

@@ -264,17 +264,14 @@ const TILED_SHADOW_LANE_PAIRS: &[u64] = &[
 /// [`Rule::LanePairs`]: on by default, turned off by `LARP_TILED_SHADOW_LANE_PAIRS=0`.
 /// Listed in [`crate::SWITCHES`] so the shader cache keys on it.
 fn tiled_shadow_lane_pairs() -> bool {
-    #[cfg(not(test))]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            parse_tiled_shadow_lane_pairs(std::env::var_os("LARP_TILED_SHADOW_LANE_PAIRS").as_deref())
-        })
-    }
     #[cfg(test)]
-    {
-        parse_tiled_shadow_lane_pairs(std::env::var_os("LARP_TILED_SHADOW_LANE_PAIRS").as_deref())
+    if let Some(on) = TILED_SHADOW_LANE_PAIRS_OVERRIDE.get() {
+        return on;
     }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_tiled_shadow_lane_pairs(std::env::var_os("LARP_TILED_SHADOW_LANE_PAIRS").as_deref())
+    })
 }
 
 fn parse_tiled_shadow_lane_pairs(value: Option<&std::ffi::OsStr>) -> bool {
@@ -616,54 +613,28 @@ impl Feed {
 }
 
 #[cfg(test)]
-pub(super) struct TiledShadowSwitchGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    prev: Option<std::ffi::OsString>,
+thread_local! {
+    static TILED_SHADOW_LANE_PAIRS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
+/// Runs `f` with [`tiled_shadow_lane_pairs`] overridden on this thread, restoring the previous
+/// override on return or unwind.
 #[cfg(test)]
-impl TiledShadowSwitchGuard {
-    pub(super) fn set(value: Option<&str>) -> Self {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var_os("LARP_TILED_SHADOW_LANE_PAIRS");
-        match value {
-            // SAFETY: serialized by `LOCK`; no other test mutates this env var concurrently.
-            Some(v) => unsafe { std::env::set_var("LARP_TILED_SHADOW_LANE_PAIRS", v) },
-            None => unsafe { std::env::remove_var("LARP_TILED_SHADOW_LANE_PAIRS") },
-        }
-        Self { _lock: lock, prev }
-    }
-}
-
-#[cfg(test)]
-impl Drop for TiledShadowSwitchGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(v) => unsafe { std::env::set_var("LARP_TILED_SHADOW_LANE_PAIRS", v) },
-            None => unsafe { std::env::remove_var("LARP_TILED_SHADOW_LANE_PAIRS") },
+pub(super) fn with_tiled_shadow_lane_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TILED_SHADOW_LANE_PAIRS_OVERRIDE.set(self.0);
         }
     }
+    let _reset = Reset(TILED_SHADOW_LANE_PAIRS_OVERRIDE.replace(Some(on)));
+    f()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const TWELVE_TILED_SHADOW_VARIANTS: [u64; 12] = [
-        0xd7db57731ada919b,
-        0xab5455fc6abb804f,
-        0x191ecaed66eea3b1,
-        0x31d703207b51549a,
-        0x56f3bf2d9388e5a7,
-        0x804b342cb4b9d1e9,
-        0xabd7a22106898c66,
-        0x1d44a723bdebbf27,
-        0xb4b0427232707598,
-        0x240cb516c1af0bc3,
-        0x466ec41d3f9d24c0,
-        0x65de113e23fa4fdd,
-    ];
 
     const SIX_TILED_SHADOW_SIBLINGS: [u64; 6] = [
         0xf133e35efed2a48a,
@@ -686,17 +657,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_tiled_shadow_lane_pairs_values() {
+        use std::ffi::OsStr;
+
+        assert!(parse_tiled_shadow_lane_pairs(None));
+        assert!(parse_tiled_shadow_lane_pairs(Some(OsStr::new(""))));
+        assert!(!parse_tiled_shadow_lane_pairs(Some(OsStr::new("0"))));
+        assert!(parse_tiled_shadow_lane_pairs(Some(OsStr::new("1"))));
+    }
+
+    #[test]
     fn tiled_shadow_render_variants_use_lane_pairs_unless_disabled_by_switch() {
+        assert_eq!(TILED_SHADOW_LANE_PAIRS.len(), 12);
+
         let raw = empty_dxbc();
         let c = Container::parse(&raw).expect("empty DXBC container");
 
-        {
-            let _guard = TiledShadowSwitchGuard::set(None);
-            for h in TWELVE_TILED_SHADOW_VARIANTS {
+        with_tiled_shadow_lane_pairs(true, || {
+            for &h in TILED_SHADOW_LANE_PAIRS {
                 assert_eq!(
                     rule_of(h),
                     Some(Rule::LanePairs),
-                    "tiled shadow variant {h:#018x} should get Rule::LanePairs when switch is unset"
+                    "tiled shadow variant {h:#018x} should get Rule::LanePairs when switch is on"
                 );
                 assert!(
                     stripped_gone_of(h),
@@ -708,42 +690,30 @@ mod tests {
             }
             assert_eq!(rule(&c), None);
             assert_eq!(rules_for(&raw), NO_RULES);
-        }
+        });
 
-        {
-            let _guard = TiledShadowSwitchGuard::set(Some("1"));
-            for h in TWELVE_TILED_SHADOW_VARIANTS {
-                assert_eq!(
-                    rule_of(h),
-                    Some(Rule::LanePairs),
-                    "tiled shadow variant {h:#018x} should get Rule::LanePairs when switch=1"
-                );
-            }
-        }
-
-        {
-            let _guard = TiledShadowSwitchGuard::set(Some("0"));
-            for h in TWELVE_TILED_SHADOW_VARIANTS {
+        with_tiled_shadow_lane_pairs(false, || {
+            for &h in TILED_SHADOW_LANE_PAIRS {
                 assert_eq!(
                     rule_of(h),
                     None,
-                    "tiled shadow variant {h:#018x} should revert to old rule (None) when LARP_TILED_SHADOW_LANE_PAIRS=0"
+                    "tiled shadow variant {h:#018x} should revert to old rule (None) when switch is off"
                 );
                 assert!(
                     stripped_gone_of(h),
-                    "tiled shadow variant {h:#018x} must still keep STRIPPED_GONE when LARP_TILED_SHADOW_LANE_PAIRS=0"
+                    "tiled shadow variant {h:#018x} must still keep STRIPPED_GONE when switch is off"
                 );
             }
             for h in SIX_TILED_SHADOW_SIBLINGS {
                 assert_eq!(
                     rule_of(h),
                     Some(Rule::LanePairs),
-                    "existing tiled shadow sibling {h:#018x} must stay LanePairs when switch=0"
+                    "existing tiled shadow sibling {h:#018x} must stay LanePairs when switch is off"
                 );
             }
             assert_eq!(rule(&c), None);
             assert_eq!(rules_for(&raw), NO_RULES);
-        }
+        });
     }
 
     #[test]
