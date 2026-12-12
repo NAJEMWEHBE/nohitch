@@ -89,6 +89,8 @@ pub(crate) struct Lowered {
     pub(super) emitted_sites: Vec<super::uniform::SiteKey>,
     #[cfg(test)]
     pub(super) mask_dword_reads: Vec<Value>,
+    #[cfg(test)]
+    pub(super) mask_learning_retries: usize,
 }
 
 #[cfg(test)]
@@ -211,6 +213,9 @@ enum Stop {
     /// and those of the first where each console wave can answer for itself
     /// ([`Lower::gone`]).
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// `Lower::mask_dword` read tracked mask low dword(s) absent from the exchange plan's
+    /// collected set: add them to the learned seeds, re-run `resolve_exchange_plan`, and retry.
+    LearnMasks(Vec<Value>),
     Fail(ShaderError),
 }
 
@@ -218,13 +223,28 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut learned = HashSet::new();
+    let mut learn_iters = 0usize;
+    LEARNED_MASKS.with_borrow_mut(HashSet::clear);
+    let save_learned = |learned: HashSet<Value>| {
+        LEARNED_MASKS.with_borrow_mut(|m| *m = learned);
+    };
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &bad, &ask, &together, &wavewise).and_then(Lower::run) {
-            Ok(l) => return Ok(l),
+        match Lower::new(parts, &bad, &ask, &together, &wavewise, &learned).and_then(Lower::run) {
+            #[cfg_attr(not(test), allow(unused_mut))]
+            Ok(mut l) => {
+                save_learned(learned);
+                #[cfg(test)]
+                {
+                    l.mask_learning_retries = learn_iters;
+                }
+                return Ok(l);
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
+                    save_learned(learned);
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -237,13 +257,42 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
                 together.extend(held);
                 wavewise.extend(own);
                 if ask.len() + together.len() + wavewise.len() == before {
+                    save_learned(learned);
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "branches left out that do not settle",
                     });
                 }
             }
-            Err(Stop::Fail(e)) => return Err(e),
+            Err(Stop::LearnMasks(keys)) => {
+                // Discard stale needs and phi/left retries from the aborted pass.
+                take_needs();
+                bad.clear();
+                ask.clear();
+                together.clear();
+                wavewise.clear();
+                let before = learned.len();
+                learned.extend(keys);
+                if learned.len() == before {
+                    save_learned(learned);
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "learned lane masks that do not settle",
+                    });
+                }
+                learn_iters += 1;
+                if learn_iters > MAX_PLAN_ITERS {
+                    save_learned(learned);
+                    return Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: "exchange plan mask-read learning did not converge",
+                    });
+                }
+            }
+            Err(Stop::Fail(e)) => {
+                save_learned(learned);
+                return Err(e);
+            }
         }
     }
 }
@@ -476,9 +525,11 @@ struct Lower<'a> {
     /// Test hook recording every site where lowering emitted an exchange or `split_lds` barrier.
     #[cfg(test)]
     emitted_sites: Vec<super::uniform::SiteKey>,
-    /// Test hook: low dwords of tracked lane masks collected by `resolve_exchange_plan`.
-    #[cfg(test)]
+    /// Low dwords of tracked lane masks collected by `resolve_exchange_plan` (seed + learned).
     collected_mask_reads: HashSet<Value>,
+    /// Tracked mask low dwords discovered by `mask_dword` during this pass that were absent
+    /// from `collected_mask_reads`: non-empty aborts the pass with `Stop::LearnMasks`.
+    learned_masks: Vec<Value>,
     /// Test hook recording every tracked mask low dword passed to `mask_dword`.
     #[cfg(test)]
     mask_dword_reads: Vec<Value>,
@@ -732,6 +783,8 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 
 /// Refusal when a required cross-half exchange would overflow DXIL's 32 KiB TGSM limit.
 pub(super) const EXCHANGE_TGSM: Why = "a wave exchange that exceeds group memory";
+/// Internal unwind sentinel when `mask_dword` learns an uncollected mask key and retries.
+const LEARNED_MASK: Why = "a lane mask read discovered during lowering";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -1286,10 +1339,19 @@ pub(super) fn inst_reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     found
 }
 
-/// Low dwords `lo` (`st.masks.contains_key(&lo)`) of all tracked lane masks read as integer
+/// Low dwords `lo` (`st.masks.contains_key(&lo)`) of tracked lane masks read as integer
 /// data across reachable blocks of `p` (instructions via `inst.reads`, non-mask phis, and
-/// `Atom::Opaque` inside reachable `st.bools` BDDs).
+/// `Atom::Opaque` inside reachable `st.bools` BDDs). Serves as the first-guess seed for
+/// [`resolve_exchange_plan`]; lowering-driven learning covers any mask reached through
+/// lowering rewrites (e.g. whole-wave section folding).
+#[cfg(test)]
 fn mask_data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
+    mask_data_reads_with(p, st, &HashSet::new())
+}
+
+/// [`mask_data_reads`] seeded with `extra` (learned mask reads from earlier lowering passes),
+/// including transitive `Atom::Opaque` reads inside those masks' BDDs.
+fn mask_data_reads_with(p: &Program, st: &Structured, extra: &HashSet<Value>) -> HashSet<Value> {
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut out = HashSet::new();
     let mut bool_work: Vec<Bool> = Vec::new();
@@ -1301,6 +1363,9 @@ fn mask_data_reads(p: &Program, st: &Structured) -> HashSet<Value> {
             bool_work.push(m);
         }
     };
+    for &v in extra {
+        record_val(&mut out, &mut bool_work, v);
+    }
     for &b in &order {
         let block = &p.blocks[b];
         for phi in &block.phis {
@@ -1451,7 +1516,6 @@ struct ResolvedPlan {
     lds_needs: Vec<usize>,
     #[cfg(test)]
     plan_iters: usize,
-    #[cfg(test)]
     collected_mask_reads: HashSet<Value>,
 }
 
@@ -1488,6 +1552,7 @@ fn resolve_exchange_plan_inner(
     has_left: bool,
     local: bool,
     approx_local: bool,
+    learned_mask_reads: &HashSet<Value>,
 ) -> Result<ResolvedPlan, Box<PlanError>> {
     use super::uniform::{Class, ExchangePlan, SiteKey, SiteMode};
 
@@ -1513,7 +1578,6 @@ fn resolve_exchange_plan_inner(
                 lds_needs: Vec::new(),
                 #[cfg(test)]
                 plan_iters: 0,
-                #[cfg(test)]
                 collected_mask_reads: HashSet::new(),
             });
         }
@@ -1527,7 +1591,6 @@ fn resolve_exchange_plan_inner(
                 lds_needs: Vec::new(),
                 #[cfg(test)]
                 plan_iters: 0,
-                #[cfg(test)]
                 collected_mask_reads: HashSet::new(),
             });
         }
@@ -1607,7 +1670,7 @@ fn resolve_exchange_plan_inner(
             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
     };
     let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-    let mask_reads = mask_data_reads(p, st);
+    let mask_reads = mask_data_reads_with(p, st, learned_mask_reads);
     let scc_phi_vals = scc_phi_reads(p, st);
 
     let core_console_lanes = insts().any(|i| {
@@ -1706,7 +1769,6 @@ fn resolve_exchange_plan_inner(
             lds_needs: Vec::new(),
             #[cfg(test)]
             plan_iters: 0,
-            #[cfg(test)]
             collected_mask_reads: mask_reads,
         });
     };
@@ -2238,7 +2300,6 @@ fn resolve_exchange_plan_inner(
                 lds_needs,
                 #[cfg(test)]
                 plan_iters,
-                #[cfg(test)]
                 collected_mask_reads: mask_reads,
             });
         }
@@ -2288,8 +2349,19 @@ fn resolve_exchange_plan(
     has_left: bool,
     local: bool,
     approx_local: bool,
+    learned_mask_reads: &HashSet<Value>,
 ) -> Result<ResolvedPlan, Stop> {
-    match resolve_exchange_plan_inner(p, st, io, native, res, has_left, local, approx_local) {
+    match resolve_exchange_plan_inner(
+        p,
+        st,
+        io,
+        native,
+        res,
+        has_left,
+        local,
+        approx_local,
+        learned_mask_reads,
+    ) {
         Ok(resolved) => {
             for &b in &resolved.lds_needs {
                 need(b);
@@ -2315,12 +2387,22 @@ pub(super) fn branches_around_of(
     io: &Io,
     res: &crate::resource::Resources,
     needs: &[usize],
+    learned_mask_reads: &HashSet<Value>,
 ) -> Option<Vec<usize>> {
     let has_left = !crate::ir::left(p).is_empty();
     let local = LOCAL_WAVES.get();
     let approx_local = local && LOCAL_ANY.get();
-    let u = match resolve_exchange_plan_inner(p, st, io, native, res, has_left, local, approx_local)
-    {
+    let u = match resolve_exchange_plan_inner(
+        p,
+        st,
+        io,
+        native,
+        res,
+        has_left,
+        local,
+        approx_local,
+        learned_mask_reads,
+    ) {
         Ok(resolved) => resolved.uniformity?,
         Err(err) => err.phase1_u?,
     };
@@ -2337,6 +2419,11 @@ pub(super) fn needs_every_lane(what: &str) -> bool {
 /// (its "... where not every lane runs" refusals), which it forgets.
 pub(super) fn take_needs() -> Vec<usize> {
     NEEDS.take()
+}
+
+/// The tracked mask low dwords learned by the last lowering on this thread, which it forgets.
+pub(super) fn take_learned_masks() -> HashSet<Value> {
+    LEARNED_MASKS.take()
 }
 
 thread_local! {
@@ -3307,6 +3394,9 @@ pub fn set_host_max_wave(lanes: u32) {
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// See [`take_learned_masks`].
+    static LEARNED_MASKS: std::cell::RefCell<HashSet<Value>> =
+        std::cell::RefCell::new(HashSet::new());
     /// See [`with_console_branches`].
     static CONSOLE_BRANCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves`].
@@ -3703,6 +3793,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        learned_mask_reads: &HashSet<Value>,
     ) -> Result<Self, Stop> {
         let p = x.p;
         let mut phi_at = HashMap::new();
@@ -3749,7 +3840,6 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             pre_own_bits,
-            #[cfg(test)]
             collected_mask_reads,
             ..
         } = resolve_exchange_plan(
@@ -3761,6 +3851,7 @@ impl<'a> Lower<'a> {
             has_left,
             local_waves,
             approx_local,
+            learned_mask_reads,
         )?;
         let console_lanes = plan.console_lanes;
         let split_lds = plan.split_lds;
@@ -3913,8 +4004,8 @@ impl<'a> Lower<'a> {
             plan,
             #[cfg(test)]
             emitted_sites: Vec::new(),
-            #[cfg(test)]
             collected_mask_reads,
+            learned_masks: Vec::new(),
             #[cfg(test)]
             mask_dword_reads: Vec::new(),
             batch_slots,
@@ -4236,9 +4327,17 @@ impl<'a> Lower<'a> {
     #[cfg(not(test))]
     fn record_mask_dword_read(&mut self, _lo: Value) {}
 
+    fn check_learned_masks(&mut self) -> Result<(), Stop> {
+        if self.learned_masks.is_empty() {
+            Ok(())
+        } else {
+            Err(Stop::LearnMasks(std::mem::take(&mut self.learned_masks)))
+        }
+    }
+
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
-    fn section_inst(&mut self, b: usize, i: usize, start: usize) {
+    fn section_inst(&mut self, b: usize, i: usize, start: usize) -> Result<(), Stop> {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
@@ -4247,7 +4346,9 @@ impl<'a> Lower<'a> {
             } else if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(w, sh, own)) {
+                let res = shape.ok_or(UNKNOWN).and_then(|sh| self.shape(w, sh, own));
+                self.check_learned_masks()?;
+                match res {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -4256,6 +4357,7 @@ impl<'a> Lower<'a> {
             };
             self.vals.insert(w, val);
         }
+        Ok(())
     }
 
     /// A value a whole-wave section leaves, as DXIL wave operations over the
@@ -4664,6 +4766,78 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> Result<Lowered, Stop> {
+        let r = self.run_inner();
+        if !self.learned_masks.is_empty() {
+            return Err(Stop::LearnMasks(std::mem::take(&mut self.learned_masks)));
+        }
+        r?;
+        #[cfg(test)]
+        if self.mask_data == MaskData::Console {
+            for &lo in &self.mask_dword_reads {
+                assert!(
+                    self.collected_mask_reads.contains(&lo),
+                    "final lowering pass called mask_dword for tracked mask {lo:?} not collected by the exchange plan (collected={:?})",
+                    self.collected_mask_reads,
+                );
+            }
+        }
+        let user_data = self.user_reads.values().copied().collect();
+        self.s.samplers = self.samplers.len() as u32;
+        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let cmp_samplers = self.s.cmp_samplers;
+        let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let dxil_calls = self.s.m.all_calls();
+        #[cfg(test)]
+        let ret_count = self.s.m.ret_count();
+        #[cfg(test)]
+        let sample_cmp_extracts = {
+            let mut ex = self.s.m.extracts_of_func("dx.op.sampleCmpLevelZero.f32");
+            ex.extend(self.s.m.extracts_of_func("dx.op.sampleCmp.f32"));
+            ex
+        };
+        #[cfg(test)]
+        let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
+        let dxil = {
+            let _zone = larp_tracy::zone!("shader: write DXIL");
+            self.s.finish()
+        };
+        Ok(Lowered {
+            wave_size,
+            cmp_samplers,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
+            half_accesses: self.half_accesses,
+            lds_meetings: self.lds_counts,
+            constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
+            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            dxil,
+            user_data,
+            samplers: self.samplers,
+            #[cfg(test)]
+            dxil_calls,
+            #[cfg(test)]
+            ret_count,
+            #[cfg(test)]
+            sample_cmp_extracts,
+            #[cfg(test)]
+            cmp_mip0_shortcuts,
+            #[cfg(test)]
+            plan: self.plan,
+            #[cfg(test)]
+            emitted_sites: self.emitted_sites,
+            #[cfg(test)]
+            mask_dword_reads: self.mask_dword_reads,
+            #[cfg(test)]
+            mask_learning_retries: 0,
+        })
+    }
+
+    fn run_inner(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
@@ -4776,7 +4950,7 @@ impl<'a> Lower<'a> {
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
-                        self.section_inst(b, j, i);
+                        self.section_inst(b, j, i)?;
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }
                     i = end;
@@ -4810,58 +4984,7 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        let user_data = self.user_reads.values().copied().collect();
-        self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
-        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
-        let cmp_samplers = self.s.cmp_samplers;
-        let wave_size = self.s.wave_size;
-        #[cfg(test)]
-        let dxil_calls = self.s.m.all_calls();
-        #[cfg(test)]
-        let ret_count = self.s.m.ret_count();
-        #[cfg(test)]
-        let sample_cmp_extracts = {
-            let mut ex = self.s.m.extracts_of_func("dx.op.sampleCmpLevelZero.f32");
-            ex.extend(self.s.m.extracts_of_func("dx.op.sampleCmp.f32"));
-            ex
-        };
-        #[cfg(test)]
-        let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
-        let dxil = {
-            let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
-        };
-        Ok(Lowered {
-            wave_size,
-            cmp_samplers,
-            root_cbvs,
-            root_srvs,
-            root_uavs,
-            half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
-            half_accesses: self.half_accesses,
-            lds_meetings: self.lds_counts,
-            constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
-            slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
-            dxil,
-            user_data,
-            samplers: self.samplers,
-            #[cfg(test)]
-            dxil_calls,
-            #[cfg(test)]
-            ret_count,
-            #[cfg(test)]
-            sample_cmp_extracts,
-            #[cfg(test)]
-            cmp_mip0_shortcuts,
-            #[cfg(test)]
-            plan: self.plan,
-            #[cfg(test)]
-            emitted_sites: self.emitted_sites,
-            #[cfg(test)]
-            mask_dword_reads: self.mask_dword_reads,
-        })
+        Ok(())
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -5739,6 +5862,12 @@ impl<'a> Lower<'a> {
             None => (v, false),
         };
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        if self.mask_data == MaskData::Console && !self.collected_mask_reads.contains(&lo) {
+            if !self.learned_masks.contains(&lo) {
+                self.learned_masks.push(lo);
+            }
+            return Err(LEARNED_MASK);
+        }
         self.record_mask_dword_read(lo);
         // A mask that holds lanes outside EXEC where it is written (the complement of one,
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
@@ -8377,7 +8506,9 @@ impl<'a> Lower<'a> {
         if let Some(live) = live {
             let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
-                    self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
+                    let r = self.spanned(inst, live, |l| l.bvh(inst, b, i));
+                    self.check_learned_masks()?;
+                    r.map_err(|why| unsupported(offset, why))?;
                     return Ok(());
                 }
                 Fields::Smem { .. } => self.spanned(inst, live, |l| l.smem(inst, (b, i))),
@@ -8386,6 +8517,7 @@ impl<'a> Lower<'a> {
                 Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),
                 _ => self.spanned(inst, live, |l| l.flat(inst, b, i)),
             };
+            self.check_learned_masks()?;
             if let Err(why) = r {
                 for &(_, v) in &inst.writes {
                     self.vals.insert(v, Val::Missing(why));
@@ -8395,7 +8527,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
-            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+            let r = self.synthetic(inst, b, i, s);
+            self.check_learned_masks()?;
+            return r.map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -8439,6 +8573,7 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        self.check_learned_masks()?;
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -15779,7 +15914,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                self.check_learned_masks()?;
+                                return Err(Stop::Retry(phi.value, why));
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -17055,6 +17193,7 @@ mod wave64_barrier_gating_tests {
         res: crate::resource::Resources,
         result: Result<Lowered, ShaderError>,
         needs: Vec<usize>,
+        learned: HashSet<Value>,
     }
 
     fn lower_once(native: &NativeProgram) -> LoweredRun {
@@ -17074,13 +17213,23 @@ mod wave64_barrier_gating_tests {
             mesh_stride: 0,
         };
         take_needs();
+        take_learned_masks();
         let result = lower(&parts);
         let needs = take_needs();
-        LoweredRun { p, st, io, res, result, needs }
+        let learned = take_learned_masks();
+        LoweredRun { p, st, io, res, result, needs, learned }
     }
 
     fn branches_around_for(native: &NativeProgram, run: &LoweredRun) -> Option<Vec<usize>> {
-        branches_around_of(native, &run.p, &run.st, &run.io, &run.res, &run.needs)
+        branches_around_of(
+            native,
+            &run.p,
+            &run.st,
+            &run.io,
+            &run.res,
+            &run.needs,
+            &run.learned,
+        )
     }
 
     fn emit_full(native: &NativeProgram) -> Result<super::super::HostShader, ShaderError> {
@@ -17760,6 +17909,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan")
@@ -19317,6 +19467,7 @@ mod wave64_barrier_gating_tests {
                     has_left,
                     local,
                     local && local_any,
+                    &HashSet::new(),
                 );
                 let do_lower = || {
                     take_needs();
@@ -20081,6 +20232,7 @@ mod wave64_barrier_gating_tests {
                             );
                             let rp = resolve_exchange_plan_inner(
                                 &p, &st, &io, &native, &res, false, local, local,
+                                &HashSet::new(),
                             )
                             .ok()
                             .unwrap_or_else(|| panic!("{tag}: resolve must succeed"));
@@ -20157,6 +20309,7 @@ mod wave64_barrier_gating_tests {
                     let tag = format!("Native64 HalfSum group={group} once={want_once}");
                     let rp = resolve_exchange_plan_inner(
                         &run.p, &run.st, &run.io, &native, &run.res, false, false, false,
+                        &HashSet::new(),
                     )
                     .ok()
                     .unwrap_or_else(|| panic!("{tag}: resolve must succeed"));
@@ -20227,6 +20380,7 @@ mod wave64_barrier_gating_tests {
                         );
                         let rp = resolve_exchange_plan_inner(
                             &run.p, &run.st, &run.io, &native, &run.res, false, false, false,
+                            &HashSet::new(),
                         )
                         .ok()
                         .unwrap_or_else(|| panic!("{tag}: resolve must succeed"));
@@ -20380,6 +20534,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .expect("resolve plan");
@@ -20428,7 +20583,7 @@ mod wave64_barrier_gating_tests {
             let io = crate::io::raise(&p, &native).expect("io");
             let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
             let resolved =
-                resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false, &HashSet::new())
                     .ok()
                     .expect("resolve plan");
             let u = resolved.uniformity.as_ref().expect("u");
@@ -20476,7 +20631,7 @@ mod wave64_barrier_gating_tests {
             let io = crate::io::raise(&p, &native).expect("io");
             let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
             let resolved =
-                resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false, &HashSet::new())
                     .ok()
                     .expect("resolve plan");
             assert!(resolved.plan.one_host_wave());
@@ -20543,6 +20698,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .expect("resolve plan");
@@ -20588,6 +20744,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -20705,6 +20862,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -20759,6 +20917,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .expect("resolve plan");
@@ -20840,6 +20999,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -20891,6 +21051,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -20954,6 +21115,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -21074,6 +21236,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .unwrap_or_else(|| {
@@ -21164,6 +21327,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .expect("resolve plan");
@@ -21226,7 +21390,7 @@ mod wave64_barrier_gating_tests {
             with_host_max_wave(hw, || {
                 let (native, p, st, io, res, wide_d) = make_wide(wave64, group);
                 let resolved =
-                    resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                    resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false, &HashSet::new())
                         .ok()
                         .expect("resolve plan");
                 assert_eq!(
@@ -21259,7 +21423,7 @@ mod wave64_barrier_gating_tests {
             with_host_max_wave(32, || {
                 let (native, p, st, io, res, wide_d) = make_wide(true, group);
                 let resolved =
-                    resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false)
+                    resolve_exchange_plan(&p, &st, &io, &native, &res, false, false, false, &HashSet::new())
                         .ok()
                         .expect("resolve plan");
                 assert_eq!(resolved.plan.mode(SiteKey::WideBranch(wide_d)), SiteMode::None);
@@ -21335,6 +21499,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .expect("resolve plan");
@@ -21377,6 +21542,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -21454,6 +21620,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -21611,6 +21778,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -21644,7 +21812,7 @@ mod wave64_barrier_gating_tests {
             let io = crate::io::raise(&p, &native_plain).expect("io");
             let res = crate::resource::track(&p, &native_plain.layout, native_plain.stage, Some(&st))
                 .expect("res");
-            let resolved = resolve_exchange_plan(&p, &st, &io, &native_plain, &res, false, true, false)
+            let resolved = resolve_exchange_plan(&p, &st, &io, &native_plain, &res, false, true, false, &HashSet::new())
                 .ok()
                 .expect("resolve plan");
             assert!(resolved.plan.split_lds);
@@ -21703,7 +21871,7 @@ mod wave64_barrier_gating_tests {
                 crate::resource::track(&p2, &native_branched.layout, native_branched.stage, Some(&st2))
                     .expect("res");
             let resolved2 =
-                resolve_exchange_plan(&p2, &st2, &io2, &native_branched, &res2, false, true, false)
+                resolve_exchange_plan(&p2, &st2, &io2, &native_branched, &res2, false, true, false, &HashSet::new())
                     .ok()
                     .expect("resolve plan");
             assert!(resolved2.plan.split_lds);
@@ -21873,6 +22041,7 @@ mod wave64_barrier_gating_tests {
                 false,
                 false,
                 false,
+                &HashSet::new(),
             )
             .ok()
             .expect("resolve plan");
@@ -22236,6 +22405,7 @@ mod wave64_barrier_gating_tests {
                     false,
                     false,
                     false,
+                    &HashSet::new(),
                 )
                 .ok()
                 .expect("resolve plan")
@@ -22272,8 +22442,10 @@ mod wave64_barrier_gating_tests {
                 l.mask_dword_reads
             );
 
-            // Negative check: calling Lower::mask_dword with a key omitted from
-            // collected_mask_reads must panic in tests.
+            // Negative checks:
+            // 1) Calling Lower::mask_dword with a key omitted from collected_mask_reads learns
+            //    the key and aborts cleanly without emitting a ballot.
+            // 2) The final-pass record_mask_dword_read hook still panics on an uncollected key.
             let parts = Parts {
                 native: &native,
                 p: &run.p,
@@ -22287,16 +22459,22 @@ mod wave64_barrier_gating_tests {
             };
             let bad = HashMap::new();
             let empty = HashSet::new();
+            let empty_vals = HashSet::new();
             let mut lower_state =
-                Lower::new(&parts, &bad, &empty, &empty, &empty).ok().expect("Lower::new");
+                Lower::new(&parts, &bad, &empty, &empty, &empty, &empty_vals)
+                    .ok()
+                    .expect("Lower::new");
             lower_state.collected_mask_reads.clear();
+            assert_eq!(lower_state.mask_dword(s20_lo), Err(LEARNED_MASK));
+            assert_eq!(lower_state.learned_masks, vec![s20_lo]);
+            assert!(lower_state.ballots.is_empty());
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = lower_state.mask_dword(s20_lo);
+                lower_state.record_mask_dword_read(s20_lo);
             }))
             .is_err();
             assert!(
                 panicked,
-                "record_mask_dword_read hook must panic when mask_dword is called for an uncollected key"
+                "record_mask_dword_read hook must panic when called for an uncollected key"
             );
         });
     }
@@ -22842,6 +23020,365 @@ mod wave64_barrier_gating_tests {
             assert_eq!(l_sec.plan.mode(SiteKey::Ballot(sec_s20)), SiteMode::OneHostWave);
             assert_eq!(l_sec.mask_dword_reads, vec![sec_s20]);
             validate_dxil(&l_sec.dxil);
+        });
+    }
+
+    #[test]
+    fn round4_probe_a_section_mov_tracked_mask_to_vgpr() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256); // s24 tracked mask
+                push_s_or_saveexec_b32(code, 26, 193); // whole-wave section start
+                push_s_mov_src(code, 20, 24); // s20 = s24
+                push_v_mov_src(code, 10, 20); // v10 = s20 -> wave::simulate folds to Shape::Value(s24)
+                push_s_mov_src(code, crate::ir::EXEC, 26); // section end
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let b = block_of_inst(&run.p, "v_cmp_eq_u32");
+            let s24 = run.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_cmp_eq_u32")
+                .unwrap()
+                .write(Reg::S(24))
+                .expect("s24 tracked mask");
+            assert!(run.st.masks.contains_key(&s24));
+            assert!(
+                !mask_data_reads(&run.p, &run.st).contains(&s24),
+                "setup: seed mask_data_reads misses folded s24"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("round4 probe (a) must lower Ok: {e}"));
+            assert!(run.needs.is_empty());
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s24)), SiteMode::OneHostWave);
+            assert!(l.mask_dword_reads.contains(&s24));
+            assert!(
+                l.mask_learning_retries >= 1,
+                "probe (a) must learn s24 via retry; got {}",
+                l.mask_learning_retries
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn round4_probe_b_section_mov_saved_exec_to_vgpr() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_s_or_saveexec_b32(code, 26, 193); // s26 = saved exec (tracked mask)
+                push_s_mov_src(code, 20, 26); // s20 = s26
+                push_v_mov_src(code, 10, 20); // v10 = s20 -> folds to Shape::Value(s26)
+                push_s_mov_src(code, crate::ir::EXEC, 26); // section end
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let b = block_of_inst(&run.p, "s_or_saveexec_b32");
+            let s26 = run.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_or_saveexec_b32")
+                .unwrap()
+                .write(Reg::S(26))
+                .expect("s26 saved exec");
+            assert!(run.st.masks.contains_key(&s26));
+            assert!(
+                !mask_data_reads(&run.p, &run.st).contains(&s26),
+                "setup: seed mask_data_reads misses folded s26"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("round4 probe (b) must lower Ok: {e}"));
+            assert!(run.needs.is_empty());
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s26)), SiteMode::OneHostWave);
+            assert!(l.mask_dword_reads.contains(&s26));
+            assert!(
+                l.mask_learning_retries >= 1,
+                "probe (b) must learn s26 via retry; got {}",
+                l.mask_learning_retries
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn round4_probe_c_section_mov_vgpr_readlane() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_eq_u32_vop3(code, 24, 128, 256); // s24 tracked mask
+                push_s_or_saveexec_b32(code, 26, 193); // section start
+                push_s_mov_src(code, 20, 24); // s20 = s24
+                push_v_mov_src(code, 10, 20); // v10 = s20
+                push_v_readlane_b32(code, 22, 10, 128); // s22 = readlane(v10, 0) -> Shape::Value(s24)
+                push_s_mov_src(code, crate::ir::EXEC, 26); // section end
+                push_v_mov_src(code, 11, 22);
+                push_image_store_2d(code, 11, 0, 12);
+            });
+            let run = lower_once(&native);
+            let b = block_of_inst(&run.p, "v_cmp_eq_u32");
+            let s24 = run.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "v_cmp_eq_u32")
+                .unwrap()
+                .write(Reg::S(24))
+                .expect("s24 tracked mask");
+            assert!(run.st.masks.contains_key(&s24));
+            assert!(
+                !mask_data_reads(&run.p, &run.st).contains(&s24),
+                "setup: seed mask_data_reads misses folded s24 via readlane"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("round4 probe (c) must lower Ok: {e}"));
+            assert!(run.needs.is_empty());
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s24)), SiteMode::OneHostWave);
+            assert!(l.mask_dword_reads.contains(&s24));
+            assert!(
+                l.mask_learning_retries >= 1,
+                "probe (c) must learn s24 via retry; got {}",
+                l.mask_learning_retries
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn round4_probe_d_section_not_active_mask_once_wave() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            let native = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0); // vcc_lo = (v0 != 0)
+                // Narrow EXEC inside the once_wave entry block so s_not_b32 produces !st.active.
+                push_s_and_saveexec_b32(code, 25, 106);
+                push_s_not_b32(code, 24, 106); // s24 = !vcc_lo (!st.active in once_wave entry block)
+                push_s_mov_src(code, crate::ir::EXEC, 25);
+                push_s_or_saveexec_b32(code, 26, 193); // section start
+                push_s_mov_src(code, 20, 24); // s20 = s24
+                push_v_mov_src(code, 10, 20); // v10 = s20 -> folds to Shape::Value(s24)
+                push_s_mov_src(code, crate::ir::EXEC, 26); // section end
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let b = block_of_inst(&run.p, "s_not_b32");
+            let s24 = run.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_not_b32")
+                .unwrap()
+                .write(Reg::S(24))
+                .expect("s24 !st.active mask");
+            assert!(
+                run.st.masks.contains_key(&s24) && !run.st.active.contains(&s24),
+                "setup: s24 must be tracked and !st.active"
+            );
+            assert!(
+                !mask_data_reads(&run.p, &run.st).contains(&s24),
+                "setup: seed mask_data_reads misses folded !st.active s24"
+            );
+            let seed_only = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native,
+                &run.res,
+                false,
+                false,
+                false,
+                &HashSet::new(),
+            )
+            .ok()
+            .expect("seed-only plan");
+            assert_eq!(
+                seed_only.plan.mode(SiteKey::Ballot(s24)),
+                SiteMode::None,
+                "setup: without learning, Ballot(s24) is None (would spuriously refuse MASK_ELSEWHERE)"
+            );
+            let l = run
+                .result
+                .unwrap_or_else(|e| panic!("round4 probe (d) must lower Ok, not refuse MASK_ELSEWHERE: {e}"));
+            assert!(run.needs.is_empty());
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s24)), SiteMode::OneHostWave);
+            assert!(l.mask_dword_reads.contains(&s24));
+            assert!(
+                l.mask_learning_retries >= 1,
+                "probe (d) must learn s24 via retry; got {}",
+                l.mask_learning_retries
+            );
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn normal_shader_needs_zero_mask_learning_retries() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // Normal shader with tracked mask read as data directly (collected by seed).
+            let native = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                push_s_and_b64(code, 20, crate::ir::EXEC, 106);
+                push_v_mov_src(code, 10, 20);
+                push_image_store_2d(code, 10, 0, 12);
+            });
+            let run = lower_once(&native);
+            let b = block_of_inst(&run.p, "s_and_b64");
+            let s20_lo = run.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(20))
+                .expect("s20");
+            assert!(mask_data_reads(&run.p, &run.st).contains(&s20_lo));
+            let l = run.result.expect("normal shader must lower Ok");
+            assert_eq!(l.mask_learning_retries, 0);
+            assert!(run.learned.is_empty());
+            assert_eq!(l.plan.mode(SiteKey::Ballot(s20_lo)), SiteMode::HalvesExchange);
+            validate_dxil(&l.dxil);
+        });
+    }
+
+    #[test]
+    fn inadmissible_learned_mask_refuses_cleanly() {
+        use super::super::uniform::{SiteKey, SiteMode};
+
+        with_host_max_wave(32, || {
+            // (a) Wave32 !st.active mask defined in a !once_wave divergent branch, folded through a
+            // whole-wave section so the seed misses it: lowering learns s24, plan admission keeps
+            // Ballot(s24) == SiteMode::None (!st.active && !once_wave), and lowering refuses
+            // cleanly with MASK_ELSEWHERE.
+            let native_w32 = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0); // divergent branch condition
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccz skip
+                // Divergent (!once_wave) block:
+                push_s_not_b32(code, 24, 106); // s24 = !vcc_lo (!st.active in !once_wave block)
+                push_s_or_saveexec_b32(code, 26, 193); // whole-wave section
+                push_s_mov_src(code, 20, 24); // s20 = s24
+                push_v_mov_src(code, 10, 20); // v10 = s20 -> folds to Shape::Value(s24)
+                push_s_mov_src(code, crate::ir::EXEC, 26); // section end
+                push_image_store_2d(code, 10, 0, 12);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+            });
+            let run = lower_once(&native_w32);
+            let b = block_of_inst(&run.p, "s_not_b32");
+            let s24 = run.p.blocks[b]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_not_b32")
+                .unwrap()
+                .write(Reg::S(24))
+                .expect("s24");
+            assert!(run.st.masks.contains_key(&s24) && !run.st.active.contains(&s24));
+            assert!(!mask_data_reads(&run.p, &run.st).contains(&s24));
+            assert!(
+                run.learned.contains(&s24),
+                "lowering must learn inadmissible s24 before refusing; got {:?}",
+                run.learned
+            );
+            assert!(
+                matches!(run.result, Err(ShaderError::Unsupported { what, .. }) if what == MASK_ELSEWHERE),
+                "inadmissible learned !st.active mask must refuse cleanly with MASK_ELSEWHERE; got {:?}",
+                run.result.as_ref().map(|l| l.plan.mode(SiteKey::Ballot(s24)))
+            );
+            let resolved = resolve_exchange_plan(
+                &run.p,
+                &run.st,
+                &run.io,
+                &native_w32,
+                &run.res,
+                false,
+                false,
+                false,
+                &run.learned,
+            )
+            .ok()
+            .expect("resolve plan with learned key");
+            assert!(resolved.collected_mask_reads.contains(&s24));
+            assert_eq!(resolved.plan.mode(SiteKey::Ballot(s24)), SiteMode::None);
+
+            // (b) Split wave (wave64 on host 32): a tracked mask defined in a !once_barrier block
+            // passed as a learned key must stay SiteMode::None under admission rules.
+            let native_w64 = build_cs([64, 1, 1], 0, |code| {
+                push_v_cmp_ne_u32_vcc(code, 128, 0);
+                let to_skip = code.len();
+                code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_vccz skip
+                push_s_and_b64(code, 24, crate::ir::EXEC, 106); // tracked mask in !once_barrier block
+                push_v_cndmask_b32_vop3(code, 10, 128, 129, 24); // consumed only as boolean, not in seed
+                push_image_store_2d(code, 10, 0, 12);
+                let skip = code.len();
+                patch_s_cbranch(code, to_skip, 0x006, skip);
+            });
+            let run64 = lower_once(&native_w64);
+            let b64 = block_of_inst(&run64.p, "s_and_b64");
+            let s24_64 = run64.p.blocks[b64]
+                .insts
+                .iter()
+                .find(|i| i.name() == "s_and_b64")
+                .unwrap()
+                .write(Reg::S(24))
+                .expect("s24_64");
+            assert!(!mask_data_reads(&run64.p, &run64.st).contains(&s24_64));
+            let learned64: HashSet<Value> = [s24_64].into_iter().collect();
+            let resolved64 = resolve_exchange_plan(
+                &run64.p,
+                &run64.st,
+                &run64.io,
+                &native_w64,
+                &run64.res,
+                false,
+                false,
+                false,
+                &learned64,
+            )
+            .ok()
+            .expect("resolve split-wave plan with learned key");
+            assert!(resolved64.collected_mask_reads.contains(&s24_64));
+            assert_eq!(resolved64.plan.mode(SiteKey::Ballot(s24_64)), SiteMode::None);
+        });
+    }
+
+    #[test]
+    fn learned_mask_convergence_cap_refuses_cleanly() {
+        with_host_max_wave(32, || {
+            // MAX_PLAN_ITERS + 1 distinct whole-wave sections, each folding an uncollected
+            // tracked mask s24 via s_mov_b32 s20, s24 + v_mov_b32 v10, s20: each lowering pass
+            // discovers one new mask until the outer loop hits MAX_PLAN_ITERS and refuses cleanly.
+            let native = build_cs_wave(false, [32, 1, 1], 0, |code| {
+                push_v_mov_src(code, 11, 128); // accumulator v11 = 0
+                for k in 0..=MAX_PLAN_ITERS {
+                    push_v_cmp_eq_u32_vop3(code, 24, 128 + (k as u32 % 16), 256);
+                    push_s_or_saveexec_b32(code, 26, 193);
+                    push_s_mov_src(code, 20, 24);
+                    push_v_mov_src(code, 10, 20);
+                    push_s_mov_src(code, crate::ir::EXEC, 26);
+                    push_v_add_nc_u32(code, 11, 256 + 11, 10);
+                }
+                push_image_store_2d(code, 11, 0, 12);
+            });
+            let run = lower_once(&native);
+            assert!(
+                matches!(
+                    run.result,
+                    Err(ShaderError::Unsupported {
+                        what: "exchange plan mask-read learning did not converge",
+                        ..
+                    })
+                ),
+                "exceeding MAX_PLAN_ITERS learning retries must refuse cleanly; got {:?}",
+                run.result.as_ref().map(|l| l.mask_learning_retries)
+            );
+            assert_eq!(run.learned.len(), MAX_PLAN_ITERS + 1);
         });
     }
 }

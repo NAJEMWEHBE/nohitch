@@ -813,8 +813,10 @@ fn widen(
             }
         };
         lower::take_needs();
+        lower::take_learned_masks();
         let r = emit_program(c, native, p, &st, &io, res);
         let needs = lower::take_needs();
+        let learned = lower::take_learned_masks();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
@@ -836,7 +838,8 @@ fn widen(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(native, p, &st, &io, res, &needs)
+        let more: Vec<usize> =
+            lower::branches_around_of(native, p, &st, &io, res, &needs, &learned)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -885,8 +888,10 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     lower::take_needs();
+    lower::take_learned_masks();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
+    lower::take_learned_masks();
     r
 }
 
