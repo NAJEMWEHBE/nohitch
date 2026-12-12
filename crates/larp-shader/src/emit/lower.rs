@@ -3711,7 +3711,7 @@ impl<'a> Lower<'a> {
             match self
                 .uniformity
                 .as_ref()
-                .map(|u| u.exchange_mode(self.cur_ir, super::uniform::ExchangeKind::WaveReduction))
+                .map(|u| u.exchange_mode(self.cur_ir, super::uniform::ExchangeKind::HalfSum))
             {
                 Some(super::uniform::ExchangeMode::HalvesExchange) => true,
                 Some(super::uniform::ExchangeMode::None) => {
@@ -5655,18 +5655,12 @@ impl<'a> Lower<'a> {
             .as_ref()
             .map(|u| u.exchange_mode(b, super::uniform::ExchangeKind::WideBranch))
         {
-            Some(super::uniform::ExchangeMode::OneHostWave) => {
-                // One 32-lane host wave holds the entire group (`group <= 32`): no halves exchange.
-                let c = self.cur;
-                let mine = self.boolean(when, c)?;
-                let i1t = self.s.t.i1;
-                self.s.flags |= flags::WAVE_OPS;
-                let (name, code) = if any { ("waveAnyTrue", 113) } else { ("waveAllTrue", 114) };
-                return Ok(self.s.op(c, name, Attr::NoUnwind, i1t, code, &[mine]));
-            }
             Some(super::uniform::ExchangeMode::HalvesExchange) => {}
-            Some(super::uniform::ExchangeMode::None) | None => {
-                if !self.local {
+            Some(super::uniform::ExchangeMode::OneHostWave | super::uniform::ExchangeMode::None)
+            | None => {
+                // `WideBranch` returns `None` on one-host-wave groups (`group <= 32`) as well as
+                // non-`once_barrier` blocks; only request widening when `group > 32` and `!local`.
+                if !self.local && !self.uniformity.as_ref().is_some_and(|u| u.one_host_wave()) {
                     need(b);
                 }
                 return Err(WHY);
@@ -7690,7 +7684,10 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some()
+            || inst.write(Reg::S(EXEC + 1)).is_some()
+            || self.is_mask(lo)
+        {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -18144,8 +18141,18 @@ mod wave64_barrier_gating_tests {
         });
     }
 
+    fn push_s_and_b32(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
+        let w0 = (0x2_u32 << 30) | (0x00E << 23) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
     fn push_s_and_b64(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
         let w0 = (0x2_u32 << 30) | (0x00F << 23) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_s_lshl_b64(code: &mut Vec<u8>, sdst: u8, src0: u8, src1: u8) {
+        let w0 = (0x2_u32 << 30) | (0x01F << 23) | (u32::from(sdst) << 16) | (u32::from(src1) << 8) | u32::from(src0);
         code.extend_from_slice(&w0.to_le_bytes());
     }
 
@@ -18185,6 +18192,17 @@ mod wave64_barrier_gating_tests {
         code.extend_from_slice(&w1.to_le_bytes());
     }
 
+    fn push_v_add_f16_dpp16(code: &mut Vec<u8>, vdst: u8, vsrc0: u8, vsrc1: u8, dpp_ctrl: u16) {
+        // VOP2 v_add_f16 (op 0x32) with src0 = 0xFA (DPP16).
+        let w0 = (0x32_u32 << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | 0xFA;
+        let w1 = u32::from(vsrc0)
+            | (u32::from(dpp_ctrl & 0x1FF) << 8)
+            | (0xFu32 << 24)
+            | (0xFu32 << 28);
+        code.extend_from_slice(&w0.to_le_bytes());
+        code.extend_from_slice(&w1.to_le_bytes());
+    }
+
     fn push_v_permlanex16_b32(code: &mut Vec<u8>, vdst: u8, vsrc0: u8, src1: u32, src2: u32) {
         let w0 = (0x35_u32 << 26) | (0x378 << 16) | u32::from(vdst);
         let w1 = (256 + u32::from(vsrc0)) | ((src1 & 0x1FF) << 9) | ((src2 & 0x1FF) << 18);
@@ -18197,12 +18215,12 @@ mod wave64_barrier_gating_tests {
         use super::super::uniform::{Class, Context, ExchangeKind, ExchangeMode, ExchangeSrc, Uniformity};
 
         // Mirrors `emit::uniform::tests::exchange_capability_matrix` across:
-        //   site kind x (group: 32/64/128/256) x (once_barrier: false/true)
+        //   site kind x (group: 32/64/96/128/256) x (once_barrier: false/true)
         //             x (local: false/true) x (storage: false/true)
         // Verifies that actual lowering behavior (exchange barriers emitted or omitted,
         // or refusal when analysis reports no exchange) matches `Uniformity::exchange_at` /
         // `exchange_mode` for every cell.
-        let groups = [32u32, 64, 128, 256];
+        let groups = [32u32, 64, 96, 128, 256];
         let bools = [false, true];
 
         let emit_per_lane_s6 = |code: &mut Vec<u8>| {
@@ -18599,6 +18617,68 @@ mod wave64_barrier_gating_tests {
                 }
             }
 
+            // 3b. Non-scc_some SOP writing EXEC/EXEC+1 (SCC not in st.scc_some)
+            for variant in ["s_add_u32", "s_and_b32", "s_lshl_b64"] {
+                for &group in &groups {
+                    for &storage in &bools {
+                        let lds_granules = if storage { 0 } else { 64 };
+                        let native = build_cs([group, 1, 1], lds_granules, |code| {
+                            emit_per_lane_s6(code);
+                            push_s_mov_src(code, 7, 128);
+                            push_v_mov_src(code, 10, 128);
+                            match variant {
+                                "s_add_u32" => push_s_add_u32(code, crate::ir::EXEC + 1, 6, 129),
+                                "s_and_b32" => push_s_and_b32(code, crate::ir::EXEC + 1, 6, 129),
+                                "s_lshl_b64" => push_s_lshl_b64(code, crate::ir::EXEC, 6, 129),
+                                _ => unreachable!(),
+                            }
+                            push_s_mov_b64(code, crate::ir::EXEC, 193);
+                            let to_skip = code.len();
+                            code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
+                            push_v_readfirstlane_b32(code, 8, 0);
+                            push_v_mov_src(code, 10, 8);
+                            let skip = code.len();
+                            patch_s_cbranch(code, to_skip, 0x004, skip);
+                            push_image_store_2d(code, 10, 0, 12);
+                        });
+                        for &local in &bools {
+                            let (p, st, io, res, result) =
+                                run_cell(&native, None, local, true, storage, 8190);
+                            let sop_b = block_of_inst(&p, variant);
+                            let scc = p.blocks[sop_b]
+                                .insts
+                                .iter()
+                                .find(|i| i.name() == variant)
+                                .unwrap()
+                                .write(Reg::Scc)
+                                .expect("SOP writes SCC");
+                            let body_b = block_of_inst(&p, "v_readfirstlane_b32");
+                            assert!(!st.scc_some.contains_key(&scc), "{variant} must not be in st.scc_some");
+                            let ctx = Context {
+                                io: Some(&io),
+                                threads: Some([group, 1, 1]),
+                                native: Some(&native),
+                                res: Some(&res),
+                                own_bits: None,
+                                local,
+                                exchange_storage: storage && !local,
+                            };
+                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
+                            let tag = format!(
+                                "NonSccSome({variant}) group={group} local={local} storage={storage}"
+                            );
+                            assert_eq!(u.use_class(scc, sop_b), Class::PerLane, "{tag}");
+                            assert!(!u.once_barrier(body_b), "{tag}");
+                            assert!(
+                                result.is_err(),
+                                "{tag}: non-scc_some EXEC/EXEC+1 SOP must refuse; got {:?}",
+                                result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                            );
+                        }
+                    }
+                }
+            }
+
             // 4. WaveReduction (real whole-wave section lowered by active_sum)
             for &group in &groups {
                 for &want_once in &bools {
@@ -18682,6 +18762,84 @@ mod wave64_barrier_gating_tests {
                 }
             }
 
+            // 4b. HalfSum (Shape::Active(Op::AddH) lowered by half_sum; requires group % 64 == 0)
+            for &group in &groups {
+                for &want_once in &bools {
+                    for &storage in &bools {
+                        let lds_granules = if storage { 0 } else { 64 };
+                        let native = build_cs([group, 1, 1], lds_granules, |code| {
+                            push_v_mov_src(code, 8, 128);
+                            let skip = begin_div_guard(code, want_once);
+                            push_s_or_saveexec_b64(code, 4, 193); // -1
+                            push_v_cndmask_b32_vop3(code, 2, 128, 256, 4); // s[4:5] ? v0 : 0
+                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x161); // xor 1
+                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x162); // xor 2
+                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x164); // xor 4
+                            push_v_add_f16_dpp16(code, 2, 2, 2, 0x168); // xor 8
+                            push_v_permlanex16_b32(code, 3, 2, 128, 128);
+                            push_v_add_f16(code, 2, 256 + 3, 2);
+                            push_v_readlane_b32_src(code, 6, 256 + 2, 128); // lane 0
+                            push_v_readlane_b32_src(code, 7, 256 + 2, 160); // lane 32
+                            push_v_mov_src(code, 3, 7);
+                            push_v_add_f16(code, 8, 6, 3); // full 64-lane AddH sum in v8
+                            push_s_mov_b64(code, crate::ir::EXEC, 4);
+                            end_div_guard(code, skip);
+                            push_image_store_2d(code, 8, 0, 12);
+                        });
+                        for &local in &bools {
+                            let (p, st, io, res, result) =
+                                run_cell(&native, None, local, true, storage, 8190);
+                            let site_b = block_of_inst(&p, "s_or_saveexec_b64");
+                            let secs = super::super::wave::sections(&p, site_b);
+                            assert!(
+                                secs.values().any(|s| s.shapes.values().any(|sh| matches!(
+                                    sh,
+                                    super::super::wave::Shape::Active(super::super::wave::Op::AddH, ..)
+                                ))),
+                                "HalfSum shader must produce Shape::Active(Op::AddH)"
+                            );
+                            let ctx = Context {
+                                io: Some(&io),
+                                threads: Some([group, 1, 1]),
+                                native: Some(&native),
+                                res: Some(&res),
+                                own_bits: None,
+                                local,
+                                exchange_storage: storage && !local,
+                            };
+                            let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
+                            let kind = ExchangeKind::HalfSum;
+                            let mode = u.exchange_mode(site_b, kind);
+                            let exch = u.exchange_at(site_b, kind);
+                            let tag = format!(
+                                "HalfSum group={group} once={want_once} local={local} storage={storage}"
+                            );
+                            if !group.is_multiple_of(64) {
+                                assert_eq!(mode, ExchangeMode::None, "{tag}");
+                            }
+                            match (mode, local) {
+                                (ExchangeMode::HalvesExchange, false) => {
+                                    assert!(exch, "{tag}");
+                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
+                                    assert_eq!(l.wave_size, Some(32), "{tag}");
+                                    assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
+                                    validate_dxil(&l.dxil);
+                                }
+                                (ExchangeMode::None, _) => {
+                                    assert!(!exch, "{tag}");
+                                    assert!(
+                                        result.is_err(),
+                                        "{tag}: HalfSum exchange_mode=None must refuse; got {:?}",
+                                        result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                                    );
+                                }
+                                _ => panic!("unexpected state {tag}: mode={mode:?}"),
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5. WideBranch (structure_wide on a PerLane branch)
             for &group in &groups {
                 for &want_once in &bools {
@@ -18738,18 +18896,15 @@ mod wave64_barrier_gating_tests {
                             let tag = format!(
                                 "WideBranch group={group} once={want_once} local={local} storage={storage}"
                             );
+                            if group <= 32 {
+                                assert_eq!(mode, ExchangeMode::None, "{tag}");
+                            }
                             match (mode, local) {
                                 (ExchangeMode::HalvesExchange, false) => {
                                     assert!(exch, "{tag}");
                                     let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
                                     assert_eq!(l.wave_size, Some(32), "{tag}");
                                     assert!(l.calls_to("dx.op.barrier").len() >= 3, "{tag}");
-                                    validate_dxil(&l.dxil);
-                                }
-                                (ExchangeMode::OneHostWave, false) => {
-                                    assert!(!exch, "{tag}");
-                                    let l = result.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                                    assert_eq!(l.calls_to("dx.op.barrier").len(), 0, "{tag}");
                                     validate_dxil(&l.dxil);
                                 }
                                 (ExchangeMode::None, _) => {
@@ -18759,6 +18914,60 @@ mod wave64_barrier_gating_tests {
                                 _ => panic!("unexpected state {tag}: mode={mode:?}"),
                             }
                         }
+                    }
+                }
+            }
+
+            // 5b. WideBranch on a scalar branch without wave_any (st.wave_any[d] == None)
+            for &group in &groups {
+                for &storage in &bools {
+                    let lds_granules = if storage { 0 } else { 64 };
+                    let native = build_cs([group, 1, 1], lds_granules, |code| {
+                        emit_per_lane_s6(code);
+                        push_v_mov_src(code, 3, 128);
+                        push_s_cmp_eq_u32(code, 6, 129);
+                        let to_skip = code.len();
+                        code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
+                        push_v_readfirstlane_b32(code, 8, 0);
+                        push_v_mov_src(code, 3, 8);
+                        let skip = code.len();
+                        patch_s_cbranch(code, to_skip, 0x004, skip);
+                        push_image_store_2d(code, 3, 0, 12);
+                    });
+                    let p0 = crate::spill::build(&native).expect("ir build");
+                    let cmp_b = block_of_inst(&p0, "s_cmp_eq_u32");
+                    let wide: HashSet<usize> = [cmp_b].into_iter().collect();
+                    let st_wide =
+                        crate::structure::structure_wide(&p0, &wide).expect("structure_wide");
+                    assert!(st_wide.wide.contains(&cmp_b));
+                    assert!(
+                        st_wide.wave_any[cmp_b].is_none(),
+                        "scalar s_cbranch_scc0 must have wave_any == None"
+                    );
+                    let body_b = block_of_inst(&p0, "v_readfirstlane_b32");
+
+                    for &local in &bools {
+                        let (p, st, io, res, result) =
+                            run_cell(&native, Some(&st_wide), local, true, storage, 8190);
+                        let ctx = Context {
+                            io: Some(&io),
+                            threads: Some([group, 1, 1]),
+                            native: Some(&native),
+                            res: Some(&res),
+                            own_bits: None,
+                            local,
+                            exchange_storage: storage && !local,
+                        };
+                        let u = Uniformity::analyze(&p, &st, group, &ctx).expect("analyze");
+                        let tag = format!(
+                            "WideBranch(scalar no wave_any) group={group} local={local} storage={storage}"
+                        );
+                        assert!(!u.once_barrier(body_b), "{tag}");
+                        assert!(
+                            result.is_err(),
+                            "{tag}: scalar wide branch without wave_any must refuse; got {:?}",
+                            result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                        );
                     }
                 }
             }
@@ -18860,6 +19069,83 @@ mod wave64_barrier_gating_tests {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn sop_exec_hi_writes_rejected_as_lane_mask() {
+        with_host_max_wave(32, || {
+            for variant in ["s_add_u32", "s_and_b32", "s_lshl_b64"] {
+                // (a) Non-scc_some SOP writing exec_hi (EXEC+1) or EXEC followed by s_cbranch_scc0:
+                // Lower::sop must reject EXEC+1 writes with LANE_MASK so neither exec_hi nor SCC
+                // lowers as a plain per-lane scalar op.
+                let native = build_cs([64, 1, 1], 0, |code| {
+                    // PerLane SGPR s4 (1 on even lanes, 2 on odd lanes), s5 = 0.
+                    push_v_and_b32(code, 1, 129, 0);
+                    push_v_cmp_ne_u32_vcc(code, 128, 1);
+                    let to_arm2 = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    push_s_mov_src(code, 4, 129);
+                    let to_join = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes());
+                    let arm2 = code.len();
+                    patch_s_cbranch(code, to_arm2, 0x007, arm2);
+                    push_s_mov_src(code, 4, 130);
+                    let join = code.len();
+                    patch_s_cbranch(code, to_join, 0x002, join);
+                    push_s_mov_src(code, 5, 128);
+                    push_v_mov_src(code, 8, 128);
+                    match variant {
+                        "s_add_u32" => push_s_add_u32(code, crate::ir::EXEC + 1, 4, 129),
+                        "s_and_b32" => push_s_and_b32(code, crate::ir::EXEC + 1, 4, 129),
+                        "s_lshl_b64" => push_s_lshl_b64(code, crate::ir::EXEC, 4, 129),
+                        _ => unreachable!(),
+                    }
+                    // Restore EXEC without touching SCC so the test isolates the SOP's own
+                    // EXEC+1/SCC lowering rather than an opaque EXEC guard on image_store_2d.
+                    push_s_mov_b64(code, crate::ir::EXEC, 193);
+                    let to_skip = code.len();
+                    code.extend_from_slice(&0u32.to_le_bytes()); // s_cbranch_scc0 skip
+                    push_v_mov_src(code, 8, 135);
+                    let skip = code.len();
+                    patch_s_cbranch(code, to_skip, 0x004, skip);
+                    push_image_store_2d(code, 8, 0, 12);
+                });
+                let run = lower_once(&native);
+                assert!(
+                    matches!(
+                        &run.result,
+                        Err(ShaderError::Unsupported { what, .. }) if *what == LANE_MASK
+                    ),
+                    "{variant} writing EXEC/EXEC+1 (SCC consumer) must be rejected as LANE_MASK; got {:?}",
+                    run.result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                );
+            }
+
+            // (b) Direct read of exec_hi written by s_add_u32 / s_and_b32 must also fail with LANE_MASK.
+            for variant in ["s_add_u32", "s_and_b32"] {
+                let native = build_cs([64, 1, 1], 0, |code| {
+                    push_s_mov_src(code, 4, 129);
+                    match variant {
+                        "s_add_u32" => push_s_add_u32(code, crate::ir::EXEC + 1, 4, 129),
+                        "s_and_b32" => push_s_and_b32(code, crate::ir::EXEC + 1, 4, 129),
+                        _ => unreachable!(),
+                    }
+                    push_s_mov_src(code, 6, crate::ir::EXEC + 1);
+                    push_s_mov_b64(code, crate::ir::EXEC, 193);
+                    push_v_mov_src(code, 8, 6);
+                    push_image_store_2d(code, 8, 0, 12);
+                });
+                let run = lower_once(&native);
+                assert!(
+                    matches!(
+                        &run.result,
+                        Err(ShaderError::Unsupported { what, .. }) if *what == LANE_MASK
+                    ),
+                    "{variant} writing exec_hi (exec_hi consumer) must be rejected as LANE_MASK; got {:?}",
+                    run.result.as_ref().map(|l| (l.wave_size, l.calls_to("dx.op.barrier").len()))
+                );
             }
         });
     }
