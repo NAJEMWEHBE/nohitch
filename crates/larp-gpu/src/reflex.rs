@@ -405,14 +405,71 @@ fn load() -> Result<Api, String> {
     Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
-/// The counter the frames' numbers come from (the first is 1), and the
-/// highest frame number already presented so presented frame IDs are strictly
-/// monotonic even when ticked and unticked frames mix.
-static LAST: AtomicU64 = AtomicU64::new(0);
-static LAST_PRESENTED: AtomicU64 = AtomicU64::new(0);
+/// How many contiguous fallback IDs a single reservation carves out strictly
+/// below `next_tick`. Strictly larger than the maximum in-flight pipeline depth
+/// (`POSTED + 3`) so draining stale frames after an unticked present never
+/// advances `next_tick` again.
+const FALLBACK_RESERVE: u64 = 16;
 
-fn number() -> u64 {
-    LAST.fetch_add(1, Relaxed) + 1
+/// Sequences Reflex frame IDs across the update, render, and submit/present
+/// threads so presented IDs stay strictly monotonic and never collide with
+/// ticked IDs, while self-healing back to exact `SimulationStart ==
+/// PresentStart` matching after any unticked or out-of-order present.
+struct FrameSequencer {
+    next_tick: u64,
+    last_presented: u64,
+    fallback_next: u64,
+    fallback_end: u64,
+}
+
+impl FrameSequencer {
+    const fn new() -> Self {
+        Self { next_tick: 1, last_presented: 0, fallback_next: 1, fallback_end: 0 }
+    }
+
+    fn alloc_tick(&mut self) -> u64 {
+        let id = self.next_tick;
+        self.next_tick = self.next_tick.saturating_add(1);
+        id
+    }
+
+    fn alloc_fallback(&mut self) -> u64 {
+        if self.fallback_next <= self.fallback_end && self.fallback_next > self.last_presented {
+            let id = self.fallback_next;
+            self.fallback_next = self.fallback_next.saturating_add(1);
+            return id;
+        }
+        let start = self.next_tick.max(self.last_presented.saturating_add(1));
+        self.next_tick = start.saturating_add(FALLBACK_RESERVE);
+        self.fallback_next = start.saturating_add(1);
+        self.fallback_end = start.saturating_add(FALLBACK_RESERVE - 1);
+        start
+    }
+
+    fn present(&mut self, candidate: Option<u64>) -> (u64, bool) {
+        let (frame, matched) = match candidate {
+            Some(c) if c > self.last_presented => (c, true),
+            _ => (self.alloc_fallback(), false),
+        };
+        self.last_presented = frame;
+        (frame, matched)
+    }
+}
+
+fn sequencer() -> std::sync::MutexGuard<'static, FrameSequencer> {
+    static SEQUENCER: Mutex<FrameSequencer> = Mutex::new(FrameSequencer::new());
+    SEQUENCER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the present currently in flight (`PRESENTING`) matched a ticked frame.
+static PRESENTING_TICKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn presenting_ticked() -> bool {
+    PRESENTING_TICKED.load(Relaxed)
+}
+
+pub(crate) fn diag_counts() -> (u64, u64) {
+    (OF_A_TICK.load(Relaxed), OF_THEIR_OWN.load(Relaxed))
 }
 
 /// The frame of the tick being run (only the update thread ticks), and the
@@ -477,7 +534,7 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     // Numbered first: Streamline's sleep is for the frame about to begin.
-    let frame = number();
+    let frame = sequencer().alloc_tick();
     {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
@@ -531,7 +588,7 @@ pub fn frame_posted(token: u64) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
+    let frame = if built != 0 { (built, true) } else { (sequencer().alloc_fallback(), false) };
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -546,7 +603,7 @@ pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
+        let frame = submitting.posted.pop_front().unwrap_or_else(|| (sequencer().alloc_fallback(), false));
         submitting.current = Some(frame);
         frame.0
     };
@@ -557,11 +614,38 @@ pub(crate) fn submit_begin() {
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
-    let (candidate, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    let last_presented = LAST_PRESENTED.load(Relaxed);
-    let frame = monotonic_present_frame(candidate, last_presented, number);
-    LAST_PRESENTED.fetch_max(frame, Relaxed);
-    if ticked && frame == candidate { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    let (candidate, ticked) = match submitting().current.take() {
+        Some((frame, ticked)) => (Some(frame), ticked),
+        None => (None, false),
+    };
+    let (frame, matched) = {
+        let mut seq = sequencer();
+        let prev_presented = seq.last_presented;
+        let (frame, matched) = seq.present(candidate);
+        if crate::dlssfg::diag_enabled() {
+            static WAS_FALLBACK: AtomicBool = AtomicBool::new(false);
+            if !(ticked && matched) {
+                WAS_FALLBACK.store(true, Relaxed);
+                tracing::info!(
+                    candidate = ?candidate,
+                    ticked,
+                    prev_presented,
+                    assigned = frame,
+                    "DLSS-FG diag: reflex present used fallback frame ID"
+                );
+            } else if WAS_FALLBACK.swap(false, Relaxed) {
+                tracing::info!(
+                    frame,
+                    prev_presented,
+                    "DLSS-FG diag: reflex present resynced to ticked frame ID"
+                );
+            }
+        }
+        (frame, matched)
+    };
+    let is_ticked = ticked && matched;
+    if is_ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    PRESENTING_TICKED.store(is_ticked, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -571,6 +655,7 @@ pub(crate) fn present_begin() -> u64 {
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
     PRESENTING.store(0, Relaxed);
+    PRESENTING_TICKED.store(false, Relaxed);
     if frame != 0
         && let Some(api) = api()
     {
@@ -604,6 +689,7 @@ fn pending_or_forced(wanted: u8, given: u8, expected: u8) -> Option<String> {
 /// Ensures presented frame numbers are strictly monotonic even when ticked
 /// and unticked frames mix (Streamline's present-side tracking breaks if a
 /// presented frame index repeats or goes backwards).
+#[cfg(test)]
 pub(crate) fn monotonic_present_frame(candidate: u64, last_presented: u64, next_fresh: impl FnOnce() -> u64) -> u64 {
     if candidate > last_presented {
         candidate
@@ -665,5 +751,136 @@ mod tests {
         assert_eq!(monotonic_present_frame(100, 102, || 103), 103);
         assert_eq!(monotonic_present_frame(102, 102, || 103), 103);
         assert_eq!(monotonic_present_frame(1, 0, || 2), 1);
+    }
+
+    #[test]
+    fn pipelined_frames_recover_tick_matching_after_an_unticked_present() {
+        for depth in [1usize, 2, 3] {
+            let mut seq = FrameSequencer::new();
+            let mut pipeline: VecDeque<u64> = VecDeque::new();
+            let mut prev_presented = 0u64;
+
+            // Warm up steady pipelined gameplay.
+            for _ in 0..depth {
+                pipeline.push_back(seq.alloc_tick());
+            }
+            for _ in 0..5 {
+                let candidate = pipeline.pop_front().unwrap();
+                let (frame, matched) = seq.present(Some(candidate));
+                assert!(frame > prev_presented, "depth={depth}: monotonic");
+                assert!(matched, "depth={depth}: steady state must match tick");
+                prev_presented = frame;
+                pipeline.push_back(seq.alloc_tick());
+            }
+
+            // One unticked present (e.g. re-present with token != 0 during brief no_inputs).
+            let (unticked_frame, matched) = seq.present(None);
+            assert!(unticked_frame > prev_presented, "depth={depth}: unticked monotonic");
+            assert!(!matched);
+            prev_presented = unticked_frame;
+
+            // Subsequent pipelined gameplay must recover exact tick matching within `depth` frames
+            // and never stay latched in SimulationStart != PresentStart desync.
+            let mut recovered_at = None;
+            for step in 0..20 {
+                pipeline.push_back(seq.alloc_tick());
+                let candidate = pipeline.pop_front().unwrap();
+                let (frame, matched) = seq.present(Some(candidate));
+                assert!(frame > prev_presented, "depth={depth} step={step}: monotonic");
+                prev_presented = frame;
+                if matched && recovered_at.is_none() {
+                    recovered_at = Some(step);
+                }
+                if recovered_at.is_some() {
+                    assert!(matched, "depth={depth} step={step}: stayed matched after recovery");
+                }
+            }
+            assert!(
+                recovered_at.is_some_and(|s| s <= depth),
+                "depth={depth}: expected recovery within {depth} frames, got {recovered_at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipelined_frames_recover_after_unticked_frame_posted_while_tick_in_flight() {
+        let mut seq = FrameSequencer::new();
+        let mut posted: VecDeque<(u64, bool)> = VecDeque::new();
+
+        // Update thread starts tick T1, render thread posts an unticked frame before T1 flips,
+        // then T1 flips and posts behind the unticked frame.
+        let t1 = seq.alloc_tick();
+        let unticked = seq.alloc_fallback();
+        posted.push_back((unticked, false));
+        posted.push_back((t1, true));
+
+        let (p0, _) = seq.present(Some(posted.pop_front().unwrap().0));
+        let mut prev = p0;
+
+        // Resume steady gameplay with 2-frame pipeline.
+        let mut matched_after_drain = 0usize;
+        for _ in 0..10 {
+            let t = seq.alloc_tick();
+            posted.push_back((t, true));
+            let (cand, ticked) = posted.pop_front().unwrap();
+            let (frame, matched) = seq.present(Some(cand));
+            assert!(frame > prev);
+            prev = frame;
+            if ticked && matched {
+                matched_after_drain += 1;
+            }
+        }
+        assert!(matched_after_drain >= 8, "expected rapid resync, only {matched_after_drain}/10 matched");
+    }
+
+    #[test]
+    fn long_unticked_menu_stretch_stays_monotonic_unique_and_resyncs_on_gameplay() {
+        use std::collections::HashSet;
+
+        let mut seq = FrameSequencer::new();
+        let mut seen_ticks = HashSet::new();
+        let mut seen_fallbacks = HashSet::new();
+        let mut prev_presented = 0u64;
+
+        // Two in-flight ticks before menu opens.
+        let mut pipeline = VecDeque::new();
+        for _ in 0..2 {
+            let t = seq.alloc_tick();
+            assert!(seen_ticks.insert(t));
+            pipeline.push_back(t);
+        }
+
+        // 200 unticked menu presents (interleaved with occasional ticks that get dropped).
+        for i in 0..200 {
+            if i % 10 == 0 {
+                let t = seq.alloc_tick();
+                assert!(seen_ticks.insert(t));
+                assert!(!seen_fallbacks.contains(&t), "tick collided with fallback {t}");
+            }
+            let (frame, matched) = seq.present(None);
+            assert!(!matched);
+            assert!(frame > prev_presented);
+            assert!(!seen_ticks.contains(&frame), "fallback collided with tick {frame}");
+            seen_fallbacks.insert(frame);
+            prev_presented = frame;
+        }
+
+        // Gameplay resumes with depth-2 pipeline: must recover exact tick matching within 2 frames.
+        let mut recovered = false;
+        for step in 0..10 {
+            let t = seq.alloc_tick();
+            assert!(seen_ticks.insert(t));
+            assert!(!seen_fallbacks.contains(&t), "tick collided with fallback {t}");
+            pipeline.push_back(t);
+            let cand = pipeline.pop_front().unwrap();
+            let (frame, matched) = seq.present(Some(cand));
+            assert!(frame > prev_presented);
+            prev_presented = frame;
+            if step >= 2 {
+                assert!(matched, "step {step} should match tick {cand}, got {frame}");
+                recovered = true;
+            }
+        }
+        assert!(recovered);
     }
 }

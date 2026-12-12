@@ -497,8 +497,6 @@ pub(crate) struct Dispatched {
 struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
-    /// Width, height and format of the title's two textures.
-    made_for: [CopyKey; 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -518,7 +516,28 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// Ring depth for copied depth and motion vector textures so a pipelined
+/// frame's upscaler dispatch never overwrites the previous frame's inputs
+/// while they are still in flight before `Present`.
+const INPUT_COPIES_RING: usize = 3;
+
+struct InputCopiesRing {
+    slots: [Arc<InputCopies>; INPUT_COPIES_RING],
+    next: usize,
+    made_for: [CopyKey; 2],
+}
+
+static COPIES: Mutex<Option<InputCopiesRing>> = Mutex::new(None);
+
+/// Env-gated (default off) diagnostic logging for DLSS-G dropout play-tests
+/// (`LARP_DLSSFG_DIAG=1`).
+pub(crate) fn diag_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_DLSSFG_DIAG")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -593,14 +612,18 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Our copies for a depth and a motion vector texture of the title: the next
+/// slot in the ring if its shape fits, else a fresh [`INPUT_COPIES_RING`]-slot
+/// ring.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
+    let shape = [depth_key, vectors_key];
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
+    if let Some(ring) = slot.as_mut().filter(|r| r.made_for == shape) {
+        let idx = ring.next;
+        ring.next = (idx + 1) % INPUT_COPIES_RING;
+        return Some(ring.slots[idx].clone());
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -609,19 +632,23 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: [depth_key, vectors_key],
-    });
-    COPIES_MADE.fetch_add(1, Relaxed);
+    let make_pair = || {
+        Some(Arc::new(InputCopies {
+            depth: texture(&like(depth_desc), INPUT_REST)?,
+            vectors: texture(&like(vectors_desc), INPUT_REST)?,
+        }))
+    };
+    let slots = [make_pair()?, make_pair()?, make_pair()?];
+    let first = slots[0].clone();
+    COPIES_MADE.fetch_add(INPUT_COPIES_RING as u64, Relaxed);
     tracing::debug!(
         depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+        ring = INPUT_COPIES_RING,
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
-    Some(made)
+    *slot = Some(InputCopiesRing { slots, next: 1 % INPUT_COPIES_RING, made_for: shape });
+    Some(first)
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -633,19 +660,33 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+        if diag_enabled() {
+            tracing::info!("DLSS-FG diag: dispatched skipped (missing host depth or motion vectors)");
+        }
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors) else {
+        if diag_enabled() {
+            tracing::info!("DLSS-FG diag: dispatched skipped (input_copies allocation failed)");
+        }
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
     if crate::list::resource_use_needs_direct(list, d.depth, COPY_SOURCE)
         || crate::list::resource_use_needs_direct(list, d.vectors, COPY_SOURCE)
     {
+        if diag_enabled() {
+            tracing::info!("DLSS-FG diag: dispatched skipped (resource_use_needs_direct)");
+        }
         list.request_direct_retry();
         return;
     }
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
     if list.has_needs_direct_retry() {
+        if diag_enabled() {
+            tracing::info!("DLSS-FG diag: dispatched skipped (has_needs_direct_retry)");
+        }
         return;
     }
     list.flush_barriers();
@@ -708,7 +749,16 @@ pub(crate) fn submitted(lists: &[This]) {
             let (_, mut inputs) = pending.remove(i);
             let mut submitted = held(&SUBMITTED);
             // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            if let Some(earlier) = submitted.as_ref() {
+                if diag_enabled() {
+                    tracing::info!(
+                        earlier_reset = earlier.reset,
+                        new_reset = inputs.reset,
+                        "DLSS-FG diag: submitted dispatch overwrote an unpresented dispatch"
+                    );
+                }
+                inputs.reset |= earlier.reset;
+            }
             *submitted = Some(inputs);
         }
     }
@@ -1587,6 +1637,7 @@ fn streamline_off() {
     forget_inputs();
     *held(&SL_EARLIER) = None;
     *held(&SL_WATCHDOG) = DlssgWatchdog::new();
+    held(&SL_PRESENT_CLOCK).clear();
     *held(&SL_LAST_OFF_REASON) = None;
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
@@ -1680,27 +1731,64 @@ fn streamline_frame(
     let inputs = held(&SUBMITTED).take();
     let frame = crate::reflex::presenting_frame();
     let mut earlier = held(&SL_EARLIER);
-    let off = |earlier: &mut Option<View>, counter: Option<&AtomicU64>, reason: &'static str| {
+    let off = |earlier: &mut Option<View>,
+               counter: Option<&AtomicU64>,
+               retain_when_off: bool,
+               reset_watchdog: bool,
+               reason: &'static str| {
         if let Some(c) = counter {
             c.fetch_add(1, Relaxed);
         }
         SL_PRESENT_ON.store(false, Relaxed);
         stepped_aside();
         *earlier = None;
+        if reset_watchdog {
+            held(&SL_WATCHDOG).note_off();
+        }
         clear_streamline_tags();
-        crate::streamline::dlssg(false, count);
+        if retain_when_off {
+            crate::streamline::dlssg(false, count);
+        } else {
+            crate::streamline::dlssg_release(count);
+        }
         note_off_reason(reason);
         false
     };
-    if held(&SL_WATCHDOG).take_rearm() {
-        return off(&mut earlier, None, "watchdog_rearm (clean off frame before re-enabling with reset)");
+    static NO_INPUTS_STREAK: AtomicU64 = AtomicU64::new(0);
+    if let Some(plan) = held(&SL_WATCHDOG).take_rearm_plan() {
+        crate::reflex::refresh_streamline_mode();
+        let reason = if plan.hard_reset {
+            "watchdog_rearm_hard (releasing DLSS-G resources before re-enabling with reset)"
+        } else {
+            "watchdog_rearm (clean off frame before re-enabling with reset)"
+        };
+        return off(&mut earlier, None, !plan.hard_reset, false, reason);
     }
     if plain {
-        return off(&mut earlier, Some(&STEPPED_ASIDE), "plain_readback");
+        return off(&mut earlier, Some(&STEPPED_ASIDE), true, true, "plain_readback");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, Some(&NO_INPUTS), "no_inputs (menu/loading)") };
+    let Some(inputs) = inputs else {
+        let streak = NO_INPUTS_STREAK.fetch_add(1, Relaxed) + 1;
+        if diag_enabled() && streak == 1 {
+            tracing::info!(
+                frame,
+                reflex_ticked = crate::reflex::presenting_ticked(),
+                "DLSS-FG diag: no_inputs streak started"
+            );
+        }
+        return off(&mut earlier, Some(&NO_INPUTS), true, true, "no_inputs (menu/loading)");
+    };
+    let prev_no_inputs = NO_INPUTS_STREAK.swap(0, Relaxed);
+    if diag_enabled() && prev_no_inputs > 0 {
+        tracing::info!(
+            frames = prev_no_inputs,
+            frame,
+            reflex_ticked = crate::reflex::presenting_ticked(),
+            "DLSS-FG diag: inputs resumed after no_inputs streak"
+        );
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, Some(&NO_CAMERA), "no_camera");
+        return off(&mut earlier, Some(&NO_CAMERA), true, true, "no_camera");
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -1709,7 +1797,7 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "no_reflex_frame");
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), true, true, "no_reflex_frame");
     }
     // Ensure Reflex stays on while DLSS-G is active (NVIDIA requires it).
     crate::reflex::set_dlssg_active(true);
@@ -1744,14 +1832,14 @@ fn streamline_frame(
     constants.reset = u8::from(reset);
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "set_constants_failed");
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), true, true, "set_constants_failed");
     }
     let mut side = held(&SL_SIDE);
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
     let Some(p) = side.as_mut() else {
-        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "no_presenting_side");
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), true, true, "no_presenting_side");
     };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
@@ -1810,11 +1898,11 @@ fn streamline_frame(
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
     if !ran || !tagged {
-        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "tag_or_copy_list_failed");
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), true, true, "tag_or_copy_list_failed");
     }
     SL_TAGGED.store(true, Relaxed);
     if !crate::streamline::dlssg(true, count) {
-        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), "dlssg_set_options_failed");
+        return off(&mut earlier, Some(&FAILED[Generator::Dlss.index()]), true, true, "dlssg_set_options_failed");
     }
     SL_PRESENT_ON.store(true, Relaxed);
     SL_PRESENT_HUDLESS.store(hudless.is_some(), Relaxed);
@@ -1839,18 +1927,38 @@ const fn generated_this_present(presented: u32, each: u32) -> u32 {
 }
 
 pub(crate) fn after_present() {
+    let now = Instant::now();
     if !SL_PRESENT_ON.swap(false, Relaxed) {
+        held(&SL_PRESENT_CLOCK).record_off(now);
         return;
     }
-    let now = Instant::now();
-    static LAST_PRESENT: Mutex<Option<Instant>> = Mutex::new(None);
-    let frame_interval_ms = held(&LAST_PRESENT)
-        .replace(now)
-        .map_or(16.6, |prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+    let frame_interval_ms = held(&SL_PRESENT_CLOCK).record_on(now);
 
     let Some(state) = crate::streamline::dlssg_state() else {
         return;
     };
+    if diag_enabled() {
+        static LAST_SHOWN: AtomicU32 = AtomicU32::new(0);
+        let prev = LAST_SHOWN.swap(state.presented, Relaxed);
+        let dropped = prev >= 2 && state.presented <= 1;
+        let resumed = prev <= 1 && state.presented >= 2;
+        if dropped || resumed {
+            let (ticked_total, fallback_total) = crate::reflex::diag_counts();
+            tracing::info!(
+                event = if dropped { "dropped_to_1" } else { "resumed_generating" },
+                prev_presented = prev,
+                presented_each = state.presented,
+                frame = crate::reflex::presenting_frame(),
+                reflex_ticked = crate::reflex::presenting_ticked(),
+                interval_ms = format_args!("{frame_interval_ms:.1}"),
+                status = format_args!("{:#x}", state.status),
+                vram_warn = state.vram_warn,
+                reflex_ticked_total = ticked_total,
+                reflex_fallback_total = fallback_total,
+                "DLSS-FG diag: interpolation state transition"
+            );
+        }
+    }
     let generated_now = generated_this_present(state.presented, SL_EACH.load(Relaxed));
     // The panel's shown rate (F9) and diagnostics count the frames Streamline
     // actually added to this present.
@@ -1972,16 +2080,56 @@ enum WatchdogAction {
     StatusError(u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RearmPlan {
+    tries: u32,
+    hard_reset: bool,
+}
+
+#[derive(Default)]
+struct PresentClock {
+    last: Option<Instant>,
+}
+
+impl PresentClock {
+    const fn new() -> Self {
+        Self { last: None }
+    }
+
+    fn record_off(&mut self, now: Instant) {
+        self.last = Some(now);
+    }
+
+    fn record_on(&mut self, now: Instant) -> f64 {
+        self.last.replace(now).map_or(16.6, |prev| now.duration_since(prev).as_secs_f64() * 1000.0)
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
+static SL_PRESENT_CLOCK: Mutex<PresentClock> = Mutex::new(PresentClock::new());
+
 struct DlssgWatchdog {
     stuck_presents: u32,
     stuck_since: Option<Instant>,
     rearms: u32,
-    rearm_pending: bool,
+    rearm_pending: Option<u32>,
 }
 
 impl DlssgWatchdog {
     const fn new() -> Self {
-        Self { stuck_presents: 0, stuck_since: None, rearms: 0, rearm_pending: false }
+        Self { stuck_presents: 0, stuck_since: None, rearms: 0, rearm_pending: None }
+    }
+
+    fn note_off(&mut self) {
+        self.stuck_presents = 0;
+        self.stuck_since = None;
+    }
+
+    fn take_rearm_plan(&mut self) -> Option<RearmPlan> {
+        self.rearm_pending.take().map(|tries| RearmPlan { tries, hard_reset: tries >= 2 })
     }
 
     fn cooldown_for(rearms: u32) -> Duration {
@@ -2016,14 +2164,15 @@ impl DlssgWatchdog {
             self.stuck_presents = 0;
             self.stuck_since = None;
             self.rearms = self.rearms.saturating_add(1);
-            self.rearm_pending = true;
+            self.rearm_pending = Some(self.rearms);
             return WatchdogAction::Rearm { tries: self.rearms, presents };
         }
         WatchdogAction::None
     }
 
+    #[cfg(test)]
     fn take_rearm(&mut self) -> bool {
-        std::mem::take(&mut self.rearm_pending)
+        self.take_rearm_plan().is_some()
     }
 }
 
@@ -2037,6 +2186,8 @@ pub(crate) fn before_resize() {
         crate::streamline::dlssg(false, SL_EACH.load(Relaxed));
         SL_PRESENT_ON.store(false, Relaxed);
         *held(&SL_EARLIER) = None;
+        held(&SL_WATCHDOG).note_off();
+        held(&SL_PRESENT_CLOCK).clear();
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();
         }
@@ -2416,6 +2567,60 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(w.observe(t0, 1 << 1, 1, 16.6, true), WatchdogAction::StatusError(1 << 1));
         assert!(!w.take_rearm());
+    }
+
+    #[test]
+    fn watchdog_resets_stuck_streak_across_non_watchdog_off_stretches() {
+        let mut w = DlssgWatchdog::new();
+        let t0 = Instant::now();
+        // Accumulate 119 stuck presents over 6 s right before a menu opens.
+        for i in 0..119 {
+            assert_eq!(w.observe(t0 + Duration::from_millis(i * 55), 0, 1, 55.0, true), WatchdogAction::None);
+        }
+        // Leaving gameplay for menu/loading must clear the accumulated stuck streak.
+        w.note_off();
+        // First present back from menu must NOT immediately trigger re-arm from pre-menu count.
+        assert_eq!(w.observe(t0 + Duration::from_secs(10), 0, 1, 55.0, true), WatchdogAction::None);
+        assert!(!w.take_rearm());
+    }
+
+    #[test]
+    fn watchdog_escalates_to_hard_release_on_second_and_later_rearms() {
+        let mut w = DlssgWatchdog::new();
+        let t0 = Instant::now();
+        for i in 0..120 {
+            let _ = w.observe(t0 + Duration::from_millis(i * 55), 0, 1, 55.0, true);
+        }
+        // 1st re-arm: soft (retains resources to avoid stutter).
+        assert_eq!(w.take_rearm_plan(), Some(RearmPlan { tries: 1, hard_reset: false }));
+
+        // Still stuck after 1st re-arm: 2nd re-arm escalates to hard resource release.
+        let t1 = t0 + Duration::from_secs(8);
+        for i in 0..120 {
+            let _ = w.observe(t1 + Duration::from_millis(i * 55), 0, 1, 55.0, true);
+        }
+        let action = w.observe(t1 + Duration::from_secs(12), 0, 1, 55.0, true);
+        assert!(matches!(action, WatchdogAction::Rearm { tries: 2, .. }));
+        assert_eq!(w.take_rearm_plan(), Some(RearmPlan { tries: 2, hard_reset: true }));
+    }
+
+    #[test]
+    fn present_clock_tracks_off_presents_and_clears_across_resets() {
+        let mut clock = PresentClock::new();
+        let t0 = Instant::now();
+        // First on present uses nominal interval.
+        assert!((clock.record_on(t0) - 16.6).abs() < 0.01);
+        // 3 seconds of off presents (menu/loading) at ~16.7 ms each.
+        for i in 1..=180 {
+            clock.record_off(t0 + Duration::from_millis(i * 17));
+        }
+        // First resumed on present 50 ms after the last off present must measure ~50 ms, NOT ~3110 ms.
+        let resumed = clock.record_on(t0 + Duration::from_millis(180 * 17 + 50));
+        assert!(resumed < 100.0, "expected ~50 ms after off gap, got {resumed:.1} ms");
+        // After clear() (resize/full off), next on present must not measure the gap either.
+        clock.clear();
+        let after_resize = clock.record_on(t0 + Duration::from_secs(20));
+        assert!(after_resize < 100.0, "expected nominal after clear(), got {after_resize:.1} ms");
     }
 }
 
