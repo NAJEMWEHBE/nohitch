@@ -136,15 +136,257 @@ unsafe impl Sync for Host {}
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
 static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
-/// Submissions started and finished (waited for).
+/// Host submissions started and finished (waited for or landed).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Host submissions started so far, and the number up to which they have
-/// finished: what is noted at the first is read by no list the card may
-/// still run once the second has reached it.
+/// Monotonic lifetime epoch published by [`LIFETIME`] when `LARP_ASYNC_SUBMIT=1`:
+/// - `LIFETIME_ISSUED`: highest sequence number issued to any queued, held, or
+///   started submission.
+/// - `LIFETIME_FINISHED`: highest sequence number `k` such that every sequence
+///   `1..=k` has either finished on the GPU (`FINISHED >= sub`) or completed as
+///   a no-op (empty Execute, empty order, Queue release, or panic before submit).
+///
+/// Invariant (async submit enabled):
+/// 1. `LIFETIME_FINISHED <= LIFETIME_ISSUED`, and both are monotonically
+///    non-decreasing.
+/// 2. Every queued `SubmitOp::Execute`, `Held::Run`, active executing part, or
+///    in-flight GPU submission owns a reference on its `seq <= LIFETIME_ISSUED`
+///    in `LIFETIME.open`.
+/// 3. `LIFETIME_FINISHED == open.keys().next().map_or(issued, |&min| min - 1)`.
+///
+/// When `LARP_ASYNC_SUBMIT` is unset (the default), [`async_lifetime_active`]
+/// is `false`: `LIFETIME` is never locked or updated, and every stamp consumer
+/// reads `(STARTED, FINISHED)` directly, matching `dev/fps`.
+static LIFETIME_ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIFETIME_FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct LifetimeState {
+    issued: u64,
+    /// Open sequence numbers -> live reference count (> 0).
+    open: std::collections::BTreeMap<u64, u32>,
+    /// In-flight host submission number -> sequence number(s) bound to it.
+    bound_to_sub: std::collections::BTreeMap<u64, Vec<u64>>,
+    /// Highest `FINISHED` host submission already drained from `bound_to_sub`.
+    last_finished_sub: u64,
+}
+
+impl LifetimeState {
+    const fn new() -> Self {
+        Self {
+            issued: 0,
+            open: std::collections::BTreeMap::new(),
+            bound_to_sub: std::collections::BTreeMap::new(),
+            last_finished_sub: 0,
+        }
+    }
+
+    fn safe(&self) -> u64 {
+        match self.open.keys().next() {
+            Some(&min_open) => min_open.saturating_sub(1),
+            None => self.issued,
+        }
+    }
+
+    fn allocate_one(&mut self) -> u64 {
+        self.issued += 1;
+        let seq = self.issued;
+        self.open.insert(seq, 1);
+        LIFETIME_ISSUED.store(seq, Ordering::Release);
+        seq
+    }
+
+    fn add_ref(&mut self, seq: u64) {
+        *self.open.entry(seq).or_insert(0) += 1;
+    }
+
+    fn release_ref(&mut self, seq: u64) {
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.open.entry(seq) {
+            let count = e.get_mut();
+            if *count <= 1 {
+                e.remove();
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+static LIFETIME: Mutex<LifetimeState> = Mutex::new(LifetimeState::new());
+
+#[cfg(test)]
+/// Test override for [`async_lifetime_active`]:
+/// 0 = follow `late() && async_submit_enabled()`, 1 = force off, 2 = force on.
+static TEST_ASYNC_LIFETIME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether async lifetime sequence tracking is active (`LARP_ASYNC_SUBMIT=1`
+/// with late submissions). Always `false` on the default-off path.
+#[inline]
+pub(crate) fn async_lifetime_active() -> bool {
+    #[cfg(test)]
+    {
+        match TEST_ASYNC_LIFETIME.load(Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    late() && crate::queue::async_submit_enabled()
+}
+
+/// Host submissions started (or queued, when async submit is enabled) so far,
+/// and the number up to which they have finished: what is noted at the first is
+/// read by no list the card may still run once the second has reached it.
 pub(crate) fn submissions() -> (u64, u64) {
-    (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+    if !async_lifetime_active() {
+        return (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire));
+    }
+    let issued = LIFETIME_ISSUED.load(Ordering::Acquire);
+    let finished = LIFETIME_FINISHED.load(Ordering::Acquire);
+    (issued, finished.min(issued))
+}
+
+#[inline]
+fn lifetime_finished() -> u64 {
+    if !async_lifetime_active() {
+        return FINISHED.load(Ordering::Acquire);
+    }
+    LIFETIME_FINISHED.load(Ordering::Acquire)
+}
+
+thread_local! {
+    /// Sequence number owned by the currently executing async submission part
+    /// on this thread. Consumed by [`start_submission`] (moving the ref into
+    /// `bound_to_sub`) or completed as a no-op by [`ActiveSubmitTicket::drop`]
+    /// if the part returns without submitting (e.g. empty order).
+    static ACTIVE_TICKET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Monotonic lifetime ticket for a queued or held async submission (or one
+/// part of a multi-part `SubmitOp::Execute`). Dropping an unconsumed ticket
+/// completes its sequence reference as a no-op so no consumer is ever stranded.
+pub(crate) struct SubmitTicket {
+    seq: Option<u64>,
+}
+
+impl SubmitTicket {
+    /// Allocates a new monotonic sequence number before enqueuing onto `larp-submit`.
+    pub(crate) fn reserve() -> Self {
+        let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = state.allocate_one();
+        Self { seq: Some(seq) }
+    }
+
+    /// Allocates a ticket only when async lifetime tracking is active; returns
+    /// `None` on the default-off path without locking or modifying counters.
+    pub(crate) fn reserve_if_active() -> Option<Self> {
+        async_lifetime_active().then(Self::reserve)
+    }
+
+    /// Shares this ticket's sequence number with an additional part (e.g. an
+    /// immediate run or `Held::Run` split from a multi-part `SubmitOp::Execute`).
+    pub(crate) fn clone_part(&self) -> Self {
+        if let Some(seq) = self.seq {
+            let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+            state.add_ref(seq);
+            Self { seq: Some(seq) }
+        } else {
+            Self { seq: None }
+        }
+    }
+
+    /// Moves this ticket's reference into the calling thread's active slot
+    /// while executing the submission, keeping `seq` open without dipping until
+    /// [`start_submission`] binds it to the GPU submission or the scope drops.
+    pub(crate) fn activate(mut self) -> ActiveSubmitTicket {
+        let seq = self.seq.take();
+        let prev = ACTIVE_TICKET.with(|cell| cell.replace(seq));
+        ActiveSubmitTicket { prev }
+    }
+}
+
+impl Drop for SubmitTicket {
+    fn drop(&mut self) {
+        if let Some(seq) = self.seq.take() {
+            cancel_lifetime_seq(seq);
+        }
+    }
+}
+
+/// Active thread-local scope for an executing async submission part's ticket.
+pub(crate) struct ActiveSubmitTicket {
+    prev: Option<u64>,
+}
+
+impl Drop for ActiveSubmitTicket {
+    fn drop(&mut self) {
+        let leftover = ACTIVE_TICKET.with(|cell| cell.replace(self.prev));
+        if let Some(seq) = leftover {
+            cancel_lifetime_seq(seq);
+        }
+    }
+}
+
+fn cancel_lifetime_seq(seq: u64) {
+    let advanced = {
+        let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_safe = state.safe();
+        state.release_ref(seq);
+        let new_safe = state.safe();
+        LIFETIME_FINISHED.store(new_safe, Ordering::Release);
+        new_safe > prev_safe
+    };
+    if advanced {
+        bury_finished();
+    }
+}
+
+/// Advances `STARTED` by 1 and returns the new submission number. When async
+/// submit is enabled, binds the calling thread's active [`SubmitTicket`] (or a
+/// freshly allocated sequence for direct/present submissions) to
+/// `this_submission` until `FINISHED` reaches it.
+pub(crate) fn start_submission() -> u64 {
+    if !async_lifetime_active() {
+        return STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    }
+    let ticket_seq = ACTIVE_TICKET.with(|cell| cell.take());
+    let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    if this_submission <= state.last_finished_sub {
+        if let Some(seq) = ticket_seq {
+            state.release_ref(seq);
+            LIFETIME_FINISHED.store(state.safe(), Ordering::Release);
+        }
+    } else {
+        let seq = match ticket_seq {
+            Some(seq) => seq,
+            None => state.allocate_one(),
+        };
+        state.bound_to_sub.entry(this_submission).or_default().push(seq);
+    }
+    this_submission
+}
+
+/// Records that host submissions up to `last` have finished on the GPU,
+/// advancing [`LIFETIME_FINISHED`] when async submit is enabled.
+fn finish_submission(last: u64) {
+    FINISHED.store(last, Ordering::Release);
+    if !async_lifetime_active() {
+        return;
+    }
+    let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    if last > state.last_finished_sub {
+        state.last_finished_sub = last;
+    }
+    let cutoff = state.last_finished_sub + 1;
+    let remaining = state.bound_to_sub.split_off(&cutoff);
+    let completed = std::mem::replace(&mut state.bound_to_sub, remaining);
+    for (_sub, seqs) in completed {
+        for seq in seqs {
+            state.release_ref(seq);
+        }
+    }
+    LIFETIME_FINISHED.store(state.safe(), Ordering::Release);
 }
 
 /// A list of ours sent ahead of a submission, open, and the lease of the
@@ -723,6 +965,85 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
+pub(crate) static SUBMISSION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct AsyncLifetimeTestGuard {
+    prev: u8,
+    expect_empty: bool,
+}
+
+#[cfg(test)]
+impl Drop for AsyncLifetimeTestGuard {
+    fn drop(&mut self) {
+        if self.expect_empty && !std::thread::panicking() {
+            let state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                state.open.is_empty() && state.bound_to_sub.is_empty(),
+                "async lifetime test leaked open sequence numbers: open={:?}, bound={:?}",
+                state.open,
+                state.bound_to_sub
+            );
+        }
+        TEST_ASYNC_LIFETIME.store(self.prev, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_enable_async_lifetime() -> AsyncLifetimeTestGuard {
+    let mut state = LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        state.open.is_empty() && state.bound_to_sub.is_empty(),
+        "previous test left open async lifetime entries: open={:?}, bound={:?}",
+        state.open,
+        state.bound_to_sub
+    );
+    let started = STARTED.load(Ordering::Acquire);
+    let finished = FINISHED.load(Ordering::Acquire);
+    assert_eq!(
+        started, finished,
+        "test_enable_async_lifetime requires idle submissions (started={started}, finished={finished})"
+    );
+    state.issued = state.issued.max(started);
+    state.last_finished_sub = finished;
+    LIFETIME_ISSUED.store(state.issued, Ordering::Release);
+    LIFETIME_FINISHED.store(state.issued, Ordering::Release);
+    drop(state);
+    let prev = TEST_ASYNC_LIFETIME.swap(2, Ordering::AcqRel);
+    AsyncLifetimeTestGuard { prev, expect_empty: true }
+}
+
+#[cfg(test)]
+pub(crate) fn test_force_default_lifetime() -> AsyncLifetimeTestGuard {
+    let prev = TEST_ASYNC_LIFETIME.swap(1, Ordering::AcqRel);
+    AsyncLifetimeTestGuard { prev, expect_empty: false }
+}
+
+#[cfg(test)]
+pub(crate) fn lifetime_open_count() -> usize {
+    LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).open.len()
+}
+
+#[cfg(test)]
+pub(crate) fn test_advance_idle_submission() -> u64 {
+    let n = start_submission();
+    finish_submission(n);
+    bury_finished();
+    n
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_submission() -> u64 {
+    start_submission()
+}
+
+#[cfg(test)]
+pub(crate) fn test_finish_submission(n: u64) {
+    finish_submission(n);
+    bury_finished();
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
@@ -988,20 +1309,31 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
     }
 }
 
-/// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// Drops `object` once every submission running (or queued, when async submit
+/// is enabled) now has finished: at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
+    let (stamp, done) = submissions();
+    if stamp <= done {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, Retired(Box::new(object))));
+    let mut drop_now = None;
+    {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if stamp <= lifetime_finished() {
+            drop_now = Some(object);
+        } else {
+            retired.push((stamp, Retired(Box::new(object))));
+        }
+    }
+    drop(drop_now);
+}
+
+/// Drops what waited for submissions up to the current finished watermark.
+fn bury_finished() {
+    bury(lifetime_finished());
 }
 
 /// Drops what waited for submissions up to `finished`.
@@ -1011,9 +1343,10 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
+        let cut = finished.max(lifetime_finished());
         let (done, keep) = std::mem::take(&mut *retired)
             .into_iter()
-            .partition(|(at, _)| *at <= finished);
+            .partition(|(at, _)| *at <= cut);
         *retired = keep;
         done
     };
@@ -1095,7 +1428,7 @@ pub(crate) fn removal_context() -> String {
     let phase = SUBMITTING[0].load(Ordering::Relaxed);
     // Submissions sent ahead ([`late`]) run on the card whatever the
     // submitting thread is doing.
-    let open = STARTED.load(Ordering::Relaxed).saturating_sub(FINISHED.load(Ordering::Relaxed));
+    let open = started().saturating_sub(FINISHED.load(Ordering::Relaxed));
     let card = match (phase, open) {
         (2, _) => String::new(),
         (_, 0) => " (nothing of ours was running on the card)".to_owned(),
@@ -1114,7 +1447,7 @@ pub(crate) fn removal_context() -> String {
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
-        STARTED.load(Ordering::Relaxed),
+        started(),
         FINISHED.load(Ordering::Relaxed),
     );
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2046,7 +2379,7 @@ type Note = (String, Option<(u64, u64)>);
 
 /// What a title list submitted holds beside its host list
 /// (`crate::list`'s `taking`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Repeat {
     /// The title recorded a wait for earlier work (pipeline sync 0x420)
     /// into it: the title's setup lists, run before a list that reuses a
@@ -3849,7 +4182,7 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+pub(crate) const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end). (`C`, the host copies' type, is another in the tests.)
@@ -5654,13 +5987,13 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
             return None;
         }
     }
-    settle_now(WHY_VALUE);
+    settle_in_air(WHY_VALUE);
     wait.met().then_some([0; 2])
 }
 
-/// Settles the flights in the air, if any ([`Host::settle`]), for reason
-/// `why` (one of the `WHY_` places). Not from inside a submission.
-pub(crate) fn settle_now(why: usize) {
+/// Settles only the flights already in the air without draining `larp-submit`
+/// (safe to call from [`late_met`] while `queue::release_held` holds `RELEASING`).
+fn settle_in_air(why: usize) {
     if !late() {
         return;
     }
@@ -5671,6 +6004,27 @@ pub(crate) fn settle_now(why: usize) {
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
     host.settle(&mut submitted, why);
+}
+
+/// Settles the flights in the air, if any ([`Host::settle`]), for reason
+/// `why` (one of the `WHY_` places). Not from inside a submission.
+pub(crate) fn settle_now(why: usize) {
+    if !late() {
+        return;
+    }
+    // Drain any queued async submissions before locking `host.submitted` so
+    // `larp-submit` finishes its pending ops without deadlocking on `submitted`.
+    crate::queue::drain_submit_worker();
+    settle_in_air(why);
+}
+
+/// Shared synchronous execute seam called by [`Host::execute`]: drains
+/// `larp-submit` (unless already on `IN_SUBMIT_WORKER` or inside
+/// `release_held`) before invoking the synchronous submit body so callers
+/// (`rt.rs`, `passrec.rs`, `capture.rs`) stay ordered behind `larp-submit`.
+pub(crate) fn execute_sync_with<R>(runs: &[&HostList], submit: impl FnOnce(&[&HostList]) -> R) -> R {
+    crate::queue::drain_submit_worker();
+    submit(runs)
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -5811,6 +6165,7 @@ struct RelayFetch {
 /// texture's one-time creation, [`Host::upload_buffer`] and the read of
 /// title memory itself.
 fn relay_worker() {
+    crate::queue::mark_relay_worker();
     background_frame_thread();
     let Some(host) = host() else {
         return;
@@ -8553,7 +8908,7 @@ impl Host {
             }
         }
         if last > 0 {
-            FINISHED.store(last, Ordering::Release);
+            finish_submission(last);
             presents_landed(last);
         }
         self.log_messages();
@@ -8617,7 +8972,7 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            bury_finished();
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -8733,7 +9088,9 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        execute_sync_with(runs, |runs| {
+            let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        });
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -9361,7 +9718,7 @@ impl Host {
         crate::descriptor::make_waiting();
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        let this_submission = start_submission();
         // The graphics queue's work of this submission (its sends, and its
         // lists if they run there) goes behind a compute flight the title's
         // value waits before it wait for. Otherwise it waits for compute
@@ -9899,7 +10256,7 @@ impl Host {
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::Release);
+        finish_submission(this_submission);
         let gpu = prepared.elapsed();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
@@ -9989,7 +10346,7 @@ impl Host {
         // need wait for them), and still before the caller hears that the
         // submission is done.
         drop(submitted);
-        bury(this_submission);
+        bury_finished();
         working(was_working);
         None
     }
@@ -12934,7 +13291,7 @@ impl Plots {
         v[0] = crate::draw::drawn();
         v[1] = crate::draw::dispatched();
         v[2] = crate::draw::dropped_now();
-        v[3] = STARTED.load(Ordering::Relaxed);
+        v[3] = started();
         v[4] = SUBMISSION_US[0].load(Ordering::Relaxed);
         v[5] = SUBMISSION_US[1].load(Ordering::Relaxed);
         for i in 0..2 {

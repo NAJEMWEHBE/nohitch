@@ -1748,7 +1748,9 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_held::<Heap, _>(this, || {
+        crate::queue::drain_submit_worker();
+    })
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -1802,6 +1804,52 @@ mod record_tests {
         // A placed view and a mip handle's are staged ones.
         assert!(staged_of(&[VIEW_TAG, 7, PLACED << KIND_SHIFT, 0, 0, 0, 0, 0]).is_some());
         assert!(staged_of(&[VIEW_TAG, 7, MIP << KIND_SHIFT, 0, 0, 0, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn probe_43_descriptor_heap_release_drains_submit_worker_on_last_ref() {
+        use std::sync::atomic::Ordering;
+
+        let _guard = crate::host::SUBMISSION_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        #[repr(C)]
+        struct PlainHeapDesc {
+            desc: HeapDesc,
+            placement: Placement,
+        }
+
+        let input = PlainHeapDesc {
+            desc: HeapDesc {
+                kind: VIEWS_KIND,
+                count: 16,
+                flags: SHADER_VISIBLE,
+                nodes: 1,
+            },
+            placement: Placement { address: 0, size: 0 },
+        };
+        let mut heap: This = std::ptr::null_mut();
+        assert_eq!(
+            create_heap(std::ptr::null_mut(), &input.desc, &HEAP_IIDS[0], &mut heap),
+            crate::object::S_OK
+        );
+        assert_eq!(object::add_ref(heap), 2);
+
+        let before_non_last = crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert_eq!(release(heap), 1);
+        assert_eq!(
+            crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire),
+            before_non_last,
+            "non-last descriptor::Heap::release must not drain"
+        );
+
+        let before_last = crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire);
+        assert_eq!(release(heap), 0);
+        assert!(
+            crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire) > before_last,
+            "last descriptor::Heap::release must drain larp-submit before dropping Heap"
+        );
     }
 
     #[test]

@@ -148,7 +148,7 @@ pub(crate) fn send() {
         return;
     }
     let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
+    let (started, finished) = crate::host::submissions();
     let mut ready = Vec::new();
     let mut early = 0u64;
     {
