@@ -119,7 +119,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use sampler::StaticSampler;
+pub use sampler::{StaticSampler, unnormalized as unnormalized_sampler};
 pub use lower::{
     CmpMip0Shortcuts, cmp_mip0_shortcut_counts, host_uses_wave32, set_host_max_wave,
     take_cmp_mip0_shortcut_summary_once,
@@ -231,6 +231,89 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
     container::hash(container.get(20..).unwrap_or_default())
 }
 
+/// Which Wave64 → Wave32 lowering form succeeded for a console Wave64 compute
+/// program on a 32-lane host (`emit_forms`). Recorded on [`HostShader`] so
+/// diagnostics (`LARP_SHADOW_DIAG=1`) can report exact vs approximate forms
+/// even when shaders are loaded from the on-disk cache.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Wave64Form {
+    /// Not a console Wave64 compute program lowered for a 32-lane host.
+    #[default]
+    NotApplicable = 0,
+    /// Original per-lane / half-exchange form succeeded at host wave size <= 32.
+    Original = 1,
+    /// `by_hash::Rule::LocalWaves` exact allocation-idiom form.
+    LocalWavesRule = 2,
+    /// `by_hash::Rule::LanePairs` (two console lanes per host thread).
+    LanePairs = 3,
+    /// `by_hash::Rule::WaveWide` or `WaveWideMade` exact form.
+    WaveWideRule = 4,
+    /// `without_early_outs` or `without_skips(false)` exact exchange form.
+    WithoutEarlyOutsOrSkips = 5,
+    /// `with_local_waves` on a program proven to match the exact allocation idiom.
+    LocalWavesIdiom = 6,
+    /// `without_skips(true)` deep exact exchange form.
+    WithoutSkipsDeep = 7,
+    /// `by_hash::Rule::ConsoleBranches` exact form.
+    ConsoleBranchesRule = 8,
+    /// Approximate half-wave fallback (`with_local_waves`, non-idiom).
+    LocalWavesApprox = 9,
+    /// Approximate half-wave fallback (`with_local_waves_any`, every mask/lane read per half-wave).
+    LocalWavesAnyApprox = 10,
+    /// Last-resort wave-wide fallback (`widen`).
+    WidenFallback = 11,
+}
+
+impl Wave64Form {
+    pub const COUNT: usize = 12;
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NotApplicable),
+            1 => Some(Self::Original),
+            2 => Some(Self::LocalWavesRule),
+            3 => Some(Self::LanePairs),
+            4 => Some(Self::WaveWideRule),
+            5 => Some(Self::WithoutEarlyOutsOrSkips),
+            6 => Some(Self::LocalWavesIdiom),
+            7 => Some(Self::WithoutSkipsDeep),
+            8 => Some(Self::ConsoleBranchesRule),
+            9 => Some(Self::LocalWavesApprox),
+            10 => Some(Self::LocalWavesAnyApprox),
+            11 => Some(Self::WidenFallback),
+            _ => None,
+        }
+    }
+
+    /// Whether this form is an approximate half-wave lowering (each 32-lane
+    /// host wave decides masks/reductions/lane reads on its own half).
+    pub const fn is_approximate(self) -> bool {
+        matches!(self, Self::LocalWavesApprox | Self::LocalWavesAnyApprox)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotApplicable => "n/a",
+            Self::Original => "original",
+            Self::LocalWavesRule => "local-waves-rule",
+            Self::LanePairs => "lane-pairs",
+            Self::WaveWideRule => "wave-wide-rule",
+            Self::WithoutEarlyOutsOrSkips => "without-early-outs-or-skips",
+            Self::LocalWavesIdiom => "local-waves-idiom",
+            Self::WithoutSkipsDeep => "without-skips-deep",
+            Self::ConsoleBranchesRule => "console-branches-rule",
+            Self::LocalWavesApprox => "local-waves-approx",
+            Self::LocalWavesAnyApprox => "local-waves-any-approx",
+            Self::WidenFallback => "widen-fallback",
+        }
+    }
+}
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -292,6 +375,11 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Which Wave64 → Wave32 lowering form produced this shader (compute only).
+    pub wave64_form: Wave64Form,
+    /// True when a declared `by_hash::Rule` for this Wave64 compute program
+    /// did not succeed and lowering fell through to a later form.
+    pub wave64_rule_fell_through: bool,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -392,6 +480,8 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        wave64_form: Wave64Form::NotApplicable,
+        wave64_rule_fell_through: false,
     })
 }
 
@@ -550,16 +640,21 @@ fn emit_forms(
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
-    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
-    {
-        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
-        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
-            return local.map(|(shader, _)| shader);
+    let wave64_on_32 = native.stage == HwStage::Cs && native.wave64 && host_uses_wave32();
+    let mut rule_fell_through = false;
+    let with_form = |mut shader: HostShader, form: Wave64Form, fell_through: bool| -> HostShader {
+        shader.wave64_form = form;
+        shader.wave64_rule_fell_through = fell_through;
+        shader
+    };
+    if by_hash::rule(c) == Some(by_hash::Rule::LocalWaves) && wave64_on_32 {
+        if lower::wave_local(p, st).is_ok() {
+            let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+            if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+                return local.map(|(shader, _)| with_form(shader, Wave64Form::LocalWavesRule, false));
+            }
         }
+        rule_fell_through = true;
     }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
@@ -575,15 +670,16 @@ fn emit_forms(
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
-    if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
+    if stuck && wave64_on_32 {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
-                return paired.map(|(shader, _)| shader);
+                return paired.map(|(shader, _)| with_form(shader, Wave64Form::LanePairs, false));
             }
+            rule_fell_through = true;
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
@@ -612,8 +708,9 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(|(shader, _)| with_form(shader, Wave64Form::WaveWideRule, false));
             }
+            rule_fell_through = true;
         }
         // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
         // lane the console keeps out of a region stays out of it), the per-lane branches
@@ -623,15 +720,17 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false));
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(|(shader, _)| with_form(shader, Wave64Form::WaveWideRule, false));
             }
+            rule_fell_through = true;
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
         for f in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again
+                        .map(|(shader, _)| with_form(shader, Wave64Form::WithoutEarlyOutsOrSkips, rule_fell_through));
                 }
             }
         }
@@ -647,7 +746,8 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again
+                            .map(|(shader, _)| with_form(shader, Wave64Form::WithoutSkipsDeep, rule_fell_through));
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -658,13 +758,19 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true));
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again.map(|(shader, _)| with_form(shader, Wave64Form::ConsoleBranchesRule, false));
                     }
+                    rule_fell_through = true;
                 }
             }
             if exact_only {
                 continue;
             }
+            let local_form = if exact {
+                Wave64Form::LocalWavesIdiom
+            } else {
+                Wave64Form::LocalWavesApprox
+            };
             // The program as it is before its other forms: a host wave on
             // its own may leave at an early-out as the console's wave does,
             // so nothing is gained by leaving the early-outs out, and
@@ -675,7 +781,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local.map(|(shader, _)| with_form(shader, local_form, rule_fell_through));
                 }
             }
             for f in &forms {
@@ -684,7 +790,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local.map(|(shader, _)| with_form(shader, local_form, rule_fell_through));
                     }
                 }
             }
@@ -695,13 +801,14 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local
+                            .map(|(shader, _)| with_form(shader, Wave64Form::LocalWavesAnyApprox, rule_fell_through));
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
-                return local.map(|(shader, _)| shader);
+                return local.map(|(shader, _)| with_form(shader, Wave64Form::LocalWavesAnyApprox, rule_fell_through));
             }
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
@@ -724,26 +831,47 @@ fn emit_forms(
         if let Some(base) = bases.into_iter().flatten().next() {
             let again = widen(c, native, base, false);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(|(shader, _)| with_form(shader, Wave64Form::WidenFallback, rule_fell_through));
             }
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
     // lowering has named the skipped blocks).
-    let original = match original {
+    let (original, form) = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
             let again = widen(c, native, p, false);
             match again {
-                Ok(_) => again,
-                Err(_) => emit_program(c, native, p, st, io, res),
+                Ok(_) => (
+                    again,
+                    if wave64_on_32 {
+                        Wave64Form::WidenFallback
+                    } else {
+                        Wave64Form::NotApplicable
+                    },
+                ),
+                Err(_) => (
+                    emit_program(c, native, p, st, io, res),
+                    if wave64_on_32 {
+                        Wave64Form::Original
+                    } else {
+                        Wave64Form::NotApplicable
+                    },
+                ),
             }
         }
-        other => other,
+        other => (
+            other,
+            if wave64_on_32 {
+                Wave64Form::Original
+            } else {
+                Wave64Form::NotApplicable
+            },
+        ),
     };
-    let original = original.map(|(shader, _)| shader);
+    let original = original.map(|(shader, _)| with_form(shader, form, rule_fell_through));
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -757,7 +885,13 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    let retry_form = if wave64_on_32 {
+        Wave64Form::Original
+    } else {
+        Wave64Form::NotApplicable
+    };
+    emit_program(c, native, &p, &st, &io, &res)
+        .map(|(shader, _)| with_form(shader, retry_form, rule_fell_through))
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1007,6 +1141,8 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        wave64_form: Wave64Form::NotApplicable,
+        wave64_rule_fell_through: false,
     };
     Ok((shader, wave_size))
 }
@@ -1172,5 +1308,127 @@ mod signature_tests {
         let mut part = u32::MAX.to_le_bytes().to_vec();
         part.extend_from_slice(&8u32.to_le_bytes());
         assert!(matches!(signature(&part), Err(ShaderError::Malformed(_))));
+    }
+
+    #[test]
+    fn wave64_form_round_trips_and_flags_approximate_forms() {
+        for raw in 0..Wave64Form::COUNT as u8 {
+            let form = Wave64Form::from_u8(raw).expect("valid Wave64Form code");
+            assert_eq!(form.as_u8(), raw);
+            assert!(!form.label().is_empty());
+            let expected_approx = matches!(
+                form,
+                Wave64Form::LocalWavesApprox | Wave64Form::LocalWavesAnyApprox
+            );
+            assert_eq!(form.is_approximate(), expected_approx);
+        }
+        assert_eq!(Wave64Form::from_u8(Wave64Form::COUNT as u8), None);
+        assert_eq!(Wave64Form::from_u8(255), None);
+    }
+
+    #[test]
+    fn threaded_retry_preserves_wave64_form() {
+        use crate::native::{ComputeIo, RootParam};
+
+        struct HostWaveGuard;
+        impl Drop for HostWaveGuard {
+            fn drop(&mut self) {
+                set_host_max_wave(0);
+            }
+        }
+        let _guard = HostWaveGuard;
+
+        // Minimal 32-byte empty DXBC container (no parts).
+        let mut raw_dxbc = Vec::with_capacity(0x20);
+        raw_dxbc.extend_from_slice(b"DXBC");
+        raw_dxbc.extend_from_slice(&[0u8; 16]);
+        raw_dxbc.extend_from_slice(&1u16.to_le_bytes());
+        raw_dxbc.extend_from_slice(&0u16.to_le_bytes());
+        raw_dxbc.extend_from_slice(&0x20u32.to_le_bytes());
+        raw_dxbc.extend_from_slice(&0u32.to_le_bytes());
+        let c = Container::parse(&raw_dxbc).expect("empty DXBC container");
+
+        // Uniform diamond where arm_b leaves v2 reading an unmapped hardware SGPR (s1),
+        // while v1 tracks which arm ran (1 on arm_a, 0 on arm_b). At the join, v_cmp_eq_u32
+        // branches to `taken` only when v1 == 1, where v2 is read by a branch. Before jump
+        // threading, the phi joins arm_b's missing value into `taken` and emit_program fails
+        // with Unsupported; threading separates the arms so emit_program succeeds on retry.
+        let mut code = Vec::new();
+        let push = |code: &mut Vec<u8>, w: u32| code.extend_from_slice(&w.to_le_bytes());
+        // 0: s_cmp_eq_u32 s0, 0
+        push(&mut code, (0x17E_u32 << 23) | (0x006 << 16) | (128 << 8) | 0);
+        // 4: s_cbranch_scc1 +3 -> offset 20 (arm_a)
+        push(&mut code, (0x17F_u32 << 23) | (0x005 << 16) | 3);
+        // 8 (arm_b): v_mov_b32 v1, 0
+        push(&mut code, (0x3F_u32 << 25) | (1 << 17) | (0x001 << 9) | 128);
+        // 12: v_mov_b32 v2, s1 (unmapped hardware SGPR input -> Val::Missing)
+        push(&mut code, (0x3F_u32 << 25) | (2 << 17) | (0x001 << 9) | 1);
+        // 16: s_branch +2 -> offset 28 (join)
+        push(&mut code, (0x17F_u32 << 23) | (0x002 << 16) | 2);
+        // 20 (arm_a): v_mov_b32 v1, 1
+        push(&mut code, (0x3F_u32 << 25) | (1 << 17) | (0x001 << 9) | 129);
+        // 24: v_mov_b32 v2, 0
+        push(&mut code, (0x3F_u32 << 25) | (2 << 17) | (0x001 << 9) | 128);
+        // 28 (join): v_cmp_eq_u32 vcc, 1, v1
+        push(&mut code, (0x3E_u32 << 25) | (0x0c2 << 17) | (1 << 9) | 129);
+        // 32: s_and_saveexec_b64 s[4:5], vcc (vcc_lo = 106)
+        push(&mut code, (0x17D_u32 << 23) | (4 << 16) | (0x024 << 8) | 106);
+        // 36: s_cbranch_execz +3 -> offset 52 (done_a)
+        push(&mut code, (0x17F_u32 << 23) | (0x008 << 16) | 3);
+        // 40 (taken): v_cmp_eq_u32 vcc, 0, v2
+        push(&mut code, (0x3E_u32 << 25) | (0x0c2 << 17) | (2 << 9) | 128);
+        // 44: s_and_saveexec_b64 s[6:7], vcc
+        push(&mut code, (0x17D_u32 << 23) | (6 << 16) | (0x024 << 8) | 106);
+        // 48: s_cbranch_execz +1 -> offset 56 (done_b)
+        push(&mut code, (0x17F_u32 << 23) | (0x008 << 16) | 1);
+        // 52 (done_a): s_endpgm
+        push(&mut code, (0x17F_u32 << 23) | (0x001 << 16));
+        // 56 (done_b): s_endpgm
+        push(&mut code, (0x17F_u32 << 23) | (0x001 << 16));
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: crate::native::StageIo::Cs(ComputeIo {
+                rsrc2: (2 << 1), // 2 user SGPRs (s0 mapped in layout, s1 unmapped)
+                threads: [64, 1, 1],
+            }),
+            code,
+        };
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+
+        // Confirm the test actually exercises the threaded retry path.
+        set_host_max_wave(32);
+        assert!(
+            matches!(emit_program(&c, &native, &p, &st, &io, &res), Err(ShaderError::Unsupported { .. })),
+            "unthreaded emit_program must fail with Unsupported"
+        );
+        assert!(
+            !threading::constant_edges(&p, &st).is_empty(),
+            "threading must find constant edges to retry"
+        );
+
+        let shader_w32 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave32 host");
+        assert_eq!(shader_w32.wave64_form, Wave64Form::Original);
+        assert!(!shader_w32.wave64_rule_fell_through);
+
+        set_host_max_wave(64);
+        let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
+        assert_eq!(shader_w64.wave64_form, Wave64Form::NotApplicable);
+        assert!(!shader_w64.wave64_rule_fell_through);
     }
 }

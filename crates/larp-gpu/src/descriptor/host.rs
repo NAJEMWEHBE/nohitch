@@ -3000,8 +3000,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if let Some(format) = format
         && !typeless
     {
-        #[cfg(feature = "diagnostics")]
         if view != own {
+            crate::shadow_diag::on_same_family_overwrite(own, view, unordered);
+            #[cfg(feature = "diagnostics")]
             crate::formatviews::same_family(own, view);
         }
         *format = d.Format;
@@ -3284,6 +3285,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             crate::sampler::apply(&mut desc);
             crate::edges::title_sampler(&mut desc);
             crate::sampler::record_created(desc.Filter, false);
+            crate::shadow_diag::on_heap_sampler(&desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -3293,6 +3295,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             crate::sampler::apply(&mut desc);
             crate::edges::title_sampler(&mut desc);
             crate::sampler::record_created(desc.Filter, false);
+            crate::shadow_diag::on_heap_sampler(&desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
