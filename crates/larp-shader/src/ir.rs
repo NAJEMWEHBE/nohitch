@@ -592,7 +592,10 @@ pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<
 }
 
 /// Duplicate a join for each proven (predecessor, join, destination) edge.
-/// The instructions still execute on that path and define fresh SSA values.
+/// The instructions still execute on that path and define fresh SSA values;
+/// the join's closing `s_cbranch_*` is dropped because the copy jumps
+/// unconditionally to `dest` (leaving it behind would look like a stripped
+/// branch to [`left`]).
 pub(crate) fn thread_edges(
     p: &Program,
     edges: &[(usize, usize, usize)],
@@ -603,6 +606,14 @@ pub(crate) fn thread_edges(
     }
     for &(pred, join, dest) in edges {
         let mut copy = blocks[join].clone();
+        if matches!(copy.exit, Exit::Branch { .. })
+            && copy
+                .insts
+                .last()
+                .is_some_and(|i| i.name().starts_with("s_cbranch_"))
+        {
+            copy.insts.pop();
+        }
         copy.exit = Exit::Jump(dest);
         let target = blocks.len();
         match &mut blocks[pred].exit {
