@@ -1857,13 +1857,24 @@ pub(crate) fn census() -> Census {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The bytes the host allocates for a texture described by `desc`.
-fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
-    let Some(host) = crate::host::host() else {
-        return 0;
-    };
-    // SAFETY: a plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+/// The bytes `texture`'s owning device allocates for a texture described by
+/// `desc`. Querying `texture.GetDevice` avoids lazily initializing the global
+/// host device singleton when unit tests construct a `HostTexture` on a
+/// standalone test device.
+fn host_bytes(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> u64 {
+    let mut device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
+    // SAFETY: plain queries on a live resource and its owning device.
+    unsafe {
+        if texture.GetDevice(&mut device).is_ok()
+            && let Some(device) = &device
+        {
+            return device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
+        }
+    }
+    0
 }
 
 impl HostTexture {
@@ -1872,7 +1883,7 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let bytes = host_bytes(desc);
+        let bytes = host_bytes(&texture, desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -3504,6 +3515,85 @@ mod tests {
         assert!(
             crate::queue::DRAIN_SUBMIT_WORKER_CALLS.load(Ordering::Acquire) > before_last_res,
             "last resource_release must drain larp-submit before dropping Resource memory"
+        );
+    }
+
+    #[test]
+    fn host_texture_test_helpers_do_not_initialize_host_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let device: Option<ID3D12Device> = (|| {
+            if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }
+                && let Ok(warp) = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }
+            {
+                let mut dev: Option<ID3D12Device> = None;
+                // SAFETY: plain WARP D3D12 device creation for unit tests.
+                if unsafe { D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_ok()
+                    && let Some(dev) = dev
+                {
+                    return Some(dev);
+                }
+            }
+            let mut dev: Option<ID3D12Device> = None;
+            // SAFETY: plain default-adapter D3D12 device creation for unit tests.
+            if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_ok() {
+                dev
+            } else {
+                None
+            }
+        })();
+        let Some(device) = device else {
+            return;
+        };
+
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on the standalone test device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+        }
+        let tex = tex.unwrap();
+
+        let initialized_before = crate::host::host_initialized();
+
+        let with_layout = HostTexture::test_with_layout(tex.clone(), crate::barriers::LAYOUT_COMMON);
+        assert!(with_layout.bytes > 0, "host_bytes should report non-zero allocation size from the texture's device");
+        assert_eq!(
+            crate::host::host_initialized(),
+            initialized_before,
+            "HostTexture::test_with_layout must not initialize the global host D3D12 device"
+        );
+
+        let own = HostTexture::test_own(tex, 0);
+        assert!(own.bytes > 0, "host_bytes should report non-zero allocation size for own textures");
+        assert_eq!(
+            crate::host::host_initialized(),
+            initialized_before,
+            "HostTexture::test_own must not initialize the global host D3D12 device"
         );
     }
 }
