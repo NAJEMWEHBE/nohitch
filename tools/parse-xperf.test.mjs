@@ -325,4 +325,60 @@ test('--pid filters by exact PID alone and alongside --process', (t) => {
     encoding: 'utf8',
   });
   assert.notEqual(cliBadPid.status, 0);
+
+  const cliBarePid = spawnSync(process.execPath, [SCRIPT_PATH, tracePath, '--pid'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(cliBarePid.status, 0);
+  assert.match(cliBarePid.stderr, /Missing value for --pid/);
+});
+
+test('--compare rejects --pid, API rejects empty/non-integer pid, and PID-less input warns clearly', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch-xperf-pid-edge-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const aPath = path.join(dir, 'a.txt');
+  const bPath = path.join(dir, 'b.txt');
+  const noPidPath = path.join(dir, 'nopid.csv');
+  fs.writeFileSync(aPath, XPERF_DETAIL_WITH_SYMBOLS, 'utf8');
+  fs.writeFileSync(bPath, XPERF_CANDIDATE_WITH_SYMBOLS, 'utf8');
+  fs.writeFileSync(
+    noPidPath,
+    [
+      'Process,Module,Function,Weight (in view),% Weight',
+      '"nohitch-runtime.exe","nohitch-runtime.exe","larp_gpu::draw::emit_draw","500.0",50.0',
+    ].join('\n'),
+    'utf8'
+  );
+
+  // 1. CLI --compare + --pid must fail clearly instead of returning a bogus 0-weight diff
+  const cmpPid = spawnSync(process.execPath, [SCRIPT_PATH, '--compare', aPath, bPath, '--pid', '12340'], {
+    encoding: 'utf8',
+  });
+  assert.notEqual(cmpPid.status, 0);
+  assert.match(cmpPid.stderr, /--pid cannot be used with --compare/);
+
+  // 2. --help should not advertise --pid on --compare
+  const help = spawnSync(process.execPath, [SCRIPT_PATH, '--help'], { encoding: 'utf8' });
+  assert.equal(help.status, 0, help.stderr);
+  const compareLine = help.stdout.split(/\r?\n/).find((l) => l.includes('--compare')) || '';
+  assert.doesNotMatch(compareLine, /--pid/);
+
+  // 3. API rejects empty string, whitespace, booleans, floats, and negatives
+  const rows = parseXperfTable(XPERF_DETAIL_WITH_SYMBOLS);
+  for (const bad of ['', '   ', false, true, -1, 1.5, 'abc']) {
+    assert.throws(() => summarizeXperf(rows, { pid: bad }), /Invalid pid filter/);
+  }
+
+  // 4. Input with no PID values emits a clear warning when --pid is passed
+  const noPidRows = parseXperfTable(fs.readFileSync(noPidPath, 'utf8'));
+  const noPidSummary = summarizeXperf(noPidRows, { pid: 1234 });
+  assert.equal(noPidSummary.targetWeight, 0);
+  assert.match(noPidSummary.warning || '', /no PID values/i);
+  assert.match(formatXperfText(noPidSummary), /Warning:.*no PID values/i);
+
+  const cliNoPid = spawnSync(process.execPath, [SCRIPT_PATH, noPidPath, '--pid', '1234'], { encoding: 'utf8' });
+  assert.equal(cliNoPid.status, 0, cliNoPid.stderr);
+  assert.match(cliNoPid.stdout, /Warning:.*no PID values/i);
+  assert.match(cliNoPid.stderr, /warning:.*no PID values/i);
 });

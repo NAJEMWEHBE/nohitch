@@ -5,7 +5,7 @@
  *
  * Usage:
  *   node tools/parse-xperf.mjs <profile.txt|csv> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json]
- *   node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json] [--md-out <path>]
+ *   node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--top 20] [--json] [--md-out <path>]
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -284,10 +284,12 @@ function groupHotspots(rows, options = {}) {
 
   let totalWeight = 0;
   let targetWeight = 0;
+  let rowsWithPid = 0;
   const groups = new Map();
 
   for (const row of rows) {
     totalWeight += row.weight;
+    if (row.pid !== null && row.pid !== undefined) rowsWithPid += 1;
     const procLower = row.process.toLowerCase();
     const processMatched =
       all || (pid !== null && processes.length === 0) || processes.some((needle) => procLower.includes(needle));
@@ -323,17 +325,35 @@ function groupHotspots(rows, options = {}) {
     }))
     .sort((a, b) => (b.weight !== a.weight ? b.weight - a.weight : a.key.localeCompare(b.key)));
 
-  return { totalWeight: round(totalWeight, 4), targetWeight: round(targetWeight, 4), allHotspots };
+  return { totalWeight: round(totalWeight, 4), targetWeight: round(targetWeight, 4), rowsWithPid, allHotspots };
+}
+
+function parseStrictPid(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 0) {
+      throw new Error(`Invalid pid filter: ${raw}`);
+    }
+    return raw;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`Invalid pid filter: ${raw}`);
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n < 0) {
+      throw new Error(`Invalid pid filter: ${raw}`);
+    }
+    return n;
+  }
+  throw new Error(`Invalid pid filter: ${raw}`);
 }
 
 export function summarizeXperf(rows, options = {}) {
   const top = Number.isFinite(options.top) && options.top > 0 ? Math.floor(options.top) : 20;
   const all = Boolean(options.all);
   const hasPid = options.pid !== null && options.pid !== undefined;
-  const pid = hasPid ? Number(options.pid) : null;
-  if (hasPid && (!Number.isSafeInteger(pid) || pid < 0)) {
-    throw new Error(`Invalid pid filter: ${options.pid}`);
-  }
+  const pid = hasPid ? parseStrictPid(options.pid) : null;
   const processes = all
     ? []
     : options.processes && options.processes.length > 0
@@ -342,7 +362,7 @@ export function summarizeXperf(rows, options = {}) {
         ? []
         : DEFAULT_PROCESSES;
 
-  const { totalWeight, targetWeight, allHotspots } = groupHotspots(rows, { all, processes, pid });
+  const { totalWeight, targetWeight, rowsWithPid, allHotspots } = groupHotspots(rows, { all, processes, pid });
   const targetPctOfTotal = totalWeight > 0 ? round((targetWeight / totalWeight) * 100, 3) : 0;
 
   let filter;
@@ -352,9 +372,15 @@ export function summarizeXperf(rows, options = {}) {
     filter = all ? 'all' : processes;
   }
 
+  const warning =
+    pid !== null && rows.length > 0 && rowsWithPid === 0
+      ? 'Input rows contain no PID values; --pid filter matched nothing.'
+      : null;
+
   return {
     filter,
     pid,
+    warning,
     rowCount: rows.length,
     totalWeight,
     targetWeight,
@@ -439,6 +465,9 @@ export function formatXperfText(summary, label = '') {
     header,
     `  Filter: ${filterDesc} | Target weight: ${fmt(summary.targetWeight)} / ${fmt(summary.totalWeight)} (${fmt(summary.targetPctOfTotal)}% of total CPU)`,
   ];
+  if (summary.warning) {
+    lines.push(`  Warning: ${summary.warning}`);
+  }
   if (summary.hotspots.length === 0) {
     lines.push('  No matching hotspot rows found.');
     return lines.join('\n');
@@ -525,7 +554,10 @@ export function parseCliArgs(argv) {
         .filter(Boolean);
     } else if (arg === '--pid') {
       const next = argv[++i];
-      if (next === undefined || !/^\d+$/.test(String(next).trim())) {
+      if (next === undefined || String(next).trim() === '') {
+        throw new Error('Missing value for --pid');
+      }
+      if (!/^\d+$/.test(String(next).trim())) {
         throw new Error(`Invalid --pid value: ${next}`);
       }
       const n = Number(next);
@@ -535,6 +567,9 @@ export function parseCliArgs(argv) {
       opts.pid = n;
     } else if (arg === '--top') {
       const next = argv[++i];
+      if (next === undefined || String(next).trim() === '') {
+        throw new Error('Missing value for --top');
+      }
       const n = Number(next);
       if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid --top value: ${next}`);
       opts.top = n;
@@ -567,13 +602,16 @@ function runCli(argv) {
       [
         'Usage:',
         '  node tools/parse-xperf.mjs <profile.txt|csv> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json]',
-        '  node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--pid <num>] [--top 20] [--json] [--md-out <path>]',
+        '  node tools/parse-xperf.mjs --compare <a.txt> <b.txt> [--process nohitch-runtime,larp | --all] [--top 20] [--json] [--md-out <path>]',
       ].join('\n')
     );
     return;
   }
 
   if (opts.mode === 'compare') {
+    if (opts.pid !== null) {
+      throw new Error('--pid cannot be used with --compare (two captures have different PIDs; use --process or --all instead).');
+    }
     if (opts.files.length !== 2) {
       throw new Error('--compare requires exactly 2 files: <a.txt> <b.txt>');
     }
@@ -599,6 +637,9 @@ function runCli(argv) {
   }
   const file = opts.files[0];
   const summary = summarizeXperf(parseXperfTable(readTextAutoEncoding(file)), opts);
+  if (summary.warning) {
+    console.error(`parse-xperf: warning: ${summary.warning}`);
+  }
   if (opts.json) {
     console.log(JSON.stringify(stripInternal(summary), null, 2));
   } else {
