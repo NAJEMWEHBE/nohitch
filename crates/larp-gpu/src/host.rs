@@ -17699,9 +17699,50 @@ mod per_draw_tests {
         assert_eq!(ends, vec![4]);
     }
 
+    const REQUIRE_DEVICE_ENV: &str = "LARP_TEST_REQUIRE_DEVICE";
+
+    fn require_device_from_env(value: Option<&std::ffi::OsStr>) -> bool {
+        value.is_some_and(|v| !v.is_empty() && v != "0")
+    }
+
+    fn skip_without_d3d12_device_when(test_name: &str, require_device: bool) {
+        assert!(
+            !require_device,
+            "{test_name}: no D3D12 device ({REQUIRE_DEVICE_ENV} is set)"
+        );
+        eprintln!("skipping {test_name}: no D3D12 device");
+    }
+
+    fn skip_without_d3d12_device(test_name: &str) {
+        skip_without_d3d12_device_when(
+            test_name,
+            require_device_from_env(std::env::var_os(REQUIRE_DEVICE_ENV).as_deref()),
+        );
+    }
+
+    #[test]
+    fn require_device_env_switch_controls_skip_vs_failure() {
+        use std::ffi::OsStr;
+
+        assert!(!require_device_from_env(None));
+        assert!(!require_device_from_env(Some(OsStr::new(""))));
+        assert!(!require_device_from_env(Some(OsStr::new("0"))));
+        assert!(require_device_from_env(Some(OsStr::new("1"))));
+        assert!(require_device_from_env(Some(OsStr::new("true"))));
+        // When not required, skipping does not panic.
+        skip_without_d3d12_device_when("require_device_env_switch_controls_skip_vs_failure", false);
+    }
+
+    #[test]
+    #[should_panic(expected = "no D3D12 device (LARP_TEST_REQUIRE_DEVICE is set)")]
+    fn require_device_env_switch_panics_when_required() {
+        skip_without_d3d12_device_when("require_device_env_switch_panics_when_required", true);
+    }
+
     #[test]
     fn untouched_accounts_for_recorded_legacy_and_flushed_barriers() {
         let Some((_device, _alloc, list)) = HostList::test_compute_list() else {
+            skip_without_d3d12_device("untouched_accounts_for_recorded_legacy_and_flushed_barriers");
             return;
         };
         assert!(list.untouched(), "fresh list starts untouched");
@@ -17730,9 +17771,11 @@ mod per_draw_tests {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
         let Some((device, _alloc, list)) = HostList::test_compute_list() else {
+            skip_without_d3d12_device("uses_needs_direct_leaves_deferred_and_named_untouched");
             return;
         };
         let Some((_d_dev, _d_alloc, direct_list)) = HostList::test_direct_list() else {
+            skip_without_d3d12_device("uses_needs_direct_leaves_deferred_and_named_untouched");
             return;
         };
         let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -18054,6 +18097,7 @@ mod per_draw_tests {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
         let Some((device, _alloc, list)) = HostList::test_compute_list() else {
+            skip_without_d3d12_device("card_constants_and_zero_card_budget_mark_list_recorded");
             return;
         };
         let make_buf = |flags: D3D12_RESOURCE_FLAGS| -> ID3D12Resource {
@@ -18629,10 +18673,14 @@ mod per_draw_tests {
     enum RealCall {
         /// `defer_copy`: a title copy, a boundary.
         Copy,
+        /// `defer_fill`: upload fill, not a boundary.
+        Fill,
         /// `defer`: work that may write title memory, a boundary.
         Run,
         /// `defer_host`: not a boundary.
         Host,
+        /// `defer_host_read`: not a boundary.
+        HostRead,
         /// `defer_gpu_write`: not a boundary.
         GpuWrite(usize, usize, usize),
         /// `defer_refresh`.
@@ -18679,8 +18727,15 @@ mod per_draw_tests {
                     let (dst, src) = title.split_at_mut(64);
                     list.defer_copy(dst.as_mut_ptr(), src.as_ptr(), 64, StepFrom::CopyRegion);
                 }
+                RealCall::Fill => {
+                    let (dst, src) = title.split_at_mut(64);
+                    // Non-`FillTable` skips close-time holding and `title` is outside
+                    // `pieces::RANGE`, so `defer_fill` records `Step::Fill` without the global host.
+                    list.defer_fill(dst.as_mut_ptr(), src.as_ptr(), 64, StepFrom::FillUpload);
+                }
                 RealCall::Run => list.defer(|| {}),
                 RealCall::Host => list.defer_host(|| {}),
+                RealCall::HostRead => list.defer_host_read(title[64..].as_ptr(), 64, || {}),
                 &RealCall::GpuWrite(i, address, len) => list.defer_gpu_write(&copies[i], address, len),
                 &RealCall::Refresh(i, address, len) => {
                     list.defer_refresh(&copies[i], address, len, real_ask(len));
@@ -18714,8 +18769,10 @@ mod per_draw_tests {
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
-        // A real list needs a D3D12 device: none here, nothing to check.
+        // A real list needs a D3D12 device: skip with a message unless
+        // `LARP_TEST_REQUIRE_DEVICE` is set to fail instead.
         let Some((device, _alloc, _list)) = HostList::test_direct_list() else {
+            skip_without_d3d12_device("real_lists_refresh_shared_equals_refresh_many");
             return;
         };
         let heap = D3D12_HEAP_PROPERTIES {
@@ -18827,38 +18884,47 @@ mod per_draw_tests {
         );
         // Around the batch boundaries, worked out by hand: a single refresh
         // before the batch takes its key; one after it of a batch's key is
-        // dropped; a copy or work empties the set, `defer_host` does not.
+        // dropped; a copy or work empties the set, while `defer_host`,
+        // `defer_fill` and `defer_host_read` do not.
         assert_eq!(
             check(
                 "around boundaries",
                 &[
                     RealCall::Refresh(1, 64, 64),
+                    RealCall::Fill,
                     RealCall::Batch(b1.clone()),
+                    RealCall::HostRead,
                     RealCall::Refresh(0, 0, 64),
                     RealCall::Host,
                     RealCall::Copy,
                     RealCall::Batch(b1.clone()),
+                    RealCall::Fill,
                     RealCall::Refresh(1, 64, 64),
                     RealCall::Run,
                     RealCall::Batch(b1.clone()),
+                    RealCall::HostRead,
                     RealCall::Refresh(0, 0, 64),
                 ]
             ),
             vec![
                 ("refresh", key(1), 64, 64),
+                ("fill", copy_dst, copy_src, 64),
                 ("refresh", key(0), 0, 64),
+                ("host_read", 0, copy_src, 64),
                 ("host", 0, 0, 0),
                 ("copy", copy_dst, copy_src, 64),
                 ("refresh", key(0), 0, 64),
                 ("refresh", key(1), 64, 64),
+                ("fill", copy_dst, copy_src, 64),
                 ("run", 0, 0, 0),
                 ("refresh", key(0), 0, 64),
                 ("refresh", key(1), 64, 64),
+                ("host_read", 0, copy_src, 64),
             ]
         );
         // Steps before the boundary before the first batch stay as they
         // are; an exact refresh is apart from a plain one of the same
-        // range; a shader write is no boundary.
+        // range; shader writes and host reads are no boundaries.
         assert_eq!(
             check(
                 "exact and prefix",
@@ -18869,6 +18935,7 @@ mod per_draw_tests {
                     RealCall::Copy,
                     RealCall::Exact(0, 0, 64),
                     RealCall::GpuWrite(3, 0, 32),
+                    RealCall::HostRead,
                     RealCall::Batch(b1.clone()),
                     RealCall::Exact(0, 0, 64),
                     RealCall::Batch(batch(&[(2, 128, 64), (1, 64, 64)])),
@@ -18881,6 +18948,7 @@ mod per_draw_tests {
                 ("copy", copy_dst, copy_src, 64),
                 ("exact", key(0), 0, 64),
                 ("gpu_write", key(3), 0, 32),
+                ("host_read", 0, copy_src, 64),
                 ("refresh", key(0), 0, 64),
                 ("refresh", key(1), 64, 64),
                 ("refresh", key(2), 128, 64),
@@ -18918,14 +18986,16 @@ mod per_draw_tests {
             let mut calls = Vec::new();
             for _ in 0..rng.below(24) {
                 let (i, address, len) = rng.ask();
-                calls.push(match rng.below(20) {
+                calls.push(match rng.below(22) {
                     0 | 1 => RealCall::Copy,
-                    2 => RealCall::Run,
-                    3 => RealCall::Host,
-                    4 => RealCall::GpuWrite(i, address, len),
-                    5..=8 => RealCall::Refresh(i, address, len),
-                    9 | 10 => RealCall::Exact(i, address, len),
-                    11..=14 => RealCall::Batch(common.clone()),
+                    2 => RealCall::Fill,
+                    3 => RealCall::Run,
+                    4 => RealCall::Host,
+                    5 => RealCall::HostRead,
+                    6 => RealCall::GpuWrite(i, address, len),
+                    7..=10 => RealCall::Refresh(i, address, len),
+                    11 | 12 => RealCall::Exact(i, address, len),
+                    13..=16 => RealCall::Batch(common.clone()),
                     _ => {
                         let asks: Vec<_> = (0..rng.below(6)).map(|_| rng.ask()).collect();
                         RealCall::Batch(batch(&asks))
@@ -18934,14 +19004,14 @@ mod per_draw_tests {
             }
             batches += calls
                 .iter()
-                .filter(|c| matches!(c, RealCall::Batch(_)))
+                .filter(|c| matches!(c, RealCall::Batch(asks) if !asks.is_empty()))
                 .count();
             for step in check(&format!("seed {seed}"), &calls) {
                 kinds[usize::from(step.0 == "refresh")] += 1;
             }
         }
-        // The mixes did hold batches, refreshes and other steps.
-        assert!(batches > 300, "batches recorded: {batches}");
+        // The mixes did hold non-empty batches, refreshes and other steps.
+        assert!(batches > 300, "non-empty batches recorded: {batches}");
         assert!(kinds[0] > 0 && kinds[1] > 0, "other and refresh steps: {kinds:?}");
 
         // Diagnostics: the repeat check's question expands the batches
