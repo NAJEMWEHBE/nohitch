@@ -90,11 +90,6 @@ pub fn code_key(bytes: &[u8]) -> u64 {
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
-    /// `ds_swizzle_b32` gives 0 for a source lane outside EXEC, as the ISA has it (the
-    /// instruction reads `thread_valid[j] ? data[j] : 0`), where every lane of the wave walks
-    /// the code and EXEC is each lane's guard. Without the rule a swizzle reads whatever the
-    /// source lane's register holds.
-    pub swizzle_exec: bool,
     /// Registers whose values coming into a join over one of its edges the console never
     /// reads ([`Unread`]): the lowering takes those edges for dead (`Lower::live_edges`), so a
     /// value without a host form there stops nothing. The entry's comment says why no lane
@@ -137,7 +132,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 thread_local! {
     /// The rules of the program being emitted on this thread ([`enter`]).
     static CURRENT: std::cell::Cell<Rules> =
-        const { std::cell::Cell::new(Rules { swizzle_exec: false, unread: &[] }) };
+        const { std::cell::Cell::new(Rules { unread: &[] }) };
 }
 
 /// Restores the rules that held before [`enter`] when dropped.
@@ -470,9 +465,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules { unread } = r;
         f.u64(2);
-        f.bool(swizzle_exec);
         f.list(unread, |f, u| {
             let Unread { join, from, regs } = u;
             f.usize(*join);
