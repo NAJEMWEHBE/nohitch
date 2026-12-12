@@ -101,7 +101,7 @@ impl Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: storage_mb.unwrap_or(0u64).saturating_mul(1 << 20),
         }
     }
 
@@ -208,5 +208,21 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_storage_size_saturates() {
+        let manifest = |mb: &str| {
+            format!("<Game><PersistentLocalStorage><SizeMB>{mb}</SizeMB></PersistentLocalStorage></Game>")
+        };
+        assert_eq!(Title::from_manifest(&manifest("1024")).storage_bytes, 1 << 30);
+        // 2^44 MiB is 2^64 bytes: not zero, and no wrapped small quota.
+        assert_eq!(Title::from_manifest(&manifest("17592186044416")).storage_bytes, u64::MAX);
+        assert_eq!(Title::from_manifest(&manifest("17592186044417")).storage_bytes, u64::MAX);
     }
 }

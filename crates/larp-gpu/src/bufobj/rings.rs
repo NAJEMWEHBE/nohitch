@@ -1,7 +1,11 @@
 //! Diagnostics: the two rings whose write lock stays open while the render
+//! side records and submits.
 //! At each open of their lock
+//! (the ring write-lock returned true, on the title's thread) and at each
 //! list's first use of a member under its open lock (`crate::shadow`'s
 //! owned use), the title's thread state is read as the ring functions read
+//! it (the flags byte of the thread's title TLS block, `& 6`, choosing the
+//! snapshot count over the live count), with the counters and
 //! the ring's own counter (ring+0x20: the counter, and the frame it last
 //! advanced at). Counted by (ring, thread flags at the open, at the use),
 //! the first few of each said with the title's chain and the ask.

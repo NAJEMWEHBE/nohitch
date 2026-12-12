@@ -10,6 +10,9 @@
 //! after its view was freed names, once the pool has handed the slot out
 //! again, a view of any kind.
 //!
+//! The title names a table for the card at two places: a draw's material
+//! bind and a ray-tracing hit record (the record's +64). At each, every
+//! slot of the table is
 //! counted by what its record names then ([`table`]), and a table entry
 //! whose slot names no texture is said once, then kept with the frames it
 //! was seen in ([`line`]).

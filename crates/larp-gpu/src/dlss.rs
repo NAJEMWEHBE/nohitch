@@ -1002,6 +1002,7 @@ fn read<T: Copy>(desc: *const u8, offset: usize) -> T {
 /// upscaler taken ([`upscaler_of`]), fixed for its life; with the title's
 /// own taken (the title took the FidelityFX path itself), for the default.
 /// A context is written whatever the runtime answered: the title does not
+/// test the result in its FidelityFX context creation.
 pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8, _alloc: *const c_void) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: create context");
     if context.is_null() || desc.is_null() {

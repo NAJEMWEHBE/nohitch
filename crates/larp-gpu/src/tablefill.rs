@@ -16,10 +16,11 @@
 //! with no fill before the bind. Each is a table object made once at the
 //! title's init with its address and its layout (the same layout type), and
 //! the objects stand in one array of the title's, read here once the title
-//! has made them ([`persistent`]). Their entries are written only through
-//! the device's `CopyDescriptorsSimple` (`crate::descriptor::copy_simple`),
-//! which tells each write here ([`written`]): a table's count of writes is
-//! what a list built from it stands under.
+//! has made them ([`persistent`]). Writes into them — whether through
+//! `CopyDescriptorsSimple` (`crate::descriptor::copy_simple`) or direct view
+//! creation (`crate::descriptor::write_words`) — tell each write here
+//! ([`written`]): a table's count of writes is what a list built from it stands
+//! under.
 //!
 //! A bind call's address is so described in one of two ways or not at all
 //! ([`Described`]); the lists made from a description are `crate::draw`'s
@@ -27,7 +28,10 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Mutex, OnceLock};
 
 /// What describes a table bound by address.
@@ -37,6 +41,8 @@ pub(crate) enum Described {
     /// table.
     #[default]
     None,
+    /// The table of a fill, with the layout the fill was given (title
+    /// descriptor-table layout data).
     Transient(u64),
     /// Persistent table `i` of the title's array.
     Persistent(u32),
@@ -253,9 +259,18 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+/// Total writes across all persistent descriptor tables so far, used to
+/// invalidate per-pipeline bind caches when a persistent table changes.
+static PERSISTENT_WRITES: AtomicU64 = AtomicU64::new(0);
+
 /// The count of writes into persistent table `i` so far.
 pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().and_then(|p| p.writes.get(i as usize)).map_or(0, |w| w.load(Relaxed))
+}
+
+/// Total count of writes across all persistent descriptor tables so far.
+pub(crate) fn persistent_writes() -> u64 {
+    PERSISTENT_WRITES.load(Acquire)
 }
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
@@ -264,7 +279,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
-    let end = dst + len;
+    let end = dst.saturating_add(len);
     if end <= p.low || dst >= p.high {
         return;
     }
@@ -273,6 +288,7 @@ pub(crate) fn written(dst: u64, len: u64) {
     for t in p.tables[from..].iter().take_while(|t| t.start < end) {
         if t.end > dst {
             p.writes[t.index as usize].fetch_add(1, Relaxed);
+            PERSISTENT_WRITES.fetch_add(1, Release);
         }
     }
 }

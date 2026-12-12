@@ -558,6 +558,8 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
+    // On 256 bytes; a size that cannot be rounded so is no buffer.
+    let width = size.max(256).checked_next_multiple_of(256)?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
@@ -565,7 +567,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         &host.device,
         crate::heaps::Kind::Card,
         crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
+        width,
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
@@ -576,7 +578,7 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(256).next_multiple_of(256),
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -912,6 +914,7 @@ static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMa
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
 /// compacted size into the entry's readback buffer, which its CPU reads through `Map`
+/// (its first-qword readback). The host's size is stored at `to` when this list has run, in
 /// place of the copy (the slot's bytes in title memory are not the answer when the copy is
 /// recorded).
 pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
@@ -1384,6 +1387,7 @@ const ASIDE_MOST: usize = 16;
 /// released (never named by anything, it goes at once), so that the next is not the same
 /// range again. A structure in such a buffer is named by its card address, a prebuilt one by
 /// its address in streamed memory: so no name is both, and the title's window test on a top
+/// level's view address (the title's TLAS SRV setup, which rebases an address inside window
 /// A) is never true. With `reserved`, a reserved buffer ([`Sparse`], chunks of
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
@@ -1471,6 +1475,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///   evicted, while the old arena is current; at the device's end, with the arena gone).
 /// - A block the title's function made (no buffer): the title's.
 /// - Anything else (no caller was found to pass one: a prebuilt entry's +0x20 is freed only
+///   when the write-combined heap owns it, in the deferred free-list flush): counted,
 ///   its record (if any) ends, and the title's function does what it does with it.
 ///
 /// Without host ray tracing nothing here was made, and the title's function runs.
@@ -3401,6 +3406,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 /// written into `post`, in unordered access), each title ask for a compacted size of a
 /// structure built here is answered: the qword copied from `post` into the host copy of the
 /// title's destination, declared written, so that the layer puts it back into title memory
+/// after the submission, where the title reads it (its size-qword readback before allocation,
 /// two BVH frames later). As a title copy into that memory is (`list.rs` `copy_owned`): a
 /// buffer object there leaves its class first; a destination whose copy is the GPU's own
 /// memory, or that has no copy, is not answered (counted).
