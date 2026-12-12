@@ -7,5 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Synthetic XMA packets for other crates' tests (`xma::synth`).
+test-support = []
+
 [lints]
 workspace = true

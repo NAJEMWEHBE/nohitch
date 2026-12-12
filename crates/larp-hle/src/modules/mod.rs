@@ -41,6 +41,11 @@ pub mod xuser;
 use crate::HleModule;
 
 pub(crate) fn all() -> Vec<HleModule> {
+    // What a load that lasts too long says our side waits on.
+    larp_gpu::loading::on_waiting(dstorage::waiting_lines);
+    larp_gpu::loading::on_waiting(files::waiting_lines);
+    larp_gpu::loading::on_waiting(xasync::waiting_lines);
+    larp_gpu::loading::on_waiting(xgamesave::waiting_lines);
     vec![
         kernel::module(),
         xgameruntime::module(),

@@ -1351,6 +1351,109 @@ fn to_i16(v: f32) -> i16 {
     (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
 
+/// Synthetic XMA2 data for tests: whole packets of one mono 48 kHz
+/// stream, one frame starting in each packet. Every frame is a valid WMA
+/// Pro frame with four low coefficients, so it decodes to sound (not
+/// silence) and leaves an overlap tail for the frame after it. Written
+/// with the decoder's own code tables; no title's data.
+#[cfg(any(test, feature = "test-support"))]
+pub mod synth {
+    use super::{Decoder, LENGTH_BITS, PACKET_BYTES, Vlc, codes};
+
+    struct Writer {
+        bytes: Vec<u8>,
+        bits: usize,
+    }
+
+    impl Writer {
+        fn new() -> Writer {
+            Writer { bytes: Vec::new(), bits: 0 }
+        }
+
+        /// `n` bits of `value`, MSB first.
+        fn put(&mut self, value: u32, n: u32) {
+            for i in (0..n).rev() {
+                if self.bits.is_multiple_of(8) {
+                    self.bytes.push(0);
+                }
+                if (value >> i) & 1 != 0 {
+                    let last = self.bytes.len() - 1;
+                    self.bytes[last] |= 0x80 >> (self.bits % 8);
+                }
+                self.bits += 1;
+            }
+        }
+
+        /// The shortest code of `symbol` in `vlc`.
+        fn code(&mut self, vlc: &Vlc, symbol: i32) {
+            let &(code, len, _) = vlc
+                .codes
+                .iter()
+                .filter(|c| c.2 == symbol)
+                .min_by_key(|c| c.1)
+                .expect("the symbol is in the table");
+            self.put(code >> (32 - u32::from(len)), u32::from(len));
+        }
+    }
+
+    /// One frame's bits, its length field first, and how many bits it
+    /// has. `seed` picks the coefficients and their signs.
+    pub fn frame(seed: u32) -> (Vec<u8>, usize) {
+        let codes = codes();
+        let bands = Decoder::new(1, 48_000).num_sfb[0];
+        // Vector codes whose four values are not all zero, shortest first.
+        let mut tones: Vec<i32> = codes.vec4.codes.iter().filter(|c| c.2 > 0).map(|c| c.2).collect();
+        tones.sort_unstable();
+        tones.dedup();
+        let symbol = tones[seed as usize % tones.len()];
+        let mut body = Writer::new();
+        body.put(1, 1); // tile header: fixed subframe sizes
+        body.put(0, 1); // one subframe of 512 samples
+        body.put(0, 8); // dynamic range gain
+        body.put(0, 1); // no trim
+        body.put(0, 1); // no fill bits
+        body.put(0, 1); // the reserved bit
+        body.put(1, 1); // coefficients transmitted
+        body.put(1, 1); // the count of vector-coded coefficients follows
+        body.put(1, 8); // 4 of them
+        body.put(12, 6); // quantisation step +12
+        body.put(0, 2); // scale factor step 1
+        for _ in 0..bands {
+            body.code(&codes.scale, 0); // every band's scale factor unchanged
+        }
+        body.put(0, 1); // run-level table 0
+        body.code(&codes.vec4, symbol);
+        for (i, shift) in [12, 8, 4, 0].into_iter().enumerate() {
+            if (symbol >> shift) & 0xf != 0 {
+                body.put((seed >> i) & 1, 1); // its sign
+            }
+        }
+        body.code(&codes.coef[0], 1); // end of the coefficients
+        body.put(0, 1); // no more frames in this packet
+        let bits = LENGTH_BITS as usize + body.bits;
+        let mut frame = Writer::new();
+        frame.put(bits as u32, LENGTH_BITS);
+        for i in 0..body.bits {
+            frame.put(u32::from(body.bytes[i / 8] >> (7 - i % 8)) & 1, 1);
+        }
+        (frame.bytes, bits)
+    }
+
+    /// `frames` packets, each holding one frame ([`frame`] with `seed + i`),
+    /// as a title's input buffer would hold them.
+    pub fn packets(frames: usize, seed: u32) -> Vec<u8> {
+        let mut data = vec![0u8; frames * PACKET_BYTES];
+        for i in 0..frames {
+            let (bytes, _) = frame(seed.wrapping_add(i as u32));
+            let packet = &mut data[i * PACKET_BYTES..(i + 1) * PACKET_BYTES];
+            // One frame begins here, right after the header.
+            packet[..4].copy_from_slice(&(1u32 << 26).to_be_bytes());
+            packet[4..4 + bytes.len()].copy_from_slice(&bytes);
+        }
+        data
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1760,5 +1863,50 @@ mod tests {
             pass2 += 1;
         }
         assert_eq!(pass2, frame_lens.len());
+    }
+
+    /// Decodes every frame of `data` (one stream of whole packets) with
+    /// `decoder`, from the first packet's first frame.
+    fn decode_all(decoder: &mut Decoder, data: &[u8]) -> Vec<i16> {
+        let mut framer = Framer::new();
+        let mut out = Vec::new();
+        let mut at = Some(HEADER_BITS + packet(data, 0).unwrap().first_frame_bit as usize);
+        while let Some(pos) = at {
+            let frame = framer.read_frame(data, pos).expect("a synthetic frame");
+            at = frame.next;
+            decoder.decode(frame.data, frame.bits, &mut out).expect("a synthetic frame decodes");
+        }
+        out
+    }
+
+    /// The synthetic frames are real frames: they decode without error to
+    /// sound, a frame's worth each.
+    #[test]
+    fn synthetic_frames_decode_to_sound() {
+        let data = synth::packets(6, 3);
+        let out = decode_all(&mut Decoder::new(1, 48_000), &data);
+        assert_eq!(out.len(), 6 * FRAME_SAMPLES);
+        assert!(out.iter().any(|&s| s.unsigned_abs() > 16), "the frames decode to silence");
+    }
+
+    /// What a seam between two input blocks costs when the second block is
+    /// decoded from a cold state: its first frame, which a full-length
+    /// window overlaps with the first block's last frame, differs from the
+    /// continuous decode; a decoder carried over from the first block gives
+    /// the continuous samples.
+    #[test]
+    fn a_cold_decoder_at_a_block_join_loses_the_overlap() {
+        let (first, second) = (synth::packets(3, 5), synth::packets(3, 8));
+        let joined = [first.as_slice(), second.as_slice()].concat();
+        let continuous = decode_all(&mut Decoder::new(1, 48_000), &joined);
+        let mut carried = Decoder::new(1, 48_000);
+        decode_all(&mut carried, &first);
+        let warm = decode_all(&mut carried, &second);
+        let cold = decode_all(&mut Decoder::new(1, 48_000), &second);
+        let seam = &continuous[3 * FRAME_SAMPLES..];
+        assert_eq!(warm, seam, "a carried decoder continues the stream exactly");
+        let first = FRAME_SAMPLES;
+        assert_ne!(cold[..first], seam[..first], "a cold decoder's first frame is not the stream's");
+        assert_eq!(cold[first..], seam[first..], "after its first frame a cold decoder agrees");
     }
 }
