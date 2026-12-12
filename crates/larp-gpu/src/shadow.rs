@@ -1545,6 +1545,45 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuWriteKind {
+    Fed,
+    Uploaded,
+    Owned,
+    Mirrored,
+}
+
+trait GpuWriteList {
+    fn note_gpu_write(&self);
+}
+
+impl GpuWriteList for HostList {
+    fn note_gpu_write(&self) {
+        HostList::note_gpu_write(self);
+    }
+}
+
+impl GpuWriteList for crate::host::GpuWriteEpoch {
+    fn note_gpu_write(&self) {
+        self.note();
+    }
+}
+
+/// Records the list-level GPU-write epoch bump before dispatching the
+/// shadow-specific action in [`Shadow::gpu_writes`].
+fn begin_gpu_write<L: GpuWriteList>(list: &L, fed: bool, uploaded: bool, owned: bool) -> GpuWriteKind {
+    list.note_gpu_write();
+    if fed {
+        GpuWriteKind::Fed
+    } else if uploaded {
+        GpuWriteKind::Uploaded
+    } else if owned {
+        GpuWriteKind::Owned
+    } else {
+        GpuWriteKind::Mirrored
+    }
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -2010,37 +2049,41 @@ impl Shadow {
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
-        // The fed heap: what shaders write stays in its card buffer, and
-        // nothing comes back (the title's CPU reads none of it). The list
-        // holds it, as any copy it uses.
-        if self.fed {
-            list.hold_copy(self);
-            return;
-        }
-        let len = len.min(self.left(address));
-        // A buffer object's copy: shaders writing it is a fault of the
-        // class's rule. The object leaves the class (mirrored from its next
-        // lookup); what these shaders write stays in this copy.
-        if let Some(object) = &self.uploaded {
-            object.leave(crate::bufobj::Leave::ShaderWrites);
-            list.hold_copy(self);
-            return;
-        }
-        // Memory the GPU owns: what shaders write stays in the copy; of a
-        // readback object it is copied back behind the submission.
-        if self.owned {
-            if self.pieces {
-                crate::pieces::gpu_written(address, len);
+        match begin_gpu_write(list, self.fed, self.uploaded.is_some(), self.owned) {
+            // The fed heap: what shaders write stays in its card buffer, and
+            // nothing comes back (the title's CPU reads none of it). The list
+            // holds it, as any copy it uses.
+            GpuWriteKind::Fed => {
+                list.hold_copy(self);
             }
-            list.hold_copy(self);
-            if self.readback.is_some() {
-                list.note_readback(self, address as usize, len as usize);
+            // A buffer object's copy: shaders writing it is a fault of the
+            // class's rule. The object leaves the class (mirrored from its next
+            // lookup); what these shaders write stays in this copy.
+            GpuWriteKind::Uploaded => {
+                if let Some(object) = &self.uploaded {
+                    object.leave(crate::bufobj::Leave::ShaderWrites);
+                }
+                list.hold_copy(self);
             }
-            #[cfg(feature = "diagnostics")]
-            crate::regions::unbacked(address as usize, len as usize);
-            return;
+            // Memory the GPU owns: what shaders write stays in the copy; of a
+            // readback object it is copied back behind the submission.
+            GpuWriteKind::Owned => {
+                let len = len.min(self.left(address));
+                if self.pieces {
+                    crate::pieces::gpu_written(address, len);
+                }
+                list.hold_copy(self);
+                if self.readback.is_some() {
+                    list.note_readback(self, address as usize, len as usize);
+                }
+                #[cfg(feature = "diagnostics")]
+                crate::regions::unbacked(address as usize, len as usize);
+            }
+            GpuWriteKind::Mirrored => {
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
         }
-        list.defer_gpu_write(self, address as usize, len as usize);
     }
 
     /// At submission: a card copy of a flight writes `[address, address +
@@ -4667,4 +4710,30 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_gpu_writes_bumps_list_epoch_for_all_shadow_classes() {
+        let epoch = crate::host::GpuWriteEpoch::new();
+        assert_eq!(epoch.get(), 0);
+
+        // Fed, uploaded, owned (including early-return branches), and mirrored
+        // shadows must every one bump the list's GPU-write epoch so BindCache
+        // invalidates before the next bind.
+        assert_eq!(begin_gpu_write(&epoch, true, false, true), GpuWriteKind::Fed);
+        assert_eq!(epoch.get(), 1, "fed shadow write must bump gpu_write_epoch");
+
+        assert_eq!(begin_gpu_write(&epoch, false, true, true), GpuWriteKind::Uploaded);
+        assert_eq!(epoch.get(), 2, "uploaded shadow write must bump gpu_write_epoch");
+
+        assert_eq!(begin_gpu_write(&epoch, false, false, true), GpuWriteKind::Owned);
+        assert_eq!(epoch.get(), 3, "owned shadow write must bump gpu_write_epoch");
+
+        assert_eq!(begin_gpu_write(&epoch, false, false, false), GpuWriteKind::Mirrored);
+        assert_eq!(epoch.get(), 4, "mirrored shadow write must bump gpu_write_epoch");
+    }
 }

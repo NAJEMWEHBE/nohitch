@@ -493,6 +493,102 @@ pub struct TelemetrySnapshot {
     pub dropped_samples: u64,
     /// The newest sample, if any.
     pub last: Option<TelemetrySample>,
+    /// What the Runtime's input sees, when it has said (written as the
+    /// optional `input` object after `last`; absent, the report is the same
+    /// bytes as before the field existed, so older readers keep parsing).
+    pub input: Option<InputTelemetry>,
+}
+
+/// At most this many pads go into a report's `input.pads`: the host's slots.
+pub const MAX_INPUT_PADS: usize = 4;
+/// A pad's name is cut to this many characters in a report.
+pub const MAX_PAD_NAME_CHARS: usize = 64;
+
+/// The kind of device whose prompts fit the player's hands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputFamily {
+    PlayStation,
+    #[default]
+    Xbox,
+    /// Keyboard and mouse.
+    Pc,
+}
+
+impl InputFamily {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            InputFamily::PlayStation => "playstation",
+            InputFamily::Xbox => "xbox",
+            InputFamily::Pc => "pc",
+        }
+    }
+}
+
+/// Whether the Runtime can tell pad types apart: `SDL3.dll` loaded with
+/// `SDL_GetRealGamepadType` (`Ok`), no `SDL3.dll` (pads from XInput,
+/// `Missing`), or one too old to have that export (`Old`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SdlTypes {
+    Ok,
+    #[default]
+    Missing,
+    Old,
+}
+
+impl SdlTypes {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SdlTypes::Ok => "ok",
+            SdlTypes::Missing => "missing",
+            SdlTypes::Old => "old",
+        }
+    }
+}
+
+/// A connected pad as a report names it: its family and the name its
+/// driver gives (never a serial number or a device path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputPad {
+    pub family: InputFamily,
+    pub name: String,
+}
+
+/// The input part of a `nohitch.telemetry.v1` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputTelemetry {
+    /// The family of the device touched last.
+    pub active_family: InputFamily,
+    /// The Input Mode setting (`auto`, `controller`, `kbm`).
+    pub mode: &'static str,
+    /// The Prompt Profile setting (`auto` or a locked profile).
+    pub prompt_profile: &'static str,
+    pub pads: Vec<InputPad>,
+    pub sdl_types: SdlTypes,
+}
+
+impl InputTelemetry {
+    /// As a JSON object: at most [`MAX_INPUT_PADS`] pads, each name cut to
+    /// [`MAX_PAD_NAME_CHARS`] characters.
+    pub fn to_json(&self) -> String {
+        let mut j = Json::object();
+        j.str("active_family", self.active_family.as_str());
+        j.str("mode", self.mode);
+        j.str("prompt_profile", self.prompt_profile);
+        let pads: Vec<String> = self
+            .pads
+            .iter()
+            .take(MAX_INPUT_PADS)
+            .map(|p| {
+                let mut pad = Json::object();
+                pad.str("family", p.family.as_str());
+                pad.str("name", &p.name.chars().take(MAX_PAD_NAME_CHARS).collect::<String>());
+                pad.finish()
+            })
+            .collect();
+        j.raw("pads", &format!("[{}]", pads.join(",")));
+        j.str("sdl_types", self.sdl_types.as_str());
+        j.finish()
+    }
 }
 
 impl TelemetrySnapshot {
@@ -508,6 +604,7 @@ impl TelemetrySnapshot {
             p95_jitter_ms: compute_p95_jitter_ms(samples, target_ms),
             dropped_samples,
             last: samples.last().copied(),
+            input: None,
         }
     }
 
@@ -526,6 +623,9 @@ impl TelemetrySnapshot {
         match &self.last {
             Some(s) => j.raw("last", &sample_json(s)),
             None => j.raw("last", "null"),
+        }
+        if let Some(input) = &self.input {
+            j.raw("input", &input.to_json());
         }
         j.finish()
     }
@@ -1361,5 +1461,63 @@ mod tests {
         // A folder that does not exist: an error, and nothing left behind.
         assert!(write_atomic_snapshot(&dir.join("missing").join("t.json"), b"x").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn input_state(pads: Vec<InputPad>) -> InputTelemetry {
+        InputTelemetry {
+            active_family: InputFamily::PlayStation,
+            mode: "auto",
+            prompt_profile: "auto",
+            pads,
+            sdl_types: SdlTypes::Ok,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_without_input_writes_no_input_key() {
+        let snap = TelemetrySnapshot::from_samples(&[frame(16_667)], 16.667, 0, 1);
+        assert!(snap.input.is_none());
+        let json = snap.to_json();
+        assert!(!json.contains("\"input\""), "{json}");
+        assert!(json.ends_with("}}"), "{json}");
+    }
+
+    #[test]
+    fn input_fields_follow_last_with_family_mode_profile_pads_and_sdl_types() {
+        let mut snap = TelemetrySnapshot::from_samples(&[], 16.667, 0, 250_000);
+        snap.input = Some(input_state(vec![
+            InputPad { family: InputFamily::PlayStation, name: "DualSense Wireless Controller".into() },
+            InputPad { family: InputFamily::Xbox, name: "Xbox Series X Controller".into() },
+        ]));
+        let json = snap.to_json();
+        assert!(json.starts_with(r#"{"schema":"nohitch.telemetry.v1","taken_us":250000,"frames":0,"#), "{json}");
+        assert!(
+            json.ends_with(
+                r#""last":null,"input":{"active_family":"playstation","mode":"auto","prompt_profile":"auto","pads":[{"family":"playstation","name":"DualSense Wireless Controller"},{"family":"xbox","name":"Xbox Series X Controller"}],"sdl_types":"ok"}}"#
+            ),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn input_pad_names_are_escaped_and_capped_and_the_list_holds_four() {
+        let long = "P\"ad\\".to_string() + &"x".repeat(200);
+        let pads = (0..6).map(|_| InputPad { family: InputFamily::Xbox, name: long.clone() }).collect();
+        let mut snap = TelemetrySnapshot::from_samples(&[], 16.667, 0, 1);
+        snap.input = Some(input_state(pads));
+        let json = snap.to_json();
+        assert_eq!(json.matches(r#"{"family":"xbox""#).count(), MAX_INPUT_PADS, "{json}");
+        let expected_name = json_string(&long.chars().take(MAX_PAD_NAME_CHARS).collect::<String>());
+        assert!(json.contains(&format!(r#""name":{expected_name}}}"#)), "{json}");
+        assert!(!json.contains(&"x".repeat(MAX_PAD_NAME_CHARS)), "{json}");
+    }
+
+    #[test]
+    fn input_families_and_sdl_type_states_have_stable_names() {
+        assert_eq!(
+            [InputFamily::PlayStation, InputFamily::Xbox, InputFamily::Pc].map(InputFamily::as_str),
+            ["playstation", "xbox", "pc"]
+        );
+        assert_eq!([SdlTypes::Ok, SdlTypes::Missing, SdlTypes::Old].map(SdlTypes::as_str), ["ok", "missing", "old"]);
     }
 }

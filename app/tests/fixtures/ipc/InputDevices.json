@@ -1,0 +1,17 @@
+{
+  "pads": [
+    {
+      "family": "playstation",
+      "name": "PlayStation controller"
+    },
+    {
+      "family": "xbox",
+      "name": "Xbox controller"
+    }
+  ],
+  "keyboard": true,
+  "mouse": true,
+  "remote_desktop": false,
+  "likely_family": "playstation",
+  "source": "raw_input+xinput"
+}
