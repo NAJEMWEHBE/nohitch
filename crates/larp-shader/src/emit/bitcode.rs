@@ -867,15 +867,30 @@ impl Module {
     pub(crate) fn wave_read_lane_at_zero_guarded(&self) -> Vec<bool> {
         self.insts
             .iter()
-            .filter_map(|inst| match &inst.op {
+            .enumerate()
+            .filter_map(|(id, inst)| match &inst.op {
                 Op::Call(f, args)
                     if self.funcs[*f as usize].name == "dx.op.waveReadLaneAt.i32" =>
                 {
-                    let guarded = matches!(
-                        args.get(1),
-                        Some(&V::Inst(src))
-                            if matches!(self.insts[src as usize].op, Op::Select(_, _, z) if self.int_value(z) == Some(0))
-                    );
+                    let call_val = V::Inst(id as u32);
+                    let guarded = match args.get(1) {
+                        Some(&V::Inst(src)) => match self.insts[src as usize].op {
+                            Op::Select(cond, _, z) if self.int_value(z) == Some(0) => {
+                                // Verify the select condition is the same (uninverted) guard
+                                // used for the destination write of this call's result, so
+                                // `select(!g, x, 0)` fails.
+                                self.insts.iter().any(|use_inst| {
+                                    matches!(
+                                        use_inst.op,
+                                        Op::Select(write_cond, t, _)
+                                            if t == call_val && write_cond == cond
+                                    )
+                                })
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
                     Some(guarded)
                 }
                 _ => None,

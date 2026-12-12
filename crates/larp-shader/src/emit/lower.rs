@@ -14556,6 +14556,51 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 #[cfg(test)]
+static DXIL_VALIDATED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static DXIL_SKIPPED_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn handle_missing_dxil_validator(
+    reason: &str,
+    in_ci: bool,
+    skipped_counter: &std::sync::atomic::AtomicUsize,
+) -> Result<usize, String> {
+    if in_ci {
+        return Err(format!(
+            "DXIL validation cannot be skipped in CI: dxil.dll unavailable ({reason})"
+        ));
+    }
+    let n = skipped_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {reason}; skipped={n})");
+    Ok(n)
+}
+
+#[cfg(test)]
+fn validate_dxil_container(dxil: &[u8]) {
+    let loaded = match crate::emit::validator::Validator::default_path() {
+        Some(path) => crate::emit::validator::Validator::load(Some(&path)),
+        None => crate::emit::validator::Validator::load(None),
+    };
+    match loaded {
+        Ok(mut v) => {
+            let mut container = dxil.to_vec();
+            v.validate(&mut container)
+                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+            DXIL_VALIDATED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Err(why) => {
+            let in_ci = std::env::var_os("CI").is_some();
+            if let Err(msg) = handle_missing_dxil_validator(&why, in_ci, &DXIL_SKIPPED_COUNT) {
+                panic!("{msg}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod shadow_lowering_tests {
     use super::*;
     use crate::native::{ComputeIo, RootParam};
@@ -14746,47 +14791,6 @@ mod shadow_lowering_tests {
         let lowered = lower(&parts)?;
         validate_dxil_container(&lowered.dxil);
         Ok(lowered)
-    }
-
-    static DXIL_VALIDATED_COUNT: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-    static DXIL_SKIPPED_COUNT: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    fn handle_missing_dxil_validator(
-        reason: &str,
-        in_ci: bool,
-        skipped_counter: &std::sync::atomic::AtomicUsize,
-    ) -> Result<usize, String> {
-        if in_ci {
-            return Err(format!(
-                "DXIL validation cannot be skipped in CI: dxil.dll unavailable ({reason})"
-            ));
-        }
-        let n = skipped_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {reason}; skipped={n})");
-        Ok(n)
-    }
-
-    fn validate_dxil_container(dxil: &[u8]) {
-        let loaded = match crate::emit::validator::Validator::default_path() {
-            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
-            None => crate::emit::validator::Validator::load(None),
-        };
-        match loaded {
-            Ok(mut v) => {
-                let mut container = dxil.to_vec();
-                v.validate(&mut container)
-                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
-                DXIL_VALIDATED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            Err(why) => {
-                let in_ci = std::env::var_os("CI").is_some();
-                if let Err(msg) = handle_missing_dxil_validator(&why, in_ci, &DXIL_SKIPPED_COUNT) {
-                    panic!("{msg}");
-                }
-            }
-        }
     }
 
     #[test]
@@ -15316,19 +15320,24 @@ mod wave64_lane_tests {
 
     static HOST_WAVE_LOCK: Mutex<()> = Mutex::new(());
 
-    struct HostWaveGuard(u32);
+    #[must_use]
+    struct HostWaveGuard {
+        prev: u32,
+        // Drop::drop runs before field drops, so HOST_MAX_WAVE is restored while the lock is held.
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
 
     impl HostWaveGuard {
-        fn set(lanes: u32) -> (std::sync::MutexGuard<'static, ()>, Self) {
+        fn set(lanes: u32) -> Self {
             let lock = HOST_WAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
-            (lock, Self(prev))
+            Self { prev, _lock: lock }
         }
     }
 
     impl Drop for HostWaveGuard {
         fn drop(&mut self) {
-            HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+            HOST_MAX_WAVE.store(self.prev, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -15480,18 +15489,6 @@ mod wave64_lane_tests {
         Ok(lowered)
     }
 
-    fn validate_dxil_container(dxil: &[u8]) {
-        let loaded = match crate::emit::validator::Validator::default_path() {
-            Some(path) => crate::emit::validator::Validator::load(Some(&path)),
-            None => crate::emit::validator::Validator::load(None),
-        };
-        if let Ok(mut v) = loaded {
-            let mut container = dxil.to_vec();
-            v.validate(&mut container)
-                .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
-        }
-    }
-
     fn push_wave64_f64_sum_section(code: &mut Vec<u8>) {
         // Whole-wave f64 sum of (v2, v3) across all 64 lanes into (v4, v5).
         push_sop1(code, 0x025, 6, 193); // s_or_saveexec_b64 s[6:7], -1
@@ -15517,7 +15514,7 @@ mod wave64_lane_tests {
 
     #[test]
     fn wave64_dpp_row_mask_uses_console_lane_in_upper_host_wave() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
+        let _guard = HostWaveGuard::set(32);
         const SENTINEL: u32 = 0x1357_9BDF;
 
         for (row_mask, bank_mask) in [(0xCu8, 0xFu8), (0xE, 0xF), (0x5, 0xA)] {
@@ -15594,7 +15591,7 @@ mod wave64_lane_tests {
 
         // Wave32 native with asymmetric row_mask: no halves/wave_base.
         {
-            let (_lock, _guard) = HostWaveGuard::set(32);
+            let _guard = HostWaveGuard::set(32);
             let lowered = lower_compute(false, [8, 8, 1], |code| {
                 push_v_mov_lit(code, 10, SENTINEL);
                 push_v_mov_lit(code, 11, 7);
@@ -15613,7 +15610,7 @@ mod wave64_lane_tests {
         // Wave64 on wave32 host with row_mask=0xF, bank_mask=0x5 and no thread_id read:
         // row_mask is all-ones, so bank_mask alone stays on host lane without wave_base.
         {
-            let (_lock, _guard) = HostWaveGuard::set(32);
+            let _guard = HostWaveGuard::set(32);
             let lowered = lower_compute(true, [16, 16, 1], |code| {
                 push_v_mov_lit(code, 10, SENTINEL);
                 push_v_mov_lit(code, 11, 7);
@@ -15634,7 +15631,7 @@ mod wave64_lane_tests {
 
         // Wave64 on wave64 host: native 64-lane waves, no wave_base.
         {
-            let (_lock, _guard) = HostWaveGuard::set(64);
+            let _guard = HostWaveGuard::set(64);
             let lowered = lower_compute(true, [16, 16, 1], |code| {
                 push_v_mov_lit(code, 10, SENTINEL);
                 push_v_mov_lit(code, 11, 7);
@@ -15656,7 +15653,7 @@ mod wave64_lane_tests {
         for (op, label) in [(0x377u16, "v_permlane16_b32"), (0x378u16, "v_permlanex16_b32")] {
             // Wave32 compute shader with ONLY v_permlane*: must not hit debug_assert!(console_lanes).
             {
-                let (_lock, _guard) = HostWaveGuard::set(32);
+                let _guard = HostWaveGuard::set(32);
                 let lowered = lower_compute(false, [8, 8, 1], |code| {
                     push_vop3(code, op, 10, 256, 128, 128);
                     push_v_mov_lit(code, 11, 0);
@@ -15673,7 +15670,7 @@ mod wave64_lane_tests {
 
             // Wave64 on wave32 host with ONLY v_permlane*: must get WaveSize(32) and halves relabelling.
             {
-                let (_lock, _guard) = HostWaveGuard::set(32);
+                let _guard = HostWaveGuard::set(32);
                 let lowered = lower_compute(true, [8, 8, 1], |code| {
                     push_vop3(code, op, 10, 256, 128, 128);
                     push_v_mov_lit(code, 11, 0);
@@ -15693,7 +15690,7 @@ mod wave64_lane_tests {
 
             // Wave64 on wave64 host with ONLY v_permlane*: must get WaveSize(64).
             {
-                let (_lock, _guard) = HostWaveGuard::set(64);
+                let _guard = HostWaveGuard::set(64);
                 let lowered = lower_compute(true, [8, 8, 1], |code| {
                     push_vop3(code, op, 10, 256, 128, 128);
                     push_v_mov_lit(code, 11, 0);
@@ -15711,7 +15708,7 @@ mod wave64_lane_tests {
 
     #[test]
     fn guarded_ds_swizzle_zeroes_inactive_source_lanes() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
+        let _guard = HostWaveGuard::set(32);
 
         // Guarded ds_swizzle_b32 (wave32, no by_hash rule): EXEC narrowed without branching,
         // so inactive lanes reach the instruction and must contribute 0 per the console ISA.
@@ -15773,7 +15770,7 @@ mod wave64_lane_tests {
 
     #[test]
     fn active_f64_sum_respects_small_group_and_local_waves() {
-        let (_lock, _guard) = HostWaveGuard::set(32);
+        let _guard = HostWaveGuard::set(32);
 
         let build_branched_f64_sum = |code: &mut Vec<u8>| {
             push_v_mov_src(code, 2, 256); // v2 = v0
