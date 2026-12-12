@@ -2123,6 +2123,12 @@ impl HostWaveGuard {
     }
 }
 
+#[cfg(test)]
+pub(super) fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let _guard = HostWaveGuard::set(lanes);
+    f()
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3665,6 +3671,7 @@ impl<'a> Lower<'a> {
             }
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
+            self.local_ok = false;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
                 self.lds_counts[usize::from(left)] += 1;
@@ -4623,6 +4630,9 @@ impl<'a> Lower<'a> {
             }
             return Err(MASK_ELSEWHERE);
         }
+        if self.exchange.is_some() && self.local && !self.local_ok && !self.local_any {
+            return Err("a lane mask read as data in a half-wave");
+        }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
             None => {
@@ -4648,11 +4658,10 @@ impl<'a> Lower<'a> {
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
-                    if self.local {
-                        if !self.local_ok && !self.local_any {
-                            return Err("a lane mask read as data in a half-wave");
-                        }
-                    } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
+                    if !self.local
+                        && !self.exchange.as_ref().is_some_and(|e| e.1)
+                        && !b.is_none_or(|b| self.all_lanes(b))
+                    {
                         // (a group of 32 or fewer has no other half to exchange with)
                         need(b.unwrap_or(0));
                         return Err("a lane mask exchanged where not every lane runs");
@@ -15289,6 +15298,119 @@ mod shadow_lowering_tests {
                 "{op} does not use quad_lanes in compute"
             );
         }
+    }
+
+    fn push_sop1(code: &mut Vec<u8>, op: u32, sdst: u8, ssrc0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_sop2(code: &mut Vec<u8>, op: u32, sdst: u8, ssrc0: u8, ssrc1: u8) {
+        let w0 = (0x2_u32 << 30)
+            | (op << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(ssrc1) << 8)
+            | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_vopc(code: &mut Vec<u8>, op: u32, src0: u16, vsrc1: u8) {
+        let w0 = (0x3E_u32 << 25) | (op << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_mov_src(code: &mut Vec<u8>, vdst: u8, src0: u16) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | u32::from(src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn build_wave64_cs(threads: [u32; 3], body: impl FnOnce(&mut Vec<u8>)) -> NativeProgram {
+        let mut code = Vec::new();
+        // Load 2D UAV descriptor into s[20:27] from UAV table at s2 (high half s3 = 0).
+        push_s_mov_lit(&mut code, 3, 0);
+        push_s_load_dwordx8(&mut code, 20, 2, 0);
+        body(&mut code);
+        push_s_endpgm(&mut code);
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 2,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (3 << 1),
+                threads,
+            }),
+            code,
+        }
+    }
+
+    #[test]
+    fn local_waves_refuses_cached_mask_read_by_non_idiom_op() {
+        let native = build_wave64_cs([16, 16, 1], |code| {
+            // v_cmp_gt_u32 vcc, 16, v0 (v0 < 16; inline constant 16 is code 144)
+            push_vopc(code, 0x0c4, 144, 0);
+            // s_bcnt1_i32_b64 s4, vcc (local_ok = true; caches vcc ballot)
+            push_sop1(code, 0x010, 4, 106);
+            // s_bcnt0_i32_b64 s5, vcc (local_ok = false; must still be refused!)
+            push_sop1(code, 0x00e, 5, 106);
+            // s_add_u32 s4, s4, s5
+            push_sop2(code, 0x000, 4, 4, 5);
+            push_v_mov_src(code, 10, 4);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false);
+        });
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let err = with_host_max_wave(32, || with_local_waves(|| lower(&parts)))
+            .err()
+            .expect("with_local_waves must refuse s_bcnt0_i32_b64 even when ballot is cached");
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "a lane mask read as data in a half-wave",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }
 

@@ -247,6 +247,7 @@ impl Module {
             let was = join.clone();
             head.fill(None);
             join.clear();
+            let mut dfs_state = vec![0u8; n];
             for &h in &rpo {
                 if head[h].is_some() {
                     continue;
@@ -281,6 +282,36 @@ impl Module {
                 }
                 if !preds[j].iter().all(|&p| inside(p)) {
                     return Err(JOINED);
+                }
+                // Refuse any loop nested inside the per-lane region (a cycle among its
+                // blocks), while keeping acyclic nested branches (diamonds).
+                for &start in &region {
+                    if dfs_state[start] != 0 {
+                        continue;
+                    }
+                    let mut dfs = vec![(start, false)];
+                    while let Some((u, leaving)) = dfs.pop() {
+                        if leaving {
+                            dfs_state[u] = 2;
+                            continue;
+                        }
+                        if dfs_state[u] == 2 {
+                            continue;
+                        }
+                        dfs_state[u] = 1;
+                        dfs.push((u, true));
+                        for &v in successors(self.blocks[u].term).iter() {
+                            if head[v] != Some(h) {
+                                continue;
+                            }
+                            if dfs_state[v] == 1 {
+                                return Err(LOOPS);
+                            }
+                            if dfs_state[v] == 0 {
+                                dfs.push((v, false));
+                            }
+                        }
+                    }
                 }
                 join.insert(h, j);
             }
@@ -760,12 +791,16 @@ impl Pairing<'_> {
                     return Ok(());
                 }
                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
+                let (zero, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
                 let mut read = |p: &mut Self, lane: V| {
+                    // GFX10 `v_readlane_b32` masks the lane index to 6 bits (`lane & 63`):
+                    // `(lane & 63) & 31 == lane & 31`, and bit 5 selects the console half
+                    // (`(lane & 32) == 0` -> lanes 0..31).
                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
+                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
+                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, zero));
                     p.m.make(out, ty, Op::Select(low, a, b))
                 };
                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
@@ -816,7 +851,8 @@ impl Pairing<'_> {
                 let i8t = self.m.int(8);
                 let g = self.m.dx_func(&format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, &[ty, i8t, i8t]);
                 let (k, sum) = (self.m.i32(WAVE_ACTIVE_OP as u32), self.m.i8(0));
-                let sign = args.get(3).copied().ok_or(NOT_KNOWN)?;
+                let float = matches!(self.m.types[ty.0 as usize], TypeDef::Float | TypeDef::Double);
+                let sign = self.m.i8(u8::from(!float));
                 let total = self.m.make(out, ty, Op::Call(g, vec![k, xa, sum, sign]));
                 let below = self.m.make(out, ty, with(xb));
                 let second = self.m.make(out, ty, Op::Bin(Bin::Add, total, below));
@@ -825,5 +861,438 @@ impl Pairing<'_> {
             _ => return Err(NOT_KNOWN),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Const;
+    use super::*;
+    use crate::emit::shader::Shader;
+    use crate::emit::validator::Validator;
+
+    fn validate_dxil(dxil: &[u8]) {
+        let loaded = match Validator::default_path() {
+            Some(path) => Validator::load(Some(&path)),
+            None => Validator::load(None),
+        };
+        match loaded {
+            Ok(mut validator) => {
+                let mut container = dxil.to_vec();
+                validator
+                    .validate(&mut container)
+                    .unwrap_or_else(|e| panic!("DXIL validation failed: {e}"));
+            }
+            Err(why) => {
+                if std::env::var_os("CI").is_some() {
+                    panic!("DXIL validation cannot be skipped in CI: dxil.dll unavailable ({why})");
+                }
+                eprintln!("WARNING: DXIL validation skipped (dxil.dll unavailable: {why})");
+            }
+        }
+    }
+
+    fn eval_u32(m: &Module, v: V, cbuf0: u32, host_lane: u32) -> Option<u32> {
+        match v {
+            V::Const(i) => match m.consts[i as usize] {
+                (ty, Const::Int(x)) => {
+                    if m.types[ty.0 as usize] == TypeDef::Int(1) {
+                        Some((x as u32) & 1)
+                    } else {
+                        Some(x as u32)
+                    }
+                }
+                (_, Const::Float(bits)) => Some(bits),
+                _ => None,
+            },
+            V::Inst(id) => match &m.insts[id as usize].op {
+                Op::Bin(op, a, b) => {
+                    let x = eval_u32(m, *a, cbuf0, host_lane)?;
+                    let y = eval_u32(m, *b, cbuf0, host_lane)?;
+                    Some(match op {
+                        Bin::Add => x.wrapping_add(y),
+                        Bin::Sub => x.wrapping_sub(y),
+                        Bin::And => x & y,
+                        Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                        Bin::Shl => x.wrapping_shl(y),
+                        Bin::LShr => x.wrapping_shr(y),
+                        _ => return None,
+                    })
+                }
+                Op::Cmp(p, a, b) => {
+                    let x = eval_u32(m, *a, cbuf0, host_lane)?;
+                    let y = eval_u32(m, *b, cbuf0, host_lane)?;
+                    let holds = match *p {
+                        pred::EQ => x == y,
+                        pred::NE => x != y,
+                        pred::IULT => x < y,
+                        pred::IUGE => x >= y,
+                        _ => return None,
+                    };
+                    Some(u32::from(holds))
+                }
+                Op::Select(c, t, f) => {
+                    if eval_u32(m, *c, cbuf0, host_lane)? != 0 {
+                        eval_u32(m, *t, cbuf0, host_lane)
+                    } else {
+                        eval_u32(m, *f, cbuf0, host_lane)
+                    }
+                }
+                Op::Extract(V::Inst(src), 0) => {
+                    if let Op::Call(f, _) = &m.insts[*src as usize].op
+                        && m.funcs[*f as usize].name == "dx.op.cbufferLoadLegacy.i32"
+                    {
+                        Some(cbuf0)
+                    } else {
+                        None
+                    }
+                }
+                Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                    "dx.op.waveGetLaneIndex" => Some(host_lane),
+                    "dx.op.waveReadLaneAt.i32" => {
+                        let target_host_lane = eval_u32(m, *args.get(2)?, cbuf0, host_lane)?;
+                        assert!(
+                            target_host_lane < 32,
+                            "host wave32 waveReadLaneAt index out of range: {target_host_lane}"
+                        );
+                        eval_u32(m, *args.get(1)?, cbuf0, target_host_lane)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn wave_read_at_masks_lane_index_to_six_bits() {
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.wave_size = Some(64);
+        s.user_data = 1;
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let void = s.t.void;
+
+        let cbv = s.user_data_handle();
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let row = s.op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            s.t.cbuf_ret,
+            59,
+            &[cbv, zero],
+        );
+        let lane_in = s.m.extract(entry, row, 0);
+        let me = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let k100 = s.m.i32(100);
+        let val = s.m.bin(entry, Bin::Add, me, k100);
+
+        // Uniform dynamic lane index (la == lb).
+        let uniform_read = s.op(
+            entry,
+            "waveReadLaneAt.i32",
+            Attr::NoUnwind,
+            i32t,
+            117,
+            &[val, lane_in],
+        );
+        // Varying lane index (la != lb): console lane + lane_in.
+        let varying_lane = s.m.bin(entry, Bin::Add, me, lane_in);
+        let varying_read = s.op(
+            entry,
+            "waveReadLaneAt.i32",
+            Attr::NoUnwind,
+            i32t,
+            117,
+            &[val, varying_lane],
+        );
+
+        let k8 = s.m.i32(8);
+        let addr = s.m.bin(entry, Bin::Mul, me, k8);
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(3);
+        let align = s.m.i32(4);
+        s.op(
+            entry,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, iu, uniform_read, varying_read, iu, iu, mask, align],
+        );
+        s.m.terminate(entry, Term::Ret);
+
+        s.pair_lanes(9).expect("pair_lanes must succeed");
+
+        let stores: Vec<(V, V)> = s
+            .m
+            .insts
+            .iter()
+            .filter_map(|inst| {
+                let Op::Call(f, args) = &inst.op else {
+                    return None;
+                };
+                if s.m.funcs[*f as usize].name == "dx.op.rawBufferStore.i32" {
+                    Some((args[4], args[5]))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(stores.len(), 2, "expected paired stores for lanes A and B");
+
+        for lane in [0u32, 5, 31, 32, 37, 63, 64, 69, 95, 96, 101, 127, 0xFFFF_FFC0, u32::MAX] {
+            let expected_uniform = 100 + (lane & 63);
+            for (half, &(u_val, v_val)) in stores.iter().enumerate() {
+                let got_u = eval_u32(&s.m, u_val, lane, 3)
+                    .expect("uniform waveReadLaneAt result must evaluate");
+                assert_eq!(
+                    got_u, expected_uniform,
+                    "uniform waveReadLaneAt(lane={lane:#x}, half={half}) must mask to 6 bits"
+                );
+                let console_lane = (half as u32) * 32 + 3;
+                let expected_varying = 100 + (console_lane.wrapping_add(lane) & 63);
+                let got_v = eval_u32(&s.m, v_val, lane, 3)
+                    .expect("varying waveReadLaneAt result must evaluate");
+                assert_eq!(
+                    got_v, expected_varying,
+                    "varying waveReadLaneAt(lane={lane:#x}, console_lane={console_lane}) must mask to 6 bits"
+                );
+            }
+        }
+
+        let dxil = s.finish();
+        validate_dxil(&dxil);
+    }
+
+    #[test]
+    fn pair_lanes_refuses_loop_nested_inside_per_lane_region() {
+        // Outer per-lane branch on `me < 16` containing a self-loop (`loop_hdr -> loop_hdr`)
+        // before joining at `join`.
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.wave_size = Some(64);
+        let entry = s.entry;
+        let loop_hdr = s.m.new_block();
+        let join = s.m.new_block();
+        let i32t = s.t.i32;
+        let void = s.t.void;
+
+        let uav = s.root_uav_handle(0);
+        let me = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let k4 = s.m.i32(4);
+        let k16 = s.m.i32(16);
+        let enter = s.m.cmp(entry, pred::IULT, me, k16);
+        s.m.terminate(entry, Term::CondBr(enter, loop_hdr, join));
+
+        let k = s.m.phi(loop_hdr, i32t);
+        let k_next = s.m.bin(loop_hdr, Bin::Add, k, one);
+        let again = s.m.cmp(loop_hdr, pred::IULT, k_next, k4);
+        s.m.terminate(loop_hdr, Term::CondBr(again, loop_hdr, join));
+        s.m.set_phi(k, vec![(zero, entry), (k_next, loop_hdr)]);
+
+        let res = s.m.phi(join, i32t);
+        s.m.set_phi(res, vec![(zero, entry), (k_next, loop_hdr)]);
+        let addr = s.m.bin(join, Bin::Mul, me, k4);
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        s.op(
+            join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, iu, res, iu, iu, iu, mask, k4],
+        );
+        s.m.terminate(join, Term::Ret);
+
+        assert_eq!(
+            s.pair_lanes(9),
+            Err(LOOPS),
+            "nested self-loop inside a per-lane region must be refused as a per-lane loop"
+        );
+
+        // Two-block nested loop inside a per-lane region: entry -> hdr -> body -> hdr, body -> join.
+        let mut s2 = Shader::new(false);
+        s2.threads = Some([8, 8, 1]);
+        s2.wave_size = Some(64);
+        let entry = s2.entry;
+        let hdr = s2.m.new_block();
+        let body = s2.m.new_block();
+        let join = s2.m.new_block();
+        let i32t = s2.t.i32;
+        let void = s2.t.void;
+
+        let uav = s2.root_uav_handle(0);
+        let me = s2.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let zero = s2.m.i32(0);
+        let one = s2.m.i32(1);
+        let k4 = s2.m.i32(4);
+        let k16 = s2.m.i32(16);
+        let enter = s2.m.cmp(entry, pred::IULT, me, k16);
+        s2.m.terminate(entry, Term::CondBr(enter, hdr, join));
+
+        let k = s2.m.phi(hdr, i32t);
+        s2.m.terminate(hdr, Term::Br(body));
+
+        let k_next = s2.m.bin(body, Bin::Add, k, one);
+        let again = s2.m.cmp(body, pred::IULT, k_next, k4);
+        s2.m.terminate(body, Term::CondBr(again, hdr, join));
+        s2.m.set_phi(k, vec![(zero, entry), (k_next, body)]);
+
+        let res = s2.m.phi(join, i32t);
+        s2.m.set_phi(res, vec![(zero, entry), (k_next, body)]);
+        let addr = s2.m.bin(join, Bin::Mul, me, k4);
+        let iu = s2.m.undef(i32t);
+        let mask = s2.m.i8(1);
+        s2.op(
+            join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, iu, res, iu, iu, iu, mask, k4],
+        );
+        s2.m.terminate(join, Term::Ret);
+
+        assert_eq!(
+            s2.pair_lanes(9),
+            Err(LOOPS),
+            "multi-block loop nested inside a per-lane region must be refused as a per-lane loop"
+        );
+    }
+
+    #[test]
+    fn pair_lanes_allows_acyclic_nested_branch_inside_per_lane_region() {
+        // Acyclic diamond nested inside a per-lane region must still be accepted and validate.
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.wave_size = Some(64);
+        let entry = s.entry;
+        let inner = s.m.new_block();
+        let left = s.m.new_block();
+        let right = s.m.new_block();
+        let inner_join = s.m.new_block();
+        let join = s.m.new_block();
+        let i32t = s.t.i32;
+        let void = s.t.void;
+
+        let uav = s.root_uav_handle(0);
+        let me = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let k4 = s.m.i32(4);
+        let k8 = s.m.i32(8);
+        let k16 = s.m.i32(16);
+        let enter = s.m.cmp(entry, pred::IULT, me, k16);
+        s.m.terminate(entry, Term::CondBr(enter, inner, join));
+
+        let sub = s.m.cmp(inner, pred::IULT, me, k8);
+        s.m.terminate(inner, Term::CondBr(sub, left, right));
+        s.m.terminate(left, Term::Br(inner_join));
+        s.m.terminate(right, Term::Br(inner_join));
+
+        let inner_val = s.m.phi(inner_join, i32t);
+        s.m.set_phi(inner_val, vec![(one, left), (two, right)]);
+        s.m.terminate(inner_join, Term::Br(join));
+
+        let res = s.m.phi(join, i32t);
+        s.m.set_phi(res, vec![(zero, entry), (inner_val, inner_join)]);
+        let addr = s.m.bin(join, Bin::Mul, me, k4);
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        s.op(
+            join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, iu, res, iu, iu, iu, mask, k4],
+        );
+        s.m.terminate(join, Term::Ret);
+
+        s.pair_lanes(9)
+            .expect("acyclic nested branch inside per-lane region must remain accepted");
+        let dxil = s.finish();
+        validate_dxil(&dxil);
+    }
+
+    #[test]
+    fn pair_lanes_refuses_zero_thread_group_and_uses_float_sign_flag_for_prefix_op() {
+        let mut zero_group = Shader::new(false);
+        zero_group.threads = Some([0, 1, 1]);
+        zero_group.wave_size = Some(64);
+        zero_group.m.terminate(zero_group.entry, Term::Ret);
+        assert!(
+            zero_group.pair_lanes(9).is_err(),
+            "zero-thread compute group must be refused by pair_lanes"
+        );
+
+        let mut s = Shader::new(false);
+        s.threads = Some([8, 8, 1]);
+        s.wave_size = Some(64);
+        let entry = s.entry;
+        let i32t = s.t.i32;
+        let f32t = s.t.f32;
+        let void = s.t.void;
+        let uav = s.root_uav_handle(0);
+        let me = s.op(entry, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let mf = s.m.cast(entry, super::super::Cast::Bitcast, me, f32t);
+        let (k0, k1) = (s.m.i8(0), s.m.i8(1));
+        // `lower.rs` emits wavePrefixOp.f32 with sign=1 (`k1`), and waveActiveOp.f32 with sign=0 (`u8::from(!float)`).
+        let pref = s.op(
+            entry,
+            "wavePrefixOp.f32",
+            Attr::NoUnwind,
+            f32t,
+            121,
+            &[mf, k0, k1],
+        );
+        let pref_i = s.m.cast(entry, super::super::Cast::Bitcast, pref, i32t);
+        let k4 = s.m.i32(4);
+        let addr = s.m.bin(entry, Bin::Mul, me, k4);
+        let iu = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        s.op(
+            entry,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, addr, iu, pref_i, iu, iu, iu, mask, k4],
+        );
+        s.m.terminate(entry, Term::Ret);
+
+        s.pair_lanes(9).expect("pair_lanes must accept float prefix sum");
+        let active_signs: Vec<Option<i64>> = s
+            .m
+            .insts
+            .iter()
+            .filter_map(|inst| {
+                let Op::Call(f, args) = &inst.op else {
+                    return None;
+                };
+                if s.m.funcs[*f as usize].name == "dx.op.waveActiveOp.f32" {
+                    Some(args.get(3).and_then(|&a| s.m.int_value(a)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            active_signs,
+            vec![Some(0)],
+            "waveActiveOp.f32 must pass unsigned=0 to match lower.rs"
+        );
+        let dxil = s.finish();
+        validate_dxil(&dxil);
     }
 }
