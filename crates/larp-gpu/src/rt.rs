@@ -2251,6 +2251,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.flush_barriers();
+        l.mark_recorded();
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
             l4.ResourceBarrier(&[uav_barrier()]);
@@ -2884,6 +2885,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     l.flush_barriers();
+    l.mark_recorded();
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
@@ -3413,6 +3415,7 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     l.flush_barriers();
+    l.mark_recorded();
     if let Some(post) = post {
         // SAFETY: an open list; the buffer was written by this list's builds.
         unsafe {
@@ -3540,6 +3543,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// decoded indices and positions in place of the console's formats).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     l.flush_barriers();
+    l.mark_recorded();
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);

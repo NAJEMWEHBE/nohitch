@@ -646,7 +646,8 @@ export const zhCN: TranslationDictionary = {
   'backend.warnUpscalerQualityInvalid': '超分质量 {quality} 在运行时中没有对应的缩放比例；不发送 LARP_UPSCALER_SCALE。',
   'backend.warnFrameGenNeedsUpscaler': 'DLSS Frame Generation 需要开启 DLSS 或 FSR 超分；不发送 LARP_FRAME_GENERATION 和 LARP_FRAME_GENERATOR。',
   'backend.warnUnknownPresentMode': 'Deck 无法识别呈现模式 {mode}；不为其发送任何内容。',
-  'backend.warnSubrenderWorkersInvalid': '子渲染线程 {value}：运行时接受 {built}（游戏自身的值）或 {next} 到 {max}；不发送 LARP_SUBRENDER_WORKERS，运行时将按游戏构建允许的最大数量使用。',
+  'backend.warnSubrenderWorkersInvalid':
+    '子渲染线程 {value}：运行时接受 {built}（游戏自身的值，开启异步计算）或 {next} 到 {max}（关闭异步计算）；不发送 LARP_SUBRENDER_WORKERS，因此运行时默认以最大录制线程数运行并关闭异步计算（设置 LARP_ASYNC_COMPUTE=1 可启用异步计算）。',
   'backend.cacheClearPreview': '预览模式 — 未修改任何本地文件（桌面应用只清除运行时的着色器缓存）。',
   'backend.cacheClearUnreadable': '着色器缓存清除已完成，但 Deck 无法读取其结果。',
   'backend.cacheClearEmpty': '着色器缓存中没有可清除的内容（{cacheDir}）。存档数据未被触碰。',

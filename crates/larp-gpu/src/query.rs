@@ -289,6 +289,7 @@ impl Queries {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         list.flush_barriers();
+        list.mark_recorded();
         // SAFETY: an open list; our heap, the slot begun on it.
         unsafe {
             list.list
@@ -331,6 +332,7 @@ impl Queries {
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
         list.flush_barriers();
+        list.mark_recorded();
         // SAFETY: an open list and our heap; no other host occlusion query
         // is active on it.
         unsafe {
@@ -533,13 +535,42 @@ pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
 /// (`crate::list` `cut`): the open segment ends there, and the open
 /// queries go on in the next part ([`take_over`]).
 pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
+    hand_over_impl(list, false, false)
+}
+
+/// [`hand_over`] for `crate::list::promote_to_direct`, moving open queries
+/// from a `COMPUTE` host list onto its promoted `DIRECT` replacement:
+/// - `recycle_current`: whether `list` was `untouched` before promotion and
+///   will be recycled rather than submitted. When `list.is_compute()` (which
+///   never allocates occlusion slots) or `recycle_current` is true, `o.fresh` is
+///   preserved instead of flushing `Written::Own(0)` onto `list` so the
+///   `Own(0)` initialization is never dropped when `list` is recycled and runs
+///   atomically with the `DIRECT` list's `Written::Add`.
+/// - When `list.is_compute()` and a query had no draws or slots on `COMPUTE`,
+///   `o.lost` (which `begin_segment` only set because `COMPUTE` cannot run
+///   occlusion queries) is cleared so the promoted `DIRECT` list counts real
+///   samples instead of overwriting the answer with `OLD`.
+pub(crate) fn hand_over_for_promote(list: &crate::host::HostList, recycle_current: bool) -> Vec<Open> {
+    hand_over_impl(list, true, recycle_current)
+}
+
+fn hand_over_impl(list: &crate::host::HostList, promoting: bool, recycle_current: bool) -> Vec<Open> {
     let mut q = list.queries().state();
     q.end_segment(list);
     list.queries().open.store(false, Ordering::Relaxed);
     let mut open = std::mem::take(&mut q.open);
+    let compute = list.is_compute();
     for o in &mut open {
-        q.flush(list, o);
-        o.cut = true;
+        let keep_fresh_for_next = promoting && (recycle_current || (compute && o.slots.is_empty()));
+        if !keep_fresh_for_next {
+            q.flush(list, o);
+        }
+        if promoting && compute && o.draws == 0 && o.slots.is_empty() {
+            o.lost = false;
+        }
+        if !recycle_current {
+            o.cut = true;
+        }
     }
     open
 }
@@ -582,6 +613,7 @@ pub(crate) fn close(list: &crate::host::HostList) {
             break;
         }
         list.flush_barriers();
+        list.mark_recorded();
         // SAFETY: an open list; our heap and read-back buffer, the slots
         // begun and ended on this list.
         unsafe {
@@ -802,5 +834,127 @@ mod tests {
             closed.is_ok(),
             "COMPUTE command list Close() failed after occlusion query calls: {closed:?}"
         );
+    }
+
+    #[test]
+    fn promote_from_compute_preserves_own_zero_init_and_clears_compute_lost() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Some((_device, _alloc, compute_list)) = crate::host::HostList::test_compute_list() else {
+            return;
+        };
+        let Some((direct_device, _direct_alloc, direct_list)) = crate::host::HostList::test_direct_list() else {
+            return;
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        let mut back: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(CHUNK) * 8,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        // SAFETY: plain D3D12 query heap & readback buffer creation for the DIRECT list.
+        unsafe {
+            direct_device
+                .CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: CHUNK, NodeMask: 0 },
+                    &mut heap,
+                )
+                .unwrap();
+            direct_device
+                .CreateCommittedResource(
+                    &readback,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut back,
+                )
+                .unwrap();
+            back.as_ref().unwrap().Map(0, None, Some(&mut data)).unwrap();
+        }
+        direct_list.queries().state().chunks.push(Chunk {
+            heap: heap.unwrap(),
+            back: back.unwrap(),
+            data: data.cast(),
+        });
+
+        let answers = Arc::new(Answers {
+            words: vec![[AtomicU64::new(OLD), AtomicU64::new(0)]].into_boxed_slice(),
+        });
+        {
+            let mut q = compute_list.queries().state();
+            q.open.push(Open {
+                answers: answers.clone(),
+                index: 0,
+                draws: 0,
+                recorded: 0,
+                slots: Vec::new(),
+                fresh: true,
+                segments: 0,
+                cut: false,
+                lost: false,
+            });
+            q.begin_segment(&compute_list);
+        }
+        assert!(compute_list.untouched(), "query begun on COMPUTE with no draws leaves list untouched");
+
+        let untouched = compute_list.untouched();
+        let open = hand_over_for_promote(&compute_list, untouched);
+        assert_eq!(open.len(), 1);
+        assert!(
+            compute_list.untouched(),
+            "handing over from an untouched COMPUTE list must not dump Own(0) onto the recycled list"
+        );
+        assert!(
+            open[0].fresh,
+            "Own(0) init must stay fresh for the promoted DIRECT list instead of being dropped"
+        );
+        assert!(
+            !open[0].lost,
+            "lost = true from COMPUTE begin_segment must not carry onto the promoted DIRECT list when draws == 0"
+        );
+        assert!(!open[0].cut, "untouched compute promotion should not mark query as cut");
+
+        // Hand over onto the promoted DIRECT list, simulate one real draw, and end the query.
+        take_over(&direct_list, open);
+        drawn(&direct_list, true, || "promoted draw".to_owned());
+        {
+            let mut q = direct_list.queries().state();
+            q.end_segment(&direct_list);
+            let mut o = q.open.remove(0);
+            assert!(!o.lost, "query must remain unlost on promoted DIRECT list");
+            assert_eq!(o.slots.len(), 1, "promoted DIRECT list must record a real occlusion slot");
+            q.flush(&direct_list, &mut o);
+            finish(&direct_list, &o);
+            assert!(!o.fresh, "Own(0) init must now have been emitted onto the DIRECT list");
+        }
+        // Check deferred writes emitted on direct_list: Own(0) followed by Add(...), and NO Own(OLD)!
+        let writes = direct_list.test_deferred_writes();
+        assert_eq!(writes.len(), 2, "expected Own(0) + Add(slot), got {writes:?}");
+        assert!(
+            matches!(writes[0], crate::queue::Written::Own(0)),
+            "first deferred write must be Own(0), got {:?}",
+            writes[0]
+        );
+        assert!(
+            matches!(writes[1], crate::queue::Written::Add(_)),
+            "second deferred write must be Add(slot), got {:?}",
+            writes[1]
+        );
+        close(&direct_list);
+        // SAFETY: open test command lists.
+        unsafe {
+            assert!(compute_list.list.Close().is_ok());
+            assert!(direct_list.list.Close().is_ok());
+        }
     }
 }

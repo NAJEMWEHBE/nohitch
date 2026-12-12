@@ -1880,6 +1880,11 @@ pub(crate) struct HostList {
     /// state requires a `DIRECT` command list (`OwnUsePlan::NeedsDirect`), so
     /// the caller can promote the title list to `DIRECT` and retry cleanly.
     needs_direct_retry: std::sync::atomic::AtomicBool,
+    /// True once any GPU command or barrier (legacy `ResourceBarrier`, flushed
+    /// enhanced barrier, dispatch, draw, copy, query, etc.) has been recorded
+    /// directly onto `self.list` / `self.list7` since the last reset. Prevents
+    /// `promote_to_direct` from recycling a list that already recorded work.
+    recorded_commands: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -6526,6 +6531,7 @@ impl Host {
                 pending_barriers: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 needs_direct_retry: std::sync::atomic::AtomicBool::new(false),
+                recorded_commands: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -8765,7 +8771,7 @@ impl Host {
         let compute_is_compute = crate::queues::compute_is_compute();
         let flags: Vec<bool> = runs.iter().map(|r| r.is_compute()).collect();
         for (seg_queue, range) in partition_runs_by_queue(crate::queues::GRAPHICS, compute_is_compute, &flags) {
-            let _ = self.submit(&runs[range], false, false, seg_queue, [0; 2]);
+            let _ = self.submit(&runs[range], false, false, seg_queue, crate::queues::GRAPHICS, [0; 2]);
         }
     }
 
@@ -9150,14 +9156,7 @@ impl Host {
         let segments = partition_runs_by_queue(queue, compute_is_compute, &flags);
         if segments.len() == 1 {
             let seg_queue = segments[0].0;
-            if let Some((_, fence)) = self.execute_late_homogeneous(lists, order, seg_queue, after)
-                && queue == crate::queues::COMPUTE
-                && seg_queue == crate::queues::GRAPHICS
-            {
-                // Preserve in-order execution on the title's compute queue:
-                // subsequent compute submissions wait for this promoted direct run.
-                self.sends_at.fetch_max(fence, Ordering::Release);
-            }
+            let _ = self.execute_late_homogeneous(lists, order, seg_queue, queue, after);
             return;
         }
         // Mixed DIRECT and COMPUTE parts (e.g. a compute list promoted to DIRECT
@@ -9180,7 +9179,7 @@ impl Host {
             // synchronously in order and recycle once all finish.
             for (seg_queue, range) in segments {
                 let seg_runs: Vec<&HostList> = order[range].iter().map(|&i| lists[i].host()).collect();
-                let _ = self.submit(&seg_runs, false, false, seg_queue, [0; 2]);
+                let _ = self.submit(&seg_runs, false, false, seg_queue, queue, [0; 2]);
             }
             crate::list::recycle(lists, &order);
             return;
@@ -9204,11 +9203,10 @@ impl Host {
                 };
                 seg_order.push(new_idx);
             }
-            if let Some((q, fence)) = self.execute_late_homogeneous(seg_lists, seg_order, seg_queue, chain_after) {
+            if let Some((q, fence)) =
+                self.execute_late_homogeneous(seg_lists, seg_order, seg_queue, queue, chain_after)
+            {
                 chain_after[q] = chain_after[q].max(fence);
-                if queue == crate::queues::COMPUTE && q == crate::queues::GRAPHICS {
-                    self.sends_at.fetch_max(fence, Ordering::Release);
-                }
             }
         }
         // Any Detached not referenced by `order` (defensive): recycle immediately.
@@ -9223,6 +9221,7 @@ impl Host {
         lists: Vec<crate::list::Detached>,
         order: Vec<usize>,
         queue: usize,
+        requested_queue: usize,
         after: [u64; 2],
     ) -> Option<(usize, u64)> {
         if order.is_empty() {
@@ -9234,7 +9233,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs = in_order(&lists, &order, crate::list::Detached::host);
-            self.submit(&runs, true, false, queue, after)
+            self.submit(&runs, true, false, queue, requested_queue, after)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -9322,7 +9321,9 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2]) else {
+        let Some((submitted, sent)) =
+            self.submit(&[list], true, true, crate::queues::GRAPHICS, crate::queues::GRAPHICS, [0; 2])
+        else {
             return 0;
         };
         let number = sent.number;
@@ -9400,6 +9401,7 @@ impl Host {
         late: bool,
         own: bool,
         queue: usize,
+        requested_queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late {
@@ -9496,8 +9498,20 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
+        let fifo = plan_promoted_compute_fifo(
+            requested_queue,
+            queue,
+            after[crate::queues::COMPUTE],
+            submitted[crate::queues::COMPUTE],
+        );
         if queue == crate::queues::GRAPHICS {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
+            if fifo.wait_compute_fence > after[crate::queues::COMPUTE] {
+                // Preserve FIFO between earlier title compute submissions on
+                // queues[COMPUTE] and this promoted compute submission on
+                // queues[GRAPHICS] unconditionally, even without tracked overlap.
+                self.order(crate::queues::GRAPHICS, fifo.wait_compute_fence, crate::queues::WHY_SETUP);
+            }
         }
         let floor = self.title_ordered(queue, after);
         crate::queues::submitted(queue);
@@ -9917,6 +9931,12 @@ impl Host {
                     self.inline_copy_at.fetch_max(first_mark, Ordering::Release);
                 }
             }
+            if fifo.publish_sends_at_under_lock {
+                // Preserve in-order execution on the title's compute queue:
+                // publish while `self.submitted` is still held so no concurrent
+                // compute submission can read a stale `sends_at`.
+                self.sends_at.fetch_max(fence, Ordering::Release);
+            }
             let SentRanges { back, closed, backs, writes } = sent_ranges(runs, &groups_of, &marks, fence);
             SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
             submitting(0, 0);
@@ -10039,7 +10059,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
-                let frequency = unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.unwrap_or(1);
+                let frequency = unsafe { self.queues[queue].GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::debug!(ms = started.elapsed().as_millis(), commands, "host lists: a slow one (timing run)");
                 for (ms, op) in runs[i].slowest(frequency, 6) {
@@ -10407,6 +10427,36 @@ pub(crate) const fn has_graphics_only_state(state: u32) -> bool {
     state & GRAPHICS_ONLY_RESOURCE_STATES != 0
 }
 
+/// Cross-queue fence waits and `sends_at` publication required to preserve
+/// title compute-queue FIFO when a title compute submission (`requested_queue
+/// == COMPUTE`) executes on `queues[GRAPHICS]` (`exec_queue == GRAPHICS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PromotedComputeFifo {
+    /// Fence value on `fences[COMPUTE]` that `queues[GRAPHICS]` must wait for
+    /// unconditionally before executing this submission.
+    wait_compute_fence: u64,
+    /// Whether this submission must publish its `fences[GRAPHICS]` signal into
+    /// `self.sends_at` while still holding `self.submitted`.
+    publish_sends_at_under_lock: bool,
+}
+
+fn plan_promoted_compute_fifo(
+    requested_queue: usize,
+    exec_queue: usize,
+    after_compute: u64,
+    submitted_compute: u64,
+) -> PromotedComputeFifo {
+    let promoted = requested_queue == crate::queues::COMPUTE && exec_queue == crate::queues::GRAPHICS;
+    PromotedComputeFifo {
+        wait_compute_fence: if promoted {
+            after_compute.max(submitted_compute)
+        } else {
+            after_compute
+        },
+        publish_sends_at_under_lock: promoted,
+    }
+}
+
 /// Partitions a sequence of host lists into contiguous runs sharing a single
 /// compatible host queue so a `DIRECT` list is never submitted to a true
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue and a `COMPUTE` list is never
@@ -10499,6 +10549,21 @@ impl HostList {
     /// `None` if no D3D12 device is available.
     #[cfg(test)]
     pub(crate) fn test_compute_list() -> Option<(ID3D12Device, ID3D12CommandAllocator, HostList)> {
+        Self::test_list_of(crate::allocators::COMPUTE, D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    }
+
+    /// Creates a real open `D3D12_COMMAND_LIST_TYPE_DIRECT` `HostList` for
+    /// unit tests without initializing the global `Host` singleton.
+    #[cfg(test)]
+    pub(crate) fn test_direct_list() -> Option<(ID3D12Device, ID3D12CommandAllocator, HostList)> {
+        Self::test_list_of(crate::allocators::DIRECT, D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    #[cfg(test)]
+    fn test_list_of(
+        alloc_kind: usize,
+        list_type: D3D12_COMMAND_LIST_TYPE,
+    ) -> Option<(ID3D12Device, ID3D12CommandAllocator, HostList)> {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation on the default adapter.
         unsafe {
@@ -10510,18 +10575,19 @@ impl HostList {
         }
         .ok()?;
         let device = device?;
-        // SAFETY: plain allocator and compute command list creation.
-        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE) }.ok()?;
+        // SAFETY: plain allocator and command list creation.
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(list_type) }.ok()?;
         let list: ID3D12GraphicsCommandList =
-            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None) }.ok()?;
+            unsafe { device.CreateCommandList(0, list_type, &alloc, None) }.ok()?;
         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok()?;
         let host_list = HostList {
             list,
             list7,
-            alloc_kind: crate::allocators::COMPUTE,
+            alloc_kind,
             pending_barriers: Mutex::default(),
             has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
             needs_direct_retry: std::sync::atomic::AtomicBool::new(false),
+            recorded_commands: std::sync::atomic::AtomicBool::new(false),
             deferred: Mutex::default(),
             held_lately: Default::default(),
             scratch: Mutex::default(),
@@ -10557,6 +10623,26 @@ impl HostList {
             barrier_marks: Mutex::default(),
         };
         Some((device, alloc, host_list))
+    }
+
+    /// Marks that at least one GPU command or barrier has been recorded onto
+    /// `self.list` / `self.list7` since the last reset.
+    #[inline]
+    pub(crate) fn mark_recorded(&self) {
+        self.recorded_commands.store(true, Ordering::Release);
+    }
+
+    /// Requests promotion of this `COMPUTE` host list to `DIRECT` and retry of
+    /// the current command without mutating `self`.
+    #[inline]
+    pub(crate) fn request_direct_retry(&self) {
+        self.needs_direct_retry.store(true, Ordering::Release);
+    }
+
+    /// Test helper: returns a snapshot of deferred bottom-of-pipe writes queued on this list.
+    #[cfg(test)]
+    pub(crate) fn test_deferred_writes(&self) -> Vec<crate::queue::Written> {
+        self.deferred().writes.iter().map(|&(_, what, _)| what).collect()
     }
 
     /// Whether enhanced barriers are currently buffered awaiting flush.
@@ -10610,6 +10696,7 @@ impl HostList {
             res
         };
         for (fg, ft, fsite) in flushed {
+            self.mark_recorded();
             crate::barriers::record_flushed(&self.list7, &fg, &ft, fsite);
         }
         crate::barriers::BARRIER_BATCHES_BUFFERED.fetch_add(1, Ordering::Relaxed);
@@ -10634,7 +10721,10 @@ impl HostList {
             self.has_pending_barriers.store(false, Ordering::Release);
             taken
         };
-        crate::barriers::record_flushed(&self.list7, &globals, &textures, site);
+        if !globals.is_empty() || !textures.is_empty() {
+            self.mark_recorded();
+            crate::barriers::record_flushed(&self.list7, &globals, &textures, site);
+        }
     }
 
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
@@ -10819,6 +10909,7 @@ impl HostList {
             pending.clear();
             self.has_pending_barriers.store(false, Ordering::Release);
             self.needs_direct_retry.store(false, Ordering::Release);
+            self.recorded_commands.store(false, Ordering::Release);
         }
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
@@ -10874,8 +10965,12 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let legal = legal_for(copy.flags(), wanted);
-        if copy.rest().is_some() {
-            self.own_use(copy, wanted);
+        if copy.rest().is_some() && !self.own_use(copy, wanted) {
+            // `own_use` detected `OwnUsePlan::NeedsDirect` on a COMPUTE list
+            // and set `needs_direct_retry`. Bail out BEFORE mutating `deferred`,
+            // `named`, `uses_changed`, or `texture_writes` so an aborted COMPUTE
+            // list is never dirtied or falsely treated as touched.
+            return false;
         }
         if crate::copyback::writes(legal) {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
@@ -10975,8 +11070,11 @@ impl HostList {
     /// `wanted`: moved there from the state the list has it in, its resting
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
-    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let Some(rest) = copy.rest() else { return };
+    /// Returns `false` if `OwnUsePlan::NeedsDirect` was encountered on a
+    /// `COMPUTE` list (after setting `needs_direct_retry`), leaving `away` and
+    /// `self.list` untouched.
+    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        let Some(rest) = copy.rest() else { return true };
         let wanted = legal_for(copy.flags(), wanted);
         let plan = {
             let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
@@ -10993,9 +11091,10 @@ impl HostList {
             plan
         };
         match plan {
-            OwnUsePlan::NoOp => {}
+            OwnUsePlan::NoOp => true,
             OwnUsePlan::Transition { before, after } => {
                 self.flush_barriers();
+                self.mark_recorded();
                 let barrier = transition(
                     &copy.texture,
                     D3D12_RESOURCE_STATES(before as i32),
@@ -11003,11 +11102,13 @@ impl HostList {
                 );
                 // SAFETY: an open list and a live texture.
                 unsafe { self.list.ResourceBarrier(&[barrier]) };
+                true
             }
             OwnUsePlan::NeedsDirect { .. } => {
                 // Never mask StateBefore or emit a graphics-only transition on a
                 // COMPUTE list; signal the caller to promote to DIRECT and retry.
                 self.needs_direct_retry.store(true, Ordering::Release);
+                false
             }
         }
     }
@@ -11032,6 +11133,7 @@ impl HostList {
             .collect();
         if !barriers.is_empty() {
             self.flush_barriers();
+            self.mark_recorded();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -11079,6 +11181,7 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.flush_barriers();
+        self.mark_recorded();
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
         record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
@@ -11289,10 +11392,13 @@ impl HostList {
     }
 
     /// Whether nothing recorded since the list was opened does any work:
-    /// no draw or dispatch (the first keeps its pipeline), no copy, clear,
-    /// upload or resolve (they defer a step or name a texture), no barrier
-    /// of a texture, no bottom-of-pipe write. State set on the list does not count.
+    /// no recorded GPU command or barrier (legacy, flushed, or pending),
+    /// no deferred step, no named texture, no bottom-of-pipe write. Pure state
+    /// setters do not count.
     pub(crate) fn untouched(&self) -> bool {
+        if self.recorded_commands.load(Ordering::Acquire) || self.has_pending_barriers.load(Ordering::Acquire) {
+            return false;
+        }
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
@@ -16275,5 +16381,136 @@ mod per_draw_tests {
         // Filtering ends < lists.len() drops trailing end == 6 and keeps 4.
         ends.retain(|&e| e < lists.len());
         assert_eq!(ends, vec![4]);
+    }
+
+    #[test]
+    fn untouched_accounts_for_recorded_legacy_and_flushed_barriers() {
+        let Some((_device, _alloc, list)) = HostList::test_compute_list() else {
+            return;
+        };
+        assert!(list.untouched(), "fresh list starts untouched");
+        list.queue_barriers(&[crate::barriers::FULL], &[], 0);
+        assert!(!list.untouched(), "list with pending enhanced barriers must not be untouched");
+        list.flush_barriers();
+        assert!(!list.has_pending_barriers(), "pending barriers were flushed");
+        assert!(
+            !list.untouched(),
+            "list with already-flushed enhanced barriers must NOT look untouched to promote_to_direct"
+        );
+        list.clear();
+        assert!(list.untouched(), "cleared list is untouched again");
+        list.mark_recorded();
+        assert!(
+            !list.untouched(),
+            "list with recorded legacy barrier / command must NOT look untouched to promote_to_direct"
+        );
+        list.clear();
+        assert!(list.untouched(), "cleared list is untouched again");
+    }
+
+    #[test]
+    fn uses_needs_direct_leaves_deferred_and_named_untouched() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some((device, _alloc, list)) = HostList::test_compute_list() else {
+            return;
+        };
+        let Some((_d_dev, _d_alloc, direct_list)) = HostList::test_direct_list() else {
+            return;
+        };
+        let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on the test device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+        }
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        const NON_PIXEL_SRV: u32 = 0x40;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let own = crate::resource::HostTexture::test_own(tex.unwrap(), SHADER_READ);
+        let fake_title = 0x1000usize as crate::object::This;
+
+        // Pre-check detects DIRECT requirement for every upscaler/copy/bind state on COMPUTE,
+        // and returns false once promoted to DIRECT.
+        for state in [NON_PIXEL_SRV, UNORDERED_ACCESS, COPY_DEST, COPY_SOURCE] {
+            assert!(
+                list.own_use_needs_direct(&own, state),
+                "COMPUTE pre-check must detect NeedsDirect for graphics-resting own texture with state {state:#x}"
+            );
+            assert!(
+                !direct_list.own_use_needs_direct(&own, state),
+                "DIRECT list must not request promotion for state {state:#x}"
+            );
+        }
+
+        assert!(list.untouched());
+        let changed = list.uses(fake_title, &own, COPY_DEST);
+        assert!(!changed, "NeedsDirect use must bail out without reporting state change");
+        assert!(list.has_needs_direct_retry(), "NeedsDirect must set needs_direct_retry");
+        assert!(
+            list.untouched(),
+            "aborted COMPUTE list must stay untouched (no deferred.wrote or named mutation) on NeedsDirect"
+        );
+    }
+
+    #[test]
+    fn rev53_probe_backward_fifo_missing_when_compute_promoted_to_direct() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+
+        // Confirm that `across` alone emits zero wait when C1 (on COMPUTE) and
+        // promoted C2 (on GRAPHICS) have no tracked texture/copy overlap.
+        let empty = Touch::default();
+        assert_eq!(across(GRAPHICS, &empty, &[(7, Some(&empty))], 0, 0), (0, None));
+
+        // C2 originated on the title's compute queue (`requested_queue == COMPUTE`)
+        // and was promoted to `queues[GRAPHICS]` after C1 signalled fence 7 on
+        // `queues[COMPUTE]`, with no title fence (`after_compute == 0`).
+        // FIFO requires C2 to unconditionally wait for C1's fence (7) AND publish
+        // its own fence into `sends_at` while still holding `self.submitted`.
+        let promoted = plan_promoted_compute_fifo(COMPUTE, GRAPHICS, 0, 7);
+        assert_eq!(
+            promoted.wait_compute_fence, 7,
+            "promoted compute submission C2 must unconditionally wait for prior COMPUTE fence 7"
+        );
+        assert!(
+            promoted.publish_sends_at_under_lock,
+            "promoted compute submission C2 must publish sends_at before dropping self.submitted"
+        );
+
+        // If `after_compute` is even higher than `submitted_compute`, preserve the max.
+        assert_eq!(plan_promoted_compute_fifo(COMPUTE, GRAPHICS, 9, 7).wait_compute_fence, 9);
+
+        // Normal GRAPHICS submissions do not gain an unconditional wait on COMPUTE.
+        let normal_gfx = plan_promoted_compute_fifo(GRAPHICS, GRAPHICS, 0, 7);
+        assert_eq!(normal_gfx.wait_compute_fence, 0);
+        assert!(!normal_gfx.publish_sends_at_under_lock);
+
+        // Unpromoted COMPUTE submissions do not publish GRAPHICS sends_at.
+        let normal_cmp = plan_promoted_compute_fifo(COMPUTE, COMPUTE, 0, 7);
+        assert!(!normal_cmp.publish_sends_at_under_lock);
     }
 }

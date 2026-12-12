@@ -1690,41 +1690,76 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // this one, and whether this one's motion vectors are read.
     let jitter_before = crate::dlssevidence::jitter_before(title_jitter);
     let capture = crate::dlssevidence::capture_now();
-    crate::list::with_state(title_list, |list, state| {
-        ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
-        let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
-            SKIPPED.fetch_add(1, Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    colour = found.0.is_some(),
-                    depth = found.1.is_some(),
-                    motion_vectors = found.2.is_some(),
-                    output = found.3.is_some(),
-                    "DLSS: a dispatch recorded nothing; a resource the title named has no host copy (false), and the \
-                     output keeps what it had (said once; counted)"
-                );
+    // Promote a COMPUTE list to DIRECT BEFORE touching list state or invoking
+    // NGX/dlssevidence/dlssfg whenever any upscaler texture (or its alias)
+    // requires a DIRECT list (`OwnUsePlan::NeedsDirect`).
+    {
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const COPY_SOURCE: u32 = 0x800;
+        crate::list::promote_if_uses_need_direct(
+            title_list,
+            &[
+                (color, NON_PIXEL_SHADER_RESOURCE),
+                (depth, NON_PIXEL_SHADER_RESOURCE),
+                (depth, COPY_SOURCE),
+                (vectors, NON_PIXEL_SHADER_RESOURCE),
+                (vectors, COPY_SOURCE),
+                (exposure, NON_PIXEL_SHADER_RESOURCE),
+                (out, UNORDERED_ACCESS),
+            ],
+        );
+    }
+    for _attempt in 0..2 {
+        let mut retry_direct = false;
+        crate::list::with_state(title_list, |list, state| {
+            ran = true;
+            let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+            if list.has_needs_direct_retry() {
+                retry_direct = true;
+                return;
             }
-            return;
-        };
-        if capture {
-            // After `input` brought them up to date, before DLSS reads them.
-            let at_output = ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0;
-            crate::dlssevidence::capture_vectors(
-                list,
-                title_vectors,
-                if at_output { upscale } else { render },
-                mv_scale(scale, &ngx.feed),
-                (jitter_before, title_jitter),
-                feature_flags(ctx.flags, false, &ngx.feed) & DLSS_MV_JITTERED != 0,
-            );
-        }
-        let exposure = input(list, exposure);
-        if exposure.is_none() {
-            NO_EXPOSURE.fetch_add(1, Relaxed);
-        }
-        list.flush_barriers();
+            let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+                SKIPPED.fetch_add(1, Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        colour = found.0.is_some(),
+                        depth = found.1.is_some(),
+                        motion_vectors = found.2.is_some(),
+                        output = found.3.is_some(),
+                        "DLSS: a dispatch recorded nothing; a resource the title named has no host copy (false), and the \
+                         output keeps what it had (said once; counted)"
+                    );
+                }
+                return;
+            };
+            let exposure = input(list, exposure);
+            if list.has_needs_direct_retry() {
+                retry_direct = true;
+                return;
+            }
+            if capture {
+                // After `input` brought them up to date, before DLSS reads them.
+                let at_output = ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0;
+                crate::dlssevidence::capture_vectors(
+                    list,
+                    title_vectors,
+                    if at_output { upscale } else { render },
+                    mv_scale(scale, &ngx.feed),
+                    (jitter_before, title_jitter),
+                    feature_flags(ctx.flags, false, &ngx.feed) & DLSS_MV_JITTERED != 0,
+                );
+                if list.has_needs_direct_retry() {
+                    retry_direct = true;
+                    return;
+                }
+            }
+            if exposure.is_none() {
+                NO_EXPOSURE.fetch_add(1, Relaxed);
+            }
+            list.flush_barriers();
+            list.mark_recorded();
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -1859,7 +1894,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             once_failed("evaluating", result);
         }
-    });
+        });
+        if retry_direct
+            && crate::list::host_list(title_list).is_some_and(|l| l.take_needs_direct_retry())
+            && crate::list::promote_to_direct(title_list)
+        {
+            continue;
+        }
+        break;
+    }
     if !ran {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
