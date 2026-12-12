@@ -1469,10 +1469,13 @@ fn console_desc(a: &At, desc: usize, bind: u16) -> [u32; 14] {
     std::array::from_fn(|i| out.get::<u32>(4 * i))
 }
 
-fn class_of<W: World>(w: &W, texinfo: usize) -> ClassView {
+fn texinfo_key(texinfo: usize) -> u32 {
     // SAFETY: the title's texinfo.
-    let key: u32 = unsafe { peek(texinfo) };
-    ClassView(w.class_table() + 56 * (key & 0xFFF) as usize)
+    unsafe { peek(texinfo) }
+}
+
+fn class_of<W: World>(w: &W, texinfo: usize) -> ClassView {
+    ClassView(w.class_table() + 56 * (texinfo_key(texinfo) & 0xFFF) as usize)
 }
 
 fn slot_of<W: World>(w: &W, texinfo: usize) -> (Slot, u16) {
@@ -1843,7 +1846,7 @@ fn commit<W: World>(w: &W, texinfo: usize, entry: usize) {
     };
     // One answer for the whole change, asked after any level change.
     let wants = w.wants_reads(handle);
-    for read in growth_reads(&class, held, wn, |e| w.level_bytes(class.key(), e)) {
+    for read in growth_reads(&class, held, wn, |e| w.level_bytes(texinfo_key(texinfo), e)) {
         storage_read(w, handle, wants, texinfo, read);
     }
     w.issued(handle);
@@ -2055,7 +2058,7 @@ fn slot_free_memory<W: World>(w: &W, texinfo: usize, field: usize) -> usize {
         if in_place_at_free(slot.requested(), class.whole_limit()) {
             free_in_place(w, texture);
         } else {
-            let size = w.round(u64::from(w.requested_bytes(class.key(), index)));
+            let size = w.round(u64::from(w.requested_bytes(texinfo_key(texinfo), index)));
             let result = give_back_whole(w, memory_of(texture), size);
             set_memory(texture, 0);
             to_pool(w, release_amount(result, size));
@@ -3434,6 +3437,8 @@ mod tests {
         pending: Cell<bool>,
         level_bytes: Cell<u32>,
         requested: Cell<u32>,
+        level_bytes_calls: RefCell<Vec<(u32, u32)>>,
+        requested_bytes_calls: RefCell<Vec<(u32, u16)>>,
         scratch: RefCell<Vec<Box<[u64]>>>,
         _files_mem: Box<[u64]>,
     }
@@ -3456,6 +3461,8 @@ mod tests {
                 pending: Cell::new(false),
                 level_bytes: Cell::new(0x0002_1234),
                 requested: Cell::new(0x2_0000),
+                level_bytes_calls: RefCell::new(Vec::new()),
+                requested_bytes_calls: RefCell::new(Vec::new()),
                 scratch: RefCell::new(Vec::new()),
             }
         }
@@ -3544,10 +3551,12 @@ mod tests {
         fn slot_set_min_mip(&self, slot: u16, first: u32) {
             self.ev(Ev::SlotSetMinMip(slot, first));
         }
-        fn level_bytes(&self, _key: u32, _entry: u32) -> u32 {
+        fn level_bytes(&self, key: u32, entry: u32) -> u32 {
+            self.level_bytes_calls.borrow_mut().push((key, entry));
             self.level_bytes.get()
         }
-        fn requested_bytes(&self, _key: u32, _slot: u16) -> u32 {
+        fn requested_bytes(&self, key: u32, slot: u16) -> u32 {
+            self.requested_bytes_calls.borrow_mut().push((key, slot));
             self.requested.get()
         }
         fn push_free(&self, texinfo: usize) {
@@ -5180,5 +5189,85 @@ mod tests {
         assert!(check_image(m, read(&bad)).is_err());
         // An unknown build: an error, nothing touched.
         assert!(install("00", 0).is_err());
+    }
+
+    #[test]
+    fn commit_passes_texinfo_key_to_level_bytes() {
+        let classes = block(56 * 2);
+        // classes[1] has class+0 = 0x1000_0000 (E = 4, R = 0, slices = 2).
+        write_class(
+            addr(&classes) + 56,
+            &ClassSpec {
+                key: 0x1000_0000,
+                d: d_bits(3, 0, false),
+                offsets: [0; 4],
+                pages: [1; 4],
+                slices: 2,
+                stride: 8,
+                full: 0x1_0000,
+                base: 0,
+            },
+        );
+        let slots = block(16);
+        let tex = block(0x50);
+        set(addr(&tex) + 0x18, layer::HANDLE | 9);
+        set(addr(&slots), addr(&tex) as u64);
+
+        // texinfo+0 = 0x0000_0001 (low 12 bits index classes[1]), distinct from class+0.
+        let ti = block(8);
+        let ti_key = 0x0000_0001u32;
+        set(addr(&ti), ti_key);
+        set(addr(&ti) + 6, 0u16);
+
+        // H = 1, W = 2 -> C3 (R = 0 < H = 1 < W = 2).
+        let entry = block(16);
+        set(addr(&entry), state(1, 2, addr(&ti)));
+
+        let f = Fake::new(addr(&classes), addr(&slots), [0; 3]);
+        f.wants.set(false);
+        commit(&f, addr(&ti), addr(&entry));
+        assert_eq!(
+            *f.level_bytes_calls.borrow(),
+            vec![(ti_key, 2)],
+            "level-bytes(T, e) takes u32 key at T+0, not class+0"
+        );
+    }
+
+    #[test]
+    fn slot_free_memory_passes_texinfo_key_to_requested_bytes() {
+        let classes = block(56 * 2);
+        // classes[1] has class+0 = 0x1000_0000, R = 1.
+        write_class(
+            addr(&classes) + 56,
+            &ClassSpec {
+                key: 0x1000_0000,
+                d: d_bits(3, 1, false),
+                offsets: [0; 4],
+                pages: [1; 4],
+                slices: 1,
+                stride: 0,
+                full: 0x1_0000,
+                base: 0,
+            },
+        );
+        let slots = block(16);
+        let tex = block(0x50);
+        set(addr(&tex) + 0x18, layer::HANDLE | 10);
+        set(addr(&slots), addr(&tex) as u64);
+        set(addr(&slots) + 12, 1u8);
+
+        // texinfo+0 = 0x0000_0001 (low 12 bits index classes[1]), distinct from class+0.
+        let ti = block(8);
+        let ti_key = 0x0000_0001u32;
+        set(addr(&ti), ti_key);
+        set(addr(&ti) + 6, 0u16);
+
+        let f = Fake::new(addr(&classes), addr(&slots), [0; 3]);
+        slot_free_memory(&f, addr(&ti), addr(&slots));
+        assert_eq!(
+            *f.requested_bytes_calls.borrow(),
+            vec![(ti_key, 0)],
+            "requested-bytes(T) takes u32 key at T+0, not class+0"
+        );
     }
 }
