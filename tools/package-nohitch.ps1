@@ -234,6 +234,28 @@ function Assert-NoBinaryPathLeaks {
     }
 }
 
+# Lists the files under $Root with their paths relative to it (forward slashes).
+# The relative path comes from one .NET listing that keeps $Root's text as given,
+# so a folder given by its short (8.3) name, such as a CI runner's temp folder, cannot
+# shift it: Get-ChildItem returns long names, and cutting those at the length of
+# the short root left part of a folder name in every path. Hidden and system
+# files are left out, as Get-ChildItem without -Force leaves them out.
+function Get-FilesUnder {
+    param([string]$Root)
+    $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    $skip = [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+    foreach ($path in [System.IO.Directory]::EnumerateFiles($rootFull, '*', [System.IO.SearchOption]::AllDirectories)) {
+        $info = New-Object System.IO.FileInfo($path)
+        if ($info.Attributes -band $skip) { continue }
+        [pscustomobject]@{
+            FullName  = $path
+            Name      = $info.Name
+            Extension = $info.Extension
+            RelPath   = $path.Substring($rootFull.Length).TrimStart('\', '/').Replace('\', '/')
+        }
+    }
+}
+
 function New-DeterministicZip {
     param(
         [string]$SourceDir,
@@ -243,12 +265,11 @@ function New-DeterministicZip {
     if (Test-Path -LiteralPath $DestinationZip) {
         Remove-Item -LiteralPath $DestinationZip -Force
     }
-    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).ProviderPath.TrimEnd('\', '/')
-    $entries = @(Get-ChildItem -LiteralPath $sourceFull -Recurse -File | ForEach-Object {
-        $rel = $_.FullName.Substring($sourceFull.Length).TrimStart('\', '/').Replace('\', '/')
+    $sourceFull = (Resolve-Path -LiteralPath $SourceDir).ProviderPath
+    $entries = @(Get-FilesUnder -Root $sourceFull | ForEach-Object {
         [pscustomobject]@{
             FullName  = $_.FullName
-            EntryName = "$RootFolderName/$rel"
+            EntryName = "$RootFolderName/$($_.RelPath)"
         }
     })
     [System.Array]::Sort($entries, [System.Comparison[object]]{
@@ -456,12 +477,11 @@ try {
     $excludedExts = @('.pdb', '.tmp', '.log', '.ilk', '.exp', '.lib')
     $excludedNames = @('.DS_Store', 'Thumbs.db')
 
-    $shaderFiles = @(Get-ChildItem -LiteralPath $resolvedShaders -Recurse -File | Sort-Object -Property FullName)
+    $shaderFiles = @(Get-FilesUnder -Root $resolvedShaders | Sort-Object -Property FullName)
     foreach ($sf in $shaderFiles) {
         if ($excludedExts -contains $sf.Extension.ToLowerInvariant()) { continue }
         if ($excludedNames -contains $sf.Name) { continue }
-        $relShader = $sf.FullName.Substring($resolvedShaders.TrimEnd('\', '/').Length).TrimStart('\', '/')
-        $destShader = Join-Path $stagedShadersDir $relShader
+        $destShader = Join-Path $stagedShadersDir ($sf.RelPath.Replace('/', '\'))
         $destParent = Split-Path -Path $destShader -Parent
         if (-not (Test-Path -LiteralPath $destParent -PathType Container)) {
             [void](New-Item -ItemType Directory -Path $destParent -Force)
@@ -490,11 +510,10 @@ try {
     }
 
     # --- 5. Generate internal SHA256SUMS.txt (ordinal-sorted relative forward-slash paths) ---
-    $stageEntries = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File | ForEach-Object {
-        $relPath = $_.FullName.Substring($stageDir.TrimEnd('\', '/').Length).TrimStart('\', '/').Replace('\', '/')
+    $stageEntries = @(Get-FilesUnder -Root $stageDir | ForEach-Object {
         [pscustomobject]@{
             FullName = $_.FullName
-            RelPath  = $relPath
+            RelPath  = $_.RelPath
         }
     })
     [System.Array]::Sort($stageEntries, [System.Comparison[object]]{

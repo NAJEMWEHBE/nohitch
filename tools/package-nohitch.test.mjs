@@ -188,3 +188,101 @@ test('packager stages D3D12MemoryAllocator LICENSE.txt and NOTICES.txt into the 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Runs a small Windows PowerShell 5.1 script and returns its trimmed stdout.
+function ps51(dir, name, lines) {
+  const script = path.join(dir, name);
+  fs.writeFileSync(script, [...lines, ''].join('\r\n'), 'ascii');
+  const r = spawnSync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script],
+    { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
+  );
+  if (r.error) throw r.error;
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr.trim(), '', r.stderr);
+  return r.stdout.trim();
+}
+
+const psQuote = (s) => `'${s.replace(/'/g, "''")}'`;
+
+test('the ZIP and its SHA256SUMS.txt are right when the folders are given by short (8.3) names', { skip: !IS_WINDOWS }, (t) => {
+  // A space in the name makes Windows give the folder a short name, as with
+  // the CI runner's temp folder or any account name longer than 8 letters.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nohitch pkg short name '));
+  try {
+    const short = ps51(dir, 'short.ps1', [
+      `(New-Object -ComObject Scripting.FileSystemObject).GetFolder(${psQuote(dir)}).ShortPath`,
+    ]);
+    if (short.toLowerCase() === dir.toLowerCase()) {
+      t.skip('this volume makes no short (8.3) names');
+      return;
+    }
+
+    const repo = path.join(dir, 'repo');
+    const shaders = path.join(repo, 'target', 'shader-replace');
+    const d3d12ma = path.join(repo, 'crates', 'larp-gpu', 'd3d12ma');
+    fs.mkdirSync(shaders, { recursive: true });
+    fs.mkdirSync(d3d12ma, { recursive: true });
+    fs.writeFileSync(path.join(repo, 'deck.exe'), 'MZ_CLEAN_DECK', 'ascii');
+    fs.writeFileSync(path.join(repo, 'runtime.exe'), 'MZ_CLEAN_RUNTIME', 'ascii');
+    fs.writeFileSync(path.join(shaders, '0000000000000001.dxil'), 'DXIL', 'ascii');
+    fs.copyFileSync(path.resolve(__dirname, '..', 'LICENSE'), path.join(repo, 'LICENSE'));
+    fs.writeFileSync(path.join(repo, 'README.md'), '# Clean Test README\n', 'utf8');
+    for (const name of ['LICENSE.txt', 'NOTICES.txt']) {
+      fs.copyFileSync(path.resolve(__dirname, '..', 'crates', 'larp-gpu', 'd3d12ma', name), path.join(d3d12ma, name));
+    }
+
+    // Every folder the packager gets is the short form.
+    const s = (p) => path.join(short, path.relative(dir, p));
+    const run = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_PATH,
+        '-Version', '0.2.0',
+        '-RepoRoot', s(repo),
+        '-OutputDir', s(path.join(dir, 'out')),
+        '-ControlDeckExe', s(path.join(repo, 'deck.exe')),
+        '-RuntimeExe', s(path.join(repo, 'runtime.exe')),
+        '-ShaderReplaceDir', s(shaders),
+      ],
+      { encoding: 'utf8', windowsHide: true, cwd: dir, env: cleanPs51Env() }
+    );
+    assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
+
+    const zip = path.join(dir, 'out', 'NoHitch-0.2.0-win64.zip');
+    const report = JSON.parse(
+      ps51(dir, 'inspect.ps1', [
+        'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+        `$z = [System.IO.Compression.ZipFile]::OpenRead(${psQuote(zip)})`,
+        'try {',
+        '  $entries = @($z.Entries | ForEach-Object { $_.FullName })',
+        '  $sums = $null',
+        '  $e = $z.GetEntry("NoHitch-0.2.0-win64/SHA256SUMS.txt")',
+        '  if ($e) { $sr = New-Object System.IO.StreamReader($e.Open()); try { $sums = $sr.ReadToEnd() } finally { $sr.Dispose() } }',
+        '  [pscustomobject]@{ entries = $entries; sums = $sums } | ConvertTo-Json -Compress',
+        '} finally { $z.Dispose() }',
+      ])
+    );
+
+    const root = 'NoHitch-0.2.0-win64/';
+    const files = [
+      'LICENSE',
+      'NoHitch-Control-Deck.exe',
+      'README.md',
+      'SHA256SUMS.txt',
+      'nohitch-runtime.exe',
+      'shader-replace/0000000000000001.dxil',
+      'third-party/D3D12MemoryAllocator/LICENSE.txt',
+      'third-party/D3D12MemoryAllocator/NOTICES.txt',
+    ];
+    assert.deepEqual([...report.entries].sort(), files.map((f) => root + f).sort());
+    const listed = report.sums
+      .trim()
+      .split('\n')
+      .map((l) => l.replace(/^[0-9a-f]{64} {2}/, ''));
+    assert.deepEqual(listed.sort(), files.filter((f) => f !== 'SHA256SUMS.txt').sort());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
