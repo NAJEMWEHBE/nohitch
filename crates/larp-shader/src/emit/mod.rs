@@ -634,7 +634,7 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
-    let original = emit_form_ladder(c, native, p, st, io, res);
+    let original = emit_form_ladder(c, native, p, st, io, res, true);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -651,7 +651,7 @@ fn emit_forms(
     // Run the threaded program through the same wave64->wave32 form ladder once
     // (no second threading retry), so a 32-lane host neither receives a
     // WaveSize(64) shader nor misses a required wave64 form.
-    emit_form_ladder(c, native, &p, &st, &io, &res)
+    emit_form_ladder(c, native, &p, &st, &io, &res, false)
 }
 
 /// Runs the wave64->wave32 form ladder and `LANE_MASK` widening on one IR form
@@ -663,6 +663,7 @@ fn emit_form_ladder(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
+    allow_threading_retry: bool,
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
@@ -764,6 +765,24 @@ fn emit_form_ladder(
                 }
             }
         }
+        // Try exact lane pairs once, only before accepting an approximate half-wave
+        // form or after `widen` fails (when constant-edge threading will not handle
+        // `original`), so every shader that already gets an exact form emits
+        // identical bytes. `lane_pairs` refuses LDS, body barriers, non-multiple-of-64
+        // groups, per-lane loops/returns, and unsupported ops, and self-checks SSA.
+        let mut tried_lane_pairs = by_hash::rule(c) == Some(by_hash::Rule::LanePairs);
+        let mut try_lane_pairs = || -> Option<HostShader> {
+            if tried_lane_pairs {
+                return None;
+            }
+            tried_lane_pairs = true;
+            let paired = lane_pairs(c, native, p);
+            if done(&paired) {
+                paired.ok().map(|(shader, _)| shader)
+            } else {
+                None
+            }
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -811,6 +830,11 @@ fn emit_form_ladder(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
+                    if !exact
+                        && let Some(shader) = try_lane_pairs()
+                    {
+                        return Ok(with_form(shader, Wave64Form::LanePairs, rule_fell_through));
+                    }
                     return local.map(|(shader, _)| with_form(shader, local_form, rule_fell_through));
                 }
             }
@@ -820,6 +844,11 @@ fn emit_form_ladder(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        if !exact
+                            && let Some(shader) = try_lane_pairs()
+                        {
+                            return Ok(with_form(shader, Wave64Form::LanePairs, rule_fell_through));
+                        }
                         return local.map(|(shader, _)| with_form(shader, local_form, rule_fell_through));
                     }
                 }
@@ -831,6 +860,9 @@ fn emit_form_ladder(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
+                        if let Some(shader) = try_lane_pairs() {
+                            return Ok(with_form(shader, Wave64Form::LanePairs, rule_fell_through));
+                        }
                         return local
                             .map(|(shader, _)| with_form(shader, Wave64Form::LocalWavesAnyApprox, rule_fell_through));
                     }
@@ -838,6 +870,9 @@ fn emit_form_ladder(
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
+                if let Some(shader) = try_lane_pairs() {
+                    return Ok(with_form(shader, Wave64Form::LanePairs, rule_fell_through));
+                }
                 return local.map(|(shader, _)| with_form(shader, Wave64Form::LocalWavesAnyApprox, rule_fell_through));
             }
         }
@@ -863,6 +898,13 @@ fn emit_form_ladder(
             if done(&again) {
                 return again.map(|(shader, _)| with_form(shader, Wave64Form::WidenFallback, rule_fell_through));
             }
+        }
+        if (!allow_threading_retry
+            || !matches!(&original, Err(ShaderError::Unsupported { .. }))
+            || threading::constant_edges(p, st).is_empty())
+            && let Some(shader) = try_lane_pairs()
+        {
+            return Ok(with_form(shader, Wave64Form::LanePairs, rule_fell_through));
         }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
@@ -1440,6 +1482,217 @@ mod signature_tests {
         let shader_w64 = emit(&c, &native, &p, &st, &io, &res).expect("threaded retry must succeed on wave64 host");
         assert_eq!(shader_w64.wave64_form, Wave64Form::NotApplicable);
         assert!(!shader_w64.wave64_rule_fell_through);
+    }
+
+    fn build_divergent_ballot_cs(threads: [u32; 3], with_constant_lane_mask: bool) -> NativeProgram {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        let mut code = Vec::new();
+        let push_s_mov_lit = |code: &mut Vec<u8>, sdst: u8, lit: u32| {
+            let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (0x003 << 8) | 0xFF;
+            code.extend_from_slice(&w0.to_le_bytes());
+            code.extend_from_slice(&lit.to_le_bytes());
+        };
+        let push_s_load_dwordx8 = |code: &mut Vec<u8>, sdst: u8, sbase: u8, offset: u32| {
+            let w0 = (0x3D_u32 << 26)
+                | (0x003 << 18)
+                | (u32::from(sdst) << 6)
+                | u32::from(sbase >> 1);
+            let w1 = (0x7D_u32 << 25) | (offset & 0x001F_FFFF);
+            code.extend_from_slice(&w0.to_le_bytes());
+            code.extend_from_slice(&w1.to_le_bytes());
+        };
+        let push_sop1 = |code: &mut Vec<u8>, op: u32, sdst: u8, ssrc0: u8| {
+            let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0);
+            code.extend_from_slice(&w0.to_le_bytes());
+        };
+        let push_sopp = |code: &mut Vec<u8>, op: u32, imm: i16| {
+            let w0 = (0x17F_u32 << 23) | (op << 16) | u32::from(imm as u16);
+            code.extend_from_slice(&w0.to_le_bytes());
+        };
+        let push_vopc = |code: &mut Vec<u8>, op: u32, src0: u16, vsrc1: u8| {
+            let w0 = (0x3E_u32 << 25) | (op << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF);
+            code.extend_from_slice(&w0.to_le_bytes());
+        };
+        let push_v_mov_src = |code: &mut Vec<u8>, vdst: u8, src0: u16| {
+            let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | u32::from(src0 & 0x1FF);
+            code.extend_from_slice(&w0.to_le_bytes());
+        };
+        let push_v_mov_lit = |code: &mut Vec<u8>, vdst: u8, lit: u32| {
+            let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | 0xFF;
+            code.extend_from_slice(&w0.to_le_bytes());
+            code.extend_from_slice(&lit.to_le_bytes());
+        };
+        let push_v_cndmask_vop3 = |code: &mut Vec<u8>, vdst: u8, src0: u16, src1: u16, ssrc2: u8| {
+            let w0 = (0x35_u32 << 26) | (0x101 << 16) | u32::from(vdst);
+            let w1 = u32::from(src0 & 0x1FF)
+                | (u32::from(src1 & 0x1FF) << 9)
+                | (u32::from(ssrc2) << 18);
+            code.extend_from_slice(&w0.to_le_bytes());
+            code.extend_from_slice(&w1.to_le_bytes());
+        };
+        let push_image_store = |code: &mut Vec<u8>, vdata: u8, vaddr: u8, srsrc: u8| {
+            let w0 = (0x3C_u32 << 26) | (0x008 << 18) | (0xF << 8) | (1 << 3);
+            let w1 = u32::from(vaddr) | (u32::from(vdata) << 8) | (u32::from(srsrc >> 2) << 16);
+            code.extend_from_slice(&w0.to_le_bytes());
+            code.extend_from_slice(&w1.to_le_bytes());
+        };
+
+        // Load 2D UAV descriptor into s[20:27] from UAV table at s2 (s3 = 0).
+        push_s_mov_lit(&mut code, 3, 0);
+        push_s_load_dwordx8(&mut code, 20, 2, 0);
+        // Scalar s4 initialized before the per-lane branch and overwritten inside it,
+        // preventing `without_skips` from stripping the branch.
+        push_s_mov_lit(&mut code, 4, 0);
+        // Per-lane branch: v_cmp_gt_u32 vcc, 8, v0 (inline 8 = 136)
+        push_vopc(&mut code, 0x0c4, 136, 0);
+        // s_and_saveexec_b64 s[6:7], vcc
+        push_sop1(&mut code, 0x024, 6, 106);
+        // s_cbranch_execz +2 (skips the 2-dword body below)
+        push_sopp(&mut code, 0x008, 2);
+        // Inside per-lane branch: compute a lane mask and count it as data
+        // v_cmp_gt_u32 vcc, 4, v0 (inline 4 = 132)
+        push_vopc(&mut code, 0x0c4, 132, 0);
+        // s_bcnt1_i32_b64 s4, vcc
+        push_sop1(&mut code, 0x010, 4, 106);
+        // Join: restore EXEC (s_mov_b64 exec, s[6:7]) and store to UAV
+        push_sop1(&mut code, 0x004, 126, 6);
+        if with_constant_lane_mask {
+            // Constant lane mask (`0x5555_5555_5555_5555`) in s[8:9] read by v_cndmask_b32:
+            // refused by local half-waves ("a constant lane mask in a half-wave"), so a
+            // 64-thread shader reaches exact `widen` instead of approximate local waves.
+            push_s_mov_lit(&mut code, 8, 0x5555_5555);
+            push_s_mov_lit(&mut code, 9, 0x5555_5555);
+            push_v_mov_src(&mut code, 14, 4);
+            push_v_mov_lit(&mut code, 15, 0);
+            push_v_cndmask_vop3(&mut code, 10, 256 + 15, 256 + 14, 8);
+        } else {
+            push_v_mov_src(&mut code, 10, 4);
+        }
+        push_v_mov_src(&mut code, 11, 4);
+        push_v_mov_src(&mut code, 12, 4);
+        push_v_mov_src(&mut code, 13, 4);
+        push_v_mov_lit(&mut code, 20, 0);
+        push_v_mov_lit(&mut code, 21, 0);
+        push_image_store(&mut code, 10, 20, 20);
+        // s_endpgm
+        push_sopp(&mut code, 0x001, 0);
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 2,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (3 << 1),
+                threads,
+            }),
+            code,
+        }
+    }
+
+    #[test]
+    fn unlisted_16x16_wave64_with_divergent_ballot_uses_exact_lane_pairs() {
+        let native = build_divergent_ballot_cs([16, 16, 1], false);
+        let container = Container {
+            digest: [0; 16],
+            version: (1, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+
+        let (shader, paired, local_approx) = lower::with_host_max_wave(32, || {
+            let shader = emit(&container, &native, &p, &st, &io, &res)
+                .expect("16x16 Wave64 shader must translate on 32-lane host");
+            let (paired, paired_wave) = lane_pairs(&container, &native, &p)
+                .expect("lane_pairs must succeed for this 16x16 Wave64 shader");
+            assert_eq!(paired_wave, Some(32));
+            let (local_approx, local_wave) =
+                lower::with_local_waves(|| emit_program(&container, &native, &p, &st, &io, &res))
+                    .expect("local_waves fallback must also lower for comparison");
+            assert_eq!(local_wave, Some(32));
+            (shader, paired, local_approx)
+        });
+
+        assert_ne!(
+            paired.dxil, local_approx.dxil,
+            "lane_pairs and approximate local_waves must emit distinct DXIL"
+        );
+        assert_eq!(
+            shader.dxil, paired.dxil,
+            "unlisted 16x16 Wave64 shader with divergent ballot must use exact LanePairs instead of approximate half-waves"
+        );
+        assert_eq!(shader.wave64_form, Wave64Form::LanePairs);
+        assert!(!shader.wave64_rule_fell_through);
+        lower::shadow_lowering_tests::validate_dxil_container(&shader.dxil);
+    }
+
+    #[test]
+    fn unlisted_64_thread_exact_widen_shader_keeps_identical_bytes() {
+        let native = build_divergent_ballot_cs([8, 8, 1], true);
+        let container = Container {
+            digest: [0; 16],
+            version: (1, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+
+        let (shader, widened, paired) = lower::with_host_max_wave(32, || {
+            let local_err =
+                lower::with_local_waves_any(|| emit_program(&container, &native, &p, &st, &io, &res));
+            assert!(
+                local_err.is_err(),
+                "local_waves_any must refuse constant lane mask so this 64-thread shader reaches widen, got {local_err:?}"
+            );
+            let (widened, widen_wave) = widen(&container, &native, &p, false)
+                .expect("widen must succeed for 64-thread constant-mask shader");
+            assert_eq!(widen_wave, Some(32));
+            let (paired, pair_wave) = lane_pairs(&container, &native, &p)
+                .expect("lane_pairs must also accept this 64-thread shader");
+            assert_eq!(pair_wave, Some(32));
+            let shader = emit(&container, &native, &p, &st, &io, &res)
+                .expect("64-thread constant-mask shader must translate");
+            (shader, widened, paired)
+        });
+
+        assert_ne!(
+            widened.dxil, paired.dxil,
+            "widen and lane_pairs must emit distinct DXIL"
+        );
+        assert_eq!(
+            shader.dxil, widened.dxil,
+            "shader that already gets an exact form via widen must keep identical bytes"
+        );
+        assert_eq!(shader.wave64_form, Wave64Form::WidenFallback);
+        assert!(!shader.wave64_rule_fell_through);
+        lower::shadow_lowering_tests::validate_dxil_container(&shader.dxil);
     }
 }
 

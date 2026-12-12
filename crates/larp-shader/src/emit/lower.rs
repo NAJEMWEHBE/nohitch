@@ -81,6 +81,8 @@ pub(crate) struct Lowered {
     pub sample_cmp_extracts: Vec<u32>,
     #[cfg(test)]
     pub cmp_mip0_shortcuts: CmpMip0Shortcuts,
+    #[cfg(test)]
+    pub module: super::bitcode::Module,
 }
 
 #[cfg(test)]
@@ -2086,6 +2088,21 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(test)]
+pub(super) fn with_host_max_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Restore(u32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOST_MAX_WAVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev = HOST_MAX_WAVE.swap(lanes, std::sync::atomic::Ordering::Relaxed);
+    let _restore = Restore(prev);
+    f()
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3627,6 +3644,7 @@ impl<'a> Lower<'a> {
             }
             self.close_span();
             self.mask_ok = self.mask_data == MaskData::Console;
+            self.local_ok = false;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].exit) {
                 let left = self.lds_left.exit.get(b).copied().unwrap_or(false);
                 self.lds_counts[usize::from(left)] += 1;
@@ -3668,6 +3686,8 @@ impl<'a> Lower<'a> {
         };
         #[cfg(test)]
         let cmp_mip0_shortcuts = self.cmp_mip0_shortcuts;
+        #[cfg(test)]
+        let module = self.s.m.clone();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3692,6 +3712,8 @@ impl<'a> Lower<'a> {
             sample_cmp_extracts,
             #[cfg(test)]
             cmp_mip0_shortcuts,
+            #[cfg(test)]
+            module,
         })
     }
 
@@ -4581,6 +4603,9 @@ impl<'a> Lower<'a> {
             }
             return Err(MASK_ELSEWHERE);
         }
+        if self.exchange.is_some() && self.local && !self.local_ok && !self.local_any {
+            return Err("a lane mask read as data in a half-wave");
+        }
         let (x, y) = match self.ballots.get(&lo) {
             Some(&xy) => xy,
             None => {
@@ -4606,11 +4631,10 @@ impl<'a> Lower<'a> {
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
-                    if self.local {
-                        if !self.local_ok && !self.local_any {
-                            return Err("a lane mask read as data in a half-wave");
-                        }
-                    } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
+                    if !self.local
+                        && !self.exchange.as_ref().is_some_and(|e| e.1)
+                        && !b.is_none_or(|b| self.all_lanes(b))
+                    {
                         // (a group of 32 or fewer has no other half to exchange with)
                         need(b.unwrap_or(0));
                         return Err("a lane mask exchanged where not every lane runs");
@@ -7437,18 +7461,45 @@ impl<'a> Lower<'a> {
             self.set(scc, Val::Bit(r));
             return Ok(());
         }
-        if let Some(op) = name.strip_prefix("s_cmp_").filter(|o| o.ends_with("_u64")) {
-            // eq and lg only: both dwords.
-            let mut r = None;
-            for h in 0..2 {
-                let (a, b) = (half(self, 0, h)?, half(self, 1, h)?);
-                let e = self.s.m.cmp(c, pred::EQ, a, b);
-                r = Some(match r {
-                    Some(x) => self.s.m.bin(c, Bin::And, x, e),
-                    None => e,
-                });
+        // A split wave64 compute shader (> 32 threads) running in local half-wave mode:
+        // `exchange_halves` places this 32-lane half's ballot in its dword and 0 in the other.
+        let local_half_wave = self.local && self.exchange.as_ref().is_some_and(|e| !e.1);
+        let is_mask_src = |l: &Self, k: usize| -> bool {
+            match src.get(k) {
+                Some(&Operand::Scalar { code, .. }) if code != NULL => inst
+                    .read(Reg::S(code))
+                    .is_some_and(|v| {
+                        matches!(l.vals.get(&v), None | Some(Val::Missing(_)))
+                            && (l.x.st.masks.contains_key(&v) || l.x.st.highs.contains_key(&v))
+                    }),
+                _ => false,
             }
-            let mut r = r.expect("two dwords");
+        };
+        if let Some(op) = name.strip_prefix("s_cmp_").filter(|o| o.ends_with("_u64")) {
+            // eq and lg only: both dwords. Under `local_half_wave`, a tracked lane mask
+            // holds only this 32-lane host half's bits (with 0 in the other dword), so
+            // comparing one against all-ones (`-1`, "all lanes") tests only this half's
+            // dword instead of always failing on the zeroed half. Other constants (e.g.
+            // `1`, which has high dword 0) must still compare both dwords so the upper
+            // half does not falsely match an empty mask.
+            let (m0, m1) = (is_mask_src(self, 0), is_mask_src(self, 1));
+            let (a0, b0) = (half(self, 0, 0)?, half(self, 1, 0)?);
+            let (a1, b1) = (half(self, 0, 1)?, half(self, 1, 1)?);
+            let all_ones = |lo: V, hi: V| {
+                self.s.m.int_value(lo) == Some(-1) && self.s.m.int_value(hi) == Some(-1)
+            };
+            let local_all_ones = local_half_wave
+                && ((m0 && !m1 && all_ones(b0, b1)) || (!m0 && m1 && all_ones(a0, a1)));
+            let e0 = self.s.m.cmp(c, pred::EQ, a0, b0);
+            let e1 = self.s.m.cmp(c, pred::EQ, a1, b1);
+            let mut r = if local_all_ones {
+                let cl = self.console_lane();
+                let k32 = self.s.m.i32(32);
+                let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
+                self.s.m.select(c, upper, e1, e0)
+            } else {
+                self.s.m.bin(c, Bin::And, e0, e1)
+            };
             if op.starts_with("lg") {
                 let t = self.s.m.bool(true);
                 r = self.s.m.bin(c, Bin::Xor, r, t);
@@ -7498,6 +7549,7 @@ impl<'a> Lower<'a> {
             };
             return match name {
                 "s_bcnt0_i32_b64" | "s_bcnt1_i32_b64" => {
+                    let local_mask = local_half_wave && is_mask_src(self, 0);
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
                     let na = self
@@ -7508,7 +7560,10 @@ impl<'a> Lower<'a> {
                         .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
                     let ones = self.s.m.bin(c, Bin::Add, na, nb);
                     let r = if name == "s_bcnt0_i32_b64" {
-                        let width = self.s.m.i32(64);
+                        // Under `local_half_wave`, a tracked mask holds only this 32-lane
+                        // half's bits (with 0 in the other dword), so subtracting from 64
+                        // would always count 32 missing lanes from the other half as zero.
+                        let width = self.s.m.i32(if local_mask { 32 } else { 64 });
                         self.s.m.bin(c, Bin::Sub, width, ones)
                     } else {
                         ones
@@ -14545,7 +14600,7 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 #[cfg(test)]
-mod shadow_lowering_tests {
+pub(super) mod shadow_lowering_tests {
     use super::*;
     use crate::native::{ComputeIo, RootParam};
 
@@ -14757,7 +14812,7 @@ mod shadow_lowering_tests {
         Ok(n)
     }
 
-    fn validate_dxil_container(dxil: &[u8]) {
+    pub(crate) fn validate_dxil_container(dxil: &[u8]) {
         let loaded = match crate::emit::validator::Validator::default_path() {
             Some(path) => crate::emit::validator::Validator::load(Some(&path)),
             None => crate::emit::validator::Validator::load(None),
@@ -15239,6 +15294,283 @@ mod shadow_lowering_tests {
                 "{op} does not use quad_lanes in compute"
             );
         }
+    }
+
+    fn push_sop1(code: &mut Vec<u8>, op: u32, sdst: u8, ssrc0: u8) {
+        let w0 = (0x17D_u32 << 23) | (u32::from(sdst) << 16) | (op << 8) | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_sop2(code: &mut Vec<u8>, op: u32, sdst: u8, ssrc0: u8, ssrc1: u8) {
+        let w0 = (0x2_u32 << 30)
+            | (op << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(ssrc1) << 8)
+            | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_sopc(code: &mut Vec<u8>, op: u32, ssrc0: u8, ssrc1: u8) {
+        let w0 = (0x17E_u32 << 23) | (op << 16) | (u32::from(ssrc1) << 8) | u32::from(ssrc0);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_vopc(code: &mut Vec<u8>, op: u32, src0: u16, vsrc1: u8) {
+        let w0 = (0x3E_u32 << 25) | (op << 17) | (u32::from(vsrc1) << 9) | u32::from(src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn push_v_mov_src(code: &mut Vec<u8>, vdst: u8, src0: u16) {
+        let w0 = (0x3F_u32 << 25) | (u32::from(vdst) << 17) | (0x001 << 9) | u32::from(src0 & 0x1FF);
+        code.extend_from_slice(&w0.to_le_bytes());
+    }
+
+    fn build_wave64_cs(threads: [u32; 3], body: impl FnOnce(&mut Vec<u8>)) -> NativeProgram {
+        let mut code = Vec::new();
+        // Load 2D UAV descriptor into s[20:27] from UAV table at s2 (high half s3 = 0).
+        push_s_mov_lit(&mut code, 3, 0);
+        push_s_load_dwordx8(&mut code, 20, 2, 0);
+        body(&mut code);
+        push_s_endpgm(&mut code);
+
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 2,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (3 << 1),
+                threads,
+            }),
+            code,
+        }
+    }
+
+    #[test]
+    fn local_waves_refuses_cached_mask_read_by_non_idiom_op() {
+        let native = build_wave64_cs([16, 16, 1], |code| {
+            // v_cmp_gt_u32 vcc, 16, v0 (v0 < 16; inline constant 16 is code 144)
+            push_vopc(code, 0x0c4, 144, 0);
+            // s_bcnt1_i32_b64 s4, vcc (local_ok = true; caches vcc ballot)
+            push_sop1(code, 0x010, 4, 106);
+            // s_bcnt0_i32_b64 s5, vcc (local_ok = false; must still be refused!)
+            push_sop1(code, 0x00e, 5, 106);
+            // s_add_u32 s4, s4, s5
+            push_sop2(code, 0x000, 4, 4, 5);
+            push_v_mov_src(code, 10, 4);
+            push_v_mov_lit(code, 11, 0);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false);
+        });
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let err = with_host_max_wave(32, || with_local_waves(|| lower(&parts)))
+            .err()
+            .expect("with_local_waves must refuse s_bcnt0_i32_b64 even when ballot is cached");
+        assert!(
+            matches!(
+                err,
+                ShaderError::Unsupported {
+                    what: "a lane mask read as data in a half-wave",
+                    ..
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn local_waves_any_bcnt0_and_cmp_eq_all_ones_evaluate_for_32_lane_half() {
+        let native = build_wave64_cs([16, 16, 1], |code| {
+            // v_cmp_gt_u32 vcc, 16, v0 (v0 < 16; inline constant 16 is code 144)
+            push_vopc(code, 0x0c4, 144, 0);
+            // s_bcnt0_i32_b64 s4, vcc -> channel 0 (v10)
+            push_sop1(code, 0x00e, 4, 106);
+            // s_cmp_eq_u64 vcc, -1 (inline -1 is code 193) -> channel 1 (v11)
+            push_sopc(code, 0x012, 106, 193);
+            push_sop2(code, 0x00a, 5, 129, 128);
+            // s_cmp_eq_u64 vcc, 1 (inline 1 is code 129; non-all-ones) -> channel 2 (v12)
+            push_sopc(code, 0x012, 106, 129);
+            push_sop2(code, 0x00a, 6, 129, 128);
+            // s_cmp_lg_u64 vcc, -1 (inline -1 is code 193) -> channel 3 (v13)
+            push_sopc(code, 0x013, 106, 193);
+            push_sop2(code, 0x00a, 7, 129, 128);
+            push_v_mov_src(code, 10, 4);
+            push_v_mov_src(code, 11, 5);
+            push_v_mov_src(code, 12, 6);
+            push_v_mov_src(code, 13, 7);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false);
+        });
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let lowered = with_host_max_wave(32, || with_local_waves_any(|| lower(&parts)))
+            .expect("with_local_waves_any must lower");
+        validate_dxil_container(&lowered.dxil);
+
+        for wave_base in [0u32, 32u32] {
+            // All 32 lanes in this half-wave set: bcnt0=0, cmp_eq(-1)=1, cmp_eq(1)=0, cmp_lg(-1)=0.
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(5, u32::MAX, wave_base, 0),
+                Some(0),
+                "s_bcnt0_i32_b64 with all 32 lanes set must be 0 (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(6, u32::MAX, wave_base, 0),
+                Some(1),
+                "s_cmp_eq_u64(mask, -1) with all 32 lanes set must be true (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(7, u32::MAX, wave_base, 0),
+                Some(0),
+                "s_cmp_eq_u64(mask, 1) with all 32 lanes set must be false (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(8, u32::MAX, wave_base, 0),
+                Some(0),
+                "s_cmp_lg_u64(mask, -1) with all 32 lanes set must be false (wave_base={wave_base})"
+            );
+            // Half of the 32 lanes set: bcnt0=16, cmp_eq(-1)=0, cmp_eq(1)=0, cmp_lg(-1)=1.
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(5, 0x0000_FFFF, wave_base, 0),
+                Some(16),
+                "s_bcnt0_i32_b64 with 16/32 lanes set must be 16 (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(6, 0x0000_FFFF, wave_base, 0),
+                Some(0),
+                "s_cmp_eq_u64(mask, -1) with 16/32 lanes set must be false (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(7, 0x0000_FFFF, wave_base, 0),
+                Some(0),
+                "s_cmp_eq_u64(mask, 1) with 16/32 lanes set must be false (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(8, 0x0000_FFFF, wave_base, 0),
+                Some(1),
+                "s_cmp_lg_u64(mask, -1) with 16/32 lanes set must be true (wave_base={wave_base})"
+            );
+            // No lanes set: bcnt0=32, cmp_eq(-1)=0, cmp_eq(1)=0 (must NOT be true in upper half!), cmp_lg(-1)=1.
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(5, 0, wave_base, 0),
+                Some(32),
+                "s_bcnt0_i32_b64 with 0/32 lanes set must be 32 (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(6, 0, wave_base, 0),
+                Some(0),
+                "s_cmp_eq_u64(mask, -1) with 0/32 lanes set must be false (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(7, 0, wave_base, 0),
+                Some(0),
+                "s_cmp_eq_u64(mask, 1) with 0/32 lanes set must be false (wave_base={wave_base})"
+            );
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(8, 0, wave_base, 0),
+                Some(1),
+                "s_cmp_lg_u64(mask, -1) with 0/32 lanes set must be true (wave_base={wave_base})"
+            );
+            // Only host lane 0 set: matches 1 only in the lower half (console lane 0).
+            assert_eq!(
+                lowered.module.eval_texture_store_u32(7, 1, wave_base, 0),
+                Some(u32::from(wave_base == 0)),
+                "s_cmp_eq_u64(mask, 1) with host lane 0 set must hold only in lower half (wave_base={wave_base})"
+            );
+        }
+    }
+
+    #[test]
+    fn local_waves_any_small_group_keeps_64_lane_bcnt0_and_cmp_eq_neg1() {
+        let native = build_wave64_cs([32, 1, 1], |code| {
+            push_vopc(code, 0x0c4, 144, 0);
+            push_sop1(code, 0x00e, 4, 106);
+            push_sopc(code, 0x012, 106, 193);
+            push_sop2(code, 0x00a, 5, 129, 128);
+            push_v_mov_src(code, 10, 4);
+            push_v_mov_src(code, 11, 5);
+            push_v_mov_lit(code, 12, 0);
+            push_v_mov_lit(code, 13, 0);
+            push_v_mov_lit(code, 20, 0);
+            push_v_mov_lit(code, 21, 0);
+            push_mimg(code, 0x008, 10, 20, 20, 0, 0xF, 1, false);
+        });
+
+        let p = crate::spill::build(&native).expect("IR build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("res");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let lowered = with_host_max_wave(32, || with_local_waves_any(|| lower(&parts)))
+            .expect("32-thread wave64 CS must lower");
+        validate_dxil_container(&lowered.dxil);
+
+        // In a 32-thread group, the upper 32 console lanes really are inactive (0).
+        assert_eq!(lowered.module.eval_texture_store_u32(5, u32::MAX, 0, 0), Some(32));
+        assert_eq!(lowered.module.eval_texture_store_u32(6, u32::MAX, 0, 0), Some(0));
     }
 }
 
